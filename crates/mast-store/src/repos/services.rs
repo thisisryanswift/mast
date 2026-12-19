@@ -1,0 +1,269 @@
+use async_trait::async_trait;
+use mast_core::*;
+
+use super::{affected, exec_done, map_all, map_opt, require_one};
+use crate::error::map_sqlx;
+use crate::rows;
+use crate::store::SqliteStore;
+use crate::traits::{CredentialRepo, OAuthFlowRepo, ServiceRepo};
+
+#[async_trait]
+impl ServiceRepo for SqliteStore {
+    async fn create_service(&self, s: &Service) -> MastResult<()> {
+        exec_done(
+            sqlx::query(
+                "INSERT INTO services (id, vault_id, slug, display_name, service_kind, \
+                 upstream_url, mcp_transport, auth_mode, config_json, audit_redaction_mode, \
+                 discovered_tools_json, tools_synced_at, enabled, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(s.id.as_str())
+            .bind(s.vault_id.as_str())
+            .bind(&s.slug)
+            .bind(&s.display_name)
+            .bind(s.service_kind.as_str())
+            .bind(&s.upstream_url)
+            .bind(s.mcp_transport.map(|t| t.as_str()))
+            .bind(s.auth_mode.as_str())
+            .bind(&s.config_json)
+            .bind(s.audit_redaction_mode.as_str())
+            .bind(&s.discovered_tools_json)
+            .bind(s.tools_synced_at)
+            .bind(i64::from(s.enabled))
+            .bind(s.created_at)
+            .bind(s.updated_at)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn get_service_by_id(&self, id: &ServiceId) -> MastResult<Option<Service>> {
+        map_opt(
+            sqlx::query("SELECT * FROM services WHERE id = ?")
+                .bind(id.as_str())
+                .fetch_optional(self.pool())
+                .await,
+            rows::service,
+        )
+    }
+
+    async fn get_service_by_vault_slug(
+        &self,
+        vault_id: &VaultId,
+        slug: &str,
+    ) -> MastResult<Option<Service>> {
+        map_opt(
+            sqlx::query("SELECT * FROM services WHERE vault_id = ? AND slug = ?")
+                .bind(vault_id.as_str())
+                .bind(slug)
+                .fetch_optional(self.pool())
+                .await,
+            rows::service,
+        )
+    }
+
+    async fn list_services_for_vault(&self, vault_id: &VaultId) -> MastResult<Vec<Service>> {
+        map_all(
+            sqlx::query("SELECT * FROM services WHERE vault_id = ? ORDER BY slug")
+                .bind(vault_id.as_str())
+                .fetch_all(self.pool())
+                .await,
+            rows::service,
+        )
+    }
+
+    async fn count_services_for_vault(&self, vault_id: &VaultId) -> MastResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM services WHERE vault_id = ?")
+            .bind(vault_id.as_str())
+            .fetch_one(self.pool())
+            .await
+            .map_err(map_sqlx)
+    }
+
+    async fn update_service(&self, s: &Service) -> MastResult<()> {
+        require_one(
+            sqlx::query(
+                "UPDATE services SET slug = ?, display_name = ?, service_kind = ?, \
+                 upstream_url = ?, mcp_transport = ?, auth_mode = ?, config_json = ?, \
+                 audit_redaction_mode = ?, enabled = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&s.slug)
+            .bind(&s.display_name)
+            .bind(s.service_kind.as_str())
+            .bind(&s.upstream_url)
+            .bind(s.mcp_transport.map(|t| t.as_str()))
+            .bind(s.auth_mode.as_str())
+            .bind(&s.config_json)
+            .bind(s.audit_redaction_mode.as_str())
+            .bind(i64::from(s.enabled))
+            .bind(s.updated_at)
+            .bind(s.id.as_str())
+            .execute(self.pool())
+            .await,
+            "service",
+        )
+    }
+
+    async fn update_service_discovered_tools(
+        &self,
+        id: &ServiceId,
+        discovered_tools_json: Option<&str>,
+        synced_at: i64,
+    ) -> MastResult<()> {
+        require_one(
+            sqlx::query(
+                "UPDATE services SET discovered_tools_json = ?, tools_synced_at = ? WHERE id = ?",
+            )
+            .bind(discovered_tools_json)
+            .bind(synced_at)
+            .bind(id.as_str())
+            .execute(self.pool())
+            .await,
+            "service",
+        )
+    }
+
+    async fn delete_service(&self, id: &ServiceId) -> MastResult<bool> {
+        affected(
+            sqlx::query("DELETE FROM services WHERE id = ?")
+                .bind(id.as_str())
+                .execute(self.pool())
+                .await,
+        )
+        .map(|n| n > 0)
+    }
+}
+
+#[async_trait]
+impl CredentialRepo for SqliteStore {
+    async fn upsert_credential(&self, c: &Credential) -> MastResult<Credential> {
+        let mut tx = self.begin_immediate().await?;
+        let service_vault: Option<String> =
+            sqlx::query_scalar("SELECT vault_id FROM services WHERE id = ?")
+                .bind(c.service_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        match service_vault {
+            None => return Err(MastError::Validation("service does not exist".to_string())),
+            Some(v) if v != c.vault_id.as_str() => {
+                return Err(MastError::Validation(
+                    "credential vault does not match service vault".to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+        let row = sqlx::query(
+            "INSERT INTO credentials (id, vault_id, service_id, credential_kind, suite_id, \
+             key_version, wrapped_dek, ciphertext, expires_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (service_id, credential_kind) DO UPDATE SET \
+             suite_id = excluded.suite_id, key_version = excluded.key_version, \
+             wrapped_dek = excluded.wrapped_dek, ciphertext = excluded.ciphertext, \
+             expires_at = excluded.expires_at, updated_at = excluded.updated_at \
+             RETURNING *",
+        )
+        .bind(c.id.as_str())
+        .bind(c.vault_id.as_str())
+        .bind(c.service_id.as_str())
+        .bind(c.credential_kind.as_str())
+        .bind(c.suite_id.as_str())
+        .bind(c.key_version)
+        .bind(&c.wrapped_dek)
+        .bind(&c.ciphertext)
+        .bind(c.expires_at)
+        .bind(c.created_at)
+        .bind(c.updated_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let stored = rows::credential(&row)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(stored)
+    }
+
+    async fn get_credential_for_service(
+        &self,
+        service_id: &ServiceId,
+        kind: CredentialKind,
+    ) -> MastResult<Option<Credential>> {
+        map_opt(
+            sqlx::query("SELECT * FROM credentials WHERE service_id = ? AND credential_kind = ?")
+                .bind(service_id.as_str())
+                .bind(kind.as_str())
+                .fetch_optional(self.pool())
+                .await,
+            rows::credential,
+        )
+    }
+
+    async fn list_credentials_for_service(
+        &self,
+        service_id: &ServiceId,
+    ) -> MastResult<Vec<Credential>> {
+        map_all(
+            sqlx::query("SELECT * FROM credentials WHERE service_id = ? ORDER BY credential_kind")
+                .bind(service_id.as_str())
+                .fetch_all(self.pool())
+                .await,
+            rows::credential,
+        )
+    }
+
+    async fn delete_credentials_for_service(&self, service_id: &ServiceId) -> MastResult<u64> {
+        affected(
+            sqlx::query("DELETE FROM credentials WHERE service_id = ?")
+                .bind(service_id.as_str())
+                .execute(self.pool())
+                .await,
+        )
+    }
+}
+
+#[async_trait]
+impl OAuthFlowRepo for SqliteStore {
+    async fn create_oauth_flow(&self, f: &OAuthPendingFlow) -> MastResult<()> {
+        exec_done(
+            sqlx::query(
+                "INSERT INTO oauth_pending_flows (state, service_id, initiated_by_user, \
+                 pkce_verifier_enc, redirect_uri, issuer, token_endpoint, client_id, \
+                 client_secret_enc, expires_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&f.state)
+            .bind(f.service_id.as_str())
+            .bind(f.initiated_by_user.as_str())
+            .bind(&f.pkce_verifier_enc)
+            .bind(&f.redirect_uri)
+            .bind(&f.issuer)
+            .bind(&f.token_endpoint)
+            .bind(&f.client_id)
+            .bind(&f.client_secret_enc)
+            .bind(f.expires_at)
+            .bind(f.created_at)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn consume_oauth_flow(&self, state: &str) -> MastResult<Option<OAuthPendingFlow>> {
+        let mut tx = self.begin_immediate().await?;
+        let row = sqlx::query("DELETE FROM oauth_pending_flows WHERE state = ? RETURNING *")
+            .bind(state)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        let flow = row.as_ref().map(rows::oauth_flow).transpose()?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(flow.filter(|f| f.expires_at > now_ms()))
+    }
+
+    async fn purge_expired_oauth_flows(&self, now_ms: i64) -> MastResult<u64> {
+        affected(
+            sqlx::query("DELETE FROM oauth_pending_flows WHERE expires_at <= ?")
+                .bind(now_ms)
+                .execute(self.pool())
+                .await,
+        )
+    }
+}

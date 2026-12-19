@@ -1,0 +1,233 @@
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+
+use mast_core::*;
+use mast_store::*;
+
+pub const T0: i64 = 1_700_000_000_000;
+
+pub async fn store() -> SqliteStore {
+    SqliteStore::connect_in_memory()
+        .await
+        .expect("in-memory store")
+}
+
+/// File-backed WAL database in the OS temp dir; removed on drop.
+pub struct TempDb {
+    pub path: PathBuf,
+}
+
+impl TempDb {
+    pub fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("mast-store-test-{}.db", UserId::new()));
+        Self { path }
+    }
+
+    pub fn url(&self) -> String {
+        format!("sqlite://{}", self.path.display())
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = self.path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub fn user(username: &str) -> User {
+    User {
+        id: UserId::new(),
+        username: username.to_string(),
+        display_name: username.to_uppercase(),
+        email: None,
+        password_hash: Some("$argon2id$v=19$placeholder".to_string()),
+        role: UserRole::Member,
+        disabled_at: None,
+        created_at: T0,
+        updated_at: T0,
+    }
+}
+
+pub fn vault(owner: &UserId, slug: &str) -> Vault {
+    Vault {
+        id: VaultId::new(),
+        owner_user_id: owner.clone(),
+        slug: slug.to_string(),
+        display_name: slug.to_string(),
+        lock_policy: VaultLockPolicy::AutoUnlock,
+        auto_lock_seconds: None,
+        kek_version: 1,
+        created_at: T0,
+        updated_at: T0,
+    }
+}
+
+pub fn service(vault_id: &VaultId, slug: &str) -> Service {
+    Service {
+        id: ServiceId::new(),
+        vault_id: vault_id.clone(),
+        slug: slug.to_string(),
+        display_name: slug.to_string(),
+        service_kind: ServiceKind::McpRemote,
+        upstream_url: Some("https://mcp.example.com/mcp".to_string()),
+        mcp_transport: Some(McpTransport::Auto),
+        auth_mode: AuthMode::Oauth21,
+        config_json: "{}".to_string(),
+        audit_redaction_mode: AuditRedactionMode::TruncatedScrubbed,
+        discovered_tools_json: None,
+        tools_synced_at: None,
+        enabled: true,
+        created_at: T0,
+        updated_at: T0,
+    }
+}
+
+pub fn agent(owner: &UserId, slug: &str) -> Agent {
+    Agent {
+        id: AgentId::new(),
+        owner_user_id: owner.clone(),
+        slug: slug.to_string(),
+        display_name: slug.to_string(),
+        description: String::new(),
+        disabled_at: None,
+        created_at: T0,
+        updated_at: T0,
+    }
+}
+
+pub fn grant(agent_id: &AgentId, service_id: &ServiceId, by: &UserId) -> Grant {
+    Grant {
+        id: GrantId::new(),
+        agent_id: agent_id.clone(),
+        service_id: service_id.clone(),
+        granted_by_user_id: by.clone(),
+        unknown_tool_action: UnknownToolAction::Deny,
+        max_pending_approvals: 3,
+        deny_cooldown_seconds: 300,
+        expires_at: None,
+        revoked_at: None,
+        created_at: T0,
+        updated_at: T0,
+    }
+}
+
+pub fn rule(
+    grant_id: &GrantId,
+    capability: &str,
+    effect: PolicyEffect,
+    priority: i64,
+) -> PolicyRule {
+    PolicyRule {
+        id: PolicyRuleId::new(),
+        grant_id: grant_id.clone(),
+        capability: capability.to_string(),
+        effect,
+        constraints_json: "{}".to_string(),
+        priority,
+        created_at: T0,
+        updated_at: T0,
+    }
+}
+
+pub fn approval(g: &Grant, approver: &UserId, call_hash: Vec<u8>) -> ApprovalRequest {
+    ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        grant_id: g.id.clone(),
+        agent_id: g.agent_id.clone(),
+        service_id: g.service_id.clone(),
+        approver_user_id: approver.clone(),
+        capability: "delete_dns".to_string(),
+        call_hash,
+        sanitized_args_json: "{}".to_string(),
+        status: ApprovalStatus::Pending,
+        decision_scope: None,
+        decided_by_user_id: None,
+        decided_at: None,
+        consumed_at: None,
+        expires_at: T0 + 60_000,
+        created_at: T0,
+    }
+}
+
+pub fn audit_event(reason: &str) -> NewAuditEvent {
+    NewAuditEvent {
+        id: AuditEventId::new(),
+        occurred_at: T0,
+        event_type: "mcp.tool_call".to_string(),
+        actor_kind: ActorKind::Agent,
+        actor_id: Some("agent-1".to_string()),
+        owner_user_id: None,
+        vault_id: None,
+        service_id: None,
+        credential_id: None,
+        capability: Some("list_zones".to_string()),
+        decision: AuditDecision::Allow,
+        reason: reason.to_string(),
+        sanitized_meta_json: r#"{"k":"v"}"#.to_string(),
+    }
+}
+
+/// Independently replays the chain the way `mast audit verify` will.
+pub fn assert_valid_chain(events: &[AuditEvent]) {
+    let mut prev = AUDIT_GENESIS_PREV_HASH.to_vec();
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(e.seq, i as i64 + 1, "seq must be contiguous from 1");
+        assert_eq!(e.prev_hash, prev, "prev_hash link broken at seq {}", e.seq);
+        let new = NewAuditEvent {
+            id: e.id.clone(),
+            occurred_at: e.occurred_at,
+            event_type: e.event_type.clone(),
+            actor_kind: e.actor_kind,
+            actor_id: e.actor_id.clone(),
+            owner_user_id: e.owner_user_id.clone(),
+            vault_id: e.vault_id.clone(),
+            service_id: e.service_id.clone(),
+            credential_id: e.credential_id.clone(),
+            capability: e.capability.clone(),
+            decision: e.decision,
+            reason: e.reason.clone(),
+            sanitized_meta_json: e.sanitized_meta_json.clone(),
+        };
+        let expected = compute_audit_event_hash(e.seq, &prev, &new);
+        assert_eq!(
+            e.event_hash, expected,
+            "event_hash mismatch at seq {}",
+            e.seq
+        );
+        prev = e.event_hash.clone();
+    }
+}
+
+/// User + Vault + Service + Agent + Grant chain owned by one user.
+pub struct Fixture {
+    pub user: User,
+    pub vault: Vault,
+    pub service: Service,
+    pub agent: Agent,
+    pub grant: Grant,
+}
+
+pub async fn fixture(s: &SqliteStore, username: &str) -> Fixture {
+    let u = user(username);
+    s.create_user(&u).await.unwrap();
+    let v = vault(&u.id, "personal");
+    s.create_vault(&v).await.unwrap();
+    let svc = service(&v.id, "cloudflare");
+    s.create_service(&svc).await.unwrap();
+    let a = agent(&u.id, "workstation");
+    s.create_agent(&a).await.unwrap();
+    let g = grant(&a.id, &svc.id, &u.id);
+    s.create_grant(&g).await.unwrap();
+    Fixture {
+        user: u,
+        vault: v,
+        service: svc,
+        agent: a,
+        grant: g,
+    }
+}

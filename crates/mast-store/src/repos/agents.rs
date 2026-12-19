@@ -1,0 +1,142 @@
+use async_trait::async_trait;
+use mast_core::*;
+
+use super::{affected, exec_done, map_all, map_opt, require_one};
+use crate::rows;
+use crate::store::SqliteStore;
+use crate::traits::AgentRepo;
+
+#[async_trait]
+impl AgentRepo for SqliteStore {
+    async fn create_agent(&self, a: &Agent) -> MastResult<()> {
+        exec_done(
+            sqlx::query(
+                "INSERT INTO agents (id, owner_user_id, slug, display_name, description, \
+                 disabled_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(a.id.as_str())
+            .bind(a.owner_user_id.as_str())
+            .bind(&a.slug)
+            .bind(&a.display_name)
+            .bind(&a.description)
+            .bind(a.disabled_at)
+            .bind(a.created_at)
+            .bind(a.updated_at)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn get_agent_by_id(&self, id: &AgentId) -> MastResult<Option<Agent>> {
+        map_opt(
+            sqlx::query("SELECT * FROM agents WHERE id = ?")
+                .bind(id.as_str())
+                .fetch_optional(self.pool())
+                .await,
+            rows::agent,
+        )
+    }
+
+    async fn get_agent_by_owner_slug(
+        &self,
+        owner_user_id: &UserId,
+        slug: &str,
+    ) -> MastResult<Option<Agent>> {
+        map_opt(
+            sqlx::query("SELECT * FROM agents WHERE owner_user_id = ? AND slug = ?")
+                .bind(owner_user_id.as_str())
+                .bind(slug)
+                .fetch_optional(self.pool())
+                .await,
+            rows::agent,
+        )
+    }
+
+    async fn list_agents_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Agent>> {
+        map_all(
+            sqlx::query("SELECT * FROM agents WHERE owner_user_id = ? ORDER BY slug")
+                .bind(owner_user_id.as_str())
+                .fetch_all(self.pool())
+                .await,
+            rows::agent,
+        )
+    }
+
+    async fn delete_agent(&self, id: &AgentId) -> MastResult<bool> {
+        affected(
+            sqlx::query("DELETE FROM agents WHERE id = ?")
+                .bind(id.as_str())
+                .execute(self.pool())
+                .await,
+        )
+        .map(|n| n > 0)
+    }
+
+    async fn create_agent_token(&self, t: &AgentToken) -> MastResult<()> {
+        exec_done(
+            sqlx::query(
+                "INSERT INTO agent_tokens (id, agent_id, label, token_prefix, token_hash, \
+                 expires_at, revoked_at, last_used_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(t.id.as_str())
+            .bind(t.agent_id.as_str())
+            .bind(&t.label)
+            .bind(&t.token_prefix)
+            .bind(&t.token_hash)
+            .bind(t.expires_at)
+            .bind(t.revoked_at)
+            .bind(t.last_used_at)
+            .bind(t.created_at)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn get_agent_token_by_prefix(
+        &self,
+        token_prefix: &str,
+    ) -> MastResult<Option<AgentToken>> {
+        map_opt(
+            sqlx::query("SELECT * FROM agent_tokens WHERE token_prefix = ?")
+                .bind(token_prefix)
+                .fetch_optional(self.pool())
+                .await,
+            rows::agent_token,
+        )
+    }
+
+    async fn list_tokens_for_agent(&self, agent_id: &AgentId) -> MastResult<Vec<AgentToken>> {
+        map_all(
+            sqlx::query("SELECT * FROM agent_tokens WHERE agent_id = ? ORDER BY created_at, id")
+                .bind(agent_id.as_str())
+                .fetch_all(self.pool())
+                .await,
+            rows::agent_token,
+        )
+    }
+
+    async fn touch_agent_token_last_used(&self, id: &AgentTokenId, now_ms: i64) -> MastResult<()> {
+        require_one(
+            sqlx::query("UPDATE agent_tokens SET last_used_at = ? WHERE id = ?")
+                .bind(now_ms)
+                .bind(id.as_str())
+                .execute(self.pool())
+                .await,
+            "agent token",
+        )
+    }
+
+    async fn revoke_agent_token(&self, id: &AgentTokenId, now_ms: i64) -> MastResult<bool> {
+        affected(
+            sqlx::query(
+                "UPDATE agent_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+            )
+            .bind(now_ms)
+            .bind(id.as_str())
+            .execute(self.pool())
+            .await,
+        )
+        .map(|n| n > 0)
+    }
+}
