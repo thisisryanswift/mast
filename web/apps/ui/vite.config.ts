@@ -1,0 +1,40 @@
+/// <reference types="vitest/config" />
+import { fileURLToPath, URL } from "node:url";
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+
+const backend = process.env.MAST_DEV_BACKEND ?? "http://127.0.0.1:8443";
+const proxyTarget = { target: backend, changeOrigin: false, secure: false };
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
+  },
+  // SPA: assets are absolute so deep links (/approve/:id) resolve; the Rust
+  // server falls back to index.html for unknown non-API paths.
+  base: "/",
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+    sourcemap: false,
+    target: "es2022",
+  },
+  server: {
+    port: 5173,
+    proxy: {
+      "/api": proxyTarget,
+      "/mcp": proxyTarget,
+      "/oauth": proxyTarget,
+    },
+  },
+  preview: { port: 4173 },
+  test: {
+    environment: "jsdom",
+    globals: true,
+    setupFiles: ["./src/test/setup.ts"],
+    css: false,
+    restoreMocks: true,
+  },
+});

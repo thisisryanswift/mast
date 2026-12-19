@@ -1,0 +1,181 @@
+import { useState, type FormEvent } from "react";
+import { BellRing, Plus, Send, Trash2 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
+import { Dialog } from "@/components/ui/dialog";
+import { Input, Field } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
+import { Alert } from "@/components/ui/alert";
+import { EmptyState } from "@/components/PageHeader";
+import { useApi } from "@/app/ApiContext";
+import { useResource } from "@/lib/hooks";
+import { errorMessage } from "@/lib/api";
+import type { ChannelKind, NotificationChannelDto } from "@/lib/types";
+
+type ConfigField = { key: string; label: string; type?: "password" | "url" | "text"; placeholder?: string; optional?: boolean };
+
+export const CHANNEL_FIELDS: Record<ChannelKind, ConfigField[]> = {
+  ntfy: [
+    { key: "server_url", label: "Server URL", type: "url", placeholder: "https://ntfy.sh" },
+    { key: "topic", label: "Topic", placeholder: "mast-approvals-<random>" },
+    { key: "access_token", label: "Access token", type: "password", optional: true },
+  ],
+  matrix: [
+    { key: "homeserver_url", label: "Homeserver URL", type: "url", placeholder: "https://matrix.example.org" },
+    { key: "room_id", label: "Room ID", placeholder: "!abc123:example.org" },
+    { key: "access_token", label: "Access token", type: "password" },
+  ],
+  slack: [{ key: "webhook_url", label: "Incoming webhook URL", type: "password", placeholder: "https://hooks.slack.com/services/…" }],
+  webhook: [
+    { key: "url", label: "URL", type: "url", placeholder: "https://example.com/mast-hook" },
+    { key: "hmac_secret", label: "HMAC signing secret", type: "password", optional: true },
+  ],
+};
+
+export function ChannelsPanel() {
+  const api = useApi();
+  const r = useResource(() => api.listChannels().then((x) => x.channels), []);
+  const [adding, setAdding] = useState(false);
+  const [tests, setTests] = useState<Record<string, { delivered: boolean; detail: string } | "pending">>({});
+  const [error, setError] = useState<string | null>(null);
+
+  const test = async (c: NotificationChannelDto) => {
+    setTests((t) => ({ ...t, [c.id]: "pending" }));
+    try {
+      const res = await api.testChannel(c.id);
+      setTests((t) => ({ ...t, [c.id]: res }));
+    } catch (e) {
+      setTests((t) => ({ ...t, [c.id]: { delivered: false, detail: errorMessage(e) } }));
+    }
+  };
+
+  const remove = async (c: NotificationChannelDto) => {
+    if (!confirm(`Delete channel “${c.display_name}”?`)) return;
+    try {
+      await api.deleteChannel(c.id);
+      r.setData((l) => l?.filter((x) => x.id !== c.id));
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader className="flex-row items-center justify-between">
+        <div>
+          <CardTitle>Notification Channels</CardTitle>
+          <CardDescription>Where MAST pings you when an Agent triggers an ask-rule. Payloads never include secrets or raw arguments.</CardDescription>
+        </div>
+        <Button variant="primary" size="sm" onClick={() => setAdding(true)}>
+          <Plus className="h-3.5 w-3.5" /> Add channel
+        </Button>
+      </CardHeader>
+      <CardContent>
+        {(r.error || error) && <Alert tone="danger" className="mb-3">{r.error ?? error}</Alert>}
+        {r.data?.length === 0 ? (
+          <EmptyState icon={<BellRing className="h-8 w-8" />} title="No channels configured">
+            Add ntfy for instant mobile push to the PWA approval card.
+          </EmptyState>
+        ) : (
+          <ul className="divide-y divide-border rounded-md border border-border">
+            {r.data?.map((c) => {
+              const t = tests[c.id];
+              return (
+                <li key={c.id} className="flex flex-wrap items-center gap-2 px-3 py-2.5 text-sm">
+                  <Badge tone="accent">{c.kind}</Badge>
+                  <span className="font-medium">{c.display_name}</span>
+                  <code className="truncate font-mono text-xs text-muted">{c.target_preview}</code>
+                  {!c.enabled && <Badge>disabled</Badge>}
+                  <span className="ml-auto flex items-center gap-2">
+                    {t && t !== "pending" && (
+                      <Badge tone={t.delivered ? "allow" : "deny"} title={t.detail}>
+                        {t.delivered ? "delivered" : "failed"}
+                      </Badge>
+                    )}
+                    <Button size="sm" onClick={() => test(c)} loading={t === "pending"}>
+                      <Send className="h-3.5 w-3.5" /> Test
+                    </Button>
+                    <Button size="icon" variant="ghost" aria-label={`Delete ${c.display_name}`} onClick={() => remove(c)}>
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </CardContent>
+      <AddChannelDialog open={adding} onClose={() => setAdding(false)} onCreated={(c) => r.setData((l) => [...(l ?? []), c])} />
+    </Card>
+  );
+}
+
+function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (c: NotificationChannelDto) => void }) {
+  const api = useApi();
+  const [kind, setKind] = useState<ChannelKind>("ntfy");
+  const [name, setName] = useState("");
+  const [config, setConfig] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const close = () => {
+    setName("");
+    setConfig({});
+    setError(null);
+    onClose();
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const cfg = Object.fromEntries(Object.entries(config).filter(([k, v]) => v.trim() && CHANNEL_FIELDS[kind].some((f) => f.key === k)));
+      const r = await api.createChannel({ kind, display_name: name.trim() || kind, config: cfg, enabled: true });
+      onCreated(r.channel);
+      close();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onClose={close} title="Add Notification Channel">
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        {error && <Alert tone="danger">{error}</Alert>}
+        <Field label="Kind">
+          {(id) => (
+            <Select id={id} value={kind} onChange={(e) => setKind(e.target.value as ChannelKind)}>
+              <option value="ntfy">ntfy (mobile push)</option>
+              <option value="matrix">Matrix</option>
+              <option value="slack">Slack</option>
+              <option value="webhook">Generic webhook (HMAC-signed)</option>
+            </Select>
+          )}
+        </Field>
+        <Field label="Display name">{(id) => <Input id={id} value={name} onChange={(e) => setName(e.target.value)} placeholder="Phone" />}</Field>
+        {CHANNEL_FIELDS[kind].map((f) => (
+          <Field key={`${kind}-${f.key}`} label={`${f.label}${f.optional ? " (optional)" : ""}`}>
+            {(id) => (
+              <Input
+                id={id}
+                type={f.type ?? "text"}
+                autoComplete="off"
+                required={!f.optional}
+                placeholder={f.placeholder}
+                value={config[f.key] ?? ""}
+                onChange={(e) => setConfig((c) => ({ ...c, [f.key]: e.target.value }))}
+              />
+            )}
+          </Field>
+        ))}
+        <div className="flex justify-end">
+          <Button type="submit" variant="primary" loading={busy}>Add channel</Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}

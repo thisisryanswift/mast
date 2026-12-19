@@ -1,0 +1,21 @@
+{
+  "name": "MAST — MCP, Access & Secrets Trust",
+  "short_name": "MAST",
+  "description": "Self-hosted capability broker, encrypted vault, and JIT approvals for AI agents.",
+  "id": "/",
+  "start_url": "/approvals",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0a0b0d",
+  "theme_color": "#0a0b0d",
+  "categories": ["security", "productivity", "developer"],
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icon-maskable.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Approvals", "url": "/approvals" },
+    { "name": "Vaults", "url": "/vaults" }
+  ]
+}

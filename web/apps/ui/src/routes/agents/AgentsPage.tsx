@@ -1,0 +1,422 @@
+import { useMemo, useState, type FormEvent } from "react";
+import { Bot, KeyRound, Plus, ShieldCheck, Trash2, XCircle } from "lucide-react";
+import { PageHeader, EmptyState } from "@/components/PageHeader";
+import { CopyButton } from "@/components/CopyButton";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
+import { Dialog } from "@/components/ui/dialog";
+import { Input, Field } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
+import { Alert } from "@/components/ui/alert";
+import { Tabs } from "@/components/ui/tabs";
+import { useApi } from "@/app/ApiContext";
+import { useResource } from "@/lib/hooks";
+import { errorMessage } from "@/lib/api";
+import { relativeTime, slugify } from "@/lib/format";
+import type { AgentDto, AgentTokenDto, GrantDto, PolicyRuleInput, ServiceDto } from "@/lib/types";
+import { PolicyEditor, type GrantSettings } from "./PolicyEditor";
+
+export function AgentsPage() {
+  const [tab, setTab] = useState<"agents" | "grants">("agents");
+  return (
+    <>
+      <PageHeader
+        title="Agents"
+        description="Non-human identities authenticated with opaque, revocable Bearer tokens and governed by Grants."
+      />
+      <Tabs
+        className="mb-5"
+        items={[
+          { key: "agents", label: "Agents & tokens" },
+          { key: "grants", label: "Grants & policy" },
+        ]}
+        value={tab}
+        onChange={setTab}
+      />
+      {tab === "agents" ? <AgentsTab /> : <GrantsTab />}
+    </>
+  );
+}
+
+function tokenState(t: AgentTokenDto): { tone: "allow" | "deny" | "ask"; label: string } {
+  if (t.revoked_at) return { tone: "deny", label: "revoked" };
+  if (t.expires_at && t.expires_at < Date.now()) return { tone: "ask", label: "expired" };
+  return { tone: "allow", label: "active" };
+}
+
+function AgentsTab() {
+  const api = useApi();
+  const agents = useResource(() => api.listAgents().then((r) => r.agents), []);
+  const [creating, setCreating] = useState(false);
+  const [minting, setMinting] = useState<AgentDto | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const revoke = async (a: AgentDto, t: AgentTokenDto) => {
+    if (!confirm(`Revoke token “${t.label}” (${t.token_prefix}…)? Agents using it will be rejected immediately.`)) return;
+    setError(null);
+    try {
+      await api.revokeToken(a.id, t.id);
+      await agents.reload();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
+  const remove = async (a: AgentDto) => {
+    if (!confirm(`Delete Agent “${a.display_name}” and revoke all its tokens and Grants?`)) return;
+    setError(null);
+    try {
+      await api.deleteAgent(a.id);
+      agents.setData((l) => l?.filter((x) => x.id !== a.id));
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
+  return (
+    <>
+      <div className="mb-4 flex justify-end">
+        <Button variant="primary" onClick={() => setCreating(true)}>
+          <Plus className="h-4 w-4" /> New Agent
+        </Button>
+      </div>
+      {(agents.error || error) && <Alert tone="danger" className="mb-4">{agents.error ?? error}</Alert>}
+      {agents.loading && !agents.data ? (
+        <p className="text-sm text-muted">Loading Agents…</p>
+      ) : agents.data?.length === 0 ? (
+        <EmptyState icon={<Bot className="h-8 w-8" />} title="No Agents yet">
+          Register an Agent (e.g. a coding harness) and mint it a token.
+        </EmptyState>
+      ) : (
+        <ul className="flex flex-col gap-3">
+          {agents.data?.map((a) => (
+            <li key={a.id}>
+              <Card>
+                <CardHeader className="flex-row items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <CardTitle className="flex items-center gap-2">
+                      {a.display_name} {a.disabled_at && <Badge tone="deny">disabled</Badge>}
+                    </CardTitle>
+                    <CardDescription className="font-mono text-xs">{a.slug}</CardDescription>
+                    {a.description && <p className="mt-1 text-sm text-muted">{a.description}</p>}
+                  </div>
+                  <div className="flex gap-1">
+                    <Button size="sm" onClick={() => setMinting(a)}>
+                      <KeyRound className="h-3.5 w-3.5" /> Mint token
+                    </Button>
+                    <Button size="icon" variant="ghost" aria-label={`Delete ${a.display_name}`} onClick={() => remove(a)}>
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </div>
+                </CardHeader>
+                <CardContent>
+                  {a.tokens.length === 0 ? (
+                    <p className="text-sm text-muted">No tokens.</p>
+                  ) : (
+                    <ul className="divide-y divide-border rounded-md border border-border">
+                      {a.tokens.map((t) => {
+                        const st = tokenState(t);
+                        return (
+                          <li key={t.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
+                            <code className="font-mono text-xs">{t.token_prefix}…</code>
+                            <span className="text-muted">{t.label}</span>
+                            <Badge tone={st.tone}>{st.label}</Badge>
+                            <span className="ml-auto text-[11px] text-muted">
+                              used {relativeTime(t.last_used_at)}
+                              {t.expires_at ? ` · expires ${relativeTime(t.expires_at)}` : ""}
+                            </span>
+                            {!t.revoked_at && (
+                              <Button size="sm" variant="ghost" className="text-rose-300" onClick={() => revoke(a, t)}>
+                                <XCircle className="h-3.5 w-3.5" /> Revoke
+                              </Button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </CardContent>
+              </Card>
+            </li>
+          ))}
+        </ul>
+      )}
+      <CreateAgentDialog open={creating} onClose={() => setCreating(false)} onCreated={(a) => agents.setData((l) => [...(l ?? []), a])} />
+      <MintTokenDialog agent={minting} onClose={() => setMinting(null)} onMinted={() => void agents.reload()} />
+    </>
+  );
+}
+
+function CreateAgentDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (a: AgentDto) => void }) {
+  const api = useApi();
+  const [f, setF] = useState({ display_name: "", slug: "", description: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const close = () => {
+    setF({ display_name: "", slug: "", description: "" });
+    setError(null);
+    onClose();
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.createAgent({ slug: f.slug || slugify(f.display_name), display_name: f.display_name.trim(), description: f.description.trim() || undefined });
+      onCreated(r.agent);
+      close();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onClose={close} title="New Agent">
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        {error && <Alert tone="danger">{error}</Alert>}
+        <Field label="Display name">{(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}</Field>
+        <Field label="Slug">
+          {(id) => <Input id={id} className="font-mono" placeholder={slugify(f.display_name) || "claude-code-laptop"} value={f.slug} onChange={(e) => setF((s) => ({ ...s, slug: e.target.value }))} />}
+        </Field>
+        <Field label="Description (optional)">{(id) => <Input id={id} value={f.description} onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))} />}</Field>
+        <div className="flex justify-end">
+          <Button type="submit" variant="primary" loading={busy}>Create Agent</Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+const EXPIRY_OPTIONS = [
+  { label: "Never", days: 0 },
+  { label: "7 days", days: 7 },
+  { label: "30 days", days: 30 },
+  { label: "90 days", days: 90 },
+];
+
+function MintTokenDialog({ agent, onClose, onMinted }: { agent: AgentDto | null; onClose: () => void; onMinted: () => void }) {
+  const api = useApi();
+  const [label, setLabel] = useState("");
+  const [days, setDays] = useState(90);
+  const [plaintext, setPlaintext] = useState<string | null>(null);
+  const [ack, setAck] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const close = () => {
+    setPlaintext(null); // drop the one-time token
+    setLabel("");
+    setAck(false);
+    setError(null);
+    onClose();
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!agent) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.mintToken(agent.id, {
+        label: label.trim() || "default",
+        expires_at: days ? Date.now() + days * 86_400_000 : null,
+      });
+      setPlaintext(r.plaintext_token);
+      onMinted();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={!!agent}
+      onClose={close}
+      dismissible={!plaintext || ack}
+      title={plaintext ? "Copy your Agent token now" : `Mint token for ${agent?.display_name ?? ""}`}
+      footer={plaintext ? <Button variant="primary" disabled={!ack} onClick={close}>Done</Button> : undefined}
+    >
+      {plaintext ? (
+        <div className="flex flex-col gap-4">
+          <Alert tone="danger" title="This token will never be shown again">
+            MAST stores only a hash. Configure your Agent with it now, e.g. <code className="font-mono">Authorization: Bearer …</code>
+          </Alert>
+          <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+            <code aria-label="Plaintext token" className="min-w-0 flex-1 break-all font-mono text-xs">{plaintext}</code>
+            <CopyButton value={plaintext} label="Copy token" />
+          </div>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+            I have copied the token somewhere safe.
+          </label>
+        </div>
+      ) : (
+        <form onSubmit={submit} className="flex flex-col gap-4">
+          {error && <Alert tone="danger">{error}</Alert>}
+          <Field label="Label">{(id) => <Input id={id} placeholder="e.g. laptop" value={label} onChange={(e) => setLabel(e.target.value)} />}</Field>
+          <Field label="Expires">
+            {(id) => (
+              <Select id={id} value={days} onChange={(e) => setDays(Number(e.target.value))}>
+                {EXPIRY_OPTIONS.map((o) => <option key={o.days} value={o.days}>{o.label}</option>)}
+              </Select>
+            )}
+          </Field>
+          <div className="flex justify-end">
+            <Button type="submit" variant="primary" loading={busy}><KeyRound className="h-4 w-4" /> Mint token</Button>
+          </div>
+        </form>
+      )}
+    </Dialog>
+  );
+}
+
+function GrantsTab() {
+  const api = useApi();
+  const data = useResource(async () => {
+    const [{ agents }, { vaults }, { grants }] = await Promise.all([api.listAgents(), api.listVaults(), api.listGrants()]);
+    const services = (await Promise.all(vaults.map((v) => api.listServices(v.id).then((r) => r.services)))).flat();
+    return { agents, services, grants };
+  }, []);
+  const [agentId, setAgentId] = useState("");
+  const [serviceId, setServiceId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  const service = useMemo(() => data.data?.services.find((s) => s.id === serviceId) ?? null, [data.data, serviceId]);
+  const grant = useMemo(
+    () => data.data?.grants.find((g) => g.agent_id === agentId && g.service_id === serviceId && !g.revoked_at) ?? null,
+    [data.data, agentId, serviceId],
+  );
+
+  const upsert = (g: GrantDto) =>
+    data.setData((d) => (d ? { ...d, grants: [...d.grants.filter((x) => x.id !== g.id), g] } : d));
+
+  const onSave = async (settings: GrantSettings, rules: PolicyRuleInput[]) => {
+    setSaving(true);
+    setError(null);
+    setSaved(false);
+    try {
+      if (grant) {
+        await api.patchGrant(grant.id, settings);
+        upsert((await api.putGrantRules(grant.id, rules)).grant);
+      } else {
+        upsert((await api.createGrant({ agent_id: agentId, service_id: serviceId, ...settings, rules })).grant);
+      }
+      setSaved(true);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const revokeGrant = async () => {
+    if (!grant || !confirm("Revoke this Grant? The Agent will lose all access to this Service.")) return;
+    try {
+      upsert((await api.patchGrant(grant.id, { revoked: true })).grant);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
+  const servicesByVault = useMemo(() => {
+    const m = new Map<string, ServiceDto[]>();
+    for (const s of data.data?.services ?? []) m.set(s.vault_slug, [...(m.get(s.vault_slug) ?? []), s]);
+    return m;
+  }, [data.data]);
+
+  return (
+    <div className="flex flex-col gap-4">
+      {data.error && <Alert tone="danger">{data.error}</Alert>}
+      <Card>
+        <CardContent className="grid gap-3 sm:grid-cols-2">
+          <Field label="Agent">
+            {(id) => (
+              <Select id={id} value={agentId} onChange={(e) => { setAgentId(e.target.value); setSaved(false); }}>
+                <option value="">Select an Agent…</option>
+                {data.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.display_name} ({a.slug})</option>)}
+              </Select>
+            )}
+          </Field>
+          <Field label="Service">
+            {(id) => (
+              <Select id={id} value={serviceId} onChange={(e) => { setServiceId(e.target.value); setSaved(false); }}>
+                <option value="">Select a Service…</option>
+                {[...servicesByVault.entries()].map(([vault, list]) => (
+                  <optgroup key={vault} label={vault}>
+                    {list.map((s) => <option key={s.id} value={s.id}>{s.display_name}</option>)}
+                  </optgroup>
+                ))}
+              </Select>
+            )}
+          </Field>
+        </CardContent>
+      </Card>
+
+      {agentId && service ? (
+        <Card>
+          <CardHeader className="flex-row items-center justify-between">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-accent" />
+                {grant ? "Edit Grant" : "New Grant"}
+              </CardTitle>
+              <CardDescription className="font-mono text-xs">
+                {service.mcp_endpoint_path}
+              </CardDescription>
+            </div>
+            {grant && (
+              <Button size="sm" variant="ghost" className="text-rose-300" onClick={revokeGrant}>
+                <XCircle className="h-3.5 w-3.5" /> Revoke Grant
+              </Button>
+            )}
+          </CardHeader>
+          <CardContent>
+            {error && <Alert tone="danger" className="mb-3">{error}</Alert>}
+            {saved && <Alert tone="success" className="mb-3">Policy saved.</Alert>}
+            <PolicyEditor service={service} grant={grant} onSave={onSave} saving={saving} />
+          </CardContent>
+        </Card>
+      ) : (
+        <EmptyState icon={<ShieldCheck className="h-8 w-8" />} title="Select an Agent and a Service">
+          Every Agent ↔ Service pair needs an explicit Grant. Without one, MAST refuses all calls.
+        </EmptyState>
+      )}
+
+      {data.data && data.data.grants.length > 0 && (
+        <Card>
+          <CardHeader><CardTitle>All Grants</CardTitle></CardHeader>
+          <CardContent>
+            <ul className="divide-y divide-border rounded-md border border-border text-sm">
+              {data.data.grants.map((g) => (
+                <li key={g.id}>
+                  <button
+                    type="button"
+                    className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left hover:bg-surface-2"
+                    onClick={() => { setAgentId(g.agent_id); setServiceId(g.service_id); setSaved(false); }}
+                  >
+                    <code className="font-mono text-xs">{g.agent_slug}</code>
+                    <span className="text-muted">→</span>
+                    <code className="font-mono text-xs">{g.vault_slug}/{g.service_slug}</code>
+                    <span className="ml-auto flex gap-1">
+                      {g.revoked_at ? <Badge tone="deny">revoked</Badge> : <Badge>{g.rules.length} rules</Badge>}
+                      <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      )}
+    </div>
+  );
+}

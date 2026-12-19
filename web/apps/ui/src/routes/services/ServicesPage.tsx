@@ -1,0 +1,214 @@
+import { useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { ChevronDown, ChevronLeft, ChevronRight, KeyRound, Link2, Plug, Plus, RefreshCw, Server, Wrench } from "lucide-react";
+import { PageHeader, EmptyState } from "@/components/PageHeader";
+import { LockBadge, LockPolicyBadge } from "@/components/badges";
+import { CopyButton } from "@/components/CopyButton";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardFooter } from "@/components/ui/card";
+import { Alert } from "@/components/ui/alert";
+import { useApi } from "@/app/ApiContext";
+import { useResource } from "@/lib/hooks";
+import { errorMessage } from "@/lib/api";
+import { relativeTime } from "@/lib/format";
+import type { AuthMode, ServiceDto } from "@/lib/types";
+import { AddServiceDialog } from "./AddService";
+import { ConnectOAuthDialog } from "./ConnectOAuth";
+
+export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
+  oauth21: "OAuth 2.1",
+  static_bearer: "Static Bearer",
+  static_header: "Static header",
+  http_basic: "HTTP Basic",
+  ssh_ca: "SSH CA",
+  none: "No auth",
+};
+
+export function mcpEndpointUrl(path: string): string {
+  return typeof window === "undefined" ? path : `${window.location.origin}${path}`;
+}
+
+export function ServicesPage() {
+  const { slug = "" } = useParams();
+  const api = useApi();
+  const [params, setParams] = useSearchParams();
+  const data = useResource(async () => {
+    const { vaults } = await api.listVaults();
+    const vault = vaults.find((v) => v.slug === slug);
+    if (!vault) return { vault: null, services: [] as ServiceDto[] };
+    const { services } = await api.listServices(vault.id);
+    return { vault, services };
+  }, [slug]);
+  const [adding, setAdding] = useState(false);
+  const [connecting, setConnecting] = useState<ServiceDto | null>(null);
+
+  const oauthConnected = params.get("oauth") === "connected" ? params.get("service") : null;
+  const vault = data.data?.vault;
+  const services = data.data?.services ?? [];
+
+  const replace = (s: ServiceDto) =>
+    data.setData((d) => (d ? { ...d, services: d.services.map((x) => (x.id === s.id ? s : x)) } : d));
+
+  return (
+    <>
+      <Link to="/vaults" className="mb-3 inline-flex items-center gap-1 text-xs text-muted hover:text-fg">
+        <ChevronLeft className="h-3 w-3" /> Vaults
+      </Link>
+      <PageHeader
+        title={
+          <span className="flex flex-wrap items-center gap-2">
+            {vault?.display_name ?? slug} <span className="text-muted">/ Services</span>
+          </span>
+        }
+        description={
+          vault ? (
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <LockBadge unlocked={vault.unlocked} /> <LockPolicyBadge policy={vault.lock_policy} />
+            </span>
+          ) : undefined
+        }
+        actions={
+          vault && (
+            <Button variant="primary" onClick={() => setAdding(true)}>
+              <Plus className="h-4 w-4" /> Add Service
+            </Button>
+          )
+        }
+      />
+      {oauthConnected && (
+        <Alert tone="success" title="OAuth 2.1 connected" className="mb-4">
+          Credential for <code className="font-mono">{oauthConnected}</code> stored encrypted.{" "}
+          <button className="underline" onClick={() => setParams({}, { replace: true })}>
+            Dismiss
+          </button>
+        </Alert>
+      )}
+      {data.error && <Alert tone="danger" className="mb-4">{data.error}</Alert>}
+      {data.loading && !data.data ? (
+        <p className="text-sm text-muted">Loading Services…</p>
+      ) : !vault ? (
+        <EmptyState icon={<Server className="h-8 w-8" />} title="Vault not found">
+          No Vault with slug <code className="font-mono">{slug}</code>.
+        </EmptyState>
+      ) : services.length === 0 ? (
+        <EmptyState icon={<Plug className="h-8 w-8" />} title="No Services yet">
+          Add a remote MCP server to expose it to Agents through MAST’s policy-enforced gateway.
+        </EmptyState>
+      ) : (
+        <ul className="flex flex-col gap-3">
+          {services.map((s) => (
+            <li key={s.id}>
+              <ServiceCard service={s} onChange={replace} onConnect={() => setConnecting(s)} />
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {vault && (
+        <AddServiceDialog
+          open={adding}
+          vault={vault}
+          onClose={() => setAdding(false)}
+          onCreated={(s) => data.setData((d) => (d ? { ...d, services: [...d.services, s] } : d))}
+        />
+      )}
+      <ConnectOAuthDialog service={connecting} onClose={() => setConnecting(null)} onConnected={replace} />
+    </>
+  );
+}
+
+function CredentialStatus({ s }: { s: ServiceDto }) {
+  if (s.auth_mode === "none") return <Badge>No credential needed</Badge>;
+  if (!s.has_credential) return <Badge tone="deny">No credential</Badge>;
+  if (s.credential_expires_at && s.credential_expires_at < Date.now()) return <Badge tone="ask">Credential expired</Badge>;
+  return (
+    <Badge tone="allow" title={s.credential_expires_at ? `Expires ${relativeTime(s.credential_expires_at)}` : undefined}>
+      <KeyRound className="h-3 w-3" /> Credential stored
+    </Badge>
+  );
+}
+
+function ServiceCard({ service: s, onChange, onConnect }: { service: ServiceDto; onChange: (s: ServiceDto) => void; onConnect: () => void }) {
+  const api = useApi();
+  const [open, setOpen] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const url = mcpEndpointUrl(s.mcp_endpoint_path);
+
+  const sync = async () => {
+    setSyncing(true);
+    setError(null);
+    try {
+      const r = await api.syncTools(s.id);
+      onChange({ ...r.service, discovered_tools: r.tools });
+      setOpen(true);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  return (
+    <Card aria-label={`Service ${s.display_name}`}>
+      <CardContent className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="flex items-center gap-2 font-semibold tracking-tight">
+              {s.display_name}
+              {!s.enabled && <Badge>disabled</Badge>}
+            </h3>
+            <p className="truncate font-mono text-xs text-muted">{s.upstream_url ?? s.slug}</p>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <Badge tone="accent">{AUTH_MODE_LABEL[s.auth_mode]}</Badge>
+            {s.mcp_transport && <Badge>{s.mcp_transport}</Badge>}
+            <CredentialStatus s={s} />
+          </div>
+        </div>
+        <div className="flex items-center gap-2 rounded-md border border-border bg-bg px-3 py-2">
+          <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+          <code className="min-w-0 flex-1 truncate font-mono text-xs" title={url}>
+            {s.mcp_endpoint_path}
+          </code>
+          <CopyButton value={url} label="Copy URL" />
+        </div>
+        {error && <Alert tone="danger">{error}</Alert>}
+        {open && (
+          <div className="rounded-md border border-border">
+            {s.discovered_tools.length === 0 ? (
+              <p className="p-3 text-sm text-muted">No tools discovered yet.</p>
+            ) : (
+              <ul className="divide-y divide-border">
+                {s.discovered_tools.map((t) => (
+                  <li key={t.name} className="flex flex-col gap-0.5 px-3 py-2">
+                    <code className="font-mono text-xs text-fg">{t.name}</code>
+                    {t.description && <span className="text-xs text-muted">{t.description}</span>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </CardContent>
+      <CardFooter>
+        <Button size="sm" variant="ghost" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          <Wrench className="h-3.5 w-3.5" /> {s.discovered_tools.length} tools
+        </Button>
+        <span className="text-[11px] text-muted">synced {relativeTime(s.tools_synced_at)}</span>
+        <div className="ml-auto flex gap-2">
+          {s.auth_mode === "oauth21" && (
+            <Button size="sm" variant={s.has_credential ? "secondary" : "primary"} onClick={onConnect}>
+              <Plug className="h-3.5 w-3.5" /> {s.has_credential ? "Reconnect" : "Connect OAuth 2.1"}
+            </Button>
+          )}
+          <Button size="sm" onClick={sync} loading={syncing}>
+            <RefreshCw className="h-3.5 w-3.5" /> Sync Tools
+          </Button>
+        </div>
+      </CardFooter>
+    </Card>
+  );
+}
