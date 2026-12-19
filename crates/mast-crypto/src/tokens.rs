@@ -1,0 +1,71 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use mast_core::SecretString;
+use rand::{Rng, RngCore, distributions::Alphanumeric, rngs::OsRng};
+use sha2::{Digest, Sha512};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+const LABEL: &str = "mast_ag_";
+const PREFIX_LEN: usize = 12;
+const TOKEN_BYTES: usize = 32;
+const ENCODED_LEN: usize = 43;
+
+#[derive(Debug)]
+pub struct GeneratedToken {
+    pub plaintext: SecretString,
+    pub prefix: String,
+    pub hash: Vec<u8>,
+}
+
+pub fn generate_agent_token() -> GeneratedToken {
+    let prefix: String = OsRng
+        .sample_iter(Alphanumeric)
+        .take(PREFIX_LEN)
+        .map(char::from)
+        .collect();
+    let mut token = String::with_capacity(LABEL.len() + PREFIX_LEN + 1 + ENCODED_LEN);
+    token.push_str(LABEL);
+    token.push_str(&prefix);
+    token.push('_');
+    append_token_secret(&mut token);
+    let hash = Sha512::digest(&token).to_vec();
+    GeneratedToken {
+        plaintext: SecretString::new(token),
+        prefix,
+        hash,
+    }
+}
+
+pub fn parse_agent_token_prefix(token: &str) -> Option<String> {
+    agent_token_prefix(token).map(str::to_owned)
+}
+
+pub fn verify_agent_token(token: &str, expected_hash: &[u8]) -> bool {
+    agent_token_prefix(token).is_some()
+        && bool::from(Sha512::digest(token).as_slice().ct_eq(expected_hash))
+}
+
+pub fn generate_session_token() -> (SecretString, Vec<u8>) {
+    let mut token = String::with_capacity(ENCODED_LEN);
+    append_token_secret(&mut token);
+    let hash = Sha512::digest(&token).to_vec();
+    (SecretString::new(token), hash)
+}
+
+fn append_token_secret(token: &mut String) {
+    let mut secret = Zeroizing::new([0; TOKEN_BYTES]);
+    OsRng.fill_bytes(&mut *secret);
+    URL_SAFE_NO_PAD.encode_string(secret.as_slice(), token);
+}
+
+fn agent_token_prefix(token: &str) -> Option<&str> {
+    let (prefix, secret) = token.strip_prefix(LABEL)?.split_once('_')?;
+    if prefix.len() != PREFIX_LEN
+        || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || secret.len() != ENCODED_LEN
+    {
+        return None;
+    }
+    let mut decoded = Zeroizing::new([0; TOKEN_BYTES]);
+    (URL_SAFE_NO_PAD.decode_slice(secret, &mut *decoded).ok()? == TOKEN_BYTES).then_some(prefix)
+}
