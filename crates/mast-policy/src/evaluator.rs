@@ -1,0 +1,188 @@
+use std::collections::BTreeMap;
+
+use mast_core::{
+    EphemeralLease, Grant, LeaseId, PolicyEffect, PolicyRule, PolicyRuleId, UnknownToolAction,
+    compute_call_hash,
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Allow {
+        reason: String,
+        matched_rule_id: Option<PolicyRuleId>,
+        lease_id: Option<LeaseId>,
+    },
+    Ask {
+        reason: String,
+        matched_rule_id: Option<PolicyRuleId>,
+    },
+    Deny {
+        reason: String,
+        matched_rule_id: Option<PolicyRuleId>,
+    },
+}
+
+pub struct PolicyInput<'a> {
+    pub grant: Option<&'a Grant>,
+    pub rules: &'a [PolicyRule],
+    pub active_lease: Option<&'a EphemeralLease>,
+    pub capability: &'a str,
+    pub args: &'a Value,
+    pub now_ms: i64,
+}
+
+/// Evaluates a call. The caller must atomically consume any use-limited Lease before execution.
+pub fn evaluate_policy(input: PolicyInput<'_>) -> PolicyDecision {
+    evaluate(input, false)
+}
+
+pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecision {
+    let Some(grant) = input.grant.filter(|grant| {
+        grant.revoked_at.is_none() && grant.expires_at.is_none_or(|expiry| expiry > input.now_ms)
+    }) else {
+        return PolicyDecision::Deny {
+            reason: "No active Grant".into(),
+            matched_rule_id: None,
+        };
+    };
+
+    if let Some(lease) = input.active_lease.filter(|lease| {
+        lease.grant_id == grant.id
+            && lease.capability == input.capability
+            && lease.revoked_at.is_none()
+            && lease.expires_at > input.now_ms
+            && lease.remaining_uses.is_none_or(|uses| uses > 0)
+            && lease.call_hash.as_ref().is_none_or(|hash| {
+                *hash
+                    == compute_call_hash(
+                        grant.agent_id.as_str(),
+                        grant.service_id.as_str(),
+                        input.capability,
+                        input.args,
+                    )
+            })
+    }) {
+        return PolicyDecision::Allow {
+            reason: "Active Lease".into(),
+            matched_rule_id: None,
+            lease_id: Some(lease.id.clone()),
+        };
+    }
+
+    let matched = input
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.grant_id == grant.id && capability_matches(&rule.capability, input.capability)
+        })
+        .filter(|rule| match Constraints::parse(&rule.constraints_json) {
+            // A malformed Deny still blocks its capability.
+            Err(_) => rule.effect == PolicyEffect::Deny,
+            Ok(constraints) if for_listing => {
+                rule.effect != PolicyEffect::Deny || constraints.is_empty()
+            }
+            Ok(constraints) => constraints.matches(input.args),
+        })
+        .min_by_key(|rule| {
+            let precedence = match rule.effect {
+                PolicyEffect::Deny => 0,
+                PolicyEffect::Allow => 1,
+                PolicyEffect::Ask => 2,
+            };
+            (precedence, rule.priority, &rule.id)
+        });
+
+    match matched {
+        Some(rule) => {
+            let matched_rule_id = Some(rule.id.clone());
+            match rule.effect {
+                PolicyEffect::Deny => PolicyDecision::Deny {
+                    reason: "Matched Deny Policy Rule".into(),
+                    matched_rule_id,
+                },
+                PolicyEffect::Allow => PolicyDecision::Allow {
+                    reason: "Matched Allow Policy Rule".into(),
+                    matched_rule_id,
+                    lease_id: None,
+                },
+                PolicyEffect::Ask => PolicyDecision::Ask {
+                    reason: "Matched Ask Policy Rule".into(),
+                    matched_rule_id,
+                },
+            }
+        }
+        None => match grant.unknown_tool_action {
+            UnknownToolAction::Deny => PolicyDecision::Deny {
+                reason: "Unknown capability denied by Grant".into(),
+                matched_rule_id: None,
+            },
+            UnknownToolAction::Ask => PolicyDecision::Ask {
+                reason: "Unknown capability requires approval".into(),
+                matched_rule_id: None,
+            },
+        },
+    }
+}
+
+pub fn capability_matches(pattern: &str, capability: &str) -> bool {
+    pattern == capability || glob_match::glob_match(pattern, capability)
+}
+
+pub fn constraints_match(constraints_json: &str, args: &Value) -> bool {
+    Constraints::parse(constraints_json).is_ok_and(|constraints| constraints.matches(args))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Constraints {
+    arg_equals: BTreeMap<String, Value>,
+    arg_prefix: BTreeMap<String, String>,
+    arg_allowed_values: BTreeMap<String, Vec<Value>>,
+    forbidden_keys: Vec<String>,
+}
+
+impl Constraints {
+    fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        // Struct deserialization also accepts positional arrays, so require an object.
+        if !json.trim_start().starts_with('{') {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "expected constraint object",
+            ));
+        }
+        serde_json::from_str(json)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.arg_equals.is_empty()
+            && self.arg_prefix.is_empty()
+            && self.arg_allowed_values.is_empty()
+            && self.forbidden_keys.is_empty()
+    }
+
+    fn matches(&self, args: &Value) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let Some(args) = args.as_object() else {
+            return false;
+        };
+        self.arg_equals
+            .iter()
+            .all(|(key, expected)| args.get(key) == Some(expected))
+            && self.arg_prefix.iter().all(|(key, prefix)| {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value.starts_with(prefix))
+            })
+            && self
+                .arg_allowed_values
+                .iter()
+                .all(|(key, allowed)| args.get(key).is_some_and(|value| allowed.contains(value)))
+            && self
+                .forbidden_keys
+                .iter()
+                .all(|key| !args.contains_key(key))
+    }
+}

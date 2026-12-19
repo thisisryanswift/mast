@@ -1,0 +1,418 @@
+use super::*;
+use mast_core::{
+    AuditRedactionMode, DiscoveredTool, EphemeralLease, Grant, PolicyEffect, PolicyRule,
+    UnknownToolAction,
+};
+use serde_json::{Value, json};
+
+const NOW: i64 = 100;
+
+fn grant() -> Grant {
+    Grant {
+        id: "grant".into(),
+        agent_id: "agent".into(),
+        service_id: "service".into(),
+        granted_by_user_id: "user".into(),
+        unknown_tool_action: UnknownToolAction::Deny,
+        max_pending_approvals: 3,
+        deny_cooldown_seconds: 300,
+        expires_at: None,
+        revoked_at: None,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+fn rule(id: &str, effect: PolicyEffect) -> PolicyRule {
+    PolicyRule {
+        id: id.into(),
+        grant_id: "grant".into(),
+        capability: id.into(),
+        effect,
+        constraints_json: "{}".into(),
+        priority: 100,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+fn decide(
+    grant: Option<&Grant>,
+    rules: &[PolicyRule],
+    lease: Option<&EphemeralLease>,
+    args: &Value,
+) -> PolicyDecision {
+    evaluate_policy(PolicyInput {
+        grant,
+        rules,
+        active_lease: lease,
+        capability: "list_read",
+        args,
+        now_ms: NOW,
+    })
+}
+
+#[test]
+fn rule_effect_precedence_is_independent_of_order() {
+    use PolicyEffect::*;
+    let allow = PolicyRule {
+        capability: "*".into(),
+        ..rule("allow", Allow)
+    };
+    let ask = PolicyRule {
+        capability: "list_*".into(),
+        ..rule("ask", Ask)
+    };
+    let deny = PolicyRule {
+        capability: "*_read".into(),
+        ..rule("deny", Deny)
+    };
+    let grant = grant();
+    for rules in [
+        vec![allow.clone(), ask.clone(), deny.clone()],
+        vec![deny.clone(), ask.clone(), allow.clone()],
+        vec![allow.clone(), deny.clone()],
+        vec![ask.clone(), deny],
+    ] {
+        assert!(
+            matches!(decide(Some(&grant), &rules, None, &json!({})), PolicyDecision::Deny { matched_rule_id: Some(id), .. } if id.as_str() == "deny")
+        );
+    }
+    for rules in [vec![allow.clone(), ask.clone()], vec![ask.clone(), allow]] {
+        assert!(
+            matches!(decide(Some(&grant), &rules, None, &json!({})), PolicyDecision::Allow { matched_rule_id: Some(id), lease_id: None, .. } if id.as_str() == "allow")
+        );
+    }
+    assert!(
+        matches!(decide(Some(&grant), &[ask], None, &json!({})), PolicyDecision::Ask { matched_rule_id: Some(id), .. } if id.as_str() == "ask")
+    );
+}
+
+#[test]
+fn inactive_grants_deny_and_unknown_tools_follow_the_grant() {
+    let mut grant = grant();
+    let allow = rule("list_read", PolicyEffect::Allow);
+    let args = json!({});
+    assert!(matches!(
+        decide(Some(&grant), &[], None, &args),
+        PolicyDecision::Deny {
+            matched_rule_id: None,
+            ..
+        }
+    ));
+    grant.unknown_tool_action = UnknownToolAction::Ask;
+    assert!(matches!(
+        decide(Some(&grant), &[], None, &args),
+        PolicyDecision::Ask {
+            matched_rule_id: None,
+            ..
+        }
+    ));
+    let expired = Grant {
+        expires_at: Some(NOW),
+        ..grant.clone()
+    };
+    let revoked = Grant {
+        revoked_at: Some(1),
+        ..grant.clone()
+    };
+    for inactive in [None, Some(&expired), Some(&revoked)] {
+        assert!(matches!(
+            decide(inactive, std::slice::from_ref(&allow), None, &args),
+            PolicyDecision::Deny {
+                matched_rule_id: None,
+                ..
+            }
+        ));
+    }
+    let foreign = PolicyRule {
+        grant_id: "other".into(),
+        ..allow
+    };
+    assert!(matches!(
+        decide(Some(&grant), &[foreign], None, &args),
+        PolicyDecision::Ask {
+            matched_rule_id: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn rules_of_equal_effect_use_priority_then_id_and_malformed_denies_block() {
+    let grant = grant();
+    let args = json!({});
+    let preferred = PolicyRule {
+        capability: "*".into(),
+        priority: 1,
+        ..rule("preferred", PolicyEffect::Allow)
+    };
+    let tied = PolicyRule {
+        id: "tied".into(),
+        ..preferred.clone()
+    };
+    let lower_priority = PolicyRule {
+        id: "first".into(),
+        priority: 2,
+        ..preferred.clone()
+    };
+    let rules = [lower_priority, tied, preferred];
+    assert!(matches!(
+        decide(Some(&grant), &rules, None, &args),
+        PolicyDecision::Allow { matched_rule_id: Some(id), .. } if id.as_str() == "preferred"
+    ));
+
+    let deny = PolicyRule {
+        constraints_json: "{".into(),
+        ..rule("list_read", PolicyEffect::Deny)
+    };
+    let rules = [deny, rules[2].clone()];
+    assert!(matches!(
+        decide(Some(&grant), &rules, None, &args),
+        PolicyDecision::Deny { matched_rule_id: Some(id), .. } if id.as_str() == "list_read"
+    ));
+}
+
+#[test]
+fn only_active_matching_leases_override_policy() {
+    let grant = grant();
+    let deny = [rule("list_read", PolicyEffect::Deny)];
+    let args = json!({"page": 1});
+    let lease = EphemeralLease {
+        id: "lease".into(),
+        approval_request_id: "request".into(),
+        grant_id: grant.id.clone(),
+        capability: "list_read".into(),
+        call_hash: None,
+        remaining_uses: None,
+        expires_at: NOW + 1,
+        revoked_at: None,
+        created_at: 0,
+    };
+    let exact = EphemeralLease {
+        remaining_uses: Some(1),
+        call_hash: Some(compute_call_hash("agent", "service", "list_read", &args)),
+        ..lease.clone()
+    };
+    for active in [&lease, &exact] {
+        assert!(
+            matches!(decide(Some(&grant), &deny, Some(active), &args), PolicyDecision::Allow { matched_rule_id: None, lease_id: Some(id), .. } if id.as_str() == "lease")
+        );
+        assert!(matches!(
+            decide(None, &deny, Some(active), &args),
+            PolicyDecision::Deny {
+                matched_rule_id: None,
+                ..
+            }
+        ));
+    }
+    for inactive in [
+        EphemeralLease {
+            expires_at: NOW,
+            ..lease.clone()
+        },
+        EphemeralLease {
+            remaining_uses: Some(0),
+            ..lease.clone()
+        },
+        EphemeralLease {
+            revoked_at: Some(1),
+            ..lease.clone()
+        },
+        EphemeralLease {
+            capability: "different".into(),
+            ..lease.clone()
+        },
+        EphemeralLease {
+            grant_id: "other".into(),
+            ..lease
+        },
+    ] {
+        assert!(matches!(
+            decide(Some(&grant), &deny, Some(&inactive), &args),
+            PolicyDecision::Deny {
+                matched_rule_id: Some(_),
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        decide(Some(&grant), &deny, Some(&exact), &json!({"page": 2})),
+        PolicyDecision::Deny {
+            matched_rule_id: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn argument_constraints_are_conjunctive_and_reject_invalid_shapes() {
+    let policies = r#"{"arg_equals":{"published":true},"arg_prefix":{"path":"/docs/"},"arg_allowed_values":{"page":[1,2,null]},"forbidden_keys":["override"]}"#;
+    assert!(constraints_match("{}", &Value::Null));
+    assert!(constraints_match(
+        policies,
+        &json!({"published":true,"path":"/docs/start","page":null})
+    ));
+    for args in [
+        json!({"published":false,"path":"/docs/start","page":1}),
+        json!({"published":true,"path":"/other","page":1}),
+        json!({"published":true,"path":"/docs/start","page":3}),
+        json!({"published":true,"path":"/docs/start"}),
+        json!({"published":true,"path":"/docs/start","page":1,"override":null}),
+        json!(["/docs/start"]),
+    ] {
+        assert!(!constraints_match(policies, &args));
+    }
+    let args = json!({});
+    for invalid in [
+        "{",
+        "null",
+        "[]",
+        r#"{"unknown":{}}"#,
+        r#"{"arg_prefix":{"path":1}}"#,
+        r#"{"arg_equals":null}"#,
+        r#"{"arg_allowed_values":{"page":1}}"#,
+        r#"{"forbidden_keys":[false]}"#,
+    ] {
+        assert!(!constraints_match(invalid, &args));
+        let allow = PolicyRule {
+            constraints_json: invalid.into(),
+            ..rule("list_read", PolicyEffect::Allow)
+        };
+        assert!(matches!(
+            decide(Some(&grant()), &[allow], None, &args),
+            PolicyDecision::Deny {
+                matched_rule_id: None,
+                ..
+            }
+        ));
+    }
+    assert!(capability_matches("list_read", "list_read"));
+    assert!(!capability_matches("list_*", "delete_read"));
+}
+
+#[test]
+fn tools_list_preserves_visible_tools_and_applies_unconditional_denies() {
+    use PolicyEffect::*;
+    let annotation = "[Requires human approval via MAST]";
+    let tools: Vec<_> = [
+        "allow",
+        "ask",
+        "annotated",
+        "unspecified_description",
+        "deny",
+        "unknown",
+        "malformed",
+    ]
+    .into_iter()
+    .map(|name| DiscoveredTool {
+        name: name.into(),
+        description: match name {
+            "annotated" => Some(format!("example {annotation}")),
+            "unspecified_description" => None,
+            _ => Some("example".into()),
+        },
+        input_schema: Some(json!({"type":"object"})),
+    })
+    .collect();
+    let rules = [
+        PolicyRule {
+            constraints_json: r#"{"arg_equals":{"page":1}}"#.into(),
+            ..rule("allow", Allow)
+        },
+        PolicyRule {
+            constraints_json: r#"{"forbidden_keys":["page"]}"#.into(),
+            ..rule("allow", Deny)
+        },
+        PolicyRule {
+            constraints_json: r#"{"arg_prefix":{"path":"/docs"}}"#.into(),
+            ..rule("ask", Ask)
+        },
+        rule("annotated", Ask),
+        rule("unspecified_description", Ask),
+        rule("deny", Allow),
+        rule("deny", Deny),
+        PolicyRule {
+            constraints_json: "{".into(),
+            ..rule("malformed", Allow)
+        },
+    ];
+    let grant = grant();
+    let visible = filter_tools_for_grant(&tools, Some(&grant), &rules, NOW);
+    assert_eq!(visible.len(), 4);
+    assert_eq!(visible[0], tools[0]);
+    assert_eq!(
+        visible[1].description,
+        Some(format!("example {annotation}"))
+    );
+    assert_eq!(visible[2], tools[2]);
+    assert_eq!(visible[3].description.as_deref(), Some(annotation));
+    assert!(filter_tools_for_grant(&tools, None, &rules, NOW).is_empty());
+    let expired = Grant {
+        expires_at: Some(NOW),
+        ..grant
+    };
+    assert!(filter_tools_for_grant(&tools, Some(&expired), &rules, NOW).is_empty());
+}
+
+#[test]
+fn keys_only_preserves_container_shapes() {
+    assert_eq!(
+        scrub_arguments(
+            &json!({"query":"hello","password":{"parts":[1,true,null]}}),
+            AuditRedactionMode::KeysOnly
+        ),
+        json!({"query":"[REDACTED]","password":{"parts":["[REDACTED]","[REDACTED]","[REDACTED]"]}})
+    );
+}
+
+#[test]
+fn truncated_scrubbed_removes_secret_shapes_before_truncating() {
+    let long = "é".repeat(161);
+    let secrets = [
+        "Bearer fake-token",
+        "mast_ag_example",
+        "xoxp-example",
+        "xoxb-example",
+        "-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "eyJhbGciOiJIUzI1NiJ9.e30.example",
+        "sk-example",
+        "ghp_example",
+        "gho_example",
+        "AKIA0123456789ABCDEF",
+    ];
+    let args = json!({
+        "query":"find docs",
+        "nested":{"PASSWORD":"fake-password","client-secret":{"value":"hidden"}},
+        "values":secrets,
+        "long":long,
+        "late_secret":format!("{long} Bearer fake-token"),
+        "count":2,
+    });
+    assert_eq!(
+        scrub_arguments(&args, AuditRedactionMode::TruncatedScrubbed),
+        json!({
+            "query":"find docs",
+            "nested":{"PASSWORD":"[REDACTED]","client-secret":"[REDACTED]"},
+            "values":vec!["[REDACTED]";secrets.len()],
+            "long":format!("{}…[truncated]", "é".repeat(160)),
+            "late_secret":"[REDACTED]",
+            "count":2,
+        })
+    );
+}
+
+#[test]
+fn reexported_call_hash_binds_arguments_independent_of_key_order() {
+    let hash = |args: &str| {
+        compute_call_hash(
+            "agent",
+            "service",
+            "list_read",
+            &serde_json::from_str(args).unwrap(),
+        )
+    };
+    assert_eq!(hash(r#"{"b":2,"a":1}"#), hash(r#"{"a":1,"b":2}"#));
+    assert_ne!(hash(r#"{"a":1,"b":2}"#), hash(r#"{"a":1,"b":3}"#));
+}
