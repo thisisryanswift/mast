@@ -10,4 +10,8 @@ A self-hosted **1Password / Bitwarden for AI agents** and central **MCP OAuth 2.
 - **Just-in-time (JIT) one-off human approvals:** Unsupported or high-privilege requests pause in a structured pending-approval state so an owner can approve a single scoped action (or short-TTL lease) from their phone/desktop without ever handing over the underlying credential.
 - **Multi-user & delegated sharing (long term):** Principals (`users` + `agents`), ownership, and cross-user one-off requests (e.g., *"Alice's agent wants to search Ryan's email for X — Approve once"*), backed by a tamper-resistant allow + refusal audit log.
 
-See [`docs/seed-brief.md`](docs/seed-brief.md) for the initial architecture context and `/grill-me` design questions.
+## Documentation
+- **[`GLOSSARY.md`](GLOSSARY.md)** — Canonical domain vocabulary.
+- **[`docs/architecture.md`](docs/architecture.md)** — Locked-in architecture specification, post-quantum cryptographic posture, SQLite schema blueprint, MCP/JIT protocols, and Slice 1–4 cutline.
+- **[`docs/adr/`](docs/adr/)** — Architecture Decision Records (`0001`–`0005`).
+- **[`docs/seed-brief.md`](docs/seed-brief.md)** — Original pre-design brief and `/grill-me` input.
