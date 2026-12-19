@@ -1,0 +1,1010 @@
+mod common;
+
+use common::*;
+use mast_core::*;
+use mast_store::*;
+
+#[tokio::test]
+async fn users_round_trip() {
+    let s = store().await;
+    assert_eq!(s.count_users().await.unwrap(), 0);
+    let mut alice = user("alice");
+    alice.role = UserRole::Admin;
+    alice.email = Some("alice@example.com".to_string());
+    s.create_user(&alice).await.unwrap();
+    s.create_user(&user("bob")).await.unwrap();
+
+    assert_eq!(s.count_users().await.unwrap(), 2);
+    let got = s.get_user_by_id(&alice.id).await.unwrap().unwrap();
+    assert_eq!(got.username, "alice");
+    assert_eq!(got.role, UserRole::Admin);
+    assert_eq!(got.email.as_deref(), Some("alice@example.com"));
+    assert_eq!(
+        s.get_user_by_username("bob")
+            .await
+            .unwrap()
+            .unwrap()
+            .username,
+        "bob"
+    );
+    assert!(s.get_user_by_username("carol").await.unwrap().is_none());
+    let names: Vec<_> = s
+        .list_users()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.username)
+        .collect();
+    assert_eq!(names, ["alice", "bob"]);
+}
+
+#[tokio::test]
+async fn passkeys_round_trip_and_delete_is_owner_scoped() {
+    let s = store().await;
+    let alice = user("alice");
+    let bob = user("bob");
+    s.create_user(&alice).await.unwrap();
+    s.create_user(&bob).await.unwrap();
+    let pk = UserPasskey {
+        id: PasskeyId::new(),
+        user_id: alice.id.clone(),
+        label: "laptop".to_string(),
+        credential_id: vec![1, 2, 3, 4],
+        cose_alg: -7,
+        passkey_json: r#"{"counter":0}"#.to_string(),
+        last_used_at: None,
+        created_at: T0,
+    };
+    s.create_passkey(&pk).await.unwrap();
+    assert!(matches!(
+        s.create_passkey(&UserPasskey {
+            id: PasskeyId::new(),
+            ..pk.clone()
+        })
+        .await,
+        Err(MastError::Conflict(_))
+    ));
+
+    let got = s
+        .get_passkey_by_credential_id(&[1, 2, 3, 4])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, pk.id);
+    assert_eq!(got.cose_alg, -7);
+
+    s.update_passkey_usage(&pk.id, r#"{"counter":5}"#, T0 + 1)
+        .await
+        .unwrap();
+    let list = s.list_passkeys_for_user(&alice.id).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].passkey_json, r#"{"counter":5}"#);
+    assert_eq!(list[0].last_used_at, Some(T0 + 1));
+    assert!(matches!(
+        s.update_passkey_usage(&PasskeyId::new(), "{}", T0).await,
+        Err(MastError::NotFound(_))
+    ));
+
+    assert!(!s.delete_passkey(&bob.id, &pk.id).await.unwrap());
+    assert!(s.delete_passkey(&alice.id, &pk.id).await.unwrap());
+    assert!(
+        s.list_passkeys_for_user(&alice.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sessions_round_trip_and_expire() {
+    let s = store().await;
+    let alice = user("alice");
+    s.create_user(&alice).await.unwrap();
+    let live = UserSession {
+        id: SessionId::new(),
+        user_id: alice.id.clone(),
+        token_hash: vec![7; 64],
+        step_up_at: None,
+        expires_at: T0 + 1000,
+        created_at: T0,
+    };
+    let stale = UserSession {
+        id: SessionId::new(),
+        token_hash: vec![8; 64],
+        expires_at: T0 - 1,
+        ..live.clone()
+    };
+    s.create_session(&live).await.unwrap();
+    s.create_session(&stale).await.unwrap();
+
+    assert!(s.get_session_by_hash(&[8; 64], T0).await.unwrap().is_none());
+    s.update_session_step_up(&live.id, T0 + 5).await.unwrap();
+    let got = s.get_session_by_hash(&[7; 64], T0).await.unwrap().unwrap();
+    assert_eq!(got.step_up_at, Some(T0 + 5));
+    assert!(
+        s.get_session_by_hash(&[7; 64], T0 + 1000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    assert_eq!(s.delete_expired_sessions(T0).await.unwrap(), 1);
+    assert!(s.delete_session_by_hash(&[7; 64]).await.unwrap());
+    assert!(!s.delete_session_by_hash(&[7; 64]).await.unwrap());
+}
+
+#[tokio::test]
+async fn vaults_and_wrappers_round_trip() {
+    let s = store().await;
+    let alice = user("alice");
+    s.create_user(&alice).await.unwrap();
+    let mut v = vault(&alice.id, "personal");
+    s.create_vault(&v).await.unwrap();
+    let mut locked = vault(&alice.id, "high");
+    locked.lock_policy = VaultLockPolicy::RamLocked;
+    locked.auto_lock_seconds = Some(900);
+    s.create_vault(&locked).await.unwrap();
+    assert!(matches!(
+        s.create_vault(&vault(&alice.id, "personal")).await,
+        Err(MastError::Conflict(_))
+    ));
+
+    assert_eq!(
+        s.get_vault_by_owner_slug(&alice.id, "high")
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_lock_seconds,
+        Some(900)
+    );
+    let auto: Vec<_> = s
+        .list_all_auto_unlock_vaults()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.id)
+        .collect();
+    assert_eq!(auto, [v.id.clone()]);
+    assert_eq!(s.list_vaults_for_user(&alice.id).await.unwrap().len(), 2);
+
+    v.display_name = "Personal".to_string();
+    v.kek_version = 2;
+    v.updated_at = T0 + 1;
+    s.update_vault(&v).await.unwrap();
+    let got = s.get_vault_by_id(&v.id).await.unwrap().unwrap();
+    assert_eq!(got.display_name, "Personal");
+    assert_eq!(got.kek_version, 2);
+    assert!(matches!(
+        s.update_vault(&vault(&alice.id, "ghost")).await,
+        Err(MastError::NotFound(_))
+    ));
+
+    for (kind, suite, kek) in [
+        (
+            WrapperKind::HostSealed,
+            CryptoSuiteId::HostSealedXChaCha20Poly1305V1,
+            1,
+        ),
+        (
+            WrapperKind::PqRecovery,
+            CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
+            2,
+        ),
+    ] {
+        s.add_vault_key_wrapper(&VaultKeyWrapper {
+            id: VaultKeyWrapperId::new(),
+            vault_id: v.id.clone(),
+            wrapper_kind: kind,
+            suite_id: suite,
+            kek_version: kek,
+            kdf_params_json: None,
+            wrapped_vk: vec![9; 72],
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    }
+    let wrappers = s.list_vault_key_wrappers(&v.id).await.unwrap();
+    assert_eq!(wrappers.len(), 2);
+    assert_eq!(wrappers[0].wrapper_kind, WrapperKind::PqRecovery);
+    assert_eq!(
+        wrappers[0].suite_id,
+        CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1
+    );
+
+    assert!(s.delete_vault(&locked.id).await.unwrap());
+    assert!(s.get_vault_by_id(&locked.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn find_unique_vault_by_slug_fails_closed_when_ambiguous() {
+    let s = store().await;
+    let alice = user("alice");
+    let bob = user("bob");
+    s.create_user(&alice).await.unwrap();
+    s.create_user(&bob).await.unwrap();
+    let av = vault(&alice.id, "work");
+    s.create_vault(&av).await.unwrap();
+
+    assert!(s.find_unique_vault_by_slug("nope").await.unwrap().is_none());
+    assert_eq!(
+        s.find_unique_vault_by_slug("work")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        av.id
+    );
+
+    s.create_vault(&vault(&bob.id, "work")).await.unwrap();
+    let err = s.find_unique_vault_by_slug("work").await.unwrap_err();
+    assert!(matches!(err, MastError::Conflict(_)), "{err:?}");
+    // Owner-qualified lookup still resolves each user's vault.
+    assert_eq!(
+        s.get_vault_by_owner_slug(&alice.id, "work")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        av.id
+    );
+}
+
+#[tokio::test]
+async fn services_round_trip() {
+    let s = store().await;
+    let alice = user("alice");
+    s.create_user(&alice).await.unwrap();
+    let v = vault(&alice.id, "personal");
+    s.create_vault(&v).await.unwrap();
+    let mut svc = service(&v.id, "cloudflare");
+    s.create_service(&svc).await.unwrap();
+    let mut gh = service(&v.id, "github");
+    gh.mcp_transport = None;
+    gh.auth_mode = AuthMode::StaticBearer;
+    s.create_service(&gh).await.unwrap();
+    assert!(matches!(
+        s.create_service(&service(&v.id, "github")).await,
+        Err(MastError::Conflict(_))
+    ));
+
+    assert_eq!(s.count_services_for_vault(&v.id).await.unwrap(), 2);
+    let got = s
+        .get_service_by_vault_slug(&v.id, "github")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.mcp_transport, None);
+    assert_eq!(got.auth_mode, AuthMode::StaticBearer);
+
+    svc.enabled = false;
+    svc.audit_redaction_mode = AuditRedactionMode::KeysOnly;
+    svc.config_json = r#"{"timeout_ms":5000}"#.to_string();
+    svc.discovered_tools_json = Some("ignored by update_service".to_string());
+    s.update_service(&svc).await.unwrap();
+    s.update_service_discovered_tools(&svc.id, Some(r#"[{"name":"list_zones"}]"#), T0 + 9)
+        .await
+        .unwrap();
+    let got = s.get_service_by_id(&svc.id).await.unwrap().unwrap();
+    assert!(!got.enabled);
+    assert_eq!(got.audit_redaction_mode, AuditRedactionMode::KeysOnly);
+    assert_eq!(got.config_json, r#"{"timeout_ms":5000}"#);
+    assert_eq!(
+        got.discovered_tools_json.as_deref(),
+        Some(r#"[{"name":"list_zones"}]"#)
+    );
+    assert_eq!(got.tools_synced_at, Some(T0 + 9));
+
+    let slugs: Vec<_> = s
+        .list_services_for_vault(&v.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.slug)
+        .collect();
+    assert_eq!(slugs, ["cloudflare", "github"]);
+    assert!(s.delete_service(&gh.id).await.unwrap());
+    assert_eq!(s.count_services_for_vault(&v.id).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn credentials_upsert_keeps_identity_and_validates_vault() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let cred = Credential {
+        id: CredentialId::new(),
+        vault_id: f.vault.id.clone(),
+        service_id: f.service.id.clone(),
+        credential_kind: CredentialKind::Oauth21Tokens,
+        suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+        key_version: 1,
+        wrapped_dek: vec![1; 72],
+        ciphertext: vec![2; 128],
+        expires_at: Some(T0 + 3600),
+        created_at: T0,
+        updated_at: T0,
+    };
+    let first = s.upsert_credential(&cred).await.unwrap();
+    assert_eq!(first.id, cred.id);
+
+    let rotated = Credential {
+        id: CredentialId::new(),
+        key_version: 2,
+        ciphertext: vec![3; 128],
+        created_at: T0 + 10,
+        updated_at: T0 + 10,
+        ..cred.clone()
+    };
+    let second = s.upsert_credential(&rotated).await.unwrap();
+    assert_eq!(second.id, cred.id, "upsert keeps original id");
+    assert_eq!(second.created_at, T0);
+    assert_eq!(second.updated_at, T0 + 10);
+    assert_eq!(second.key_version, 2);
+    assert_eq!(second.ciphertext, vec![3; 128]);
+
+    s.upsert_credential(&Credential {
+        id: CredentialId::new(),
+        credential_kind: CredentialKind::Oauth21Client,
+        ..cred.clone()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s.list_credentials_for_service(&f.service.id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let got = s
+        .get_credential_for_service(&f.service.id, CredentialKind::Oauth21Tokens)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.key_version, 2);
+    assert!(
+        s.get_credential_for_service(&f.service.id, CredentialKind::StaticSecret)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let other_vault = vault(&f.user.id, "other");
+    s.create_vault(&other_vault).await.unwrap();
+    let err = s
+        .upsert_credential(&Credential {
+            vault_id: other_vault.id.clone(),
+            ..cred.clone()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MastError::Validation(_)), "{err:?}");
+
+    assert_eq!(
+        s.delete_credentials_for_service(&f.service.id)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn oauth_flow_consume_is_single_use() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let now = now_ms();
+    let flow = OAuthPendingFlow {
+        state: "state-abc".to_string(),
+        service_id: f.service.id.clone(),
+        initiated_by_user: f.user.id.clone(),
+        pkce_verifier_enc: vec![4; 48],
+        redirect_uri: "https://mast.example.com/oauth/callback".to_string(),
+        issuer: Some("https://auth.example.com".to_string()),
+        token_endpoint: "https://auth.example.com/token".to_string(),
+        client_id: "client-1".to_string(),
+        client_secret_enc: None,
+        expires_at: now + 600_000,
+        created_at: now,
+    };
+    s.create_oauth_flow(&flow).await.unwrap();
+    s.create_oauth_flow(&OAuthPendingFlow {
+        state: "expired".to_string(),
+        expires_at: now - 1,
+        ..flow.clone()
+    })
+    .await
+    .unwrap();
+    s.create_oauth_flow(&OAuthPendingFlow {
+        state: "purge-me".to_string(),
+        expires_at: now - 1,
+        ..flow.clone()
+    })
+    .await
+    .unwrap();
+
+    let got = s.consume_oauth_flow("state-abc").await.unwrap().unwrap();
+    assert_eq!(got.client_id, "client-1");
+    assert_eq!(got.pkce_verifier_enc, vec![4; 48]);
+    assert!(s.consume_oauth_flow("state-abc").await.unwrap().is_none());
+    assert!(
+        s.consume_oauth_flow("never-existed")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Expired flows fail closed and are still burned.
+    assert!(s.consume_oauth_flow("expired").await.unwrap().is_none());
+    assert_eq!(s.purge_expired_oauth_flows(now).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn agents_and_tokens_round_trip() {
+    let s = store().await;
+    let alice = user("alice");
+    s.create_user(&alice).await.unwrap();
+    let a = agent(&alice.id, "workstation");
+    s.create_agent(&a).await.unwrap();
+    assert!(matches!(
+        s.create_agent(&agent(&alice.id, "workstation")).await,
+        Err(MastError::Conflict(_))
+    ));
+    assert_eq!(
+        s.get_agent_by_owner_slug(&alice.id, "workstation")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        a.id
+    );
+    assert_eq!(s.list_agents_for_user(&alice.id).await.unwrap().len(), 1);
+
+    let tok = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: a.id.clone(),
+        label: "default".to_string(),
+        token_prefix: "mast_abcdefg".to_string(),
+        token_hash: vec![5; 64],
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+        created_at: T0,
+    };
+    s.create_agent_token(&tok).await.unwrap();
+    assert!(matches!(
+        s.create_agent_token(&AgentToken {
+            id: AgentTokenId::new(),
+            token_hash: vec![6; 64],
+            ..tok.clone()
+        })
+        .await,
+        Err(MastError::Conflict(_))
+    ));
+
+    s.touch_agent_token_last_used(&tok.id, T0 + 3)
+        .await
+        .unwrap();
+    let got = s
+        .get_agent_token_by_prefix("mast_abcdefg")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.token_hash, vec![5; 64]);
+    assert_eq!(got.last_used_at, Some(T0 + 3));
+
+    assert!(s.revoke_agent_token(&tok.id, T0 + 4).await.unwrap());
+    assert!(!s.revoke_agent_token(&tok.id, T0 + 5).await.unwrap());
+    let toks = s.list_tokens_for_agent(&a.id).await.unwrap();
+    assert_eq!(toks[0].revoked_at, Some(T0 + 4));
+
+    assert!(s.delete_agent(&a.id).await.unwrap());
+    assert!(
+        s.get_agent_token_by_prefix("mast_abcdefg")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn grants_and_atomic_policy_rule_replacement() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    assert!(matches!(
+        s.create_grant(&grant(&f.agent.id, &f.service.id, &f.user.id))
+            .await,
+        Err(MastError::Conflict(_))
+    ));
+    assert_eq!(
+        s.get_grant_by_agent_and_service(&f.agent.id, &f.service.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        f.grant.id
+    );
+
+    let mut g = f.grant.clone();
+    g.unknown_tool_action = UnknownToolAction::Ask;
+    g.max_pending_approvals = 5;
+    g.revoked_at = Some(T0 + 1);
+    s.update_grant(&g).await.unwrap();
+    let got = s.get_grant_by_id(&g.id).await.unwrap().unwrap();
+    assert_eq!(got.unknown_tool_action, UnknownToolAction::Ask);
+    assert_eq!(got.max_pending_approvals, 5);
+    assert_eq!(got.revoked_at, Some(T0 + 1));
+
+    s.replace_policy_rules(
+        &g.id,
+        &[
+            rule(&g.id, "delete_*", PolicyEffect::Ask, 50),
+            rule(&g.id, "list_*", PolicyEffect::Allow, 10),
+        ],
+    )
+    .await
+    .unwrap();
+    let caps: Vec<_> = s
+        .list_policy_rules(&g.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.capability, r.effect))
+        .collect();
+    assert_eq!(
+        caps,
+        [
+            ("list_*".to_string(), PolicyEffect::Allow),
+            ("delete_*".to_string(), PolicyEffect::Ask)
+        ]
+    );
+
+    // A failing replacement (duplicate id) leaves the previous rule set intact.
+    let dup = rule(&g.id, "x", PolicyEffect::Deny, 1);
+    let err = s
+        .replace_policy_rules(&g.id, &[dup.clone(), dup])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MastError::Conflict(_)), "{err:?}");
+    assert_eq!(s.list_policy_rules(&g.id).await.unwrap().len(), 2);
+
+    // Rules addressed to another grant are rejected outright.
+    let err = s
+        .replace_policy_rules(&g.id, &[rule(&GrantId::new(), "x", PolicyEffect::Deny, 1)])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MastError::Validation(_)));
+    assert!(matches!(
+        s.replace_policy_rules(&GrantId::new(), &[]).await,
+        Err(MastError::NotFound(_))
+    ));
+
+    s.replace_policy_rules(&g.id, &[]).await.unwrap();
+    assert!(s.list_policy_rules(&g.id).await.unwrap().is_empty());
+    assert!(s.delete_grant(&g.id).await.unwrap());
+    assert!(s.get_grant_by_id(&g.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn list_grants_for_user_is_isolated_across_users() {
+    let s = store().await;
+    let alice = fixture(&s, "alice").await;
+    let bob = fixture(&s, "bob").await;
+    let carol = user("carol");
+    s.create_user(&carol).await.unwrap();
+
+    // Bob's agent is granted access to Alice's service: visible to both, never to Carol.
+    let shared = grant(&bob.agent.id, &alice.service.id, &alice.user.id);
+    s.create_grant(&shared).await.unwrap();
+
+    let ids = |gs: Vec<Grant>| gs.into_iter().map(|g| g.id).collect::<Vec<_>>();
+    let all = GrantListFilter::default();
+    assert_eq!(
+        ids(s.list_grants_for_user(&alice.user.id, &all).await.unwrap()),
+        [alice.grant.id.clone(), shared.id.clone()]
+    );
+    assert_eq!(
+        ids(s.list_grants_for_user(&bob.user.id, &all).await.unwrap()),
+        [bob.grant.id.clone(), shared.id.clone()]
+    );
+    assert!(
+        s.list_grants_for_user(&carol.id, &all)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let by_agent = GrantListFilter {
+        agent_id: Some(bob.agent.id.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(s
+            .list_grants_for_user(&alice.user.id, &by_agent)
+            .await
+            .unwrap()),
+        vec![shared.id.clone()]
+    );
+    let by_vault = GrantListFilter {
+        vault_id: Some(bob.vault.id.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(s
+            .list_grants_for_user(&bob.user.id, &by_vault)
+            .await
+            .unwrap()),
+        vec![bob.grant.id.clone()]
+    );
+    let by_service = GrantListFilter {
+        service_id: Some(bob.service.id.clone()),
+        ..Default::default()
+    };
+    assert!(
+        s.list_grants_for_user(&alice.user.id, &by_service)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn approvals_decide_only_once_and_only_by_approver() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let mallory = user("mallory");
+    s.create_user(&mallory).await.unwrap();
+    let req = approval(&f.grant, &f.user.id, vec![1; 64]);
+    s.create_approval_request(&req).await.unwrap();
+    let expired = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        expires_at: T0 + 10,
+        ..req.clone()
+    };
+    s.create_approval_request(&expired).await.unwrap();
+
+    assert_eq!(
+        s.count_pending_approvals_for_grant(&f.grant.id, T0)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        s.count_pending_approvals_for_grant(&f.grant.id, T0 + 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        s.decide_approval_request(&req.id, &f.user.id, ApprovalStatus::Consumed, None, T0)
+            .await,
+        Err(MastError::Validation(_))
+    ));
+    assert!(
+        s.decide_approval_request(&req.id, &mallory.id, ApprovalStatus::Approved, None, T0)
+            .await
+            .unwrap()
+            .is_none(),
+        "non-approver cannot decide"
+    );
+    assert!(
+        s.decide_approval_request(
+            &expired.id,
+            &f.user.id,
+            ApprovalStatus::Approved,
+            None,
+            T0 + 20
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "expired request cannot be decided"
+    );
+
+    let decided = s
+        .decide_approval_request(
+            &req.id,
+            &f.user.id,
+            ApprovalStatus::Approved,
+            Some(DecisionScope::Once),
+            T0 + 1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decided.status, ApprovalStatus::Approved);
+    assert_eq!(decided.decision_scope, Some(DecisionScope::Once));
+    assert_eq!(decided.decided_by_user_id, Some(f.user.id.clone()));
+    assert!(
+        s.decide_approval_request(&req.id, &f.user.id, ApprovalStatus::Denied, None, T0 + 2)
+            .await
+            .unwrap()
+            .is_none(),
+        "second decision is rejected"
+    );
+
+    assert!(s.mark_approval_consumed(&req.id, T0 + 3).await.unwrap());
+    assert!(!s.mark_approval_consumed(&req.id, T0 + 4).await.unwrap());
+    let got = s.get_approval_request(&req.id).await.unwrap().unwrap();
+    assert_eq!(got.status, ApprovalStatus::Consumed);
+    assert_eq!(got.consumed_at, Some(T0 + 3));
+
+    assert_eq!(
+        s.list_approval_requests_for_approver(&f.user.id, None)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let pending = s
+        .list_approval_requests_for_approver(&f.user.id, Some(ApprovalStatus::Pending))
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, expired.id);
+    assert!(
+        s.list_approval_requests_for_approver(&mallory.id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn recent_denials_are_found_by_exact_call_hash_within_window() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let req = approval(&f.grant, &f.user.id, vec![2; 64]);
+    s.create_approval_request(&req).await.unwrap();
+    s.decide_approval_request(&req.id, &f.user.id, ApprovalStatus::Denied, None, T0 + 100)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let found = s
+        .find_recent_denied_approval(&f.grant.id, &[2; 64], T0)
+        .await
+        .unwrap();
+    assert_eq!(found.unwrap().id, req.id);
+    assert!(
+        s.find_recent_denied_approval(&f.grant.id, &[2; 64], T0 + 101)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.find_recent_denied_approval(&f.grant.id, &[3; 64], T0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn leases_prefer_exact_call_and_respect_ttl_and_revocation() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let req = approval(&f.grant, &f.user.id, vec![1; 64]);
+    s.create_approval_request(&req).await.unwrap();
+    let base = EphemeralLease {
+        id: LeaseId::new(),
+        approval_request_id: req.id.clone(),
+        grant_id: f.grant.id.clone(),
+        capability: "delete_dns".to_string(),
+        call_hash: None,
+        remaining_uses: None,
+        expires_at: T0 + 1000,
+        revoked_at: None,
+        created_at: T0,
+    };
+    let ttl = base.clone();
+    let exact = EphemeralLease {
+        id: LeaseId::new(),
+        call_hash: Some(vec![1; 64]),
+        remaining_uses: Some(1),
+        ..base.clone()
+    };
+    let revoked = EphemeralLease {
+        id: LeaseId::new(),
+        revoked_at: Some(T0),
+        ..base.clone()
+    };
+    for l in [&ttl, &exact, &revoked] {
+        s.create_lease(l).await.unwrap();
+    }
+    assert_eq!(
+        s.list_active_leases(&f.grant.id, "delete_dns", T0)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let first = s
+        .try_consume_matching_lease(&f.grant.id, "delete_dns", &[1; 64], T0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.id, exact.id, "exact call-bound lease preferred");
+    assert_eq!(first.remaining_uses, Some(0));
+
+    // Exhausted exact lease falls through to the unlimited TTL lease.
+    for _ in 0..3 {
+        let next = s
+            .try_consume_matching_lease(&f.grant.id, "delete_dns", &[1; 64], T0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, ttl.id);
+        assert_eq!(next.remaining_uses, None);
+    }
+    assert_eq!(
+        s.list_active_leases(&f.grant.id, "delete_dns", T0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert!(
+        s.try_consume_matching_lease(&f.grant.id, "delete_dns", &[1; 64], T0 + 1000)
+            .await
+            .unwrap()
+            .is_none(),
+        "expired leases never match"
+    );
+    assert!(
+        s.try_consume_matching_lease(&f.grant.id, "other_tool", &[1; 64], T0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn exact_lease_does_not_match_a_different_call() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let req = approval(&f.grant, &f.user.id, vec![1; 64]);
+    s.create_approval_request(&req).await.unwrap();
+    s.create_lease(&EphemeralLease {
+        id: LeaseId::new(),
+        approval_request_id: req.id.clone(),
+        grant_id: f.grant.id.clone(),
+        capability: "delete_dns".to_string(),
+        call_hash: Some(vec![1; 64]),
+        remaining_uses: Some(1),
+        expires_at: T0 + 1000,
+        revoked_at: None,
+        created_at: T0,
+    })
+    .await
+    .unwrap();
+    assert!(
+        s.try_consume_matching_lease(&f.grant.id, "delete_dns", &[9; 64], T0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn notification_channels_round_trip() {
+    let s = store().await;
+    let alice = user("alice");
+    let bob = user("bob");
+    s.create_user(&alice).await.unwrap();
+    s.create_user(&bob).await.unwrap();
+    let ch = NotificationChannel {
+        id: NotificationChannelId::new(),
+        user_id: alice.id.clone(),
+        kind: NotificationChannelKind::Ntfy,
+        display_name: "phone".to_string(),
+        config_enc: vec![7; 40],
+        enabled: true,
+        created_at: T0,
+        updated_at: T0,
+    };
+    s.create_notification_channel(&ch).await.unwrap();
+    let got = s.get_notification_channel(&ch.id).await.unwrap().unwrap();
+    assert_eq!(got.kind, NotificationChannelKind::Ntfy);
+    assert_eq!(got.config_enc, vec![7; 40]);
+    assert!(got.enabled);
+    assert_eq!(
+        s.list_notification_channels_for_user(&alice.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        s.list_notification_channels_for_user(&bob.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(s.delete_notification_channel(&ch.id).await.unwrap());
+    assert!(s.get_notification_channel(&ch.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn audit_append_chains_and_list_filters() {
+    let s = store().await;
+    let owner = UserId::new();
+    let svc = ServiceId::new();
+    let e1 = s.append_audit_event(audit_event("first")).await.unwrap();
+    assert_eq!(e1.seq, 1);
+    assert_eq!(e1.prev_hash, AUDIT_GENESIS_PREV_HASH.to_vec());
+
+    let mut denied = audit_event("denied");
+    denied.decision = AuditDecision::Deny;
+    denied.owner_user_id = Some(owner.clone());
+    denied.service_id = Some(svc.clone());
+    denied.actor_id = Some("agent-2".to_string());
+    let e2 = s.append_audit_event(denied).await.unwrap();
+    assert_eq!(e2.seq, 2);
+    assert_eq!(e2.prev_hash, e1.event_hash);
+    for i in 0..5 {
+        s.append_audit_event(audit_event(&format!("bulk-{i}")))
+            .await
+            .unwrap();
+    }
+
+    let all = s.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(all.len(), 7);
+    assert_valid_chain(&all);
+
+    let page = s
+        .list_audit_events(&AuditListFilter {
+            limit: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), [7, 6, 5]);
+    let next = s
+        .list_audit_events(&AuditListFilter {
+            limit: Some(3),
+            before_seq: Some(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(next.iter().map(|e| e.seq).collect::<Vec<_>>(), [4, 3, 2]);
+
+    for filter in [
+        AuditListFilter {
+            decision: Some(AuditDecision::Deny),
+            ..Default::default()
+        },
+        AuditListFilter {
+            service_id: Some(svc.clone()),
+            ..Default::default()
+        },
+        AuditListFilter {
+            actor_id: Some("agent-2".to_string()),
+            ..Default::default()
+        },
+        AuditListFilter {
+            owner_user_id: Some(owner.clone()),
+            ..Default::default()
+        },
+    ] {
+        let got = s.list_audit_events(&filter).await.unwrap();
+        assert_eq!(got.len(), 1, "{filter:?}");
+        assert_eq!(got[0].seq, 2);
+    }
+}
+
+#[tokio::test]
+async fn audit_chain_detects_tampering() {
+    let s = store().await;
+    for i in 0..3 {
+        s.append_audit_event(audit_event(&format!("e{i}")))
+            .await
+            .unwrap();
+    }
+    let mut events = s.list_all_audit_events_ordered().await.unwrap();
+    events[1].reason = "rewritten".to_string();
+    let result = std::panic::catch_unwind(|| assert_valid_chain(&events));
+    assert!(result.is_err(), "modified event must break the chain");
+}

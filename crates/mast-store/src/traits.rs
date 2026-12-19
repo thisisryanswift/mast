@@ -1,0 +1,323 @@
+//! Async domain repository traits. No SQL types appear in these signatures.
+//!
+//! Conventions:
+//! - `create_*` take a fully formed domain struct (caller assigns IDs/timestamps).
+//!   Duplicate unique keys return `MastError::Conflict`; dangling references return
+//!   `MastError::Validation`.
+//! - `get_*` return `Ok(None)` when absent. Lookups never fall back to another row.
+//! - `update_*` return `MastError::NotFound` when the target row does not exist.
+//! - `delete_*` return `Ok(true)` if a row was removed.
+//! - Rows are returned as stored; callers enforce revocation/expiry/disabled checks
+//!   unless a method documents that it filters them.
+
+use async_trait::async_trait;
+use mast_core::*;
+
+#[async_trait]
+pub trait UserRepo: Send + Sync {
+    async fn count_users(&self) -> MastResult<i64>;
+    async fn create_user(&self, user: &User) -> MastResult<()>;
+    async fn get_user_by_id(&self, id: &UserId) -> MastResult<Option<User>>;
+    async fn get_user_by_username(&self, username: &str) -> MastResult<Option<User>>;
+    async fn list_users(&self) -> MastResult<Vec<User>>;
+
+    async fn create_passkey(&self, passkey: &UserPasskey) -> MastResult<()>;
+    async fn list_passkeys_for_user(&self, user_id: &UserId) -> MastResult<Vec<UserPasskey>>;
+    async fn get_passkey_by_credential_id(
+        &self,
+        credential_id: &[u8],
+    ) -> MastResult<Option<UserPasskey>>;
+    /// Records a successful assertion: stores the updated serialized passkey (sign counter, etc.).
+    async fn update_passkey_usage(
+        &self,
+        id: &PasskeyId,
+        passkey_json: &str,
+        last_used_at: i64,
+    ) -> MastResult<()>;
+    /// Deletes a passkey only if it belongs to `user_id`.
+    async fn delete_passkey(&self, user_id: &UserId, id: &PasskeyId) -> MastResult<bool>;
+
+    async fn create_session(&self, session: &UserSession) -> MastResult<()>;
+    /// Returns the session for `token_hash` only if it has not expired at `now_ms`.
+    async fn get_session_by_hash(
+        &self,
+        token_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<UserSession>>;
+    async fn update_session_step_up(&self, id: &SessionId, step_up_at: i64) -> MastResult<()>;
+    async fn delete_session_by_hash(&self, token_hash: &[u8]) -> MastResult<bool>;
+    /// Removes sessions with `expires_at <= now_ms`; returns how many were removed.
+    async fn delete_expired_sessions(&self, now_ms: i64) -> MastResult<u64>;
+}
+
+#[async_trait]
+pub trait VaultRepo: Send + Sync {
+    async fn create_vault(&self, vault: &Vault) -> MastResult<()>;
+    async fn get_vault_by_id(&self, id: &VaultId) -> MastResult<Option<Vault>>;
+    async fn get_vault_by_owner_slug(
+        &self,
+        owner_user_id: &UserId,
+        slug: &str,
+    ) -> MastResult<Option<Vault>>;
+    /// Resolves a Vault by slug alone (e.g. `/mcp/<vault>/<service>`).
+    ///
+    /// Fails closed: `Ok(None)` if no Vault matches, `Err(Conflict)` if the slug is
+    /// ambiguous across Users. Never picks one of several matches.
+    async fn find_unique_vault_by_slug(&self, slug: &str) -> MastResult<Option<Vault>>;
+    async fn list_vaults_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Vault>>;
+    async fn list_all_auto_unlock_vaults(&self) -> MastResult<Vec<Vault>>;
+    /// Updates mutable fields (`slug`, `display_name`, `lock_policy`, `auto_lock_seconds`,
+    /// `kek_version`, `updated_at`). Owner and creation time are immutable.
+    async fn update_vault(&self, vault: &Vault) -> MastResult<()>;
+    async fn delete_vault(&self, id: &VaultId) -> MastResult<bool>;
+
+    async fn add_vault_key_wrapper(&self, wrapper: &VaultKeyWrapper) -> MastResult<()>;
+    async fn list_vault_key_wrappers(&self, vault_id: &VaultId)
+    -> MastResult<Vec<VaultKeyWrapper>>;
+}
+
+#[async_trait]
+pub trait ServiceRepo: Send + Sync {
+    async fn create_service(&self, service: &Service) -> MastResult<()>;
+    async fn get_service_by_id(&self, id: &ServiceId) -> MastResult<Option<Service>>;
+    async fn get_service_by_vault_slug(
+        &self,
+        vault_id: &VaultId,
+        slug: &str,
+    ) -> MastResult<Option<Service>>;
+    async fn list_services_for_vault(&self, vault_id: &VaultId) -> MastResult<Vec<Service>>;
+    async fn count_services_for_vault(&self, vault_id: &VaultId) -> MastResult<i64>;
+    /// Updates mutable configuration fields. `vault_id`, `created_at`, and the
+    /// discovered-tools cache are not changed (see `update_service_discovered_tools`).
+    async fn update_service(&self, service: &Service) -> MastResult<()>;
+    async fn update_service_discovered_tools(
+        &self,
+        id: &ServiceId,
+        discovered_tools_json: Option<&str>,
+        synced_at: i64,
+    ) -> MastResult<()>;
+    async fn delete_service(&self, id: &ServiceId) -> MastResult<bool>;
+}
+
+#[async_trait]
+pub trait CredentialRepo: Send + Sync {
+    /// Inserts or replaces the single Credential for `(service_id, credential_kind)`.
+    ///
+    /// On replace, the original `id` and `created_at` are kept. `vault_id` must match the
+    /// Service's Vault (`Validation` otherwise). Returns the stored row.
+    async fn upsert_credential(&self, credential: &Credential) -> MastResult<Credential>;
+    async fn get_credential_for_service(
+        &self,
+        service_id: &ServiceId,
+        kind: CredentialKind,
+    ) -> MastResult<Option<Credential>>;
+    async fn list_credentials_for_service(
+        &self,
+        service_id: &ServiceId,
+    ) -> MastResult<Vec<Credential>>;
+    async fn delete_credentials_for_service(&self, service_id: &ServiceId) -> MastResult<u64>;
+}
+
+#[async_trait]
+pub trait OAuthFlowRepo: Send + Sync {
+    async fn create_oauth_flow(&self, flow: &OAuthPendingFlow) -> MastResult<()>;
+    /// Atomically deletes and returns the flow for `state` (single use).
+    ///
+    /// An expired flow is still deleted but yields `Ok(None)`.
+    async fn consume_oauth_flow(&self, state: &str) -> MastResult<Option<OAuthPendingFlow>>;
+    async fn purge_expired_oauth_flows(&self, now_ms: i64) -> MastResult<u64>;
+}
+
+#[async_trait]
+pub trait AgentRepo: Send + Sync {
+    async fn create_agent(&self, agent: &Agent) -> MastResult<()>;
+    async fn get_agent_by_id(&self, id: &AgentId) -> MastResult<Option<Agent>>;
+    async fn get_agent_by_owner_slug(
+        &self,
+        owner_user_id: &UserId,
+        slug: &str,
+    ) -> MastResult<Option<Agent>>;
+    async fn list_agents_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Agent>>;
+    async fn delete_agent(&self, id: &AgentId) -> MastResult<bool>;
+
+    async fn create_agent_token(&self, token: &AgentToken) -> MastResult<()>;
+    /// Returns the token row for `token_prefix` as stored (including revoked/expired);
+    /// the caller must constant-time compare `token_hash` and check revocation/expiry.
+    async fn get_agent_token_by_prefix(&self, token_prefix: &str)
+    -> MastResult<Option<AgentToken>>;
+    async fn list_tokens_for_agent(&self, agent_id: &AgentId) -> MastResult<Vec<AgentToken>>;
+    async fn touch_agent_token_last_used(&self, id: &AgentTokenId, now_ms: i64) -> MastResult<()>;
+    /// Sets `revoked_at` if not already revoked. Returns `false` if missing or already revoked.
+    async fn revoke_agent_token(&self, id: &AgentTokenId, now_ms: i64) -> MastResult<bool>;
+}
+
+/// Optional narrowing for [`GrantRepo::list_grants_for_user`].
+#[derive(Clone, Debug, Default)]
+pub struct GrantListFilter {
+    pub agent_id: Option<AgentId>,
+    pub service_id: Option<ServiceId>,
+    pub vault_id: Option<VaultId>,
+}
+
+#[async_trait]
+pub trait GrantRepo: Send + Sync {
+    async fn create_grant(&self, grant: &Grant) -> MastResult<()>;
+    async fn get_grant_by_id(&self, id: &GrantId) -> MastResult<Option<Grant>>;
+    async fn get_grant_by_agent_and_service(
+        &self,
+        agent_id: &AgentId,
+        service_id: &ServiceId,
+    ) -> MastResult<Option<Grant>>;
+    /// Grants visible to `user_id`: the Service's Vault is owned by the User, or the
+    /// Agent is owned by the User.
+    async fn list_grants_for_user(
+        &self,
+        user_id: &UserId,
+        filter: &GrantListFilter,
+    ) -> MastResult<Vec<Grant>>;
+    /// Updates mutable fields (`unknown_tool_action`, `max_pending_approvals`,
+    /// `deny_cooldown_seconds`, `expires_at`, `revoked_at`, `updated_at`).
+    async fn update_grant(&self, grant: &Grant) -> MastResult<()>;
+    async fn delete_grant(&self, id: &GrantId) -> MastResult<bool>;
+    /// Atomically replaces every Policy Rule on the Grant. Every rule's `grant_id`
+    /// must equal `grant_id` (`Validation` otherwise); nothing changes on error.
+    async fn replace_policy_rules(
+        &self,
+        grant_id: &GrantId,
+        rules: &[PolicyRule],
+    ) -> MastResult<()>;
+    /// Rules ordered by `priority` ascending, then `created_at`, then `id`.
+    async fn list_policy_rules(&self, grant_id: &GrantId) -> MastResult<Vec<PolicyRule>>;
+}
+
+#[async_trait]
+pub trait ApprovalRepo: Send + Sync {
+    async fn create_approval_request(&self, request: &ApprovalRequest) -> MastResult<()>;
+    async fn get_approval_request(
+        &self,
+        id: &ApprovalRequestId,
+    ) -> MastResult<Option<ApprovalRequest>>;
+    /// Newest first.
+    async fn list_approval_requests_for_approver(
+        &self,
+        approver_user_id: &UserId,
+        status: Option<ApprovalStatus>,
+    ) -> MastResult<Vec<ApprovalRequest>>;
+    /// Pending requests on the Grant that have not expired at `now_ms`.
+    async fn count_pending_approvals_for_grant(
+        &self,
+        grant_id: &GrantId,
+        now_ms: i64,
+    ) -> MastResult<i64>;
+    /// Most recent `denied` request for this exact call decided at or after `since_ms`.
+    async fn find_recent_denied_approval(
+        &self,
+        grant_id: &GrantId,
+        call_hash: &[u8],
+        since_ms: i64,
+    ) -> MastResult<Option<ApprovalRequest>>;
+    /// Atomically decides a request. Succeeds only if it is still `pending`, has not
+    /// expired at `now_ms`, and `decided_by` is its `approver_user_id`.
+    ///
+    /// `status` must be `Approved` or `Denied` (`Validation` otherwise). Returns the
+    /// updated row, or `Ok(None)` if any precondition failed.
+    async fn decide_approval_request(
+        &self,
+        id: &ApprovalRequestId,
+        decided_by: &UserId,
+        status: ApprovalStatus,
+        scope: Option<DecisionScope>,
+        now_ms: i64,
+    ) -> MastResult<Option<ApprovalRequest>>;
+    /// Transitions `approved` → `consumed`. Returns `false` if not currently `approved`.
+    async fn mark_approval_consumed(&self, id: &ApprovalRequestId, now_ms: i64)
+    -> MastResult<bool>;
+
+    async fn create_lease(&self, lease: &EphemeralLease) -> MastResult<()>;
+    /// Unrevoked, unexpired leases with uses remaining for the Grant + capability.
+    async fn list_active_leases(
+        &self,
+        grant_id: &GrantId,
+        capability: &str,
+        now_ms: i64,
+    ) -> MastResult<Vec<EphemeralLease>>;
+    /// Atomically claims one use of a matching active lease inside `BEGIN IMMEDIATE`.
+    ///
+    /// A lease matches if it is for this Grant + capability, unrevoked, unexpired, has
+    /// uses remaining, and its `call_hash` is NULL or equals `call_hash`. Exact
+    /// call-bound leases are preferred over TTL leases. Returns the lease with its
+    /// post-consumption `remaining_uses`, or `Ok(None)` if nothing matched.
+    async fn try_consume_matching_lease(
+        &self,
+        grant_id: &GrantId,
+        capability: &str,
+        call_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<EphemeralLease>>;
+}
+
+#[async_trait]
+pub trait NotificationRepo: Send + Sync {
+    async fn create_notification_channel(&self, channel: &NotificationChannel) -> MastResult<()>;
+    async fn get_notification_channel(
+        &self,
+        id: &NotificationChannelId,
+    ) -> MastResult<Option<NotificationChannel>>;
+    async fn list_notification_channels_for_user(
+        &self,
+        user_id: &UserId,
+    ) -> MastResult<Vec<NotificationChannel>>;
+    async fn delete_notification_channel(&self, id: &NotificationChannelId) -> MastResult<bool>;
+}
+
+/// Query for [`AuditRepo::list_audit_events`]. Results are newest (highest `seq`) first.
+#[derive(Clone, Debug, Default)]
+pub struct AuditListFilter {
+    /// Defaults to 100; clamped to `1..=1000`.
+    pub limit: Option<u32>,
+    /// Only events with `seq < before_seq` (keyset pagination).
+    pub before_seq: Option<i64>,
+    pub decision: Option<AuditDecision>,
+    pub service_id: Option<ServiceId>,
+    pub actor_id: Option<String>,
+    pub owner_user_id: Option<UserId>,
+}
+
+#[async_trait]
+pub trait AuditRepo: Send + Sync {
+    /// Appends a hash-chained event inside `BEGIN IMMEDIATE`, assigning
+    /// `seq = last_seq + 1` and `event_hash = compute_audit_event_hash(seq, prev_hash, event)`.
+    async fn append_audit_event(&self, event: NewAuditEvent) -> MastResult<AuditEvent>;
+    async fn list_audit_events(&self, filter: &AuditListFilter) -> MastResult<Vec<AuditEvent>>;
+    /// Entire chain in ascending `seq` order (for `mast audit verify`).
+    async fn list_all_audit_events_ordered(&self) -> MastResult<Vec<AuditEvent>>;
+}
+
+/// Every repository, for callers that want a single `Arc<dyn Store>`.
+pub trait Store:
+    UserRepo
+    + VaultRepo
+    + ServiceRepo
+    + CredentialRepo
+    + OAuthFlowRepo
+    + AgentRepo
+    + GrantRepo
+    + ApprovalRepo
+    + NotificationRepo
+    + AuditRepo
+{
+}
+
+impl<T> Store for T where
+    T: UserRepo
+        + VaultRepo
+        + ServiceRepo
+        + CredentialRepo
+        + OAuthFlowRepo
+        + AgentRepo
+        + GrantRepo
+        + ApprovalRepo
+        + NotificationRepo
+        + AuditRepo
+{
+}

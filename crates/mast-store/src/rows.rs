@@ -1,0 +1,282 @@
+//! Row → domain decoding. Unknown enum strings surface as `MastError::Storage`.
+
+use mast_core::*;
+use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
+
+use crate::error::{corrupt, map_sqlx};
+
+fn get<'r, T>(row: &'r SqliteRow, col: &str) -> MastResult<T>
+where
+    T: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+{
+    row.try_get(col).map_err(map_sqlx)
+}
+
+fn parse_enum<T>(row: &SqliteRow, col: &str, parse: fn(&str) -> Option<T>) -> MastResult<T> {
+    let raw: String = get(row, col)?;
+    parse(&raw).ok_or_else(|| corrupt(col, &raw))
+}
+
+fn parse_opt_enum<T>(
+    row: &SqliteRow,
+    col: &str,
+    parse: fn(&str) -> Option<T>,
+) -> MastResult<Option<T>> {
+    let raw: Option<String> = get(row, col)?;
+    raw.map(|r| parse(&r).ok_or_else(|| corrupt(col, &r)))
+        .transpose()
+}
+
+fn id<T: From<String>>(row: &SqliteRow, col: &str) -> MastResult<T> {
+    get::<String>(row, col).map(T::from)
+}
+
+fn opt_id<T: From<String>>(row: &SqliteRow, col: &str) -> MastResult<Option<T>> {
+    get::<Option<String>>(row, col).map(|v| v.map(T::from))
+}
+
+fn flag(row: &SqliteRow, col: &str) -> MastResult<bool> {
+    get::<i64>(row, col).map(|v| v != 0)
+}
+
+pub(crate) fn user(row: &SqliteRow) -> MastResult<User> {
+    Ok(User {
+        id: id(row, "id")?,
+        username: get(row, "username")?,
+        display_name: get(row, "display_name")?,
+        email: get(row, "email")?,
+        password_hash: get(row, "password_hash")?,
+        role: parse_enum(row, "role", UserRole::parse)?,
+        disabled_at: get(row, "disabled_at")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn passkey(row: &SqliteRow) -> MastResult<UserPasskey> {
+    Ok(UserPasskey {
+        id: id(row, "id")?,
+        user_id: id(row, "user_id")?,
+        label: get(row, "label")?,
+        credential_id: get(row, "credential_id")?,
+        cose_alg: get(row, "cose_alg")?,
+        passkey_json: get(row, "passkey_json")?,
+        last_used_at: get(row, "last_used_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn session(row: &SqliteRow) -> MastResult<UserSession> {
+    Ok(UserSession {
+        id: id(row, "id")?,
+        user_id: id(row, "user_id")?,
+        token_hash: get(row, "token_hash")?,
+        step_up_at: get(row, "step_up_at")?,
+        expires_at: get(row, "expires_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn vault(row: &SqliteRow) -> MastResult<Vault> {
+    Ok(Vault {
+        id: id(row, "id")?,
+        owner_user_id: id(row, "owner_user_id")?,
+        slug: get(row, "slug")?,
+        display_name: get(row, "display_name")?,
+        lock_policy: parse_enum(row, "lock_policy", VaultLockPolicy::parse)?,
+        auto_lock_seconds: get(row, "auto_lock_seconds")?,
+        kek_version: get(row, "kek_version")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn vault_key_wrapper(row: &SqliteRow) -> MastResult<VaultKeyWrapper> {
+    Ok(VaultKeyWrapper {
+        id: id(row, "id")?,
+        vault_id: id(row, "vault_id")?,
+        wrapper_kind: parse_enum(row, "wrapper_kind", WrapperKind::parse)?,
+        suite_id: parse_enum(row, "suite_id", CryptoSuiteId::parse)?,
+        kek_version: get(row, "kek_version")?,
+        kdf_params_json: get(row, "kdf_params_json")?,
+        wrapped_vk: get(row, "wrapped_vk")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn service(row: &SqliteRow) -> MastResult<Service> {
+    Ok(Service {
+        id: id(row, "id")?,
+        vault_id: id(row, "vault_id")?,
+        slug: get(row, "slug")?,
+        display_name: get(row, "display_name")?,
+        service_kind: parse_enum(row, "service_kind", ServiceKind::parse)?,
+        upstream_url: get(row, "upstream_url")?,
+        mcp_transport: parse_opt_enum(row, "mcp_transport", McpTransport::parse)?,
+        auth_mode: parse_enum(row, "auth_mode", AuthMode::parse)?,
+        config_json: get(row, "config_json")?,
+        audit_redaction_mode: parse_enum(row, "audit_redaction_mode", AuditRedactionMode::parse)?,
+        discovered_tools_json: get(row, "discovered_tools_json")?,
+        tools_synced_at: get(row, "tools_synced_at")?,
+        enabled: flag(row, "enabled")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn credential(row: &SqliteRow) -> MastResult<Credential> {
+    Ok(Credential {
+        id: id(row, "id")?,
+        vault_id: id(row, "vault_id")?,
+        service_id: id(row, "service_id")?,
+        credential_kind: parse_enum(row, "credential_kind", CredentialKind::parse)?,
+        suite_id: parse_enum(row, "suite_id", CryptoSuiteId::parse)?,
+        key_version: get(row, "key_version")?,
+        wrapped_dek: get(row, "wrapped_dek")?,
+        ciphertext: get(row, "ciphertext")?,
+        expires_at: get(row, "expires_at")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn oauth_flow(row: &SqliteRow) -> MastResult<OAuthPendingFlow> {
+    Ok(OAuthPendingFlow {
+        state: get(row, "state")?,
+        service_id: id(row, "service_id")?,
+        initiated_by_user: id(row, "initiated_by_user")?,
+        pkce_verifier_enc: get(row, "pkce_verifier_enc")?,
+        redirect_uri: get(row, "redirect_uri")?,
+        issuer: get(row, "issuer")?,
+        token_endpoint: get(row, "token_endpoint")?,
+        client_id: get(row, "client_id")?,
+        client_secret_enc: get(row, "client_secret_enc")?,
+        expires_at: get(row, "expires_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn agent(row: &SqliteRow) -> MastResult<Agent> {
+    Ok(Agent {
+        id: id(row, "id")?,
+        owner_user_id: id(row, "owner_user_id")?,
+        slug: get(row, "slug")?,
+        display_name: get(row, "display_name")?,
+        description: get(row, "description")?,
+        disabled_at: get(row, "disabled_at")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn agent_token(row: &SqliteRow) -> MastResult<AgentToken> {
+    Ok(AgentToken {
+        id: id(row, "id")?,
+        agent_id: id(row, "agent_id")?,
+        label: get(row, "label")?,
+        token_prefix: get(row, "token_prefix")?,
+        token_hash: get(row, "token_hash")?,
+        expires_at: get(row, "expires_at")?,
+        revoked_at: get(row, "revoked_at")?,
+        last_used_at: get(row, "last_used_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn grant(row: &SqliteRow) -> MastResult<Grant> {
+    Ok(Grant {
+        id: id(row, "id")?,
+        agent_id: id(row, "agent_id")?,
+        service_id: id(row, "service_id")?,
+        granted_by_user_id: id(row, "granted_by_user_id")?,
+        unknown_tool_action: parse_enum(row, "unknown_tool_action", UnknownToolAction::parse)?,
+        max_pending_approvals: get(row, "max_pending_approvals")?,
+        deny_cooldown_seconds: get(row, "deny_cooldown_seconds")?,
+        expires_at: get(row, "expires_at")?,
+        revoked_at: get(row, "revoked_at")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn policy_rule(row: &SqliteRow) -> MastResult<PolicyRule> {
+    Ok(PolicyRule {
+        id: id(row, "id")?,
+        grant_id: id(row, "grant_id")?,
+        capability: get(row, "capability")?,
+        effect: parse_enum(row, "effect", PolicyEffect::parse)?,
+        constraints_json: get(row, "constraints_json")?,
+        priority: get(row, "priority")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn approval_request(row: &SqliteRow) -> MastResult<ApprovalRequest> {
+    Ok(ApprovalRequest {
+        id: id(row, "id")?,
+        grant_id: id(row, "grant_id")?,
+        agent_id: id(row, "agent_id")?,
+        service_id: id(row, "service_id")?,
+        approver_user_id: id(row, "approver_user_id")?,
+        capability: get(row, "capability")?,
+        call_hash: get(row, "call_hash")?,
+        sanitized_args_json: get(row, "sanitized_args_json")?,
+        status: parse_enum(row, "status", ApprovalStatus::parse)?,
+        decision_scope: parse_opt_enum(row, "decision_scope", DecisionScope::parse)?,
+        decided_by_user_id: opt_id(row, "decided_by_user_id")?,
+        decided_at: get(row, "decided_at")?,
+        consumed_at: get(row, "consumed_at")?,
+        expires_at: get(row, "expires_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn lease(row: &SqliteRow) -> MastResult<EphemeralLease> {
+    Ok(EphemeralLease {
+        id: id(row, "id")?,
+        approval_request_id: id(row, "approval_request_id")?,
+        grant_id: id(row, "grant_id")?,
+        capability: get(row, "capability")?,
+        call_hash: get(row, "call_hash")?,
+        remaining_uses: get(row, "remaining_uses")?,
+        expires_at: get(row, "expires_at")?,
+        revoked_at: get(row, "revoked_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn notification_channel(row: &SqliteRow) -> MastResult<NotificationChannel> {
+    Ok(NotificationChannel {
+        id: id(row, "id")?,
+        user_id: id(row, "user_id")?,
+        kind: parse_enum(row, "kind", NotificationChannelKind::parse)?,
+        display_name: get(row, "display_name")?,
+        config_enc: get(row, "config_enc")?,
+        enabled: flag(row, "enabled")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn audit_event(row: &SqliteRow) -> MastResult<AuditEvent> {
+    Ok(AuditEvent {
+        seq: get(row, "seq")?,
+        id: id(row, "id")?,
+        occurred_at: get(row, "occurred_at")?,
+        event_type: get(row, "event_type")?,
+        actor_kind: parse_enum(row, "actor_kind", ActorKind::parse)?,
+        actor_id: get(row, "actor_id")?,
+        owner_user_id: opt_id(row, "owner_user_id")?,
+        vault_id: opt_id(row, "vault_id")?,
+        service_id: opt_id(row, "service_id")?,
+        credential_id: opt_id(row, "credential_id")?,
+        capability: get(row, "capability")?,
+        decision: parse_enum(row, "decision", AuditDecision::parse)?,
+        reason: get(row, "reason")?,
+        sanitized_meta_json: get(row, "sanitized_meta_json")?,
+        prev_hash: get(row, "prev_hash")?,
+        event_hash: get(row, "event_hash")?,
+    })
+}
