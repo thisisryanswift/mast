@@ -1,0 +1,865 @@
+//! Hybrid wait-then-ticket JIT Approval coordinator (ADR 0004, architecture §6).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use mast_core::{
+    ActorKind, Agent, ApprovalRequest, ApprovalRequestId, ApprovalStatus, AuditDecision,
+    AuditEventId, DecisionScope, EphemeralLease, Grant, GrantId, LeaseId, MastError, MastResult,
+    NewAuditEvent, PolicyEffect, PolicyRule, PolicyRuleId, SecretString, Service, UserId, Vault,
+    VaultLockPolicy, WrapperKind, canonical_json_string, compute_call_hash,
+};
+use mast_crypto::{Argon2KdfParams, Key256, VaultKeyRing};
+use mast_store::Store;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use tokio::time::Instant;
+
+use crate::notify::{ApprovalAlert, NotificationDispatcher, decrypt_channel_config};
+
+/// Default inline hold window before falling back to a `pending_approval` ticket.
+pub const DEFAULT_HOLD_WINDOW: Duration = Duration::from_secs(20);
+/// Default lifetime of a pending Approval Request.
+pub const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(600);
+/// Window an `approve_once` Lease stays claimable for an idempotent retry.
+pub const ONCE_LEASE_WINDOW_MS: i64 = 300_000;
+/// Maximum `approve_lease` TTL (24h).
+pub const MAX_LEASE_TTL_SECONDS: i64 = 86_400;
+
+const ARGS_PREVIEW_MAX_CHARS: usize = 300;
+const BROADCAST_CAPACITY: usize = 256;
+
+#[derive(Clone, Debug)]
+pub struct JitConfig {
+    pub hold_window: Duration,
+    pub default_request_ttl: Duration,
+    /// Origin of the MAST PWA, used for deep links `{public_base_url}/approve/{id}`.
+    pub public_base_url: String,
+    /// Host key encrypting `notification_channels.config_enc`.
+    pub channel_enc_key: Key256,
+}
+
+impl JitConfig {
+    /// Config with the default 20s hold window and 10 minute request TTL.
+    pub fn new(public_base_url: impl Into<String>, channel_enc_key: Key256) -> Self {
+        Self {
+            hold_window: DEFAULT_HOLD_WINDOW,
+            default_request_ttl: DEFAULT_REQUEST_TTL,
+            public_base_url: public_base_url.into(),
+            channel_enc_key,
+        }
+    }
+
+    pub fn review_url(&self, approval_id: &ApprovalRequestId) -> String {
+        format!(
+            "{}{}",
+            self.public_base_url.trim_end_matches('/'),
+            review_path(approval_id)
+        )
+    }
+}
+
+/// PWA path for an Approval Request card.
+pub fn review_path(approval_id: &ApprovalRequestId) -> String {
+    format!("/approve/{approval_id}")
+}
+
+/// A call that hit an `ask` decision. The caller has already resolved and
+/// authenticated these rows; the coordinator re-checks their consistency.
+#[derive(Clone, Debug)]
+pub struct JitRequestInput {
+    pub grant: Grant,
+    pub agent: Agent,
+    pub service: Service,
+    pub vault: Vault,
+    pub capability: String,
+    /// Raw tool arguments: hashed into `call_hash`, then scrubbed before storage.
+    pub args: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JitOutcome {
+    ApprovedInline {
+        approval_id: ApprovalRequestId,
+        lease_id: Option<LeaseId>,
+    },
+    PendingTicket {
+        approval_id: ApprovalRequestId,
+        review_path: String,
+        expires_at: i64,
+        retry_hint: String,
+    },
+    Denied {
+        reason: String,
+        cooldown_until: Option<i64>,
+    },
+    RateLimited {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionAction {
+    ApproveOnce,
+    ApproveLease { ttl_seconds: i64 },
+    PromoteAllow,
+    Deny,
+}
+
+impl DecisionAction {
+    fn scope(self) -> Option<DecisionScope> {
+        match self {
+            Self::ApproveOnce => Some(DecisionScope::Once),
+            Self::ApproveLease { .. } => Some(DecisionScope::Lease),
+            Self::PromoteAllow => Some(DecisionScope::PromoteAllow),
+            Self::Deny => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DecideInput {
+    pub approval_id: ApprovalRequestId,
+    pub approver_user_id: UserId,
+    pub decision: DecisionAction,
+    /// Enables one-step Unlock + Approve when the target Vault is RAM-Locked and locked.
+    pub vault_master_password: Option<SecretString>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecideOutput {
+    pub approval: ApprovalRequest,
+    pub lease_id: Option<LeaseId>,
+    pub vault_unlocked: bool,
+}
+
+/// Published on every decision; wakes inline waiters and feeds PWA live updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalBroadcastEvent {
+    pub approval_id: ApprovalRequestId,
+    pub approver_user_id: UserId,
+    pub status: ApprovalStatus,
+    pub decision_scope: Option<DecisionScope>,
+    pub lease_id: Option<LeaseId>,
+    pub decided_at: i64,
+}
+
+pub struct JitCoordinator<S: Store> {
+    store: Arc<S>,
+    keyring: Arc<VaultKeyRing>,
+    dispatcher: Arc<dyn NotificationDispatcher>,
+    config: JitConfig,
+    events_tx: broadcast::Sender<ApprovalBroadcastEvent>,
+}
+
+impl<S: Store + 'static> JitCoordinator<S> {
+    pub fn new(
+        store: Arc<S>,
+        keyring: Arc<VaultKeyRing>,
+        dispatcher: Arc<dyn NotificationDispatcher>,
+        config: JitConfig,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        Self {
+            store,
+            keyring,
+            dispatcher,
+            config,
+            events_tx,
+        }
+    }
+
+    pub fn config(&self) -> &JitConfig {
+        &self.config
+    }
+
+    /// Live decision stream (e.g. for PWA server-sent events).
+    pub fn subscribe(&self) -> broadcast::Receiver<ApprovalBroadcastEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Runs the hybrid wait-then-ticket protocol for an `ask` call.
+    pub async fn request_approval(
+        &self,
+        input: JitRequestInput,
+        now_ms: i64,
+    ) -> MastResult<JitOutcome> {
+        validate_request(&input, now_ms)?;
+        let JitRequestInput {
+            grant,
+            agent,
+            service,
+            vault,
+            capability,
+            args,
+        } = input;
+        let call_hash =
+            compute_call_hash(agent.id.as_str(), service.id.as_str(), &capability, &args);
+        let call_hash_hex = hex::encode(&call_hash);
+        let audit =
+            |event_type: &str, decision: AuditDecision, reason: &str, meta: Value| NewAuditEvent {
+                id: AuditEventId::new(),
+                occurred_at: now_ms,
+                event_type: event_type.into(),
+                actor_kind: ActorKind::Agent,
+                actor_id: Some(agent.id.to_string()),
+                owner_user_id: Some(vault.owner_user_id.clone()),
+                vault_id: Some(vault.id.clone()),
+                service_id: Some(service.id.clone()),
+                credential_id: None,
+                capability: Some(capability.clone()),
+                decision,
+                reason: reason.into(),
+                sanitized_meta_json: meta.to_string(),
+            };
+
+        // 1. Denial cooldown: an identical call denied recently is refused silently.
+        let cooldown_ms = grant.deny_cooldown_seconds.max(0).saturating_mul(1000);
+        if cooldown_ms > 0
+            && let Some(denied) = self
+                .store
+                .find_recent_denied_approval(&grant.id, &call_hash, now_ms - cooldown_ms)
+                .await?
+        {
+            let cooldown_until = denied.decided_at.unwrap_or(now_ms) + cooldown_ms;
+            self.store
+                .append_audit_event(audit(
+                    "approval.cooldown_blocked",
+                    AuditDecision::Deny,
+                    "identical call denied during cooldown",
+                    json!({
+                        "grant_id": grant.id,
+                        "denied_approval_id": denied.id,
+                        "call_hash": call_hash_hex,
+                        "cooldown_until": cooldown_until,
+                    }),
+                ))
+                .await?;
+            return Ok(JitOutcome::Denied {
+                reason: "an identical call was denied recently; cooldown in effect".into(),
+                cooldown_until: Some(cooldown_until),
+            });
+        }
+
+        // 3. Subscribe before persisting/notifying so no decision can be missed.
+        let mut events = self.events_tx.subscribe();
+
+        // Idempotent retry while still pending: reuse the ticket, no new alert.
+        let existing = self
+            .store
+            .list_approval_requests_for_approver(
+                &vault.owner_user_id,
+                Some(ApprovalStatus::Pending),
+            )
+            .await?
+            .into_iter()
+            .find(|r| r.grant_id == grant.id && r.call_hash == call_hash && r.expires_at > now_ms);
+
+        let approval = match existing {
+            Some(approval) => approval,
+            None => {
+                // 2. Per-grant pending cap.
+                let pending = self
+                    .store
+                    .count_pending_approvals_for_grant(&grant.id, now_ms)
+                    .await?;
+                if pending >= grant.max_pending_approvals {
+                    self.store
+                        .append_audit_event(audit(
+                            "approval.rate_limited",
+                            AuditDecision::Deny,
+                            "too many pending approval requests for grant",
+                            json!({
+                                "grant_id": grant.id,
+                                "pending": pending,
+                                "max_pending_approvals": grant.max_pending_approvals,
+                            }),
+                        ))
+                        .await?;
+                    return Ok(JitOutcome::RateLimited {
+                        reason: format!(
+                            "{pending} approval requests already pending for this grant (max {})",
+                            grant.max_pending_approvals
+                        ),
+                    });
+                }
+
+                // 4. Persist the durable ticket with scrubbed arguments only.
+                let sanitized = mast_policy::scrub_arguments(&args, service.audit_redaction_mode);
+                let ttl_ms =
+                    i64::try_from(self.config.default_request_ttl.as_millis()).unwrap_or(i64::MAX);
+                let approval = ApprovalRequest {
+                    id: ApprovalRequestId::new(),
+                    grant_id: grant.id.clone(),
+                    agent_id: agent.id.clone(),
+                    service_id: service.id.clone(),
+                    approver_user_id: vault.owner_user_id.clone(),
+                    capability: capability.clone(),
+                    call_hash: call_hash.clone(),
+                    sanitized_args_json: sanitized.to_string(),
+                    status: ApprovalStatus::Pending,
+                    decision_scope: None,
+                    decided_by_user_id: None,
+                    decided_at: None,
+                    consumed_at: None,
+                    expires_at: now_ms.saturating_add(ttl_ms),
+                    created_at: now_ms,
+                };
+                self.store.create_approval_request(&approval).await?;
+
+                // 5. Audit.
+                self.store
+                    .append_audit_event(audit(
+                        "approval.requested",
+                        AuditDecision::Ask,
+                        "approval required",
+                        json!({
+                            "approval_id": approval.id,
+                            "grant_id": grant.id,
+                            "call_hash": call_hash_hex,
+                            "expires_at": approval.expires_at,
+                        }),
+                    ))
+                    .await?;
+
+                // 6. Fire-and-forget alerts.
+                let alert = ApprovalAlert {
+                    approval_id: approval.id.to_string(),
+                    agent_slug: agent.slug.clone(),
+                    vault_slug: vault.slug.clone(),
+                    service_slug: service.slug.clone(),
+                    capability: capability.clone(),
+                    sanitized_args_preview: args_preview(&sanitized),
+                    call_hash_short: call_hash_hex[..12].to_string(),
+                    vault_locked: self.vault_is_locked(&vault),
+                    review_url: self.config.review_url(&approval.id),
+                    expires_at: approval.expires_at,
+                };
+                self.dispatch_alerts(&vault.owner_user_id, alert, now_ms)
+                    .await;
+                approval
+            }
+        };
+
+        // 7. Hold the call open for an inline decision.
+        let started = Instant::now();
+        let deadline = started + self.config.hold_window;
+        loop {
+            let event = match tokio::time::timeout_at(deadline, events.recv()).await {
+                Err(_elapsed) => break,
+                Ok(Ok(event)) => event,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    // Missed events: re-read the durable state instead.
+                    match self.store.get_approval_request(&approval.id).await? {
+                        Some(r) if r.status != ApprovalStatus::Pending => ApprovalBroadcastEvent {
+                            approval_id: r.id.clone(),
+                            approver_user_id: r.approver_user_id.clone(),
+                            status: r.status,
+                            decision_scope: r.decision_scope,
+                            lease_id: None,
+                            decided_at: r.decided_at.unwrap_or(now_ms),
+                        },
+                        _ => continue,
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+            };
+            if event.approval_id != approval.id {
+                continue;
+            }
+            let at = now_ms + elapsed_ms(started);
+            return match event.status {
+                ApprovalStatus::Approved => {
+                    let lease = self
+                        .consume_approved_call(&grant.id, &capability, &call_hash, at)
+                        .await?;
+                    match (lease, event.decision_scope) {
+                        (Some(lease), _) => Ok(JitOutcome::ApprovedInline {
+                            approval_id: approval.id,
+                            lease_id: Some(lease.id),
+                        }),
+                        (None, Some(DecisionScope::PromoteAllow)) => {
+                            Ok(JitOutcome::ApprovedInline {
+                                approval_id: approval.id,
+                                lease_id: None,
+                            })
+                        }
+                        (None, _) => Ok(JitOutcome::Denied {
+                            reason: "approved lease is no longer available".into(),
+                            cooldown_until: None,
+                        }),
+                    }
+                }
+                ApprovalStatus::Denied => Ok(JitOutcome::Denied {
+                    reason: "denied by vault owner".into(),
+                    cooldown_until: (cooldown_ms > 0).then(|| event.decided_at + cooldown_ms),
+                }),
+                _ => Ok(JitOutcome::Denied {
+                    reason: "approval request is no longer pending".into(),
+                    cooldown_until: None,
+                }),
+            };
+        }
+
+        let review_path = review_path(&approval.id);
+        let retry_hint = format!(
+            "Approval is pending. Ask the vault owner to review {}; after approval, retry the \
+             identical call (same tool and arguments) before the request expires. Changing any \
+             argument requires a new approval.",
+            self.config.review_url(&approval.id)
+        );
+        Ok(JitOutcome::PendingTicket {
+            approval_id: approval.id,
+            review_path,
+            expires_at: approval.expires_at,
+            retry_hint,
+        })
+    }
+
+    /// Atomically claims one use of a Lease matching this exact call (used for the
+    /// inline path and for idempotent retries after a `PendingTicket`). When a
+    /// single-use Lease is exhausted its Approval Request is marked `consumed`.
+    pub async fn consume_approved_call(
+        &self,
+        grant_id: &GrantId,
+        capability: &str,
+        call_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<EphemeralLease>> {
+        let lease = self
+            .store
+            .try_consume_matching_lease(grant_id, capability, call_hash, now_ms)
+            .await?;
+        if let Some(lease) = &lease
+            && lease.remaining_uses == Some(0)
+        {
+            self.store
+                .mark_approval_consumed(&lease.approval_request_id, now_ms)
+                .await?;
+        }
+        Ok(lease)
+    }
+
+    /// Applies an authenticated User's decision to a pending Approval Request.
+    pub async fn decide_approval(
+        &self,
+        input: DecideInput,
+        now_ms: i64,
+    ) -> MastResult<DecideOutput> {
+        // 1. Load + authorize (fail closed; don't reveal other Users' requests).
+        let approval = self
+            .store
+            .get_approval_request(&input.approval_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("approval request not found".into()))?;
+        if approval.approver_user_id != input.approver_user_id {
+            return Err(MastError::Forbidden(
+                "only the vault owner may decide this approval request".into(),
+            ));
+        }
+        let grant = self
+            .store
+            .get_grant_by_id(&approval.grant_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("grant not found".into()))?;
+        let service = self
+            .store
+            .get_service_by_id(&approval.service_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("service not found".into()))?;
+        let vault = self
+            .store
+            .get_vault_by_id(&service.vault_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("vault not found".into()))?;
+        if vault.owner_user_id != input.approver_user_id {
+            return Err(MastError::Forbidden(
+                "only the vault owner may decide this approval request".into(),
+            ));
+        }
+
+        let approving = input.decision != DecisionAction::Deny;
+        if let DecisionAction::ApproveLease { ttl_seconds } = input.decision
+            && !(1..=MAX_LEASE_TTL_SECONDS).contains(&ttl_seconds)
+        {
+            return Err(MastError::Validation(format!(
+                "lease ttl_seconds must be between 1 and {MAX_LEASE_TTL_SECONDS}"
+            )));
+        }
+        if approving
+            && (grant.revoked_at.is_some() || grant.expires_at.is_some_and(|e| e <= now_ms))
+        {
+            return Err(MastError::Forbidden("grant is no longer active".into()));
+        }
+
+        // 2. Unlock + Approve: verify the master password before deciding, but only
+        // publish the Vault Key into the keyring once the decision has succeeded.
+        let mut unwrapped_key = None;
+        if approving && self.vault_is_locked(&vault) {
+            let Some(password) = input.vault_master_password.as_ref() else {
+                return Err(MastError::VaultLocked(
+                    "vault is locked; provide master password to unlock and approve".into(),
+                ));
+            };
+            match self.unwrap_with_password(&vault, password).await {
+                Ok(key) => unwrapped_key = Some(key),
+                Err(error) => {
+                    self.audit_user(
+                        &input.approver_user_id,
+                        &vault,
+                        &approval,
+                        "vault.unlock_failed",
+                        AuditDecision::Deny,
+                        "master password unlock failed during approval",
+                        json!({ "approval_id": approval.id }),
+                        now_ms,
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            }
+        }
+
+        // 3. Atomic decision.
+        let status = if approving {
+            ApprovalStatus::Approved
+        } else {
+            ApprovalStatus::Denied
+        };
+        let decided = self
+            .store
+            .decide_approval_request(
+                &approval.id,
+                &input.approver_user_id,
+                status,
+                input.decision.scope(),
+                now_ms,
+            )
+            .await?
+            .ok_or_else(|| {
+                MastError::Conflict("approval request is no longer pending or has expired".into())
+            })?;
+
+        let mut vault_unlocked = false;
+        if let Some(key) = unwrapped_key {
+            self.keyring.unlock(
+                vault.id.clone(),
+                key,
+                vault.lock_policy,
+                vault.auto_lock_seconds,
+            );
+            vault_unlocked = true;
+            self.audit_user(
+                &input.approver_user_id,
+                &vault,
+                &decided,
+                "vault.unlocked",
+                AuditDecision::Info,
+                "vault unlocked with master password during approval",
+                json!({ "approval_id": decided.id }),
+                now_ms,
+            )
+            .await?;
+        }
+
+        // 4. Materialize the decision.
+        let once_lease = |expires_at: i64| EphemeralLease {
+            id: LeaseId::new(),
+            approval_request_id: decided.id.clone(),
+            grant_id: decided.grant_id.clone(),
+            capability: decided.capability.clone(),
+            call_hash: Some(decided.call_hash.clone()),
+            remaining_uses: Some(1),
+            expires_at,
+            revoked_at: None,
+            created_at: now_ms,
+        };
+        let lease = match input.decision {
+            DecisionAction::ApproveOnce => Some(once_lease(now_ms + ONCE_LEASE_WINDOW_MS)),
+            DecisionAction::ApproveLease { ttl_seconds } => Some(EphemeralLease {
+                id: LeaseId::new(),
+                approval_request_id: decided.id.clone(),
+                grant_id: decided.grant_id.clone(),
+                capability: decided.capability.clone(),
+                call_hash: None,
+                remaining_uses: None,
+                expires_at: now_ms + ttl_seconds * 1000,
+                revoked_at: None,
+                created_at: now_ms,
+            }),
+            DecisionAction::PromoteAllow => {
+                let mut rules = self.store.list_policy_rules(&grant.id).await?;
+                if !rules.iter().any(|r| {
+                    r.capability == decided.capability
+                        && r.effect == PolicyEffect::Allow
+                        && r.constraints_json.trim() == "{}"
+                }) {
+                    rules.push(PolicyRule {
+                        id: PolicyRuleId::new(),
+                        grant_id: grant.id.clone(),
+                        capability: decided.capability.clone(),
+                        effect: PolicyEffect::Allow,
+                        constraints_json: "{}".into(),
+                        priority: 0,
+                        created_at: now_ms,
+                        updated_at: now_ms,
+                    });
+                    self.store.replace_policy_rules(&grant.id, &rules).await?;
+                }
+                Some(once_lease(now_ms + ONCE_LEASE_WINDOW_MS))
+            }
+            DecisionAction::Deny => None,
+        };
+        if let Some(lease) = &lease {
+            self.store.create_lease(lease).await?;
+        }
+        let lease_id = lease.map(|l| l.id);
+
+        // 5. Audit.
+        self.audit_user(
+            &input.approver_user_id,
+            &vault,
+            &decided,
+            "approval.decided",
+            if approving {
+                AuditDecision::Allow
+            } else {
+                AuditDecision::Deny
+            },
+            if approving {
+                "approved by vault owner"
+            } else {
+                "denied by vault owner"
+            },
+            json!({
+                "approval_id": decided.id,
+                "grant_id": decided.grant_id,
+                "status": decided.status.as_str(),
+                "decision_scope": decided.decision_scope.map(|s| s.as_str()),
+                "lease_id": lease_id,
+                "vault_unlocked": vault_unlocked,
+            }),
+            now_ms,
+        )
+        .await?;
+
+        // 6. Wake any inline waiter (no receivers is fine).
+        let _ = self.events_tx.send(ApprovalBroadcastEvent {
+            approval_id: decided.id.clone(),
+            approver_user_id: decided.approver_user_id.clone(),
+            status: decided.status,
+            decision_scope: decided.decision_scope,
+            lease_id: lease_id.clone(),
+            decided_at: decided.decided_at.unwrap_or(now_ms),
+        });
+
+        Ok(DecideOutput {
+            approval: decided,
+            lease_id,
+            vault_unlocked,
+        })
+    }
+
+    fn vault_is_locked(&self, vault: &Vault) -> bool {
+        vault.lock_policy == VaultLockPolicy::RamLocked && !self.keyring.is_unlocked(&vault.id)
+    }
+
+    async fn unwrap_with_password(
+        &self,
+        vault: &Vault,
+        password: &SecretString,
+    ) -> MastResult<Key256> {
+        let wrappers = self.store.list_vault_key_wrappers(&vault.id).await?;
+        let mut candidates = wrappers
+            .iter()
+            .filter(|w| w.wrapper_kind == WrapperKind::MasterPassword)
+            .peekable();
+        if candidates.peek().is_none() {
+            return Err(MastError::VaultLocked(
+                "vault has no master password wrapper".into(),
+            ));
+        }
+        for wrapper in candidates {
+            let Some(params) = wrapper
+                .kdf_params_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Argon2KdfParams>(raw).ok())
+            else {
+                continue;
+            };
+            let Ok(kek_version) = u32::try_from(wrapper.kek_version) else {
+                continue;
+            };
+            if let Ok(key) = mast_crypto::unwrap_vault_key_with_password(
+                password,
+                &params,
+                &vault.id,
+                kek_version,
+                &wrapper.wrapped_vk,
+            ) {
+                return Ok(key);
+            }
+        }
+        Err(MastError::Unauthorized(
+            "invalid vault master password".into(),
+        ))
+    }
+
+    async fn dispatch_alerts(&self, user_id: &UserId, alert: ApprovalAlert, now_ms: i64) {
+        let channels = match self
+            .store
+            .list_notification_channels_for_user(user_id)
+            .await
+        {
+            Ok(channels) => channels,
+            Err(error) => {
+                tracing::warn!(%error, "failed to list notification channels");
+                return;
+            }
+        };
+        for channel in channels.into_iter().filter(|c| c.enabled) {
+            let config = match decrypt_channel_config(&self.config.channel_enc_key, &channel) {
+                Ok(config) => config,
+                Err(error) => {
+                    tracing::warn!(channel_id = %channel.id, %error, "undecryptable notification channel");
+                    let _ = self
+                        .store
+                        .append_audit_event(delivery_failed_event(
+                            user_id,
+                            channel.id.as_str(),
+                            &alert.approval_id,
+                            "channel config could not be decrypted",
+                            now_ms,
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+            let store = Arc::clone(&self.store);
+            let dispatcher = Arc::clone(&self.dispatcher);
+            let alert = alert.clone();
+            let user_id = user_id.clone();
+            tokio::spawn(async move {
+                let failure = match dispatcher.send(&config, &alert).await {
+                    Ok(result) if result.delivered => None,
+                    Ok(result) => Some(result.detail),
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(detail) = failure {
+                    tracing::warn!(channel_id = %channel.id, %detail, "approval alert delivery failed");
+                    let _ = store
+                        .append_audit_event(delivery_failed_event(
+                            &user_id,
+                            channel.id.as_str(),
+                            &alert.approval_id,
+                            &detail,
+                            now_ms,
+                        ))
+                        .await;
+                }
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_user(
+        &self,
+        user_id: &UserId,
+        vault: &Vault,
+        approval: &ApprovalRequest,
+        event_type: &str,
+        decision: AuditDecision,
+        reason: &str,
+        meta: Value,
+        now_ms: i64,
+    ) -> MastResult<()> {
+        self.store
+            .append_audit_event(NewAuditEvent {
+                id: AuditEventId::new(),
+                occurred_at: now_ms,
+                event_type: event_type.into(),
+                actor_kind: ActorKind::User,
+                actor_id: Some(user_id.to_string()),
+                owner_user_id: Some(vault.owner_user_id.clone()),
+                vault_id: Some(vault.id.clone()),
+                service_id: Some(approval.service_id.clone()),
+                credential_id: None,
+                capability: Some(approval.capability.clone()),
+                decision,
+                reason: reason.into(),
+                sanitized_meta_json: meta.to_string(),
+            })
+            .await
+            .map(|_| ())
+    }
+}
+
+fn validate_request(input: &JitRequestInput, now_ms: i64) -> MastResult<()> {
+    let JitRequestInput {
+        grant,
+        agent,
+        service,
+        vault,
+        ..
+    } = input;
+    if grant.agent_id != agent.id || grant.service_id != service.id || service.vault_id != vault.id
+    {
+        return Err(MastError::Validation(
+            "grant, agent, service, and vault do not belong together".into(),
+        ));
+    }
+    if grant.revoked_at.is_some() || grant.expires_at.is_some_and(|e| e <= now_ms) {
+        return Err(MastError::Forbidden("grant is no longer active".into()));
+    }
+    if agent.disabled_at.is_some() {
+        return Err(MastError::Forbidden("agent is disabled".into()));
+    }
+    if !service.enabled {
+        return Err(MastError::Forbidden("service is disabled".into()));
+    }
+    if input.capability.is_empty() {
+        return Err(MastError::Validation("capability is required".into()));
+    }
+    Ok(())
+}
+
+fn args_preview(sanitized: &Value) -> String {
+    let canonical = canonical_json_string(sanitized);
+    match canonical.char_indices().nth(ARGS_PREVIEW_MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &canonical[..end]),
+        None => canonical,
+    }
+}
+
+fn elapsed_ms(started: Instant) -> i64 {
+    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+fn delivery_failed_event(
+    user_id: &UserId,
+    channel_id: &str,
+    approval_id: &str,
+    detail: &str,
+    now_ms: i64,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: AuditEventId::new(),
+        occurred_at: now_ms,
+        event_type: "notification.delivery_failed".into(),
+        actor_kind: ActorKind::System,
+        actor_id: None,
+        owner_user_id: Some(user_id.clone()),
+        vault_id: None,
+        service_id: None,
+        credential_id: None,
+        capability: None,
+        decision: AuditDecision::Error,
+        reason: "approval alert delivery failed".into(),
+        sanitized_meta_json: json!({
+            "channel_id": channel_id,
+            "approval_id": approval_id,
+            "detail": detail,
+        })
+        .to_string(),
+    }
+}

@@ -1,1 +1,15 @@
 //! Slice 2 Hybrid wait-then-ticket JIT Approval coordinator, leases, cooldowns, and alert dispatchers.
+
+pub mod coordinator;
+pub mod notify;
+
+pub use coordinator::{
+    ApprovalBroadcastEvent, DEFAULT_HOLD_WINDOW, DEFAULT_REQUEST_TTL, DecideInput, DecideOutput,
+    DecisionAction, JitConfig, JitCoordinator, JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS,
+    ONCE_LEASE_WINDOW_MS, review_path,
+};
+pub use notify::{
+    ApprovalAlert, ChannelConfig, DeliveryResult, HttpNotificationDispatcher,
+    NotificationDispatcher, SIGNATURE_HEADER, decrypt_channel_config, encrypt_channel_config,
+    hmac_sha512, sign_webhook_body, test_channel,
+};
