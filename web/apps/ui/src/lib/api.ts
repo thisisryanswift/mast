@@ -1,0 +1,217 @@
+import type * as T from "./types";
+
+const API_BASE = "/api/v1";
+const MUTATING = new Set(["POST", "PATCH", "PUT", "DELETE"]);
+
+/** Typed error carrying the server's error envelope. Messages never contain secrets. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: T.ErrorCode;
+  readonly details: Record<string, unknown>;
+
+  constructor(status: number, code: T.ErrorCode, message: string, details: Record<string, unknown> = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+
+  get isStepUpRequired(): boolean {
+    return this.code === "step_up_required";
+  }
+}
+
+/**
+ * Invoked when the server answers `403 step_up_required`. Resolve `true` once the
+ * User has completed step-up (Passkey or password) so the request is retried once;
+ * resolve `false` to surface the original error.
+ */
+export type StepUpHandler = () => Promise<boolean>;
+
+export type ApiClientOptions = {
+  fetch?: typeof fetch;
+  baseUrl?: string;
+  onStepUpRequired?: StepUpHandler;
+};
+
+type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+
+const FALLBACK_CODES: Record<number, T.ErrorCode> = {
+  400: "validation_error",
+  401: "unauthorized",
+  403: "forbidden",
+  404: "not_found",
+  409: "conflict",
+  422: "validation_error",
+  423: "vault_locked",
+  429: "rate_limited",
+};
+
+async function toApiError(res: Response): Promise<ApiError> {
+  let body: unknown = null;
+  try {
+    body = await res.json();
+  } catch {
+    /* non-JSON error body */
+  }
+  const env = body as Partial<T.ErrorEnvelope> | null;
+  if (env && typeof env === "object" && env.error && typeof env.error.code === "string") {
+    return new ApiError(res.status, env.error.code, env.error.message ?? res.statusText, env.error.details ?? {});
+  }
+  const code = FALLBACK_CODES[res.status] ?? "internal_error";
+  return new ApiError(res.status, code, res.statusText || `Request failed (${res.status})`);
+}
+
+function qs(params: Record<string, string | number | undefined | null>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") sp.set(k, String(v));
+  }
+  const s = sp.toString();
+  return s ? `?${s}` : "";
+}
+
+const enc = encodeURIComponent;
+
+export function createApiClient(opts: ApiClientOptions = {}) {
+  const doFetch = opts.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
+  const base = opts.baseUrl ?? API_BASE;
+  let stepUpHandler: StepUpHandler | undefined = opts.onStepUpRequired;
+
+  async function send(method: Method, path: string, body?: unknown): Promise<Response> {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (MUTATING.has(method)) headers["X-MAST-CSRF"] = "1";
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    return doFetch(`${base}${path}`, {
+      method,
+      headers,
+      credentials: "include",
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  async function request<R>(method: Method, path: string, body?: unknown): Promise<R> {
+    let res = await send(method, path, body);
+    if (!res.ok) {
+      let err = await toApiError(res);
+      if (err.isStepUpRequired && stepUpHandler) {
+        const ok = await stepUpHandler();
+        if (!ok) throw err;
+        res = await send(method, path, body);
+        if (!res.ok) {
+          err = await toApiError(res);
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+    if (res.status === 204) return undefined as R;
+    const text = await res.text();
+    return (text ? JSON.parse(text) : undefined) as R;
+  }
+
+  const get = <R>(p: string) => request<R>("GET", p);
+  const post = <R>(p: string, b?: unknown) => request<R>("POST", p, b ?? {});
+  const patch = <R>(p: string, b: unknown) => request<R>("PATCH", p, b);
+  const put = <R>(p: string, b: unknown) => request<R>("PUT", p, b);
+  const del = (p: string) => request<void>("DELETE", p);
+
+  return {
+    setStepUpHandler(h: StepUpHandler | undefined) {
+      stepUpHandler = h;
+    },
+
+    // §1 Health & Auth
+    health: () => get<T.HealthDto>("/health"),
+    authStatus: () => get<T.AuthStatusDto>("/auth/status"),
+    setup: (b: T.SetupRequest) => post<T.SetupResponse>("/auth/setup", b),
+    login: (b: T.LoginRequest) => post<T.LoginResponse>("/auth/login", b),
+    logout: () => post<void>("/auth/logout"),
+    me: () => get<T.MeResponse>("/auth/me"),
+    stepUpPassword: (password: string) => post<T.StepUpResponse>("/auth/step-up/password", { password }),
+    passkeyRegisterStart: (label: string) =>
+      post<T.PasskeyRegisterStart>("/auth/passkeys/register/start", { label }),
+    passkeyRegisterFinish: (b: { challenge_id: string; label: string; credential: object }) =>
+      post<{ passkey: T.PasskeyDto }>("/auth/passkeys/register/finish", b),
+    deletePasskey: (id: string) => del(`/auth/passkeys/${enc(id)}`),
+    passkeyLoginStart: (username: string) =>
+      post<T.PasskeyAssertionStart>("/auth/passkeys/login/start", { username }),
+    passkeyLoginFinish: (b: { challenge_id: string; credential: object }) =>
+      post<T.LoginResponse>("/auth/passkeys/login/finish", b),
+    stepUpPasskeyStart: () => post<T.PasskeyAssertionStart>("/auth/step-up/passkey/start"),
+    stepUpPasskeyFinish: (b: { challenge_id: string; credential: object }) =>
+      post<T.StepUpResponse>("/auth/step-up/passkey/finish", b),
+
+    // §2 Vaults
+    listVaults: () => get<{ vaults: T.VaultDto[] }>("/vaults"),
+    createVault: (b: T.CreateVaultRequest) => post<{ vault: T.VaultDto }>("/vaults", b),
+    patchVault: (id: string, b: T.PatchVaultRequest) => patch<{ vault: T.VaultDto }>(`/vaults/${enc(id)}`, b),
+    deleteVault: (id: string) => del(`/vaults/${enc(id)}`),
+    lockVault: (id: string) => post<{ vault: T.VaultDto }>(`/vaults/${enc(id)}/lock`),
+    unlockVault: (id: string, master_password?: string) =>
+      post<{ vault: T.VaultDto }>(`/vaults/${enc(id)}/unlock`, master_password ? { master_password } : {}),
+    panicLock: () => post<{ locked_vault_ids: string[] }>("/vaults/panic-lock"),
+    exportRecoveryKit: (id: string, recipient_public_key?: string) =>
+      post<T.RecoveryKitResponse>(
+        `/vaults/${enc(id)}/recovery-kit`,
+        recipient_public_key ? { recipient_public_key } : {},
+      ),
+
+    // §3 Services
+    listServices: (vaultId: string) => get<{ services: T.ServiceDto[] }>(`/vaults/${enc(vaultId)}/services`),
+    createService: (vaultId: string, b: T.CreateServiceRequest) =>
+      post<{ service: T.ServiceDto }>(`/vaults/${enc(vaultId)}/services`, b),
+    getService: (id: string) => get<{ service: T.ServiceDto }>(`/services/${enc(id)}`),
+    patchService: (id: string, b: T.PatchServiceRequest) =>
+      patch<{ service: T.ServiceDto }>(`/services/${enc(id)}`, b),
+    deleteService: (id: string) => del(`/services/${enc(id)}`),
+    oauthStart: (id: string, b: T.OAuthStartRequest) =>
+      post<T.OAuthStartResponse>(`/services/${enc(id)}/oauth/start`, b),
+    oauthPasteRedirect: (id: string, b: { state: string; pasted_redirect_url: string }) =>
+      post<T.OAuthPasteRedirectResponse>(`/services/${enc(id)}/oauth/paste-redirect`, b),
+    syncTools: (id: string) => post<T.ToolSyncResponse>(`/services/${enc(id)}/tools/sync`),
+
+    // §4 Agents, Tokens & Grants
+    listAgents: () => get<{ agents: T.AgentDto[] }>("/agents"),
+    createAgent: (b: T.CreateAgentRequest) => post<{ agent: T.AgentDto }>("/agents", b),
+    deleteAgent: (id: string) => del(`/agents/${enc(id)}`),
+    mintToken: (agentId: string, b: T.MintTokenRequest) =>
+      post<T.MintTokenResponse>(`/agents/${enc(agentId)}/tokens`, b),
+    revokeToken: (agentId: string, tokenId: string) => del(`/agents/${enc(agentId)}/tokens/${enc(tokenId)}`),
+    listGrants: (q: { agent_id?: string; service_id?: string } = {}) =>
+      get<{ grants: T.GrantDto[] }>(`/grants${qs(q)}`),
+    createGrant: (b: T.CreateGrantRequest) => post<{ grant: T.GrantDto }>("/grants", b),
+    patchGrant: (id: string, b: T.PatchGrantRequest) => patch<{ grant: T.GrantDto }>(`/grants/${enc(id)}`, b),
+    putGrantRules: (id: string, rules: T.PolicyRuleInput[]) =>
+      put<{ grant: T.GrantDto }>(`/grants/${enc(id)}/rules`, { rules }),
+    deleteGrant: (id: string) => del(`/grants/${enc(id)}`),
+
+    // §5 Approvals & Notifications
+    listApprovals: (status?: T.ApprovalStatus) =>
+      get<{ approvals: T.ApprovalRequestDto[] }>(`/approvals${qs({ status })}`),
+    getApproval: (id: string) => get<{ approval: T.ApprovalRequestDto }>(`/approvals/${enc(id)}`),
+    decideApproval: (id: string, b: T.DecideRequest) => post<T.DecideResponse>(`/approvals/${enc(id)}/decide`, b),
+    listChannels: () => get<{ channels: T.NotificationChannelDto[] }>("/notifications/channels"),
+    createChannel: (b: T.CreateChannelRequest) =>
+      post<{ channel: T.NotificationChannelDto }>("/notifications/channels", b),
+    deleteChannel: (id: string) => del(`/notifications/channels/${enc(id)}`),
+    testChannel: (id: string) => post<T.ChannelTestResponse>(`/notifications/channels/${enc(id)}/test`),
+
+    // §6 Audit
+    listAudit: (q: T.AuditQuery = {}) => get<T.AuditListResponse>(`/audit${qs(q)}`),
+    verifyAudit: () => post<T.AuditVerifyResponse>("/audit/verify"),
+  };
+}
+
+export type ApiClient = ReturnType<typeof createApiClient>;
+
+/** App-wide client. The StepUpProvider installs the step-up handler at mount. */
+export const api: ApiClient = createApiClient();
+
+export function errorMessage(e: unknown): string {
+  if (e instanceof ApiError) return e.message;
+  if (e instanceof Error) return e.message;
+  return "Unexpected error";
+}

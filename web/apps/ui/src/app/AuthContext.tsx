@@ -1,0 +1,54 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import type { AuthStatusDto } from "@/lib/types";
+import { useApi } from "./ApiContext";
+
+type AuthState = {
+  status: AuthStatusDto | null;
+  loading: boolean;
+  error: string | null;
+  refresh: () => Promise<void>;
+  setStepUpValidUntil: (ms: number) => void;
+};
+
+const AuthContext = createContext<AuthState | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const api = useApi();
+  const [status, setStatus] = useState<AuthStatusDto | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await api.authStatus());
+      setError(null);
+    } catch (e) {
+      // Fail closed: unknown auth state is treated as unauthenticated.
+      setStatus(null);
+      setError(e instanceof Error ? e.message : "Unable to reach MAST");
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const setStepUpValidUntil = useCallback(
+    (ms: number) => setStatus((s) => (s ? { ...s, step_up_valid_until: ms } : s)),
+    [],
+  );
+
+  const value = useMemo(
+    () => ({ status, loading, error, refresh, setStepUpValidUntil }),
+    [status, loading, error, refresh, setStepUpValidUntil],
+  );
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth(): AuthState {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error("useAuth must be used inside <AuthProvider>");
+  return ctx;
+}
