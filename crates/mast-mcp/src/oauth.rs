@@ -1,0 +1,1153 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use http::header::{AUTHORIZATION, HeaderName, HeaderValue, WWW_AUTHENTICATE};
+use mast_core::*;
+use mast_crypto::{
+    EnvelopeAad, SealedRecord, VaultKeyRing, decrypt_blob, decrypt_record, encrypt_blob,
+    encrypt_record, generate_session_token, install_pq_crypto_provider,
+};
+use mast_store::Store;
+use reqwest::{Client, Response};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use url::Url;
+use zeroize::ZeroizeOnDrop;
+
+const SUITE: CryptoSuiteId = CryptoSuiteId::XChaCha20Poly1305V1;
+const FLOW_TTL_MS: i64 = 10 * 60 * 1000;
+const REFRESH_WINDOW_MS: i64 = 60_000;
+const OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Deserialize, Serialize, ZeroizeOnDrop)]
+pub struct OAuth21ClientSecretPayload {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub issuer: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, ZeroizeOnDrop)]
+pub struct OAuth21TokenPayload {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub token_type: String,
+    pub scope: Option<String>,
+    pub expires_at_ms: Option<i64>,
+}
+
+// Keep dynamically registered client material and rotated tokens in one
+// atomic Credential. Static client configuration stays a separate Credential.
+#[derive(Deserialize, Serialize)]
+struct StoredTokens {
+    #[serde(flatten)]
+    tokens: OAuth21TokenPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic_client: Option<RegisteredClient>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RegisteredClient {
+    client: OAuth21ClientSecretPayload,
+    basic_auth: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PendingClient {
+    registration: RegisteredClient,
+    dynamic: bool,
+    issuer_required: bool,
+    resource: String,
+    redirect_uri: String,
+}
+
+#[derive(Deserialize, Serialize, ZeroizeOnDrop)]
+pub struct StaticSecretPayload {
+    pub header_name: Option<String>,
+    pub value: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthCallbackMode {
+    ServerCallback,
+    PasteRedirect,
+}
+
+#[derive(Serialize)]
+pub struct StartedOAuthFlow {
+    pub state: String,
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub callback_mode: OAuthCallbackMode,
+    pub expires_at: i64,
+}
+
+#[derive(Debug)]
+pub struct CompletedOAuthFlow {
+    pub service: Service,
+    pub credential_id: CredentialId,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiscoveredOAuthMetadata {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub registration_endpoint: Option<String>,
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+    pub code_challenge_methods_supported: Option<Vec<String>>,
+    pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    #[serde(default)]
+    pub authorization_response_iss_parameter_supported: bool,
+}
+
+#[derive(Debug)]
+pub struct UpstreamAuthHeader {
+    pub header: Option<(HeaderName, HeaderValue)>,
+    pub credential_id: Option<CredentialId>,
+    generation: Option<[u8; 32]>,
+}
+
+impl UpstreamAuthHeader {
+    fn new(credential: &Credential, name: HeaderName, value: &str) -> MastResult<Self> {
+        let mut value = HeaderValue::from_str(value)
+            .map_err(|_| MastError::Unauthorized("Invalid upstream Credential header".into()))?;
+        value.set_sensitive(true);
+        Ok(Self {
+            header: Some((name, value)),
+            credential_id: Some(credential.id.clone()),
+            generation: Some(Sha256::digest(&credential.ciphertext).into()),
+        })
+    }
+}
+
+pub struct OAuthManager<S: Store + ?Sized> {
+    store: Arc<S>,
+    keyring: Arc<VaultKeyRing>,
+    client: Client,
+    service_locks: Mutex<HashMap<ServiceId, Weak<Mutex<()>>>>,
+}
+
+impl<S: Store + ?Sized> OAuthManager<S> {
+    pub fn new(store: Arc<S>, keyring: Arc<VaultKeyRing>) -> MastResult<Self> {
+        Ok(Self {
+            store,
+            keyring,
+            client: build_http_client()?,
+            service_locks: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn client(&self) -> Client {
+        self.client.clone()
+    }
+
+    async fn service_lock(&self, id: &ServiceId) -> Arc<Mutex<()>> {
+        let mut locks = self.service_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub async fn discover_metadata(
+        &self,
+        upstream_url: &str,
+    ) -> MastResult<DiscoveredOAuthMetadata> {
+        #[derive(Deserialize)]
+        struct ResourceMetadata {
+            resource: String,
+            authorization_servers: Vec<String>,
+        }
+
+        let resource = endpoint_url(upstream_url)?;
+        require_secure_discovery(&resource, &resource)?;
+        let well_known = metadata_url(&resource, "oauth-protected-resource", true);
+        let response = self
+            .client
+            .get(well_known)
+            .timeout(OAUTH_TIMEOUT)
+            .send()
+            .await;
+        let metadata: ResourceMetadata = match response {
+            Ok(response) if response.status().is_success() => read_json(response).await?,
+            _ => {
+                let response =
+                    checked_send(self.client.get(resource.clone()).timeout(OAUTH_TIMEOUT)).await?;
+                let advertised = (response.status() == http::StatusCode::UNAUTHORIZED)
+                    .then(|| {
+                        response
+                            .headers()
+                            .get_all(WWW_AUTHENTICATE)
+                            .iter()
+                            .filter_map(|value| value.to_str().ok())
+                            .find_map(resource_metadata_challenge)
+                    })
+                    .flatten();
+                let metadata_url = if let Some(advertised) = advertised {
+                    endpoint_url(advertised)?
+                } else if resource.path() != "/" {
+                    resource
+                        .join("/.well-known/oauth-protected-resource")
+                        .map_err(|_| upstream("Invalid protected resource metadata URL"))?
+                } else {
+                    return Err(upstream("Protected resource metadata was not advertised"));
+                };
+                require_secure_discovery(&resource, &metadata_url)?;
+                read_json(checked_send(self.client.get(metadata_url).timeout(OAUTH_TIMEOUT)).await?)
+                    .await?
+            }
+        };
+        if endpoint_url(&metadata.resource)? != resource {
+            return Err(upstream("Protected resource identifier mismatch"));
+        }
+        let issuer = metadata
+            .authorization_servers
+            .first()
+            .ok_or_else(|| upstream("No authorization server advertised"))?;
+        self.discover_issuer(issuer, &resource).await
+    }
+
+    async fn discover_issuer(
+        &self,
+        issuer: &str,
+        resource: &Url,
+    ) -> MastResult<DiscoveredOAuthMetadata> {
+        let issuer_url = endpoint_url(issuer)?;
+        require_secure_discovery(resource, &issuer_url)?;
+        if issuer_url.query().is_some() {
+            return Err(upstream("Invalid authorization server issuer"));
+        }
+        let response = checked_send(
+            self.client
+                .get(metadata_url(
+                    &issuer_url,
+                    "oauth-authorization-server",
+                    true,
+                ))
+                .timeout(OAUTH_TIMEOUT),
+        )
+        .await?;
+        let metadata: DiscoveredOAuthMetadata = if response.status().is_success() {
+            read_json(response).await?
+        } else {
+            read_json(
+                checked_send(
+                    self.client
+                        .get(metadata_url(&issuer_url, "openid-configuration", false))
+                        .timeout(OAUTH_TIMEOUT),
+                )
+                .await?,
+            )
+            .await?
+        };
+        if metadata.issuer != issuer {
+            return Err(upstream("Authorization server issuer mismatch"));
+        }
+        for endpoint in [&metadata.authorization_endpoint, &metadata.token_endpoint]
+            .into_iter()
+            .chain(metadata.registration_endpoint.iter())
+        {
+            require_secure_discovery(&issuer_url, &endpoint_url(endpoint)?)?;
+        }
+        if metadata
+            .code_challenge_methods_supported
+            .as_ref()
+            .is_some_and(|methods| !methods.iter().any(|method| method == "S256"))
+        {
+            return Err(upstream("Authorization server does not support PKCE S256"));
+        }
+        Ok(metadata)
+    }
+
+    pub async fn register_dynamic_client(
+        &self,
+        metadata: &DiscoveredOAuthMetadata,
+        redirect_uri: &str,
+        scopes: &[String],
+    ) -> MastResult<OAuth21ClientSecretPayload> {
+        Ok(self
+            .register_client(metadata, redirect_uri, scopes)
+            .await?
+            .client)
+    }
+
+    async fn register_client(
+        &self,
+        metadata: &DiscoveredOAuthMetadata,
+        redirect_uri: &str,
+        scopes: &[String],
+    ) -> MastResult<RegisteredClient> {
+        #[derive(Deserialize, ZeroizeOnDrop)]
+        struct Registration {
+            client_id: String,
+            client_secret: Option<String>,
+            token_endpoint_auth_method: Option<String>,
+        }
+
+        let endpoint = metadata
+            .registration_endpoint
+            .as_deref()
+            .ok_or_else(|| upstream("Dynamic client registration is unavailable"))?;
+        require_secure_discovery(&endpoint_url(&metadata.issuer)?, &endpoint_url(endpoint)?)?;
+        let methods = metadata.token_endpoint_auth_methods_supported.as_deref();
+        let method = if methods.is_some_and(|methods| methods.iter().any(|name| name == "none")) {
+            "none"
+        } else if methods
+            .is_some_and(|methods| methods.iter().any(|name| name == "client_secret_post"))
+        {
+            "client_secret_post"
+        } else if methods
+            .is_none_or(|methods| methods.iter().any(|name| name == "client_secret_basic"))
+        {
+            "client_secret_basic"
+        } else {
+            return Err(upstream(
+                "No supported dynamic client authentication method",
+            ));
+        };
+        let mut body = serde_json::json!({
+            "client_name": "MAST",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": method,
+        });
+        if !scopes.is_empty() {
+            body["scope"] = scopes.join(" ").into();
+        }
+        let mut result: Registration = read_json(
+            checked_send(
+                self.client
+                    .post(endpoint)
+                    .timeout(OAUTH_TIMEOUT)
+                    .json(&body),
+            )
+            .await?,
+        )
+        .await?;
+        if result.client_id.is_empty()
+            || result
+                .token_endpoint_auth_method
+                .as_deref()
+                .is_some_and(|returned| returned != method)
+            || (method != "none" && result.client_secret.as_ref().is_none_or(String::is_empty))
+        {
+            return Err(upstream("Invalid dynamic client registration"));
+        }
+        Ok(RegisteredClient {
+            basic_auth: method == "client_secret_basic",
+            client: OAuth21ClientSecretPayload {
+                client_id: std::mem::take(&mut result.client_id),
+                client_secret: if method == "none" {
+                    None
+                } else {
+                    result.client_secret.take()
+                },
+                authorization_endpoint: metadata.authorization_endpoint.clone(),
+                token_endpoint: metadata.token_endpoint.clone(),
+                issuer: Some(metadata.issuer.clone()),
+                scopes: scopes.to_vec(),
+            },
+        })
+    }
+
+    pub async fn start_oauth_flow(
+        &self,
+        service: &Service,
+        user_id: &UserId,
+        callback_mode: OAuthCallbackMode,
+        public_base_url: &str,
+        custom_redirect_uri: Option<&str>,
+        scopes: &[String],
+    ) -> MastResult<StartedOAuthFlow> {
+        require_oauth(service)?;
+        let vault = self.vault(service).await?;
+        if &vault.owner_user_id != user_id {
+            return Err(MastError::Forbidden("Vault ownership required".into()));
+        }
+        let redirect_uri = match callback_mode {
+            OAuthCallbackMode::ServerCallback => {
+                let base = endpoint_url(public_base_url)?;
+                if base.scheme() != "https" || base.query().is_some() {
+                    return Err(MastError::Validation(
+                        "Invalid HTTPS callback base URL".into(),
+                    ));
+                }
+                format!("{}/oauth/callback", base.as_str().trim_end_matches('/'))
+            }
+            OAuthCallbackMode::PasteRedirect => {
+                let url =
+                    endpoint_url(custom_redirect_uri.unwrap_or("http://127.0.0.1:0/callback"))?;
+                if url.query().is_some() || (url.scheme() != "https" && !loopback(&url)) {
+                    return Err(MastError::Validation("Invalid paste redirect URI".into()));
+                }
+                url.into()
+            }
+        };
+        let _lock = self.service_lock(&service.id).await.lock_owned().await;
+        self.keyring.get(&service.vault_id)?;
+        let resource = service_endpoint(service)?;
+        let (registration, dynamic, issuer_required) = match self
+            .read_payload(service, CredentialKind::Oauth21Client)
+            .await?
+        {
+            Some((_, client)) => (
+                RegisteredClient {
+                    client,
+                    basic_auth: false,
+                },
+                false,
+                false,
+            ),
+            None => {
+                let metadata = self.discover_metadata(resource.as_str()).await?;
+                let registration = self
+                    .register_client(&metadata, &redirect_uri, scopes)
+                    .await?;
+                (
+                    registration,
+                    true,
+                    metadata.authorization_response_iss_parameter_supported,
+                )
+            }
+        };
+        let pending = PendingClient {
+            registration,
+            dynamic,
+            issuer_required,
+            resource: resource.to_string(),
+            redirect_uri: redirect_uri.clone(),
+        };
+        let client = &pending.registration.client;
+        require_secure_discovery(&resource, &endpoint_url(&client.authorization_endpoint)?)?;
+        require_secure_discovery(&resource, &endpoint_url(&client.token_endpoint)?)?;
+        let scopes = if scopes.is_empty() {
+            &client.scopes
+        } else {
+            scopes
+        };
+        let (state, _) = generate_session_token();
+        let (verifier, _) = generate_session_token();
+        let state = state.expose_secret();
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose_secret()));
+        let key = self.keyring.get(&service.vault_id)?;
+        let key_version = key_version(vault.kek_version)?;
+        let seal = |field, secret: &str| {
+            encrypt_blob(
+                &key,
+                &flow_aad(service, state, field),
+                key_version,
+                secret.as_bytes(),
+            )
+        };
+        // Freeze the registration used by this flow. The winning callback installs its
+        // Credential, so a separate DCR enrollment cannot overwrite an active token's client.
+        let encoded = encode_secret(&pending)?;
+        let client_secret_enc = encrypt_blob(
+            &key,
+            &flow_aad(service, state, "oauth_client"),
+            key_version,
+            encoded.expose_secret(),
+        )?;
+        let timestamp = now_ms();
+        let flow = OAuthPendingFlow {
+            state: state.to_owned(),
+            service_id: service.id.clone(),
+            initiated_by_user: user_id.clone(),
+            pkce_verifier_enc: seal("pkce_verifier", verifier.expose_secret())?,
+            redirect_uri: redirect_uri.clone(),
+            issuer: client.issuer.clone(),
+            token_endpoint: client.token_endpoint.clone(),
+            client_id: client.client_id.clone(),
+            client_secret_enc: Some(client_secret_enc),
+            expires_at: timestamp + FLOW_TTL_MS,
+            created_at: timestamp,
+        };
+        let mut authorize = endpoint_url(&client.authorization_endpoint)?;
+        authorize
+            .query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &client.client_id)
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("state", state)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("resource", resource.as_str());
+        if !scopes.is_empty() {
+            authorize
+                .query_pairs_mut()
+                .append_pair("scope", &scopes.join(" "));
+        }
+        self.store.create_oauth_flow(&flow).await?;
+        Ok(StartedOAuthFlow {
+            state: flow.state,
+            authorize_url: authorize.into(),
+            redirect_uri,
+            callback_mode,
+            expires_at: flow.expires_at,
+        })
+    }
+
+    pub async fn complete_oauth_callback(
+        &self,
+        state: &str,
+        code: &str,
+        iss: Option<&str>,
+        now_ms: i64,
+    ) -> MastResult<CompletedOAuthFlow> {
+        if state.is_empty() || code.is_empty() {
+            return Err(MastError::Validation(
+                "OAuth state and code are required".into(),
+            ));
+        }
+        let flow = self
+            .store
+            .consume_oauth_flow(state)
+            .await?
+            .filter(|flow| flow.expires_at > now_ms)
+            .ok_or_else(|| MastError::Unauthorized("Invalid or expired OAuth state".into()))?;
+        if iss.is_some() && iss != flow.issuer.as_deref() {
+            return Err(MastError::Unauthorized("OAuth issuer mismatch".into()));
+        }
+        let service = self
+            .store
+            .get_service_by_id(&flow.service_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("Service".into()))?;
+        require_oauth(&service)?;
+        let vault = self.vault(&service).await?;
+        if vault.owner_user_id != flow.initiated_by_user {
+            return Err(MastError::Forbidden("Vault ownership required".into()));
+        }
+        let _lock = self.service_lock(&service.id).await.lock_owned().await;
+        let key = self.keyring.get(&service.vault_id)?;
+        let verifier = decrypt_blob(
+            &key,
+            &flow_aad(&service, state, "pkce_verifier"),
+            &flow.pkce_verifier_enc,
+        )?;
+        let verifier = std::str::from_utf8(verifier.expose_secret())
+            .map_err(|_| MastError::Crypto("Invalid PKCE verifier".into()))?;
+        let encrypted = flow
+            .client_secret_enc
+            .as_deref()
+            .ok_or_else(|| MastError::Crypto("Missing pending OAuth client".into()))?;
+        let pending: PendingClient = decode_secret(decrypt_blob(
+            &key,
+            &flow_aad(&service, state, "oauth_client"),
+            encrypted,
+        )?)?;
+        let client = &pending.registration.client;
+        if client.issuer != flow.issuer
+            || client.token_endpoint != flow.token_endpoint
+            || client.client_id != flow.client_id
+        {
+            return Err(MastError::Crypto("Pending OAuth client mismatch".into()));
+        }
+        if pending.issuer_required && iss.is_none() {
+            return Err(MastError::Unauthorized(
+                "Required OAuth issuer is missing".into(),
+            ));
+        }
+        let resource = service_endpoint(&service)?;
+        if pending.resource != resource.as_str() || flow.redirect_uri != pending.redirect_uri {
+            return Err(MastError::Conflict(
+                "OAuth endpoints changed during enrollment; restart OAuth".into(),
+            ));
+        }
+        if !pending.dynamic {
+            let (_, configured): (_, OAuth21ClientSecretPayload) = self
+                .required_payload(&service, CredentialKind::Oauth21Client)
+                .await?;
+            if configured.client_id != client.client_id
+                || configured.client_secret != client.client_secret
+                || configured.token_endpoint != client.token_endpoint
+            {
+                return Err(MastError::Conflict(
+                    "OAuth client changed during enrollment; restart OAuth".into(),
+                ));
+            }
+        }
+        let tokens = self
+            .exchange(
+                &pending.registration,
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("code", code),
+                    ("redirect_uri", &flow.redirect_uri),
+                    ("code_verifier", verifier),
+                    ("resource", resource.as_str()),
+                ],
+                now_ms,
+            )
+            .await?;
+        let expires = tokens.expires_at_ms;
+        let record = StoredTokens {
+            tokens,
+            dynamic_client: pending.dynamic.then_some(pending.registration),
+        };
+        let credential = self
+            .write_payload(
+                &service,
+                CredentialKind::Oauth21Tokens,
+                &record,
+                expires,
+                now_ms,
+            )
+            .await?;
+        Ok(CompletedOAuthFlow {
+            service,
+            credential_id: credential.id,
+        })
+    }
+
+    pub async fn complete_paste_redirect(
+        &self,
+        expected_state: &str,
+        pasted_redirect_url: &str,
+        now_ms: i64,
+    ) -> MastResult<CompletedOAuthFlow> {
+        let url = endpoint_url(pasted_redirect_url)?;
+        let mut query = HashMap::new();
+        for (key, value) in url.query_pairs() {
+            if matches!(key.as_ref(), "code" | "state" | "iss" | "error")
+                && query
+                    .insert(key, SecretString::new(value.into_owned()))
+                    .is_some()
+            {
+                return Err(MastError::Validation(
+                    "Duplicate OAuth redirect parameter".into(),
+                ));
+            }
+        }
+        let get = |key: &str| query.get(key).map(SecretString::expose_secret);
+        if get("state") != Some(expected_state) {
+            return Err(MastError::Unauthorized("OAuth state mismatch".into()));
+        }
+        if get("error").is_some() {
+            return Err(MastError::Unauthorized(
+                "Authorization server refused OAuth enrollment".into(),
+            ));
+        }
+        let code = get("code").ok_or_else(|| MastError::Validation("Missing OAuth code".into()))?;
+        self.complete_oauth_callback(expected_state, code, get("iss"), now_ms)
+            .await
+    }
+
+    pub async fn get_valid_upstream_auth_header(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<UpstreamAuthHeader> {
+        self.keyring.get(&service.vault_id)?;
+        match service.auth_mode {
+            AuthMode::Oauth21 => {
+                let resource = service_endpoint(service)?;
+                require_secure_discovery(&resource, &resource)?;
+                let (credential, record) = self.tokens(service).await?;
+                let auth = bearer(&credential, &record.tokens.access_token)?;
+                if expiring(&record.tokens, now_ms) {
+                    return self.refresh(service, now_ms, auth.generation, false).await;
+                }
+                Ok(auth)
+            }
+            AuthMode::StaticBearer | AuthMode::StaticHeader => {
+                let (credential, secret): (_, StaticSecretPayload) = self
+                    .required_payload(service, CredentialKind::StaticSecret)
+                    .await?;
+                if credential
+                    .expires_at
+                    .is_some_and(|expires| expires <= now_ms)
+                {
+                    return Err(MastError::Unauthorized(
+                        "Expired upstream Credential".into(),
+                    ));
+                }
+                if service.auth_mode == AuthMode::StaticBearer {
+                    return bearer(&credential, &secret.value);
+                }
+                let name = secret
+                    .header_name
+                    .as_ref()
+                    .and_then(|name| HeaderName::from_bytes(name.as_bytes()).ok())
+                    .ok_or_else(|| {
+                        MastError::Unauthorized("Invalid static Credential header".into())
+                    })?;
+                if matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "mcp-session-id"
+                        | "mcp-protocol-version"
+                        | "content-type"
+                        | "accept"
+                        | "last-event-id"
+                ) || secret.value.is_empty()
+                {
+                    return Err(MastError::Unauthorized(
+                        "Invalid static Credential header".into(),
+                    ));
+                }
+                UpstreamAuthHeader::new(&credential, name, &secret.value)
+            }
+            AuthMode::None => Ok(UpstreamAuthHeader {
+                header: None,
+                credential_id: None,
+                generation: None,
+            }),
+            _ => Err(MastError::Unauthorized(
+                "Unsupported MCP authentication mode".into(),
+            )),
+        }
+    }
+
+    pub async fn refresh_after_unauthorized(
+        &self,
+        service: &Service,
+        rejected: &UpstreamAuthHeader,
+        now_ms: i64,
+    ) -> MastResult<UpstreamAuthHeader> {
+        require_oauth(service)?;
+        let generation = rejected
+            .generation
+            .ok_or_else(|| MastError::Unauthorized("Missing rejected OAuth Credential".into()))?;
+        self.refresh(service, now_ms, Some(generation), true).await
+    }
+
+    async fn refresh(
+        &self,
+        service: &Service,
+        now_ms: i64,
+        observed: Option<[u8; 32]>,
+        forced: bool,
+    ) -> MastResult<UpstreamAuthHeader> {
+        let _lock = self.service_lock(&service.id).await.lock_owned().await;
+        let (credential, record) = self.tokens(service).await?;
+        let StoredTokens {
+            tokens,
+            dynamic_client,
+        } = record;
+        let current = bearer(&credential, &tokens.access_token)?;
+        let expires = tokens.expires_at_ms;
+        let expired = expires.is_some_and(|expiry| expiry <= now_ms);
+        if !expired && (current.generation != observed || (!forced && !expiring(&tokens, now_ms))) {
+            return Ok(current);
+        }
+        let Some(refresh_token) = tokens.refresh_token.as_deref() else {
+            if !forced && !expired {
+                return Ok(current);
+            }
+            return Err(MastError::Unauthorized(
+                "OAuth refresh token unavailable".into(),
+            ));
+        };
+        let static_client;
+        let client = if let Some(client) = &dynamic_client {
+            client
+        } else {
+            let (_, configured) = self
+                .required_payload(service, CredentialKind::Oauth21Client)
+                .await?;
+            static_client = RegisteredClient {
+                client: configured,
+                basic_auth: false,
+            };
+            &static_client
+        };
+        let resource = service_endpoint(service)?;
+        let mut replacement = self
+            .exchange(
+                client,
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh_token),
+                    ("resource", resource.as_str()),
+                ],
+                now_ms,
+            )
+            .await?;
+        if replacement.refresh_token.is_none() {
+            replacement.refresh_token = Some(refresh_token.to_owned());
+        }
+        if replacement.scope.is_none() {
+            replacement.scope.clone_from(&tokens.scope);
+        }
+        let expires = replacement.expires_at_ms;
+        let record = StoredTokens {
+            tokens: replacement,
+            dynamic_client,
+        };
+        let credential = self
+            .write_payload(
+                service,
+                CredentialKind::Oauth21Tokens,
+                &record,
+                expires,
+                now_ms,
+            )
+            .await?;
+        bearer(&credential, &record.tokens.access_token)
+    }
+
+    async fn exchange(
+        &self,
+        registration: &RegisteredClient,
+        form: &[(&str, &str)],
+        now_ms: i64,
+    ) -> MastResult<OAuth21TokenPayload> {
+        #[derive(Deserialize, ZeroizeOnDrop)]
+        struct TokenResponse {
+            access_token: String,
+            refresh_token: Option<String>,
+            token_type: String,
+            scope: Option<String>,
+            expires_in: Option<i64>,
+        }
+        let client = &registration.client;
+        let endpoint = endpoint_url(&client.token_endpoint)?;
+        let resource = form
+            .iter()
+            .find(|(name, _)| *name == "resource")
+            .ok_or_else(|| MastError::Internal("Missing OAuth resource".into()))?;
+        require_secure_discovery(&endpoint_url(resource.1)?, &endpoint)?;
+        let mut form = form.to_vec();
+        let mut request = self.client.post(endpoint).timeout(OAUTH_TIMEOUT);
+        if registration.basic_auth {
+            let id = form_encode(&client.client_id);
+            let secret =
+                form_encode(client.client_secret.as_deref().ok_or_else(|| {
+                    MastError::Unauthorized("Missing OAuth client secret".into())
+                })?);
+            request = request.basic_auth(id.expose_secret(), Some(secret.expose_secret()));
+        } else {
+            form.push(("client_id", &client.client_id));
+            if let Some(secret) = client.client_secret.as_deref() {
+                form.push(("client_secret", secret));
+            }
+        }
+        let mut response: TokenResponse =
+            read_json(checked_send(request.form(&form)).await?).await?;
+        let payload = OAuth21TokenPayload {
+            access_token: std::mem::take(&mut response.access_token),
+            refresh_token: response.refresh_token.take(),
+            token_type: std::mem::take(&mut response.token_type),
+            scope: response.scope.take(),
+            expires_at_ms: response
+                .expires_in
+                .map(|secs| now_ms.saturating_add(secs.saturating_mul(1000))),
+        };
+        validate_tokens(&payload)?;
+        if payload
+            .expires_at_ms
+            .is_some_and(|expires| expires <= now_ms)
+        {
+            return Err(upstream(
+                "Authorization server returned an expired access token",
+            ));
+        }
+        Ok(payload)
+    }
+
+    async fn tokens(&self, service: &Service) -> MastResult<(Credential, StoredTokens)> {
+        let (credential, record): (_, StoredTokens) = self
+            .required_payload(service, CredentialKind::Oauth21Tokens)
+            .await?;
+        validate_tokens(&record.tokens)?;
+        if credential.expires_at != record.tokens.expires_at_ms {
+            return Err(MastError::Crypto("OAuth Credential expiry mismatch".into()));
+        }
+        Ok((credential, record))
+    }
+
+    async fn vault(&self, service: &Service) -> MastResult<Vault> {
+        self.store
+            .get_vault_by_id(&service.vault_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("Vault".into()))
+    }
+
+    async fn required_payload<T: DeserializeOwned>(
+        &self,
+        service: &Service,
+        kind: CredentialKind,
+    ) -> MastResult<(Credential, T)> {
+        self.read_payload(service, kind)
+            .await?
+            .ok_or_else(|| MastError::Unauthorized("Missing upstream Credential".into()))
+    }
+
+    async fn read_payload<T: DeserializeOwned>(
+        &self,
+        service: &Service,
+        kind: CredentialKind,
+    ) -> MastResult<Option<(Credential, T)>> {
+        let key = self.keyring.get(&service.vault_id)?;
+        let Some(mut credential) = self
+            .store
+            .get_credential_for_service(&service.id, kind)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if credential.vault_id != service.vault_id
+            || credential.service_id != service.id
+            || credential.credential_kind != kind
+        {
+            return Err(MastError::Crypto(
+                "Upstream Credential binding mismatch".into(),
+            ));
+        }
+        let sealed = SealedRecord {
+            wrapped_dek: std::mem::take(&mut credential.wrapped_dek),
+            ciphertext: std::mem::take(&mut credential.ciphertext),
+        };
+        let payload = decode_secret(decrypt_record(
+            &key,
+            &credential_envelope_aad(&credential)?,
+            &sealed,
+        )?)?;
+        credential.wrapped_dek = sealed.wrapped_dek;
+        credential.ciphertext = sealed.ciphertext;
+        Ok(Some((credential, payload)))
+    }
+
+    /// Stores static or OAuth Credentials using the same AAD as gateway reads.
+    /// Serialize writes for a Service through this manager.
+    pub async fn store_credential<T: Serialize>(
+        &self,
+        service: &Service,
+        kind: CredentialKind,
+        payload: &T,
+        expires_at: Option<i64>,
+        now_ms: i64,
+    ) -> MastResult<Credential> {
+        let _lock = self.service_lock(&service.id).await.lock_owned().await;
+        self.write_payload(service, kind, payload, expires_at, now_ms)
+            .await
+    }
+
+    async fn write_payload<T: Serialize>(
+        &self,
+        service: &Service,
+        kind: CredentialKind,
+        payload: &T,
+        expires_at: Option<i64>,
+        now_ms: i64,
+    ) -> MastResult<Credential> {
+        let vault = self.vault(service).await?;
+        let existing = self
+            .store
+            .get_credential_for_service(&service.id, kind)
+            .await?;
+        let key = self.keyring.get(&service.vault_id)?;
+        let mut credential = Credential {
+            id: existing
+                .as_ref()
+                .map_or_else(CredentialId::new, |row| row.id.clone()),
+            vault_id: service.vault_id.clone(),
+            service_id: service.id.clone(),
+            credential_kind: kind,
+            suite_id: SUITE,
+            key_version: vault.kek_version,
+            wrapped_dek: Vec::new(),
+            ciphertext: Vec::new(),
+            expires_at,
+            created_at: existing.map_or(now_ms, |row| row.created_at),
+            updated_at: now_ms,
+        };
+        let plaintext = encode_secret(payload)?;
+        let sealed = encrypt_record(
+            &key,
+            &credential_envelope_aad(&credential)?,
+            plaintext.expose_secret(),
+        )?;
+        credential.wrapped_dek = sealed.wrapped_dek;
+        credential.ciphertext = sealed.ciphertext;
+        self.store.upsert_credential(&credential).await
+    }
+}
+
+/// Bind to the stable Service and Credential kind slot that the Store upserts atomically.
+pub fn credential_envelope_aad(credential: &Credential) -> MastResult<EnvelopeAad<'_>> {
+    Ok(EnvelopeAad {
+        schema_v: 1,
+        suite_id: credential.suite_id.clone(),
+        vault_id: credential.vault_id.as_str(),
+        record_id: credential.service_id.as_str(),
+        key_version: key_version(credential.key_version)?,
+        field: credential.credential_kind.as_str(),
+    })
+}
+
+fn flow_aad(service: &Service, state: &str, field: &str) -> Vec<u8> {
+    EnvelopeAad {
+        schema_v: 1,
+        suite_id: SUITE,
+        vault_id: service.vault_id.as_str(),
+        record_id: state,
+        key_version: 0,
+        field,
+    }
+    .canonical_bytes()
+    .into_iter()
+    .chain(service.id.as_str().bytes())
+    .collect()
+}
+
+fn key_version(version: i64) -> MastResult<u32> {
+    u32::try_from(version).map_err(|_| MastError::Crypto("Invalid Vault Key version".into()))
+}
+
+fn expiring(tokens: &OAuth21TokenPayload, now: i64) -> bool {
+    tokens
+        .expires_at_ms
+        .is_some_and(|expiry| expiry <= now.saturating_add(REFRESH_WINDOW_MS))
+}
+
+fn validate_tokens(tokens: &OAuth21TokenPayload) -> MastResult<()> {
+    if !tokens.token_type.eq_ignore_ascii_case("bearer")
+        || tokens.access_token.is_empty()
+        || tokens.refresh_token.as_ref().is_some_and(String::is_empty)
+        || !tokens
+            .access_token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+    {
+        return Err(MastError::Unauthorized("Invalid OAuth bearer token".into()));
+    }
+    Ok(())
+}
+
+fn bearer(credential: &Credential, token: &str) -> MastResult<UpstreamAuthHeader> {
+    if token.is_empty() {
+        return Err(MastError::Unauthorized("Empty upstream Credential".into()));
+    }
+    let value = SecretString::new(format!("Bearer {token}"));
+    UpstreamAuthHeader::new(credential, AUTHORIZATION, value.expose_secret())
+}
+
+fn require_oauth(service: &Service) -> MastResult<()> {
+    if service.auth_mode != AuthMode::Oauth21 || !service.enabled {
+        return Err(MastError::Forbidden("Service does not accept OAuth".into()));
+    }
+    Ok(())
+}
+
+fn encode_secret<T: Serialize>(value: &T) -> MastResult<SecretBytes> {
+    serde_json::to_vec(value)
+        .map(SecretBytes::new)
+        .map_err(|_| MastError::Crypto("Could not encode OAuth Credential".into()))
+}
+
+fn decode_secret<T: DeserializeOwned>(value: SecretBytes) -> MastResult<T> {
+    serde_json::from_slice(value.expose_secret())
+        .map_err(|_| MastError::Crypto("Invalid stored OAuth Credential".into()))
+}
+
+pub(crate) fn service_endpoint(service: &Service) -> MastResult<Url> {
+    endpoint_url(
+        service
+            .upstream_url
+            .as_deref()
+            .ok_or_else(|| MastError::Validation("Service endpoint is missing".into()))?,
+    )
+}
+
+pub(crate) fn endpoint_url(raw: &str) -> MastResult<Url> {
+    let url = Url::parse(raw).map_err(|_| MastError::Validation("Invalid HTTP endpoint".into()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(MastError::Validation("Invalid HTTP endpoint".into()));
+    }
+    Ok(url)
+}
+
+fn loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
+fn require_secure_discovery(parent: &Url, endpoint: &Url) -> MastResult<()> {
+    if endpoint.scheme() == "https"
+        || (parent.scheme() == "http" && loopback(parent) && loopback(endpoint))
+    {
+        return Ok(());
+    }
+    Err(upstream("Insecure OAuth discovery endpoint"))
+}
+
+fn form_encode(value: &str) -> SecretString {
+    SecretString::new(url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>())
+}
+
+fn metadata_url(base: &Url, suffix: &str, prefix: bool) -> Url {
+    let mut url = base.clone();
+    let path = base.path().trim_end_matches('/');
+    url.set_path(&if prefix {
+        format!("/.well-known/{suffix}{path}")
+    } else {
+        format!("{path}/.well-known/{suffix}")
+    });
+    url.set_query(None);
+    url
+}
+
+fn resource_metadata_challenge(value: &str) -> Option<&str> {
+    let (_, params) = value.split_once(' ')?;
+    params.split(',').find_map(|param| {
+        let (key, value) = param.trim().split_once('=')?;
+        (key.trim().eq_ignore_ascii_case("resource_metadata"))
+            .then(|| value.trim().strip_prefix('"')?.strip_suffix('"'))
+            .flatten()
+    })
+}
+
+async fn checked_send(request: reqwest::RequestBuilder) -> MastResult<Response> {
+    request
+        .send()
+        .await
+        .map_err(|_| upstream("OAuth endpoint request failed"))
+}
+
+async fn read_json<T: DeserializeOwned>(response: Response) -> MastResult<T> {
+    if !response.status().is_success() {
+        return Err(upstream("OAuth endpoint refused the request"));
+    }
+    let bytes = crate::sse::bounded_bytes(response).await?;
+    decode_secret(SecretBytes::new(bytes))
+        .map_err(|_| upstream("OAuth endpoint returned invalid JSON"))
+}
+
+pub(crate) fn build_http_client() -> MastResult<Client> {
+    install_pq_crypto_provider()?;
+    Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| MastError::Internal("Could not initialize upstream HTTP client".into()))
+}
+
+pub(crate) fn upstream(reason: &str) -> MastError {
+    MastError::Upstream(reason.into())
+}

@@ -1,0 +1,1336 @@
+use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use mast_core::*;
+use mast_crypto::{
+    VaultKeyRing, generate_session_token, parse_agent_token_prefix, verify_agent_token,
+};
+use mast_policy::{
+    PolicyDecision, PolicyInput, evaluate_policy, filter_tools_for_grant, scrub_arguments,
+};
+use mast_store::Store;
+use reqwest::{Client, Response};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock};
+use url::Url;
+
+use crate::jit_hook::{JitApprovalHook, JitCallContext, JitResolution};
+use crate::oauth::{OAuthManager, UpstreamAuthHeader, service_endpoint, upstream};
+use crate::sse::{self, BodyStream};
+
+const SESSION_HEADER: &str = "mcp-session-id";
+const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+const SESSION_TTL: Duration = Duration::from_secs(60 * 60);
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_MCP: &str = "application/json, text/event-stream";
+
+pub struct McpHttpRequest {
+    pub method: Method,
+    /// Service resolved by the router from the requested Vault and Service slugs.
+    pub service_id: ServiceId,
+    /// Used when constructing a same-origin legacy messages URL.
+    pub endpoint_path: String,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+    pub now_ms: i64,
+}
+
+pub struct McpHttpResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: McpResponseBody,
+}
+
+pub enum McpResponseBody {
+    Bytes(Bytes),
+    Stream(Pin<Box<dyn Stream<Item = MastResult<Bytes>> + Send>>),
+}
+
+impl McpHttpResponse {
+    fn json(value: &Value) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        Self {
+            status: StatusCode::OK,
+            headers,
+            body: McpResponseBody::Bytes(value.to_string().into()),
+        }
+    }
+}
+
+type SessionKey = (AgentId, ServiceId, String);
+
+struct HttpSession {
+    upstream_id: HeaderValue,
+    endpoint: Url,
+    grant_id: GrantId,
+    last_used: Instant,
+}
+
+struct LegacySession {
+    endpoint: RwLock<Option<Url>>,
+}
+
+struct CallAccess {
+    agent: Agent,
+    service: Service,
+    vault: Vault,
+    grant: Grant,
+}
+
+struct Rpc<'a> {
+    value: &'a Value,
+    id: Option<&'a Value>,
+    method: &'a str,
+}
+
+impl<'a> Rpc<'a> {
+    fn parse(value: &'a Value) -> MastResult<Self> {
+        let invalid = || MastError::Validation("Invalid MCP JSON-RPC request".into());
+        let object = value.as_object().ok_or_else(invalid)?;
+        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || object.contains_key("result")
+            || object.contains_key("error")
+        {
+            return Err(invalid());
+        }
+        let method = object
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let id = object.get("id");
+        if id.is_some_and(|id| !id.is_string() && !id.is_i64() && !id.is_u64()) {
+            return Err(invalid());
+        }
+        match method {
+            "initialize" | "tools/list" | "tools/call" if id.is_some() => {}
+            "notifications/initialized" if id.is_none() => {}
+            "ping" => {}
+            _ => return Err(MastError::Forbidden("Unsupported MCP method".into())),
+        }
+        Ok(Self { value, id, method })
+    }
+}
+
+struct ToolAudit {
+    args: Value,
+    matched_rule: Option<PolicyRuleId>,
+    lease: Option<LeaseId>,
+    approval: Option<ApprovalRequestId>,
+}
+
+impl ToolAudit {
+    fn metadata(&self) -> Value {
+        json!({
+            "arguments": self.args,
+            "matched_rule_id": self.matched_rule,
+            "lease_id": self.lease,
+            "approval_id": self.approval,
+        })
+    }
+}
+
+enum Inspection {
+    Forward,
+    List(Vec<PolicyRule>),
+    Tool {
+        capability: String,
+        audit: ToolAudit,
+        auth: UpstreamAuthHeader,
+    },
+    Refusal(McpHttpResponse),
+}
+
+struct AuditOutcome<'a> {
+    event: &'static str,
+    capability: Option<&'a str>,
+    decision: AuditDecision,
+    reason: &'static str,
+    credential: Option<CredentialId>,
+    metadata: Value,
+}
+
+impl AuditOutcome<'_> {
+    fn tool<'a>(
+        capability: &'a str,
+        audit: &ToolAudit,
+        decision: AuditDecision,
+        reason: &'static str,
+    ) -> AuditOutcome<'a> {
+        AuditOutcome {
+            event: "mcp.tool_call",
+            capability: Some(capability),
+            decision,
+            reason,
+            credential: None,
+            metadata: audit.metadata(),
+        }
+    }
+
+    fn list(credential: Option<CredentialId>) -> Self {
+        Self {
+            event: "mcp.tools_list",
+            capability: None,
+            decision: AuditDecision::Allow,
+            reason: "Filtered tool catalog",
+            credential,
+            metadata: json!({}),
+        }
+    }
+}
+
+pub struct McpGateway<S: Store + ?Sized> {
+    store: Arc<S>,
+    keyring: Arc<VaultKeyRing>,
+    oauth: Arc<OAuthManager<S>>,
+    jit: Arc<dyn JitApprovalHook>,
+    http_client: Client,
+    sessions: RwLock<HashMap<SessionKey, HttpSession>>,
+    legacy_sessions: Mutex<HashMap<SessionKey, Weak<LegacySession>>>,
+}
+
+impl<S: Store + ?Sized + 'static> McpGateway<S> {
+    pub fn new(
+        store: Arc<S>,
+        keyring: Arc<VaultKeyRing>,
+        oauth: Arc<OAuthManager<S>>,
+        jit: Arc<dyn JitApprovalHook>,
+    ) -> Self {
+        Self {
+            store,
+            keyring,
+            http_client: oauth.client(),
+            oauth,
+            jit,
+            sessions: RwLock::default(),
+            legacy_sessions: Mutex::default(),
+        }
+    }
+
+    pub async fn handle_streamable_http(
+        &self,
+        mut req: McpHttpRequest,
+    ) -> MastResult<McpHttpResponse> {
+        let access = self.authorize(&req).await?;
+        let endpoint = service_endpoint(&access.service)?;
+        let downstream = session_header(&req.headers)?;
+        let (session_key, upstream_id) = self.http_session(&access, &endpoint, downstream).await?;
+
+        if matches!(req.method, Method::GET | Method::DELETE) {
+            if req.method == Method::DELETE && session_key.is_none() {
+                return Err(unknown_session());
+            }
+            let transport = Transport {
+                endpoint,
+                upstream_id,
+            };
+            let auth = self
+                .oauth
+                .get_valid_upstream_auth_header(&access.service, req.now_ms)
+                .await?;
+            let response = self.send(&req, &access.service, &transport, &auth).await?;
+            if req.method == Method::DELETE
+                && (response.status().is_success() || response.status() == StatusCode::NOT_FOUND)
+                && let Some(key) = session_key
+            {
+                self.sessions.write().await.remove(&key);
+            }
+            let mut headers = response_headers(&response);
+            if req.method == Method::GET
+                && let Some(session) = downstream
+            {
+                set_session_header(&mut headers, session)?;
+            }
+            return Ok(proxy_response(response, headers));
+        }
+        if req.method != Method::POST {
+            return Err(MastError::Validation("Unsupported MCP HTTP method".into()));
+        }
+        let value = parse_request(&req.body)?;
+        // Forward only the inspected representation, including when JSON contained
+        // duplicate object keys and the upstream parser resolves them differently.
+        req.body = value.to_string().into();
+        let rpc = Rpc::parse(&value)?;
+        if rpc.method == "initialize" && downstream.is_some() {
+            return Err(MastError::Validation(
+                "Initialize must start a new MCP session".into(),
+            ));
+        }
+        let transport = Transport {
+            endpoint,
+            upstream_id,
+        };
+        let result = self
+            .forward_post(&req, &access, &rpc, &transport, false)
+            .await?;
+        match result {
+            PostResult::Local(mut response) => {
+                if let Some(session) = downstream {
+                    set_session_header(&mut response.headers, session)?;
+                }
+                Ok(response)
+            }
+            PostResult::Upstream(response) => {
+                let mut headers = response_headers(&response);
+                if response.status().is_success() {
+                    let mapped = self
+                        .map_response_session(
+                            &access,
+                            session_key,
+                            &response,
+                            rpc.method == "initialize",
+                        )
+                        .await?;
+                    if let Some(session) = mapped {
+                        set_session_header(&mut headers, &session)?;
+                    }
+                }
+                Ok(proxy_response(response, headers))
+            }
+        }
+    }
+
+    pub async fn handle_legacy_sse_connect(
+        &self,
+        req: McpHttpRequest,
+    ) -> MastResult<McpHttpResponse> {
+        if req.method != Method::GET {
+            return Err(MastError::Validation(
+                "Legacy SSE connect requires GET".into(),
+            ));
+        }
+        let access = self.authorize(&req).await?;
+        let endpoint = service_endpoint(&access.service)?;
+        let transport = Transport {
+            endpoint: endpoint.clone(),
+            upstream_id: None,
+        };
+        let auth = self
+            .oauth
+            .get_valid_upstream_auth_header(&access.service, req.now_ms)
+            .await?;
+        let response = self.send(&req, &access.service, &transport, &auth).await?;
+        let headers = response_headers(&response);
+        if !response.status().is_success() {
+            return Ok(proxy_response(response, headers));
+        }
+        if !sse::is_sse(response.headers()) {
+            return Err(upstream(
+                "Legacy MCP connection did not return an SSE stream",
+            ));
+        }
+        let session_id = opaque_id();
+        let route = legacy_route(&req.endpoint_path, &session_id)?;
+        let session = Arc::new(LegacySession {
+            endpoint: RwLock::new(None),
+        });
+        let key = (
+            access.agent.id.clone(),
+            access.service.id.clone(),
+            session_id,
+        );
+        {
+            let mut sessions = self.legacy_sessions.lock().await;
+            sessions.retain(|_, session| session.strong_count() != 0);
+            sessions.insert(key, Arc::downgrade(&session));
+        }
+
+        let store = self.store.clone();
+        let keyring = self.keyring.clone();
+        let grant_id = access.grant.id;
+        let vault_id = access.vault.id;
+        let body = sse::events(sse::response_stream(response)).then(move |event| {
+            let (session, endpoint, route, store, keyring, grant_id, vault_id) = (
+                session.clone(),
+                endpoint.clone(),
+                route.clone(),
+                store.clone(),
+                keyring.clone(),
+                grant_id.clone(),
+                vault_id.clone(),
+            );
+            async move {
+                let event = event?;
+                match (event.event.as_deref(), event.data.as_deref()) {
+                    (Some("endpoint"), Some(data)) => {
+                        let url = sse::legacy_endpoint(&endpoint, data)?;
+                        let mut stored = session.endpoint.write().await;
+                        if stored.as_ref().is_some_and(|previous| previous != &url) {
+                            return Err(upstream("Legacy MCP endpoint changed during session"));
+                        }
+                        *stored = Some(url);
+                        Ok(event.with_data(&route))
+                    }
+                    (Some("endpoint"), None) => Err(upstream("Legacy MCP endpoint missing")),
+                    (_, Some(data)) => {
+                        let mut value: Value = serde_json::from_str(data)
+                            .map_err(|_| upstream("Invalid legacy MCP SSE message"))?;
+                        if value.is_array() {
+                            return Err(upstream("Batched legacy MCP messages are unsupported"));
+                        }
+                        if value
+                            .get("result")
+                            .and_then(|result| result.get("tools"))
+                            .is_some()
+                        {
+                            let grant = store.get_grant_by_id(&grant_id).await?;
+                            let rules = store.list_policy_rules(&grant_id).await?;
+                            keyring.get(&vault_id)?;
+                            filter_catalog(&mut value, grant.as_ref(), &rules, now_ms())?;
+                            return Ok(event.with_data(&value.to_string()));
+                        }
+                        Ok(event.into_raw())
+                    }
+                    _ => Ok(event.into_raw()),
+                }
+            }
+        });
+        Ok(McpHttpResponse {
+            status: StatusCode::OK,
+            headers,
+            body: McpResponseBody::Stream(Box::pin(body)),
+        })
+    }
+
+    pub async fn handle_legacy_sse_message(
+        &self,
+        mut req: McpHttpRequest,
+        session_id: &str,
+    ) -> MastResult<McpHttpResponse> {
+        if req.method != Method::POST {
+            return Err(MastError::Validation(
+                "Legacy SSE messages require POST".into(),
+            ));
+        }
+        let access = self.authorize(&req).await?;
+        let key = (
+            access.agent.id.clone(),
+            access.service.id.clone(),
+            session_id.to_owned(),
+        );
+        let session = self
+            .legacy_sessions
+            .lock()
+            .await
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .ok_or_else(unknown_session)?;
+        let endpoint = session
+            .endpoint
+            .read()
+            .await
+            .clone()
+            .ok_or_else(unknown_session)?;
+        let value = parse_request(&req.body)?;
+        // Forward only the inspected representation, including when JSON contained
+        // duplicate object keys and the upstream parser resolves them differently.
+        req.body = value.to_string().into();
+        let rpc = Rpc::parse(&value)?;
+        let transport = Transport {
+            endpoint,
+            upstream_id: None,
+        };
+        match self
+            .forward_post(&req, &access, &rpc, &transport, true)
+            .await?
+        {
+            PostResult::Local(response) => Ok(response),
+            PostResult::Upstream(response) => {
+                let headers = response_headers(&response);
+                Ok(proxy_response(response, headers))
+            }
+        }
+    }
+
+    pub async fn sync_service_tools(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<Vec<DiscoveredTool>> {
+        require_service(service)?;
+        let tools = tokio::time::timeout(RPC_TIMEOUT, async {
+            match service.mcp_transport {
+                Some(McpTransport::LegacySse) => self.sync_legacy(service, now_ms).await,
+                _ => self.sync_http(service, now_ms).await,
+            }
+        })
+        .await
+        .map_err(|_| sse::stream_error())??;
+        let encoded = serde_json::to_string(&tools)
+            .map_err(|_| MastError::Internal("Could not serialize tool catalog".into()))?;
+        self.store
+            .update_service_discovered_tools(&service.id, Some(&encoded), now_ms)
+            .await?;
+        Ok(tools)
+    }
+
+    async fn sync_http(&self, service: &Service, now: i64) -> MastResult<Vec<DiscoveredTool>> {
+        let mut transport = Transport {
+            endpoint: service_endpoint(service)?,
+            upstream_id: None,
+        };
+        let mut req = internal_request(service, Method::POST, now);
+        let auth = self
+            .oauth
+            .get_valid_upstream_auth_header(service, now)
+            .await?;
+        req.body = initialize_request().to_string().into();
+        let response = self.send(&req, service, &transport, &auth).await?;
+        if !response.status().is_success() {
+            if matches!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_FOUND
+            ) && matches!(service.mcp_transport, None | Some(McpTransport::Auto))
+            {
+                return self.sync_legacy(service, now).await;
+            }
+            return Err(upstream("Upstream MCP initialization failed"));
+        }
+        transport.upstream_id = response_session(&response)?;
+        let initialized = sse::matching_result(response, &json!(1)).await?;
+        let protocol = initialized["result"]["protocolVersion"]
+            .as_str()
+            .ok_or_else(|| upstream("Upstream MCP initialization failed"))?;
+        req.headers.insert(
+            PROTOCOL_HEADER,
+            HeaderValue::from_str(protocol)
+                .map_err(|_| upstream("Invalid upstream MCP protocol version"))?,
+        );
+        req.body = initialized_notification().to_string().into();
+        let response = self.send(&req, service, &transport, &auth).await?;
+        if !response.status().is_success() {
+            return Err(upstream("Upstream MCP initialized notification failed"));
+        }
+        drop(response);
+        let mut catalog = Catalog::default();
+        loop {
+            req.body = catalog.request().to_string().into();
+            let response = self.send(&req, service, &transport, &auth).await?;
+            if !response.status().is_success() {
+                return Err(upstream("Upstream tools/list failed"));
+            }
+            let value = sse::matching_result(response, &json!(2)).await?;
+            if catalog.append(value)? {
+                if transport.upstream_id.is_some() {
+                    req.method = Method::DELETE;
+                    let _ = self.send(&req, service, &transport, &auth).await;
+                }
+                return Ok(catalog.tools);
+            }
+        }
+    }
+
+    async fn sync_legacy(&self, service: &Service, now: i64) -> MastResult<Vec<DiscoveredTool>> {
+        let mut transport = Transport {
+            endpoint: service_endpoint(service)?,
+            upstream_id: None,
+        };
+        let mut req = internal_request(service, Method::GET, now);
+        let auth = self
+            .oauth
+            .get_valid_upstream_auth_header(service, now)
+            .await?;
+        let response = self.send(&req, service, &transport, &auth).await?;
+        if !response.status().is_success() || !sse::is_sse(response.headers()) {
+            return Err(upstream("Legacy MCP catalog connection failed"));
+        }
+        let mut events = sse::events(sse::response_stream(response));
+        transport.endpoint = loop {
+            let event = events
+                .next()
+                .await
+                .ok_or_else(|| upstream("Missing legacy MCP endpoint"))??;
+            if event.event.as_deref() == Some("endpoint") {
+                let data = event
+                    .data
+                    .ok_or_else(|| upstream("Missing legacy MCP endpoint"))?;
+                break sse::legacy_endpoint(&transport.endpoint, &data)?;
+            }
+        };
+        req.method = Method::POST;
+        req.body = initialize_request().to_string().into();
+        self.accept_legacy(&req, service, &transport, &auth).await?;
+        let initialized = sse::next_result(&mut events, &json!(1)).await?;
+        if !initialized["result"]["protocolVersion"].is_string() {
+            return Err(upstream("Legacy MCP initialization failed"));
+        }
+        req.body = initialized_notification().to_string().into();
+        self.accept_legacy(&req, service, &transport, &auth).await?;
+        let mut catalog = Catalog::default();
+        loop {
+            req.body = catalog.request().to_string().into();
+            self.accept_legacy(&req, service, &transport, &auth).await?;
+            if catalog.append(sse::next_result(&mut events, &json!(2)).await?)? {
+                return Ok(catalog.tools);
+            }
+        }
+    }
+
+    async fn accept_legacy(
+        &self,
+        req: &McpHttpRequest,
+        service: &Service,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+    ) -> MastResult<()> {
+        if !self
+            .send(req, service, transport, auth)
+            .await?
+            .status()
+            .is_success()
+        {
+            return Err(upstream("Legacy MCP message was refused"));
+        }
+        Ok(())
+    }
+
+    async fn authorize(&self, req: &McpHttpRequest) -> MastResult<CallAccess> {
+        let unauthorized = || MastError::Unauthorized("Valid Agent token required".into());
+        let mut auth = req.headers.get_all(AUTHORIZATION).iter();
+        let token = auth
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token)
+            .ok_or_else(unauthorized)?;
+        if auth.next().is_some() {
+            return Err(unauthorized());
+        }
+        let prefix = parse_agent_token_prefix(token).ok_or_else(unauthorized)?;
+        let token_row = self
+            .store
+            .get_agent_token_by_prefix(&prefix)
+            .await?
+            .filter(|row| {
+                row.revoked_at.is_none()
+                    && row.expires_at.is_none_or(|expires| expires > req.now_ms)
+                    && verify_agent_token(token, &row.token_hash)
+            })
+            .ok_or_else(unauthorized)?;
+        let agent = self
+            .store
+            .get_agent_by_id(&token_row.agent_id)
+            .await?
+            .filter(|agent| agent.disabled_at.is_none())
+            .ok_or_else(unauthorized)?;
+        let service = self
+            .store
+            .get_service_by_id(&req.service_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("Service".into()))?;
+        require_service(&service)?;
+        let vault = self
+            .store
+            .get_vault_by_id(&service.vault_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("Vault".into()))?;
+        let grant = self
+            .store
+            .get_grant_by_agent_and_service(&agent.id, &service.id)
+            .await?
+            .filter(|grant| active(grant, req.now_ms))
+            .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
+        Ok(CallAccess {
+            agent,
+            service,
+            vault,
+            grant,
+        })
+    }
+
+    async fn inspect(
+        &self,
+        req: &McpHttpRequest,
+        access: &CallAccess,
+        rpc: &Rpc<'_>,
+    ) -> MastResult<Inspection> {
+        match rpc.method {
+            "tools/call" => self.inspect_tool(req, access, rpc).await,
+            "tools/list" => Ok(Inspection::List(
+                self.store.list_policy_rules(&access.grant.id).await?,
+            )),
+            _ => Ok(Inspection::Forward),
+        }
+    }
+
+    async fn inspect_tool(
+        &self,
+        req: &McpHttpRequest,
+        access: &CallAccess,
+        rpc: &Rpc<'_>,
+    ) -> MastResult<Inspection> {
+        let params = rpc
+            .value
+            .get("params")
+            .and_then(Value::as_object)
+            .ok_or_else(|| MastError::Validation("MCP tools/call params are required".into()))?;
+        let capability = params
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| MastError::Validation("MCP tool name is required".into()))?;
+        let empty = json!({});
+        let args = params.get("arguments").unwrap_or(&empty);
+        if !args.is_object() {
+            return Err(MastError::Validation(
+                "MCP tool arguments must be an object".into(),
+            ));
+        }
+        let call_hash = compute_call_hash(
+            access.agent.id.as_str(),
+            access.service.id.as_str(),
+            capability,
+            args,
+        );
+        let rules = self.store.list_policy_rules(&access.grant.id).await?;
+        let mut audit = ToolAudit {
+            args: scrub_arguments(args, access.service.audit_redaction_mode),
+            matched_rule: None,
+            approval: None,
+            lease: None,
+        };
+        // Locked calls must never burn an otherwise usable Lease.
+        let vault_locked = !self.keyring.is_unlocked(&access.vault.id);
+        let mut lease = if vault_locked {
+            None
+        } else {
+            self.store
+                .try_consume_matching_lease(&access.grant.id, capability, &call_hash, req.now_ms)
+                .await?
+        };
+        if let Some(lease) = &mut lease {
+            self.record_lease_claim(lease, req.now_ms, &mut audit)
+                .await?;
+            // The Store returns the post-claim counter. The policy input represents
+            // the use already claimed by this request, including the final use.
+            if lease.remaining_uses == Some(0) {
+                lease.remaining_uses = Some(1);
+            }
+        }
+        let decision = evaluate_policy(PolicyInput {
+            grant: Some(&access.grant),
+            rules: &rules,
+            active_lease: lease.as_ref(),
+            capability,
+            args,
+            now_ms: req.now_ms,
+        });
+        let refusal = match decision {
+            PolicyDecision::Deny {
+                reason,
+                matched_rule_id,
+            } => {
+                audit.matched_rule = matched_rule_id;
+                Some((
+                    AuditDecision::Deny,
+                    "Policy denied",
+                    json!({"mast_error": "policy_denied", "reason": reason}),
+                ))
+            }
+            PolicyDecision::Ask {
+                matched_rule_id, ..
+            } => {
+                audit.matched_rule = matched_rule_id;
+                match self
+                    .jit
+                    .handle_ask(JitCallContext {
+                        grant: access.grant.clone(),
+                        agent: access.agent.clone(),
+                        service: access.service.clone(),
+                        vault: access.vault.clone(),
+                        capability: capability.to_owned(),
+                        call_hash: call_hash.clone(),
+                        sanitized_args: audit.args.clone(),
+                        vault_locked,
+                    })
+                    .await?
+                {
+                    JitResolution::Approved {
+                        approval_id,
+                        lease_id,
+                    } => {
+                        if !self
+                            .store
+                            .get_grant_by_id(&access.grant.id)
+                            .await?
+                            .is_some_and(|grant| active(&grant, now_ms().max(req.now_ms)))
+                        {
+                            return self.refuse_tool(access, req, rpc, AuditOutcome::tool(
+                                capability, &audit, AuditDecision::Deny, "Grant is no longer active",
+                            ), json!({"mast_error": "policy_denied", "reason": "Grant is no longer active"})).await;
+                        }
+                        audit.approval = Some(approval_id.clone());
+                        if let Some(lease_id) = lease_id
+                            && self.keyring.is_unlocked(&access.vault.id)
+                        {
+                            let claimed = self
+                                .store
+                                .try_consume_matching_lease(
+                                    &access.grant.id,
+                                    capability,
+                                    &call_hash,
+                                    now_ms().max(req.now_ms),
+                                )
+                                .await?;
+                            let Some(claimed) = claimed.filter(|lease| {
+                                lease.id == lease_id && lease.approval_request_id == approval_id
+                            }) else {
+                                return self.refuse_tool(access, req, rpc, AuditOutcome::tool(
+                                    capability, &audit, AuditDecision::Deny, "Approval Lease unavailable",
+                                ), json!({"mast_error": "policy_denied", "reason": "Approval Lease unavailable"})).await;
+                            };
+                            self.record_lease_claim(&claimed, req.now_ms, &mut audit)
+                                .await?;
+                        }
+                        None
+                    }
+                    JitResolution::Pending {
+                        approval_id,
+                        review_path,
+                        expires_at,
+                        retry_hint,
+                    } => {
+                        audit.approval = Some(approval_id.clone());
+                        Some((
+                            AuditDecision::Ask,
+                            "Approval pending",
+                            json!({
+                                "mast_error": "pending_approval", "approval_id": approval_id, "review_path": review_path,
+                                "expires_at": expires_at, "retry_hint": retry_hint,
+                            }),
+                        ))
+                    }
+                    JitResolution::Denied {
+                        reason,
+                        cooldown_until,
+                    } => Some((
+                        AuditDecision::Deny,
+                        "Approval denied",
+                        json!({
+                            "mast_error": "policy_denied", "reason": reason, "cooldown_until": cooldown_until,
+                        }),
+                    )),
+                    JitResolution::RateLimited { reason } => Some((
+                        AuditDecision::Deny,
+                        "Approval rate limited",
+                        json!({
+                            "mast_error": "rate_limited", "reason": reason,
+                        }),
+                    )),
+                }
+            }
+            PolicyDecision::Allow {
+                matched_rule_id,
+                lease_id,
+                ..
+            } => {
+                audit.matched_rule = matched_rule_id;
+                audit.lease = lease_id;
+                None
+            }
+        };
+        if let Some((decision, reason, payload)) = refusal {
+            return self
+                .refuse_tool(
+                    access,
+                    req,
+                    rpc,
+                    AuditOutcome::tool(capability, &audit, decision, reason),
+                    payload,
+                )
+                .await;
+        }
+
+        match self
+            .oauth
+            .get_valid_upstream_auth_header(&access.service, req.now_ms)
+            .await
+        {
+            Ok(auth) => Ok(Inspection::Tool {
+                capability: capability.to_owned(),
+                audit,
+                auth,
+            }),
+            Err(MastError::VaultLocked(_)) => {
+                self.refuse_tool(
+                    access,
+                    req,
+                    rpc,
+                    AuditOutcome::tool(capability, &audit, AuditDecision::Deny, "Vault locked"),
+                    json!({"mast_error": "vault_locked", "reason": "Vault is locked"}),
+                )
+                .await
+            }
+            Err(error) => {
+                self.audit(
+                    access,
+                    req.now_ms,
+                    AuditOutcome::tool(
+                        capability,
+                        &audit,
+                        AuditDecision::Deny,
+                        "Upstream Credential unavailable",
+                    ),
+                )
+                .await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn record_lease_claim(
+        &self,
+        lease: &EphemeralLease,
+        now: i64,
+        audit: &mut ToolAudit,
+    ) -> MastResult<()> {
+        audit.lease = Some(lease.id.clone());
+        audit.approval = Some(lease.approval_request_id.clone());
+        if lease.remaining_uses == Some(0) {
+            self.store
+                .mark_approval_consumed(&lease.approval_request_id, now)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn refuse_tool(
+        &self,
+        access: &CallAccess,
+        req: &McpHttpRequest,
+        rpc: &Rpc<'_>,
+        outcome: AuditOutcome<'_>,
+        payload: Value,
+    ) -> MastResult<Inspection> {
+        self.audit(access, req.now_ms, outcome).await?;
+        Ok(Inspection::Refusal(McpHttpResponse::json(&json!({
+            "jsonrpc": "2.0", "id": rpc.id,
+            "result": { "isError": true, "structuredContent": payload,
+                "content": [{"type": "text", "text": payload.to_string()}] },
+        }))))
+    }
+
+    async fn forward_post(
+        &self,
+        req: &McpHttpRequest,
+        access: &CallAccess,
+        rpc: &Rpc<'_>,
+        transport: &Transport,
+        legacy: bool,
+    ) -> MastResult<PostResult> {
+        let inspection = self.inspect(req, access, rpc).await?;
+        let rules = match inspection {
+            Inspection::Refusal(response) => return Ok(PostResult::Local(response)),
+            Inspection::Tool {
+                capability,
+                audit,
+                auth,
+            } => {
+                let mut outcome =
+                    AuditOutcome::tool(&capability, &audit, AuditDecision::Allow, "Policy allowed");
+                outcome.credential = auth.credential_id.clone();
+                // Record the authorization before any upstream side effect.
+                self.audit(access, req.now_ms, outcome).await?;
+                return Ok(PostResult::Upstream(
+                    self.send(req, &access.service, transport, &auth).await?,
+                ));
+            }
+            Inspection::List(rules) => Some(rules),
+            Inspection::Forward => None,
+        };
+        let auth = self
+            .oauth
+            .get_valid_upstream_auth_header(&access.service, req.now_ms)
+            .await?;
+        let response = self.send(req, &access.service, transport, &auth).await?;
+        let Some(rules) = rules.filter(|_| response.status().is_success()) else {
+            return Ok(PostResult::Upstream(response));
+        };
+        if legacy && response.status() == StatusCode::ACCEPTED {
+            self.audit(access, req.now_ms, AuditOutcome::list(auth.credential_id))
+                .await?;
+            return Ok(PostResult::Upstream(response));
+        }
+        let id = rpc.id.expect("tools/list has a request ID");
+        let mut value = tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, id))
+            .await
+            .map_err(|_| sse::stream_error())??;
+        match (value.get("result"), value.get("error")) {
+            (Some(_), None) => filter_catalog(&mut value, Some(&access.grant), &rules, req.now_ms)?,
+            (None, Some(_)) => {}
+            _ => return Err(upstream("Invalid upstream tools/list response")),
+        }
+        self.audit(access, req.now_ms, AuditOutcome::list(auth.credential_id))
+            .await?;
+        Ok(PostResult::Local(McpHttpResponse::json(&value)))
+    }
+
+    async fn audit(
+        &self,
+        access: &CallAccess,
+        now: i64,
+        outcome: AuditOutcome<'_>,
+    ) -> MastResult<()> {
+        self.store
+            .append_audit_event(NewAuditEvent {
+                id: AuditEventId::new(),
+                occurred_at: now,
+                event_type: outcome.event.into(),
+                actor_kind: ActorKind::Agent,
+                actor_id: Some(access.agent.id.to_string()),
+                owner_user_id: Some(access.vault.owner_user_id.clone()),
+                vault_id: Some(access.vault.id.clone()),
+                service_id: Some(access.service.id.clone()),
+                credential_id: outcome.credential,
+                capability: outcome.capability.map(str::to_owned),
+                decision: outcome.decision,
+                reason: outcome.reason.into(),
+                sanitized_meta_json: outcome.metadata.to_string(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        req: &McpHttpRequest,
+        service: &Service,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+    ) -> MastResult<Response> {
+        self.keyring.get(&service.vault_id)?;
+        let response = self.send_once(req, transport, auth).await?;
+        if response.status() == StatusCode::UNAUTHORIZED && service.auth_mode == AuthMode::Oauth21 {
+            drop(response);
+            let refreshed = self
+                .oauth
+                .refresh_after_unauthorized(service, auth, req.now_ms)
+                .await?;
+            self.keyring.get(&service.vault_id)?;
+            return self.send_once(req, transport, &refreshed).await;
+        }
+        Ok(response)
+    }
+
+    async fn send_once(
+        &self,
+        req: &McpHttpRequest,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+    ) -> MastResult<Response> {
+        // Forward only the transport fields understood by MCP. In particular, downstream
+        // Authorization, cookies, upstream session IDs and hop-by-hop headers stay local.
+        let mut request = self
+            .http_client
+            .request(req.method.clone(), transport.endpoint.clone())
+            .header(
+                ACCEPT,
+                if req.method == Method::GET {
+                    "text/event-stream"
+                } else {
+                    ACCEPT_MCP
+                },
+            );
+        if let Some(value) = req.headers.get(PROTOCOL_HEADER) {
+            request = request.header(PROTOCOL_HEADER, value.clone());
+        }
+        if let Some(session_id) = &transport.upstream_id {
+            request = request.header(SESSION_HEADER, session_id.clone());
+            if let Some(last_event) = req.headers.get("last-event-id") {
+                request = request.header("last-event-id", last_event.clone());
+            }
+        }
+        if let Some((name, value)) = &auth.header {
+            request = request.header(name.clone(), value.clone());
+        }
+        if req.method == Method::POST {
+            request = request
+                .header(CONTENT_TYPE, "application/json")
+                .body(req.body.clone());
+        }
+        request
+            .send()
+            .await
+            .map_err(|_| upstream("Upstream MCP request failed"))
+    }
+
+    async fn http_session(
+        &self,
+        access: &CallAccess,
+        endpoint: &Url,
+        downstream: Option<&str>,
+    ) -> MastResult<(Option<SessionKey>, Option<HeaderValue>)> {
+        let mut sessions = self.sessions.write().await;
+        sessions.retain(|_, session| session.last_used.elapsed() < SESSION_TTL);
+        let Some(downstream) = downstream else {
+            return Ok((None, None));
+        };
+        let key = (
+            access.agent.id.clone(),
+            access.service.id.clone(),
+            downstream.to_owned(),
+        );
+        let session = sessions
+            .get_mut(&key)
+            .filter(|session| &session.endpoint == endpoint && session.grant_id == access.grant.id)
+            .ok_or_else(unknown_session)?;
+        session.last_used = Instant::now();
+        Ok((Some(key), Some(session.upstream_id.clone())))
+    }
+
+    async fn map_response_session(
+        &self,
+        access: &CallAccess,
+        key: Option<SessionKey>,
+        response: &Response,
+        initialize: bool,
+    ) -> MastResult<Option<String>> {
+        let mut sessions = self.sessions.write().await;
+        if let Some(key) = key {
+            let session = sessions.get(&key).ok_or_else(unknown_session)?;
+            if response_session(response)?.is_some_and(|id| id != session.upstream_id) {
+                return Err(upstream("Upstream MCP session ID changed"));
+            }
+            return Ok(Some(key.2));
+        }
+        let Some(upstream_id) = response_session(response)? else {
+            return Ok(None);
+        };
+        if !initialize {
+            return Err(upstream(
+                "Upstream MCP session was issued outside initialization",
+            ));
+        }
+        if sessions
+            .iter()
+            .any(|(key, session)| key.1 == access.service.id && session.upstream_id == upstream_id)
+        {
+            return Err(upstream("Upstream reused an active MCP session"));
+        }
+        let id = opaque_id();
+        sessions.insert(
+            (
+                access.agent.id.clone(),
+                access.service.id.clone(),
+                id.clone(),
+            ),
+            HttpSession {
+                upstream_id,
+                endpoint: service_endpoint(&access.service)?,
+                grant_id: access.grant.id.clone(),
+                last_used: Instant::now(),
+            },
+        );
+        Ok(Some(id))
+    }
+}
+
+struct Transport {
+    endpoint: Url,
+    upstream_id: Option<HeaderValue>,
+}
+
+enum PostResult {
+    Local(McpHttpResponse),
+    Upstream(Response),
+}
+
+fn parse_request(body: &[u8]) -> MastResult<Value> {
+    serde_json::from_slice(body)
+        .map_err(|_| MastError::Validation("Invalid MCP JSON-RPC request body".into()))
+}
+
+fn active(grant: &Grant, now: i64) -> bool {
+    grant.revoked_at.is_none() && grant.expires_at.is_none_or(|expires| expires > now)
+}
+
+fn require_service(service: &Service) -> MastResult<()> {
+    if !service.enabled || service.service_kind != ServiceKind::McpRemote {
+        return Err(MastError::NotFound("MCP Service".into()));
+    }
+    Ok(())
+}
+
+fn session_header(headers: &HeaderMap) -> MastResult<Option<&str>> {
+    let mut values = headers.get_all(SESSION_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some()
+        || value.as_bytes().is_empty()
+        || value.as_bytes().len() > 1024
+        || !value.as_bytes().iter().all(u8::is_ascii_graphic)
+    {
+        return Err(MastError::Validation("Invalid MCP session ID".into()));
+    }
+    value
+        .to_str()
+        .map(Some)
+        .map_err(|_| MastError::Validation("Invalid MCP session ID".into()))
+}
+
+fn response_session(response: &Response) -> MastResult<Option<HeaderValue>> {
+    session_header(response.headers()).map_err(|_| upstream("Invalid upstream MCP session ID"))?;
+    Ok(response.headers().get(SESSION_HEADER).cloned())
+}
+
+fn set_session_header(headers: &mut HeaderMap, session: &str) -> MastResult<()> {
+    headers.insert(
+        SESSION_HEADER,
+        HeaderValue::from_str(session)
+            .map_err(|_| MastError::Internal("Invalid generated MCP session ID".into()))?,
+    );
+    Ok(())
+}
+
+fn unknown_session() -> MastError {
+    MastError::NotFound("MCP session".into())
+}
+
+fn opaque_id() -> String {
+    generate_session_token().0.expose_secret().to_owned()
+}
+
+fn response_headers(response: &Response) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Some(content_type) = response.headers().get(CONTENT_TYPE) {
+        headers.insert(CONTENT_TYPE, content_type.clone());
+    }
+    headers
+}
+
+fn proxy_response(response: Response, headers: HeaderMap) -> McpHttpResponse {
+    let status = response.status();
+    let body: BodyStream = sse::response_stream(response);
+    McpHttpResponse {
+        status,
+        headers,
+        body: McpResponseBody::Stream(body),
+    }
+}
+
+fn legacy_route(path: &str, id: &str) -> MastResult<String> {
+    if !path.starts_with("/mcp/")
+        || path
+            .bytes()
+            .any(|byte| matches!(byte, b'?' | b'#' | b'\\') || byte.is_ascii_control())
+    {
+        return Err(MastError::Validation("Invalid MCP route".into()));
+    }
+    Ok(format!(
+        "{}/messages?session={id}",
+        path.trim_end_matches('/')
+    ))
+}
+
+fn internal_request(service: &Service, method: Method, now_ms: i64) -> McpHttpRequest {
+    McpHttpRequest {
+        method,
+        service_id: service.id.clone(),
+        endpoint_path: String::new(),
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
+        now_ms,
+    }
+}
+
+fn initialize_request() -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-03-26","capabilities":{},
+        "clientInfo":{"name":"MAST","version":env!("CARGO_PKG_VERSION")},
+    }})
+}
+
+fn initialized_notification() -> Value {
+    json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+}
+
+fn tool_list(result: &Value) -> MastResult<Vec<DiscoveredTool>> {
+    let tools = result
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| upstream("Invalid upstream tool catalog"))?;
+    let mut names = HashSet::new();
+    tools
+        .iter()
+        .map(|tool| {
+            let name = tool["name"]
+                .as_str()
+                .filter(|name| !name.is_empty() && names.insert(*name))
+                .ok_or_else(|| upstream("Invalid upstream tool name"))?;
+            Ok(DiscoveredTool {
+                name: name.to_owned(),
+                description: tool["description"].as_str().map(str::to_owned),
+                input_schema: tool.get("inputSchema").cloned(),
+            })
+        })
+        .collect()
+}
+
+fn filter_catalog(
+    value: &mut Value,
+    grant: Option<&Grant>,
+    rules: &[PolicyRule],
+    now: i64,
+) -> MastResult<()> {
+    let tools = tool_list(&value["result"])?;
+    let filtered: HashMap<_, _> = filter_tools_for_grant(&tools, grant, rules, now)
+        .into_iter()
+        .map(|tool| (tool.name, tool.description))
+        .collect();
+    let raw = value["result"]["tools"]
+        .as_array_mut()
+        .expect("validated upstream tool catalog");
+    // Retain MCP fields unknown to the persisted catalog, including annotations
+    // and output schemas. The policy filter supplies only visibility and description.
+    raw.retain_mut(|tool| {
+        let Some(description) = tool["name"].as_str().and_then(|name| filtered.get(name)) else {
+            return false;
+        };
+        if let Some(description) = description {
+            tool["description"] = description.clone().into();
+        }
+        true
+    });
+    Ok(())
+}
+
+#[derive(Default)]
+struct Catalog {
+    tools: Vec<DiscoveredTool>,
+    cursor: Option<String>,
+    seen: HashSet<String>,
+}
+
+impl Catalog {
+    fn request(&self) -> Value {
+        let mut request = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+        if let Some(cursor) = &self.cursor {
+            request["params"] = json!({"cursor": cursor});
+        }
+        request
+    }
+
+    fn append(&mut self, value: Value) -> MastResult<bool> {
+        self.tools.extend(tool_list(&value["result"])?);
+        let next = value["result"].get("nextCursor");
+        let Some(cursor) = next else { return Ok(true) };
+        let cursor = cursor
+            .as_str()
+            .filter(|cursor| {
+                !cursor.is_empty()
+                    && self.seen.len() < 256
+                    && self.seen.insert((*cursor).to_owned())
+            })
+            .ok_or_else(|| upstream("Invalid MCP tool catalog cursor"))?;
+        self.cursor = Some(cursor.to_owned());
+        Ok(false)
+    }
+}
