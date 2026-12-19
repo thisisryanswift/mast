@@ -1,0 +1,687 @@
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use mast_core::*;
+use mast_jit::*;
+use mast_store::*;
+use serde_json::json;
+
+#[tokio::test]
+async fn inline_approval_within_hold_window_returns_approved_and_consumes_single_use_lease() {
+    let h = harness(Options {
+        hold_window: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .await;
+    h.add_default_ntfy().await;
+    let args = json!({"zone": "example.com", "record": "www"});
+
+    let coordinator = h.coordinator.clone();
+    let input = h.input("delete_dns", args.clone());
+    let started = std::time::Instant::now();
+    let waiter = tokio::spawn(async move { coordinator.request_approval(input, now_ms()).await });
+
+    // The human sees the alert, then approves 30ms later.
+    h.dispatcher.wait_for(1).await;
+    let approval_id = h.dispatcher.sent.lock().unwrap()[0].1.approval_id.clone();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let decided = h
+        .coordinator
+        .decide_approval(
+            h.decide(
+                &ApprovalRequestId::from(approval_id.as_str()),
+                DecisionAction::ApproveOnce,
+            ),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided.approval.status, ApprovalStatus::Approved);
+
+    let outcome = waiter.await.unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(450),
+        "should resolve before the hold window"
+    );
+    match outcome {
+        JitOutcome::ApprovedInline {
+            approval_id: id,
+            lease_id,
+        } => {
+            assert_eq!(id.as_str(), approval_id);
+            assert_eq!(lease_id, decided.lease_id);
+        }
+        other => panic!("expected ApprovedInline, got {other:?}"),
+    }
+
+    // Replay of the exact same call must not find a usable lease.
+    let hash = h.call_hash("delete_dns", &args);
+    assert!(
+        h.store
+            .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let stored = h
+        .store
+        .get_approval_request(&decided.approval.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, ApprovalStatus::Consumed);
+
+    let types = h.audit_types().await;
+    assert_eq!(types, vec!["approval.requested", "approval.decided"]);
+}
+
+#[tokio::test]
+async fn hold_window_expiry_returns_pending_ticket_and_later_approval_allows_exactly_one_retry() {
+    let h = harness(Options::default()).await;
+    let args = json!({"zone": "example.com", "record": "www"});
+
+    let started = std::time::Instant::now();
+    let outcome = h
+        .coordinator
+        .request_approval(h.input("delete_dns", args.clone()), now_ms())
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    let JitOutcome::PendingTicket {
+        approval_id,
+        review_path,
+        expires_at,
+        retry_hint,
+    } = outcome
+    else {
+        panic!("expected PendingTicket, got {outcome:?}");
+    };
+    assert_eq!(review_path, format!("/approve/{approval_id}"));
+    assert!(expires_at > now_ms());
+    assert!(retry_hint.contains(&format!("{BASE_URL}/approve/{approval_id}")));
+    assert!(retry_hint.contains("identical"));
+
+    let stored = h
+        .store
+        .get_approval_request(&approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, ApprovalStatus::Pending);
+    assert_eq!(stored.approver_user_id, h.user.id);
+    assert_eq!(stored.call_hash, h.call_hash("delete_dns", &args));
+
+    // Human approves after the agent already got its ticket.
+    let out = h
+        .coordinator
+        .decide_approval(
+            h.decide(&approval_id, DecisionAction::ApproveOnce),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    let lease_id = out.lease_id.expect("once lease");
+
+    let hash = h.call_hash("delete_dns", &args);
+    let tampered = h.call_hash("delete_dns", &json!({"zone": "example.com", "record": "*"}));
+    assert!(
+        h.store
+            .try_consume_matching_lease(&h.grant.id, "delete_dns", &tampered, now_ms())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let lease = h
+        .coordinator
+        .consume_approved_call(&h.grant.id, "delete_dns", &hash, now_ms())
+        .await
+        .unwrap()
+        .expect("first retry succeeds");
+    assert_eq!(lease.id, lease_id);
+    assert_eq!(lease.remaining_uses, Some(0));
+    assert!(lease.expires_at <= now_ms() + ONCE_LEASE_WINDOW_MS);
+    assert!(
+        h.store
+            .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        h.store
+            .get_approval_request(&approval_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Consumed
+    );
+}
+
+#[tokio::test]
+async fn deciding_twice_is_rejected_as_conflict() {
+    let h = harness(Options::default()).await;
+    let id = h.pending_ticket("delete_dns", json!({"a": 1})).await;
+    h.coordinator
+        .decide_approval(h.decide(&id, DecisionAction::ApproveOnce), now_ms())
+        .await
+        .unwrap();
+    let err = h
+        .coordinator
+        .decide_approval(h.decide(&id, DecisionAction::Deny), now_ms())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MastError::Conflict(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn ttl_lease_allows_repeated_calls_until_expiry() {
+    let h = harness(Options::default()).await;
+    let id = h
+        .pending_ticket("list_records", json!({"zone": "a.example"}))
+        .await;
+    let now = now_ms();
+    let out = h
+        .coordinator
+        .decide_approval(
+            h.decide(&id, DecisionAction::ApproveLease { ttl_seconds: 60 }),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.approval.decision_scope, Some(DecisionScope::Lease));
+
+    // Different arguments are covered by the TTL lease, repeatedly.
+    for zone in ["a.example", "b.example", "c.example"] {
+        let hash = h.call_hash("list_records", &json!({"zone": zone}));
+        let lease = h
+            .store
+            .try_consume_matching_lease(&h.grant.id, "list_records", &hash, now + 1_000)
+            .await
+            .unwrap()
+            .expect("lease reusable");
+        assert_eq!(lease.remaining_uses, None);
+        assert_eq!(Some(lease.id), out.lease_id);
+    }
+    // Other capabilities are not covered.
+    let other = h.call_hash("delete_dns", &json!({}));
+    assert!(
+        h.store
+            .try_consume_matching_lease(&h.grant.id, "delete_dns", &other, now + 1_000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Expired after ttl.
+    let hash = h.call_hash("list_records", &json!({"zone": "a.example"}));
+    assert!(
+        h.store
+            .try_consume_matching_lease(&h.grant.id, "list_records", &hash, now + 60_000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn lease_ttl_outside_bounds_is_rejected_without_deciding() {
+    let h = harness(Options::default()).await;
+    let id = h.pending_ticket("list_records", json!({})).await;
+    for ttl in [0, -5, 86_401] {
+        let err = h
+            .coordinator
+            .decide_approval(
+                h.decide(&id, DecisionAction::ApproveLease { ttl_seconds: ttl }),
+                now_ms(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MastError::Validation(_)), "{err:?}");
+    }
+    assert_eq!(
+        h.store
+            .get_approval_request(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+}
+
+#[tokio::test]
+async fn promote_allow_persists_allow_rule_and_wakes_inline_caller() {
+    let h = harness(Options {
+        hold_window: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .await;
+    let coordinator = h.coordinator.clone();
+    let input = h.input("purge_cache", json!({"zone": "example.com"}));
+    let mut events = h.coordinator.subscribe();
+    let waiter = tokio::spawn(async move { coordinator.request_approval(input, now_ms()).await });
+
+    // Find the pending request once it's persisted.
+    let id = loop {
+        let pending = h
+            .store
+            .list_approval_requests_for_approver(&h.user.id, Some(ApprovalStatus::Pending))
+            .await
+            .unwrap();
+        if let Some(r) = pending.first() {
+            break r.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let out = h
+        .coordinator
+        .decide_approval(h.decide(&id, DecisionAction::PromoteAllow), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        out.approval.decision_scope,
+        Some(DecisionScope::PromoteAllow)
+    );
+
+    let event = events.recv().await.unwrap();
+    assert_eq!(event.approval_id, id);
+    assert_eq!(event.status, ApprovalStatus::Approved);
+
+    let outcome = waiter.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            outcome,
+            JitOutcome::ApprovedInline {
+                lease_id: Some(_),
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+
+    let rules = h.store.list_policy_rules(&h.grant.id).await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].capability, "purge_cache");
+    assert_eq!(rules[0].effect, PolicyEffect::Allow);
+}
+
+#[tokio::test]
+async fn pending_cap_returns_rate_limited_without_extra_dispatches() {
+    let h = harness(Options {
+        max_pending_approvals: 2,
+        ..Default::default()
+    })
+    .await;
+    h.add_default_ntfy().await;
+    h.pending_ticket("delete_dns", json!({"n": 1})).await;
+    h.pending_ticket("delete_dns", json!({"n": 2})).await;
+    h.dispatcher.wait_for(2).await;
+
+    let outcome = h
+        .coordinator
+        .request_approval(h.input("delete_dns", json!({"n": 3})), now_ms())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, JitOutcome::RateLimited { .. }),
+        "{outcome:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.dispatcher.count(), 2);
+    assert_eq!(
+        h.store
+            .count_pending_approvals_for_grant(&h.grant.id, now_ms())
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        h.audit_types().await.last().unwrap(),
+        "approval.rate_limited"
+    );
+}
+
+#[tokio::test]
+async fn retrying_a_still_pending_call_reuses_the_ticket_without_new_alerts() {
+    let h = harness(Options {
+        max_pending_approvals: 1,
+        ..Default::default()
+    })
+    .await;
+    h.add_default_ntfy().await;
+    let first = h.pending_ticket("delete_dns", json!({"n": 1})).await;
+    h.dispatcher.wait_for(1).await;
+    let second = h.pending_ticket("delete_dns", json!({"n": 1})).await;
+    assert_eq!(first, second);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.dispatcher.count(), 1);
+}
+
+#[tokio::test]
+async fn denial_blocks_identical_call_during_cooldown_without_dispatching() {
+    let h = harness(Options::default()).await;
+    h.add_default_ntfy().await;
+    let args = json!({"zone": "example.com"});
+    let id = h.pending_ticket("delete_dns", args.clone()).await;
+    h.dispatcher.wait_for(1).await;
+    let denied_at = now_ms();
+    let out = h
+        .coordinator
+        .decide_approval(h.decide(&id, DecisionAction::Deny), denied_at)
+        .await
+        .unwrap();
+    assert_eq!(out.approval.status, ApprovalStatus::Denied);
+    assert_eq!(out.lease_id, None);
+
+    let outcome = h
+        .coordinator
+        .request_approval(h.input("delete_dns", args.clone()), now_ms())
+        .await
+        .unwrap();
+    match outcome {
+        JitOutcome::Denied { cooldown_until, .. } => {
+            assert_eq!(cooldown_until, Some(denied_at + 300_000))
+        }
+        other => panic!("expected Denied, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.dispatcher.count(), 1);
+    assert_eq!(
+        h.audit_types().await.last().unwrap(),
+        "approval.cooldown_blocked"
+    );
+
+    // A different call is still allowed to ask.
+    h.pending_ticket("delete_dns", json!({"zone": "other.example"}))
+        .await;
+    h.dispatcher.wait_for(2).await;
+    // After the cooldown, the identical call can ask again.
+    let later = h
+        .coordinator
+        .request_approval(h.input("delete_dns", args), denied_at + 300_001)
+        .await
+        .unwrap();
+    assert!(
+        matches!(later, JitOutcome::PendingTicket { .. }),
+        "{later:?}"
+    );
+}
+
+#[tokio::test]
+async fn inline_denial_returns_denied_with_cooldown() {
+    let h = harness(Options {
+        hold_window: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .await;
+    h.add_default_ntfy().await;
+    let coordinator = h.coordinator.clone();
+    let input = h.input("delete_dns", json!({}));
+    let waiter = tokio::spawn(async move { coordinator.request_approval(input, now_ms()).await });
+    h.dispatcher.wait_for(1).await;
+    let id = ApprovalRequestId::from(h.dispatcher.sent.lock().unwrap()[0].1.approval_id.as_str());
+    let at = now_ms();
+    h.coordinator
+        .decide_approval(h.decide(&id, DecisionAction::Deny), at)
+        .await
+        .unwrap();
+    match waiter.await.unwrap().unwrap() {
+        JitOutcome::Denied { cooldown_until, .. } => assert_eq!(cooldown_until, Some(at + 300_000)),
+        other => panic!("expected Denied, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unlock_and_approve_requires_valid_master_password_for_locked_vault() {
+    let h = harness(Options {
+        lock_policy: VaultLockPolicy::RamLocked,
+        ..Default::default()
+    })
+    .await;
+    h.add_default_ntfy().await;
+    let vault_key = h.add_master_password_wrapper().await;
+    assert!(!h.keyring.is_unlocked(&h.vault.id));
+
+    let id = h
+        .pending_ticket("delete_dns", json!({"zone": "example.com"}))
+        .await;
+    h.dispatcher.wait_for(1).await;
+    assert!(h.dispatcher.sent.lock().unwrap()[0].1.vault_locked);
+
+    // No password: fail closed.
+    let err = h
+        .coordinator
+        .decide_approval(h.decide(&id, DecisionAction::ApproveOnce), now_ms())
+        .await
+        .unwrap_err();
+    match err {
+        MastError::VaultLocked(msg) => assert!(msg.contains("provide master password")),
+        other => panic!("expected VaultLocked, got {other:?}"),
+    }
+    // Wrong password: fail closed, still pending, still locked.
+    let mut wrong = h.decide(&id, DecisionAction::ApproveOnce);
+    wrong.vault_master_password = Some(SecretString::new("nope"));
+    let err = h
+        .coordinator
+        .decide_approval(wrong, now_ms())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MastError::Unauthorized(_)), "{err:?}");
+    assert!(!h.keyring.is_unlocked(&h.vault.id));
+    assert_eq!(
+        h.store
+            .get_approval_request(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+
+    // Correct password: one-step unlock + approve.
+    let mut input = h.decide(&id, DecisionAction::ApproveOnce);
+    input.vault_master_password = Some(SecretString::new(MASTER_PASSWORD));
+    let out = h
+        .coordinator
+        .decide_approval(input, now_ms())
+        .await
+        .unwrap();
+    assert!(out.vault_unlocked);
+    assert_eq!(out.approval.status, ApprovalStatus::Approved);
+    assert!(out.lease_id.is_some());
+    assert_eq!(
+        h.keyring.get(&h.vault.id).unwrap().as_bytes(),
+        vault_key.as_bytes()
+    );
+
+    let types = h.audit_types().await;
+    assert_eq!(
+        types,
+        vec![
+            "approval.requested",
+            "vault.unlock_failed",
+            "vault.unlocked",
+            "approval.decided"
+        ]
+    );
+    // Audit metadata never carries the password.
+    for e in h.store.list_all_audit_events_ordered().await.unwrap() {
+        assert!(!e.sanitized_meta_json.contains(MASTER_PASSWORD));
+        assert!(!e.reason.contains(MASTER_PASSWORD));
+    }
+}
+
+#[tokio::test]
+async fn denying_a_locked_vault_request_needs_no_password() {
+    let h = harness(Options {
+        lock_policy: VaultLockPolicy::RamLocked,
+        ..Default::default()
+    })
+    .await;
+    let id = h.pending_ticket("delete_dns", json!({})).await;
+    let out = h
+        .coordinator
+        .decide_approval(h.decide(&id, DecisionAction::Deny), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(out.approval.status, ApprovalStatus::Denied);
+    assert!(!out.vault_unlocked);
+    assert!(!h.keyring.is_unlocked(&h.vault.id));
+}
+
+#[tokio::test]
+async fn another_user_cannot_decide() {
+    let h = harness(Options::default()).await;
+    let intruder = User {
+        id: UserId::new(),
+        username: "intruder".into(),
+        display_name: "Intruder".into(),
+        email: None,
+        password_hash: None,
+        role: UserRole::Admin,
+        disabled_at: None,
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    h.store.create_user(&intruder).await.unwrap();
+    let id = h.pending_ticket("delete_dns", json!({})).await;
+    for decision in [
+        DecisionAction::ApproveOnce,
+        DecisionAction::PromoteAllow,
+        DecisionAction::Deny,
+    ] {
+        let mut input = h.decide(&id, decision);
+        input.approver_user_id = intruder.id.clone();
+        let err = h
+            .coordinator
+            .decide_approval(input, now_ms())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MastError::Forbidden(_)), "{err:?}");
+    }
+    assert_eq!(
+        h.store
+            .get_approval_request(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+    assert!(
+        h.store
+            .list_policy_rules(&h.grant.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn revoked_grant_or_mismatched_rows_fail_closed() {
+    let h = harness(Options::default()).await;
+    let mut input = h.input("delete_dns", json!({}));
+    input.grant.revoked_at = Some(now_ms() - 1);
+    assert!(matches!(
+        h.coordinator.request_approval(input, now_ms()).await,
+        Err(MastError::Forbidden(_))
+    ));
+
+    let mut input = h.input("delete_dns", json!({}));
+    input.vault.id = VaultId::new();
+    assert!(matches!(
+        h.coordinator.request_approval(input, now_ms()).await,
+        Err(MastError::Validation(_))
+    ));
+    assert!(
+        h.store
+            .list_approval_requests_for_approver(&h.user.id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn stored_and_alerted_arguments_are_scrubbed() {
+    let h = harness(Options::default()).await;
+    h.add_default_ntfy().await;
+    let id = h
+        .pending_ticket(
+            "set_secret",
+            json!({"name": "db", "api_key": "sk-live-abcdef123456", "note": "Bearer xyz"}),
+        )
+        .await;
+    h.dispatcher.wait_for(1).await;
+    let stored = h.store.get_approval_request(&id).await.unwrap().unwrap();
+    let alert = h.dispatcher.sent.lock().unwrap()[0].1.clone();
+    for text in [&stored.sanitized_args_json, &alert.sanitized_args_preview] {
+        assert!(!text.contains("sk-live"), "{text}");
+        assert!(!text.contains("xyz"), "{text}");
+        assert!(text.contains("[REDACTED]"));
+        assert!(text.contains("db"));
+    }
+    assert_eq!(alert.review_url, format!("{BASE_URL}/approve/{id}"));
+    assert_eq!(alert.call_hash_short.len(), 12);
+    assert_eq!(
+        (
+            alert.agent_slug.as_str(),
+            alert.vault_slug.as_str(),
+            alert.service_slug.as_str()
+        ),
+        ("workstation", "personal", "cloudflare")
+    );
+}
+
+#[tokio::test]
+async fn disabled_or_undecryptable_channels_are_skipped_and_audited() {
+    let h = harness(Options::default()).await;
+    // Channel encrypted under a different key.
+    let id = NotificationChannelId::new();
+    let config = ChannelConfig::Slack {
+        webhook_url: "https://hooks.example.test/x".into(),
+    };
+    h.store
+        .create_notification_channel(&NotificationChannel {
+            config_enc: encrypt_channel_config(
+                &mast_crypto::Key256::generate(),
+                &id,
+                &h.user.id,
+                &config,
+            )
+            .unwrap(),
+            id,
+            user_id: h.user.id.clone(),
+            kind: NotificationChannelKind::Slack,
+            display_name: "bad".into(),
+            enabled: true,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    let id = NotificationChannelId::new();
+    h.store
+        .create_notification_channel(&NotificationChannel {
+            config_enc: encrypt_channel_config(&h.channel_key, &id, &h.user.id, &config).unwrap(),
+            id,
+            user_id: h.user.id.clone(),
+            kind: NotificationChannelKind::Slack,
+            display_name: "off".into(),
+            enabled: false,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        })
+        .await
+        .unwrap();
+    h.pending_ticket("delete_dns", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(h.dispatcher.count(), 0);
+    assert!(
+        h.audit_types()
+            .await
+            .contains(&"notification.delivery_failed".to_string())
+    );
+}

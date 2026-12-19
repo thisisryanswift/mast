@@ -1509,17 +1509,21 @@ name = "mast-jit"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "hex",
  "mast-core",
  "mast-crypto",
  "mast-policy",
  "mast-store",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tracing",
+ "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
