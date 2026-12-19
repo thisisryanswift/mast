@@ -1,0 +1,337 @@
+# MAST HTTP API Contract (Slice 1 & Slice 2)
+
+Authoritative REST + WebAuthn + MCP contract between `crates/mast-server` and `web/apps/ui`.
+
+## Conventions
+- **Base path (management UI/API):** `/api/v1`
+- **Content type:** `application/json`
+- **Timestamps:** Unix milliseconds (`number`, UTC)
+- **IDs:** ULID strings (`string`)
+- **Human session auth:** `HttpOnly`, `SameSite=Lax` cookie `mast_session`. State-mutating requests (`POST`, `PATCH`, `PUT`, `DELETE`) MUST include header `X-MAST-CSRF: 1` (plus `Origin`/`Sec-Fetch-Site` check server-side).
+- **Error envelope:**
+  ```json
+  {
+    "error": {
+      "code": "unauthorized | forbidden | step_up_required | vault_locked | not_found | conflict | validation_error | rate_limited | internal_error",
+      "message": "Human-readable message (never contains secret values)",
+      "details": {}
+    }
+  }
+  ```
+
+---
+
+## 1. Health & Auth
+
+- `GET /api/v1/health` → `200 OK`
+  `{ "status": "ok", "version": "0.1.0", "pq_tls_enabled": true }`
+
+- `GET /api/v1/auth/status` → `200 OK`
+  `{ "initialized": boolean, "authenticated": boolean, "user": UserDto | null, "step_up_valid_until": number | null }`
+
+- `POST /api/v1/auth/setup` (only when `initialized == false`)
+  Body: `{ "username": string, "display_name": string, "email"?: string, "password": string }`
+  Response `201 Created`: `{ "user": UserDto, "default_vault": VaultDto }` (sets `mast_session` cookie with fresh step-up)
+
+- `POST /api/v1/auth/login`
+  Body: `{ "username": string, "password": string }`
+  Response `200 OK`: `{ "user": UserDto, "step_up_valid_until": number }` (sets `mast_session` cookie)
+
+- `POST /api/v1/auth/logout` → `204 No Content` (clears session cookie & deletes DB session)
+
+- `GET /api/v1/auth/me` → `200 OK` `{ "user": UserDto, "passkeys": PasskeyDto[], "step_up_valid_until": number | null }`
+
+- `POST /api/v1/auth/step-up/password`
+  Body: `{ "password": string }`
+  Response `200 OK`: `{ "step_up_valid_until": number }`
+
+- **WebAuthn / Passkeys:**
+  - `POST /api/v1/auth/passkeys/register/start` (auth required) Body: `{ "label": string }` → `{ "challenge_id": string, "publicKey": PublicKeyCredentialCreationOptions }`
+  - `POST /api/v1/auth/passkeys/register/finish` Body: `{ "challenge_id": string, "label": string, "credential": object }` → `201 Created` `{ "passkey": PasskeyDto }`
+  - `DELETE /api/v1/auth/passkeys/:id` (step-up required) → `204 No Content`
+  - `POST /api/v1/auth/passkeys/login/start` Body: `{ "username": string }` → `{ "challenge_id": string, "publicKey": PublicKeyCredentialRequestOptions }`
+  - `POST /api/v1/auth/passkeys/login/finish` Body: `{ "challenge_id": string, "credential": object }` → `200 OK` `{ "user": UserDto, "step_up_valid_until": number }`
+  - `POST /api/v1/auth/step-up/passkey/start` (auth required) → `{ "challenge_id": string, "publicKey": PublicKeyCredentialRequestOptions }`
+  - `POST /api/v1/auth/step-up/passkey/finish` Body: `{ "challenge_id": string, "credential": object }` → `200 OK` `{ "step_up_valid_until": number }`
+
+### DTOs
+```ts
+type UserDto = {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string | null;
+  role: "admin" | "member";
+  created_at: number;
+};
+
+type PasskeyDto = {
+  id: string;
+  label: string;
+  cose_alg: number;
+  last_used_at: number | null;
+  created_at: number;
+};
+```
+
+---
+
+## 2. Vaults, Lock Policies & Post-Quantum Recovery
+
+- `GET /api/v1/vaults` → `{ "vaults": VaultDto[] }`
+- `POST /api/v1/vaults` (step-up required)
+  Body: `{ "slug": string, "display_name": string, "lock_policy": "auto_unlock" | "ram_locked", "auto_lock_seconds"?: number | null, "master_password"?: string }`
+  Response `201 Created`: `{ "vault": VaultDto }`
+- `PATCH /api/v1/vaults/:id` (step-up required)
+  Body: `{ "display_name"?: string, "auto_lock_seconds"?: number | null }` → `{ "vault": VaultDto }`
+- `DELETE /api/v1/vaults/:id` (step-up required) → `204 No Content`
+- `POST /api/v1/vaults/:id/lock` → `{ "vault": VaultDto }`
+- `POST /api/v1/vaults/:id/unlock`
+  Body: `{ "master_password"?: string }` (for `ram_locked`; `auto_unlock` unlocks via host sealed key)
+  Response `200 OK`: `{ "vault": VaultDto }`
+- `POST /api/v1/vaults/panic-lock` → `{ "locked_vault_ids": string[] }`
+- `POST /api/v1/vaults/:id/recovery-kit` (step-up required; vault must be unlocked)
+  Body: `{ "recipient_public_key"?: string }` (if omitted, MAST generates a fresh hybrid `ML-KEM-768 + X25519` keypair and returns the one-time offline secret key + armored recovery kit!)
+  Response `200 OK`: `{ "suite_id": "mlkem768-x25519-xchacha20poly1305-v1", "recipient_public_key": string, "recovery_secret_key"?: string, "armored_kit": string, "created_at": number }`
+
+```ts
+type VaultDto = {
+  id: string;
+  owner_user_id: string;
+  slug: string;
+  display_name: string;
+  lock_policy: "auto_unlock" | "ram_locked";
+  auto_lock_seconds: number | null;
+  unlocked: boolean;
+  service_count: number;
+  kek_version: number;
+  created_at: number;
+};
+```
+
+---
+
+## 3. Services, Credentials & Upstream OAuth 2.1
+
+- `GET /api/v1/vaults/:vaultId/services` → `{ "services": ServiceDto[] }`
+- `POST /api/v1/vaults/:vaultId/services` (step-up required)
+  Body:
+  ```json
+  {
+    "slug": "cloudflare-work",
+    "display_name": "Cloudflare Work",
+    "service_kind": "mcp_remote",
+    "upstream_url": "https://mcp.example.com/mcp",
+    "mcp_transport": "auto",
+    "auth_mode": "oauth21",
+    "audit_redaction_mode": "truncated_scrubbed",
+    "static_secret"?: { "header_name"?: string, "value": string },
+    "oauth_client"?: { "client_id": string, "client_secret"?: string, "scopes"?: string[], "authorize_url"?: string, "token_url"?: string }
+  }
+  ```
+  Response `201 Created`: `{ "service": ServiceDto }`
+- `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
+- `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`
+- `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
+- `POST /api/v1/services/:id/oauth/start` (step-up required)
+  Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[] }`
+  Response `200 OK`: `{ "state": string, "authorize_url": string, "redirect_uri": string, "callback_mode": "server_callback" | "paste_redirect", "expires_at": number }`
+- `POST /api/v1/services/:id/oauth/paste-redirect` (step-up required)
+  Body: `{ "state": string, "pasted_redirect_url": string }`
+  Response `200 OK`: `{ "service": ServiceDto, "oauth_connected": true, "tools_discovered": number }`
+- `GET /oauth/callback?code=...&state=...&iss=...` → Completes PKCE exchange, stores encrypted OAuth tokens, redirects browser to `/vaults/:vaultSlug/services?oauth=connected&service=:serviceSlug`.
+- `POST /api/v1/services/:id/tools/sync` → `{ "service": ServiceDto, "tools": DiscoveredToolDto[] }`
+
+```ts
+type DiscoveredToolDto = {
+  name: string;
+  description: string | null;
+  input_schema?: Record<string, unknown>;
+};
+
+type ServiceDto = {
+  id: string;
+  vault_id: string;
+  vault_slug: string;
+  slug: string;
+  display_name: string;
+  service_kind: "mcp_remote" | "http_upstream" | "ssh_target" | "generic_secret";
+  upstream_url: string | null;
+  mcp_transport: "streamable_http" | "legacy_sse" | "auto" | null;
+  auth_mode: "oauth21" | "static_bearer" | "static_header" | "http_basic" | "ssh_ca" | "none";
+  audit_redaction_mode: "keys_only" | "truncated_scrubbed";
+  has_credential: boolean;
+  credential_expires_at: number | null;
+  mcp_endpoint_path: string; // e.g. /mcp/<vault>/<service>
+  discovered_tools: DiscoveredToolDto[];
+  tools_synced_at: number | null;
+  enabled: boolean;
+  created_at: number;
+};
+```
+
+---
+
+## 4. Agents, Opaque Tokens, Grants & 3-State Policy Rules
+
+- `GET /api/v1/agents` → `{ "agents": AgentDto[] }`
+- `POST /api/v1/agents`
+  Body: `{ "slug": string, "display_name": string, "description"?: string }` → `201 Created` `{ "agent": AgentDto }`
+- `DELETE /api/v1/agents/:id` (step-up required) → `204 No Content`
+- `POST /api/v1/agents/:id/tokens` (step-up required)
+  Body: `{ "label": string, "expires_at"?: number | null }`
+  Response `201 Created`: `{ "token": AgentTokenDto, "plaintext_token": string }` *(returned once only!)*
+- `DELETE /api/v1/agents/:id/tokens/:tokenId` (step-up required) → `204 No Content`
+- `GET /api/v1/grants` (optional `?agent_id=...&service_id=...`) → `{ "grants": GrantDto[] }`
+- `POST /api/v1/grants` (step-up required)
+  Body: `{ "agent_id": string, "service_id": string, "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "rules"?: PolicyRuleInput[] }`
+  Response `201 Created`: `{ "grant": GrantDto }`
+- `PATCH /api/v1/grants/:id` (step-up required)
+  Body: `{ "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "revoked"?: boolean }` → `{ "grant": GrantDto }`
+- `PUT /api/v1/grants/:id/rules` (step-up required)
+  Body: `{ "rules": PolicyRuleInput[] }` → `{ "grant": GrantDto }`
+- `DELETE /api/v1/grants/:id` (step-up required) → `204 No Content`
+
+```ts
+type AgentTokenDto = {
+  id: string;
+  label: string;
+  token_prefix: string;
+  expires_at: number | null;
+  revoked_at: number | null;
+  last_used_at: number | null;
+  created_at: number;
+};
+
+type AgentDto = {
+  id: string;
+  owner_user_id: string;
+  slug: string;
+  display_name: string;
+  description: string;
+  disabled_at: number | null;
+  tokens: AgentTokenDto[];
+  created_at: number;
+};
+
+type PolicyRuleInput = {
+  capability: string;
+  effect: "allow" | "ask" | "deny";
+  constraints?: Record<string, unknown>;
+  priority?: number;
+};
+
+type PolicyRuleDto = {
+  id: string;
+  capability: string;
+  effect: "allow" | "ask" | "deny";
+  constraints: Record<string, unknown>;
+  priority: number;
+};
+
+type GrantDto = {
+  id: string;
+  agent_id: string;
+  agent_slug: string;
+  service_id: string;
+  service_slug: string;
+  vault_slug: string;
+  unknown_tool_action: "deny" | "ask";
+  max_pending_approvals: number;
+  deny_cooldown_seconds: number;
+  revoked_at: number | null;
+  rules: PolicyRuleDto[];
+  created_at: number;
+};
+```
+
+---
+
+## 5. JIT Approvals & Notification Channels (Slice 2)
+
+- `GET /api/v1/approvals` (optional `?status=pending|approved|denied|expired|consumed`) → `{ "approvals": ApprovalRequestDto[] }`
+- `GET /api/v1/approvals/:id` → `{ "approval": ApprovalRequestDto }`
+- `POST /api/v1/approvals/:id/decide` (step-up required)
+  Body:
+  ```json
+  {
+    "decision": "approve_once | approve_lease | promote_allow | deny",
+    "lease_ttl_seconds"?: 900,
+    "vault_master_password"?: "..."
+  }
+  ```
+  Response `200 OK`: `{ "approval": ApprovalRequestDto, "lease_id"?: string, "vault_unlocked"?: boolean }`
+- `GET /api/v1/notifications/channels` → `{ "channels": NotificationChannelDto[] }`
+- `POST /api/v1/notifications/channels` (step-up required)
+  Body: `{ "kind": "ntfy" | "matrix" | "slack" | "webhook", "display_name": string, "config": Record<string, unknown>, "enabled"?: boolean }`
+  Response `201 Created`: `{ "channel": NotificationChannelDto }`
+- `DELETE /api/v1/notifications/channels/:id` (step-up required) → `204 No Content`
+- `POST /api/v1/notifications/channels/:id/test` → `{ "delivered": boolean, "detail": string }`
+
+```ts
+type ApprovalRequestDto = {
+  id: string;
+  grant_id: string;
+  agent_id: string;
+  agent_slug: string;
+  service_id: string;
+  service_slug: string;
+  vault_id: string;
+  vault_slug: string;
+  vault_locked: boolean;
+  capability: string;
+  call_hash_hex: string;
+  sanitized_args: Record<string, unknown>;
+  status: "pending" | "approved" | "denied" | "expired" | "consumed";
+  decision_scope: "once" | "lease" | "promote_allow" | null;
+  expires_at: number;
+  created_at: number;
+  decided_at: number | null;
+};
+
+type NotificationChannelDto = {
+  id: string;
+  kind: "ntfy" | "matrix" | "slack" | "webhook";
+  display_name: string;
+  target_preview: string; // redacted URL / topic without auth secrets
+  enabled: boolean;
+  created_at: number;
+};
+```
+
+---
+
+## 6. Audit Log
+
+- `GET /api/v1/audit` (optional `?limit=100&before_seq=...&decision=allow|ask|deny|error|info&service_id=...&agent_id=...`)
+  Response `200 OK`: `{ "events": AuditEventDto[], "next_before_seq": number | null }`
+- `POST /api/v1/audit/verify`
+  Response `200 OK`: `{ "valid": boolean, "checked_count": number, "first_invalid_seq": number | null, "head_hash_hex": string | null }`
+
+```ts
+type AuditEventDto = {
+  seq: number;
+  id: string;
+  occurred_at: number;
+  event_type: string;
+  actor_kind: "user" | "agent" | "system";
+  actor_id: string | null;
+  vault_id: string | null;
+  service_id: string | null;
+  credential_id: string | null;
+  capability: string | null;
+  decision: "allow" | "ask" | "deny" | "error" | "info";
+  reason: string;
+  sanitized_meta: Record<string, unknown>;
+  event_hash_hex: string;
+};
+```
+
+---
+
+## 7. MCP Gateway Routes (Agent Plane)
+
+Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401` on missing/invalid/revoked token):
+- `POST | GET | DELETE /mcp/:vault/:service` (Streamable HTTP)
+- `GET /mcp/:vault/:service/sse` & `POST /mcp/:vault/:service/messages` (legacy SSE)
+- `POST | GET | DELETE /mcp/u/:username/:vault/:service` (explicit multi-user disambiguation)

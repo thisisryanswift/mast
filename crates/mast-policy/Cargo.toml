@@ -1,0 +1,13 @@
+[package]
+name = "mast-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glob-match.workspace = true
+mast-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

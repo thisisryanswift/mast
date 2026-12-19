@@ -1,0 +1,60 @@
+use thiserror::Error;
+
+pub type MastResult<T> = Result<T, MastError>;
+
+#[derive(Debug, Error)]
+pub enum MastError {
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("step-up authentication required: {0}")]
+    StepUpRequired(String),
+
+    #[error("vault is locked: {0}")]
+    VaultLocked(String),
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    #[error("validation error: {0}")]
+    Validation(String),
+
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+
+    #[error("cryptography error: {0}")]
+    Crypto(String),
+
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    #[error("upstream error: {0}")]
+    Upstream(String),
+
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl MastError {
+    pub fn api_code(&self) -> &'static str {
+        match self {
+            Self::Unauthorized(_) => "unauthorized",
+            Self::Forbidden(_) => "forbidden",
+            Self::StepUpRequired(_) => "step_up_required",
+            Self::VaultLocked(_) => "vault_locked",
+            Self::NotFound(_) => "not_found",
+            Self::Conflict(_) => "conflict",
+            Self::Validation(_) => "validation_error",
+            Self::RateLimited(_) => "rate_limited",
+            Self::Crypto(_) | Self::Storage(_) | Self::Upstream(_) | Self::Internal(_) => {
+                "internal_error"
+            }
+        }
+    }
+}

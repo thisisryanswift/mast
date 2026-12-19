@@ -1,0 +1,630 @@
+use crate::crypto_types::{CryptoSuiteId, VaultLockPolicy, WrapperKind};
+use crate::id::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRole {
+    Admin,
+    Member,
+}
+
+impl UserRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "admin" => Some(Self::Admin),
+            "member" => Some(Self::Member),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct User {
+    pub id: UserId,
+    pub username: String,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub password_hash: Option<String>,
+    pub role: UserRole,
+    pub disabled_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserPasskey {
+    pub id: PasskeyId,
+    pub user_id: UserId,
+    pub label: String,
+    pub credential_id: Vec<u8>,
+    pub cose_alg: i64,
+    pub passkey_json: String,
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserSession {
+    pub id: SessionId,
+    pub user_id: UserId,
+    pub token_hash: Vec<u8>,
+    pub step_up_at: Option<i64>,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Vault {
+    pub id: VaultId,
+    pub owner_user_id: UserId,
+    pub slug: String,
+    pub display_name: String,
+    pub lock_policy: VaultLockPolicy,
+    pub auto_lock_seconds: Option<i64>,
+    pub kek_version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VaultKeyWrapper {
+    pub id: VaultKeyWrapperId,
+    pub vault_id: VaultId,
+    pub wrapper_kind: WrapperKind,
+    pub suite_id: CryptoSuiteId,
+    pub kek_version: i64,
+    pub kdf_params_json: Option<String>,
+    pub wrapped_vk: Vec<u8>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceKind {
+    McpRemote,
+    HttpUpstream,
+    SshTarget,
+    GenericSecret,
+}
+
+impl ServiceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::McpRemote => "mcp_remote",
+            Self::HttpUpstream => "http_upstream",
+            Self::SshTarget => "ssh_target",
+            Self::GenericSecret => "generic_secret",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "mcp_remote" => Some(Self::McpRemote),
+            "http_upstream" => Some(Self::HttpUpstream),
+            "ssh_target" => Some(Self::SshTarget),
+            "generic_secret" => Some(Self::GenericSecret),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    StreamableHttp,
+    LegacySse,
+    Auto,
+}
+
+impl McpTransport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::StreamableHttp => "streamable_http",
+            Self::LegacySse => "legacy_sse",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "streamable_http" => Some(Self::StreamableHttp),
+            "legacy_sse" => Some(Self::LegacySse),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Oauth21,
+    StaticBearer,
+    StaticHeader,
+    HttpBasic,
+    SshCa,
+    None,
+}
+
+impl AuthMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Oauth21 => "oauth21",
+            Self::StaticBearer => "static_bearer",
+            Self::StaticHeader => "static_header",
+            Self::HttpBasic => "http_basic",
+            Self::SshCa => "ssh_ca",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "oauth21" => Some(Self::Oauth21),
+            "static_bearer" => Some(Self::StaticBearer),
+            "static_header" => Some(Self::StaticHeader),
+            "http_basic" => Some(Self::HttpBasic),
+            "ssh_ca" => Some(Self::SshCa),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditRedactionMode {
+    KeysOnly,
+    TruncatedScrubbed,
+}
+
+impl AuditRedactionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::KeysOnly => "keys_only",
+            Self::TruncatedScrubbed => "truncated_scrubbed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "keys_only" => Some(Self::KeysOnly),
+            "truncated_scrubbed" => Some(Self::TruncatedScrubbed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredTool {
+    pub name: String,
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Service {
+    pub id: ServiceId,
+    pub vault_id: VaultId,
+    pub slug: String,
+    pub display_name: String,
+    pub service_kind: ServiceKind,
+    pub upstream_url: Option<String>,
+    pub mcp_transport: Option<McpTransport>,
+    pub auth_mode: AuthMode,
+    pub config_json: String,
+    pub audit_redaction_mode: AuditRedactionMode,
+    pub discovered_tools_json: Option<String>,
+    pub tools_synced_at: Option<i64>,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    Oauth21Tokens,
+    Oauth21Client,
+    StaticSecret,
+    SshCaKey,
+    GenericLogin,
+}
+
+impl CredentialKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Oauth21Tokens => "oauth21_tokens",
+            Self::Oauth21Client => "oauth21_client",
+            Self::StaticSecret => "static_secret",
+            Self::SshCaKey => "ssh_ca_key",
+            Self::GenericLogin => "generic_login",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "oauth21_tokens" => Some(Self::Oauth21Tokens),
+            "oauth21_client" => Some(Self::Oauth21Client),
+            "static_secret" => Some(Self::StaticSecret),
+            "ssh_ca_key" => Some(Self::SshCaKey),
+            "generic_login" => Some(Self::GenericLogin),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Credential {
+    pub id: CredentialId,
+    pub vault_id: VaultId,
+    pub service_id: ServiceId,
+    pub credential_kind: CredentialKind,
+    pub suite_id: CryptoSuiteId,
+    pub key_version: i64,
+    pub wrapped_dek: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OAuthPendingFlow {
+    pub state: String,
+    pub service_id: ServiceId,
+    pub initiated_by_user: UserId,
+    pub pkce_verifier_enc: Vec<u8>,
+    pub redirect_uri: String,
+    pub issuer: Option<String>,
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub client_secret_enc: Option<Vec<u8>>,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: AgentId,
+    pub owner_user_id: UserId,
+    pub slug: String,
+    pub display_name: String,
+    pub description: String,
+    pub disabled_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentToken {
+    pub id: AgentTokenId,
+    pub agent_id: AgentId,
+    pub label: String,
+    pub token_prefix: String,
+    pub token_hash: Vec<u8>,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownToolAction {
+    Deny,
+    Ask,
+}
+
+impl UnknownToolAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "deny" => Some(Self::Deny),
+            "ask" => Some(Self::Ask),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Grant {
+    pub id: GrantId,
+    pub agent_id: AgentId,
+    pub service_id: ServiceId,
+    pub granted_by_user_id: UserId,
+    pub unknown_tool_action: UnknownToolAction,
+    pub max_pending_approvals: i64,
+    pub deny_cooldown_seconds: i64,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyEffect {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl PolicyEffect {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "allow" => Some(Self::Allow),
+            "ask" => Some(Self::Ask),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolicyRule {
+    pub id: PolicyRuleId,
+    pub grant_id: GrantId,
+    pub capability: String,
+    pub effect: PolicyEffect,
+    pub constraints_json: String,
+    pub priority: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Consumed,
+}
+
+impl ApprovalStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+            Self::Consumed => "consumed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "denied" => Some(Self::Denied),
+            "expired" => Some(Self::Expired),
+            "consumed" => Some(Self::Consumed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionScope {
+    Once,
+    Lease,
+    PromoteAllow,
+}
+
+impl DecisionScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Lease => "lease",
+            Self::PromoteAllow => "promote_allow",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "once" => Some(Self::Once),
+            "lease" => Some(Self::Lease),
+            "promote_allow" => Some(Self::PromoteAllow),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub id: ApprovalRequestId,
+    pub grant_id: GrantId,
+    pub agent_id: AgentId,
+    pub service_id: ServiceId,
+    pub approver_user_id: UserId,
+    pub capability: String,
+    pub call_hash: Vec<u8>,
+    pub sanitized_args_json: String,
+    pub status: ApprovalStatus,
+    pub decision_scope: Option<DecisionScope>,
+    pub decided_by_user_id: Option<UserId>,
+    pub decided_at: Option<i64>,
+    pub consumed_at: Option<i64>,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EphemeralLease {
+    pub id: LeaseId,
+    pub approval_request_id: ApprovalRequestId,
+    pub grant_id: GrantId,
+    pub capability: String,
+    pub call_hash: Option<Vec<u8>>,
+    pub remaining_uses: Option<i64>,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationChannelKind {
+    Ntfy,
+    Matrix,
+    Slack,
+    Webhook,
+}
+
+impl NotificationChannelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ntfy => "ntfy",
+            Self::Matrix => "matrix",
+            Self::Slack => "slack",
+            Self::Webhook => "webhook",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ntfy" => Some(Self::Ntfy),
+            "matrix" => Some(Self::Matrix),
+            "slack" => Some(Self::Slack),
+            "webhook" => Some(Self::Webhook),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NotificationChannel {
+    pub id: NotificationChannelId,
+    pub user_id: UserId,
+    pub kind: NotificationChannelKind,
+    pub display_name: String,
+    pub config_enc: Vec<u8>,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    User,
+    Agent,
+    System,
+}
+
+impl ActorKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agent => "agent",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "user" => Some(Self::User),
+            "agent" => Some(Self::Agent),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditDecision {
+    Allow,
+    Ask,
+    Deny,
+    Error,
+    Info,
+}
+
+impl AuditDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+            Self::Error => "error",
+            Self::Info => "info",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "allow" => Some(Self::Allow),
+            "ask" => Some(Self::Ask),
+            "deny" => Some(Self::Deny),
+            "error" => Some(Self::Error),
+            "info" => Some(Self::Info),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub seq: i64,
+    pub id: AuditEventId,
+    pub occurred_at: i64,
+    pub event_type: String,
+    pub actor_kind: ActorKind,
+    pub actor_id: Option<String>,
+    pub owner_user_id: Option<UserId>,
+    pub vault_id: Option<VaultId>,
+    pub service_id: Option<ServiceId>,
+    pub credential_id: Option<CredentialId>,
+    pub capability: Option<String>,
+    pub decision: AuditDecision,
+    pub reason: String,
+    pub sanitized_meta_json: String,
+    pub prev_hash: Vec<u8>,
+    pub event_hash: Vec<u8>,
+}
+
+/// Input payload for appending a new hash-chained AuditEvent (seq/hashes computed atomically by store).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewAuditEvent {
+    pub id: AuditEventId,
+    pub occurred_at: i64,
+    pub event_type: String,
+    pub actor_kind: ActorKind,
+    pub actor_id: Option<String>,
+    pub owner_user_id: Option<UserId>,
+    pub vault_id: Option<VaultId>,
+    pub service_id: Option<ServiceId>,
+    pub credential_id: Option<CredentialId>,
+    pub capability: Option<String>,
+    pub decision: AuditDecision,
+    pub reason: String,
+    pub sanitized_meta_json: String,
+}
