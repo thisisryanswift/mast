@@ -248,29 +248,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axum-extra"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9963ff19f40c6102c76756ef0a46004c0d58957d87259fc9208ff8441c12ab96"
-dependencies = [
- "axum",
- "axum-core",
- "bytes",
- "cookie",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "mime",
- "pin-project-lite",
- "rustversion",
- "serde_core",
- "tower-layer",
- "tower-service",
- "tracing",
-]
-
-[[package]]
 name = "axum-macros"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -520,17 +497,6 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
-
-[[package]]
-name = "cookie"
-version = "0.18.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
-dependencies = [
- "percent-encoding",
- "time",
- "version_check",
-]
 
 [[package]]
 name = "core-foundation-sys"
@@ -1463,6 +1429,7 @@ dependencies = [
  "mast-policy",
  "mast-server",
  "mast-store",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",
@@ -1568,8 +1535,8 @@ dependencies = [
 name = "mast-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
- "axum-extra",
  "base64 0.22.1",
  "bytes",
  "futures",
@@ -1585,11 +1552,9 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "rust-embed",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "subtle",
  "tokio",
  "tokio-stream",
  "tower",

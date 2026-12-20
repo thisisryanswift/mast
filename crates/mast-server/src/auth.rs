@@ -1,0 +1,163 @@
+//! Human session auth (`mast_session` cookie), CSRF enforcement, and step-up checks.
+
+use axum::extract::{FromRequestParts, Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
+use http::header::{COOKIE, ORIGIN, SET_COOKIE};
+use http::request::Parts;
+use http::{HeaderMap, HeaderValue, Method};
+use mast_core::*;
+use mast_crypto::generate_session_token;
+use mast_store::UserRepo;
+use sha2::{Digest, Sha512};
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+
+pub const SESSION_COOKIE: &str = "mast_session";
+pub const CSRF_HEADER: &str = "x-mast-csrf";
+
+/// An authenticated human session.
+#[derive(Clone, Debug)]
+pub struct AuthUser {
+    pub user: User,
+    pub session: UserSession,
+}
+
+impl AuthUser {
+    pub fn step_up_valid_until(&self, window_ms: i64) -> Option<i64> {
+        self.session.step_up_at.map(|at| at + window_ms)
+    }
+}
+
+pub fn hash_token(token: &str) -> Vec<u8> {
+    Sha512::digest(token.as_bytes()).to_vec()
+}
+
+pub fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == SESSION_COOKIE)
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Self> {
+        authenticate(&parts.headers, state)
+            .await?
+            .ok_or_else(|| ApiError::unauthorized("Authentication required"))
+    }
+}
+
+/// Resolves the session cookie to an active session + enabled User, or `None`.
+pub async fn authenticate(headers: &HeaderMap, state: &AppState) -> ApiResult<Option<AuthUser>> {
+    let Some(token) = session_token_from_headers(headers) else {
+        return Ok(None);
+    };
+    let Some(session) = state
+        .store
+        .get_session_by_hash(&hash_token(&token), now_ms())
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(user) = state
+        .store
+        .get_user_by_id(&session.user_id)
+        .await?
+        .filter(|user| user.disabled_at.is_none())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AuthUser { user, session }))
+}
+
+/// Creates a session (with fresh step-up) and returns its `Set-Cookie` value.
+pub async fn create_session(
+    state: &AppState,
+    user: &User,
+) -> ApiResult<(UserSession, HeaderValue)> {
+    let (token, token_hash) = generate_session_token();
+    let now = now_ms();
+    let session = UserSession {
+        id: SessionId::new(),
+        user_id: user.id.clone(),
+        token_hash,
+        step_up_at: Some(now),
+        expires_at: now + state.session_ttl_ms,
+        created_at: now,
+    };
+    state.store.create_session(&session).await?;
+    let cookie = format!(
+        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+        token.expose_secret(),
+        state.session_ttl_ms / 1000,
+        if state.cookie_secure { "; Secure" } else { "" }
+    );
+    let value = HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())?;
+    Ok((session, value))
+}
+
+pub fn clear_cookie(state: &AppState) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
+        if state.cookie_secure { "; Secure" } else { "" }
+    ))
+    .expect("static cookie header")
+}
+
+pub fn set_cookie_headers(cookie: HeaderValue) -> [(http::HeaderName, HeaderValue); 1] {
+    [(SET_COOKIE, cookie)]
+}
+
+/// Fails with `403 step_up_required` unless the session stepped up within `window_ms`.
+pub fn require_step_up(auth: &AuthUser, window_ms: i64) -> ApiResult<()> {
+    match auth.session.step_up_at {
+        Some(at) if now_ms() - at <= window_ms => Ok(()),
+        _ => Err(ApiError::step_up_required(window_ms)),
+    }
+}
+
+/// CSRF guard for `/api/v1/*`: state-mutating requests must carry `X-MAST-CSRF: 1`
+/// and, when the browser sends them, a same-origin `Origin` / `Sec-Fetch-Site`.
+pub async fn csrf_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if matches!(
+        *request.method(),
+        Method::POST | Method::PATCH | Method::PUT | Method::DELETE
+    ) && let Err(error) = check_csrf(&state, request.headers())
+    {
+        return axum::response::IntoResponse::into_response(error);
+    }
+    next.run(request).await
+}
+
+fn check_csrf(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    if headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
+        return Err(ApiError::forbidden("Missing X-MAST-CSRF header"));
+    }
+    if let Some(origin) = headers.get(ORIGIN) {
+        let origin = origin.to_str().unwrap_or_default();
+        if !state
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed == origin)
+        {
+            return Err(ApiError::forbidden("Cross-origin request rejected"));
+        }
+    }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|site| site == "cross-site")
+    {
+        return Err(ApiError::forbidden("Cross-site request rejected"));
+    }
+    Ok(())
+}

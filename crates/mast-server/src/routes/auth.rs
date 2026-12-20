@@ -1,0 +1,223 @@
+//! Health, setup, password login/logout, session status, and password step-up.
+
+use axum::Json;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
+use mast_core::*;
+use mast_crypto::verify_password;
+use mast_store::{AuditRepo, UserRepo};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::ApiJson;
+use crate::auth::{
+    AuthUser, authenticate, clear_cookie, create_session, hash_token, session_token_from_headers,
+    set_cookie_headers,
+};
+use crate::dto::{passkey_dto, user_dto, vault_dto};
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use crate::vault_keys::{self, AdminBootstrap};
+
+pub async fn health() -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "pq_tls_enabled": mast_crypto::pq_kex_groups_enabled(),
+    }))
+}
+
+pub async fn status(
+    State(state): State<AppState>,
+    headers: http::HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let initialized = state.store.count_users().await? > 0;
+    let auth = authenticate(&headers, &state).await?;
+    Ok(Json(json!({
+        "initialized": initialized,
+        "authenticated": auth.is_some(),
+        "user": auth.as_ref().map(|a| user_dto(&a.user)),
+        "step_up_valid_until": auth.as_ref().and_then(|a| a.step_up_valid_until(state.step_up_window_ms)),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SetupBody {
+    username: String,
+    display_name: String,
+    email: Option<String>,
+    password: String,
+}
+
+pub async fn setup(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<SetupBody>,
+) -> ApiResult<Response> {
+    let password = SecretString::new(body.password);
+    let username = body.username.trim().to_ascii_lowercase();
+    let (user, vault) = vault_keys::bootstrap_admin(
+        &*state.store,
+        &state.host_key,
+        &state.keyring,
+        AdminBootstrap {
+            username: &username,
+            display_name: &body.display_name,
+            email: body.email.as_deref(),
+            password: &password,
+        },
+    )
+    .await?;
+    let (_, cookie) = create_session(&state, &user).await?;
+    let vault = vault_dto(&state, &vault).await?;
+    Ok((
+        StatusCode::CREATED,
+        set_cookie_headers(cookie),
+        Json(json!({ "user": user_dto(&user), "default_vault": vault })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct LoginBody {
+    username: String,
+    password: String,
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<LoginBody>,
+) -> ApiResult<Response> {
+    let password = SecretString::new(body.password);
+    let username = body.username.trim().to_ascii_lowercase();
+    let user = state
+        .store
+        .get_user_by_username(&username)
+        .await?
+        .filter(|user| user.disabled_at.is_none());
+    let verified = match user.as_ref().and_then(|u| u.password_hash.as_deref()) {
+        Some(hash) => verify_password(&password, hash).unwrap_or(false),
+        None => {
+            // Equalize timing for unknown users.
+            let _ = mast_crypto::hash_password(&password);
+            false
+        }
+    };
+    let Some(user) = user.filter(|_| verified) else {
+        audit_login_failure(&state, &username).await?;
+        return Err(ApiError::unauthorized("Invalid username or password"));
+    };
+    let (session, cookie) = create_session(&state, &user).await?;
+    vault_keys::audit_user(
+        &*state.store,
+        &user.id,
+        "auth.login",
+        AuditDecision::Info,
+        "password login",
+        None,
+        None,
+        json!({ "method": "password" }),
+    )
+    .await?;
+    Ok((
+        set_cookie_headers(cookie),
+        Json(json!({
+            "user": user_dto(&user),
+            "step_up_valid_until": session.step_up_at.unwrap_or(session.created_at) + state.step_up_window_ms,
+        })),
+    )
+        .into_response())
+}
+
+async fn audit_login_failure(state: &AppState, username: &str) -> ApiResult<()> {
+    let owner = state
+        .store
+        .get_user_by_username(username)
+        .await?
+        .map(|u| u.id);
+    state
+        .store
+        .append_audit_event(NewAuditEvent {
+            id: AuditEventId::new(),
+            occurred_at: now_ms(),
+            event_type: "auth.denied".into(),
+            actor_kind: ActorKind::User,
+            actor_id: owner.as_ref().map(|id| id.to_string()),
+            owner_user_id: owner,
+            vault_id: None,
+            service_id: None,
+            credential_id: None,
+            capability: None,
+            decision: AuditDecision::Deny,
+            reason: "invalid username or password".into(),
+            sanitized_meta_json: json!({ "method": "password" }).to_string(),
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn logout(
+    State(state): State<AppState>,
+    headers: http::HeaderMap,
+) -> ApiResult<Response> {
+    if let Some(token) = session_token_from_headers(&headers) {
+        state
+            .store
+            .delete_session_by_hash(&hash_token(&token))
+            .await?;
+    }
+    Ok((
+        StatusCode::NO_CONTENT,
+        set_cookie_headers(clear_cookie(&state)),
+    )
+        .into_response())
+}
+
+pub async fn me(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    let passkeys = state.store.list_passkeys_for_user(&auth.user.id).await?;
+    Ok(Json(json!({
+        "user": user_dto(&auth.user),
+        "passkeys": passkeys.iter().map(passkey_dto).collect::<Vec<_>>(),
+        "step_up_valid_until": auth.step_up_valid_until(state.step_up_window_ms),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct StepUpPasswordBody {
+    password: String,
+}
+
+pub async fn step_up_password(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(body): ApiJson<StepUpPasswordBody>,
+) -> ApiResult<Json<Value>> {
+    let password = SecretString::new(body.password);
+    let verified = auth
+        .user
+        .password_hash
+        .as_deref()
+        .is_some_and(|hash| verify_password(&password, hash).unwrap_or(false));
+    if !verified {
+        vault_keys::audit_user(
+            &*state.store,
+            &auth.user.id,
+            "auth.step_up_failed",
+            AuditDecision::Deny,
+            "password step-up failed",
+            None,
+            None,
+            json!({ "method": "password" }),
+        )
+        .await?;
+        return Err(ApiError::forbidden("Invalid password"));
+    }
+    let now = now_ms();
+    state
+        .store
+        .update_session_step_up(&auth.session.id, now)
+        .await?;
+    Ok(Json(
+        json!({ "step_up_valid_until": now + state.step_up_window_ms }),
+    ))
+}

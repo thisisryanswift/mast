@@ -1,0 +1,265 @@
+//! Grants and 3-state Policy Rules.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
+use mast_core::*;
+use mast_store::{GrantListFilter, GrantRepo};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::{ApiJson, owned_agent, owned_grant, owned_service};
+use crate::auth::{AuthUser, require_step_up};
+use crate::dto::grant_dto;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use crate::vault_keys::audit_user;
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    agent_id: Option<String>,
+    service_id: Option<String>,
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Json<Value>> {
+    let filter = GrantListFilter {
+        agent_id: query.agent_id.filter(|s| !s.is_empty()).map(AgentId::from),
+        service_id: query
+            .service_id
+            .filter(|s| !s.is_empty())
+            .map(ServiceId::from),
+        vault_id: None,
+    };
+    let mut grants = Vec::new();
+    for grant in state
+        .store
+        .list_grants_for_user(&auth.user.id, &filter)
+        .await?
+    {
+        grants.push(grant_dto(&*state.store, &grant).await?);
+    }
+    Ok(Json(json!({ "grants": grants })))
+}
+
+#[derive(Deserialize)]
+pub struct RuleInput {
+    capability: String,
+    effect: String,
+    #[serde(default)]
+    constraints: Option<Map<String, Value>>,
+    priority: Option<i64>,
+}
+
+fn build_rules(grant_id: &GrantId, inputs: Vec<RuleInput>) -> ApiResult<Vec<PolicyRule>> {
+    let now = now_ms();
+    inputs
+        .into_iter()
+        .map(|input| {
+            let capability = input.capability.trim().to_owned();
+            if capability.is_empty() || capability.len() > 256 {
+                return Err(ApiError::validation(
+                    "rule capability must be 1-256 characters",
+                ));
+            }
+            let effect = PolicyEffect::parse(&input.effect)
+                .ok_or_else(|| ApiError::validation("rule effect must be allow, ask, or deny"))?;
+            Ok(PolicyRule {
+                id: PolicyRuleId::new(),
+                grant_id: grant_id.clone(),
+                capability,
+                effect,
+                constraints_json: Value::Object(input.constraints.unwrap_or_default()).to_string(),
+                priority: input.priority.unwrap_or(100),
+                created_at: now,
+                updated_at: now,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+pub struct CreateBody {
+    agent_id: String,
+    service_id: String,
+    unknown_tool_action: Option<String>,
+    max_pending_approvals: Option<i64>,
+    deny_cooldown_seconds: Option<i64>,
+    rules: Option<Vec<RuleInput>>,
+}
+
+fn parse_unknown(raw: &str) -> ApiResult<UnknownToolAction> {
+    UnknownToolAction::parse(raw)
+        .ok_or_else(|| ApiError::validation("unknown_tool_action must be deny or ask"))
+}
+
+fn validate_limits(max_pending: i64, cooldown: i64) -> ApiResult<()> {
+    if !(1..=100).contains(&max_pending) {
+        return Err(ApiError::validation("max_pending_approvals must be 1-100"));
+    }
+    if !(0..=86_400).contains(&cooldown) {
+        return Err(ApiError::validation(
+            "deny_cooldown_seconds must be 0-86400",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(body): ApiJson<CreateBody>,
+) -> ApiResult<Response> {
+    require_step_up(&auth, state.step_up_window_ms)?;
+    let agent = owned_agent(&state, &auth, &body.agent_id).await?;
+    let (vault, service) = owned_service(&state, &auth, &body.service_id).await?;
+    let now = now_ms();
+    let grant = Grant {
+        id: GrantId::new(),
+        agent_id: agent.id.clone(),
+        service_id: service.id.clone(),
+        granted_by_user_id: auth.user.id.clone(),
+        unknown_tool_action: body
+            .unknown_tool_action
+            .as_deref()
+            .map(parse_unknown)
+            .transpose()?
+            .unwrap_or(UnknownToolAction::Deny),
+        max_pending_approvals: body.max_pending_approvals.unwrap_or(3),
+        deny_cooldown_seconds: body.deny_cooldown_seconds.unwrap_or(300),
+        expires_at: None,
+        revoked_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    validate_limits(grant.max_pending_approvals, grant.deny_cooldown_seconds)?;
+    let rules = build_rules(&grant.id, body.rules.unwrap_or_default())?;
+    state.store.create_grant(&grant).await?;
+    if let Err(error) = state.store.replace_policy_rules(&grant.id, &rules).await {
+        let _ = state.store.delete_grant(&grant.id).await;
+        return Err(error.into());
+    }
+    audit_user(
+        &*state.store,
+        &auth.user.id,
+        "grant.created",
+        AuditDecision::Info,
+        "grant created",
+        Some(&vault.id),
+        Some(&service.id),
+        json!({ "grant_id": grant.id, "agent_id": agent.id, "rule_count": rules.len() }),
+    )
+    .await?;
+    let dto = grant_dto(&*state.store, &grant).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "grant": dto }))).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct PatchBody {
+    unknown_tool_action: Option<String>,
+    max_pending_approvals: Option<i64>,
+    deny_cooldown_seconds: Option<i64>,
+    revoked: Option<bool>,
+}
+
+pub async fn patch(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PatchBody>,
+) -> ApiResult<Json<Value>> {
+    require_step_up(&auth, state.step_up_window_ms)?;
+    let mut grant = owned_grant(&state, &auth, &id).await?;
+    if let Some(raw) = body.unknown_tool_action {
+        grant.unknown_tool_action = parse_unknown(&raw)?;
+    }
+    if let Some(max) = body.max_pending_approvals {
+        grant.max_pending_approvals = max;
+    }
+    if let Some(cooldown) = body.deny_cooldown_seconds {
+        grant.deny_cooldown_seconds = cooldown;
+    }
+    validate_limits(grant.max_pending_approvals, grant.deny_cooldown_seconds)?;
+    let now = now_ms();
+    match body.revoked {
+        Some(true) if grant.revoked_at.is_none() => grant.revoked_at = Some(now),
+        Some(false) => grant.revoked_at = None,
+        _ => {}
+    }
+    grant.updated_at = now;
+    state.store.update_grant(&grant).await?;
+    audit_user(
+        &*state.store,
+        &auth.user.id,
+        "grant.updated",
+        AuditDecision::Info,
+        "grant updated",
+        None,
+        Some(&grant.service_id),
+        json!({ "grant_id": grant.id, "revoked": grant.revoked_at.is_some() }),
+    )
+    .await?;
+    Ok(Json(
+        json!({ "grant": grant_dto(&*state.store, &grant).await? }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct RulesBody {
+    rules: Vec<RuleInput>,
+}
+
+pub async fn put_rules(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<RulesBody>,
+) -> ApiResult<Json<Value>> {
+    require_step_up(&auth, state.step_up_window_ms)?;
+    let grant = owned_grant(&state, &auth, &id).await?;
+    let rules = build_rules(&grant.id, body.rules)?;
+    state.store.replace_policy_rules(&grant.id, &rules).await?;
+    audit_user(
+        &*state.store,
+        &auth.user.id,
+        "grant.rules_replaced",
+        AuditDecision::Info,
+        "policy rules replaced",
+        None,
+        Some(&grant.service_id),
+        json!({
+            "grant_id": grant.id,
+            "rules": rules.iter().map(|r| json!({"capability": r.capability, "effect": r.effect.as_str()})).collect::<Vec<_>>(),
+        }),
+    )
+    .await?;
+    Ok(Json(
+        json!({ "grant": grant_dto(&*state.store, &grant).await? }),
+    ))
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    require_step_up(&auth, state.step_up_window_ms)?;
+    let grant = owned_grant(&state, &auth, &id).await?;
+    state.store.delete_grant(&grant.id).await?;
+    audit_user(
+        &*state.store,
+        &auth.user.id,
+        "grant.deleted",
+        AuditDecision::Info,
+        "grant deleted",
+        None,
+        Some(&grant.service_id),
+        json!({ "grant_id": grant.id }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
