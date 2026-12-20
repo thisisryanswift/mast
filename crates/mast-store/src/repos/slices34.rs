@@ -281,12 +281,10 @@ impl BundleRepo for SqliteStore {
 
     async fn list_bundle_services(&self, bundle_id: &BundleId) -> MastResult<Vec<BundleService>> {
         map_all(
-            sqlx::query(
-                "SELECT * FROM bundle_services WHERE bundle_id = ? ORDER BY position, id",
-            )
-            .bind(bundle_id.as_str())
-            .fetch_all(self.pool())
-            .await,
+            sqlx::query("SELECT * FROM bundle_services WHERE bundle_id = ? ORDER BY position, id")
+                .bind(bundle_id.as_str())
+                .fetch_all(self.pool())
+                .await,
             rows::bundle_service,
         )
     }

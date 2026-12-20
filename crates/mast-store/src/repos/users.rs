@@ -28,7 +28,9 @@ impl UserRepo for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         if count > 0 {
-            return Err(MastError::Conflict("MAST is already initialized".to_string()));
+            return Err(MastError::Conflict(
+                "MAST is already initialized".to_string(),
+            ));
         }
         sqlx::query(
             "INSERT INTO users (id, username, display_name, email, password_hash, role, \

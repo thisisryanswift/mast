@@ -368,8 +368,10 @@ pub trait OidcRepo: Send + Sync {
         provider_id: &str,
         subject: &str,
     ) -> MastResult<Option<OidcIdentity>>;
-    async fn list_oidc_identities_for_user(&self, user_id: &UserId)
-    -> MastResult<Vec<OidcIdentity>>;
+    async fn list_oidc_identities_for_user(
+        &self,
+        user_id: &UserId,
+    ) -> MastResult<Vec<OidcIdentity>>;
 }
 
 /// Every repository, for callers that want a single `Arc<dyn Store>`.

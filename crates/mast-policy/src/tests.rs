@@ -484,6 +484,9 @@ fn explicit_deny_beats_active_ttl_and_call_bound_leases() {
             args: &json!({"zone": "staging"}),
             now_ms: NOW,
         }),
-        PolicyDecision::Allow { lease_id: Some(_), .. }
+        PolicyDecision::Allow {
+            lease_id: Some(_),
+            ..
+        }
     ));
 }
