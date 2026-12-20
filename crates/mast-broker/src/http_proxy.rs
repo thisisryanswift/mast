@@ -1,0 +1,699 @@
+use std::{sync::Arc, time::Duration};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use mast_core::*;
+use mast_crypto::{VaultKeyRing, install_pq_crypto_provider};
+use mast_store::Store;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use url::{Host, Url};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::{
+    access::{Access, load_context, require_allow},
+    credentials,
+    generic_secret::GenericLoginPayload,
+    ssrf::{EgressPolicy, canonicalize_request_path, validate_outbound_url},
+};
+
+// These caller-supplied headers can override the origin, method, or path
+// that some upstream routers evaluate. Only forward the brokered values.
+const ROUTING_OVERRIDE_HEADERS: &[&str] = &[
+    "forwarded",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-forwarded-proto",
+    "x-forwarded-prefix",
+    "x-http-method",
+    "x-http-method-override",
+    "x-method-override",
+    "x-original-uri",
+    "x-original-url",
+    "x-rewrite-url",
+];
+
+pub(crate) const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HttpServiceConfig {
+    pub allowed_hosts: Vec<String>,
+    pub inject_header: Option<String>,
+    pub inject_prefix: Option<String>,
+    pub inject_suffix: Option<String>,
+    pub cookie_name: Option<String>,
+    pub placeholder: Option<String>,
+    pub allow_cidrs: Vec<String>,
+    pub allow_loopback: bool,
+    pub allow_break_glass_checkout: bool,
+    pub allow_set_cookie: bool,
+}
+
+impl HttpServiceConfig {
+    pub fn from_service(service: &Service) -> MastResult<Self> {
+        let mut config: Self = serde_json::from_str(&service.config_json)
+            .map_err(|_| MastError::Validation("invalid HTTP Service config".into()))?;
+        if config.allowed_hosts.is_empty() {
+            config.allowed_hosts.push(
+                service_url(service)?
+                    .host_str()
+                    .ok_or_else(invalid_upstream)?
+                    .to_owned(),
+            );
+        }
+        if config
+            .placeholder
+            .as_ref()
+            .is_some_and(|value| value.is_empty() || value.len() > 256)
+        {
+            return Err(MastError::Validation(
+                "invalid HTTP Credential placeholder".into(),
+            ));
+        }
+        Ok(config)
+    }
+
+    pub fn matches_host(&self, host: &str) -> bool {
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        self.allowed_hosts.iter().any(|pattern| {
+            let pattern = pattern
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            match pattern.strip_prefix("*.") {
+                Some(suffix) if !suffix.is_empty() => host
+                    .strip_suffix(suffix)
+                    .is_some_and(|label| label.len() > 1 && label.ends_with('.')),
+                Some(_) => false,
+                None => host == pattern,
+            }
+        })
+    }
+
+    fn egress_policy(&self) -> MastResult<EgressPolicy> {
+        let allow_cidrs = self
+            .allow_cidrs
+            .iter()
+            .map(|cidr| cidr.parse())
+            .collect::<Result<_, _>>()
+            .map_err(|_| MastError::Validation("invalid egress CIDR".into()))?;
+        Ok(EgressPolicy {
+            allow_cidrs,
+            allow_loopback: self.allow_loopback,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize, ZeroizeOnDrop)]
+pub struct StaticSecretPayload {
+    pub header_name: Option<String>,
+    pub value: String,
+}
+
+/// The caller authenticates the Agent before invoking the broker.
+pub struct BrokerHttpRequest {
+    pub agent_id: AgentId,
+    pub service_id: ServiceId,
+    pub method: Method,
+    /// Raw request path before URL normalization, without the query string.
+    pub raw_path: String,
+    pub query: Option<String>,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+    pub now_ms: i64,
+}
+
+pub struct BrokerHttpResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+pub struct HttpBroker<S> {
+    pub(crate) store: Arc<S>,
+    keyring: Arc<VaultKeyRing>,
+}
+
+impl<S: Store> HttpBroker<S> {
+    pub fn new(store: Arc<S>, keyring: Arc<VaultKeyRing>) -> Self {
+        Self { store, keyring }
+    }
+
+    pub async fn store_static_secret(
+        &self,
+        service: &Service,
+        payload: &StaticSecretPayload,
+        now_ms: i64,
+    ) -> MastResult<CredentialId> {
+        if payload.value.is_empty() {
+            return Err(MastError::Validation("empty static Credential".into()));
+        }
+        credentials::write(
+            &*self.store,
+            &self.keyring,
+            service,
+            CredentialKind::StaticSecret,
+            payload,
+            now_ms,
+        )
+        .await
+    }
+
+    pub async fn broker_http_request(
+        &self,
+        req: BrokerHttpRequest,
+    ) -> MastResult<BrokerHttpResponse> {
+        self.broker_request(req, None).await
+    }
+
+    pub(crate) async fn broker_request(
+        &self,
+        req: BrokerHttpRequest,
+        connect_host: Option<&str>,
+    ) -> MastResult<BrokerHttpResponse> {
+        let (agent, vault, service) =
+            load_context(&*self.store, &req.agent_id, &req.service_id).await?;
+        let access = Access {
+            agent: &agent,
+            vault: &vault,
+            service: &service,
+            now_ms: req.now_ms,
+        };
+        let mut credential_id = None;
+        let prepared = self
+            .prepare(&access, req, connect_host, &mut credential_id)
+            .await;
+        // Record the authorization before an upstream side effect. Path, query,
+        // headers, and body can all contain downstream Credential material.
+        access
+            .audit(
+                &*self.store,
+                "http.proxy_call",
+                credential_id,
+                "http:proxy",
+                &prepared,
+                json!({}),
+            )
+            .await?;
+        prepared?.send().await
+    }
+
+    async fn prepare(
+        &self,
+        access: &Access<'_>,
+        mut req: BrokerHttpRequest,
+        connect_host: Option<&str>,
+        credential_id: &mut Option<CredentialId>,
+    ) -> MastResult<PreparedRequest> {
+        let service = access.service;
+        let grant = access.grant(&*self.store, None).await?;
+        if !matches!(
+            service.service_kind,
+            ServiceKind::HttpUpstream | ServiceKind::GenericSecret
+        ) || (connect_host.is_some() && service.service_kind != ServiceKind::HttpUpstream)
+            || matches!(req.method, Method::CONNECT | Method::TRACE)
+        {
+            return Err(MastError::Forbidden(
+                "HTTP proxy capability unavailable".into(),
+            ));
+        }
+        let path = canonicalize_request_path(&req.raw_path)?;
+        let config = HttpServiceConfig::from_service(service)?;
+        if connect_host.is_some_and(|host| !config.matches_host(host)) {
+            return Err(MastError::Forbidden("CONNECT host is unavailable".into()));
+        }
+        let mut url = service_url(service)?;
+        let base_path = canonicalize_request_path(url.path())?;
+        let upstream_path = format!("{}{path}", base_path.trim_end_matches('/'));
+        let args = json!({});
+        require_allow(
+            access
+                .policy(
+                    &*self.store,
+                    &grant,
+                    &format!("{} {path}", req.method),
+                    &args,
+                )
+                .await?,
+        )?;
+        if req.body.len() > MAX_HTTP_BODY {
+            return Err(MastError::Validation("HTTP request body too large".into()));
+        }
+        url.set_path(&upstream_path);
+        let client = pinned_client(&url, &config).await?;
+
+        strip_hop_headers(&mut req.headers);
+        req.headers.remove(header::HOST);
+        req.headers.remove(header::CONTENT_LENGTH);
+        for name in ROUTING_OVERRIDE_HEADERS {
+            req.headers.remove(*name);
+        }
+        let authorization = req.headers.remove(header::AUTHORIZATION);
+        self.keyring.get(&service.vault_id)?;
+        let mut secrets = Vec::new();
+        let mut body = req.body;
+        let mut query = req.query.take().map(Zeroizing::new);
+        let uses_injection = config.inject_header.is_some()
+            || config.cookie_name.is_some()
+            || config.placeholder.is_some();
+        if service.auth_mode != AuthMode::None
+            || uses_injection
+            || service.service_kind == ServiceKind::GenericSecret
+        {
+            let HttpCredential {
+                value,
+                default_header,
+                default_prefix,
+                additional_sensitive,
+            } = self
+                .load_credential(service, req.now_ms, credential_id)
+                .await?;
+            if let Some(secret) = additional_sensitive {
+                secrets.push(secret);
+            }
+            if value.is_empty() {
+                return Err(invalid_injection());
+            }
+            let mut injected = false;
+            if let Some(placeholder) = config.placeholder.as_deref() {
+                if let Some(auth) = authorization.as_ref().and_then(|value| value.to_str().ok()) {
+                    for prefix in ["", "Bearer ", "Basic "] {
+                        if auth.strip_prefix(prefix) == Some(placeholder) {
+                            let replacement = Zeroizing::new(format!("{prefix}{}", value.as_str()));
+                            req.headers
+                                .insert(header::AUTHORIZATION, sensitive_header(&replacement)?);
+                            injected = true;
+                            break;
+                        }
+                    }
+                }
+                injected |= substitute_headers(&mut req.headers, placeholder, &value)?;
+                if let Some(query) = query.as_mut() {
+                    let encoded = Zeroizing::new(
+                        url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(),
+                    );
+                    if query.contains(placeholder) {
+                        *query = Zeroizing::new(replace_bounded(
+                            query,
+                            placeholder,
+                            &encoded,
+                            32 * 1024,
+                        )?);
+                        secrets.push(encoded);
+                        injected = true;
+                    }
+                }
+                if let Some(replaced) = substitute_body(&body, placeholder, &value)? {
+                    body = replaced;
+                    injected = true;
+                }
+            }
+            if let Some(name) = config.inject_header.as_ref().or(default_header.as_ref()) {
+                let name =
+                    HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid_injection())?;
+                if forbidden_injection_header(&name) {
+                    return Err(invalid_injection());
+                }
+                let full_value = Zeroizing::new(format!(
+                    "{}{}{}",
+                    config.inject_prefix.as_deref().unwrap_or(default_prefix),
+                    value.as_str(),
+                    config.inject_suffix.as_deref().unwrap_or("")
+                ));
+                req.headers.insert(name, sensitive_header(&full_value)?);
+                injected = true;
+            }
+            if let Some(name) = &config.cookie_name {
+                inject_cookie(&mut req.headers, name, &value)?;
+                injected = true;
+            }
+            if !injected {
+                return Err(invalid_injection());
+            }
+            secrets.push(value);
+        }
+        // Combine the Service's configured query with the caller's query.
+        if let Some(query) = query.as_deref() {
+            let query = match url.query() {
+                Some(configured) if !configured.is_empty() => {
+                    Zeroizing::new(format!("{configured}&{query}"))
+                }
+                _ => Zeroizing::new(query.to_owned()),
+            };
+            url.set_query(Some(&query));
+        }
+        req.headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        Ok(PreparedRequest {
+            request: client
+                .request(req.method, url)
+                .headers(req.headers)
+                .body(body),
+            allow_set_cookie: config.allow_set_cookie,
+            secrets,
+        })
+    }
+    async fn load_credential(
+        &self,
+        service: &Service,
+        now_ms: i64,
+        credential_id: &mut Option<CredentialId>,
+    ) -> MastResult<HttpCredential> {
+        let mut additional_sensitive = None;
+        let kind = match service.auth_mode {
+            AuthMode::StaticBearer | AuthMode::StaticHeader => CredentialKind::StaticSecret,
+            AuthMode::HttpBasic => CredentialKind::GenericLogin,
+            AuthMode::None if service.service_kind == ServiceKind::GenericSecret => {
+                CredentialKind::GenericLogin
+            }
+            AuthMode::None => CredentialKind::StaticSecret,
+            _ => {
+                return Err(MastError::Forbidden(
+                    "unsupported HTTP Credential mode".into(),
+                ));
+            }
+        };
+        let row = credentials::find(&*self.store, service, kind).await?;
+        *credential_id = Some(row.id.clone());
+        let (value, default_header, default_prefix) = match kind {
+            CredentialKind::GenericLogin => {
+                let login: GenericLoginPayload = credentials::read(&self.keyring, row, now_ms)?;
+                if login.password.is_empty()
+                    || (service.auth_mode == AuthMode::HttpBasic && login.username.contains(':'))
+                {
+                    return Err(invalid_injection());
+                }
+                if service.auth_mode == AuthMode::HttpBasic {
+                    let material = Zeroizing::new(format!("{}:{}", login.username, login.password));
+                    additional_sensitive = Some(Zeroizing::new(login.password.clone()));
+                    (
+                        Zeroizing::new(STANDARD.encode(material.as_bytes())),
+                        Some("authorization".to_owned()),
+                        "Basic ",
+                    )
+                } else {
+                    (Zeroizing::new(login.password.clone()), None, "")
+                }
+            }
+            _ => {
+                let mut secret: StaticSecretPayload =
+                    credentials::read(&self.keyring, row, now_ms)?;
+                if service.auth_mode == AuthMode::StaticBearer {
+                    (
+                        Zeroizing::new(std::mem::take(&mut secret.value)),
+                        Some("authorization".to_owned()),
+                        "Bearer ",
+                    )
+                } else {
+                    (
+                        Zeroizing::new(std::mem::take(&mut secret.value)),
+                        secret.header_name.take(),
+                        "",
+                    )
+                }
+            }
+        };
+        Ok(HttpCredential {
+            value,
+            default_header,
+            default_prefix,
+            additional_sensitive,
+        })
+    }
+}
+
+struct HttpCredential {
+    value: Zeroizing<String>,
+    default_header: Option<String>,
+    default_prefix: &'static str,
+    additional_sensitive: Option<Zeroizing<String>>,
+}
+
+async fn pinned_client(url: &Url, config: &HttpServiceConfig) -> MastResult<reqwest::Client> {
+    let addresses = validate_outbound_url(url, &config.egress_policy()?).await?;
+    install_pq_crypto_provider()?;
+    let mut client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(60));
+    if let Some(Host::Domain(host)) = url.host() {
+        client = client.resolve_to_addrs(host, &addresses);
+    }
+    client.build().map_err(upstream_error)
+}
+
+struct PreparedRequest {
+    request: reqwest::RequestBuilder,
+    allow_set_cookie: bool,
+    secrets: Vec<Zeroizing<String>>,
+}
+
+impl PreparedRequest {
+    async fn send(self) -> MastResult<BrokerHttpResponse> {
+        let mut response = self.request.send().await.map_err(upstream_error)?;
+        let status = response.status();
+        let mut headers = std::mem::take(response.headers_mut());
+        strip_hop_headers(&mut headers);
+        headers.remove(header::CONTENT_LENGTH);
+        if !self.allow_set_cookie {
+            headers.remove(header::SET_COOKIE);
+        }
+        if !self.secrets.is_empty()
+            && headers
+                .get_all(header::CONTENT_ENCODING)
+                .iter()
+                .any(|value| {
+                    value
+                        .to_str()
+                        .map_or(true, |value| !value.eq_ignore_ascii_case("identity"))
+                })
+        {
+            return Err(MastError::Upstream(
+                "upstream ignored identity response encoding".into(),
+            ));
+        }
+        let mut body = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await.map_err(upstream_error)? {
+            if body.len() + chunk.len() > MAX_HTTP_BODY {
+                return Err(MastError::Upstream("HTTP response body too large".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        // Upstream errors and debug endpoints can echo injected values. Block
+        // direct echoes in both headers and body before returning a response.
+        if self.secrets.iter().any(|secret| {
+            let secret = secret.as_bytes();
+            contains(&body, secret)
+                || headers
+                    .values()
+                    .any(|header| contains(header.as_bytes(), secret))
+        }) {
+            return Err(MastError::Upstream(
+                "upstream response contains Credential material".into(),
+            ));
+        }
+        Ok(BrokerHttpResponse {
+            status,
+            headers,
+            body: Bytes::from_owner(body),
+        })
+    }
+}
+
+fn service_url(service: &Service) -> MastResult<Url> {
+    Url::parse(
+        service
+            .upstream_url
+            .as_deref()
+            .ok_or_else(invalid_upstream)?,
+    )
+    .map_err(|_| invalid_upstream())
+}
+
+fn invalid_upstream() -> MastError {
+    MastError::Validation("invalid HTTP upstream URL".into())
+}
+fn invalid_injection() -> MastError {
+    MastError::Validation("invalid HTTP Credential injection".into())
+}
+fn upstream_error(_: reqwest::Error) -> MastError {
+    MastError::Upstream("HTTP upstream request failed".into())
+}
+
+fn sensitive_header(value: &str) -> MastResult<HeaderValue> {
+    let mut header = HeaderValue::from_str(value).map_err(|_| invalid_injection())?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn forbidden_injection_header(name: &HeaderName) -> bool {
+    ROUTING_OVERRIDE_HEADERS.contains(&name.as_str())
+        || matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "content-encoding"
+                | "accept-encoding"
+                | "connection"
+                | "proxy-connection"
+                | "proxy-authorization"
+                | "proxy-authenticate"
+                | "keep-alive"
+                | "te"
+                | "transfer-encoding"
+                | "trailer"
+                | "upgrade"
+        )
+}
+
+fn strip_hop_headers(headers: &mut HeaderMap) {
+    let nominated: Vec<_> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in nominated {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "proxy-connection",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "keep-alive",
+        "te",
+        "transfer-encoding",
+        "trailer",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+fn substitute_headers(
+    headers: &mut HeaderMap,
+    placeholder: &str,
+    secret: &str,
+) -> MastResult<bool> {
+    let names: Vec<_> = headers
+        .keys()
+        .filter(|name| **name != header::AUTHORIZATION && !forbidden_injection_header(name))
+        .cloned()
+        .collect();
+    let mut changed = false;
+    for name in names {
+        if !headers
+            .get_all(&name)
+            .iter()
+            .any(|value| contains(value.as_bytes(), placeholder.as_bytes()))
+        {
+            continue;
+        }
+        let values = headers
+            .get_all(&name)
+            .iter()
+            .map(|value| {
+                if !contains(value.as_bytes(), placeholder.as_bytes()) {
+                    return Ok(value.clone());
+                }
+                let value = value.to_str().map_err(|_| invalid_injection())?;
+                let replacement =
+                    Zeroizing::new(replace_bounded(value, placeholder, secret, 32 * 1024)?);
+                sensitive_header(&replacement)
+            })
+            .collect::<MastResult<Vec<_>>>()?;
+        headers.remove(&name);
+        for value in values {
+            headers.append(name.clone(), value);
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn replace_bounded(
+    text: &str,
+    placeholder: &str,
+    replacement: &str,
+    limit: usize,
+) -> MastResult<String> {
+    let count = text.matches(placeholder).count();
+    let remaining = text.len() - count * placeholder.len();
+    if count
+        .saturating_mul(replacement.len())
+        .saturating_add(remaining)
+        > limit
+    {
+        return Err(MastError::Validation(
+            "HTTP request too large after injection".into(),
+        ));
+    }
+    Ok(text.replace(placeholder, replacement))
+}
+
+fn substitute_body(body: &Bytes, placeholder: &str, secret: &str) -> MastResult<Option<Bytes>> {
+    let Ok(text) = std::str::from_utf8(body) else {
+        if contains(body, placeholder.as_bytes()) {
+            return Err(invalid_injection());
+        }
+        return Ok(None);
+    };
+    if !text.contains(placeholder) {
+        return Ok(None);
+    }
+    let substituted = replace_bounded(text, placeholder, secret, MAX_HTTP_BODY)?;
+    Ok(Some(Bytes::from_owner(Zeroizing::new(
+        substituted.into_bytes(),
+    ))))
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn inject_cookie(headers: &mut HeaderMap, name: &str, secret: &str) -> MastResult<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        || !secret
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+    {
+        return Err(invalid_injection());
+    }
+    let mut cookies = Zeroizing::new(String::new());
+    for value in headers.get_all(header::COOKIE) {
+        for cookie in value.to_str().map_err(|_| invalid_injection())?.split(';') {
+            let cookie = cookie.trim();
+            if cookie
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() != name)
+            {
+                cookies.push_str(cookie);
+                cookies.push_str("; ");
+            }
+        }
+    }
+    cookies.push_str(name);
+    cookies.push('=');
+    cookies.push_str(secret);
+    headers.insert(header::COOKIE, sensitive_header(&cookies)?);
+    Ok(())
+}
