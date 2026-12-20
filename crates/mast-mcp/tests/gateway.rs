@@ -1,3 +1,7 @@
+mod common;
+
+use common::{Server, TestHook, create_agent, grant_for, json_body};
+
 use mast_core::*;
 use mast_mcp::*;
 
@@ -41,7 +45,7 @@ use bytes::Bytes;
 use futures::{StreamExt, future::join_all, stream};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use mast_crypto::{Key256, VaultKeyRing, generate_agent_token, verify_audit_chain};
+use mast_crypto::{Key256, VaultKeyRing, verify_audit_chain};
 use mast_store::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -209,109 +213,6 @@ impl Fixture {
             .await
             .unwrap()
             .id
-    }
-}
-
-async fn create_agent(store: &SqliteStore, user: &User, slug: &str) -> (Agent, SecretString) {
-    let now = now_ms();
-    let agent = Agent {
-        id: AgentId::new(),
-        owner_user_id: user.id.clone(),
-        slug: slug.into(),
-        display_name: slug.into(),
-        description: String::new(),
-        disabled_at: None,
-        created_at: now,
-        updated_at: now,
-    };
-    store.create_agent(&agent).await.unwrap();
-    let generated = generate_agent_token();
-    store
-        .create_agent_token(&AgentToken {
-            id: AgentTokenId::new(),
-            agent_id: agent.id.clone(),
-            label: "mock".into(),
-            token_prefix: generated.prefix,
-            token_hash: generated.hash,
-            expires_at: None,
-            revoked_at: None,
-            last_used_at: None,
-            created_at: now,
-        })
-        .await
-        .unwrap();
-    (agent, generated.plaintext)
-}
-
-async fn grant_for(store: &SqliteStore, user: &User, agent: &Agent, service: &Service) -> Grant {
-    let now = now_ms();
-    let grant = Grant {
-        id: GrantId::new(),
-        agent_id: agent.id.clone(),
-        service_id: service.id.clone(),
-        granted_by_user_id: user.id.clone(),
-        unknown_tool_action: UnknownToolAction::Deny,
-        max_pending_approvals: 2,
-        deny_cooldown_seconds: 0,
-        revoked_at: None,
-        expires_at: None,
-        created_at: now,
-        updated_at: now,
-    };
-    store.create_grant(&grant).await.unwrap();
-    let rules: Vec<_> = [
-        ("read", PolicyEffect::Allow),
-        ("review", PolicyEffect::Ask),
-        ("write", PolicyEffect::Deny),
-    ]
-    .into_iter()
-    .map(|(capability, effect)| PolicyRule {
-        id: PolicyRuleId::new(),
-        grant_id: grant.id.clone(),
-        capability: capability.into(),
-        effect,
-        constraints_json: "{}".into(),
-        priority: 0,
-        created_at: now,
-        updated_at: now,
-    })
-    .collect();
-    store.replace_policy_rules(&grant.id, &rules).await.unwrap();
-    grant
-}
-
-#[derive(Default)]
-struct TestHook {
-    calls: Mutex<Vec<JitCallContext>>,
-    approve: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait::async_trait]
-impl JitApprovalHook for TestHook {
-    async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
-        self.calls.lock().await.push(ctx);
-        let approval_id = ApprovalRequestId::from_string("approval-from-hook");
-        Ok(if self.approve.load(Ordering::SeqCst) {
-            JitResolution::Approved {
-                approval_id,
-                lease_id: None,
-            }
-        } else {
-            JitResolution::Pending {
-                approval_id,
-                review_path: "/approvals/approval-from-hook".into(),
-                expires_at: 12345,
-                retry_hint: "retry after approval".into(),
-            }
-        })
-    }
-}
-
-struct Server(tokio::task::JoinHandle<()>);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -666,21 +567,6 @@ fn tool_call(name: &str) -> Value {
         "tools/call",
         json!({"name":name,"arguments":{"password":"mock-input"}}),
     )
-}
-
-async fn json_body(response: McpHttpResponse) -> Value {
-    assert_eq!(response.status, StatusCode::OK);
-    let bytes = match response.body {
-        McpResponseBody::Bytes(bytes) => bytes.to_vec(),
-        McpResponseBody::Stream(mut stream) => {
-            let mut result = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                result.extend_from_slice(&chunk.unwrap());
-            }
-            result
-        }
-    };
-    serde_json::from_slice(&bytes).unwrap()
 }
 
 async fn next_event(body: &mut McpResponseBody) -> String {

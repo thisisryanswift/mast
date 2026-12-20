@@ -62,6 +62,14 @@ impl McpHttpResponse {
             body: McpResponseBody::Bytes(value.to_string().into()),
         }
     }
+
+    fn accepted() -> Self {
+        Self {
+            status: StatusCode::ACCEPTED,
+            headers: HeaderMap::new(),
+            body: McpResponseBody::Bytes(Bytes::new()),
+        }
+    }
 }
 
 type SessionKey = (AgentId, ServiceId, String);
@@ -84,14 +92,14 @@ struct CallAccess {
     grant: Grant,
 }
 
-struct Rpc<'a> {
+pub(crate) struct Rpc<'a> {
     value: &'a Value,
     id: Option<&'a Value>,
-    method: &'a str,
+    pub(crate) method: &'a str,
 }
 
 impl<'a> Rpc<'a> {
-    fn parse(value: &'a Value) -> MastResult<Self> {
+    pub(crate) fn parse(value: &'a Value) -> MastResult<Self> {
         let invalid = || MastError::Validation("Invalid MCP JSON-RPC request".into());
         let object = value.as_object().ok_or_else(invalid)?;
         if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
@@ -115,6 +123,21 @@ impl<'a> Rpc<'a> {
             _ => return Err(MastError::Forbidden("Unsupported MCP method".into())),
         }
         Ok(Self { value, id, method })
+    }
+
+    pub(crate) fn respond(&self, result: Value) -> McpHttpResponse {
+        match self.id {
+            Some(id) => McpHttpResponse::json(&json!({"jsonrpc":"2.0", "id":id, "result":result})),
+            None => McpHttpResponse::accepted(),
+        }
+    }
+
+    pub(crate) fn refuse(&self, payload: Value) -> McpHttpResponse {
+        self.respond(json!({
+            "isError": true,
+            "structuredContent": payload,
+            "content": [{"type": "text", "text": payload.to_string()}],
+        }))
     }
 }
 
@@ -590,9 +613,13 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Ok(())
     }
 
-    async fn authorize(&self, req: &McpHttpRequest) -> MastResult<CallAccess> {
+    pub(crate) async fn authenticate_agent(
+        &self,
+        headers: &HeaderMap,
+        now_ms: i64,
+    ) -> MastResult<Agent> {
         let unauthorized = || MastError::Unauthorized("Valid Agent token required".into());
-        let mut auth = req.headers.get_all(AUTHORIZATION).iter();
+        let mut auth = headers.get_all(AUTHORIZATION).iter();
         let token = auth
             .next()
             .and_then(|value| value.to_str().ok())
@@ -610,16 +637,54 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await?
             .filter(|row| {
                 row.revoked_at.is_none()
-                    && row.expires_at.is_none_or(|expires| expires > req.now_ms)
+                    && row.expires_at.is_none_or(|expires| expires > now_ms)
                     && verify_agent_token(token, &row.token_hash)
             })
             .ok_or_else(unauthorized)?;
-        let agent = self
-            .store
+        self.store
             .get_agent_by_id(&token_row.agent_id)
             .await?
             .filter(|agent| agent.disabled_at.is_none())
-            .ok_or_else(unauthorized)?;
+            .ok_or_else(unauthorized)
+    }
+
+    pub(crate) async fn active_grant(
+        &self,
+        agent_id: &AgentId,
+        service_id: &ServiceId,
+        now_ms: i64,
+    ) -> MastResult<Option<Grant>> {
+        Ok(self
+            .store
+            .get_grant_by_agent_and_service(agent_id, service_id)
+            .await?
+            .filter(|grant| active(grant, now_ms)))
+    }
+
+    pub(crate) async fn bundle_catalog(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<Vec<DiscoveredTool>> {
+        let tools: Vec<DiscoveredTool> = service
+            .discovered_tools_json
+            .as_deref()
+            .filter(|catalog| !catalog.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| MastError::Internal("Invalid cached tool catalog".into()))?
+            .unwrap_or_default();
+        if !tools.is_empty() || !self.keyring.is_unlocked(&service.vault_id) {
+            return Ok(tools);
+        }
+        match self.sync_service_tools(service, now_ms).await {
+            Err(MastError::VaultLocked(_)) => Ok(Vec::new()),
+            result => result,
+        }
+    }
+
+    async fn authorize(&self, req: &McpHttpRequest) -> MastResult<CallAccess> {
+        let agent = self.authenticate_agent(&req.headers, req.now_ms).await?;
         let service = self
             .store
             .get_service_by_id(&req.service_id)
@@ -632,10 +697,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await?
             .ok_or_else(|| MastError::NotFound("Vault".into()))?;
         let grant = self
-            .store
-            .get_grant_by_agent_and_service(&agent.id, &service.id)
+            .active_grant(&agent.id, &service.id, req.now_ms)
             .await?
-            .filter(|grant| active(grant, req.now_ms))
             .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
         Ok(CallAccess {
             agent,
@@ -964,11 +1027,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         payload: Value,
     ) -> MastResult<Inspection> {
         self.audit(access, req.now_ms, outcome).await?;
-        Ok(Inspection::Refusal(McpHttpResponse::json(&json!({
-            "jsonrpc": "2.0", "id": rpc.id,
-            "result": { "isError": true, "structuredContent": payload,
-                "content": [{"type": "text", "text": payload.to_string()}] },
-        }))))
+        Ok(Inspection::Refusal(rpc.refuse(payload)))
     }
 
     async fn forward_post(
@@ -1196,7 +1255,7 @@ enum PostResult {
     Upstream(Response),
 }
 
-fn parse_request(body: &[u8]) -> MastResult<Value> {
+pub(crate) fn parse_request(body: &[u8]) -> MastResult<Value> {
     serde_json::from_slice(body)
         .map_err(|_| MastError::Validation("Invalid MCP JSON-RPC request body".into()))
 }
@@ -1205,7 +1264,7 @@ fn active(grant: &Grant, now: i64) -> bool {
     grant.revoked_at.is_none() && grant.expires_at.is_none_or(|expires| expires > now)
 }
 
-fn require_service(service: &Service) -> MastResult<()> {
+pub(crate) fn require_service(service: &Service) -> MastResult<()> {
     if !service.enabled || service.service_kind != ServiceKind::McpRemote {
         return Err(MastError::NotFound("MCP Service".into()));
     }
