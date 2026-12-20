@@ -5,11 +5,11 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_store::{GrantListFilter, GrantRepo, ServiceRepo};
+use mast_store::{AgentRepo, GrantListFilter, GrantRepo, ServiceRepo};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{ApiJson, owned_agent, owned_grant, owned_service};
+use super::{ApiJson, owned_grant, owned_service};
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::grant_dto;
 use crate::error::{ApiError, ApiResult};
@@ -115,8 +115,15 @@ pub async fn create(
     ApiJson(body): ApiJson<CreateBody>,
 ) -> ApiResult<Response> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let agent = owned_agent(&state, &auth, &body.agent_id).await?;
     let (vault, service) = owned_service(&state, &auth, &body.service_id).await?;
+    // Opt-in cross-user Grants: the Service owner may grant ANY active Agent,
+    // including Agents owned by other Users. Disabled or missing Agents are refused.
+    let agent = state
+        .store
+        .get_agent_by_id(&AgentId::from(body.agent_id.trim()))
+        .await?
+        .filter(|agent| agent.disabled_at.is_none())
+        .ok_or_else(|| ApiError::not_found("Agent not found"))?;
     let now = now_ms();
     let grant = Grant {
         id: GrantId::new(),
@@ -151,7 +158,12 @@ pub async fn create(
         "grant created",
         Some(&vault.id),
         Some(&service.id),
-        json!({ "grant_id": grant.id, "agent_id": agent.id, "rule_count": rules.len() }),
+        json!({
+            "grant_id": grant.id,
+            "agent_id": agent.id,
+            "cross_user": agent.owner_user_id != auth.user.id,
+            "rule_count": rules.len(),
+        }),
     )
     .await?;
     let dto = grant_dto(&*state.store, &grant).await?;

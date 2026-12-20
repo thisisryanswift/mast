@@ -5,6 +5,8 @@
 //!    protected resource metadata, RFC 8414 AS metadata, RFC 7591 Dynamic Client
 //!    Registration, PKCE (S256), RFC 9207 `iss`, and rotating refresh tokens. It speaks
 //!    both Streamable HTTP (`/mcp`) and legacy SSE (`/sse` + `/messages`).
+//!    It also serves a tiny Bearer-protected HTTP API (`/api/v1/ping`,
+//!    `/api/v1/widgets`) for the `http_upstream` reverse-proxy demo.
 //! 2. A local ntfy-compatible receiver that records every pushed alert and exposes
 //!    them at `GET /_demo/alerts`.
 //!
@@ -14,7 +16,7 @@ mod ntfy;
 mod upstream;
 
 pub use ntfy::{NtfyAlert, NtfyReceiver};
-pub use upstream::{DemoUpstream, ExecutedTool};
+pub use upstream::{DEMO_HTTP_TOKEN, DEMO_HTTP_TOKEN_ROTATED, DemoUpstream, ExecutedTool};
 
 use tokio::net::TcpListener;
 

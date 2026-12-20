@@ -291,7 +291,9 @@ pub async fn bootstrap_admin<S: Store + ?Sized>(
         wrapped_vk,
         created_at: now,
     };
-    store.bootstrap_initial_admin(&user, &vault, &wrapper).await?;
+    store
+        .bootstrap_initial_admin(&user, &vault, &wrapper)
+        .await?;
     keyring.unlock(
         vault.id.clone(),
         vault_key,

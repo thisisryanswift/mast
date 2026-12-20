@@ -27,6 +27,10 @@ use super::{TaskGuard, html_escape};
 
 const ACCESS_TTL: Duration = Duration::from_secs(3600);
 const PROTOCOL_VERSION: &str = "2025-03-26";
+/// Static Bearer tokens accepted by the demo HTTP API (`/api/v1/*`). The second one
+/// exists so credential rotation can be demonstrated end-to-end.
+pub const DEMO_HTTP_TOKEN: &str = "demo-http-token";
+pub const DEMO_HTTP_TOKEN_ROTATED: &str = "demo-http-token-rotated";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ExecutedTool {
@@ -60,6 +64,7 @@ struct DemoState {
     executed: Mutex<Vec<ExecutedTool>>,
     legacy: Mutex<HashMap<String, mpsc::Sender<Bytes>>>,
     refresh_count: Mutex<u64>,
+    http_calls: Mutex<Vec<String>>,
 }
 
 pub struct DemoUpstream {
@@ -94,6 +99,7 @@ impl DemoUpstream {
             executed: Mutex::default(),
             legacy: Mutex::default(),
             refresh_count: Mutex::new(0),
+            http_calls: Mutex::default(),
         });
         let app = Router::new()
             .route("/", get(index))
@@ -116,6 +122,9 @@ impl DemoUpstream {
             .route("/mcp", any(mcp))
             .route("/sse", get(legacy_connect))
             .route("/messages", post(legacy_message))
+            .route("/api/v1/ping", any(demo_http_api))
+            .route("/api/v1/widgets", any(demo_http_api))
+            .route("/api/v1/widgets/{*rest}", any(demo_http_api))
             .route("/_demo/state", get(demo_state))
             .with_state(state.clone());
         let task = tokio::spawn(async move {
@@ -142,6 +151,15 @@ impl DemoUpstream {
             .executed
             .lock()
             .map(|e| e.clone())
+            .unwrap_or_default()
+    }
+
+    /// `METHOD /path` of every authorized demo HTTP API call that reached the upstream.
+    pub fn http_calls(&self) -> Vec<String> {
+        self.state
+            .http_calls
+            .lock()
+            .map(|calls| calls.clone())
             .unwrap_or_default()
     }
 
@@ -753,6 +771,50 @@ async fn legacy_message(
     StatusCode::ACCEPTED.into_response()
 }
 
+/// Demo `http_upstream` API: requires `Authorization: Bearer demo-http-token` (or the
+/// rotated token) and echoes the method/path/query. It never echoes the token.
+async fn demo_http_api(
+    State(state): State<Arc<DemoState>>,
+    method: Method,
+    uri: http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let token_id = match token {
+        Some(DEMO_HTTP_TOKEN) => "primary",
+        Some(DEMO_HTTP_TOKEN_ROTATED) => "rotated",
+        _ => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(WWW_AUTHENTICATE, "Bearer realm=\"demo-http\"")],
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
+    };
+    let call = format!("{method} {}", uri.path());
+    if let Ok(mut calls) = state.http_calls.lock() {
+        calls.push(call);
+    }
+    let mut body = json!({
+        "ok": true,
+        "method": method.as_str(),
+        "path": uri.path(),
+        "query": uri.query(),
+        "token_id": token_id,
+    });
+    if uri.path() == "/api/v1/widgets" && method == Method::GET {
+        body["widgets"] = json!([
+            { "id": "w-1", "name": "sprocket" },
+            { "id": "w-2", "name": "gizmo" },
+        ]);
+    }
+    Json(body).into_response()
+}
+
 async fn demo_state(State(state): State<Arc<DemoState>>) -> Json<Value> {
     let executed = state.executed.lock().map(|e| e.clone()).unwrap_or_default();
     let zones = state
@@ -769,5 +831,6 @@ async fn demo_state(State(state): State<Arc<DemoState>>) -> Json<Value> {
         "zones": zones,
         "registered_clients": state.clients.lock().map(|c| c.len()).unwrap_or(0),
         "refresh_rotations": state.refresh_count.lock().map(|c| *c).unwrap_or(0),
+        "http_calls": state.http_calls.lock().map(|c| c.clone()).unwrap_or_default(),
     }))
 }

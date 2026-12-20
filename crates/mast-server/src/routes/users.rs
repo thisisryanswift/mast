@@ -1,0 +1,342 @@
+//! Slice 4 multi-user management: admin User list, minimal directory for opt-in
+//! cross-user Grants, single-use invites, and invite-based registration.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http::StatusCode;
+use mast_core::*;
+use mast_crypto::{Key256, hash_password, wrap_vault_key_with_host_key};
+use mast_store::{AgentRepo, InviteRepo, UserRepo};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::ApiJson;
+use crate::auth::{AuthUser, create_session, require_step_up, set_cookie_headers};
+use crate::dto::{user_dto, vault_dto};
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use crate::vault_keys::{audit_user, validate_password, validate_slug};
+
+const INVITE_TOKEN_PREFIX: &str = "mast_inv_";
+const DEFAULT_INVITE_HOURS: i64 = 72;
+const MAX_INVITE_HOURS: i64 = 720;
+
+fn require_admin(auth: &AuthUser) -> ApiResult<()> {
+    if auth.user.role != UserRole::Admin {
+        return Err(ApiError::forbidden("Administrator role required"));
+    }
+    Ok(())
+}
+
+pub fn invite_dto(invite: &UserInvite) -> Value {
+    json!({
+        "id": invite.id,
+        "email": invite.email,
+        "role": invite.role.as_str(),
+        "created_by_user_id": invite.created_by_user_id,
+        "accepted_by_user_id": invite.accepted_by_user_id,
+        "expires_at": invite.expires_at,
+        "accepted_at": invite.accepted_at,
+        "created_at": invite.created_at,
+    })
+}
+
+fn invite_token_hash(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+/// `GET /api/v1/users` (admin).
+pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    let users = state.store.list_users().await?;
+    Ok(Json(
+        json!({ "users": users.iter().map(user_dto).collect::<Vec<_>>() }),
+    ))
+}
+
+/// `GET /api/v1/users/directory` (any User): minimal identities for opt-in Grants.
+pub async fn directory(State(state): State<AppState>, _auth: AuthUser) -> ApiResult<Json<Value>> {
+    let users: Vec<User> = state
+        .store
+        .list_users()
+        .await?
+        .into_iter()
+        .filter(|u| u.disabled_at.is_none())
+        .collect();
+    let agents: Vec<Value> = state
+        .store
+        .list_all_agents()
+        .await?
+        .into_iter()
+        .filter(|a| a.disabled_at.is_none())
+        .filter_map(|agent| {
+            users
+                .iter()
+                .find(|u| u.id == agent.owner_user_id)
+                .map(|owner| {
+                    json!({
+                        "id": agent.id,
+                        "slug": agent.slug,
+                        "display_name": agent.display_name,
+                        "owner_username": owner.username,
+                    })
+                })
+        })
+        .collect();
+    Ok(Json(json!({
+        "users": users.iter().map(|u| json!({
+            "id": u.id,
+            "username": u.username,
+            "display_name": u.display_name,
+        })).collect::<Vec<_>>(),
+        "agents": agents,
+    })))
+}
+
+/// `GET /api/v1/users/invites` (admin).
+pub async fn list_invites(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    let invites = state.store.list_invites().await?;
+    Ok(Json(
+        json!({ "invites": invites.iter().map(invite_dto).collect::<Vec<_>>() }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct CreateInviteBody {
+    email: Option<String>,
+    role: Option<String>,
+    expires_in_hours: Option<i64>,
+}
+
+/// `POST /api/v1/users/invites` (admin + step-up). The token is returned exactly once.
+pub async fn create_invite(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(body): ApiJson<CreateInviteBody>,
+) -> ApiResult<Response> {
+    require_admin(&auth)?;
+    require_step_up(&auth, state.step_up_window_ms)?;
+    let role = match body.role.as_deref() {
+        None => UserRole::Member,
+        Some(raw) => UserRole::parse(raw)
+            .ok_or_else(|| ApiError::validation("role must be admin or member"))?,
+    };
+    let email = normalize_email(body.email)?;
+    let hours = body
+        .expires_in_hours
+        .unwrap_or(DEFAULT_INVITE_HOURS)
+        .clamp(1, MAX_INVITE_HOURS);
+    let mut secret = [0u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    let token = SecretString::new(format!(
+        "{INVITE_TOKEN_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(secret)
+    ));
+    secret.fill(0);
+    let now = now_ms();
+    let invite = UserInvite {
+        id: UserInviteId::new(),
+        email,
+        role,
+        token_hash: invite_token_hash(token.expose_secret()),
+        created_by_user_id: auth.user.id.clone(),
+        accepted_by_user_id: None,
+        expires_at: now + hours * 3_600_000,
+        accepted_at: None,
+        created_at: now,
+    };
+    state.store.create_invite(&invite).await?;
+    audit_user(
+        &*state.store,
+        &auth.user.id,
+        "user.invite_created",
+        AuditDecision::Info,
+        "user invite created",
+        None,
+        None,
+        json!({ "invite_id": invite.id, "role": role.as_str(), "expires_at": invite.expires_at }),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "invite": invite_dto(&invite),
+            "invite_token": token.expose_secret(),
+        })),
+    )
+        .into_response())
+}
+
+/// `DELETE /api/v1/users/invites/{id}` (admin + step-up).
+pub async fn delete_invite(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    require_admin(&auth)?;
+    require_step_up(&auth, state.step_up_window_ms)?;
+    if !state
+        .store
+        .delete_invite(&UserInviteId::from(id.as_str()))
+        .await?
+    {
+        return Err(ApiError::not_found("Invite not found"));
+    }
+    audit_user(
+        &*state.store,
+        &auth.user.id,
+        "user.invite_deleted",
+        AuditDecision::Info,
+        "user invite deleted",
+        None,
+        None,
+        json!({ "invite_id": id }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn normalize_email(email: Option<String>) -> ApiResult<Option<String>> {
+    let Some(email) = email.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty()) else {
+        return Ok(None);
+    };
+    if email.len() > 254
+        || email.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !email
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
+    {
+        return Err(ApiError::validation("email is not valid"));
+    }
+    Ok(Some(email))
+}
+
+#[derive(Deserialize)]
+pub struct RegisterBody {
+    invite_token: String,
+    username: String,
+    display_name: String,
+    email: Option<String>,
+    password: String,
+}
+
+/// `POST /api/v1/auth/register` (public): redeem a single-use invite.
+pub async fn register(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<RegisterBody>,
+) -> ApiResult<Response> {
+    let invite_token = SecretString::new(body.invite_token);
+    let password = SecretString::new(body.password);
+    let username = body.username.trim().to_ascii_lowercase();
+    state
+        .auth_limiter
+        .check_and_record(&format!("register:{username}"), now_ms())?;
+    validate_slug("username", &username)?;
+    validate_password(&password)?;
+    let display_name = body.display_name.trim().to_owned();
+    if display_name.is_empty() || display_name.len() > 128 {
+        return Err(ApiError::validation(
+            "display_name must be 1-128 characters",
+        ));
+    }
+    let email = normalize_email(body.email)?;
+    if !invite_token
+        .expose_secret()
+        .starts_with(INVITE_TOKEN_PREFIX)
+    {
+        return Err(ApiError::unauthorized(
+            "Invalid, used, or expired invite token",
+        ));
+    }
+    let token_hash = invite_token_hash(invite_token.expose_secret());
+    let password_hash = {
+        let _permit = state
+            .kdf_semaphore
+            .acquire()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        tokio::task::spawn_blocking(move || hash_password(&password))
+            .await
+            .map_err(|_| ApiError::internal())??
+    };
+    let now = now_ms();
+    let user = User {
+        id: UserId::new(),
+        username,
+        display_name,
+        email,
+        password_hash: Some(password_hash),
+        // The stored role always comes from the invite.
+        role: UserRole::Member,
+        disabled_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let vault = Vault {
+        id: VaultId::new(),
+        owner_user_id: user.id.clone(),
+        slug: "personal".to_owned(),
+        display_name: "Personal".to_owned(),
+        lock_policy: VaultLockPolicy::AutoUnlock,
+        auto_lock_seconds: None,
+        kek_version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    let vault_key = Key256::generate();
+    let wrapper = VaultKeyWrapper {
+        id: VaultKeyWrapperId::new(),
+        vault_id: vault.id.clone(),
+        wrapper_kind: WrapperKind::HostSealed,
+        suite_id: CryptoSuiteId::HostSealedXChaCha20Poly1305V1,
+        kek_version: 1,
+        kdf_params_json: None,
+        wrapped_vk: wrap_vault_key_with_host_key(&state.host_key, &vault.id, 1, &vault_key)?,
+        created_at: now,
+    };
+    let invite = state
+        .store
+        .accept_invite_and_create_user(&token_hash, &user, &vault, &wrapper, now)
+        .await
+        .map_err(|error| match error {
+            MastError::Unauthorized(_) => {
+                ApiError::unauthorized("Invalid, used, or expired invite token")
+            }
+            other => other.into(),
+        })?;
+    let user = UserRepo::get_user_by_id(&*state.store, &user.id)
+        .await?
+        .ok_or_else(ApiError::internal)?;
+    state.keyring.unlock(
+        vault.id.clone(),
+        vault_key,
+        vault.lock_policy,
+        vault.auto_lock_seconds,
+    );
+    let (_, cookie) = create_session(&state, &user).await?;
+    audit_user(
+        &*state.store,
+        &user.id,
+        "user.registered",
+        AuditDecision::Info,
+        "user registered via invite",
+        Some(&vault.id),
+        None,
+        json!({ "invite_id": invite.id, "username": user.username, "role": user.role.as_str() }),
+    )
+    .await?;
+    let vault = vault_dto(&state, &vault).await?;
+    Ok((
+        StatusCode::CREATED,
+        set_cookie_headers(cookie),
+        Json(json!({ "user": user_dto(&user), "default_vault": vault })),
+    )
+        .into_response())
+}

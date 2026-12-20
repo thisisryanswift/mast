@@ -11,14 +11,13 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use http::header::WWW_AUTHENTICATE;
 use http::{HeaderMap, HeaderValue, Method};
 use mast_core::*;
-use mast_crypto::{parse_agent_token_prefix, verify_agent_token};
-use mast_mcp::{McpHttpRequest, McpHttpResponse, McpResponseBody};
-use mast_store::{AgentRepo, AuditRepo, ServiceRepo, UserRepo, VaultRepo};
-use serde_json::json;
+use mast_mcp::{BundleHttpRequest, McpHttpRequest, McpHttpResponse, McpResponseBody};
+use mast_store::{BundleRepo, UserRepo};
 
+use super::agent_auth::{AgentTarget, authenticate_agent, resolve_agent_target};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -216,12 +215,20 @@ async fn dispatch(
 ) -> ApiResult<McpHttpResponse> {
     let now = now_ms();
     let agent = authenticate_agent(state, &headers, &target.endpoint_path(), now).await?;
-    let (vault, service) = resolve_target(state, &agent, target).await?;
-    // Slice 1-2: an Agent may only reach Services in Vaults its owner controls.
-    // Cross-user targets are indistinguishable from missing ones.
-    if agent.owner_user_id != vault.owner_user_id {
-        return Err(ApiError::not_found("MCP service not found"));
-    }
+    // Cross-user targets require an active opt-in Grant and are otherwise
+    // indistinguishable from missing ones.
+    let (_vault, service) = resolve_agent_target(
+        state,
+        &agent,
+        &AgentTarget {
+            username: target.username.as_deref(),
+            vault: &target.vault,
+            service: &target.service,
+        },
+        "MCP service not found",
+        now,
+    )
+    .await?;
     let request = McpHttpRequest {
         method,
         service_id: service.id.clone(),
@@ -245,121 +252,107 @@ async fn dispatch(
     result.map_err(ApiError::from)
 }
 
-/// Fail-closed opaque token check (architecture §4.2). The gateway re-verifies.
-async fn authenticate_agent(
-    state: &AppState,
-    headers: &HeaderMap,
-    path: &str,
-    now: i64,
-) -> ApiResult<Agent> {
-    let mut values = headers.get_all(AUTHORIZATION).iter();
-    let token = values
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.trim().to_owned());
-    let duplicate = values.next().is_some();
-    let (reason, agent_id) = match token.filter(|_| !duplicate) {
-        None => ("missing or malformed bearer token", None),
-        Some(token) => match parse_agent_token_prefix(&token) {
-            None => ("malformed agent token", None),
-            Some(prefix) => match state.store.get_agent_token_by_prefix(&prefix).await? {
-                None => ("unknown agent token", None),
-                Some(row) if !verify_agent_token(&token, &row.token_hash) => {
-                    ("invalid agent token", None)
-                }
-                Some(row) if row.revoked_at.is_some() => {
-                    ("revoked agent token", Some(row.agent_id))
-                }
-                Some(row) if row.expires_at.is_some_and(|e| e <= now) => {
-                    ("expired agent token", Some(row.agent_id))
-                }
-                Some(row) => match state.store.get_agent_by_id(&row.agent_id).await? {
-                    Some(agent) if agent.disabled_at.is_none() => {
-                        state
-                            .store
-                            .touch_agent_token_last_used(&row.id, now)
-                            .await?;
-                        return Ok(agent);
-                    }
-                    _ => ("agent disabled or missing", Some(row.agent_id)),
-                },
-            },
-        },
-    };
-    let owner = match &agent_id {
-        Some(id) => state
-            .store
-            .get_agent_by_id(id)
-            .await?
-            .map(|a| a.owner_user_id),
-        None => None,
-    };
-    state
-        .store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now,
-            event_type: "auth.denied".into(),
-            actor_kind: ActorKind::Agent,
-            actor_id: agent_id.map(|id| id.to_string()),
-            owner_user_id: owner,
-            vault_id: None,
-            service_id: None,
-            credential_id: None,
-            capability: None,
-            decision: AuditDecision::Deny,
-            reason: reason.into(),
-            sanitized_meta_json: json!({ "path": path }).to_string(),
-        })
-        .await?;
-    Err(ApiError::unauthorized("Valid Agent token required"))
+/// `POST /mcp/bundles/{bundle}`: curated Bundle endpoint (Bundle slugs are global).
+pub async fn bundle(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match dispatch_bundle(&state, None, &slug, method, headers, body).await {
+        Ok(response) => into_axum(response),
+        Err(error) => error.into_response(),
+    }
 }
 
-async fn resolve_target(
+/// `POST /mcp/u/{username}/bundles/{bundle}`: Bundle pinned to its owner.
+pub async fn bundle_user(
+    State(state): State<AppState>,
+    Path((username, slug)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match dispatch_bundle(&state, Some(&username), &slug, method, headers, body).await {
+        Ok(response) => into_axum(response),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn dispatch_bundle(
     state: &AppState,
-    agent: &Agent,
-    target: &Target,
-) -> ApiResult<(Vault, Service)> {
-    let not_found = || ApiError::not_found("MCP service not found");
-    let vault = match &target.username {
-        Some(username) => {
-            let user = state
-                .store
-                .get_user_by_username(username)
-                .await?
-                .ok_or_else(not_found)?;
-            state
-                .store
-                .get_vault_by_owner_slug(&user.id, &target.vault)
-                .await?
-                .ok_or_else(not_found)?
-        }
-        None => match state
-            .store
-            .get_vault_by_owner_slug(&agent.owner_user_id, &target.vault)
-            .await?
-        {
-            Some(vault) => vault,
-            None => match state.store.find_unique_vault_by_slug(&target.vault).await {
-                Ok(Some(vault)) => vault,
-                Ok(None) => return Err(not_found()),
-                Err(MastError::Conflict(_)) => {
-                    return Err(ApiError::conflict(
-                        "Vault slug is ambiguous; use /mcp/u/{username}/{vault}/{service}",
-                    ));
-                }
-                Err(error) => return Err(error.into()),
-            },
-        },
+    username: Option<&str>,
+    slug: &str,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<McpHttpResponse> {
+    let now = now_ms();
+    let path = match username {
+        Some(user) => format!("/mcp/u/{user}/bundles/{slug}"),
+        None => format!("/mcp/bundles/{slug}"),
     };
-    let service = state
+    let agent = authenticate_agent(state, &headers, &path, now).await?;
+    let not_found = || ApiError::not_found("MCP bundle not found");
+    let bundle = state
         .store
-        .get_service_by_vault_slug(&vault.id, &target.service)
+        .get_bundle_by_slug(slug)
         .await?
         .ok_or_else(not_found)?;
-    Ok((vault, service))
+    if let Some(username) = username {
+        let owner = state
+            .store
+            .get_user_by_username(username)
+            .await?
+            .ok_or_else(not_found)?;
+        if owner.id != bundle.owner_user_id {
+            return Err(not_found());
+        }
+    }
+    // Foreign Bundles are visible only when the Agent holds at least one active
+    // Grant on a bundled Service; otherwise they look exactly like missing ones.
+    if bundle.owner_user_id != agent.owner_user_id
+        && !agent_has_bundle_grant(state, &agent, &bundle, now).await?
+    {
+        return Err(not_found());
+    }
+    state
+        .bundle_gateway
+        .handle_bundle_http(BundleHttpRequest {
+            agent,
+            bundle,
+            method,
+            headers,
+            body,
+            now_ms: now,
+        })
+        .await
+        .map_err(ApiError::from)
+}
+
+async fn agent_has_bundle_grant(
+    state: &AppState,
+    agent: &Agent,
+    bundle: &Bundle,
+    now: i64,
+) -> ApiResult<bool> {
+    use mast_store::{ServiceRepo, VaultRepo};
+    for entry in state.store.list_bundle_services(&bundle.id).await? {
+        let Some(service) = state.store.get_service_by_id(&entry.service_id).await? else {
+            continue;
+        };
+        let Some(vault) = state.store.get_vault_by_id(&service.vault_id).await? else {
+            continue;
+        };
+        if super::agent_auth::active_grant(state, agent, &vault, &service, now)
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn into_axum(response: McpHttpResponse) -> Response {

@@ -843,10 +843,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
     let approval = wait_for_pending(&mut h, "dns").await;
     assert_eq!(approval["sanitized_args"]["content"], "[REDACTED]");
     assert!(approval["sanitized_args"].get("_mast_call_hash").is_none());
-    assert_eq!(
-        approval["call_hash_hex"].as_str().unwrap().len(),
-        128
-    );
+    assert_eq!(approval["call_hash_hex"].as_str().unwrap().len(), 128);
     wait_for_alerts(&demo, 3).await;
     assert!(
         !demo

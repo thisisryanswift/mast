@@ -11,7 +11,8 @@
 #   --rebuild-web  force `pnpm --dir web build` even if web/apps/ui/dist exists
 #
 # Environment overrides: MAST_DEMO_PORT (8443), MAST_DEMO_UPSTREAM_PORT (18444),
-# MAST_DEMO_NTFY_PORT (18445), MAST_DEMO_DIR (temp dir), MAST_DEMO_JIT_HOLD_SECS (20).
+# MAST_DEMO_NTFY_PORT (18445), MAST_DEMO_PROXY_PORT (18446), MAST_DEMO_DIR (temp dir),
+# MAST_DEMO_JIT_HOLD_SECS (20).
 #
 # Requires: cargo, pnpm (only if the web UI is not built yet), curl, jq.
 set -euo pipefail
@@ -27,7 +28,7 @@ for arg in "$@"; do
     --keep) KEEP=1 ;;
     --release) PROFILE=release ;;
     --rebuild-web) REBUILD_WEB=1 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -36,6 +37,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${MAST_DEMO_PORT:-8443}"
 UPSTREAM_PORT="${MAST_DEMO_UPSTREAM_PORT:-18444}"
 NTFY_PORT="${MAST_DEMO_NTFY_PORT:-18445}"
+PROXY_PORT="${MAST_DEMO_PROXY_PORT:-18446}"
 JIT_HOLD="${MAST_DEMO_JIT_HOLD_SECS:-20}"
 MAST_URL="http://127.0.0.1:${PORT}"
 UPSTREAM_URL="http://127.0.0.1:${UPSTREAM_PORT}"
@@ -89,7 +91,8 @@ bold "Starting servers in $WORK"
 PIDS+=("$!")
 RUST_LOG="${RUST_LOG:-info,sqlx=warn}" "$MAST" serve \
   --bind "127.0.0.1:${PORT}" --db "$WORK/mast.db" --host-key "$WORK/mast-host.key" \
-  --public-url "$MAST_URL" --jit-hold-secs "$JIT_HOLD" >"$WORK/mast.log" 2>&1 &
+  --public-url "$MAST_URL" --jit-hold-secs "$JIT_HOLD" --proxy-bind "127.0.0.1:${PROXY_PORT}" \
+  >"$WORK/mast.log" 2>&1 &
 PIDS+=("$!")
 
 wait_for() {
@@ -111,6 +114,8 @@ $(bold "MAST live demo is running")
   Mock OAuth 2.1 MCP server . $UPSTREAM_URL/mcp   (legacy SSE: $UPSTREAM_URL/sse)
   Upstream demo state ....... $UPSTREAM_URL/_demo/state
   Mock ntfy alerts feed ..... $NTFY_URL/_demo/alerts   (HTML: $NTFY_URL/)
+  Demo HTTP API (Bearer) .... $UPSTREAM_URL/api/v1/widgets   (token: demo-http-token)
+  MITM CONNECT proxy ........ http://127.0.0.1:${PROXY_PORT}   (Root CA: $MAST_URL/api/v1/ca/cert)
   ntfy channel settings ..... server URL $NTFY_URL, any topic (e.g. mast-demo)
   Data directory ............ $WORK
   Logs ...................... $WORK/mast.log, $WORK/demo-upstream.log
@@ -328,6 +333,90 @@ ISO_TOKEN="$(jq -r .plaintext_token "$RESP")"
 MCP_OUT="$WORK/iso.json" mcp /mcp/secure/dns-prod "$ISO_TOKEN" "$(call 8 list_zones '{}')"
 [ "$(jq -r '.result.isError // "denied"' "$WORK/iso.json")" != "false" ] || fail "ungranted agent was allowed to reach secure/dns-prod"
 pass "multi-agent isolation: ungranted Agent refused fail-closed on secure/dns-prod"
+
+# --- Slice 3: outbound HTTP reverse proxy + CONNECT MITM proxy -------------------
+# agent_req METHOD PATH TOKEN [JSON] -> sets AGENT_STATUS; body in $WORK/agent.json (Bearer only, no CSRF/cookies)
+agent_req() {
+  local method="$1" path="$2" token="$3" body="${4:-}"
+  local args=(-sS -o "$WORK/agent.json" -w '%{http_code}' -X "$method" -H "Authorization: Bearer $token")
+  [ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data "$body")
+  AGENT_STATUS="$(curl "${args[@]}" "$MAST_URL$path")"
+}
+
+api POST /auth/step-up/password "{\"password\":\"$ADMIN_PASSWORD\"}" >/dev/null; expect 200 "step-up"
+api POST "/vaults/$PERSONAL_ID/services" "{\"slug\":\"widgets\",\"display_name\":\"Widgets API\",\"service_kind\":\"http_upstream\",\"upstream_url\":\"$UPSTREAM_URL\",\"auth_mode\":\"static_bearer\",\"audit_redaction_mode\":\"truncated_scrubbed\",\"static_secret\":{\"value\":\"demo-http-token\"},\"proxy_config\":{\"allowed_hosts\":[\"api.widgets.test\"]}}"; widgets="$(cat "$RESP")"
+expect 201 "create http_upstream service"
+grep -q demo-http-token <<<"$widgets" && fail "static secret echoed by the API"
+WIDGETS_ID="$(jq -r .service.id <<<"$widgets")"
+api POST /grants "{\"agent_id\":\"$AGENT_ID\",\"service_id\":\"$WIDGETS_ID\",\"rules\":[{\"capability\":\"GET /api/v1/*\",\"effect\":\"allow\"},{\"capability\":\"DELETE /api/v1/*\",\"effect\":\"deny\"}]}" >/dev/null
+expect 201 "widgets grant"
+agent_req GET /proxy/personal/widgets/api/v1/widgets "$TOKEN"
+[ "$AGENT_STATUS" = 200 ] || fail "proxy GET failed ($AGENT_STATUS): $(cat "$WORK/agent.json")"
+[ "$(jq '.widgets | length' "$WORK/agent.json")" = 2 ] || fail "unexpected widgets: $(cat "$WORK/agent.json")"
+grep -q demo-http-token "$WORK/agent.json" && fail "upstream credential leaked to agent"
+agent_req DELETE /proxy/personal/widgets/api/v1/widgets "$TOKEN"
+[ "$AGENT_STATUS" = 403 ] || fail "proxy DELETE should be denied (got $AGENT_STATUS)"
+curl -sS "$UPSTREAM_URL/_demo/state" | jq -e '[.http_calls[] | select(startswith("DELETE"))] | length == 0' >/dev/null \
+  || fail "denied DELETE reached the upstream"
+traversal="$(curl -sS -o /dev/null -w '%{http_code}' --path-as-is -H "Authorization: Bearer $TOKEN" \
+  "$MAST_URL/proxy/personal/widgets/api/v1/%2e%2e/%2e%2e/admin")"
+[ "$traversal" = 422 ] || fail "encoded path traversal should be rejected (got $traversal)"
+pass "HTTP reverse proxy: GET /api/v1/widgets allowed (credential injected), DELETE denied, %2e%2e traversal rejected"
+
+curl -fsS "$MAST_URL/api/v1/ca/cert" -o "$WORK/mast-proxy-ca.pem" || fail "MITM Root CA not served"
+grep -q "BEGIN CERTIFICATE" "$WORK/mast-proxy-ca.pem" || fail "invalid MITM Root CA PEM"
+mitm="$(curl -sS -o "$WORK/mitm.json" -w '%{http_code}' --cacert "$WORK/mast-proxy-ca.pem" \
+  --proxy "http://127.0.0.1:${PROXY_PORT}" --proxy-user "$TOKEN:personal" https://api.widgets.test/api/v1/widgets)" \
+  || fail "CONNECT through the MITM proxy failed"
+[ "$mitm" = 200 ] && [ "$(jq -r .token_id "$WORK/mitm.json")" = primary ] || fail "MITM proxy call failed ($mitm): $(cat "$WORK/mitm.json")"
+pass "HTTPS CONNECT MITM proxy: Root CA at /api/v1/ca/cert, tunnelled call authenticated + credential injected"
+
+# --- Slice 3: OpenSSH CA ------------------------------------------------------------
+AGENT_SSH_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyoQOmbsFI4Oym0wkeuL70/J2ECo90BRdVL agent@example.test"
+api POST "/vaults/$PERSONAL_ID/services" '{"slug":"bastion","display_name":"Bastion","service_kind":"ssh_target","auth_mode":"ssh_ca","upstream_url":"ssh://bastion.example.test:22","audit_redaction_mode":"truncated_scrubbed","generate_ssh_ca":true}'; bastion="$(cat "$RESP")"
+expect 201 "create ssh_target service"
+CA_KEY="$(jq -r .ssh_ca_public_key <<<"$bastion")"
+[[ "$CA_KEY" == ssh-ed25519\ * ]] || fail "missing SSH CA public key"
+BASTION_ID="$(jq -r .service.id <<<"$bastion")"
+api POST /grants "{\"agent_id\":\"$AGENT_ID\",\"service_id\":\"$BASTION_ID\",\"rules\":[{\"capability\":\"ssh:sign\",\"effect\":\"allow\",\"constraints\":{\"arg_equals\":{\"principals\":[\"deploy\"]}}}]}" >/dev/null
+expect 201 "ssh grant"
+agent_req POST "/api/v1/services/$BASTION_ID/ssh/sign" "$TOKEN" "$(jq -cn --arg k "$AGENT_SSH_PUBKEY" '{public_key:$k,principals:["deploy"],ttl_seconds:600}')"
+[ "$AGENT_STATUS" = 200 ] || fail "ssh sign failed ($AGENT_STATUS): $(cat "$WORK/agent.json")"
+[[ "$(jq -r .certificate "$WORK/agent.json")" == ssh-ed25519-cert-v01@openssh.com\ * ]] || fail "not an OpenSSH certificate"
+[ "$(jq -r .ca_public_key "$WORK/agent.json")" = "$CA_KEY" ] || fail "certificate signed by an unexpected CA"
+if command -v ssh-keygen >/dev/null; then
+  jq -r .certificate "$WORK/agent.json" >"$WORK/agent-cert.pub"
+  ssh-keygen -L -f "$WORK/agent-cert.pub" | grep -q "deploy" || fail "ssh-keygen could not parse the certificate"
+fi
+agent_req POST "/api/v1/services/$BASTION_ID/ssh/sign" "$TOKEN" "$(jq -cn --arg k "$AGENT_SSH_PUBKEY" '{public_key:$k,principals:["root"]}')"
+[ "$AGENT_STATUS" = 403 ] || fail "ssh sign for principal root should be denied (got $AGENT_STATUS)"
+pass "OpenSSH CA: Ed25519 CA generated, short-lived cert signed for 'deploy', 'root' denied by policy"
+
+# --- Slice 4: invites, opt-in cross-user Grants, curated Bundles ---------------------
+BOB_JAR="$WORK/bob-cookies.txt"
+api POST /users/invites '{"email":"bob@example.test","role":"member"}'; invite="$(cat "$RESP")"; expect 201 "invite"
+INVITE_TOKEN="$(jq -r .invite_token <<<"$invite")"
+JAR="$BOB_JAR" api POST /auth/register "$(jq -cn --arg t "$INVITE_TOKEN" '{invite_token:$t,username:"bob",display_name:"Bob",email:"bob@example.test",password:"demo-bob-password"}')"
+expect 201 "bob registration"
+JAR="$BOB_JAR" api POST /agents '{"slug":"bob-bot","display_name":"Bob bot"}'; expect 201 "bob agent"
+BOB_AGENT_ID="$(jq -r .agent.id "$RESP")"
+JAR="$BOB_JAR" api POST "/agents/$BOB_AGENT_ID/tokens" '{"label":"bob"}'; expect 201 "bob token"
+BOB_TOKEN="$(jq -r .plaintext_token "$RESP")"
+mcp /mcp/u/admin/personal/dns "$BOB_TOKEN" "$INIT" >/dev/null
+[ "$MCP_STATUS" = 404 ] || fail "ungranted cross-user Agent should get a silent 404 (got $MCP_STATUS)"
+pass "invite → Bob registered (own personal vault); Bob's Agent gets silent 404 on admin's Service"
+
+api GET /users/directory; [ "$(jq -r --arg id "$BOB_AGENT_ID" '[.agents[] | select(.id == $id)][0].owner_username' "$RESP")" = bob ] || fail "directory lacks bob-bot"
+api POST /auth/step-up/password "{\"password\":\"$ADMIN_PASSWORD\"}" >/dev/null; expect 200 "step-up"
+api POST /grants "{\"agent_id\":\"$BOB_AGENT_ID\",\"service_id\":\"$DNS_ID\",\"unknown_tool_action\":\"deny\",\"rules\":[{\"capability\":\"list_zones\",\"effect\":\"allow\"}]}" >/dev/null
+expect 201 "cross-user grant"
+api POST /bundles "{\"slug\":\"ops\",\"display_name\":\"Ops\",\"services\":[{\"service_id\":\"$DNS_ID\",\"tool_prefix\":\"dns\"}]}"; expect 201 "bundle"
+mcp /mcp/bundles/ops "$BOB_TOKEN" "$(rpc 20 tools/list)"; bundle_tools="$(cat "$WORK/mcp.json")"
+[ "$MCP_STATUS" = 200 ] || fail "bundle tools/list failed ($MCP_STATUS): $bundle_tools"
+[ "$(jq -c '[.result.tools[].name]' <<<"$bundle_tools")" = '["dns__list_zones"]' ] || fail "unexpected bundle tools: $bundle_tools"
+mcp /mcp/bundles/ops "$BOB_TOKEN" "$(call 21 dns__list_zones '{}')"
+[ "$(jq .result.isError "$WORK/mcp.json")" = false ] || fail "bundle tools/call failed: $(cat "$WORK/mcp.json")"
+pass "opt-in cross-user Grant + curated Bundle: /mcp/bundles/ops lists dns__list_zones and brokers the call"
 
 api POST /audit/verify; verify="$(cat "$RESP")"
 [ "$(jq .valid <<<"$verify")" = true ] || fail "API audit verify failed: $verify"

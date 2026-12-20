@@ -17,8 +17,8 @@ use axum::routing::{any, delete, get, patch, post, put};
 pub use state::{AppState, ServerConfig};
 
 use routes::{
-    agents, approvals, audit, auth as auth_routes, grants, mcp, notifications, passkeys, services,
-    vaults,
+    agents, approvals, audit, auth as auth_routes, bundles, grants, mcp, notifications, oauth_as,
+    oidc, passkeys, proxy, services, ssh, users, vaults,
 };
 
 /// Builds the complete Axum router for an [`AppState`].
@@ -50,6 +50,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/passkeys/login/start", post(passkeys::login_start))
         .route("/auth/passkeys/login/finish", post(passkeys::login_finish))
         .route("/auth/passkeys/{id}", delete(passkeys::delete_passkey))
+        .route("/auth/register", post(users::register))
+        .route("/auth/oidc/providers", get(oidc::providers))
+        .route("/auth/oidc/login", get(oidc::login))
+        .route("/auth/oidc/callback", get(oidc::callback))
+        .route("/users", get(users::list))
+        .route("/users/directory", get(users::directory))
+        .route(
+            "/users/invites",
+            get(users::list_invites).post(users::create_invite),
+        )
+        .route("/users/invites/{id}", delete(users::delete_invite))
+        .route("/bundles", get(bundles::list).post(bundles::create))
+        .route(
+            "/bundles/{id}",
+            patch(bundles::patch).delete(bundles::delete),
+        )
+        .route("/ca/cert", get(services::ca_cert))
         .route("/vaults", get(vaults::list).post(vaults::create))
         .route("/vaults/panic-lock", post(vaults::panic_lock))
         .route("/vaults/{id}", patch(vaults::patch).delete(vaults::delete))
@@ -72,6 +89,10 @@ pub fn build_router(state: AppState) -> Router {
             post(services::oauth_paste_redirect),
         )
         .route("/services/{id}/tools/sync", post(services::tools_sync))
+        .route(
+            "/services/{id}/credential",
+            put(services::rotate_credential),
+        )
         .route("/agents", get(agents::list).post(agents::create))
         .route("/agents/{id}", delete(agents::delete))
         .route("/agents/{id}/tokens", post(agents::mint_token))
@@ -105,6 +126,18 @@ pub fn build_router(state: AppState) -> Router {
             auth::csrf_guard,
         ));
 
+    // Agent-plane endpoints under /api/v1 authenticate with Bearer tokens (never
+    // cookies), so they sit outside the browser CSRF middleware. `ssh/ca-pubkey` is a
+    // read-only GET that also accepts the owning human session.
+    let agent_api = Router::new()
+        .route("/services/{id}/ssh/ca-pubkey", get(ssh::ca_pubkey))
+        .route("/services/{id}/ssh/sign", post(ssh::sign))
+        .route("/services/{id}/secret/checkout", post(ssh::checkout))
+        .layer(axum::middleware::map_response(|r| async {
+            mcp::with_bearer_challenge(r)
+        }));
+    let api = agent_api.merge(api);
+
     let mcp_routes = Router::new()
         .route("/{vault}/{service}", any(mcp::streamable))
         .route("/{vault}/{service}/sse", get(mcp::sse))
@@ -115,7 +148,23 @@ pub fn build_router(state: AppState) -> Router {
             "/u/{username}/{vault}/{service}/messages",
             post(mcp::messages_user),
         )
+        .route("/bundles/{bundle}", any(mcp::bundle))
+        .route("/u/{username}/bundles/{bundle}", any(mcp::bundle_user))
         .fallback(spa::json_not_found)
+        .layer(axum::middleware::map_response(|r| async {
+            mcp::with_bearer_challenge(r)
+        }));
+
+    let proxy_routes = Router::new()
+        .route("/{vault}/{service}", any(proxy::handle))
+        .route("/{vault}/{service}/{*path}", any(proxy::handle))
+        .route("/u/{username}/{vault}/{service}", any(proxy::handle))
+        .route(
+            "/u/{username}/{vault}/{service}/{*path}",
+            any(proxy::handle),
+        )
+        .fallback(spa::json_not_found)
+        .layer(axum::extract::DefaultBodyLimit::max(proxy::MAX_PROXY_BODY))
         .layer(axum::middleware::map_response(|r| async {
             mcp::with_bearer_challenge(r)
         }));
@@ -123,7 +172,22 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1", api)
         .nest("/mcp", mcp_routes)
+        .nest("/proxy", proxy_routes)
         .route("/oauth/callback", get(services::oauth_callback))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_as::as_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth_as::resource_metadata),
+        )
+        .route("/oauth2/register", post(oauth_as::register))
+        .route(
+            "/oauth2/authorize",
+            get(oauth_as::authorize_page).post(oauth_as::authorize_decision),
+        )
+        .route("/oauth2/token", post(oauth_as::token))
         .fallback(spa::fallback)
         .layer(middleware::map_response(add_security_headers))
         .with_state(state)
@@ -136,12 +200,15 @@ async fn add_security_headers(mut response: axum::response::Response) -> axum::r
     };
 
     let headers = response.headers_mut();
-    headers.insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'",
-        ),
-    );
+    // Handlers may set a stricter page-specific policy (e.g. the OAuth consent page).
+    if !headers.contains_key(CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'",
+            ),
+        );
+    }
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));

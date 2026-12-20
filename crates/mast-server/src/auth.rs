@@ -138,7 +138,7 @@ pub async fn csrf_guard(State(state): State<AppState>, request: Request, next: N
     next.run(request).await
 }
 
-fn check_csrf(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+pub(crate) fn check_csrf(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     if headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
         return Err(ApiError::forbidden("Missing X-MAST-CSRF header"));
     }

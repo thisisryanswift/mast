@@ -1,0 +1,1667 @@
+//! Slice 3 & 4 end-to-end tests through the live Axum router over real HTTP:
+//! outbound HTTP reverse proxy (SSRF, traversal, rotation), CONNECT MITM proxy,
+//! OpenSSH CA, generic-login break-glass checkout with JIT, the inbound OAuth 2.1
+//! AS (PKCE S256), optional OIDC SSO, and multi-user invites with opt-in
+//! cross-user Grants and curated MCP Bundles.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use mast_broker::{MitmCa, MitmProxyServer};
+use mast_core::SecretString;
+use mast_crypto::Key256;
+use mast_server::demo::{DEMO_HTTP_TOKEN, DEMO_HTTP_TOKEN_ROTATED, DemoServers};
+use mast_server::state::OidcProviderConfig;
+use mast_server::{AppState, ServerConfig};
+use mast_store::{ServiceRepo, SqliteStore};
+use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const PASSWORD: &str = "correct horse battery staple";
+/// A throwaway OpenSSH user *public* key (no private material) used for signing tests.
+const AGENT_SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyoQOmbsFI4Oym0wkeuL70/J2ECo90BRdVL agent@example.test";
+
+struct Harness {
+    base: String,
+    client: reqwest::Client,
+    cookie: Option<String>,
+    state: AppState,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: reqwest::header::HeaderMap,
+    body: Value,
+}
+
+impl Harness {
+    async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(configure: impl FnOnce(&mut ServerConfig)) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
+        let mut config = ServerConfig::new(base.clone());
+        config.jit_hold = Duration::from_secs(20);
+        configure(&mut config);
+        let state = AppState::new(store, Key256::generate(), config).unwrap();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            mast_server::serve(listener, server_state).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        Self {
+            base,
+            client,
+            cookie: None,
+            state,
+            _server: server,
+        }
+    }
+
+    fn addr(&self) -> String {
+        self.base.trim_start_matches("http://").to_owned()
+    }
+
+    async fn send(&mut self, method: Method, path: &str, body: Option<Value>, csrf: bool) -> Reply {
+        let mut request = self.client.request(method, format!("{}{path}", self.base));
+        if csrf {
+            request = request.header("X-MAST-CSRF", "1");
+        }
+        if let Some(cookie) = &self.cookie {
+            request = request.header(COOKIE, cookie);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        self.capture_cookie(response.headers());
+        to_reply(response).await
+    }
+
+    fn capture_cookie(&mut self, headers: &reqwest::header::HeaderMap) {
+        if let Some(cookie) = session_cookie(headers) {
+            self.cookie = (cookie != "mast_session=").then_some(cookie);
+        }
+    }
+
+    async fn get(&mut self, path: &str) -> Reply {
+        self.send(Method::GET, path, None, false).await
+    }
+
+    async fn post(&mut self, path: &str, body: Value) -> Reply {
+        self.send(Method::POST, path, Some(body), true).await
+    }
+
+    async fn put(&mut self, path: &str, body: Value) -> Reply {
+        self.send(Method::PUT, path, Some(body), true).await
+    }
+
+    async fn setup_as(&mut self, username: &str, email: &str) -> Value {
+        let reply = self
+            .post(
+                "/api/v1/auth/setup",
+                json!({"username": username, "display_name": username, "email": email, "password": PASSWORD}),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+        reply.body
+    }
+
+    async fn setup(&mut self) -> String {
+        let setup = self.setup_as("admin", "admin@example.test").await;
+        setup["default_vault"]["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn agent_with_token(&mut self, slug: &str) -> (String, String) {
+        let agent = self
+            .post(
+                "/api/v1/agents",
+                json!({"slug": slug, "display_name": slug}),
+            )
+            .await;
+        assert_eq!(agent.status, StatusCode::CREATED, "{:?}", agent.body);
+        let agent_id = agent.body["agent"]["id"].as_str().unwrap().to_owned();
+        let minted = self
+            .post(
+                &format!("/api/v1/agents/{agent_id}/tokens"),
+                json!({"label": "test"}),
+            )
+            .await;
+        assert_eq!(minted.status, StatusCode::CREATED, "{:?}", minted.body);
+        (
+            agent_id,
+            minted.body["plaintext_token"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn grant(&mut self, agent_id: &str, service_id: &str, rules: Value) -> Value {
+        let grant = self
+            .post(
+                "/api/v1/grants",
+                json!({"agent_id": agent_id, "service_id": service_id, "unknown_tool_action": "deny", "rules": rules}),
+            )
+            .await;
+        assert_eq!(grant.status, StatusCode::CREATED, "{:?}", grant.body);
+        grant.body
+    }
+
+    /// Agent-plane request (Bearer, no cookies, no CSRF header).
+    async fn agent(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> Reply {
+        let mut request = self.client.request(method, format!("{}{path}", self.base));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        to_reply(request.send().await.unwrap()).await
+    }
+
+    async fn mcp(&self, path: &str, token: &str, body: Value, session: Option<&str>) -> Reply {
+        let mut request = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .header("Accept", "application/json, text/event-stream")
+            .bearer_auth(token)
+            .json(&body);
+        if let Some(session) = session {
+            request = request.header("mcp-session-id", session);
+        }
+        to_reply(request.send().await.unwrap()).await
+    }
+
+    /// Creates an `mcp_remote` Service against the demo upstream and completes
+    /// OAuth 2.1 (DCR + PKCE) through `/oauth/callback`.
+    async fn connect_dns(&mut self, demo: &DemoServers, vault_id: &str, slug: &str) -> String {
+        let dns = self
+            .post(
+                &format!("/api/v1/vaults/{vault_id}/services"),
+                json!({
+                    "slug": slug, "display_name": "Demo DNS", "service_kind": "mcp_remote",
+                    "upstream_url": demo.upstream.mcp_url(), "mcp_transport": "streamable_http",
+                    "auth_mode": "oauth21", "audit_redaction_mode": "truncated_scrubbed"
+                }),
+            )
+            .await;
+        assert_eq!(dns.status, StatusCode::CREATED, "{:?}", dns.body);
+        let dns_id = dns.body["service"]["id"].as_str().unwrap().to_owned();
+        let start = self
+            .post(
+                &format!("/api/v1/services/{dns_id}/oauth/start"),
+                json!({"callback_mode": "server_callback"}),
+            )
+            .await;
+        assert_eq!(start.status, StatusCode::OK, "{:?}", start.body);
+        let response = self
+            .client
+            .get(format!(
+                "{}&auto_approve=1",
+                start.body["authorize_url"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap();
+        let callback = response.headers()[LOCATION].to_str().unwrap().to_owned();
+        let done = self.client.get(&callback).send().await.unwrap();
+        assert_eq!(done.status(), StatusCode::SEE_OTHER);
+        dns_id
+    }
+}
+
+fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("mast_session="))
+        .map(|cookie| cookie.split(';').next().unwrap().to_owned())
+}
+
+async fn to_reply(response: reqwest::Response) -> Reply {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let text = response.text().await.unwrap();
+    let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+async fn demo_servers() -> DemoServers {
+    DemoServers::start(
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Sends a raw HTTP/1.1 request (bypassing client-side URL normalization) and
+/// returns the status line + headers + body as text.
+async fn raw_http(addr: &str, request: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn rpc(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+fn tool_call(id: u64, name: &str, arguments: Value) -> Value {
+    rpc(
+        id,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    )
+}
+
+async fn audit_dump(h: &mut Harness) -> String {
+    let audit = h.get("/api/v1/audit?limit=1000").await;
+    assert_eq!(audit.status, StatusCode::OK, "{:?}", audit.body);
+    audit.body.to_string()
+}
+
+async fn assert_audit_valid(h: &mut Harness) {
+    let verify = h.post("/api/v1/audit/verify", json!({})).await;
+    assert_eq!(verify.status, StatusCode::OK, "{:?}", verify.body);
+    assert_eq!(verify.body["valid"], true, "{:?}", verify.body);
+}
+
+async fn wait_for_pending(h: &mut Harness, service_slug: &str) -> Value {
+    for _ in 0..200 {
+        let list = h.get("/api/v1/approvals?status=pending").await;
+        if let Some(approval) = list.body["approvals"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["service_slug"] == service_slug))
+        {
+            return approval.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no pending approval for {service_slug}");
+}
+
+// ---------------------------------------------------------------------------
+// 1. HTTP reverse proxy + SSRF + traversal + credential rotation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let personal = h.setup().await;
+
+    // http_upstream needs an upstream URL and a credential matching its auth mode.
+    let missing = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({"slug": "nope", "display_name": "Nope", "service_kind": "http_upstream", "auth_mode": "static_bearer", "static_secret": {"value": "x"}}),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "widgets", "display_name": "Widgets API", "service_kind": "http_upstream",
+                "upstream_url": demo.upstream.base_url, "auth_mode": "static_bearer",
+                "audit_redaction_mode": "truncated_scrubbed",
+                "static_secret": {"value": DEMO_HTTP_TOKEN},
+                "proxy_config": {"header_prefix": "Bearer "}
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(created.body["service"]["has_credential"], true);
+    assert!(!created.body.to_string().contains(DEMO_HTTP_TOKEN));
+    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let stored = h
+        .state
+        .store
+        .get_service_by_id(&service_id.as_str().into())
+        .await
+        .unwrap()
+        .unwrap();
+    let config: Value = serde_json::from_str(&stored.config_json).unwrap();
+    assert_eq!(config["inject_prefix"], "Bearer ");
+    assert_eq!(
+        config["allow_loopback"], true,
+        "explicit loopback upstream URL opts into loopback egress"
+    );
+
+    let (agent_id, token) = h.agent_with_token("proxy-bot").await;
+    h.grant(
+        &agent_id,
+        &service_id,
+        json!([
+            {"capability": "GET /api/v1/*", "effect": "allow"},
+            {"capability": "DELETE /api/v1/*", "effect": "deny"}
+        ]),
+    )
+    .await;
+
+    // Missing / invalid Agent token: 401 + Bearer challenge.
+    let anonymous = h
+        .agent(
+            Method::GET,
+            "/proxy/personal/widgets/api/v1/widgets",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        anonymous.headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .starts_with("Bearer")
+    );
+
+    // Allowed GET: the stored credential is injected; the caller's Agent token is
+    // stripped (the upstream only accepts the demo token).
+    let allowed = h
+        .agent(
+            Method::GET,
+            "/proxy/personal/widgets/api/v1/widgets?limit=2",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
+    assert_eq!(allowed.body["token_id"], "primary");
+    assert_eq!(allowed.body["path"], "/api/v1/widgets");
+    assert_eq!(allowed.body["query"], "limit=2");
+    assert_eq!(allowed.body["widgets"].as_array().unwrap().len(), 2);
+    assert!(!allowed.body.to_string().contains(DEMO_HTTP_TOKEN));
+
+    // Denied DELETE never reaches the upstream.
+    let denied = h
+        .agent(
+            Method::DELETE,
+            "/proxy/personal/widgets/api/v1/widgets",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{:?}", denied.body);
+    assert!(
+        !demo
+            .upstream
+            .http_calls()
+            .iter()
+            .any(|c| c.starts_with("DELETE"))
+    );
+
+    // Percent-encoded traversal reaches the canonicalizer un-decoded and is refused.
+    let traversal = raw_http(
+        &h.addr(),
+        &format!(
+            "GET /proxy/personal/widgets/api/v1/%2e%2e/%2e%2e/admin HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+            h.addr()
+        ),
+    )
+    .await;
+    assert!(
+        traversal.starts_with("HTTP/1.1 422"),
+        "traversal not rejected: {traversal}"
+    );
+    let encoded_slash = h
+        .agent(
+            Method::GET,
+            "/proxy/personal/widgets/api/v1/widgets%2f..%2fadmin",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(encoded_slash.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // An ungranted Agent of the same owner is refused by the broker.
+    let (_, other_token) = h.agent_with_token("stranger").await;
+    let ungranted = h
+        .agent(
+            Method::GET,
+            "/proxy/personal/widgets/api/v1/widgets",
+            Some(&other_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        ungranted.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        ungranted.body
+    );
+    let missing = h
+        .agent(
+            Method::GET,
+            "/proxy/personal/nope/api/v1/widgets",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    // SSRF: loopback egress is blocked unless the Service explicitly allows it.
+    let ssrf = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "internal", "display_name": "Internal", "service_kind": "http_upstream",
+                "upstream_url": demo.upstream.base_url, "auth_mode": "static_bearer",
+                "static_secret": {"value": DEMO_HTTP_TOKEN},
+                "proxy_config": {"allow_loopback": false}
+            }),
+        )
+        .await;
+    assert_eq!(ssrf.status, StatusCode::CREATED, "{:?}", ssrf.body);
+    let ssrf_id = ssrf.body["service"]["id"].as_str().unwrap().to_owned();
+    h.grant(
+        &agent_id,
+        &ssrf_id,
+        json!([{"capability": "GET /*", "effect": "allow"}, {"capability": "GET /**", "effect": "allow"}]),
+    )
+    .await;
+    let blocked = h
+        .agent(
+            Method::GET,
+            "/proxy/personal/internal/api/v1/ping",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{:?}", blocked.body);
+
+    // Rotation (step-up + unlocked Vault): the proxy immediately uses the new secret.
+    let rotated = h
+        .put(
+            &format!("/api/v1/services/{service_id}/credential"),
+            json!({"static_secret": {"value": DEMO_HTTP_TOKEN_ROTATED}}),
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
+    assert!(!rotated.body.to_string().contains(DEMO_HTTP_TOKEN_ROTATED));
+    let after = h
+        .agent(
+            Method::GET,
+            "/proxy/personal/widgets/api/v1/ping",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
+    assert_eq!(after.body["token_id"], "rotated");
+    let empty = h
+        .put(
+            &format!("/api/v1/services/{service_id}/credential"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let audit = audit_dump(&mut h).await;
+    assert!(audit.contains("http.proxy_call"));
+    assert!(audit.contains("credential.rotated"));
+    assert!(!audit.contains(DEMO_HTTP_TOKEN));
+    assert!(!audit.contains(&token));
+    assert_audit_valid(&mut h).await;
+}
+
+// ---------------------------------------------------------------------------
+// 2. CONNECT MITM proxy + /api/v1/ca/cert
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mitm_connect_proxy_and_ca_cert() {
+    // Disabled by default.
+    let mut plain = Harness::start().await;
+    let missing = plain.get("/api/v1/ca/cert").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let ca_for_config = ca.clone();
+    let mut h = Harness::start_with(move |config| config.mitm_ca = Some(ca_for_config)).await;
+    let demo = demo_servers().await;
+    let personal = h.setup().await;
+
+    let cert = h.get("/api/v1/ca/cert").await;
+    assert_eq!(cert.status, StatusCode::OK);
+    assert_eq!(cert.headers["content-type"], "application/x-pem-file");
+    let pem = cert.body.as_str().unwrap().to_owned();
+    assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
+    assert!(!pem.contains("PRIVATE KEY"));
+
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "mitm-api", "display_name": "MITM API", "service_kind": "http_upstream",
+                "upstream_url": demo.upstream.base_url, "auth_mode": "static_bearer",
+                "static_secret": {"value": DEMO_HTTP_TOKEN},
+                "proxy_config": {"allowed_hosts": ["api.widgets.test"]}
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let (agent_id, token) = h.agent_with_token("mitm-bot").await;
+    h.grant(
+        &agent_id,
+        &service_id,
+        json!([{"capability": "GET /api/v1/*", "effect": "allow"}]),
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server = Arc::new(MitmProxyServer::new(h.state.http_broker.clone(), ca));
+    let _proxy = tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+
+    // Unauthenticated CONNECT is refused with 407.
+    let refused = raw_http(
+        &proxy_addr.to_string(),
+        "CONNECT api.widgets.test:443 HTTP/1.1\r\nHost: api.widgets.test:443\r\n\r\n",
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 407"), "{refused}");
+
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+        .proxy(
+            reqwest::Proxy::all(format!("http://{proxy_addr}"))
+                .unwrap()
+                .basic_auth(&token, "personal"),
+        )
+        .build()
+        .unwrap();
+    let response = client
+        .get("https://api.widgets.test/api/v1/widgets")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["token_id"], "primary", "{body}");
+    assert_eq!(body["widgets"].as_array().unwrap().len(), 2);
+
+    // Policy still applies inside the tunnel.
+    let denied = client
+        .delete("https://api.widgets.test/api/v1/widgets")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !demo
+            .upstream
+            .http_calls()
+            .iter()
+            .any(|c| c.starts_with("DELETE"))
+    );
+    assert_audit_valid(&mut h).await;
+}
+
+// ---------------------------------------------------------------------------
+// 3. OpenSSH CA
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn openssh_ca_generation_pubkey_and_signing() {
+    let mut h = Harness::start().await;
+    let personal = h.setup().await;
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "bastion", "display_name": "Bastion", "service_kind": "ssh_target",
+                "auth_mode": "ssh_ca", "upstream_url": "ssh://bastion.example.test:22",
+                "audit_redaction_mode": "truncated_scrubbed", "generate_ssh_ca": true
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let ca_key = created.body["ssh_ca_public_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(ca_key.starts_with("ssh-ed25519 "), "{ca_key}");
+    assert!(!created.body.to_string().contains("PRIVATE KEY"));
+    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+
+    let human = h
+        .get(&format!("/api/v1/services/{service_id}/ssh/ca-pubkey"))
+        .await;
+    assert_eq!(human.status, StatusCode::OK, "{:?}", human.body);
+    assert_eq!(human.body["ca_public_key"], ca_key);
+    assert_eq!(human.body["service_id"], service_id);
+
+    let (agent_id, token) = h.agent_with_token("deployer").await;
+    let (_, stranger) = h.agent_with_token("stranger").await;
+    h.grant(
+        &agent_id,
+        &service_id,
+        json!([{"capability": "ssh:sign", "effect": "allow", "constraints": {"arg_equals": {"principals": ["deploy"]}}}]),
+    )
+    .await;
+
+    let pubkey_path = format!("/api/v1/services/{service_id}/ssh/ca-pubkey");
+    let agent_view = h.agent(Method::GET, &pubkey_path, Some(&token), None).await;
+    assert_eq!(agent_view.status, StatusCode::OK, "{:?}", agent_view.body);
+    assert_eq!(agent_view.body["ca_public_key"], ca_key);
+    let stranger_view = h
+        .agent(Method::GET, &pubkey_path, Some(&stranger), None)
+        .await;
+    assert_eq!(stranger_view.status, StatusCode::NOT_FOUND);
+    let anonymous = h.agent(Method::GET, &pubkey_path, None, None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    // Signing is an Agent-plane POST: no cookies and no X-MAST-CSRF header needed.
+    let sign_path = format!("/api/v1/services/{service_id}/ssh/sign");
+    let signed = h
+        .agent(
+            Method::POST,
+            &sign_path,
+            Some(&token),
+            Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 86_400})),
+        )
+        .await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.body);
+    assert!(
+        signed.body["certificate"]
+            .as_str()
+            .unwrap()
+            .starts_with("ssh-ed25519-cert-v01@openssh.com ")
+    );
+    assert_eq!(signed.body["ca_public_key"], ca_key);
+    assert_eq!(signed.body["principals"], json!(["deploy"]));
+    let ttl = signed.body["valid_before"].as_u64().unwrap()
+        - signed.body["valid_after"].as_u64().unwrap();
+    assert_eq!(ttl, 900, "TTL must be clamped to 900 seconds");
+
+    let short = h
+        .agent(
+            Method::POST,
+            &sign_path,
+            Some(&token),
+            Some(
+                json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 1}),
+            ),
+        )
+        .await;
+    assert_eq!(short.status, StatusCode::OK, "{:?}", short.body);
+    let ttl =
+        short.body["valid_before"].as_u64().unwrap() - short.body["valid_after"].as_u64().unwrap();
+    assert_eq!(ttl, 60, "TTL must be clamped to at least 60 seconds");
+
+    let root = h
+        .agent(
+            Method::POST,
+            &sign_path,
+            Some(&token),
+            Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["root"]})),
+        )
+        .await;
+    assert_eq!(root.status, StatusCode::FORBIDDEN, "{:?}", root.body);
+    let ungranted = h
+        .agent(
+            Method::POST,
+            &sign_path,
+            Some(&stranger),
+            Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"]})),
+        )
+        .await;
+    assert_eq!(ungranted.status, StatusCode::NOT_FOUND);
+    let anonymous = h
+        .agent(
+            Method::POST,
+            &sign_path,
+            None,
+            Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"]})),
+        )
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert!(anonymous.headers.contains_key("www-authenticate"));
+
+    // Cookie-authenticated management routes still enforce CSRF.
+    let no_csrf = h
+        .send(
+            Method::PUT,
+            &format!("/api/v1/services/{service_id}/credential"),
+            Some(json!({"generate_ssh_ca": true})),
+            false,
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    let rotated = h
+        .put(
+            &format!("/api/v1/services/{service_id}/credential"),
+            json!({"generate_ssh_ca": true}),
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
+    let new_key = rotated.body["ssh_ca_public_key"].as_str().unwrap();
+    assert_ne!(new_key, ca_key);
+
+    let audit = audit_dump(&mut h).await;
+    assert!(audit.contains("ssh.cert_signed"));
+    assert!(!audit.contains("PRIVATE KEY"));
+    assert_audit_valid(&mut h).await;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Generic login break-glass checkout + JIT
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn generic_login_break_glass_checkout_with_jit() {
+    const LOGIN_PASSWORD: &str = "break-glass-pa55word-value";
+    let mut h = Harness::start_with(|config| config.jit_hold = Duration::from_secs(3)).await;
+    let personal = h.setup().await;
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "db-admin", "display_name": "DB Admin", "service_kind": "generic_secret",
+                "auth_mode": "http_basic", "audit_redaction_mode": "truncated_scrubbed",
+                "generic_login": {"username": "dbadmin", "password": LOGIN_PASSWORD, "url": "https://db.example.test", "notes": "rotate quarterly"}
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert!(!created.body.to_string().contains(LOGIN_PASSWORD));
+    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let (agent_id, token) = h.agent_with_token("oncall").await;
+    h.grant(
+        &agent_id,
+        &service_id,
+        json!([{"capability": "secret:checkout", "effect": "ask"}]),
+    )
+    .await;
+    let path = format!("/api/v1/services/{service_id}/secret/checkout");
+
+    // Disabled by default: refused before any approval request is created.
+    let disabled = h
+        .agent(
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(json!({"reason": "incident 42"})),
+        )
+        .await;
+    assert_eq!(
+        disabled.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        disabled.body
+    );
+    let pending = h.get("/api/v1/approvals?status=pending").await;
+    assert_eq!(pending.body["approvals"].as_array().unwrap().len(), 0);
+
+    // Opt in (credential + Service config) through rotation.
+    let enabled = h
+        .put(
+            &format!("/api/v1/services/{service_id}/credential"),
+            json!({"generic_login": {"username": "dbadmin", "password": LOGIN_PASSWORD, "url": "https://db.example.test", "allow_break_glass_checkout": true}}),
+        )
+        .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{:?}", enabled.body);
+
+    // Ask + inline approval within the hold window.
+    let agent_task = {
+        let client = h.client.clone();
+        let url = format!("{}{path}", h.base);
+        let token = token.clone();
+        tokio::spawn(async move {
+            to_reply(
+                client
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(&json!({"reason": "incident 42: restore replica"}))
+                    .send()
+                    .await
+                    .unwrap(),
+            )
+            .await
+        })
+    };
+    let approval = wait_for_pending(&mut h, "db-admin").await;
+    assert_eq!(approval["capability"], "secret:checkout");
+    let decided = h
+        .post(
+            &format!(
+                "/api/v1/approvals/{}/decide",
+                approval["id"].as_str().unwrap()
+            ),
+            json!({"decision": "approve_once"}),
+        )
+        .await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    let inline = agent_task.await.unwrap();
+    assert_eq!(inline.status, StatusCode::OK, "{:?}", inline.body);
+    assert_eq!(inline.body["username"], "dbadmin");
+    assert_eq!(inline.body["password"], LOGIN_PASSWORD);
+    assert_eq!(inline.body["url"], "https://db.example.test");
+
+    // No human response within the hold window → 202 pending_approval ticket.
+    let ticket = h
+        .agent(
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(json!({"reason": "incident 43"})),
+        )
+        .await;
+    assert_eq!(ticket.status, StatusCode::ACCEPTED, "{:?}", ticket.body);
+    assert_eq!(ticket.body["status"], "pending_approval");
+    let approval_id = ticket.body["approval_id"].as_str().unwrap().to_owned();
+    assert!(
+        ticket.body["review_path"]
+            .as_str()
+            .unwrap()
+            .contains(&approval_id)
+    );
+    let decided = h
+        .post(
+            &format!("/api/v1/approvals/{approval_id}/decide"),
+            json!({"decision": "approve_once"}),
+        )
+        .await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    let retried = h
+        .agent(
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(json!({"reason": "incident 43"})),
+        )
+        .await;
+    assert_eq!(retried.status, StatusCode::OK, "{:?}", retried.body);
+    assert_eq!(retried.body["password"], LOGIN_PASSWORD);
+
+    // Ungranted Agents get a silent 404.
+    let (_, stranger) = h.agent_with_token("stranger").await;
+    let ungranted = h
+        .agent(
+            Method::POST,
+            &path,
+            Some(&stranger),
+            Some(json!({"reason": "x"})),
+        )
+        .await;
+    assert_eq!(ungranted.status, StatusCode::NOT_FOUND);
+
+    let audit = audit_dump(&mut h).await;
+    assert!(audit.contains("secret.break_glass_checkout"));
+    assert!(audit.contains("[REDACTED]"));
+    assert!(
+        !audit.contains(LOGIN_PASSWORD),
+        "password leaked into audit"
+    );
+    assert!(
+        !audit.contains("restore replica"),
+        "reason must be redacted"
+    );
+    assert_audit_valid(&mut h).await;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Inbound OAuth 2.1 AS (PKCE S256)
+// ---------------------------------------------------------------------------
+
+fn pkce_pair() -> (String, String) {
+    let verifier = URL_SAFE_NO_PAD.encode(rand_bytes());
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    (verifier, challenge)
+}
+
+fn rand_bytes() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let seed = uuid::Uuid::new_v4();
+    let seed2 = uuid::Uuid::new_v4();
+    out[..16].copy_from_slice(seed.as_bytes());
+    out[16..].copy_from_slice(seed2.as_bytes());
+    out
+}
+
+fn query_param(url: &str, name: &str) -> Option<String> {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
+#[tokio::test]
+async fn inbound_oauth_authorization_server_with_pkce() {
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let personal = h.setup().await;
+    let dns_id = h.connect_dns(&demo, &personal, "dns").await;
+    let (agent_id, _) = h.agent_with_token("claude-desktop").await;
+    h.grant(
+        &agent_id,
+        &dns_id,
+        json!([{"capability": "list_zones", "effect": "allow"}]),
+    )
+    .await;
+
+    let metadata = h.get("/.well-known/oauth-authorization-server").await;
+    assert_eq!(metadata.status, StatusCode::OK);
+    assert_eq!(metadata.body["issuer"], h.base);
+    assert_eq!(
+        metadata.body["token_endpoint"],
+        format!("{}/oauth2/token", h.base)
+    );
+    assert_eq!(
+        metadata.body["code_challenge_methods_supported"],
+        json!(["S256"])
+    );
+    let resource = h.get("/.well-known/oauth-protected-resource").await;
+    assert_eq!(resource.body["authorization_servers"], json!([h.base]));
+
+    let bad = h
+        .post(
+            "/oauth2/register",
+            json!({"client_name": "Evil", "redirect_uris": ["http://evil.example.test/cb"]}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let redirect_uri = "http://127.0.0.1:9876/callback";
+    let registered = h
+        .post(
+            "/oauth2/register",
+            json!({"client_name": "Desktop MCP Client", "redirect_uris": [redirect_uri]}),
+        )
+        .await;
+    assert_eq!(
+        registered.status,
+        StatusCode::CREATED,
+        "{:?}",
+        registered.body
+    );
+    assert_eq!(registered.body["token_endpoint_auth_method"], "none");
+    let client_id = registered.body["client_id"].as_str().unwrap().to_owned();
+
+    // Consent page: login redirect without a session, HTML with one.
+    let (verifier, challenge) = pkce_pair();
+    let authorize_query = format!(
+        "response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=xyz",
+        url::form_urlencoded::byte_serialize(redirect_uri.as_bytes()).collect::<String>()
+    );
+    let anonymous = h
+        .client
+        .get(format!("{}/oauth2/authorize?{authorize_query}", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::FOUND);
+    assert!(
+        anonymous.headers()[LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/login?next=%2Foauth2%2Fauthorize%3F")
+    );
+    let page = h.get(&format!("/oauth2/authorize?{authorize_query}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.body.as_str().unwrap();
+    assert!(html.contains("Desktop MCP Client"));
+    assert!(html.contains("claude-desktop"));
+    assert!(
+        page.headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let wrong_redirect = h
+        .get(&format!(
+            "/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fx&code_challenge={challenge}&code_challenge_method=S256"
+        ))
+        .await;
+    assert_eq!(wrong_redirect.status, StatusCode::BAD_REQUEST);
+
+    // Form POST without the session-bound CSRF token is refused.
+    let forged = h
+        .client
+        .post(format!("{}/oauth2/authorize", h.base))
+        .header(COOKIE, h.cookie.clone().unwrap())
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("agent_id", agent_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+
+    let approve_body = |challenge: &str| {
+        json!({
+            "client_id": client_id, "redirect_uri": redirect_uri, "code_challenge": challenge,
+            "code_challenge_method": "S256", "state": "xyz", "agent_id": agent_id,
+        })
+    };
+    let approved = h.post("/oauth2/authorize", approve_body(&challenge)).await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    let redirect_to = approved.body["redirect_to"].as_str().unwrap().to_owned();
+    assert!(redirect_to.starts_with(redirect_uri));
+    assert_eq!(query_param(&redirect_to, "state").as_deref(), Some("xyz"));
+    let code = query_param(&redirect_to, "code").unwrap();
+
+    let token_client = h.client.clone();
+    let token_url = format!("{}/oauth2/token", h.base);
+    let exchange = |code: String, verifier: String| {
+        let client = token_client.clone();
+        let url = token_url.clone();
+        let client_id = client_id.clone();
+        async move {
+            to_reply(
+                client
+                    .post(url)
+                    .form(&[
+                        ("grant_type", "authorization_code"),
+                        ("code", code.as_str()),
+                        ("client_id", client_id.as_str()),
+                        ("redirect_uri", redirect_uri),
+                        ("code_verifier", verifier.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .unwrap(),
+            )
+            .await
+        }
+    };
+    // Wrong verifier burns the code; reuse with the right verifier is rejected too.
+    let (wrong_verifier, _) = pkce_pair();
+    let wrong = exchange(code.clone(), wrong_verifier).await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{:?}", wrong.body);
+    assert_eq!(wrong.body["error"], "invalid_grant");
+    let reused = exchange(code, verifier).await;
+    assert_eq!(reused.status, StatusCode::BAD_REQUEST);
+
+    let (verifier, challenge) = pkce_pair();
+    let approved = h.post("/oauth2/authorize", approve_body(&challenge)).await;
+    let code = query_param(approved.body["redirect_to"].as_str().unwrap(), "code").unwrap();
+    let issued = exchange(code.clone(), verifier.clone()).await;
+    assert_eq!(issued.status, StatusCode::OK, "{:?}", issued.body);
+    assert_eq!(issued.headers["cache-control"], "no-store");
+    assert_eq!(issued.body["token_type"], "Bearer");
+    assert_eq!(issued.body["expires_in"], 86_400);
+    let access_token = issued.body["access_token"].as_str().unwrap().to_owned();
+    assert!(access_token.starts_with("mast_ag_"));
+    let again = exchange(code, verifier).await;
+    assert_eq!(
+        again.status,
+        StatusCode::BAD_REQUEST,
+        "codes are single-use"
+    );
+
+    // The minted token is a real, revocable Agent token on the MCP gateway.
+    let init = h
+        .mcp(
+            "/mcp/personal/dns",
+            &access_token,
+            rpc(1, "initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})),
+            None,
+        )
+        .await;
+    assert_eq!(init.status, StatusCode::OK, "{:?}", init.body);
+    let session = init.headers["mcp-session-id"].to_str().unwrap().to_owned();
+    let listed = h
+        .mcp(
+            "/mcp/personal/dns",
+            &access_token,
+            rpc(2, "tools/list", json!({})),
+            Some(&session),
+        )
+        .await;
+    assert_eq!(listed.body["result"]["tools"][0]["name"], "list_zones");
+    let agents = h.get("/api/v1/agents").await;
+    let tokens = agents.body["agents"][0]["tokens"].as_array().unwrap();
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t["label"] == "oauth:Desktop MCP Client" && t["expires_at"].is_i64())
+    );
+
+    let audit = audit_dump(&mut h).await;
+    assert!(audit.contains("oauth.inbound_token_issued"));
+    assert!(!audit.contains(&access_token));
+    assert_audit_valid(&mut h).await;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Optional OIDC SSO
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct IdpCode {
+    challenge: String,
+    subject: String,
+    email: String,
+    email_verified: bool,
+}
+
+#[derive(Clone, Default)]
+struct MockIdp {
+    codes: Arc<Mutex<HashMap<String, IdpCode>>>,
+    tokens: Arc<Mutex<HashMap<String, IdpCode>>>,
+}
+
+async fn start_mock_idp() -> (String, MockIdp) {
+    use axum::extract::{Form, State};
+    use axum::routing::{get, post};
+
+    async fn token(
+        State(idp): State<MockIdp>,
+        Form(form): Form<HashMap<String, String>>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let code = form.get("code").cloned().unwrap_or_default();
+        let Some(entry) = idp.codes.lock().unwrap().remove(&code) else {
+            return (StatusCode::BAD_REQUEST, "invalid_grant").into_response();
+        };
+        let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+        let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        if computed != entry.challenge
+            || form.get("client_id").map(String::as_str) != Some("mast-test")
+            || form.get("client_secret").map(String::as_str) != Some("idp-client-secret")
+        {
+            return (StatusCode::BAD_REQUEST, "invalid_grant").into_response();
+        }
+        let access = format!("idp-at-{}", uuid::Uuid::new_v4());
+        idp.tokens.lock().unwrap().insert(access.clone(), entry);
+        axum::Json(json!({"access_token": access, "token_type": "Bearer", "expires_in": 60}))
+            .into_response()
+    }
+
+    async fn userinfo(
+        State(idp): State<MockIdp>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let token = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        match idp.tokens.lock().unwrap().get(token) {
+            Some(entry) => axum::Json(json!({
+                "sub": entry.subject, "email": entry.email, "email_verified": entry.email_verified,
+            }))
+            .into_response(),
+            None => StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }
+
+    let idp = MockIdp::default();
+    let app = axum::Router::new()
+        .route("/authorize", get(|| async { "mock authorize" }))
+        .route("/token", post(token))
+        .route("/userinfo", get(userinfo))
+        .with_state(idp.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (base, idp)
+}
+
+#[tokio::test]
+async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
+    let (idp_base, idp) = start_mock_idp().await;
+    let provider = OidcProviderConfig {
+        id: "mock".into(),
+        display_name: "Mock IdP".into(),
+        issuer: idp_base.clone(),
+        authorization_endpoint: format!("{idp_base}/authorize"),
+        token_endpoint: format!("{idp_base}/token"),
+        userinfo_endpoint: format!("{idp_base}/userinfo"),
+        client_id: "mast-test".into(),
+        client_secret: Some(SecretString::new("idp-client-secret")),
+        scopes: OidcProviderConfig::default_scopes(),
+        allow_loopback_http: true,
+    };
+    assert!(!format!("{provider:?}").contains("idp-client-secret"));
+    let mut h = Harness::start_with(move |config| config.oidc_providers = vec![provider]).await;
+    h.setup().await;
+    h.cookie = None;
+
+    let providers = h.get("/api/v1/auth/oidc/providers").await;
+    assert_eq!(
+        providers.body,
+        json!({"providers": [{"id": "mock", "display_name": "Mock IdP"}]})
+    );
+    let unknown = h.get("/api/v1/auth/oidc/login?provider=nope").await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+
+    // Drives login → (mock IdP authorize) → callback; returns the callback response.
+    let sso_client = h.client.clone();
+    let sso_base = h.base.clone();
+    let sso = |subject: &'static str, email: &'static str, verified: bool| {
+        let client = sso_client.clone();
+        let base = sso_base.clone();
+        let idp = idp.clone();
+        let idp_base = idp_base.clone();
+        async move {
+            let login = client
+                .get(format!("{base}/api/v1/auth/oidc/login?provider=mock"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(login.status(), StatusCode::FOUND);
+            let location = login.headers()[LOCATION].to_str().unwrap().to_owned();
+            assert!(location.starts_with(&format!("{idp_base}/authorize?")));
+            assert_eq!(
+                query_param(&location, "response_type").as_deref(),
+                Some("code")
+            );
+            assert_eq!(
+                query_param(&location, "code_challenge_method").as_deref(),
+                Some("S256")
+            );
+            assert!(query_param(&location, "nonce").is_some());
+            assert_eq!(
+                query_param(&location, "redirect_uri").unwrap(),
+                format!("{base}/api/v1/auth/oidc/callback")
+            );
+            let state = query_param(&location, "state").unwrap();
+            let code = format!("code-{}", uuid::Uuid::new_v4());
+            idp.codes.lock().unwrap().insert(
+                code.clone(),
+                IdpCode {
+                    challenge: query_param(&location, "code_challenge").unwrap(),
+                    subject: subject.into(),
+                    email: email.into(),
+                    email_verified: verified,
+                },
+            );
+            client
+                .get(format!(
+                    "{base}/api/v1/auth/oidc/callback?code={code}&state={state}"
+                ))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Unknown email: fail closed, no session, never auto-provisioned.
+    let stranger = sso("sub-stranger", "stranger@example.test", true).await;
+    assert_eq!(stranger.status(), StatusCode::FOUND);
+    assert_eq!(stranger.headers()[LOCATION], "/login?oidc=unlinked");
+    assert!(session_cookie(stranger.headers()).is_none());
+    // Matching but unverified email is not linked either.
+    let unverified = sso("sub-admin", "admin@example.test", false).await;
+    assert_eq!(unverified.headers()[LOCATION], "/login?oidc=unlinked");
+    assert!(session_cookie(unverified.headers()).is_none());
+
+    // Verified email links the existing User and starts a session.
+    let linked = sso("sub-admin", "ADMIN@example.test", true).await;
+    assert_eq!(linked.status(), StatusCode::FOUND);
+    assert_eq!(linked.headers()[LOCATION], "/vaults");
+    h.cookie = session_cookie(linked.headers());
+    assert!(h.cookie.is_some());
+    let me = h.get("/api/v1/auth/me").await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(me.body["user"]["username"], "admin");
+
+    // Once linked, the subject alone identifies the User (email may change).
+    h.cookie = None;
+    let relogin = sso("sub-admin", "renamed@example.test", false).await;
+    assert_eq!(relogin.headers()[LOCATION], "/vaults");
+    h.cookie = session_cookie(relogin.headers());
+
+    // A replayed / unknown state is rejected.
+    let replay = h
+        .client
+        .get(format!(
+            "{}/api/v1/auth/oidc/callback?code=x&state=bogus",
+            h.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.headers()[LOCATION], "/login?oidc=error");
+
+    let audit = audit_dump(&mut h).await;
+    assert!(audit.contains("auth.oidc_login"));
+    assert!(!audit.contains("idp-at-"));
+    assert!(!audit.contains("idp-client-secret"));
+    assert_audit_valid(&mut h).await;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Multi-user invites, opt-in cross-user Grants, curated MCP Bundles
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn invites_cross_user_grants_and_bundles() {
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let setup = h.setup_as("alice", "alice@example.test").await;
+    let personal = setup["default_vault"]["id"].as_str().unwrap().to_owned();
+    let dns_id = h.connect_dns(&demo, &personal, "dns").await;
+    let alice_cookie = h.cookie.clone();
+
+    // Admin invites Bob.
+    let invite = h
+        .post(
+            "/api/v1/users/invites",
+            json!({"email": "bob@example.test", "expires_in_hours": 10_000}),
+        )
+        .await;
+    assert_eq!(invite.status, StatusCode::CREATED, "{:?}", invite.body);
+    let invite_token = invite.body["invite_token"].as_str().unwrap().to_owned();
+    assert!(invite_token.starts_with("mast_inv_"));
+    assert_eq!(invite.body["invite"]["role"], "member");
+    let expires = invite.body["invite"]["expires_at"].as_i64().unwrap();
+    let created = invite.body["invite"]["created_at"].as_i64().unwrap();
+    assert_eq!(expires - created, 720 * 3_600_000, "expiry clamped to 720h");
+    let invites = h.get("/api/v1/users/invites").await;
+    assert_eq!(invites.body["invites"].as_array().unwrap().len(), 1);
+    assert!(!invites.body.to_string().contains(&invite_token));
+
+    // Bob registers with the single-use invite.
+    h.cookie = None;
+    let register = |token: String| json!({"invite_token": token, "username": "bob", "display_name": "Bob", "email": "bob@example.test", "password": PASSWORD});
+    let bad = h
+        .post("/api/v1/auth/register", register("mast_inv_bogus".into()))
+        .await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    let bob = h
+        .post("/api/v1/auth/register", register(invite_token.clone()))
+        .await;
+    assert_eq!(bob.status, StatusCode::CREATED, "{:?}", bob.body);
+    assert_eq!(bob.body["user"]["role"], "member");
+    assert_eq!(bob.body["default_vault"]["slug"], "personal");
+    assert_eq!(bob.body["default_vault"]["unlocked"], true);
+    let bob_cookie = h.cookie.clone();
+    assert!(bob_cookie.is_some() && bob_cookie != alice_cookie);
+    h.cookie = None;
+    let reuse = h
+        .post("/api/v1/auth/register", register(invite_token))
+        .await;
+    assert_eq!(
+        reuse.status,
+        StatusCode::UNAUTHORIZED,
+        "invites are single-use"
+    );
+
+    // Bob is not an admin; his Agent cannot see Alice's Service yet.
+    h.cookie = bob_cookie.clone();
+    assert_eq!(h.get("/api/v1/users").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        h.get("/api/v1/users/invites").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let (bob_agent, bob_token) = h.agent_with_token("bob-bot").await;
+    let init = rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "bob", "version": "1"}}),
+    );
+    for path in ["/mcp/u/alice/personal/dns", "/mcp/personal/dns"] {
+        let hidden = h.mcp(path, &bob_token, init.clone(), None).await;
+        assert_eq!(
+            hidden.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {:?}",
+            hidden.body
+        );
+    }
+    // Bob cannot grant access to Alice's Service.
+    let steal = h
+        .post(
+            "/api/v1/grants",
+            json!({"agent_id": bob_agent, "service_id": dns_id}),
+        )
+        .await;
+    assert_eq!(steal.status, StatusCode::NOT_FOUND);
+
+    // Alice finds Bob's Agent in the directory and opts in with a Grant.
+    h.cookie = alice_cookie.clone();
+    let directory = h.get("/api/v1/users/directory").await;
+    assert_eq!(directory.status, StatusCode::OK);
+    let entry = directory.body["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["slug"] == "bob-bot")
+        .unwrap()
+        .clone();
+    assert_eq!(entry["owner_username"], "bob");
+    assert!(
+        directory.body["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u.get("email").is_none())
+    );
+    let users = h.get("/api/v1/users").await;
+    assert_eq!(users.body["users"].as_array().unwrap().len(), 2);
+    let grant = h
+        .grant(
+            entry["id"].as_str().unwrap(),
+            &dns_id,
+            json!([
+                {"capability": "list_zones", "effect": "allow"},
+                {"capability": "create_dns_record", "effect": "ask"}
+            ]),
+        )
+        .await;
+    assert_eq!(grant["grant"]["agent_slug"], "bob-bot");
+
+    // Bob sees the Grant on his Agent (read-only).
+    h.cookie = bob_cookie.clone();
+    let bob_grants = h.get("/api/v1/grants").await;
+    assert_eq!(bob_grants.body["grants"].as_array().unwrap().len(), 1);
+
+    // Bob's Agent now reaches Alice's Service through the /u/ route.
+    let path = "/mcp/u/alice/personal/dns";
+    let init_reply = h.mcp(path, &bob_token, init.clone(), None).await;
+    assert_eq!(init_reply.status, StatusCode::OK, "{:?}", init_reply.body);
+    let session = init_reply.headers["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let listed = h
+        .mcp(
+            path,
+            &bob_token,
+            rpc(2, "tools/list", json!({})),
+            Some(&session),
+        )
+        .await;
+    let names: Vec<_> = listed.body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, vec!["list_zones", "create_dns_record"]);
+
+    // The `ask` call lands in ALICE's inbox, not Bob's.
+    let ask = {
+        let client = h.client.clone();
+        let url = format!("{}{path}", h.base);
+        let token = bob_token.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            to_reply(
+                client
+                    .post(url)
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("mcp-session-id", session)
+                    .bearer_auth(token)
+                    .json(&tool_call(3, "create_dns_record", json!({"zone": "example.com", "type": "TXT", "name": "_bob.example.com", "content": "hi"})))
+                    .send()
+                    .await
+                    .unwrap(),
+            )
+            .await
+        })
+    };
+    h.cookie = alice_cookie.clone();
+    let approval = wait_for_pending(&mut h, "dns").await;
+    assert_eq!(approval["agent_slug"], "bob-bot");
+    h.cookie = bob_cookie.clone();
+    let bob_inbox = h.get("/api/v1/approvals?status=pending").await;
+    assert_eq!(bob_inbox.body["approvals"].as_array().unwrap().len(), 0);
+    h.cookie = alice_cookie.clone();
+    let decided = h
+        .post(
+            &format!(
+                "/api/v1/approvals/{}/decide",
+                approval["id"].as_str().unwrap()
+            ),
+            json!({"decision": "approve_once"}),
+        )
+        .await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    let result = ask.await.unwrap();
+    assert_eq!(result.status, StatusCode::OK, "{:?}", result.body);
+    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+
+    // Curated Bundle owned by Alice.
+    let invalid = h
+        .post(
+            "/api/v1/bundles",
+            json!({"slug": "ops", "display_name": "Ops", "services": [{"service_id": dns_id, "tool_prefix": "bad__x"}]}),
+        )
+        .await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let bundle = h
+        .post(
+            "/api/v1/bundles",
+            json!({"slug": "ops", "display_name": "Ops", "description": "On-call tools", "services": [{"service_id": dns_id, "tool_prefix": "dns"}]}),
+        )
+        .await;
+    assert_eq!(bundle.status, StatusCode::CREATED, "{:?}", bundle.body);
+    assert_eq!(
+        bundle.body["bundle"]["mcp_endpoint_path"],
+        "/mcp/bundles/ops"
+    );
+    assert_eq!(bundle.body["bundle"]["services"][0]["service_slug"], "dns");
+    let bundle_id = bundle.body["bundle"]["id"].as_str().unwrap().to_owned();
+    let listed_bundles = h.get("/api/v1/bundles").await;
+    assert_eq!(listed_bundles.body["bundles"].as_array().unwrap().len(), 1);
+
+    for path in ["/mcp/bundles/ops", "/mcp/u/alice/bundles/ops"] {
+        let tools = h
+            .mcp(path, &bob_token, rpc(4, "tools/list", json!({})), None)
+            .await;
+        assert_eq!(tools.status, StatusCode::OK, "{path}: {:?}", tools.body);
+        let names: Vec<_> = tools.body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, vec!["dns__list_zones", "dns__create_dns_record"]);
+    }
+    let called = h
+        .mcp(
+            "/mcp/bundles/ops",
+            &bob_token,
+            tool_call(5, "dns__list_zones", json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(called.status, StatusCode::OK, "{:?}", called.body);
+    assert_eq!(called.body["result"]["isError"], false, "{:?}", called.body);
+    // Wrong owner in the /u/ form looks like a missing Bundle.
+    let wrong_owner = h
+        .mcp(
+            "/mcp/u/bob/bundles/ops",
+            &bob_token,
+            rpc(6, "tools/list", json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(wrong_owner.status, StatusCode::NOT_FOUND);
+
+    let patched = h
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/bundles/{bundle_id}"),
+            Some(json!({"display_name": "Ops (renamed)"})),
+            true,
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
+    assert_eq!(patched.body["bundle"]["display_name"], "Ops (renamed)");
+
+    // Revoking the Grant hides Alice's Service from Bob's Agent again (silent 404).
+    let grant_id = grant["grant"]["id"].as_str().unwrap();
+    let revoked = h
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/grants/{grant_id}"),
+            Some(json!({"revoked": true})),
+            true,
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::OK, "{:?}", revoked.body);
+    let hidden = h.mcp(path, &bob_token, init, None).await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
+    let hidden_bundle = h
+        .mcp(
+            "/mcp/bundles/ops",
+            &bob_token,
+            rpc(7, "tools/list", json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(hidden_bundle.status, StatusCode::NOT_FOUND);
+
+    let deleted = h
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/bundles/{bundle_id}"),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+
+    let audit = audit_dump(&mut h).await;
+    for event in [
+        "user.invite_created",
+        "user.registered",
+        "bundle.created",
+        "grant.created",
+    ] {
+        assert!(audit.contains(event), "missing {event}");
+    }
+    assert_audit_valid(&mut h).await;
+}

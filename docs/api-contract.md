@@ -126,10 +126,31 @@ type VaultDto = {
     "auth_mode": "oauth21",
     "audit_redaction_mode": "truncated_scrubbed",
     "static_secret"?: { "header_name"?: string, "value": string },
-    "oauth_client"?: { "client_id": string, "client_secret"?: string, "scopes"?: string[], "authorize_url"?: string, "token_url"?: string }
+    "oauth_client"?: { "client_id": string, "client_secret"?: string, "scopes"?: string[], "authorize_url"?: string, "token_url"?: string },
+    // Slice 3 (§8):
+    "proxy_config"?: {
+      "header_prefix"?: string,      // alias: "inject_prefix"
+      "inject_header"?: string,
+      "inject_suffix"?: string,
+      "cookie_name"?: string,
+      "placeholder"?: string,
+      "allowed_cidrs"?: string[],    // alias: "allow_cidrs"
+      "allowed_hosts"?: string[],
+      "allow_loopback"?: boolean,
+      "allow_set_cookie"?: boolean
+    },
+    "generic_login"?: { "username": string, "password": string, "url"?: string, "notes"?: string, "custom_fields"?: Record<string, string>, "allow_break_glass_checkout"?: boolean },
+    "generate_ssh_ca"?: boolean
   }
   ```
-  Response `201 Created`: `{ "service": ServiceDto }`
+  Response `201 Created`: `{ "service": ServiceDto, "ssh_ca_public_key"?: string }`
+
+  Slice 3 rules:
+  - `upstream_url` is required for `mcp_remote` and `http_upstream` (HTTPS, or HTTP on a loopback host) and optional for `ssh_target` (`ssh://host[:port]`) and `generic_secret`.
+  - Supported `auth_mode` per `service_kind`: `mcp_remote` → `oauth21` | `static_bearer` | `static_header` | `none`; `http_upstream` → `static_bearer` | `static_header` | `http_basic` | `none`; `ssh_target` → `ssh_ca` | `none`; `generic_secret` → `http_basic` | `none`. `http_basic` requires `generic_login`.
+  - `proxy_config` (only `http_upstream` / `generic_secret`) is persisted as the Service's HTTP broker config: `header_prefix` → `inject_prefix`, `allowed_cidrs` → `allow_cidrs`, `static_secret.header_name` (or `proxy_config.inject_header`) → `inject_header`, `generic_login.allow_break_glass_checkout` → `allow_break_glass_checkout`. `allow_loopback` defaults to `true` only when `upstream_url` is an explicit loopback host (`127.0.0.1`, `::1`, `localhost`), else `false`. `allowed_hosts` defaults to the `upstream_url` host and is matched against CONNECT hosts on the MITM proxy.
+  - `generic_login` is accepted for `generic_secret` and `http_upstream`; `generate_ssh_ca: true` only for `ssh_target` (the Ed25519 CA private key never leaves the Vault; only `ssh_ca_public_key` is returned).
+  - Storing any initial Credential (`static_secret`, `oauth_client`, `generic_login`, `generate_ssh_ca`) requires an unlocked Vault (`423 vault_locked`).
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
 - `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`

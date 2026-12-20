@@ -1,0 +1,362 @@
+//! Optional OIDC SSO for the human plane (architecture §9).
+//!
+//! Authorization Code + PKCE (`S256`) with `state` and `nonce`. The identity is read
+//! from the provider's `userinfo_endpoint` using the access token from the token
+//! exchange (redirects disabled, PQ-capable TLS provider). Users are resolved
+//! fail-closed: an existing link by `(issuer, sub)`, else a *verified* email that
+//! matches an existing User. Uninvited identities are never auto-provisioned.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http::header::LOCATION;
+use http::{HeaderValue, StatusCode};
+use mast_core::*;
+use mast_store::{AuditRepo, OidcRepo, UserRepo};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::auth::create_session;
+use crate::error::{ApiError, ApiResult};
+use crate::state::{AppState, OidcProviderConfig};
+use crate::vault_keys::audit_user;
+
+const MAX_OIDC_RESPONSE: usize = 64 * 1024;
+
+/// `GET /api/v1/auth/oidc/providers`.
+pub async fn providers(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "providers": state
+            .oidc_providers
+            .iter()
+            .map(|p| json!({ "id": p.id, "display_name": p.display_name }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+fn random_b64(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    OsRng.fill_bytes(&mut buf);
+    let out = URL_SAFE_NO_PAD.encode(&buf);
+    buf.fill(0);
+    out
+}
+
+pub fn pkce_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// HTTPS required; plain HTTP only on loopback when the provider explicitly allows it.
+fn provider_url(provider: &OidcProviderConfig, raw: &str) -> ApiResult<Url> {
+    let url = Url::parse(raw).map_err(|_| ApiError::internal())?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d == "localhost",
+        None => false,
+    };
+    let allowed = match url.scheme() {
+        "https" => true,
+        "http" => provider.allow_loopback_http && loopback,
+        _ => false,
+    };
+    if !allowed || !url.username().is_empty() || url.password().is_some() {
+        tracing::warn!(provider = %provider.id, "OIDC provider endpoint rejected by URL policy");
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "internal_error",
+            "OIDC provider endpoint is not allowed",
+        ));
+    }
+    Ok(url)
+}
+
+fn redirect(location: &str) -> Response {
+    let mut response = StatusCode::FOUND.into_response();
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(LOCATION, value);
+    }
+    response
+}
+
+fn callback_url(state: &AppState) -> String {
+    format!("{}/api/v1/auth/oidc/callback", state.public_base_url)
+}
+
+#[derive(Deserialize)]
+pub struct LoginQuery {
+    provider: Option<String>,
+}
+
+/// `GET /api/v1/auth/oidc/login?provider=<id>` → `302` to the IdP.
+pub async fn login(
+    State(state): State<AppState>,
+    Query(query): Query<LoginQuery>,
+) -> ApiResult<Response> {
+    let provider = query
+        .provider
+        .as_deref()
+        .and_then(|id| state.oidc_providers.iter().find(|p| p.id == id))
+        .ok_or_else(|| ApiError::not_found("OIDC provider not found"))?;
+    let mut url = provider_url(provider, &provider.authorization_endpoint)?;
+    let nonce = random_b64(32);
+    let verifier = SecretString::new(random_b64(32));
+    let challenge = pkce_challenge(verifier.expose_secret());
+    let oidc_state = state.insert_oidc_state(&provider.id, nonce.clone(), verifier);
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &provider.client_id)
+        .append_pair("redirect_uri", &callback_url(&state))
+        .append_pair("scope", &provider.scopes.join(" "))
+        .append_pair("state", &oidc_state)
+        .append_pair("nonce", &nonce)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+    Ok(redirect(url.as_str()))
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    #[serde(deserialize_with = "deserialize_secret")]
+    access_token: SecretString,
+}
+
+fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SecretString, D::Error> {
+    String::deserialize(deserializer).map(SecretString::new)
+}
+
+async fn bounded_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Option<T> {
+    if !response.status().is_success() {
+        return None;
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_OIDC_RESPONSE as u64)
+    {
+        return None;
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if body.len() + chunk.len() > MAX_OIDC_RESPONSE {
+            body.fill(0);
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let parsed = serde_json::from_slice(&body).ok();
+    body.fill(0);
+    parsed
+}
+
+fn http_client() -> ApiResult<reqwest::Client> {
+    mast_crypto::install_pq_crypto_provider()?;
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| ApiError::internal())
+}
+
+struct OidcIdentityClaims {
+    subject: String,
+    email: Option<String>,
+    email_verified: bool,
+}
+
+async fn fetch_identity(
+    state: &AppState,
+    provider: &OidcProviderConfig,
+    code: &str,
+    verifier: &SecretString,
+) -> Option<OidcIdentityClaims> {
+    let token_url = provider_url(provider, &provider.token_endpoint).ok()?;
+    let userinfo_url = provider_url(provider, &provider.userinfo_endpoint).ok()?;
+    let client = http_client().ok()?;
+    let redirect_uri = callback_url(state);
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("client_id", provider.client_id.as_str()),
+        ("code_verifier", verifier.expose_secret()),
+    ];
+    if let Some(secret) = &provider.client_secret {
+        form.push(("client_secret", secret.expose_secret()));
+    }
+    let response = client
+        .post(token_url)
+        .header("Accept", "application/json")
+        .form(&form)
+        .send()
+        .await
+        .ok()?;
+    let tokens: TokenResponse = bounded_json(response).await?;
+    if tokens.access_token.is_empty() {
+        return None;
+    }
+    let response = client
+        .get(userinfo_url)
+        .bearer_auth(tokens.access_token.expose_secret())
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    let info: Value = bounded_json(response).await?;
+    let subject = info["sub"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 255)?;
+    let email_verified = match &info["email_verified"] {
+        Value::Bool(b) => *b,
+        Value::String(s) => s == "true",
+        _ => false,
+    };
+    Some(OidcIdentityClaims {
+        subject: subject.to_owned(),
+        email: info["email"]
+            .as_str()
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty() && e.len() <= 254),
+        email_verified,
+    })
+}
+
+async fn audit_denied(state: &AppState, provider_id: &str, reason: &str) {
+    let _ = state
+        .store
+        .append_audit_event(NewAuditEvent {
+            id: AuditEventId::new(),
+            occurred_at: now_ms(),
+            event_type: "auth.denied".into(),
+            actor_kind: ActorKind::User,
+            actor_id: None,
+            owner_user_id: None,
+            vault_id: None,
+            service_id: None,
+            credential_id: None,
+            capability: None,
+            decision: AuditDecision::Deny,
+            reason: reason.into(),
+            sanitized_meta_json: json!({ "method": "oidc", "provider": provider_id }).to_string(),
+        })
+        .await;
+}
+
+/// `GET /api/v1/auth/oidc/callback?code=...&state=...`.
+pub async fn callback(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    match complete(&state, &query).await {
+        Ok(response) => response,
+        Err(reason) => redirect(&format!("/login?oidc={reason}")),
+    }
+}
+
+async fn complete(
+    state: &AppState,
+    query: &HashMap<String, String>,
+) -> Result<Response, &'static str> {
+    let pending = query
+        .get("state")
+        .and_then(|s| state.take_oidc_state(s))
+        .ok_or("error")?;
+    let provider = state
+        .oidc_providers
+        .iter()
+        .find(|p| p.id == pending.provider_id)
+        .ok_or("error")?;
+    if query.contains_key("error") {
+        audit_denied(state, &provider.id, "identity provider refused the login").await;
+        return Err("error");
+    }
+    let code = query
+        .get("code")
+        .filter(|c| !c.is_empty() && c.len() <= 4096)
+        .ok_or("error")?;
+    let Some(claims) = fetch_identity(state, provider, code, &pending.code_verifier).await else {
+        tracing::warn!(provider = %provider.id, "OIDC code exchange or userinfo failed");
+        audit_denied(state, &provider.id, "OIDC code exchange failed").await;
+        return Err("error");
+    };
+    let user = match resolve_user(state, provider, &claims).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            audit_denied(state, &provider.id, "OIDC identity is not linked to a User").await;
+            return Err("unlinked");
+        }
+        Err(_) => return Err("error"),
+    };
+    let (_, cookie) = create_session(state, &user).await.map_err(|_| "error")?;
+    audit_user(
+        &*state.store,
+        &user.id,
+        "auth.oidc_login",
+        AuditDecision::Info,
+        "OIDC SSO login",
+        None,
+        None,
+        json!({ "method": "oidc", "provider": provider.id }),
+    )
+    .await
+    .map_err(|_| "error")?;
+    let mut response = redirect("/vaults");
+    response
+        .headers_mut()
+        .insert(http::header::SET_COOKIE, cookie);
+    Ok(response)
+}
+
+async fn resolve_user(
+    state: &AppState,
+    provider: &OidcProviderConfig,
+    claims: &OidcIdentityClaims,
+) -> MastResult<Option<User>> {
+    if let Some(identity) = state
+        .store
+        .get_oidc_identity(&provider.issuer, &claims.subject)
+        .await?
+    {
+        return Ok(state
+            .store
+            .get_user_by_id(&identity.user_id)
+            .await?
+            .filter(|u| u.disabled_at.is_none()));
+    }
+    let Some(email) = claims.email.as_deref().filter(|_| claims.email_verified) else {
+        return Ok(None);
+    };
+    let Some(user) = state.store.list_users().await?.into_iter().find(|u| {
+        u.disabled_at.is_none()
+            && u.email
+                .as_deref()
+                .is_some_and(|known| known.eq_ignore_ascii_case(email))
+    }) else {
+        return Ok(None);
+    };
+    state
+        .store
+        .upsert_oidc_identity(&OidcIdentity {
+            id: OidcIdentityId::new(),
+            user_id: user.id.clone(),
+            provider_id: provider.issuer.clone(),
+            subject: claims.subject.clone(),
+            email: Some(email.to_owned()),
+            created_at: now_ms(),
+        })
+        .await?;
+    Ok(Some(user))
+}

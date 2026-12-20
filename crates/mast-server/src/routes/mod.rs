@@ -1,14 +1,21 @@
 //! HTTP route handlers for the management API, OAuth callback, and MCP gateway.
 
+pub mod agent_auth;
 pub mod agents;
 pub mod approvals;
 pub mod audit;
 pub mod auth;
+pub mod bundles;
 pub mod grants;
 pub mod mcp;
 pub mod notifications;
+pub mod oauth_as;
+pub mod oidc;
 pub mod passkeys;
+pub mod proxy;
 pub mod services;
+pub mod ssh;
+pub mod users;
 pub mod vaults;
 
 use axum::extract::{FromRequest, Request};

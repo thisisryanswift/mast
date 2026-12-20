@@ -6,14 +6,18 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use mast_broker::{GenericSecretBroker, HttpBroker, MitmCa, SshCaBroker};
 use mast_core::*;
 use mast_crypto::{Key256, VaultKeyRing};
 use mast_jit::{
     HttpNotificationDispatcher, JitConfig, JitCoordinator, JitOutcome, JitRequestInput,
     NotificationDispatcher,
 };
-use mast_mcp::{JitApprovalHook, JitCallContext, JitResolution, McpGateway, OAuthManager};
-use mast_store::{OAuthFlowRepo, SqliteStore, UserRepo, VaultRepo};
+use mast_mcp::{
+    BundleGateway, JitApprovalHook, JitCallContext, JitResolution, McpGateway, OAuthManager,
+};
+use mast_store::{InboundOAuthRepo, OAuthFlowRepo, SqliteStore, UserRepo, VaultRepo};
+use serde::{Deserialize, Deserializer};
 use url::Url;
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration};
 use webauthn_rs::{Webauthn, WebauthnBuilder};
@@ -26,9 +30,59 @@ pub const DEFAULT_STEP_UP_WINDOW_MS: i64 = 300_000;
 pub const DEFAULT_JIT_STEP_UP_WINDOW_MS: i64 = 60_000;
 pub const DEFAULT_SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
+/// Pending OIDC login (`state` → nonce + PKCE verifier) lifetime.
+pub const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug)]
+/// An optional external OIDC identity provider for human SSO (architecture §9).
+///
+/// Loaded from `--oidc-config` JSON. `client_secret` is zeroized on drop and never
+/// printed by `Debug`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct OidcProviderConfig {
+    pub id: String,
+    pub display_name: String,
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub userinfo_endpoint: String,
+    pub client_id: String,
+    #[serde(default, deserialize_with = "deserialize_optional_secret")]
+    pub client_secret: Option<SecretString>,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: Vec<String>,
+    /// Permit plain-HTTP loopback endpoints (local testing only). HTTPS otherwise.
+    #[serde(default)]
+    pub allow_loopback_http: bool,
+}
+
+fn default_oidc_scopes() -> Vec<String> {
+    vec!["openid".into(), "profile".into(), "email".into()]
+}
+
+fn deserialize_optional_secret<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SecretString>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|value| !value.is_empty())
+        .map(SecretString::new))
+}
+
+impl OidcProviderConfig {
+    pub fn default_scopes() -> Vec<String> {
+        default_oidc_scopes()
+    }
+}
+
+/// A pending OIDC authorization request, keyed by its random `state`.
+pub struct PendingOidcState {
+    pub provider_id: String,
+    pub nonce: String,
+    pub code_verifier: SecretString,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone)]
 pub struct ServerConfig {
     /// Externally visible origin, e.g. `https://mast.example.com` or `http://127.0.0.1:8443`.
     pub public_base_url: String,
@@ -37,6 +91,24 @@ pub struct ServerConfig {
     pub step_up_window_ms: i64,
     pub jit_step_up_window_ms: i64,
     pub session_ttl_ms: i64,
+    /// Root CA of the optional HTTPS CONNECT MITM listener (`--proxy-bind`).
+    pub mitm_ca: Option<Arc<MitmCa>>,
+    /// Optional OIDC SSO providers (`--oidc-config`).
+    pub oidc_providers: Vec<OidcProviderConfig>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("public_base_url", &self.public_base_url)
+            .field("jit_hold", &self.jit_hold)
+            .field("step_up_window_ms", &self.step_up_window_ms)
+            .field("jit_step_up_window_ms", &self.jit_step_up_window_ms)
+            .field("session_ttl_ms", &self.session_ttl_ms)
+            .field("mitm_ca", &self.mitm_ca.is_some())
+            .field("oidc_providers", &self.oidc_providers)
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -47,6 +119,8 @@ impl ServerConfig {
             step_up_window_ms: DEFAULT_STEP_UP_WINDOW_MS,
             jit_step_up_window_ms: DEFAULT_JIT_STEP_UP_WINDOW_MS,
             session_ttl_ms: DEFAULT_SESSION_TTL_MS,
+            mitm_ca: None,
+            oidc_providers: Vec::new(),
         }
     }
 }
@@ -212,6 +286,13 @@ pub struct AppInner {
     pub oauth: Arc<OAuthManager<SqliteStore>>,
     pub jit: Arc<JitCoordinator<SqliteStore>>,
     pub gateway: Arc<McpGateway<SqliteStore>>,
+    pub http_broker: Arc<HttpBroker<SqliteStore>>,
+    pub ssh_broker: Arc<SshCaBroker<SqliteStore>>,
+    pub secret_broker: Arc<GenericSecretBroker<SqliteStore>>,
+    pub bundle_gateway: Arc<BundleGateway<SqliteStore>>,
+    pub mitm_ca: Option<Arc<MitmCa>>,
+    pub oidc_providers: Vec<OidcProviderConfig>,
+    pub oidc_states: RwLock<HashMap<String, PendingOidcState>>,
     pub dispatcher: Arc<dyn NotificationDispatcher>,
     pub webauthn: Arc<Webauthn>,
     pub challenges: RwLock<HashMap<String, PendingWebAuthnChallenge>>,
@@ -271,6 +352,10 @@ impl AppState {
             oauth.clone(),
             Arc::new(JitCoordinatorHook::new(jit.clone())),
         ));
+        let http_broker = Arc::new(HttpBroker::new(store.clone(), keyring.clone()));
+        let ssh_broker = Arc::new(SshCaBroker::new(store.clone(), keyring.clone()));
+        let secret_broker = Arc::new(GenericSecretBroker::new(store.clone(), keyring.clone()));
+        let bundle_gateway = Arc::new(BundleGateway::new(gateway.clone(), store.clone()));
         Ok(Self(Arc::new(AppInner {
             store,
             keyring,
@@ -278,6 +363,13 @@ impl AppState {
             oauth,
             jit,
             gateway,
+            http_broker,
+            ssh_broker,
+            secret_broker,
+            bundle_gateway,
+            mitm_ca: config.mitm_ca,
+            oidc_providers: config.oidc_providers,
+            oidc_states: RwLock::default(),
             dispatcher,
             webauthn: Arc::new(webauthn),
             challenges: RwLock::default(),
@@ -340,9 +432,55 @@ impl AppState {
         if let Err(error) = self.store.purge_expired_oauth_flows(now).await {
             tracing::warn!(%error, "oauth flow sweep failed");
         }
+        if let Err(error) = self.store.purge_expired_inbound_oauth_codes(now).await {
+            tracing::warn!(%error, "inbound oauth code sweep failed");
+        }
         let instant = Instant::now();
         self.challenges_write()
             .retain(|_, challenge| challenge.expires_at > instant);
+        self.oidc_states_write()
+            .retain(|_, pending| pending.expires_at > instant);
+    }
+
+    /// Stores a pending OIDC login under a fresh random `state` and returns it.
+    pub fn insert_oidc_state(
+        &self,
+        provider_id: &str,
+        nonce: String,
+        code_verifier: SecretString,
+    ) -> String {
+        let (id, _) = mast_crypto::generate_session_token();
+        let id = id.expose_secret().to_owned();
+        let now = Instant::now();
+        let mut states = self.oidc_states_write();
+        states.retain(|_, pending| pending.expires_at > now);
+        states.insert(
+            id.clone(),
+            PendingOidcState {
+                provider_id: provider_id.to_owned(),
+                nonce,
+                code_verifier,
+                expires_at: now + OIDC_STATE_TTL,
+            },
+        );
+        id
+    }
+
+    /// Single-use: removes the pending OIDC state even if it already expired.
+    pub fn take_oidc_state(&self, state: &str) -> Option<PendingOidcState> {
+        self.oidc_states_write()
+            .remove(state)
+            .filter(|pending| pending.expires_at > Instant::now())
+    }
+
+    fn oidc_states_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<String, PendingOidcState>> {
+        self.oidc_states.write().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            guard
+        })
     }
 
     pub fn insert_challenge(&self, kind: ChallengeKind) -> String {

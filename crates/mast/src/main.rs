@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use mast_broker::{MitmCa, MitmProxyServer};
+use mast_server::state::OidcProviderConfig;
 use mast_server::{AppState, ServerConfig};
 use mast_store::SqliteStore;
 
@@ -56,6 +58,13 @@ enum Command {
         /// Seconds an `ask` tool call is held open waiting for an inline approval.
         #[arg(long, default_value_t = 20)]
         jit_hold_secs: u64,
+        /// Optional explicit HTTPS CONNECT (MITM) proxy listener for `http_upstream`
+        /// Services. Its in-memory Root CA is served at `GET /api/v1/ca/cert`.
+        #[arg(long, env = "MAST_PROXY_BIND")]
+        proxy_bind: Option<SocketAddr>,
+        /// Optional JSON file with an array of OIDC SSO provider configs.
+        #[arg(long, env = "MAST_OIDC_CONFIG")]
+        oidc_config: Option<PathBuf>,
     },
     /// Bootstrap the admin User, default `personal` Vault, host key, and a PQ Recovery Kit.
     Init {
@@ -175,20 +184,87 @@ pub(crate) async fn open_store(db: &std::path::Path) -> Result<SqliteStore, Stri
         .map_err(|e| format!("could not open database {}: {e}", db.display()))
 }
 
-async fn serve(
+struct ServeArgs {
     bind: SocketAddr,
     storage: StorageArgs,
     public_url: Option<String>,
     jit_hold_secs: u64,
-) -> Result<(), String> {
+    proxy_bind: Option<SocketAddr>,
+    oidc_config: Option<PathBuf>,
+}
+
+fn load_oidc_config(path: &std::path::Path) -> Result<Vec<OidcProviderConfig>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read OIDC config {}: {e}", path.display()))?;
+    let providers: Vec<OidcProviderConfig> = serde_json::from_str(&raw).map_err(|e| {
+        // serde errors name fields and positions, never the (secret) values.
+        format!(
+            "invalid OIDC config {} at line {} column {}",
+            path.display(),
+            e.line(),
+            e.column()
+        )
+    })?;
+    let mut ids = std::collections::HashSet::new();
+    for provider in &providers {
+        if provider.id.is_empty() || !ids.insert(provider.id.clone()) {
+            return Err("OIDC provider ids must be non-empty and unique".into());
+        }
+    }
+    Ok(providers)
+}
+
+async fn serve(args: ServeArgs) -> Result<(), String> {
+    let ServeArgs {
+        bind,
+        storage,
+        public_url,
+        jit_hold_secs,
+        proxy_bind,
+        oidc_config,
+    } = args;
     mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
     let store = Arc::new(open_store(&storage.db).await?);
     let host_key =
         mast_crypto::load_or_create_host_key(&storage.host_key).map_err(|e| e.to_string())?;
     let mut config = ServerConfig::new(public_url.unwrap_or_else(|| format!("http://{bind}")));
     config.jit_hold = Duration::from_secs(jit_hold_secs);
+    if let Some(path) = &oidc_config {
+        config.oidc_providers = load_oidc_config(path)?;
+    }
+    let proxy_listener = match proxy_bind {
+        Some(addr) => {
+            let ca = Arc::new(MitmCa::generate().map_err(|e| e.to_string())?);
+            config.mitm_ca = Some(ca);
+            Some(
+                tokio::net::TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| format!("could not bind proxy {addr}: {e}"))?,
+            )
+        }
+        None => None,
+    };
     let public = config.public_base_url.clone();
+    let oidc_count = config.oidc_providers.len();
     let state = AppState::new(store, host_key, config).map_err(|e| e.to_string())?;
+    if let (Some(listener), Some(ca)) = (proxy_listener, state.mitm_ca.clone()) {
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("proxy listener: {e}"))?;
+        let server = Arc::new(MitmProxyServer::new(state.http_broker.clone(), ca));
+        tokio::spawn(async move {
+            if let Err(error) = server.serve(listener).await {
+                tracing::error!(%error, "MITM CONNECT proxy stopped");
+            }
+        });
+        tracing::info!(%addr, "MITM CONNECT proxy listening");
+        println!(
+            "MITM CONNECT proxy listening on http://{addr} (Root CA: {public}/api/v1/ca/cert)"
+        );
+    }
+    if oidc_count > 0 {
+        tracing::info!(providers = oidc_count, "OIDC SSO enabled");
+    }
     let unlocked = state
         .bootstrap_auto_unlock_vaults()
         .await
@@ -259,7 +335,19 @@ async fn main() -> ExitCode {
             storage,
             public_url,
             jit_hold_secs,
-        } => serve(bind, storage, public_url, jit_hold_secs).await,
+            proxy_bind,
+            oidc_config,
+        } => {
+            serve(ServeArgs {
+                bind,
+                storage,
+                public_url,
+                jit_hold_secs,
+                proxy_bind,
+                oidc_config,
+            })
+            .await
+        }
         Command::Init {
             username,
             display_name,
