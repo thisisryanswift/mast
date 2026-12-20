@@ -5,6 +5,7 @@ import { StepUpProvider } from "@/app/StepUp";
 import { Alert } from "@/components/ui/alert";
 import { SetupPage } from "@/routes/Setup";
 import { LoginPage } from "@/routes/Login";
+import { RegisterPage } from "@/routes/Register";
 import { AppShell } from "@/routes/AppShell";
 import { VaultsPage } from "@/routes/vaults/VaultsPage";
 import { ServicesPage } from "@/routes/services/ServicesPage";
@@ -12,6 +13,8 @@ import { AgentsPage } from "@/routes/agents/AgentsPage";
 import { ApprovalsPage } from "@/routes/approvals/ApprovalsPage";
 import { ApprovePage } from "@/routes/approvals/ApprovePage";
 import { AuditPage } from "@/routes/audit/AuditPage";
+import { BundlesPage } from "@/routes/bundles/BundlesPage";
+import { UsersPage } from "@/routes/users/UsersPage";
 
 /** Fail-closed route guard: uninitialized → /setup, unauthenticated → /login. */
 function RequireAuth() {
@@ -46,6 +49,7 @@ export function AppRoutes() {
     <Routes>
       <Route path="/setup" element={<SetupPage />} />
       <Route path="/login" element={<LoginPage />} />
+      <Route path="/register" element={<RegisterPage />} />
       <Route element={<RequireAuth />}>
         <Route element={<AppShell />}>
           <Route index element={<Navigate to="/vaults" replace />} />
@@ -55,6 +59,8 @@ export function AppRoutes() {
           <Route path="/approvals" element={<ApprovalsPage />} />
           <Route path="/approve/:id" element={<ApprovePage />} />
           <Route path="/audit" element={<AuditPage />} />
+          <Route path="/bundles" element={<BundlesPage />} />
+          <Route path="/users" element={<UsersPage />} />
         </Route>
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

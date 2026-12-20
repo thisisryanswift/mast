@@ -1,70 +1,166 @@
 import { useState, type FormEvent } from "react";
+import { Globe, KeyRound, Plug, Terminal } from "lucide-react";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
-import { Input, Field } from "@/components/ui/input";
+import { Input, Field, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
 import { errorMessage } from "@/lib/api";
 import { slugify } from "@/lib/format";
-import type { AuditRedactionMode, CreateServiceRequest, McpTransport, ServiceDto, VaultDto } from "@/lib/types";
+import { cn } from "@/lib/cn";
+import type {
+  AuditRedactionMode,
+  CreateServiceRequest,
+  McpTransport,
+  ProxyConfigInput,
+  ServiceDto,
+  ServiceKind,
+  VaultDto,
+} from "@/lib/types";
+import { SshCaKeyPanel } from "./SshCaKey";
 
-type AuthChoice = "oauth_dcr" | "oauth_static" | "static_bearer" | "static_header";
+type McpAuthChoice = "oauth_dcr" | "oauth_static" | "static_bearer" | "static_header";
+export type HttpAuthChoice = "static_bearer" | "static_header" | "http_basic";
 
-const AUTH_CHOICES: { value: AuthChoice; label: string }[] = [
+const MCP_AUTH_CHOICES: { value: McpAuthChoice; label: string }[] = [
   { value: "oauth_dcr", label: "OAuth 2.1 — Dynamic Client Registration (recommended)" },
   { value: "oauth_static", label: "OAuth 2.1 — pre-registered static client" },
   { value: "static_bearer", label: "Static Bearer token" },
   { value: "static_header", label: "Static header API key" },
 ];
 
-const blank = {
+export const SERVICE_KINDS: { value: ServiceKind; label: string; hint: string; icon: typeof Plug }[] = [
+  { value: "mcp_remote", label: "Remote MCP server", hint: "/mcp/<vault>/<service>", icon: Plug },
+  { value: "http_upstream", label: "HTTP API (proxy)", hint: "/proxy/<vault>/<service>/…", icon: Globe },
+  { value: "ssh_target", label: "SSH target (CA)", hint: "Short-lived OpenSSH certs", icon: Terminal },
+  { value: "generic_secret", label: "Login / password", hint: "1Password-style item", icon: KeyRound },
+];
+
+export const blankServiceForm = {
+  service_kind: "mcp_remote" as ServiceKind,
   display_name: "",
   slug: "",
   upstream_url: "",
   mcp_transport: "auto" as McpTransport,
   audit_redaction_mode: "truncated_scrubbed" as AuditRedactionMode,
-  auth: "oauth_dcr" as AuthChoice,
+  // mcp_remote
+  auth: "oauth_dcr" as McpAuthChoice,
   client_id: "",
   client_secret: "",
   scopes: "",
   authorize_url: "",
   token_url: "",
+  // static secrets (mcp_remote + http_upstream)
   header_name: "X-API-Key",
   secret: "",
+  // http_upstream
+  http_auth: "static_bearer" as HttpAuthChoice,
+  header_prefix: "",
+  cookie_name: "",
+  placeholder: "",
+  allowed_cidrs: "",
+  basic_username: "",
+  // generic_secret
+  login_username: "",
+  login_password: "",
+  login_url: "",
+  notes: "",
+  allow_break_glass_checkout: false,
 };
+export type ServiceForm = typeof blankServiceForm;
 
-export function buildCreateServiceRequest(f: typeof blank): CreateServiceRequest {
-  const base = {
+const list = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+const opt = <K extends string>(k: K, v: string) => (v.trim() ? ({ [k]: v.trim() } as Record<K, string>) : {});
+
+function proxyConfig(f: ServiceForm): ProxyConfigInput | undefined {
+  const cidrs = list(f.allowed_cidrs);
+  const cfg: ProxyConfigInput = {
+    ...opt("header_prefix", f.header_prefix),
+    ...opt("cookie_name", f.cookie_name),
+    ...opt("placeholder", f.placeholder),
+    ...(cidrs.length ? { allowed_cidrs: cidrs } : {}),
+  };
+  return Object.keys(cfg).length ? cfg : undefined;
+}
+
+/** Map the Add Service form to the contract body for each `service_kind`. */
+export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest {
+  const common = {
     slug: f.slug,
     display_name: f.display_name.trim(),
-    service_kind: "mcp_remote" as const,
-    upstream_url: f.upstream_url.trim(),
-    mcp_transport: f.mcp_transport,
     audit_redaction_mode: f.audit_redaction_mode,
   };
-  switch (f.auth) {
-    case "oauth_dcr":
-      return { ...base, auth_mode: "oauth21" };
-    case "oauth_static": {
-      const scopes = f.scopes.split(/[\s,]+/).filter(Boolean);
+  switch (f.service_kind) {
+    case "mcp_remote": {
+      const base = { ...common, service_kind: "mcp_remote" as const, upstream_url: f.upstream_url.trim(), mcp_transport: f.mcp_transport };
+      switch (f.auth) {
+        case "oauth_dcr":
+          return { ...base, auth_mode: "oauth21" };
+        case "oauth_static": {
+          const scopes = list(f.scopes);
+          return {
+            ...base,
+            auth_mode: "oauth21",
+            oauth_client: {
+              client_id: f.client_id.trim(),
+              ...(f.client_secret ? { client_secret: f.client_secret } : {}),
+              ...(scopes.length ? { scopes } : {}),
+              ...opt("authorize_url", f.authorize_url),
+              ...opt("token_url", f.token_url),
+            },
+          };
+        }
+        case "static_bearer":
+          return { ...base, auth_mode: "static_bearer", static_secret: { value: f.secret } };
+        case "static_header":
+          return { ...base, auth_mode: "static_header", static_secret: { header_name: f.header_name.trim(), value: f.secret } };
+      }
+      break;
+    }
+    case "http_upstream": {
+      const cfg = proxyConfig(f);
+      const base = {
+        ...common,
+        service_kind: "http_upstream" as const,
+        upstream_url: f.upstream_url.trim(),
+        auth_mode: f.http_auth,
+        ...(cfg ? { proxy_config: cfg } : {}),
+      };
+      switch (f.http_auth) {
+        case "static_bearer":
+          return { ...base, static_secret: { value: f.secret } };
+        case "static_header":
+          return { ...base, static_secret: { header_name: f.header_name.trim(), value: f.secret } };
+        case "http_basic":
+          return { ...base, generic_login: { username: f.basic_username.trim(), password: f.secret } };
+      }
+      break;
+    }
+    case "ssh_target":
       return {
-        ...base,
-        auth_mode: "oauth21",
-        oauth_client: {
-          client_id: f.client_id.trim(),
-          ...(f.client_secret ? { client_secret: f.client_secret } : {}),
-          ...(scopes.length ? { scopes } : {}),
-          ...(f.authorize_url.trim() ? { authorize_url: f.authorize_url.trim() } : {}),
-          ...(f.token_url.trim() ? { token_url: f.token_url.trim() } : {}),
+        ...common,
+        service_kind: "ssh_target",
+        auth_mode: "ssh_ca",
+        ...opt("upstream_url", f.upstream_url),
+        generate_ssh_ca: true,
+      };
+    case "generic_secret":
+      return {
+        ...common,
+        service_kind: "generic_secret",
+        auth_mode: "http_basic",
+        ...opt("upstream_url", f.login_url),
+        generic_login: {
+          username: f.login_username,
+          password: f.login_password,
+          ...opt("url", f.login_url),
+          ...opt("notes", f.notes),
+          allow_break_glass_checkout: f.allow_break_glass_checkout,
         },
       };
-    }
-    case "static_bearer":
-      return { ...base, auth_mode: "static_bearer", static_secret: { value: f.secret } };
-    case "static_header":
-      return { ...base, auth_mode: "static_header", static_secret: { header_name: f.header_name.trim(), value: f.secret } };
   }
+  throw new Error(`unsupported service kind ${f.service_kind as string}`);
 }
 
 export function AddServiceDialog({
@@ -79,16 +175,18 @@ export function AddServiceDialog({
   onCreated: (s: ServiceDto) => void;
 }) {
   const api = useApi();
-  const [f, setF] = useState(blank);
+  const [f, setF] = useState(blankServiceForm);
   const [slugTouched, setSlugTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const set = <K extends keyof typeof blank>(k: K, v: (typeof blank)[K]) => setF((s) => ({ ...s, [k]: v }));
+  const [createdSsh, setCreatedSsh] = useState<{ service: ServiceDto; key?: string } | null>(null);
+  const set = <K extends keyof ServiceForm>(k: K, v: ServiceForm[K]) => setF((s) => ({ ...s, [k]: v }));
 
   const close = () => {
-    setF(blank); // drops any typed secret
+    setF(blankServiceForm); // drops any typed secret
     setSlugTouched(false);
     setError(null);
+    setCreatedSsh(null);
     onClose();
   };
 
@@ -99,7 +197,12 @@ export function AddServiceDialog({
     try {
       const r = await api.createService(vault.id, buildCreateServiceRequest(f));
       onCreated(r.service);
-      close();
+      if (r.service.service_kind === "ssh_target") {
+        setF(blankServiceForm);
+        setCreatedSsh({ service: r.service, key: r.ssh_ca_public_key });
+      } else {
+        close();
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -107,74 +210,207 @@ export function AddServiceDialog({
     }
   };
 
+  if (createdSsh) {
+    return (
+      <Dialog
+        open={open}
+        onClose={close}
+        size="lg"
+        title={`SSH CA ready for ${createdSsh.service.display_name}`}
+        description="MAST generated an Ed25519 OpenSSH Certificate Authority. Trust it on your hosts."
+        footer={<Button variant="primary" onClick={close}>Done</Button>}
+      >
+        <SshCaKeyPanel serviceId={createdSsh.service.id} initialKey={createdSsh.key} />
+      </Dialog>
+    );
+  }
+
+  const kind = f.service_kind;
+  const isHttp = kind === "http_upstream";
+  const httpAuth = f.http_auth;
+
   return (
-    <Dialog open={open} onClose={close} size="lg" title="Add Service" description={`Register a remote MCP server inside ${vault.display_name}.`}>
+    <Dialog open={open} onClose={close} size="lg" title="Add Service" description={`Register a Service inside ${vault.display_name}.`}>
       <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
         {error && <Alert tone="danger" className="sm:col-span-2">{error}</Alert>}
+
+        <fieldset className="sm:col-span-2">
+          <legend className="mb-1.5 text-xs font-medium text-muted">Service kind</legend>
+          <div role="radiogroup" aria-label="Service kind" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {SERVICE_KINDS.map(({ value, label, hint, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                role="radio"
+                aria-checked={kind === value}
+                onClick={() => set("service_kind", value)}
+                className={cn(
+                  "flex flex-col items-start gap-1 rounded-lg border p-2.5 text-left text-sm transition-colors",
+                  kind === value ? "border-accent bg-accent/10 text-fg" : "border-border text-muted hover:border-border-strong",
+                )}
+              >
+                <Icon className="h-4 w-4" aria-hidden />
+                <span className="font-medium">{label}</span>
+                <span className="font-mono text-[10px] opacity-80">{hint}</span>
+              </button>
+            ))}
+          </div>
+        </fieldset>
+
         <Field label="Display name">
           {(id) => (
             <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value, slug: slugTouched ? s.slug : slugify(e.target.value) }))} />
           )}
         </Field>
-        <Field label="Slug" hint={`/mcp/${vault.slug}/${f.slug || "<service>"}`}>
+        <Field label="Slug" hint={kind === "mcp_remote" ? `/mcp/${vault.slug}/${f.slug || "<service>"}` : isHttp ? `/proxy/${vault.slug}/${f.slug || "<service>"}/…` : undefined}>
           {(id) => (
             <Input id={id} className="font-mono" required pattern="[a-z0-9][a-z0-9-]{0,62}" value={f.slug} onChange={(e) => { setSlugTouched(true); set("slug", e.target.value); }} />
           )}
         </Field>
-        <Field label="Upstream MCP URL" className="sm:col-span-2">
-          {(id) => <Input id={id} type="url" required placeholder="https://mcp.example.com/mcp" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
-        </Field>
-        <Field label="Transport">
-          {(id) => (
-            <Select id={id} value={f.mcp_transport} onChange={(e) => set("mcp_transport", e.target.value as McpTransport)}>
-              <option value="auto">Auto-detect</option>
-              <option value="streamable_http">Streamable HTTP</option>
-              <option value="legacy_sse">Legacy SSE</option>
-            </Select>
-          )}
-        </Field>
-        <Field label="Audit redaction">
-          {(id) => (
-            <Select id={id} value={f.audit_redaction_mode} onChange={(e) => set("audit_redaction_mode", e.target.value as AuditRedactionMode)}>
-              <option value="truncated_scrubbed">Truncated + scrubbed values</option>
-              <option value="keys_only">Argument keys only</option>
-            </Select>
-          )}
-        </Field>
-        <Field label="Authentication" className="sm:col-span-2">
-          {(id) => (
-            <Select id={id} value={f.auth} onChange={(e) => set("auth", e.target.value as AuthChoice)}>
-              {AUTH_CHOICES.map((c) => (
-                <option key={c.value} value={c.value}>{c.label}</option>
-              ))}
-            </Select>
-          )}
-        </Field>
 
-        {f.auth === "oauth_dcr" && (
-          <Alert tone="info" className="sm:col-span-2">
-            MAST discovers the authorization server (RFC 9728 / 8414) and registers itself via DCR. Click <b>Connect OAuth 2.1</b> after saving.
-          </Alert>
-        )}
-        {f.auth === "oauth_static" && (
+        {kind === "mcp_remote" && (
           <>
-            <Field label="Client ID">{(id) => <Input id={id} required value={f.client_id} onChange={(e) => set("client_id", e.target.value)} />}</Field>
-            <Field label="Client secret (optional)">
-              {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => set("client_secret", e.target.value)} />}
+            <Field label="Upstream MCP URL" className="sm:col-span-2">
+              {(id) => <Input id={id} type="url" required placeholder="https://mcp.example.com/mcp" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
             </Field>
-            <Field label="Scopes" hint="Space or comma separated">{(id) => <Input id={id} value={f.scopes} onChange={(e) => set("scopes", e.target.value)} />}</Field>
-            <div />
-            <Field label="Authorize URL (optional)">{(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => set("authorize_url", e.target.value)} />}</Field>
-            <Field label="Token URL (optional)">{(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => set("token_url", e.target.value)} />}</Field>
+            <Field label="Transport">
+              {(id) => (
+                <Select id={id} value={f.mcp_transport} onChange={(e) => set("mcp_transport", e.target.value as McpTransport)}>
+                  <option value="auto">Auto-detect</option>
+                  <option value="streamable_http">Streamable HTTP</option>
+                  <option value="legacy_sse">Legacy SSE</option>
+                </Select>
+              )}
+            </Field>
           </>
         )}
-        {f.auth === "static_header" && (
-          <Field label="Header name">{(id) => <Input id={id} required className="font-mono" value={f.header_name} onChange={(e) => set("header_name", e.target.value)} />}</Field>
-        )}
-        {(f.auth === "static_bearer" || f.auth === "static_header") && (
-          <Field label={f.auth === "static_bearer" ? "Bearer token" : "Header value"} hint="Encrypted at rest; never shown again.">
-            {(id) => <Input id={id} type="password" autoComplete="off" required value={f.secret} onChange={(e) => set("secret", e.target.value)} />}
+        {isHttp && (
+          <Field label="Upstream base URL" className="sm:col-span-2">
+            {(id) => <Input id={id} type="url" required placeholder="https://api.example.com" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
           </Field>
+        )}
+        {kind === "ssh_target" && (
+          <Field label="Target host (optional)" hint="Informational, e.g. ssh://deploy.example.com:22" className="sm:col-span-2">
+            {(id) => <Input id={id} placeholder="ssh://host.example.com:22" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
+          </Field>
+        )}
+
+        {kind !== "generic_secret" && (
+          <Field label="Audit redaction" className={kind === "mcp_remote" ? undefined : "sm:col-span-2"}>
+            {(id) => (
+              <Select id={id} value={f.audit_redaction_mode} onChange={(e) => set("audit_redaction_mode", e.target.value as AuditRedactionMode)}>
+                <option value="truncated_scrubbed">Truncated + scrubbed values</option>
+                <option value="keys_only">Argument keys only</option>
+              </Select>
+            )}
+          </Field>
+        )}
+
+        {kind === "mcp_remote" && (
+          <>
+            <Field label="Authentication" className="sm:col-span-2">
+              {(id) => (
+                <Select id={id} value={f.auth} onChange={(e) => set("auth", e.target.value as McpAuthChoice)}>
+                  {MCP_AUTH_CHOICES.map((c) => (
+                    <option key={c.value} value={c.value}>{c.label}</option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+            {f.auth === "oauth_dcr" && (
+              <Alert tone="info" className="sm:col-span-2">
+                MAST discovers the authorization server (RFC 9728 / 8414) and registers itself via DCR. Click <b>Connect OAuth 2.1</b> after saving.
+              </Alert>
+            )}
+            {f.auth === "oauth_static" && (
+              <>
+                <Field label="Client ID">{(id) => <Input id={id} required value={f.client_id} onChange={(e) => set("client_id", e.target.value)} />}</Field>
+                <Field label="Client secret (optional)">
+                  {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => set("client_secret", e.target.value)} />}
+                </Field>
+                <Field label="Scopes" hint="Space or comma separated">{(id) => <Input id={id} value={f.scopes} onChange={(e) => set("scopes", e.target.value)} />}</Field>
+                <div />
+                <Field label="Authorize URL (optional)">{(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => set("authorize_url", e.target.value)} />}</Field>
+                <Field label="Token URL (optional)">{(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => set("token_url", e.target.value)} />}</Field>
+              </>
+            )}
+            {f.auth === "static_header" && (
+              <Field label="Header name">{(id) => <Input id={id} required className="font-mono" value={f.header_name} onChange={(e) => set("header_name", e.target.value)} />}</Field>
+            )}
+            {(f.auth === "static_bearer" || f.auth === "static_header") && (
+              <Field label={f.auth === "static_bearer" ? "Bearer token" : "Header value"} hint="Encrypted at rest; never shown again.">
+                {(id) => <Input id={id} type="password" autoComplete="off" required value={f.secret} onChange={(e) => set("secret", e.target.value)} />}
+              </Field>
+            )}
+          </>
+        )}
+
+        {isHttp && (
+          <>
+            <Field label="Credential injection" className="sm:col-span-2">
+              {(id) => (
+                <Select id={id} value={httpAuth} onChange={(e) => set("http_auth", e.target.value as HttpAuthChoice)}>
+                  <option value="static_bearer">Authorization: Bearer &lt;secret&gt;</option>
+                  <option value="static_header">Custom header / cookie / placeholder</option>
+                  <option value="http_basic">HTTP Basic (username + password)</option>
+                </Select>
+              )}
+            </Field>
+            {httpAuth === "static_header" && (
+              <Field label="Header name">{(id) => <Input id={id} required className="font-mono" value={f.header_name} onChange={(e) => set("header_name", e.target.value)} />}</Field>
+            )}
+            {httpAuth === "http_basic" && (
+              <Field label="Basic username">{(id) => <Input id={id} required autoComplete="off" value={f.basic_username} onChange={(e) => set("basic_username", e.target.value)} />}</Field>
+            )}
+            <Field label={httpAuth === "http_basic" ? "Basic password" : httpAuth === "static_bearer" ? "Bearer token" : "Secret value"} hint="Encrypted at rest; never shown again.">
+              {(id) => <Input id={id} type="password" autoComplete="off" required value={f.secret} onChange={(e) => set("secret", e.target.value)} />}
+            </Field>
+            {httpAuth !== "http_basic" && (
+              <Field label="Value prefix (optional)" hint='e.g. "Token " → "Token <secret>"'>
+                {(id) => <Input id={id} className="font-mono" value={f.header_prefix} onChange={(e) => set("header_prefix", e.target.value)} />}
+              </Field>
+            )}
+            {httpAuth === "static_header" && (
+              <>
+                <Field label="Cookie name (optional)" hint="Inject as a cookie instead of a header">
+                  {(id) => <Input id={id} className="font-mono" value={f.cookie_name} onChange={(e) => set("cookie_name", e.target.value)} />}
+                </Field>
+                <Field label="Placeholder (optional)" hint="Agent sends this literal; MAST substitutes the secret">
+                  {(id) => <Input id={id} className="font-mono" placeholder="{{MAST_SECRET}}" value={f.placeholder} onChange={(e) => set("placeholder", e.target.value)} />}
+                </Field>
+              </>
+            )}
+            <Field
+              label="SSRF egress allowlist (optional)"
+              hint="Private/loopback/metadata IPs are blocked by default. List CIDRs to explicitly allow, e.g. 10.0.5.0/24."
+              className="sm:col-span-2"
+            >
+              {(id) => <Input id={id} className="font-mono" placeholder="10.0.5.0/24, fd00::/64" value={f.allowed_cidrs} onChange={(e) => set("allowed_cidrs", e.target.value)} />}
+            </Field>
+          </>
+        )}
+
+        {kind === "ssh_target" && (
+          <Alert tone="info" className="sm:col-span-2" title="Built-in OpenSSH Certificate Authority">
+            MAST generates an Ed25519 CA key (encrypted in this Vault) and mints 5–15 minute user certificates for
+            granted Agents. You’ll get the <code className="font-mono">TrustedUserCAKeys</code> public key next.
+          </Alert>
+        )}
+
+        {kind === "generic_secret" && (
+          <>
+            <Field label="Username">{(id) => <Input id={id} required autoComplete="off" value={f.login_username} onChange={(e) => set("login_username", e.target.value)} />}</Field>
+            <Field label="Password" hint="Encrypted at rest; never shown again.">
+              {(id) => <Input id={id} type="password" autoComplete="new-password" required value={f.login_password} onChange={(e) => set("login_password", e.target.value)} />}
+            </Field>
+            <Field label="Website URL (optional)" className="sm:col-span-2">
+              {(id) => <Input id={id} type="url" placeholder="https://app.example.com/login" value={f.login_url} onChange={(e) => set("login_url", e.target.value)} />}
+            </Field>
+            <Field label="Notes (optional)" className="sm:col-span-2">
+              {(id) => <Textarea id={id} className="font-sans text-sm" value={f.notes} onChange={(e) => set("notes", e.target.value)} />}
+            </Field>
+            <BreakGlassToggle checked={f.allow_break_glass_checkout} onChange={(v) => set("allow_break_glass_checkout", v)} />
+          </>
         )}
 
         <div className="flex justify-end gap-2 sm:col-span-2">
@@ -183,5 +419,24 @@ export function AddServiceDialog({
         </div>
       </form>
     </Dialog>
+  );
+}
+
+/** Explicit opt-in for raw secret checkout; OFF by default. */
+export function BreakGlassToggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-border p-3 sm:col-span-2">
+      <label className="flex items-start gap-2 text-sm">
+        <input type="checkbox" className="mt-0.5" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        <span>
+          <span className="font-medium">Allow break-glass checkout</span>
+          <span className="block text-xs text-muted">
+            Lets a granted Agent retrieve the raw password via <code className="font-mono">secret:checkout</code>, still subject
+            to policy and a JIT Approval Request. Leave off unless injection can’t work.
+          </span>
+        </span>
+      </label>
+      {checked && <Alert tone="warning">Raw secrets leave MAST when checked out. Prefer header/Basic injection.</Alert>}
+    </div>
   );
 }

@@ -1,0 +1,107 @@
+import { describe, expect, it } from "vitest";
+import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { renderWithApi, service, stubApi, vault } from "@/test/utils";
+import type { CreateServiceRequest } from "@/lib/types";
+import { AddServiceDialog, blankServiceForm, buildCreateServiceRequest } from "./AddService";
+
+const base = { ...blankServiceForm, display_name: "Thing", slug: "thing" };
+
+describe("buildCreateServiceRequest", () => {
+  it("http_upstream: auth mode, header/prefix/cookie/placeholder and SSRF allowlist", () => {
+    expect(
+      buildCreateServiceRequest({
+        ...base,
+        service_kind: "http_upstream",
+        upstream_url: " https://api.example.com ",
+        http_auth: "static_header",
+        header_name: "X-Api-Key",
+        secret: "s3cret",
+        header_prefix: "Token ",
+        cookie_name: "",
+        placeholder: "{{MAST_SECRET}}",
+        allowed_cidrs: "10.0.5.0/24, fd00::/64",
+      }),
+    ).toEqual({
+      slug: "thing",
+      display_name: "Thing",
+      audit_redaction_mode: "truncated_scrubbed",
+      service_kind: "http_upstream",
+      upstream_url: "https://api.example.com",
+      auth_mode: "static_header",
+      static_secret: { header_name: "X-Api-Key", value: "s3cret" },
+      proxy_config: { header_prefix: "Token", placeholder: "{{MAST_SECRET}}", allowed_cidrs: ["10.0.5.0/24", "fd00::/64"] },
+    });
+  });
+
+  it("http_upstream with HTTP Basic sends a login, not a static secret", () => {
+    const r = buildCreateServiceRequest({ ...base, service_kind: "http_upstream", upstream_url: "https://x.test", http_auth: "http_basic", basic_username: "svc", secret: "pw" });
+    expect(r).toMatchObject({ auth_mode: "http_basic", generic_login: { username: "svc", password: "pw" } });
+    expect(r.static_secret).toBeUndefined();
+    expect(r.proxy_config).toBeUndefined();
+  });
+
+  it("ssh_target asks the server to generate an SSH CA", () => {
+    expect(buildCreateServiceRequest({ ...base, service_kind: "ssh_target" })).toEqual({
+      slug: "thing",
+      display_name: "Thing",
+      audit_redaction_mode: "truncated_scrubbed",
+      service_kind: "ssh_target",
+      auth_mode: "ssh_ca",
+      generate_ssh_ca: true,
+    });
+  });
+
+  it("generic_secret defaults break-glass checkout to OFF", () => {
+    const r = buildCreateServiceRequest({ ...base, service_kind: "generic_secret", login_username: "me", login_password: "pw", login_url: "https://app.test" });
+    expect(r.generic_login).toEqual({ username: "me", password: "pw", url: "https://app.test", allow_break_glass_checkout: false });
+    expect(r.upstream_url).toBe("https://app.test");
+  });
+});
+
+describe("AddServiceDialog", () => {
+  it("creates an SSH target and displays the generated TrustedUserCAKeys public key", async () => {
+    const created = service({ id: "ssh1", service_kind: "ssh_target", auth_mode: "ssh_ca", display_name: "Prod SSH", slug: "prod-ssh", upstream_url: null });
+    const api = stubApi({
+      createService: async () => ({ service: created }),
+      getSshCaPublicKey: async () => ({ service_id: "ssh1", ca_public_key: "ssh-ed25519 AAAAC3Nza mast-ca" }),
+    });
+    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
+
+    await userEvent.click(screen.getByRole("radio", { name: /ssh target/i }));
+    await userEvent.type(screen.getByLabelText("Display name"), "Prod SSH");
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+
+    const body = (api.createService as unknown as { mock: { calls: [string, CreateServiceRequest][] } }).mock.calls[0]![1];
+    expect(body).toMatchObject({ service_kind: "ssh_target", auth_mode: "ssh_ca", generate_ssh_ca: true, slug: "prod-ssh" });
+    const dialog = await screen.findByRole("dialog", { name: /ssh ca ready/i });
+    expect(await within(dialog).findByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 AAAAC3Nza mast-ca");
+    expect(within(dialog).getAllByText(/TrustedUserCAKeys/).length).toBeGreaterThan(0);
+  });
+
+  it("generic login: break-glass toggle is off by default and must be explicitly enabled", async () => {
+    const api = stubApi({ createService: async () => ({ service: service({ service_kind: "generic_secret" }) }) });
+    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
+
+    await userEvent.click(screen.getByRole("radio", { name: /login \/ password/i }));
+    const toggle = screen.getByRole("checkbox", { name: /allow break-glass checkout/i });
+    expect(toggle).not.toBeChecked();
+    await userEvent.type(screen.getByLabelText("Display name"), "Bank");
+    await userEvent.type(screen.getByLabelText("Username"), "me@example.com");
+    await userEvent.type(screen.getByLabelText("Password"), "hunter2hunter2");
+    await userEvent.click(toggle);
+    expect(screen.getByText(/raw secrets leave mast/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+
+    const body = (api.createService as unknown as { mock: { calls: [string, CreateServiceRequest][] } }).mock.calls[0]![1];
+    expect(body.generic_login).toMatchObject({ username: "me@example.com", allow_break_glass_checkout: true });
+  });
+
+  it("http_upstream shows the /proxy URL hint", async () => {
+    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
+    await userEvent.click(screen.getByRole("radio", { name: /http api/i }));
+    await userEvent.type(screen.getByLabelText("Display name"), "OpenAI");
+    expect(screen.getByText("/proxy/personal/openai/…")).toBeInTheDocument();
+    expect(screen.getByLabelText(/ssrf egress allowlist/i)).toBeInTheDocument();
+  });
+});

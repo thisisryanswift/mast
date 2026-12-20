@@ -1,10 +1,11 @@
 import type { ReactElement } from "react";
 import { render } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { vi } from "vitest";
 import { ApiProvider } from "@/app/ApiContext";
+import { AuthProvider } from "@/app/AuthContext";
 import type { ApiClient } from "@/lib/api";
-import type { ApprovalRequestDto, ServiceDto, VaultDto } from "@/lib/types";
+import type { ApprovalRequestDto, AuthStatusDto, BundleDto, ServiceDto, UserDto, VaultDto } from "@/lib/types";
 
 /** API stub: listed methods are vi.fn mocks; any other call fails loudly. */
 export function stubApi(impl: Partial<Record<keyof ApiClient, (...args: never[]) => unknown>>): ApiClient {
@@ -12,7 +13,8 @@ export function stubApi(impl: Partial<Record<keyof ApiClient, (...args: never[])
   return new Proxy(mocks, {
     get(target, prop: string) {
       if (prop in target) return target[prop];
-      if (prop === "setStepUpHandler") return () => {};
+      if (prop === "setStepUpHandler" || prop === "setUnauthorizedHandler") return () => {};
+      if (prop === "oidcLoginUrl") return (id: string) => `/api/v1/auth/oidc/login?provider=${id}`;
       return () => Promise.reject(new Error(`unexpected api.${prop} call`));
     },
   }) as unknown as ApiClient;
@@ -24,6 +26,58 @@ export function renderWithApi(ui: ReactElement, api: ApiClient, route = "/") {
       <MemoryRouter initialEntries={[route]}>{ui}</MemoryRouter>
     </ApiProvider>,
   );
+}
+
+/** Renders the current pathname so tests can assert navigation. */
+export function LocationProbe() {
+  const loc = useLocation();
+  return <output aria-label="location">{loc.pathname}</output>;
+}
+
+/** Render `ui` at `route` inside Api + Auth providers, with a probe on other routes. */
+export function renderWithAuth(ui: ReactElement, api: ApiClient, route: string, path: string) {
+  return render(
+    <ApiProvider client={api}>
+      <MemoryRouter initialEntries={[route]}>
+        <AuthProvider>
+          <Routes>
+            <Route path={path} element={ui} />
+            <Route path="*" element={<LocationProbe />} />
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    </ApiProvider>,
+  );
+}
+
+export function user(over: Partial<UserDto> = {}): UserDto {
+  return {
+    id: "01USER",
+    username: "admin",
+    display_name: "Admin",
+    email: null,
+    role: "admin",
+    created_at: 1_700_000_000_000,
+    ...over,
+  };
+}
+
+export function authStatus(over: Partial<AuthStatusDto> = {}): AuthStatusDto {
+  return { initialized: true, authenticated: false, user: null, step_up_valid_until: null, ...over };
+}
+
+export function bundle(over: Partial<BundleDto> = {}): BundleDto {
+  return {
+    id: "01BUNDLE",
+    owner_user_id: "01USER",
+    slug: "dev",
+    display_name: "Dev tools",
+    description: "",
+    mcp_endpoint_path: "/mcp/bundles/dev",
+    services: [{ service_id: "01SVC", vault_slug: "personal", service_slug: "github", tool_prefix: "gh" }],
+    created_at: 1_700_000_000_000,
+    ...over,
+  };
 }
 
 export function vault(over: Partial<VaultDto> = {}): VaultDto {

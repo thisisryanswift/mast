@@ -1,6 +1,22 @@
 import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ChevronDown, ChevronLeft, ChevronRight, KeyRound, Link2, Plug, Plus, RefreshCw, Server, Wrench } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  KeyRound,
+  Link2,
+  Pencil,
+  Plug,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  Terminal,
+  Trash2,
+  Wrench,
+} from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
@@ -8,13 +24,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Alert } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
-import { errorMessage } from "@/lib/api";
+import { ApiError, errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
-import type { AuthMode, ServiceDto } from "@/lib/types";
+import type { AuthMode, ServiceDto, ServiceKind } from "@/lib/types";
 import { AddServiceDialog } from "./AddService";
 import { ConnectOAuthDialog } from "./ConnectOAuth";
+import { EditServiceDialog, RotateCredentialDialog, rotationKind } from "./ServiceDialogs";
+import { SshCaKeyPanel } from "./SshCaKey";
 
 export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
   oauth21: "OAuth 2.1",
@@ -25,8 +44,56 @@ export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
   none: "No auth",
 };
 
+export const SERVICE_KIND_LABEL: Record<ServiceKind, string> = {
+  mcp_remote: "MCP",
+  http_upstream: "HTTP proxy",
+  ssh_target: "SSH CA",
+  generic_secret: "Login",
+};
+
 export function mcpEndpointUrl(path: string): string {
   return typeof window === "undefined" ? path : `${window.location.origin}${path}`;
+}
+
+/** Agent-plane URL prefix for an `http_upstream` Service. */
+export function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
+  return `/proxy/${encodeURIComponent(s.vault_slug)}/${encodeURIComponent(s.slug)}/`;
+}
+
+/** Save MAST's MITM proxy root CA (PEM) via a Blob download. */
+function CaCertButton() {
+  const api = useApi();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const download = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const pem = await api.downloadCaCert();
+      if (typeof URL.createObjectURL === "function") {
+        const href = URL.createObjectURL(new Blob([pem], { type: "application/x-pem-file" }));
+        const a = Object.assign(document.createElement("a"), { href, download: "mast-proxy-ca.pem" });
+        a.click();
+        URL.revokeObjectURL(href);
+      }
+    } catch (e) {
+      setError(
+        e instanceof ApiError && e.status === 404
+          ? "The HTTPS CONNECT MITM proxy is disabled (start the server with --proxy-bind)."
+          : errorMessage(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <span className="flex flex-col items-end gap-1">
+      <Button onClick={download} loading={busy}>
+        <Download className="h-4 w-4" /> Download MITM CA Cert
+      </Button>
+      {error && <span role="alert" className="max-w-xs text-right text-[11px] text-amber-300">{error}</span>}
+    </span>
+  );
 }
 
 export function ServicesPage() {
@@ -42,6 +109,9 @@ export function ServicesPage() {
   }, [slug]);
   const [adding, setAdding] = useState(false);
   const [connecting, setConnecting] = useState<ServiceDto | null>(null);
+  const [editing, setEditing] = useState<ServiceDto | null>(null);
+  const [rotating, setRotating] = useState<ServiceDto | null>(null);
+  const [deleting, setDeleting] = useState<ServiceDto | null>(null);
 
   const oauthConnected = params.get("oauth") === "connected" ? params.get("service") : null;
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
@@ -71,9 +141,12 @@ export function ServicesPage() {
         }
         actions={
           vault && (
-            <Button variant="primary" onClick={() => setAdding(true)}>
-              <Plus className="h-4 w-4" /> Add Service
-            </Button>
+            <>
+              {services.some((s) => s.service_kind === "http_upstream") && <CaCertButton />}
+              <Button variant="primary" onClick={() => setAdding(true)}>
+                <Plus className="h-4 w-4" /> Add Service
+              </Button>
+            </>
           )
         }
       />
@@ -102,13 +175,20 @@ export function ServicesPage() {
         </EmptyState>
       ) : services.length === 0 ? (
         <EmptyState icon={<Plug className="h-8 w-8" />} title="No Services yet">
-          Add a remote MCP server to expose it to Agents through MAST’s policy-enforced gateway.
+          Add a remote MCP server, HTTP API, SSH target, or login item to broker it to Agents through MAST’s policy-enforced gateway.
         </EmptyState>
       ) : (
         <ul className="flex flex-col gap-3">
           {services.map((s) => (
             <li key={s.id}>
-              <ServiceCard service={s} onChange={replace} onConnect={() => setConnecting(s)} />
+              <ServiceCard
+                service={s}
+                onChange={replace}
+                onConnect={() => setConnecting(s)}
+                onEdit={() => setEditing(s)}
+                onRotate={() => setRotating(s)}
+                onDelete={() => setDeleting(s)}
+              />
             </li>
           ))}
         </ul>
@@ -123,6 +203,25 @@ export function ServicesPage() {
         />
       )}
       <ConnectOAuthDialog service={connecting} onClose={() => setConnecting(null)} onConnected={replace} />
+      <EditServiceDialog service={editing} onClose={() => setEditing(null)} onSaved={replace} />
+      <RotateCredentialDialog service={rotating} onClose={() => setRotating(null)} onRotated={replace} />
+      <ConfirmDialog
+        open={!!deleting}
+        title={`Delete ${deleting?.display_name ?? "Service"}?`}
+        confirmLabel="Delete Service"
+        confirmText={deleting?.slug}
+        onClose={() => setDeleting(null)}
+        onConfirm={async () => {
+          if (!deleting) return;
+          await api.deleteService(deleting.id);
+          const id = deleting.id;
+          data.setData((d) => (d ? { ...d, services: d.services.filter((x) => x.id !== id) } : d));
+        }}
+      >
+        <p className="text-muted">
+          The encrypted Credential, Grants, and Bundle memberships for this Service are removed. Agents are refused immediately.
+        </p>
+      </ConfirmDialog>
     </>
   );
 }
@@ -138,12 +237,30 @@ function CredentialStatus({ s }: { s: ServiceDto }) {
   );
 }
 
-function ServiceCard({ service: s, onChange, onConnect }: { service: ServiceDto; onChange: (s: ServiceDto) => void; onConnect: () => void }) {
+function ServiceCard({
+  service: s,
+  onChange,
+  onConnect,
+  onEdit,
+  onRotate,
+  onDelete,
+}: {
+  service: ServiceDto;
+  onChange: (s: ServiceDto) => void;
+  onConnect: () => void;
+  onEdit: () => void;
+  onRotate: () => void;
+  onDelete: () => void;
+}) {
   const api = useApi();
   const [open, setOpen] = useState(false);
+  const [showCa, setShowCa] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const url = mcpEndpointUrl(s.mcp_endpoint_path);
+  const isMcp = s.service_kind === "mcp_remote";
+  const agentPath = s.service_kind === "http_upstream" ? proxyPath(s) : isMcp ? s.mcp_endpoint_path : null;
+  const url = agentPath ? mcpEndpointUrl(agentPath) : "";
+  const rotation = rotationKind(s);
 
   const sync = async () => {
     setSyncing(true);
@@ -171,20 +288,38 @@ function ServiceCard({ service: s, onChange, onConnect }: { service: ServiceDto;
             <p className="truncate font-mono text-xs text-muted">{s.upstream_url ?? s.slug}</p>
           </div>
           <div className="flex flex-wrap gap-1.5">
+            <Badge tone="info">{SERVICE_KIND_LABEL[s.service_kind]}</Badge>
             <Badge tone="accent">{AUTH_MODE_LABEL[s.auth_mode]}</Badge>
             {s.mcp_transport && <Badge>{s.mcp_transport}</Badge>}
             <CredentialStatus s={s} />
           </div>
         </div>
-        <div className="flex items-center gap-2 rounded-md border border-border bg-bg px-3 py-2">
-          <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
-          <code className="min-w-0 flex-1 truncate font-mono text-xs" title={url}>
-            {s.mcp_endpoint_path}
-          </code>
-          <CopyButton value={url} label="Copy URL" />
-        </div>
+        {agentPath && (
+          <div className="flex items-center gap-2 rounded-md border border-border bg-bg px-3 py-2">
+            <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+            <code aria-label="Agent endpoint" className="min-w-0 flex-1 truncate font-mono text-xs" title={url}>
+              {agentPath}
+              {!isMcp && <span className="text-muted">&lt;path&gt;</span>}
+            </code>
+            <CopyButton value={url} label="Copy URL" />
+          </div>
+        )}
+        {s.service_kind === "ssh_target" && (
+          <div className="rounded-md border border-border bg-bg px-3 py-2">
+            <Button size="sm" variant="ghost" onClick={() => setShowCa((v) => !v)} aria-expanded={showCa}>
+              <Terminal className="h-3.5 w-3.5" /> {showCa ? "Hide" : "Show"} CA public key
+            </Button>
+            {showCa && <div className="mt-2"><SshCaKeyPanel serviceId={s.id} /></div>}
+          </div>
+        )}
+        {s.service_kind === "generic_secret" && (
+          <p className="text-xs text-muted">
+            Brokered by injection. Raw checkout via <code className="font-mono">secret:checkout</code> only if this item opted in to
+            break-glass and a JIT Approval is granted.
+          </p>
+        )}
         {error && <Alert tone="danger">{error}</Alert>}
-        {open && (
+        {isMcp && open && (
           <div className="rounded-md border border-border">
             {s.discovered_tools.length === 0 ? (
               <p className="p-3 text-sm text-muted">No tools discovered yet.</p>
@@ -202,19 +337,36 @@ function ServiceCard({ service: s, onChange, onConnect }: { service: ServiceDto;
         )}
       </CardContent>
       <CardFooter>
-        <Button size="sm" variant="ghost" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-          <Wrench className="h-3.5 w-3.5" /> {s.discovered_tools.length} tools
-        </Button>
-        <span className="text-[11px] text-muted">synced {relativeTime(s.tools_synced_at)}</span>
-        <div className="ml-auto flex gap-2">
+        {isMcp && (
+          <>
+            <Button size="sm" variant="ghost" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+              {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+              <Wrench className="h-3.5 w-3.5" /> {s.discovered_tools.length} tools
+            </Button>
+            <span className="text-[11px] text-muted">synced {relativeTime(s.tools_synced_at)}</span>
+          </>
+        )}
+        <div className="ml-auto flex flex-wrap gap-2">
           {s.auth_mode === "oauth21" && (
             <Button size="sm" variant={s.has_credential ? "secondary" : "primary"} onClick={onConnect}>
               <Plug className="h-3.5 w-3.5" /> {s.has_credential ? "Reconnect" : "Connect OAuth 2.1"}
             </Button>
           )}
-          <Button size="sm" onClick={sync} loading={syncing}>
-            <RefreshCw className="h-3.5 w-3.5" /> Sync Tools
+          {rotation && (
+            <Button size="sm" onClick={onRotate}>
+              <RotateCcw className="h-3.5 w-3.5" /> {rotation === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}
+            </Button>
+          )}
+          {isMcp && (
+            <Button size="sm" onClick={sync} loading={syncing}>
+              <RefreshCw className="h-3.5 w-3.5" /> Sync Tools
+            </Button>
+          )}
+          <Button size="icon" variant="ghost" aria-label={`Edit ${s.display_name}`} onClick={onEdit}>
+            <Pencil className="h-4 w-4" />
+          </Button>
+          <Button size="icon" variant="ghost" className="text-rose-300" aria-label={`Delete ${s.display_name}`} onClick={onDelete}>
+            <Trash2 className="h-4 w-4" />
           </Button>
         </div>
       </CardFooter>

@@ -76,4 +76,39 @@ describe("VaultsPage", () => {
     expect(await within(dialog).findByText(/1 Vault locked/)).toBeInTheDocument();
     expect(await screen.findByLabelText("Vault locked")).toBeInTheDocument();
   });
+
+  it("edits display name and idle auto-lock via PATCH", async () => {
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [auto] }),
+      patchVault: async (_id: string, b: { display_name?: string }) => ({ vault: { ...auto, display_name: b.display_name ?? "", auto_lock_seconds: 900 } }),
+    });
+    renderWithApi(<VaultsPage />, api);
+    const card = await screen.findByRole("generic", { name: "Vault Work" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Work" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Work" });
+    const name = within(dialog).getByLabelText("Display name");
+    await userEvent.clear(name);
+    await userEvent.type(name, "Work Stuff");
+    await userEvent.type(within(dialog).getByLabelText(/idle auto-lock/i), "15");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    expect(api.patchVault).toHaveBeenCalledWith("v-auto", { display_name: "Work Stuff", auto_lock_seconds: 900 });
+    expect(await screen.findByRole("generic", { name: "Vault Work Stuff" })).toBeInTheDocument();
+  });
+
+  it("deletes a Vault only after typing its slug", async () => {
+    const api = stubApi({ listVaults: async () => ({ vaults: [auto, ram] }), deleteVault: async () => undefined });
+    renderWithApi(<VaultsPage />, api);
+    const card = await screen.findByRole("generic", { name: "Vault Work" });
+    await userEvent.click(within(card).getByRole("button", { name: "Delete Work" }));
+    const dialog = await screen.findByRole("dialog", { name: /delete work/i });
+    const go = within(dialog).getByRole("button", { name: "Delete Vault" });
+    expect(go).toBeDisabled();
+    await userEvent.type(within(dialog).getByLabelText(/to confirm/i), "work");
+    await userEvent.click(go);
+
+    expect(api.deleteVault).toHaveBeenCalledWith("v-auto");
+    await waitFor(() => expect(screen.queryByRole("generic", { name: "Vault Work" })).not.toBeInTheDocument());
+    expect(screen.getByRole("generic", { name: "Vault Secrets" })).toBeInTheDocument();
+  });
 });

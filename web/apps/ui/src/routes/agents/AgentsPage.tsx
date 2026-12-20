@@ -1,5 +1,5 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { Bot, KeyRound, Plus, ShieldCheck, Trash2, XCircle } from "lucide-react";
+import { Bot, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
@@ -14,11 +14,12 @@ import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
 import { errorMessage } from "@/lib/api";
 import { relativeTime, slugify } from "@/lib/format";
-import type { AgentDto, AgentTokenDto, GrantDto, PolicyRuleInput, ServiceDto } from "@/lib/types";
+import { groupByVault, listAllServices } from "@/lib/services";
+import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto, PolicyRuleInput } from "@/lib/types";
 import { PolicyEditor, type GrantSettings } from "./PolicyEditor";
 
-export function AgentsPage() {
-  const [tab, setTab] = useState<"agents" | "grants">("agents");
+export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | "grants" }) {
+  const [tab, setTab] = useState<"agents" | "grants">(initialTab);
   return (
     <>
       <PageHeader
@@ -280,9 +281,16 @@ function MintTokenDialog({ agent, onClose, onMinted }: { agent: AgentDto | null;
 function GrantsTab() {
   const api = useApi();
   const data = useResource(async () => {
-    const [{ agents }, { vaults }, { grants }] = await Promise.all([api.listAgents(), api.listVaults(), api.listGrants()]);
-    const services = (await Promise.all(vaults.map((v) => api.listServices(v.id).then((r) => r.services)))).flat();
-    return { agents, services, grants };
+    const [{ agents }, services, { grants }, directory] = await Promise.all([
+      api.listAgents(),
+      listAllServices(api),
+      api.listGrants(),
+      // Best-effort: without the directory only own Agents are offered.
+      api.directory().catch(() => null),
+    ]);
+    const own = new Set(agents.map((a) => a.id));
+    const crossAgents: DirectoryAgentDto[] = (directory?.agents ?? []).filter((a) => !own.has(a.id));
+    return { agents, services, grants, crossAgents };
   }, []);
   const [agentId, setAgentId] = useState("");
   const [serviceId, setServiceId] = useState("");
@@ -291,6 +299,8 @@ function GrantsTab() {
   const [saved, setSaved] = useState(false);
 
   const service = useMemo(() => data.data?.services.find((s) => s.id === serviceId) ?? null, [data.data, serviceId]);
+  const crossById = useMemo(() => new Map((data.data?.crossAgents ?? []).map((a) => [a.id, a])), [data.data]);
+  const crossAgent = crossById.get(agentId) ?? null;
   const grant = useMemo(
     () => data.data?.grants.find((g) => g.agent_id === agentId && g.service_id === serviceId) ?? null,
     [data.data, agentId, serviceId],
@@ -346,11 +356,7 @@ function GrantsTab() {
     }
   };
 
-  const servicesByVault = useMemo(() => {
-    const m = new Map<string, ServiceDto[]>();
-    for (const s of data.data?.services ?? []) m.set(s.vault_slug, [...(m.get(s.vault_slug) ?? []), s]);
-    return m;
-  }, [data.data]);
+  const servicesByVault = useMemo(() => groupByVault(data.data?.services ?? []), [data.data]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -361,7 +367,16 @@ function GrantsTab() {
             {(id) => (
               <Select id={id} value={agentId} onChange={(e) => { setAgentId(e.target.value); setSaved(false); }}>
                 <option value="">Select an Agent…</option>
-                {data.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.display_name} ({a.slug})</option>)}
+                <optgroup label="My Agents">
+                  {data.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.display_name} ({a.slug})</option>)}
+                </optgroup>
+                {data.data && data.data.crossAgents.length > 0 && (
+                  <optgroup label="Other Users’ Agents — Cross-User Opt-In Grant">
+                    {data.data.crossAgents.map((a) => (
+                      <option key={a.id} value={a.id}>@{a.owner_username} / {a.slug}</option>
+                    ))}
+                  </optgroup>
+                )}
               </Select>
             )}
           </Field>
@@ -369,7 +384,7 @@ function GrantsTab() {
             {(id) => (
               <Select id={id} value={serviceId} onChange={(e) => { setServiceId(e.target.value); setSaved(false); }}>
                 <option value="">Select a Service…</option>
-                {[...servicesByVault.entries()].map(([vault, list]) => (
+                {servicesByVault.map(([vault, list]) => (
                   <optgroup key={vault} label={vault}>
                     {list.map((s) => <option key={s.id} value={s.id}>{s.display_name}</option>)}
                   </optgroup>
@@ -387,6 +402,7 @@ function GrantsTab() {
               <CardTitle className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-accent" />
                 {grant ? "Edit Grant" : "New Grant"}
+                {crossAgent && <Badge tone="ask"><UserRoundPlus className="h-3 w-3" /> Cross-User Opt-In Grant</Badge>}
               </CardTitle>
               <CardDescription className="font-mono text-xs">
                 {service.mcp_endpoint_path}
@@ -412,6 +428,13 @@ function GrantsTab() {
             )}
           </CardHeader>
           <CardContent>
+            {crossAgent && (
+              <Alert tone="warning" title="Cross-User Opt-In Grant" className="mb-3">
+                You are granting <code className="font-mono">@{crossAgent.owner_username} / {crossAgent.slug}</code> — an Agent owned by
+                another User — access to your Service <code className="font-mono">{service.vault_slug}/{service.slug}</code>. Prefer{" "}
+                <b>ask</b> rules so every call needs your approval. Revoke at any time.
+              </Alert>
+            )}
             {error && <Alert tone="danger" className="mb-3">{error}</Alert>}
             {saved && <Alert tone="success" className="mb-3">Policy saved.</Alert>}
             <PolicyEditor service={service} grant={grant} onSave={onSave} saving={saving} />
@@ -428,23 +451,27 @@ function GrantsTab() {
           <CardHeader><CardTitle>All Grants</CardTitle></CardHeader>
           <CardContent>
             <ul className="divide-y divide-border rounded-md border border-border text-sm">
-              {data.data.grants.map((g) => (
+              {data.data.grants.map((g) => {
+                const cross = crossById.get(g.agent_id);
+                return (
                 <li key={g.id}>
                   <button
                     type="button"
                     className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left hover:bg-surface-2"
                     onClick={() => { setAgentId(g.agent_id); setServiceId(g.service_id); setSaved(false); }}
                   >
-                    <code className="font-mono text-xs">{g.agent_slug}</code>
+                    <code className="font-mono text-xs">{cross ? `@${cross.owner_username} / ${g.agent_slug}` : g.agent_slug}</code>
                     <span className="text-muted">→</span>
                     <code className="font-mono text-xs">{g.vault_slug}/{g.service_slug}</code>
                     <span className="ml-auto flex gap-1">
+                      {cross && <Badge tone="ask">cross-user</Badge>}
                       {g.revoked_at ? <Badge tone="deny">revoked</Badge> : <Badge>{g.rules.length} rules</Badge>}
                       <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>
                     </span>
                   </button>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           </CardContent>
         </Card>

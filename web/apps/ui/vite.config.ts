@@ -32,6 +32,7 @@ export default defineConfig({
       "/api": proxyTarget,
       "/mcp": proxyTarget,
       "/oauth": proxyTarget,
+      "/proxy": proxyTarget,
     },
   },
   preview: { port: 4173 },
