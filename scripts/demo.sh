@@ -15,6 +15,7 @@
 #
 # Requires: cargo, pnpm (only if the web UI is not built yet), curl, jq.
 set -euo pipefail
+umask 077
 
 SMOKE=0
 KEEP=0
@@ -40,7 +41,8 @@ MAST_URL="http://127.0.0.1:${PORT}"
 UPSTREAM_URL="http://127.0.0.1:${UPSTREAM_PORT}"
 NTFY_URL="http://127.0.0.1:${NTFY_PORT}"
 WORK="${MAST_DEMO_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/mast-demo.XXXXXX")}"
-mkdir -p "$WORK"
+mkdir -p -m 700 "$WORK"
+chmod 700 "$WORK"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '  \033[36m•\033[0m %s\n' "$*"; }
@@ -140,7 +142,12 @@ api() {
 }
 
 expect() { # expect STATUS DESCRIPTION
-  [ "$STATUS" = "$1" ] || { cat "$RESP" >&2; echo >&2; fail "$2 (expected HTTP $1, got $STATUS)"; }
+  if [ "$STATUS" != "$1" ]; then
+    local err_code err_msg
+    err_code="$(jq -r '.error.code // empty' "$RESP" 2>/dev/null || true)"
+    err_msg="$(jq -r '.error.message // empty' "$RESP" 2>/dev/null || true)"
+    fail "$2 (expected HTTP $1, got $STATUS${err_code:+ [$err_code: $err_msg]})"
+  fi
 }
 
 # mcp PATH TOKEN JSON [SESSION] -> sets MCP_STATUS; body in ${MCP_OUT:-$WORK/mcp.json}, headers in $WORK/mcp-headers
@@ -308,7 +315,19 @@ wait "$LOCKED_PID"
 pass "ram_locked: locked vault → [Vault Locked] alert → 423 → Unlock + Approve → call executed"
 
 api POST /vaults/panic-lock >/dev/null; expect 200 "panic lock"
-pass "panic lock zeroized RAM-locked vault keys"
+# Verify Panic Lock actually blocks subsequent execution on the RAM-locked vault.
+MCP_OUT="$WORK/after-panic.json" mcp /mcp/secure/dns-prod "$TOKEN" "$(call 7 list_zones '{}')"
+[ "$(jq .result.isError "$WORK/after-panic.json")" = true ] || fail "panic lock did not block subsequent call on RAM-locked vault"
+pass "panic lock zeroized RAM-locked vault keys and blocked subsequent broker calls"
+
+# Verify Agent isolation: a second Agent with no Grant on secure/dns-prod is refused fail-closed.
+api POST /agents '{"slug":"isolated-bot","display_name":"Isolated Bot"}'; expect 201 "create second agent"
+ISO_AGENT_ID="$(jq -r .agent.id "$RESP")"
+api POST "/agents/$ISO_AGENT_ID/tokens" '{"label":"isolated-key"}'; expect 201 "mint isolated token"
+ISO_TOKEN="$(jq -r .plaintext_token "$RESP")"
+MCP_OUT="$WORK/iso.json" mcp /mcp/secure/dns-prod "$ISO_TOKEN" "$(call 8 list_zones '{}')"
+[ "$(jq -r '.result.isError // "denied"' "$WORK/iso.json")" != "false" ] || fail "ungranted agent was allowed to reach secure/dns-prod"
+pass "multi-agent isolation: ungranted Agent refused fail-closed on secure/dns-prod"
 
 api POST /audit/verify; verify="$(cat "$RESP")"
 [ "$(jq .valid <<<"$verify")" = true ] || fail "API audit verify failed: $verify"

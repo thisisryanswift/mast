@@ -159,6 +159,42 @@ impl GrantRepo for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         }
+        sqlx::query(
+            "UPDATE ephemeral_leases SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL",
+        )
+        .bind(now_ms())
+        .bind(grant_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn append_policy_rule(&self, r: &PolicyRule) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM grants WHERE id = ?")
+            .bind(r.grant_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        if exists.is_none() {
+            return Err(MastError::NotFound("grant not found".to_string()));
+        }
+        sqlx::query(
+            "INSERT INTO policy_rules (id, grant_id, capability, effect, constraints_json, \
+             priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(r.id.as_str())
+        .bind(r.grant_id.as_str())
+        .bind(&r.capability)
+        .bind(r.effect.as_str())
+        .bind(&r.constraints_json)
+        .bind(r.priority)
+        .bind(r.created_at)
+        .bind(r.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)
     }
 

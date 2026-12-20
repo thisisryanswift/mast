@@ -5,7 +5,12 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 const backend = process.env.MAST_DEV_BACKEND ?? "http://127.0.0.1:8443";
-const proxyTarget = { target: backend, changeOrigin: false, secure: false };
+const proxyTarget = {
+  target: backend,
+  changeOrigin: true,
+  secure: false,
+  headers: { origin: backend },
+};
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],

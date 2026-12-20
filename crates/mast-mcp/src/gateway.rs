@@ -696,9 +696,25 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             approval: None,
             lease: None,
         };
-        // Locked calls must never burn an otherwise usable Lease.
+        // Explicit Deny rules MUST be checked before claiming or honoring any Lease (ADR 0003).
+        let pre_lease = evaluate_policy(PolicyInput {
+            grant: Some(&access.grant),
+            rules: &rules,
+            active_lease: None,
+            capability,
+            args,
+            now_ms: req.now_ms,
+        });
+        // Locked calls and explicitly denied calls must never burn an otherwise usable Lease.
         let vault_locked = !self.keyring.is_unlocked(&access.vault.id);
-        let mut lease = if vault_locked {
+        let explicitly_denied = matches!(
+            pre_lease,
+            PolicyDecision::Deny {
+                matched_rule_id: Some(_),
+                ..
+            }
+        );
+        let mut lease = if vault_locked || explicitly_denied {
             None
         } else {
             self.store
@@ -756,15 +772,53 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         approval_id,
                         lease_id,
                     } => {
-                        if !self
-                            .store
-                            .get_grant_by_id(&access.grant.id)
-                            .await?
-                            .is_some_and(|grant| active(&grant, now_ms().max(req.now_ms)))
-                        {
-                            return self.refuse_tool(access, req, rpc, AuditOutcome::tool(
-                                capability, &audit, AuditDecision::Deny, "Grant is no longer active",
-                            ), json!({"mast_error": "policy_denied", "reason": "Grant is no longer active"})).await;
+                        let recheck_now = now_ms().max(req.now_ms);
+                        let fresh_grant = self.store.get_grant_by_id(&access.grant.id).await?;
+                        let Some(fresh_grant) =
+                            fresh_grant.filter(|grant| active(grant, recheck_now))
+                        else {
+                            return self
+                                .refuse_tool(
+                                    access,
+                                    req,
+                                    rpc,
+                                    AuditOutcome::tool(
+                                        capability,
+                                        &audit,
+                                        AuditDecision::Deny,
+                                        "Grant is no longer active",
+                                    ),
+                                    json!({"mast_error": "policy_denied", "reason": "Grant is no longer active"}),
+                                )
+                                .await;
+                        };
+                        let fresh_rules = self.store.list_policy_rules(&fresh_grant.id).await?;
+                        if let PolicyDecision::Deny {
+                            reason,
+                            matched_rule_id: Some(rule_id),
+                        } = evaluate_policy(PolicyInput {
+                            grant: Some(&fresh_grant),
+                            rules: &fresh_rules,
+                            active_lease: None,
+                            capability,
+                            args,
+                            now_ms: recheck_now,
+                        }) {
+                            audit.matched_rule = Some(rule_id);
+                            return self
+                                .refuse_tool(
+                                    access,
+                                    req,
+                                    rpc,
+                                    AuditOutcome::tool(
+                                        capability,
+                                        &audit,
+                                        AuditDecision::Deny,
+                                        "Denied by updated Policy Rule",
+                                    ),
+                                    json!({"mast_error": "policy_denied", "reason": reason}),
+                                )
+                                .await;
                         }
                         audit.approval = Some(approval_id.clone());
                         if let Some(lease_id) = lease_id

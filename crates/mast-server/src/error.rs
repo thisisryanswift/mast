@@ -104,11 +104,26 @@ impl From<MastError> for ApiError {
     }
 }
 
-/// Store conflicts surface SQLite constraint text; translate the common ones.
+/// Store conflicts surface SQLite constraint text; translate into friendly, schema-free messages.
 fn conflict_message(raw: &str) -> String {
     if raw.contains("UNIQUE") {
-        if let Some((_, columns)) = raw.split_once(':') {
-            return format!("An item with the same {} already exists", columns.trim());
+        if raw.contains("vaults.") {
+            return "A Vault with this slug already exists".into();
+        }
+        if raw.contains("services.") {
+            return "A Service with this slug already exists in this Vault".into();
+        }
+        if raw.contains("agents.") {
+            return "An Agent with this slug already exists".into();
+        }
+        if raw.contains("grants.") {
+            return "A Grant for this Agent and Service already exists".into();
+        }
+        if raw.contains("users.username") {
+            return "A User with this username already exists".into();
+        }
+        if raw.contains("users.email") {
+            return "A User with this email already exists".into();
         }
         return "An item with the same identifier already exists".into();
     }

@@ -268,21 +268,36 @@ pub async fn bootstrap_admin<S: Store + ?Sized>(
         created_at: now,
         updated_at: now,
     };
-    store.create_user(&user).await?;
-    let vault = create_vault(
-        store,
-        host_key,
-        keyring,
-        NewVault {
-            owner: &user.id,
-            slug: DEFAULT_VAULT_SLUG,
-            display_name: "Personal",
-            lock_policy: VaultLockPolicy::AutoUnlock,
-            auto_lock_seconds: None,
-            master_password: None,
-        },
-    )
-    .await?;
+    let vault = Vault {
+        id: VaultId::new(),
+        owner_user_id: user.id.clone(),
+        slug: DEFAULT_VAULT_SLUG.to_owned(),
+        display_name: "Personal".to_owned(),
+        lock_policy: VaultLockPolicy::AutoUnlock,
+        auto_lock_seconds: None,
+        kek_version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    let vault_key = Key256::generate();
+    let wrapped_vk = wrap_vault_key_with_host_key(host_key, &vault.id, 1, &vault_key)?;
+    let wrapper = VaultKeyWrapper {
+        id: VaultKeyWrapperId::new(),
+        vault_id: vault.id.clone(),
+        wrapper_kind: WrapperKind::HostSealed,
+        suite_id: CryptoSuiteId::HostSealedXChaCha20Poly1305V1,
+        kek_version: 1,
+        kdf_params_json: None,
+        wrapped_vk,
+        created_at: now,
+    };
+    store.bootstrap_initial_admin(&user, &vault, &wrapper).await?;
+    keyring.unlock(
+        vault.id.clone(),
+        vault_key,
+        vault.lock_policy,
+        vault.auto_lock_seconds,
+    );
     audit_user(
         store,
         &user.id,

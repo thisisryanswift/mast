@@ -234,12 +234,18 @@ pub async fn unlock(
     Ok(Json(json!({ "vault": vault_dto(&state, &vault).await? })))
 }
 
-/// Zeroizes every unlocked RAM-Locked Vault Key owned by the User.
+/// Zeroizes every unlocked RAM-Locked Vault Key owned by the User and revokes active Leases on them.
 pub async fn panic_lock(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    use mast_store::ApprovalRepo;
+
+    let now = now_ms();
     let mut locked = Vec::new();
     for vault in state.store.list_vaults_for_user(&auth.user.id).await? {
-        if vault.lock_policy == VaultLockPolicy::RamLocked && state.keyring.lock(&vault.id) {
-            locked.push(vault.id.to_string());
+        if vault.lock_policy == VaultLockPolicy::RamLocked {
+            let _ = state.store.revoke_leases_for_vault(&vault.id, now).await?;
+            if state.keyring.lock(&vault.id) {
+                locked.push(vault.id.to_string());
+            }
         }
     }
     audit_user(

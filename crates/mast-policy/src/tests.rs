@@ -176,7 +176,7 @@ fn rules_of_equal_effect_use_priority_then_id_and_malformed_denies_block() {
 #[test]
 fn only_active_matching_leases_override_policy() {
     let grant = grant();
-    let deny = [rule("list_read", PolicyEffect::Deny)];
+    let ask = [rule("list_read", PolicyEffect::Ask)];
     let args = json!({"page": 1});
     let lease = EphemeralLease {
         id: "lease".into(),
@@ -196,10 +196,10 @@ fn only_active_matching_leases_override_policy() {
     };
     for active in [&lease, &exact] {
         assert!(
-            matches!(decide(Some(&grant), &deny, Some(active), &args), PolicyDecision::Allow { matched_rule_id: None, lease_id: Some(id), .. } if id.as_str() == "lease")
+            matches!(decide(Some(&grant), &ask, Some(active), &args), PolicyDecision::Allow { matched_rule_id: None, lease_id: Some(id), .. } if id.as_str() == "lease")
         );
         assert!(matches!(
-            decide(None, &deny, Some(active), &args),
+            decide(None, &ask, Some(active), &args),
             PolicyDecision::Deny {
                 matched_rule_id: None,
                 ..
@@ -229,16 +229,16 @@ fn only_active_matching_leases_override_policy() {
         },
     ] {
         assert!(matches!(
-            decide(Some(&grant), &deny, Some(&inactive), &args),
-            PolicyDecision::Deny {
+            decide(Some(&grant), &ask, Some(&inactive), &args),
+            PolicyDecision::Ask {
                 matched_rule_id: Some(_),
                 ..
             }
         ));
     }
     assert!(matches!(
-        decide(Some(&grant), &deny, Some(&exact), &json!({"page": 2})),
-        PolicyDecision::Deny {
+        decide(Some(&grant), &ask, Some(&exact), &json!({"page": 2})),
+        PolicyDecision::Ask {
             matched_rule_id: Some(_),
             ..
         }
@@ -415,4 +415,75 @@ fn reexported_call_hash_binds_arguments_independent_of_key_order() {
     };
     assert_eq!(hash(r#"{"b":2,"a":1}"#), hash(r#"{"a":1,"b":2}"#));
     assert_ne!(hash(r#"{"a":1,"b":2}"#), hash(r#"{"a":1,"b":3}"#));
+}
+
+#[test]
+fn explicit_deny_beats_active_ttl_and_call_bound_leases() {
+    let g = grant();
+    let args = json!({"zone": "prod"});
+    let ttl_lease = EphemeralLease {
+        id: "lease-ttl".into(),
+        approval_request_id: "apr-1".into(),
+        grant_id: g.id.clone(),
+        capability: "create_dns_record".into(),
+        call_hash: None,
+        remaining_uses: None,
+        expires_at: NOW + 60_000,
+        revoked_at: None,
+        created_at: 0,
+    };
+    let exact_lease = EphemeralLease {
+        id: "lease-exact".into(),
+        call_hash: Some(compute_call_hash(
+            g.agent_id.as_str(),
+            g.service_id.as_str(),
+            "create_dns_record",
+            &args,
+        )),
+        remaining_uses: Some(1),
+        ..ttl_lease.clone()
+    };
+    let constrained_deny = PolicyRule {
+        capability: "create_dns_record".into(),
+        constraints_json: r#"{"arg_equals":{"zone":"prod"}}"#.into(),
+        priority: 10,
+        ..rule("deny-prod", PolicyEffect::Deny)
+    };
+
+    // Constrained deny blocks prod even with an active TTL or call-bound lease.
+    assert!(matches!(
+        evaluate_policy(PolicyInput {
+            grant: Some(&g),
+            rules: std::slice::from_ref(&constrained_deny),
+            active_lease: Some(&ttl_lease),
+            capability: "create_dns_record",
+            args: &args,
+            now_ms: NOW,
+        }),
+        PolicyDecision::Deny { matched_rule_id: Some(id), .. } if id.as_str() == "deny-prod"
+    ));
+    assert!(matches!(
+        evaluate_policy(PolicyInput {
+            grant: Some(&g),
+            rules: std::slice::from_ref(&constrained_deny),
+            active_lease: Some(&exact_lease),
+            capability: "create_dns_record",
+            args: &args,
+            now_ms: NOW,
+        }),
+        PolicyDecision::Deny { matched_rule_id: Some(id), .. } if id.as_str() == "deny-prod"
+    ));
+
+    // Non-matching zone still benefits from the active TTL lease.
+    assert!(matches!(
+        evaluate_policy(PolicyInput {
+            grant: Some(&g),
+            rules: std::slice::from_ref(&constrained_deny),
+            active_lease: Some(&ttl_lease),
+            capability: "create_dns_record",
+            args: &json!({"zone": "staging"}),
+            now_ms: NOW,
+        }),
+        PolicyDecision::Allow { lease_id: Some(_), .. }
+    ));
 }

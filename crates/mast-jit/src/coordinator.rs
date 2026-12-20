@@ -73,8 +73,11 @@ pub struct JitRequestInput {
     pub service: Service,
     pub vault: Vault,
     pub capability: String,
-    /// Raw tool arguments: hashed into `call_hash`, then scrubbed before storage.
+    /// Raw or scrubbed tool arguments. If `call_hash_override` is `None`, `args` is
+    /// hashed into `call_hash`; otherwise `call_hash_override` (computed from pre-scrub
+    /// arguments by the gateway) is used directly while `args` is scrubbed for display.
     pub args: Value,
+    pub call_hash_override: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,9 +195,11 @@ impl<S: Store + 'static> JitCoordinator<S> {
             vault,
             capability,
             args,
+            call_hash_override,
         } = input;
-        let call_hash =
-            compute_call_hash(agent.id.as_str(), service.id.as_str(), &capability, &args);
+        let call_hash = call_hash_override.unwrap_or_else(|| {
+            compute_call_hash(agent.id.as_str(), service.id.as_str(), &capability, &args)
+        });
         let call_hash_hex = hex::encode(&call_hash);
         let audit =
             |event_type: &str, decision: AuditDecision, reason: &str, meta: Value| NewAuditEvent {
@@ -588,23 +593,24 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 created_at: now_ms,
             }),
             DecisionAction::PromoteAllow => {
-                let mut rules = self.store.list_policy_rules(&grant.id).await?;
+                let rules = self.store.list_policy_rules(&grant.id).await?;
                 if !rules.iter().any(|r| {
                     r.capability == decided.capability
                         && r.effect == PolicyEffect::Allow
                         && r.constraints_json.trim() == "{}"
                 }) {
-                    rules.push(PolicyRule {
-                        id: PolicyRuleId::new(),
-                        grant_id: grant.id.clone(),
-                        capability: decided.capability.clone(),
-                        effect: PolicyEffect::Allow,
-                        constraints_json: "{}".into(),
-                        priority: 0,
-                        created_at: now_ms,
-                        updated_at: now_ms,
-                    });
-                    self.store.replace_policy_rules(&grant.id, &rules).await?;
+                    self.store
+                        .append_policy_rule(&PolicyRule {
+                            id: PolicyRuleId::new(),
+                            grant_id: grant.id.clone(),
+                            capability: decided.capability.clone(),
+                            effect: PolicyEffect::Allow,
+                            constraints_json: "{}".into(),
+                            priority: 0,
+                            created_at: now_ms,
+                            updated_at: now_ms,
+                        })
+                        .await?;
                 }
                 Some(once_lease(now_ms + ONCE_LEASE_WINDOW_MS))
             }

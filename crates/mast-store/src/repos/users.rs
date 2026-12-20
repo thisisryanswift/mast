@@ -16,6 +16,74 @@ impl UserRepo for SqliteStore {
             .map_err(map_sqlx)
     }
 
+    async fn bootstrap_initial_admin(
+        &self,
+        u: &User,
+        v: &Vault,
+        w: &VaultKeyWrapper,
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        if count > 0 {
+            return Err(MastError::Conflict("MAST is already initialized".to_string()));
+        }
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, email, password_hash, role, \
+             disabled_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(u.id.as_str())
+        .bind(&u.username)
+        .bind(&u.display_name)
+        .bind(&u.email)
+        .bind(&u.password_hash)
+        .bind(u.role.as_str())
+        .bind(u.disabled_at)
+        .bind(u.created_at)
+        .bind(u.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "INSERT INTO vaults (id, owner_user_id, slug, display_name, lock_policy, \
+             auto_lock_seconds, kek_version, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(v.id.as_str())
+        .bind(v.owner_user_id.as_str())
+        .bind(&v.slug)
+        .bind(&v.display_name)
+        .bind(v.lock_policy.as_str())
+        .bind(v.auto_lock_seconds)
+        .bind(v.kek_version)
+        .bind(v.created_at)
+        .bind(v.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "INSERT INTO vault_key_wrappers (id, vault_id, wrapper_kind, suite_id, kek_version, \
+             kdf_params_json, wrapped_vk, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(w.id.as_str())
+        .bind(w.vault_id.as_str())
+        .bind(w.wrapper_kind.as_str())
+        .bind(w.suite_id.as_str())
+        .bind(w.kek_version)
+        .bind(&w.kdf_params_json)
+        .bind(&w.wrapped_vk)
+        .bind(w.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        tx.commit().await.map_err(map_sqlx)
+    }
+
     async fn create_user(&self, u: &User) -> MastResult<()> {
         exec_done(
             sqlx::query(

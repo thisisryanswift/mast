@@ -31,6 +31,10 @@ impl SqliteStore {
                 "use SqliteStore::connect_in_memory for in-memory databases".to_string(),
             ));
         }
+        let file_path = extract_sqlite_file_path(database_url);
+        if let Some(path) = &file_path {
+            ensure_private_sqlite_file(path)?;
+        }
         let options = if database_url.starts_with("sqlite:") {
             SqliteConnectOptions::from_str(database_url).map_err(map_sqlx)?
         } else {
@@ -44,7 +48,11 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(map_sqlx)?;
-        Self::from_pool(pool).await
+        let store = Self::from_pool(pool).await?;
+        if let Some(path) = &file_path {
+            harden_sqlite_sidecars(path);
+        }
+        Ok(store)
     }
 
     /// Opens a private in-memory database (shared across this store's pooled connections).
@@ -94,3 +102,66 @@ fn base_options(options: SqliteConnectOptions) -> SqliteConnectOptions {
         .busy_timeout(BUSY_TIMEOUT)
         .synchronous(SqliteSynchronous::Normal)
 }
+
+fn extract_sqlite_file_path(database_url: &str) -> Option<std::path::PathBuf> {
+    let raw = if let Some(rest) = database_url.strip_prefix("sqlite://") {
+        rest
+    } else if let Some(rest) = database_url.strip_prefix("sqlite:") {
+        rest
+    } else {
+        database_url
+    };
+    let path_part = raw.split('?').next().unwrap_or(raw);
+    if path_part.is_empty() || path_part == ":memory:" {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path_part))
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_sqlite_file(path: &std::path::Path) -> MastResult<()> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| MastError::Storage(format!("failed to create db dir: {e}")))?;
+    }
+    if !path.exists() {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| MastError::Storage(format!("failed to create private db file: {e}")))?;
+    } else {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| MastError::Storage(format!("failed to harden db permissions: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_sqlite_file(_path: &std::path::Path) -> MastResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn harden_sqlite_sidecars(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        let p = std::path::PathBuf::from(os);
+        if p.exists() {
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn harden_sqlite_sidecars(_path: &std::path::Path) {}

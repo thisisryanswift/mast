@@ -216,7 +216,7 @@ async fn dispatch(
 ) -> ApiResult<McpHttpResponse> {
     let now = now_ms();
     let agent = authenticate_agent(state, &headers, &target.endpoint_path(), now).await?;
-    let (vault, service) = resolve_target(state, target).await?;
+    let (vault, service) = resolve_target(state, &agent, target).await?;
     // Slice 1-2: an Agent may only reach Services in Vaults its owner controls.
     // Cross-user targets are indistinguishable from missing ones.
     if agent.owner_user_id != vault.owner_user_id {
@@ -317,7 +317,11 @@ async fn authenticate_agent(
     Err(ApiError::unauthorized("Valid Agent token required"))
 }
 
-async fn resolve_target(state: &AppState, target: &Target) -> ApiResult<(Vault, Service)> {
+async fn resolve_target(
+    state: &AppState,
+    agent: &Agent,
+    target: &Target,
+) -> ApiResult<(Vault, Service)> {
     let not_found = || ApiError::not_found("MCP service not found");
     let vault = match &target.username {
         Some(username) => {
@@ -332,15 +336,22 @@ async fn resolve_target(state: &AppState, target: &Target) -> ApiResult<(Vault, 
                 .await?
                 .ok_or_else(not_found)?
         }
-        None => match state.store.find_unique_vault_by_slug(&target.vault).await {
-            Ok(Some(vault)) => vault,
-            Ok(None) => return Err(not_found()),
-            Err(MastError::Conflict(_)) => {
-                return Err(ApiError::conflict(
-                    "Vault slug is ambiguous; use /mcp/u/{username}/{vault}/{service}",
-                ));
-            }
-            Err(error) => return Err(error.into()),
+        None => match state
+            .store
+            .get_vault_by_owner_slug(&agent.owner_user_id, &target.vault)
+            .await?
+        {
+            Some(vault) => vault,
+            None => match state.store.find_unique_vault_by_slug(&target.vault).await {
+                Ok(Some(vault)) => vault,
+                Ok(None) => return Err(not_found()),
+                Err(MastError::Conflict(_)) => {
+                    return Err(ApiError::conflict(
+                        "Vault slug is ambiguous; use /mcp/u/{username}/{vault}/{service}",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            },
         },
     };
     let service = state

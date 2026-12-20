@@ -136,7 +136,7 @@ function StepUpDialog({
               <span className="h-px flex-1 bg-border" /> or password <span className="h-px flex-1 bg-border" />
             </div>
           )}
-          <Field label="Master password">
+          <Field label="Account password">
             {(id) => (
               <Input
                 id={id}

@@ -842,11 +842,9 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
     };
     let approval = wait_for_pending(&mut h, "dns").await;
     assert_eq!(approval["sanitized_args"]["content"], "[REDACTED]");
+    assert!(approval["sanitized_args"].get("_mast_call_hash").is_none());
     assert_eq!(
-        approval["sanitized_args"]["_mast_call_hash"]
-            .as_str()
-            .unwrap()
-            .len(),
+        approval["call_hash_hex"].as_str().unwrap().len(),
         128
     );
     wait_for_alerts(&demo, 3).await;
@@ -1097,6 +1095,13 @@ async fn embedded_spa_and_json_404s() {
             .to_str()
             .unwrap()
             .starts_with("text/html")
+    );
+    assert_eq!(index.headers()["x-frame-options"], "DENY");
+    assert!(
+        index.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
     );
     let html = index.text().await.unwrap();
     assert!(html.to_ascii_lowercase().starts_with("<!doctype html"));

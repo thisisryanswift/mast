@@ -125,7 +125,27 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/mcp", mcp_routes)
         .route("/oauth/callback", get(services::oauth_callback))
         .fallback(spa::fallback)
+        .layer(middleware::map_response(add_security_headers))
         .with_state(state)
+}
+
+async fn add_security_headers(mut response: axum::response::Response) -> axum::response::Response {
+    use http::HeaderValue;
+    use http::header::{
+        CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    };
+
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'",
+        ),
+    );
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }
 
 /// Serves the router until the listener fails. Long-lived MCP streams are never timed out.

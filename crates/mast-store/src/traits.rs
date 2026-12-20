@@ -16,6 +16,14 @@ use mast_core::*;
 #[async_trait]
 pub trait UserRepo: Send + Sync {
     async fn count_users(&self) -> MastResult<i64>;
+    /// Atomically creates the first admin User, default Vault, and VaultKeyWrapper inside
+    /// `BEGIN IMMEDIATE`. Fails with `MastError::Conflict` if any User already exists.
+    async fn bootstrap_initial_admin(
+        &self,
+        user: &User,
+        vault: &Vault,
+        wrapper: &VaultKeyWrapper,
+    ) -> MastResult<()>;
     async fn create_user(&self, user: &User) -> MastResult<()>;
     async fn get_user_by_id(&self, id: &UserId) -> MastResult<Option<User>>;
     async fn get_user_by_username(&self, username: &str) -> MastResult<Option<User>>;
@@ -121,6 +129,8 @@ pub trait CredentialRepo: Send + Sync {
 #[async_trait]
 pub trait OAuthFlowRepo: Send + Sync {
     async fn create_oauth_flow(&self, flow: &OAuthPendingFlow) -> MastResult<()>;
+    /// Read-only lookup of a pending OAuth flow without consuming it.
+    async fn get_oauth_flow(&self, state: &str) -> MastResult<Option<OAuthPendingFlow>>;
     /// Atomically deletes and returns the flow for `state` (single use).
     ///
     /// An expired flow is still deleted but yields `Ok(None)`.
@@ -179,13 +189,16 @@ pub trait GrantRepo: Send + Sync {
     /// `deny_cooldown_seconds`, `expires_at`, `revoked_at`, `updated_at`).
     async fn update_grant(&self, grant: &Grant) -> MastResult<()>;
     async fn delete_grant(&self, id: &GrantId) -> MastResult<bool>;
-    /// Atomically replaces every Policy Rule on the Grant. Every rule's `grant_id`
-    /// must equal `grant_id` (`Validation` otherwise); nothing changes on error.
+    /// Atomically replaces every Policy Rule on the Grant and revokes active Leases on it.
+    /// Every rule's `grant_id` must equal `grant_id` (`Validation` otherwise); nothing changes on error.
     async fn replace_policy_rules(
         &self,
         grant_id: &GrantId,
         rules: &[PolicyRule],
     ) -> MastResult<()>;
+    /// Atomically appends a single Policy Rule to its Grant inside `BEGIN IMMEDIATE` without
+    /// overwriting concurrent rule edits.
+    async fn append_policy_rule(&self, rule: &PolicyRule) -> MastResult<()>;
     /// Rules ordered by `priority` ascending, then `created_at`, then `id`.
     async fn list_policy_rules(&self, grant_id: &GrantId) -> MastResult<Vec<PolicyRule>>;
 }
@@ -254,6 +267,10 @@ pub trait ApprovalRepo: Send + Sync {
         call_hash: &[u8],
         now_ms: i64,
     ) -> MastResult<Option<EphemeralLease>>;
+    /// Revokes all unrevoked leases on `grant_id`.
+    async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64>;
+    /// Revokes all unrevoked leases on any Grant targeting a Service in `vault_id`.
+    async fn revoke_leases_for_vault(&self, vault_id: &VaultId, now_ms: i64) -> MastResult<u64>;
 }
 
 #[async_trait]

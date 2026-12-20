@@ -38,7 +38,7 @@ describe("StepUpProvider", () => {
 
     await userEvent.click(screen.getByRole("button", { name: /panic/i }));
     const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
-    await userEvent.type(within(dialog).getByLabelText(/master password/i), "s3cret-pass");
+    await userEvent.type(within(dialog).getByLabelText(/account password/i), "s3cret-pass");
     await userEvent.click(within(dialog).getByRole("button", { name: /^verify$/i }));
 
     expect(await screen.findByRole("button", { name: "panic 2" })).toBeInTheDocument();

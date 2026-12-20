@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ArrowRight, FileKey2, Lock, LockOpen, Plus, ShieldAlert, Vault as VaultIcon } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge, PqBadge } from "@/components/badges";
@@ -20,6 +20,8 @@ import { RecoveryKitDialog } from "./RecoveryKit";
 
 export function VaultsPage() {
   const api = useApi();
+  const [params, setParams] = useSearchParams();
+  const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
   const vaults = useResource(() => api.listVaults().then((r) => r.vaults), []);
   const [creating, setCreating] = useState(false);
   const [panic, setPanic] = useState(false);
@@ -50,6 +52,14 @@ export function VaultsPage() {
           </>
         }
       />
+      {oauthError && (
+        <Alert tone="danger" title="OAuth 2.1 enrollment failed" className="mb-4">
+          Upstream authorization did not complete (<code className="font-mono">{oauthError}</code>).{" "}
+          <button className="underline" onClick={() => setParams({}, { replace: true })}>
+            Dismiss
+          </button>
+        </Alert>
+      )}
       {vaults.error && <Alert tone="danger" className="mb-4">{vaults.error}</Alert>}
       {vaults.loading && !vaults.data ? (
         <p className="text-sm text-muted">Loading Vaults…</p>

@@ -119,7 +119,6 @@ impl JitCoordinatorHook {
 #[async_trait::async_trait]
 impl JitApprovalHook for JitCoordinatorHook {
     async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
-        let args = approval_args(&ctx);
         let outcome = self
             .jit
             .request_approval(
@@ -129,7 +128,8 @@ impl JitApprovalHook for JitCoordinatorHook {
                     service: ctx.service,
                     vault: ctx.vault,
                     capability: ctx.capability,
-                    args,
+                    args: ctx.sanitized_args,
+                    call_hash_override: Some(ctx.call_hash),
                 },
                 now_ms(),
             )
@@ -164,34 +164,45 @@ impl JitApprovalHook for JitCoordinatorHook {
     }
 }
 
-/// Reserved argument key binding an Approval Request to the gateway's exact call hash.
-pub const CALL_BINDING_KEY: &str = "_mast_call_hash";
+/// Sliding-window in-memory rate limiter for password auth & step-up attempts.
+pub struct AuthRateLimiter {
+    window_ms: i64,
+    max_attempts: usize,
+    buckets: std::sync::Mutex<HashMap<String, Vec<i64>>>,
+}
 
-/// The gateway hands the hook scrubbed arguments only. When scrubbing did not change
-/// them, they hash to the gateway's `call_hash`, so idempotent retries can claim the
-/// approved Lease. When scrubbing did change them (redacted secrets, truncation,
-/// `keys_only`), distinct real calls could share a scrubbed form; binding the real
-/// `call_hash` keeps each approval tied to exactly one call (fail closed).
-fn approval_args(ctx: &JitCallContext) -> serde_json::Value {
-    let scrubbed_hash = compute_call_hash(
-        ctx.agent.id.as_str(),
-        ctx.service.id.as_str(),
-        &ctx.capability,
-        &ctx.sanitized_args,
-    );
-    if scrubbed_hash == ctx.call_hash {
-        return ctx.sanitized_args.clone();
-    }
-    let mut args = match &ctx.sanitized_args {
-        serde_json::Value::Object(map) => map.clone(),
-        other => {
-            let mut map = serde_json::Map::new();
-            map.insert("arguments".into(), other.clone());
-            map
+impl AuthRateLimiter {
+    pub fn new(window_ms: i64, max_attempts: usize) -> Self {
+        Self {
+            window_ms,
+            max_attempts,
+            buckets: std::sync::Mutex::new(HashMap::new()),
         }
-    };
-    args.insert(CALL_BINDING_KEY.into(), hex::encode(&ctx.call_hash).into());
-    serde_json::Value::Object(args)
+    }
+
+    /// Returns `Ok(())` and records the attempt if within limit; `Err(RateLimited)` otherwise.
+    pub fn check_and_record(&self, key: &str, now: i64) -> MastResult<()> {
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = now - self.window_ms;
+        let entries = map.entry(key.to_owned()).or_default();
+        entries.retain(|ts| *ts > cutoff);
+        if entries.len() >= self.max_attempts {
+            return Err(MastError::RateLimited(
+                "Too many authentication attempts; please wait and try again".into(),
+            ));
+        }
+        entries.push(now);
+        Ok(())
+    }
+
+    pub fn sweep(&self, now: i64) {
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = now - self.window_ms;
+        map.retain(|_, v| {
+            v.retain(|ts| *ts > cutoff);
+            !v.is_empty()
+        });
+    }
 }
 
 pub struct AppInner {
@@ -204,6 +215,8 @@ pub struct AppInner {
     pub dispatcher: Arc<dyn NotificationDispatcher>,
     pub webauthn: Arc<Webauthn>,
     pub challenges: RwLock<HashMap<String, PendingWebAuthnChallenge>>,
+    pub auth_limiter: AuthRateLimiter,
+    pub kdf_semaphore: Arc<tokio::sync::Semaphore>,
     pub public_base_url: String,
     pub public_origin: String,
     /// Origins accepted by the CSRF check (the public origin, plus the `localhost`
@@ -268,6 +281,8 @@ impl AppState {
             dispatcher,
             webauthn: Arc::new(webauthn),
             challenges: RwLock::default(),
+            auth_limiter: AuthRateLimiter::new(60_000, 20),
+            kdf_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             public_origin: public.origin().ascii_serialization(),
             allowed_origins,
             cookie_secure: public.scheme() == "https",
@@ -318,6 +333,7 @@ impl AppState {
             tracing::info!(count = locked.len(), "auto-locked idle vaults");
         }
         let now = now_ms();
+        self.auth_limiter.sweep(now);
         if let Err(error) = self.store.delete_expired_sessions(now).await {
             tracing::warn!(%error, "session sweep failed");
         }

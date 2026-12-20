@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use http::StatusCode;
 use mast_core::*;
 use mast_mcp::{OAuth21ClientSecretPayload, OAuthCallbackMode, StaticSecretPayload};
-use mast_store::ServiceRepo;
+use mast_store::{CredentialRepo, OAuthFlowRepo, ServiceRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -71,7 +71,12 @@ fn parse_upstream_url(raw: &str) -> ApiResult<String> {
         || url.password().is_some()
     {
         return Err(ApiError::validation(
-            "upstream_url must be an http(s) URL without credentials",
+            "upstream_url must be an https URL (or http on loopback) without credentials",
+        ));
+    }
+    if url.scheme() == "http" && !is_loopback(&url) {
+        return Err(ApiError::validation(
+            "non-loopback upstream_url must use https",
         ));
     }
     Ok(url.to_string())
@@ -301,8 +306,13 @@ pub async fn patch(
         }
         service.display_name = name.trim().to_owned();
     }
+    let mut endpoint_changed = false;
     if let Some(url) = body.upstream_url {
-        service.upstream_url = Some(parse_upstream_url(&url)?);
+        let parsed = parse_upstream_url(&url)?;
+        if service.upstream_url.as_deref() != Some(parsed.as_str()) {
+            endpoint_changed = true;
+            service.upstream_url = Some(parsed);
+        }
     }
     if let Some(raw) = body.mcp_transport {
         service.mcp_transport = Some(
@@ -317,17 +327,36 @@ pub async fn patch(
     if let Some(enabled) = body.enabled {
         service.enabled = enabled;
     }
-    service.updated_at = now_ms();
+    let now = now_ms();
+    service.updated_at = now;
     state.store.update_service(&service).await?;
+    if endpoint_changed {
+        // Endpoint change invalidates bound credentials & cached tools so old tokens
+        // can never be sent to a redirected upstream.
+        state
+            .store
+            .delete_credentials_for_service(&service.id)
+            .await?;
+        state
+            .store
+            .update_service_discovered_tools(&service.id, None, now)
+            .await?;
+        service.discovered_tools_json = None;
+        service.tools_synced_at = None;
+    }
     audit_user(
         &*state.store,
         &auth.user.id,
         "service.updated",
         AuditDecision::Info,
-        "service updated",
+        if endpoint_changed {
+            "service endpoint changed; bound credentials invalidated"
+        } else {
+            "service updated"
+        },
         Some(&vault.id),
         Some(&service.id),
-        json!({ "enabled": service.enabled }),
+        json!({ "enabled": service.enabled, "credentials_invalidated": endpoint_changed }),
     )
     .await?;
     Ok(Json(
@@ -454,13 +483,14 @@ pub async fn oauth_paste_redirect(
     let (vault, service) = owned_service(&state, &auth, &id).await?;
     let completed = state
         .oauth
-        .complete_paste_redirect(&body.state, body.pasted_redirect_url.trim(), now_ms())
+        .complete_paste_redirect_for_service(
+            &service.id,
+            &auth.user.id,
+            &body.state,
+            body.pasted_redirect_url.trim(),
+            now_ms(),
+        )
         .await?;
-    if completed.service.id != service.id {
-        return Err(ApiError::validation(
-            "OAuth state belongs to a different service",
-        ));
-    }
     let tools = sync_best_effort(&state, &service.id).await;
     audit_user(
         &*state.store,
@@ -487,13 +517,50 @@ pub async fn oauth_paste_redirect(
 
 pub async fn oauth_callback(
     State(state): State<AppState>,
+    headers: http::HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    // Resolve target vault slug before consuming the flow so errors can return the user
+    // to the exact Vault's Services page.
+    let pending_info = match query.get("state") {
+        Some(flow_state) => match state.store.get_oauth_flow(flow_state).await {
+            Ok(Some(flow)) => {
+                let vault_slug = match state.store.get_service_by_id(&flow.service_id).await {
+                    Ok(Some(svc)) => owned_vault_by_id(&state, &svc.vault_id)
+                        .await
+                        .map(|v| v.slug),
+                    _ => None,
+                };
+                Some((flow.initiated_by_user, vault_slug))
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    let error_redirect = |reason: &str| {
+        if let Some((_, Some(slug))) = &pending_info {
+            Redirect::to(&format!("/vaults/{slug}/services?oauth=error&reason={reason}"))
+                .into_response()
+        } else {
+            Redirect::to(&format!("/vaults?oauth=error&reason={reason}")).into_response()
+        }
+    };
+    // If a browser session is present, verify it matches the initiating User.
+    if let (Some((initiator_id, _)), Some(token)) =
+        (&pending_info, crate::auth::session_token_from_headers(&headers))
+        && let Ok(Some(session)) = state
+            .store
+            .get_session_by_hash(&crate::auth::hash_token(&token), now_ms())
+            .await
+        && &session.user_id != initiator_id
+    {
+        return error_redirect("forbidden");
+    }
     if query.contains_key("error") {
-        return Redirect::to("/vaults?oauth=error&reason=provider_refused").into_response();
+        return error_redirect("provider_refused");
     }
     let (Some(flow_state), Some(code)) = (query.get("state"), query.get("code")) else {
-        return Redirect::to("/vaults?oauth=error&reason=missing_code").into_response();
+        return error_redirect("missing_code");
     };
     let completed = match state
         .oauth
@@ -508,8 +575,7 @@ pub async fn oauth_callback(
         Ok(completed) => completed,
         Err(error) => {
             tracing::warn!(code = error.api_code(), "OAuth callback failed: {error}");
-            return Redirect::to(&format!("/vaults?oauth=error&reason={}", error.api_code()))
-                .into_response();
+            return error_redirect(error.api_code());
         }
     };
     let tools = sync_best_effort(&state, &completed.service.id).await;

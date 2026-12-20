@@ -90,19 +90,30 @@ pub async fn login(
 ) -> ApiResult<Response> {
     let password = SecretString::new(body.password);
     let username = body.username.trim().to_ascii_lowercase();
+    state
+        .auth_limiter
+        .check_and_record(&format!("login:{username}"), now_ms())?;
     let user = state
         .store
         .get_user_by_username(&username)
         .await?
         .filter(|user| user.disabled_at.is_none());
-    let verified = match user.as_ref().and_then(|u| u.password_hash.as_deref()) {
+    let stored_hash = user.as_ref().and_then(|u| u.password_hash.clone());
+    let _permit = state
+        .kdf_semaphore
+        .acquire()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let verified = tokio::task::spawn_blocking(move || match stored_hash.as_deref() {
         Some(hash) => verify_password(&password, hash).unwrap_or(false),
         None => {
             // Equalize timing for unknown users.
             let _ = mast_crypto::hash_password(&password);
             false
         }
-    };
+    })
+    .await
+    .map_err(|_| ApiError::internal())?;
     let Some(user) = user.filter(|_| verified) else {
         audit_login_failure(&state, &username).await?;
         return Err(ApiError::unauthorized("Invalid username or password"));
@@ -192,12 +203,23 @@ pub async fn step_up_password(
     auth: AuthUser,
     ApiJson(body): ApiJson<StepUpPasswordBody>,
 ) -> ApiResult<Json<Value>> {
+    state
+        .auth_limiter
+        .check_and_record(&format!("stepup:{}", auth.user.id), now_ms())?;
     let password = SecretString::new(body.password);
-    let verified = auth
-        .user
-        .password_hash
-        .as_deref()
-        .is_some_and(|hash| verify_password(&password, hash).unwrap_or(false));
+    let stored_hash = auth.user.password_hash.clone();
+    let _permit = state
+        .kdf_semaphore
+        .acquire()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let verified = tokio::task::spawn_blocking(move || {
+        stored_hash
+            .as_deref()
+            .is_some_and(|hash| verify_password(&password, hash).unwrap_or(false))
+    })
+    .await
+    .map_err(|_| ApiError::internal())?;
     if !verified {
         vault_keys::audit_user(
             &*state.store,

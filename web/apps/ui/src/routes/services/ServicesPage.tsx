@@ -44,6 +44,7 @@ export function ServicesPage() {
   const [connecting, setConnecting] = useState<ServiceDto | null>(null);
 
   const oauthConnected = params.get("oauth") === "connected" ? params.get("service") : null;
+  const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
   const vault = data.data?.vault;
   const services = data.data?.services ?? [];
 
@@ -79,6 +80,14 @@ export function ServicesPage() {
       {oauthConnected && (
         <Alert tone="success" title="OAuth 2.1 connected" className="mb-4">
           Credential for <code className="font-mono">{oauthConnected}</code> stored encrypted.{" "}
+          <button className="underline" onClick={() => setParams({}, { replace: true })}>
+            Dismiss
+          </button>
+        </Alert>
+      )}
+      {oauthError && (
+        <Alert tone="danger" title="OAuth 2.1 enrollment failed" className="mb-4">
+          Upstream authorization did not complete (<code className="font-mono">{oauthError}</code>).{" "}
           <button className="underline" onClick={() => setParams({}, { replace: true })}>
             Dismiss
           </button>

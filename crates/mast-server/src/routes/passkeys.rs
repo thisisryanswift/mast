@@ -60,6 +60,7 @@ pub async fn register_start(
     auth: AuthUser,
     ApiJson(body): ApiJson<RegisterStartBody>,
 ) -> ApiResult<Json<Value>> {
+    require_step_up(&auth, state.step_up_window_ms)?;
     let label = body.label.trim().to_owned();
     if label.is_empty() || label.len() > 64 {
         return Err(ApiError::validation("label must be 1-64 characters"));
@@ -103,6 +104,7 @@ pub async fn register_finish(
     auth: AuthUser,
     ApiJson(body): ApiJson<RegisterFinishBody>,
 ) -> ApiResult<Response> {
+    require_step_up(&auth, state.step_up_window_ms)?;
     let Some(ChallengeKind::Registration {
         user_id,
         label,

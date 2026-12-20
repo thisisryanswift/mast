@@ -292,7 +292,7 @@ function GrantsTab() {
 
   const service = useMemo(() => data.data?.services.find((s) => s.id === serviceId) ?? null, [data.data, serviceId]);
   const grant = useMemo(
-    () => data.data?.grants.find((g) => g.agent_id === agentId && g.service_id === serviceId && !g.revoked_at) ?? null,
+    () => data.data?.grants.find((g) => g.agent_id === agentId && g.service_id === serviceId) ?? null,
     [data.data, agentId, serviceId],
   );
 
@@ -322,6 +322,25 @@ function GrantsTab() {
     if (!grant || !confirm("Revoke this Grant? The Agent will lose all access to this Service.")) return;
     try {
       upsert((await api.patchGrant(grant.id, { revoked: true })).grant);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
+  const restoreGrant = async () => {
+    if (!grant) return;
+    try {
+      upsert((await api.patchGrant(grant.id, { revoked: false })).grant);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
+  const deleteGrant = async () => {
+    if (!grant || !confirm("Permanently delete this Grant and its Policy Rules?")) return;
+    try {
+      await api.deleteGrant(grant.id);
+      data.setData((d) => (d ? { ...d, grants: d.grants.filter((x) => x.id !== grant.id) } : d));
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -374,9 +393,22 @@ function GrantsTab() {
               </CardDescription>
             </div>
             {grant && (
-              <Button size="sm" variant="ghost" className="text-rose-300" onClick={revokeGrant}>
-                <XCircle className="h-3.5 w-3.5" /> Revoke Grant
-              </Button>
+              <div className="flex items-center gap-2">
+                {grant.revoked_at ? (
+                  <>
+                    <Button size="sm" variant="primary" onClick={restoreGrant}>
+                      Restore Grant
+                    </Button>
+                    <Button size="sm" variant="ghost" className="text-rose-300" onClick={deleteGrant}>
+                      Delete
+                    </Button>
+                  </>
+                ) : (
+                  <Button size="sm" variant="ghost" className="text-rose-300" onClick={revokeGrant}>
+                    <XCircle className="h-3.5 w-3.5" /> Revoke Grant
+                  </Button>
+                )}
+              </div>
             )}
           </CardHeader>
           <CardContent>

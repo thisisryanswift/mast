@@ -48,29 +48,6 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
         };
     };
 
-    if let Some(lease) = input.active_lease.filter(|lease| {
-        lease.grant_id == grant.id
-            && lease.capability == input.capability
-            && lease.revoked_at.is_none()
-            && lease.expires_at > input.now_ms
-            && lease.remaining_uses.is_none_or(|uses| uses > 0)
-            && lease.call_hash.as_ref().is_none_or(|hash| {
-                *hash
-                    == compute_call_hash(
-                        grant.agent_id.as_str(),
-                        grant.service_id.as_str(),
-                        input.capability,
-                        input.args,
-                    )
-            })
-    }) {
-        return PolicyDecision::Allow {
-            reason: "Active Lease".into(),
-            matched_rule_id: None,
-            lease_id: Some(lease.id.clone()),
-        };
-    }
-
     let matched = input
         .rules
         .iter()
@@ -93,6 +70,37 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
             };
             (precedence, rule.priority, &rule.id)
         });
+
+    // Explicit Deny ALWAYS wins, even over an active TTL or call-bound Lease (ADR 0003).
+    if let Some(rule) = matched.filter(|rule| rule.effect == PolicyEffect::Deny) {
+        return PolicyDecision::Deny {
+            reason: "Matched Deny Policy Rule".into(),
+            matched_rule_id: Some(rule.id.clone()),
+        };
+    }
+
+    if let Some(lease) = input.active_lease.filter(|lease| {
+        lease.grant_id == grant.id
+            && lease.capability == input.capability
+            && lease.revoked_at.is_none()
+            && lease.expires_at > input.now_ms
+            && lease.remaining_uses.is_none_or(|uses| uses > 0)
+            && lease.call_hash.as_ref().is_none_or(|hash| {
+                *hash
+                    == compute_call_hash(
+                        grant.agent_id.as_str(),
+                        grant.service_id.as_str(),
+                        input.capability,
+                        input.args,
+                    )
+            })
+    }) {
+        return PolicyDecision::Allow {
+            reason: "Active Lease".into(),
+            matched_rule_id: None,
+            lease_id: Some(lease.id.clone()),
+        };
+    }
 
     match matched {
         Some(rule) => {

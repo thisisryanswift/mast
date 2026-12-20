@@ -645,6 +645,36 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             .await
     }
 
+    /// Validates that `expected_state` belongs to `expected_service_id` and `expected_user_id`
+    /// BEFORE consuming the pending flow or exchanging/persisting any tokens.
+    pub async fn complete_paste_redirect_for_service(
+        &self,
+        expected_service_id: &ServiceId,
+        expected_user_id: &UserId,
+        expected_state: &str,
+        pasted_redirect_url: &str,
+        now_ms: i64,
+    ) -> MastResult<CompletedOAuthFlow> {
+        let pending = self
+            .store
+            .get_oauth_flow(expected_state)
+            .await?
+            .ok_or_else(|| MastError::Unauthorized("Unknown or expired OAuth state".into()))?;
+        if pending.expires_at <= now_ms {
+            let _ = self.store.consume_oauth_flow(expected_state).await;
+            return Err(MastError::Unauthorized("OAuth state expired".into()));
+        }
+        if &pending.service_id != expected_service_id
+            || &pending.initiated_by_user != expected_user_id
+        {
+            return Err(MastError::Forbidden(
+                "OAuth state does not belong to this service or user".into(),
+            ));
+        }
+        self.complete_paste_redirect(expected_state, pasted_redirect_url, now_ms)
+            .await
+    }
+
     pub async fn get_valid_upstream_auth_header(
         &self,
         service: &Service,

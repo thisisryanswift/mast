@@ -5,7 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_store::{GrantListFilter, GrantRepo};
+use mast_store::{GrantListFilter, GrantRepo, ServiceRepo};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -185,6 +185,7 @@ pub async fn patch(
     }
     validate_limits(grant.max_pending_approvals, grant.deny_cooldown_seconds)?;
     let now = now_ms();
+    let revoking = matches!(body.revoked, Some(true));
     match body.revoked {
         Some(true) if grant.revoked_at.is_none() => grant.revoked_at = Some(now),
         Some(false) => grant.revoked_at = None,
@@ -192,13 +193,22 @@ pub async fn patch(
     }
     grant.updated_at = now;
     state.store.update_grant(&grant).await?;
+    if revoking {
+        let _ = mast_store::ApprovalRepo::revoke_leases_for_grant(&*state.store, &grant.id, now)
+            .await?;
+    }
+    let vault_id = state
+        .store
+        .get_service_by_id(&grant.service_id)
+        .await?
+        .map(|s| s.vault_id);
     audit_user(
         &*state.store,
         &auth.user.id,
         "grant.updated",
         AuditDecision::Info,
         "grant updated",
-        None,
+        vault_id.as_ref(),
         Some(&grant.service_id),
         json!({ "grant_id": grant.id, "revoked": grant.revoked_at.is_some() }),
     )
@@ -223,13 +233,18 @@ pub async fn put_rules(
     let grant = owned_grant(&state, &auth, &id).await?;
     let rules = build_rules(&grant.id, body.rules)?;
     state.store.replace_policy_rules(&grant.id, &rules).await?;
+    let vault_id = state
+        .store
+        .get_service_by_id(&grant.service_id)
+        .await?
+        .map(|s| s.vault_id);
     audit_user(
         &*state.store,
         &auth.user.id,
         "grant.rules_replaced",
         AuditDecision::Info,
         "policy rules replaced",
-        None,
+        vault_id.as_ref(),
         Some(&grant.service_id),
         json!({
             "grant_id": grant.id,
@@ -249,6 +264,11 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let grant = owned_grant(&state, &auth, &id).await?;
+    let vault_id = state
+        .store
+        .get_service_by_id(&grant.service_id)
+        .await?
+        .map(|s| s.vault_id);
     state.store.delete_grant(&grant.id).await?;
     audit_user(
         &*state.store,
@@ -256,7 +276,7 @@ pub async fn delete(
         "grant.deleted",
         AuditDecision::Info,
         "grant deleted",
-        None,
+        vault_id.as_ref(),
         Some(&grant.service_id),
         json!({ "grant_id": grant.id }),
     )

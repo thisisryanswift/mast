@@ -246,6 +246,16 @@ impl OAuthFlowRepo for SqliteStore {
         )
     }
 
+    async fn get_oauth_flow(&self, state: &str) -> MastResult<Option<OAuthPendingFlow>> {
+        map_opt(
+            sqlx::query("SELECT * FROM oauth_pending_flows WHERE state = ?")
+                .bind(state)
+                .fetch_optional(self.pool())
+                .await,
+            rows::oauth_flow,
+        )
+    }
+
     async fn consume_oauth_flow(&self, state: &str) -> MastResult<Option<OAuthPendingFlow>> {
         let mut tx = self.begin_immediate().await?;
         let row = sqlx::query("DELETE FROM oauth_pending_flows WHERE state = ? RETURNING *")

@@ -244,4 +244,34 @@ impl ApprovalRepo for SqliteStore {
         tx.commit().await.map_err(map_sqlx)?;
         Ok(Some(lease))
     }
+
+    async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64> {
+        affected(
+            sqlx::query(
+                "UPDATE ephemeral_leases SET revoked_at = ? \
+                 WHERE grant_id = ? AND revoked_at IS NULL",
+            )
+            .bind(now_ms)
+            .bind(grant_id.as_str())
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn revoke_leases_for_vault(&self, vault_id: &VaultId, now_ms: i64) -> MastResult<u64> {
+        affected(
+            sqlx::query(
+                "UPDATE ephemeral_leases SET revoked_at = ? \
+                 WHERE revoked_at IS NULL AND grant_id IN ( \
+                     SELECT g.id FROM grants g \
+                     JOIN services s ON s.id = g.service_id \
+                     WHERE s.vault_id = ? \
+                 )",
+            )
+            .bind(now_ms)
+            .bind(vault_id.as_str())
+            .execute(self.pool())
+            .await,
+        )
+    }
 }

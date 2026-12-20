@@ -16,6 +16,7 @@ impl Session {
         let password = read_secret_env(password_env)?;
         let client = reqwest::Client::builder()
             .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
         let base = base.trim_end_matches('/').to_owned();

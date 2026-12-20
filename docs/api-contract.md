@@ -46,8 +46,8 @@ Authoritative REST + WebAuthn + MCP contract between `crates/mast-server` and `w
   Response `200 OK`: `{ "step_up_valid_until": number }`
 
 - **WebAuthn / Passkeys:**
-  - `POST /api/v1/auth/passkeys/register/start` (auth required) Body: `{ "label": string }` → `{ "challenge_id": string, "publicKey": PublicKeyCredentialCreationOptions }`
-  - `POST /api/v1/auth/passkeys/register/finish` Body: `{ "challenge_id": string, "label": string, "credential": object }` → `201 Created` `{ "passkey": PasskeyDto }`
+  - `POST /api/v1/auth/passkeys/register/start` (step-up required) Body: `{ "label": string }` → `{ "challenge_id": string, "publicKey": PublicKeyCredentialCreationOptions }`
+  - `POST /api/v1/auth/passkeys/register/finish` (step-up required) Body: `{ "challenge_id": string, "label": string, "credential": object }` → `201 Created` `{ "passkey": PasskeyDto }`
   - `DELETE /api/v1/auth/passkeys/:id` (step-up required) → `204 No Content`
   - `POST /api/v1/auth/passkeys/login/start` Body: `{ "username": string }` → `{ "challenge_id": string, "publicKey": PublicKeyCredentialRequestOptions }`
   - `POST /api/v1/auth/passkeys/login/finish` Body: `{ "challenge_id": string, "credential": object }` → `200 OK` `{ "user": UserDto, "step_up_valid_until": number }`
@@ -139,7 +139,7 @@ type VaultDto = {
 - `POST /api/v1/services/:id/oauth/paste-redirect` (step-up required)
   Body: `{ "state": string, "pasted_redirect_url": string }`
   Response `200 OK`: `{ "service": ServiceDto, "oauth_connected": true, "tools_discovered": number }`
-- `GET /oauth/callback?code=...&state=...&iss=...` → Completes PKCE exchange, stores encrypted OAuth tokens, redirects browser to `/vaults/:vaultSlug/services?oauth=connected&service=:serviceSlug`.
+- `GET /oauth/callback?code=...&state=...&iss=...` → Completes PKCE exchange, stores encrypted OAuth tokens, redirects browser to `/vaults/:vaultSlug/services?oauth=connected&service=:serviceSlug` (or `/vaults/:vaultSlug/services?oauth=error&reason=:code` / `/vaults?oauth=error&reason=:code` on failure).
 - `POST /api/v1/services/:id/tools/sync` → `{ "service": ServiceDto, "tools": DiscoveredToolDto[] }`
 
 ```ts
