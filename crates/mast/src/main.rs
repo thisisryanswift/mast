@@ -234,6 +234,12 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     }
     let proxy_listener = match proxy_bind {
         Some(addr) => {
+            if !addr.ip().is_loopback() {
+                tracing::warn!(
+                    %addr,
+                    "MITM CONNECT proxy bound to non-loopback address; Proxy-Authorization is cleartext HTTP — keep behind a private tailnet or loopback"
+                );
+            }
             let ca = Arc::new(MitmCa::generate().map_err(|e| e.to_string())?);
             config.mitm_ca = Some(ca);
             Some(

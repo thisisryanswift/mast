@@ -121,6 +121,8 @@ export type ServiceDto = {
   audit_redaction_mode: AuditRedactionMode;
   has_credential: boolean;
   credential_expires_at: number | null;
+  allow_break_glass_checkout?: boolean;
+  static_header_name?: string | null;
   mcp_endpoint_path: string;
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;

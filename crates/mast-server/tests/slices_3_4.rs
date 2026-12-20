@@ -1250,6 +1250,7 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
         client_secret: Some(SecretString::new("idp-client-secret")),
         scopes: OidcProviderConfig::default_scopes(),
         allow_loopback_http: true,
+        allow_email_linking: true,
     };
     assert!(!format!("{provider:?}").contains("idp-client-secret"));
     let mut h = Harness::start_with(move |config| config.oidc_providers = vec![provider]).await;
@@ -1279,6 +1280,18 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
                 .await
                 .unwrap();
             assert_eq!(login.status(), StatusCode::FOUND);
+            let oidc_cookie = login
+                .headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|s| {
+                    s.split(';')
+                        .next()
+                        .filter(|p| p.starts_with("mast_oidc_state="))
+                })
+                .expect("login must set mast_oidc_state binding cookie")
+                .to_owned();
             let location = login.headers()[LOCATION].to_str().unwrap().to_owned();
             assert!(location.starts_with(&format!("{idp_base}/authorize?")));
             assert_eq!(
@@ -1309,6 +1322,7 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
                 .get(format!(
                     "{base}/api/v1/auth/oidc/callback?code={code}&state={state}"
                 ))
+                .header(COOKIE, oidc_cookie)
                 .send()
                 .await
                 .unwrap()
@@ -1340,6 +1354,27 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
     let relogin = sso("sub-admin", "renamed@example.test", false).await;
     assert_eq!(relogin.headers()[LOCATION], "/vaults");
     h.cookie = session_cookie(relogin.headers());
+
+    // Missing browser binding cookie (Login CSRF attempt) is rejected.
+    let csrf_login = h
+        .client
+        .get(format!("{}/api/v1/auth/oidc/login?provider=mock", h.base))
+        .send()
+        .await
+        .unwrap();
+    let csrf_state =
+        query_param(csrf_login.headers()[LOCATION].to_str().unwrap(), "state").unwrap();
+    let csrf_cb = h
+        .client
+        .get(format!(
+            "{}/api/v1/auth/oidc/callback?code=any&state={csrf_state}",
+            h.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_cb.headers()[LOCATION], "/login?oidc=error");
+    assert!(session_cookie(csrf_cb.headers()).is_none());
 
     // A replayed / unknown state is rejected.
     let replay = h
@@ -1398,6 +1433,20 @@ async fn invites_cross_user_grants_and_bundles() {
         .post("/api/v1/auth/register", register("mast_inv_bogus".into()))
         .await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    // Email-bound invite refuses registration with a different email address.
+    let wrong_email = h
+        .post(
+            "/api/v1/auth/register",
+            json!({
+                "invite_token": invite_token,
+                "username": "mallory",
+                "display_name": "Mallory",
+                "email": "mallory@example.test",
+                "password": PASSWORD,
+            }),
+        )
+        .await;
+    assert_eq!(wrong_email.status, StatusCode::FORBIDDEN);
     let bob = h
         .post("/api/v1/auth/register", register(invite_token.clone()))
         .await;
@@ -1405,6 +1454,7 @@ async fn invites_cross_user_grants_and_bundles() {
     assert_eq!(bob.body["user"]["role"], "member");
     assert_eq!(bob.body["default_vault"]["slug"], "personal");
     assert_eq!(bob.body["default_vault"]["unlocked"], true);
+    let bob_vault = bob.body["default_vault"]["id"].as_str().unwrap().to_owned();
     let bob_cookie = h.cookie.clone();
     assert!(bob_cookie.is_some() && bob_cookie != alice_cookie);
     h.cookie = None;
@@ -1417,13 +1467,27 @@ async fn invites_cross_user_grants_and_bundles() {
         "invites are single-use"
     );
 
-    // Bob is not an admin; his Agent cannot see Alice's Service yet.
+    // Bob is not an admin; he cannot list users/invites or create loopback/CIDR egress overrides.
     h.cookie = bob_cookie.clone();
     assert_eq!(h.get("/api/v1/users").await.status, StatusCode::FORBIDDEN);
     assert_eq!(
         h.get("/api/v1/users/invites").await.status,
         StatusCode::FORBIDDEN
     );
+    let bob_ssrf = h
+        .post(
+            &format!("/api/v1/vaults/{bob_vault}/services"),
+            json!({
+                "slug": "ssrf-attempt",
+                "display_name": "SSRF",
+                "service_kind": "http_upstream",
+                "upstream_url": "http://127.0.0.1:9999",
+                "auth_mode": "none",
+                "proxy_config": { "allowed_cidrs": ["127.0.0.1/32"] }
+            }),
+        )
+        .await;
+    assert_eq!(bob_ssrf.status, StatusCode::FORBIDDEN);
     let (bob_agent, bob_token) = h.agent_with_token("bob-bot").await;
     let init = rpc(
         1,

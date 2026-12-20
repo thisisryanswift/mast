@@ -314,6 +314,7 @@ pub trait AuditRepo: Send + Sync {
 #[async_trait]
 pub trait InviteRepo: Send + Sync {
     async fn create_invite(&self, invite: &UserInvite) -> MastResult<()>;
+    async fn get_invite_by_token_hash(&self, token_hash: &[u8]) -> MastResult<Option<UserInvite>>;
     async fn list_invites(&self) -> MastResult<Vec<UserInvite>>;
     async fn delete_invite(&self, id: &UserInviteId) -> MastResult<bool>;
     /// Atomically consumes a valid unaccepted, unexpired invite and creates the new User,

@@ -54,6 +54,10 @@ pub struct OidcProviderConfig {
     /// Permit plain-HTTP loopback endpoints (local testing only). HTTPS otherwise.
     #[serde(default)]
     pub allow_loopback_http: bool,
+    /// Explicitly opt in to first-login auto-linking by verified OIDC email against
+    /// existing local accounts. Defaults to `false` (require pre-linked `oidc_identities`).
+    #[serde(default)]
+    pub allow_email_linking: bool,
 }
 
 fn default_oidc_scopes() -> Vec<String> {
@@ -78,6 +82,7 @@ impl OidcProviderConfig {
 pub struct PendingOidcState {
     pub provider_id: String,
     pub nonce: String,
+    pub browser_token: String,
     pub code_verifier: SecretString,
     pub expires_at: Instant,
 }
@@ -442,15 +447,17 @@ impl AppState {
             .retain(|_, pending| pending.expires_at > instant);
     }
 
-    /// Stores a pending OIDC login under a fresh random `state` and returns it.
+    /// Stores a pending OIDC login under a fresh random `state` and returns `(state, browser_token)`.
     pub fn insert_oidc_state(
         &self,
         provider_id: &str,
         nonce: String,
         code_verifier: SecretString,
-    ) -> String {
+    ) -> (String, String) {
         let (id, _) = mast_crypto::generate_session_token();
         let id = id.expose_secret().to_owned();
+        let (browser_token, _) = mast_crypto::generate_session_token();
+        let browser_token = browser_token.expose_secret().to_owned();
         let now = Instant::now();
         let mut states = self.oidc_states_write();
         states.retain(|_, pending| pending.expires_at > now);
@@ -459,11 +466,12 @@ impl AppState {
             PendingOidcState {
                 provider_id: provider_id.to_owned(),
                 nonce,
+                browser_token: browser_token.clone(),
                 code_verifier,
                 expires_at: now + OIDC_STATE_TTL,
             },
         );
-        id
+        (id, browser_token)
     }
 
     /// Single-use: removes the pending OIDC state even if it already expired.

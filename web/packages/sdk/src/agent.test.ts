@@ -288,15 +288,31 @@ describe("MastAgentClient — SSH CA & secrets", () => {
     expect(fetch.mock.calls[0]![1]!.method).toBe("GET");
   });
 
-  it("checks out a secret with a reason and maps a disabled checkout to a typed error", async () => {
+  it("checks out a secret with a reason, handles 202 pending_approval, and maps disabled checkout to a typed error", async () => {
     const fetch = vi
       .fn<FetchLike>()
       .mockResolvedValueOnce(json(200, { username: "u", password: "p", url: null, custom_fields: {} }))
+      .mockResolvedValueOnce(
+        json(202, {
+          status: "pending_approval",
+          approval_id: "01APR",
+          review_path: "/approvals/01APR",
+          expires_at: 999999,
+          retry_hint: "retry once approved",
+        }),
+      )
       .mockResolvedValueOnce(json(403, { error: { code: "forbidden", message: "Break-glass checkout disabled" } }));
     const c = client(fetch);
 
-    await expect(c.checkoutSecret("01SVC", { reason: "incident 42" })).resolves.toMatchObject({ username: "u" });
+    await expect(c.checkoutSecret("01SVC", { reason: "incident 42" })).resolves.toMatchObject({
+      status: "ok",
+      username: "u",
+    });
     expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string)).toEqual({ reason: "incident 42" });
+    await expect(c.checkoutSecret("01SVC", { reason: "needs approval" })).resolves.toMatchObject({
+      status: "pending_approval",
+      approval_id: "01APR",
+    });
     await expect(c.checkoutSecret("01SVC", { reason: "again" })).rejects.toMatchObject({
       status: 403,
       code: "forbidden",

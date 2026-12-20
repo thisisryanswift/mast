@@ -161,7 +161,12 @@ export function RotateCredentialDialog({
   const kind = service ? rotationKind(service) : null;
 
   useEffect(() => {
-    setF({ ...blankRotation, header_name: service?.auth_mode === "static_header" ? "X-API-Key" : "", url: service?.upstream_url ?? "" });
+    setF({
+      ...blankRotation,
+      header_name: service?.static_header_name ?? (service?.auth_mode === "static_header" ? "X-API-Key" : ""),
+      url: service?.upstream_url ?? "",
+      allow_break_glass_checkout: service?.allow_break_glass_checkout ?? false,
+    });
     setError(null);
     setNewKey(null);
   }, [service]);

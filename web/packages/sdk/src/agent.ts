@@ -2,6 +2,8 @@ import { MastSdkError } from "./errors.js";
 import { enc, normalizeBaseUrl, readJson, resolveFetch, type FetchLike, type HttpOptions } from "./http.js";
 import { extractRpcResponse, parseMcpCallResult, type McpCallOutcome, type McpTool } from "./mcp.js";
 import type {
+  SecretCheckoutOutcome,
+  SecretCheckoutPending,
   SecretCheckoutRequest,
   SecretCheckoutResponse,
   SshCaPublicKeyResponse,
@@ -189,9 +191,23 @@ export class MastAgentClient {
     return this.#json<SshCaPublicKeyResponse>("GET", `/api/v1/services/${enc(serviceId)}/ssh/ca-pubkey`);
   }
 
-  /** Break-glass raw secret checkout (disabled unless the item opted in and policy allows/approves). */
-  checkoutSecret(serviceId: string, req: SecretCheckoutRequest): Promise<SecretCheckoutResponse> {
+  /**
+   * Break-glass raw secret checkout (disabled unless the item opted in and policy allows/approves).
+   * Resolves with `status: "ok"` on `200`, or `status: "pending_approval"` on `202` when a JIT
+   * approval ticket was created.
+   */
+  async checkoutSecret(serviceId: string, req: SecretCheckoutRequest): Promise<SecretCheckoutOutcome> {
     if (!req.reason?.trim()) throw new Error("checkoutSecret requires a non-empty reason");
-    return this.#json<SecretCheckoutResponse>("POST", `/api/v1/services/${enc(serviceId)}/secret/checkout`, req);
+    const res = await this.#send(`/api/v1/services/${enc(serviceId)}/secret/checkout`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    if (res.status === 202) {
+      const pending = (await readJson<SecretCheckoutPending>(res));
+      return { ...pending, status: "pending_approval" };
+    }
+    const secret = await readJson<SecretCheckoutResponse>(res);
+    return { status: "ok", ...secret };
   }
 }

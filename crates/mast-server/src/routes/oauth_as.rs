@@ -423,6 +423,9 @@ pub async fn authorize_decision(
     let Some(auth) = authenticate(&headers, &state).await.ok().flatten() else {
         return ApiError::unauthorized("Authentication required").into_response();
     };
+    if let Err(error) = crate::auth::require_step_up(&auth, state.step_up_window_ms) {
+        return error.into_response();
+    }
     let Some(params) = parse_body(&headers, &body) else {
         return ApiError::validation("Invalid request body").into_response();
     };

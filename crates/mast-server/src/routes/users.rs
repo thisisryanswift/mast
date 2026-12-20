@@ -235,9 +235,10 @@ pub async fn register(
     let invite_token = SecretString::new(body.invite_token);
     let password = SecretString::new(body.password);
     let username = body.username.trim().to_ascii_lowercase();
+    let now_check = now_ms();
     state
         .auth_limiter
-        .check_and_record(&format!("register:{username}"), now_ms())?;
+        .check_and_record(&format!("register:{username}"), now_check)?;
     validate_slug("username", &username)?;
     validate_password(&password)?;
     let display_name = body.display_name.trim().to_owned();
@@ -256,6 +257,30 @@ pub async fn register(
         ));
     }
     let token_hash = invite_token_hash(invite_token.expose_secret());
+    state.auth_limiter.check_and_record(
+        &format!("register-tok:{}", hex::encode(&token_hash[..8])),
+        now_check,
+    )?;
+    // Cheap pre-KDF invite verification so attackers cannot exhaust Argon2id CPU
+    // with arbitrary usernames and bogus or email-mismatched invite tokens.
+    let pending_invite = state
+        .store
+        .get_invite_by_token_hash(&token_hash)
+        .await?
+        .filter(|inv| inv.accepted_at.is_none() && inv.expires_at > now_check)
+        .ok_or_else(|| ApiError::unauthorized("Invalid, used, or expired invite token"))?;
+    let email = if let Some(bound_email) = pending_invite.email.as_deref() {
+        if let Some(submitted) = email.as_deref()
+            && !submitted.eq_ignore_ascii_case(bound_email)
+        {
+            return Err(ApiError::forbidden(
+                "Invite is bound to a different email address",
+            ));
+        }
+        Some(bound_email.to_owned())
+    } else {
+        email
+    };
     let password_hash = {
         let _permit = state
             .kdf_semaphore

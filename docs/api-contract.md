@@ -1,6 +1,6 @@
-# MAST HTTP API Contract (Slice 1 & Slice 2)
+# MAST HTTP API Contract (Slices 1–4)
 
-Authoritative REST + WebAuthn + MCP contract between `crates/mast-server` and `web/apps/ui`.
+Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-server`, `web/apps/ui`, and `web/packages/sdk`.
 
 ## Conventions
 - **Base path (management UI/API):** `/api/v1`
@@ -385,13 +385,14 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - **SSH Certificate Authority:**
   - `GET /api/v1/services/:id/ssh/ca-pubkey` (human auth OR granted Agent Bearer) → `{ "service_id": string, "ca_public_key": string }`
   - `POST /api/v1/services/:id/ssh/sign` (Agent Bearer auth; policy capability `"ssh:sign"` with optional `arg_equals`/`arg_allowed_values` constraints on `principals`, `force_command`, `ttl_seconds`)
-    Body: `{ "public_key": string, "principals": string[], "ttl_seconds"?: number, "force_command"?: string }`
+    Body: `{ "public_key": string, "principals": string[], "ttl_seconds"?: number, "force_command"?: string, "source_address"?: string }`
     Response `200 OK`: `{ "certificate": string, "ca_public_key": string, "serial": number, "valid_after": number, "valid_before": number, "principals": string[] }` *(TTL strictly clamped to `60..=900` seconds, default `300`)*
 
 - **Generic Login / Password Break-Glass Checkout:**
   - `POST /api/v1/services/:id/secret/checkout` (Agent Bearer auth; disabled unless `service.config_json.allow_break_glass_checkout == true` AND policy capability `"secret:checkout"` resolves to `allow` or approved JIT `ask`)
     Body: `{ "reason": string }`
     Response `200 OK`: `{ "username": string, "password": string, "url": string | null, "custom_fields": Record<string, string> }`
+    Response `202 Accepted` *(when policy is `ask` and inline hold expires without approval)*: `{ "status": "pending_approval", "approval_id": string, "review_path": string, "expires_at": number, "retry_hint": string }`
 
 ---
 
@@ -432,7 +433,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
     Response `201 Created`: `{ "bundle": BundleDto }`
   - `PATCH /api/v1/bundles/:id` (step-up) → `{ "bundle": BundleDto }`
   - `DELETE /api/v1/bundles/:id` (step-up) → `204 No Content`
-  - **Agent Plane:** `POST /mcp/bundles/:bundle` (Streamable HTTP JSON-RPC; aggregates filtered `tools/list` as `<tool_prefix>__<tool>` across bundled Services the Agent has active Grants for, and dispatches `tools/call` to the matching Service with full policy, JIT approval, and audit enforcement).
+  - **Agent Plane:** `POST /mcp/bundles/:bundle` and `POST /mcp/u/:username/bundles/:bundle` (Streamable HTTP JSON-RPC; aggregates filtered `tools/list` as `<tool_prefix>__<tool>` across bundled Services the Agent has active Grants for, and dispatches `tools/call` to the matching Service with full policy, JIT approval, and audit enforcement).
 
 ```ts
 type UserInviteDto = {

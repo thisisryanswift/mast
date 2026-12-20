@@ -78,6 +78,12 @@ pub async fn service_dto<S: Store + ?Sized>(
         .filter(|c| c.credential_kind != CredentialKind::Oauth21Client)
         .filter_map(|c| c.expires_at)
         .min();
+    let cfg: Value = serde_json::from_str(&service.config_json).unwrap_or(Value::Null);
+    let allow_break_glass_checkout = cfg["allow_break_glass_checkout"].as_bool().unwrap_or(false);
+    let static_header_name = cfg["inject_header"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok(json!({
         "id": service.id,
         "vault_id": service.vault_id,
@@ -91,6 +97,8 @@ pub async fn service_dto<S: Store + ?Sized>(
         "audit_redaction_mode": service.audit_redaction_mode.as_str(),
         "has_credential": has_credential,
         "credential_expires_at": credential_expires_at,
+        "allow_break_glass_checkout": allow_break_glass_checkout,
+        "static_header_name": static_header_name,
         "mcp_endpoint_path": format!("/mcp/{}/{}", vault.slug, service.slug),
         "discovered_tools": discovered_tools(service).iter().map(tool_dto).collect::<Vec<_>>(),
         "tools_synced_at": service.tools_synced_at,

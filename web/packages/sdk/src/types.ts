@@ -8,6 +8,7 @@ export type SshSignRequest = {
   /** Clamped server-side to 60..=900 seconds (default 300). */
   ttl_seconds?: number;
   force_command?: string;
+  source_address?: string;
 };
 
 export type SshSignResponse = {
@@ -28,6 +29,16 @@ export type SecretCheckoutResponse = {
   url: string | null;
   custom_fields: Record<string, string>;
 };
+export type SecretCheckoutPending = {
+  status: "pending_approval";
+  approval_id: string;
+  review_path: string;
+  expires_at: number;
+  retry_hint: string;
+};
+export type SecretCheckoutOutcome =
+  | ({ status: "ok" } & SecretCheckoutResponse)
+  | SecretCheckoutPending;
 
 // Management plane (subset used by scripts)
 export type UserDto = {
@@ -68,6 +79,8 @@ export type ServiceDto = {
   audit_redaction_mode: "keys_only" | "truncated_scrubbed";
   has_credential: boolean;
   credential_expires_at: number | null;
+  allow_break_glass_checkout?: boolean;
+  static_header_name?: string | null;
   mcp_endpoint_path: string;
   discovered_tools: { name: string; description: string | null }[];
   tools_synced_at: number | null;

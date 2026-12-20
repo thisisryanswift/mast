@@ -281,13 +281,22 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             .authenticate(token, now_ms())
             .await
             .map_err(status_for_authentication)?;
-        let vault = self
+        let vault = match self
             .broker
             .store
-            .find_unique_vault_by_slug(slug)
+            .get_vault_by_owner_slug(&agent.owner_user_id, slug)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?
-            .ok_or(StatusCode::FORBIDDEN)?;
+        {
+            Some(vault) => vault,
+            None => self
+                .broker
+                .store
+                .find_unique_vault_by_slug(slug)
+                .await
+                .map_err(|_| StatusCode::FORBIDDEN)?
+                .ok_or(StatusCode::FORBIDDEN)?,
+        };
         let service_id = self
             .match_service(&agent, &vault, &host, now_ms())
             .await

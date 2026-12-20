@@ -140,7 +140,7 @@ pub async fn resolve_agent_target(
     now: i64,
 ) -> ApiResult<(Vault, Service)> {
     let not_found = || ApiError::not_found(not_found_message);
-    let vault = match target.username {
+    let (vault, service) = match target.username {
         Some(username) => {
             let user = state
                 .store
@@ -148,35 +148,77 @@ pub async fn resolve_agent_target(
                 .await?
                 .filter(|user| user.disabled_at.is_none())
                 .ok_or_else(not_found)?;
-            state
+            let vault = state
                 .store
                 .get_vault_by_owner_slug(&user.id, target.vault)
                 .await?
-                .ok_or_else(not_found)?
+                .ok_or_else(not_found)?;
+            let service = state
+                .store
+                .get_service_by_vault_slug(&vault.id, target.service)
+                .await?
+                .ok_or_else(not_found)?;
+            (vault, service)
         }
-        None => match state
-            .store
-            .get_vault_by_owner_slug(&agent.owner_user_id, target.vault)
-            .await?
-        {
-            Some(vault) => vault,
-            None => match state.store.find_unique_vault_by_slug(target.vault).await {
-                Ok(Some(vault)) => vault,
-                Ok(None) => return Err(not_found()),
-                Err(MastError::Conflict(_)) => {
-                    return Err(ApiError::conflict(
-                        "Vault slug is ambiguous; use the /u/{username}/{vault}/{service} form",
-                    ));
+        None => {
+            // Try the Agent owner's own Vault first.
+            let owned_match = match state
+                .store
+                .get_vault_by_owner_slug(&agent.owner_user_id, target.vault)
+                .await?
+            {
+                Some(vault) => state
+                    .store
+                    .get_service_by_vault_slug(&vault.id, target.service)
+                    .await?
+                    .map(|service| (vault, service)),
+                None => None,
+            };
+            if let Some(found) = owned_match {
+                found
+            } else {
+                // Fall back ONLY to Services where this Agent already holds an
+                // active Grant; never return 409 Conflict (which leaks foreign slugs).
+                let grants = state
+                    .store
+                    .list_grants_for_user(
+                        &agent.owner_user_id,
+                        &mast_store::GrantListFilter {
+                            agent_id: Some(agent.id.clone()),
+                            service_id: None,
+                            vault_id: None,
+                        },
+                    )
+                    .await?;
+                let mut matches = Vec::new();
+                for grant in grants {
+                    if grant.revoked_at.is_some() || grant.expires_at.is_some_and(|exp| exp <= now)
+                    {
+                        continue;
+                    }
+                    let Some(service) = state.store.get_service_by_id(&grant.service_id).await?
+                    else {
+                        continue;
+                    };
+                    if service.slug != target.service {
+                        continue;
+                    }
+                    let Some(vault) = state.store.get_vault_by_id(&service.vault_id).await? else {
+                        continue;
+                    };
+                    if vault.slug == target.vault && grant.granted_by_user_id == vault.owner_user_id
+                    {
+                        matches.push((vault, service));
+                    }
                 }
-                Err(error) => return Err(error.into()),
-            },
-        },
+                if matches.len() == 1 {
+                    matches.remove(0)
+                } else {
+                    return Err(not_found());
+                }
+            }
+        }
     };
-    let service = state
-        .store
-        .get_service_by_vault_slug(&vault.id, target.service)
-        .await?
-        .ok_or_else(not_found)?;
     if vault.owner_user_id != agent.owner_user_id
         && active_grant(state, agent, &vault, &service, now)
             .await?

@@ -30,6 +30,17 @@ impl InviteRepo for SqliteStore {
         )
     }
 
+    async fn get_invite_by_token_hash(&self, token_hash: &[u8]) -> MastResult<Option<UserInvite>> {
+        sqlx::query("SELECT * FROM user_invites WHERE token_hash = ?")
+            .bind(token_hash)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(map_sqlx)?
+            .as_ref()
+            .map(rows::user_invite)
+            .transpose()
+    }
+
     async fn list_invites(&self) -> MastResult<Vec<UserInvite>> {
         map_all(
             sqlx::query("SELECT * FROM user_invites ORDER BY created_at DESC, id DESC")
@@ -73,6 +84,18 @@ impl InviteRepo for SqliteStore {
             ));
         };
         let mut invite = rows::user_invite(&row)?;
+        let effective_email = if let Some(bound_email) = invite.email.as_deref() {
+            if let Some(submitted) = u.email.as_deref()
+                && !submitted.eq_ignore_ascii_case(bound_email)
+            {
+                return Err(MastError::Forbidden(
+                    "Invite is bound to a different email address".to_string(),
+                ));
+            }
+            Some(bound_email.to_owned())
+        } else {
+            u.email.clone()
+        };
 
         sqlx::query(
             "INSERT INTO users (id, username, display_name, email, password_hash, role, \
@@ -81,7 +104,7 @@ impl InviteRepo for SqliteStore {
         .bind(u.id.as_str())
         .bind(&u.username)
         .bind(&u.display_name)
-        .bind(&u.email)
+        .bind(&effective_email)
         .bind(&u.password_hash)
         .bind(invite.role.as_str())
         .bind(u.disabled_at)

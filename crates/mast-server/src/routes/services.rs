@@ -232,6 +232,9 @@ fn build_http_config(
             return Err(ApiError::validation("inject prefix/suffix is invalid"));
         }
     }
+    let allow_loopback = proxy
+        .allow_loopback
+        .unwrap_or_else(|| upstream_is_loopback(upstream_url));
     Ok(HttpServiceConfig {
         allowed_hosts,
         inject_header,
@@ -240,9 +243,7 @@ fn build_http_config(
         cookie_name: clean_opt(proxy.cookie_name),
         placeholder,
         allow_cidrs,
-        allow_loopback: proxy
-            .allow_loopback
-            .unwrap_or_else(|| upstream_is_loopback(upstream_url)),
+        allow_loopback,
         allow_break_glass_checkout,
         allow_set_cookie: proxy.allow_set_cookie.unwrap_or(false),
     })
@@ -420,9 +421,23 @@ pub async fn create(
                 allow_break_glass,
                 upstream_url.as_deref(),
             )?;
+            if auth.user.role != UserRole::Admin
+                && (!config.allow_cidrs.is_empty() || config.allow_loopback)
+            {
+                return Err(ApiError::forbidden(
+                    "Private or loopback egress overrides require an administrator",
+                ));
+            }
             serde_json::to_string(&config).map_err(|_| ApiError::internal())?
         }
-        _ => "{}".to_owned(),
+        _ => {
+            if auth.user.role != UserRole::Admin && upstream_is_loopback(upstream_url.as_deref()) {
+                return Err(ApiError::forbidden(
+                    "Loopback upstream URLs require an administrator",
+                ));
+            }
+            "{}".to_owned()
+        }
     };
 
     let now = now_ms();
@@ -671,6 +686,11 @@ pub async fn patch(
     let mut endpoint_changed = false;
     if let Some(url) = body.upstream_url {
         let parsed = parse_upstream_url(&url)?;
+        if upstream_is_loopback(Some(&parsed)) && auth.user.role != UserRole::Admin {
+            return Err(ApiError::forbidden(
+                "Loopback upstream URLs require an administrator",
+            ));
+        }
         if service.upstream_url.as_deref() != Some(parsed.as_str()) {
             endpoint_changed = true;
             service.upstream_url = Some(parsed);
@@ -691,10 +711,9 @@ pub async fn patch(
     }
     let now = now_ms();
     service.updated_at = now;
-    state.store.update_service(&service).await?;
     if endpoint_changed {
-        // Endpoint change invalidates bound credentials & cached tools so old tokens
-        // can never be sent to a redirected upstream.
+        // Delete bound credentials BEFORE persisting the new upstream_url so a
+        // concurrent broker request can never send old tokens to the redirected host.
         state
             .store
             .delete_credentials_for_service(&service.id)
@@ -706,6 +725,7 @@ pub async fn patch(
         service.discovered_tools_json = None;
         service.tools_synced_at = None;
     }
+    state.store.update_service(&service).await?;
     audit_user(
         &*state.store,
         &auth.user.id,

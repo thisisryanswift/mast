@@ -17,6 +17,13 @@ export function LoginPage() {
   const nav = useNavigate();
   const loc = useLocation();
   const from = (loc.state as { from?: string } | null)?.from ?? "/vaults";
+  const oidcParam = new URLSearchParams(loc.search).get("oidc");
+  const oidcError =
+    oidcParam === "unlinked"
+      ? "Your SSO account is not linked to an existing MAST user. Ask an administrator or sign in with your password."
+      : oidcParam === "error"
+        ? "Single sign-on did not complete. Please try again or sign in with your password."
+        : null;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -66,10 +73,10 @@ export function LoginPage() {
   return (
     <AuthLayout title="Sign in" subtitle="Unlock the MAST management console.">
       <form onSubmit={submit} className="flex flex-col gap-4">
-        {auth.sessionExpired && !error && (
+        {auth.sessionExpired && !error && !oidcError && (
           <Alert tone="info" title="Session expired">Sign in again to continue where you left off.</Alert>
         )}
-        {error && <Alert tone="danger">{error}</Alert>}
+        {(error || oidcError) && <Alert tone="danger">{error ?? oidcError}</Alert>}
         <Field label="Username">
           {(id) => (
             <Input id={id} value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username webauthn" required />
