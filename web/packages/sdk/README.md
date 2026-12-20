@@ -1,0 +1,41 @@
+# @mast/sdk
+
+Zero-dependency TypeScript client for MAST. Uses the platform `fetch` (Node 18+, Deno, Bun, browsers).
+
+## Agent plane
+
+```ts
+import { MastAgentClient, unwrapMcpOutcome } from "@mast/sdk";
+
+const mast = new MastAgentClient({ baseUrl: "https://mast.example.com", token: process.env.MAST_AGENT_TOKEN! });
+
+// MCP: works for /mcp/<vault>/<service> and /mcp/bundles/<slug>
+const tools = await mast.mcpListTools("/mcp/bundles/dev");
+const outcome = await mast.mcpCall("/mcp/personal/github", "create_issue", { repo: "acme/widgets", title: "Bug" });
+switch (outcome.status) {
+  case "ok": console.log(outcome.result.content); break;
+  case "pending_approval": console.log("Waiting for approval", outcome.approvalId); break;
+  case "policy_denied": console.log("Denied:", outcome.reason); break;
+}
+// Or throw MastApprovalPendingError / MastPolicyDeniedError instead:
+const result = unwrapMcpOutcome(outcome);
+
+// Outbound HTTP proxy (MAST injects the stored credential)
+const res = await mast.proxyFetch("work", "openai", "/v1/models");
+
+// SSH CA: short-lived OpenSSH user certificates
+const cert = await mast.signSshCertificate(serviceId, { public_key, principals: ["deploy"], ttl_seconds: 300 });
+
+// Break-glass checkout (only if the item opted in and policy allows/approves)
+const login = await mast.checkoutSecret(serviceId, { reason: "incident 42" });
+```
+
+The token is sent only as `Authorization: Bearer`. Cookies are never sent, and the SDK drops any `Authorization` header you pass to `proxyFetch`.
+
+## Management plane
+
+`MastAdminClient` wraps `/api/v1` (Vaults, Services, credential rotation, Agents, Grants, Users/Invites, Bundles). It sends `X-MAST-CSRF: 1` on every mutating request. In Node it keeps the `mast_session` cookie it receives from `login()`/`register()`.
+
+## Errors
+
+Non-2xx responses throw `MastSdkError` (`status`, `code`, `message`, `details`), parsed from the `{ error: { code, message, details } }` envelope.

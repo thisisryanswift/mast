@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowRight, FileKey2, Lock, LockOpen, Plus, ShieldAlert, Vault as VaultIcon } from "lucide-react";
+import { ArrowRight, FileKey2, Lock, LockOpen, Pencil, Plus, ShieldAlert, Trash2, Vault as VaultIcon } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge, PqBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Input, Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
 import { errorMessage } from "@/lib/api";
@@ -27,6 +28,8 @@ export function VaultsPage() {
   const [panic, setPanic] = useState(false);
   const [unlocking, setUnlocking] = useState<VaultDto | null>(null);
   const [recovery, setRecovery] = useState<VaultDto | null>(null);
+  const [editing, setEditing] = useState<VaultDto | null>(null);
+  const [deleting, setDeleting] = useState<VaultDto | null>(null);
 
   useEffect(() => {
     const h = () => void vaults.reload();
@@ -71,7 +74,14 @@ export function VaultsPage() {
         <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {vaults.data?.map((v) => (
             <li key={v.id}>
-              <VaultCard vault={v} onChange={replace} onUnlockRequest={() => setUnlocking(v)} onRecovery={() => setRecovery(v)} />
+              <VaultCard
+                vault={v}
+                onChange={replace}
+                onUnlockRequest={() => setUnlocking(v)}
+                onRecovery={() => setRecovery(v)}
+                onEdit={() => setEditing(v)}
+                onDelete={() => setDeleting(v)}
+              />
             </li>
           ))}
         </ul>
@@ -85,6 +95,25 @@ export function VaultsPage() {
       <PanicLockDialog open={panic} onClose={() => setPanic(false)} />
       <UnlockVaultDialog vault={unlocking} onClose={() => setUnlocking(null)} onUnlocked={replace} />
       <RecoveryKitDialog vault={recovery} onClose={() => setRecovery(null)} />
+      <EditVaultDialog vault={editing} onClose={() => setEditing(null)} onSaved={replace} />
+      <ConfirmDialog
+        open={!!deleting}
+        title={`Delete ${deleting?.display_name ?? "Vault"}?`}
+        confirmLabel="Delete Vault"
+        confirmText={deleting?.slug}
+        onClose={() => setDeleting(null)}
+        onConfirm={async () => {
+          if (!deleting) return;
+          await api.deleteVault(deleting.id);
+          const id = deleting.id;
+          vaults.setData((l) => l?.filter((x) => x.id !== id));
+        }}
+      >
+        <Alert tone="danger" title="This cannot be undone">
+          The Vault Key and all {deleting?.service_count ?? 0} Service(s) with their encrypted Credentials and Grants are destroyed.
+          Export a Recovery Kit first if you might need them.
+        </Alert>
+      </ConfirmDialog>
     </>
   );
 }
@@ -94,11 +123,15 @@ export function VaultCard({
   onChange,
   onUnlockRequest,
   onRecovery,
+  onEdit,
+  onDelete,
 }: {
   vault: VaultDto;
   onChange: (v: VaultDto) => void;
   onUnlockRequest: () => void;
   onRecovery: () => void;
+  onEdit?: () => void;
+  onDelete?: () => void;
 }) {
   const api = useApi();
   const [busy, setBusy] = useState(false);
@@ -126,7 +159,19 @@ export function VaultCard({
             <h3 className="truncate font-semibold tracking-tight">{v.display_name}</h3>
             <p className="font-mono text-xs text-muted">{v.slug}</p>
           </div>
-          <LockBadge unlocked={v.unlocked} />
+          <div className="flex items-center gap-1">
+            <LockBadge unlocked={v.unlocked} />
+            {onEdit && (
+              <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={`Edit ${v.display_name}`} onClick={onEdit}>
+                <Pencil className="h-3.5 w-3.5" />
+              </Button>
+            )}
+            {onDelete && (
+              <Button size="icon" variant="ghost" className="h-7 w-7 text-rose-300" aria-label={`Delete ${v.display_name}`} onClick={onDelete}>
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+            )}
+          </div>
         </div>
         <div className="flex flex-wrap gap-1.5">
           <LockPolicyBadge policy={v.lock_policy} />
@@ -307,6 +352,69 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
           <Button type="submit" variant="primary" loading={busy}>
             Create Vault
           </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+export function EditVaultDialog({
+  vault,
+  onClose,
+  onSaved,
+}: {
+  vault: VaultDto | null;
+  onClose: () => void;
+  onSaved: (v: VaultDto) => void;
+}) {
+  const api = useApi();
+  const [f, setF] = useState({ display_name: "", auto_lock_minutes: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!vault) return;
+    setF({
+      display_name: vault.display_name,
+      auto_lock_minutes: vault.auto_lock_seconds ? String(Math.round(vault.auto_lock_seconds / 60)) : "",
+    });
+    setError(null);
+  }, [vault]);
+
+  if (!vault) return null;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const mins = Number(f.auto_lock_minutes);
+    const auto_lock_seconds = f.auto_lock_minutes.trim() && mins > 0 ? Math.round(mins * 60) : null;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.patchVault(vault.id, { display_name: f.display_name.trim(), auto_lock_seconds });
+      onSaved(r.vault);
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open onClose={onClose} size="sm" title={`Edit ${vault.display_name}`} description={<code className="font-mono">{vault.slug}</code>}>
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        {error && <Alert tone="danger">{error}</Alert>}
+        <Field label="Display name">
+          {(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}
+        </Field>
+        <Field label="Idle auto-lock (minutes)" hint="Leave empty to disable idle auto-lock.">
+          {(id) => (
+            <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />
+          )}
+        </Field>
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="primary" loading={busy}>Save</Button>
         </div>
       </form>
     </Dialog>

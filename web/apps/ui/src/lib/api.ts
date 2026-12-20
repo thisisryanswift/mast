@@ -29,10 +29,14 @@ export class ApiError extends Error {
  */
 export type StepUpHandler = () => Promise<boolean>;
 
+/** Invoked when a non-`/auth/*` request answers `401` (session expired mid-use). */
+export type UnauthorizedHandler = (err: ApiError) => void;
+
 export type ApiClientOptions = {
   fetch?: typeof fetch;
   baseUrl?: string;
   onStepUpRequired?: StepUpHandler;
+  onUnauthorized?: UnauthorizedHandler;
 };
 
 type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
@@ -78,6 +82,13 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   const doFetch = opts.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
   const base = opts.baseUrl ?? API_BASE;
   let stepUpHandler: StepUpHandler | undefined = opts.onStepUpRequired;
+  let unauthorizedHandler: UnauthorizedHandler | undefined = opts.onUnauthorized;
+
+  /** Login/step-up/registration errors are expected 401s, not an expired session. */
+  const fail = (path: string, err: ApiError): never => {
+    if (err.status === 401 && !path.startsWith("/auth/") && unauthorizedHandler) unauthorizedHandler(err);
+    throw err;
+  };
 
   async function send(method: Method, path: string, body?: unknown): Promise<Response> {
     const headers: Record<string, string> = { Accept: "application/json" };
@@ -94,17 +105,14 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   async function request<R>(method: Method, path: string, body?: unknown): Promise<R> {
     let res = await send(method, path, body);
     if (!res.ok) {
-      let err = await toApiError(res);
+      const err = await toApiError(res);
       if (err.isStepUpRequired && stepUpHandler) {
         const ok = await stepUpHandler();
         if (!ok) throw err;
         res = await send(method, path, body);
-        if (!res.ok) {
-          err = await toApiError(res);
-          throw err;
-        }
+        if (!res.ok) fail(path, await toApiError(res));
       } else {
-        throw err;
+        fail(path, err);
       }
     }
     if (res.status === 204) return undefined as R;
@@ -121,6 +129,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   return {
     setStepUpHandler(h: StepUpHandler | undefined) {
       stepUpHandler = h;
+    },
+    setUnauthorizedHandler(h: UnauthorizedHandler | undefined) {
+      unauthorizedHandler = h;
     },
 
     // §1 Health & Auth
@@ -143,6 +154,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     stepUpPasskeyStart: () => post<T.PasskeyAssertionStart>("/auth/step-up/passkey/start"),
     stepUpPasskeyFinish: (b: { challenge_id: string; credential: object }) =>
       post<T.StepUpResponse>("/auth/step-up/passkey/finish", b),
+    register: (b: T.RegisterRequest) => post<T.RegisterResponse>("/auth/register", b),
+    oidcProviders: () => get<{ providers: T.OidcProviderDto[] }>("/auth/oidc/providers"),
+    /** Full-page navigation target (302 to the IdP); not fetched. */
+    oidcLoginUrl: (providerId: string) => `${base}/auth/oidc/login${qs({ provider: providerId })}`,
 
     // §2 Vaults
     listVaults: () => get<{ vaults: T.VaultDto[] }>("/vaults"),
@@ -162,7 +177,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     // §3 Services
     listServices: (vaultId: string) => get<{ services: T.ServiceDto[] }>(`/vaults/${enc(vaultId)}/services`),
     createService: (vaultId: string, b: T.CreateServiceRequest) =>
-      post<{ service: T.ServiceDto }>(`/vaults/${enc(vaultId)}/services`, b),
+      post<T.CreateServiceResponse>(`/vaults/${enc(vaultId)}/services`, b),
     getService: (id: string) => get<{ service: T.ServiceDto }>(`/services/${enc(id)}`),
     patchService: (id: string, b: T.PatchServiceRequest) =>
       patch<{ service: T.ServiceDto }>(`/services/${enc(id)}`, b),
@@ -172,6 +187,21 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     oauthPasteRedirect: (id: string, b: { state: string; pasted_redirect_url: string }) =>
       post<T.OAuthPasteRedirectResponse>(`/services/${enc(id)}/oauth/paste-redirect`, b),
     syncTools: (id: string) => post<T.ToolSyncResponse>(`/services/${enc(id)}/tools/sync`),
+
+    // §8 Credential rotation, SSH CA & MITM CA
+    rotateCredential: (id: string, b: T.RotateCredentialRequest) =>
+      put<T.RotateCredentialResponse>(`/services/${enc(id)}/credential`, b),
+    getSshCaPublicKey: (id: string) => get<T.SshCaPublicKeyResponse>(`/services/${enc(id)}/ssh/ca-pubkey`),
+    /** MITM proxy root CA PEM; `404 not_found` when the CONNECT proxy is disabled. */
+    downloadCaCert: async (): Promise<string> => {
+      const res = await doFetch(`${base}/ca/cert`, {
+        method: "GET",
+        headers: { Accept: "application/x-pem-file" },
+        credentials: "include",
+      });
+      if (!res.ok) fail("/ca/cert", await toApiError(res));
+      return res.text();
+    },
 
     // §4 Agents, Tokens & Grants
     listAgents: () => get<{ agents: T.AgentDto[] }>("/agents"),
@@ -198,6 +228,17 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       post<{ channel: T.NotificationChannelDto }>("/notifications/channels", b),
     deleteChannel: (id: string) => del(`/notifications/channels/${enc(id)}`),
     testChannel: (id: string) => post<T.ChannelTestResponse>(`/notifications/channels/${enc(id)}/test`),
+
+    // §10 Users, Invites & Bundles
+    listUsers: () => get<{ users: T.UserDto[] }>("/users"),
+    directory: () => get<T.DirectoryResponse>("/users/directory"),
+    listInvites: () => get<{ invites: T.UserInviteDto[] }>("/users/invites"),
+    createInvite: (b: T.CreateInviteRequest) => post<T.CreateInviteResponse>("/users/invites", b),
+    deleteInvite: (id: string) => del(`/users/invites/${enc(id)}`),
+    listBundles: () => get<{ bundles: T.BundleDto[] }>("/bundles"),
+    createBundle: (b: T.CreateBundleRequest) => post<{ bundle: T.BundleDto }>("/bundles", b),
+    patchBundle: (id: string, b: T.PatchBundleRequest) => patch<{ bundle: T.BundleDto }>(`/bundles/${enc(id)}`, b),
+    deleteBundle: (id: string) => del(`/bundles/${enc(id)}`),
 
     // §6 Audit
     listAudit: (q: T.AuditQuery = {}) => get<T.AuditListResponse>(`/audit${qs(q)}`),

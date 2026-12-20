@@ -1,0 +1,212 @@
+// DTOs mirroring docs/api-contract.md. Timestamps are Unix ms; IDs are ULIDs.
+
+// §8 SSH Certificate Authority & break-glass checkout (Agent Plane)
+export type SshSignRequest = {
+  /** OpenSSH public key line, e.g. `ssh-ed25519 AAAA… agent@host`. */
+  public_key: string;
+  principals: string[];
+  /** Clamped server-side to 60..=900 seconds (default 300). */
+  ttl_seconds?: number;
+  force_command?: string;
+};
+
+export type SshSignResponse = {
+  certificate: string;
+  ca_public_key: string;
+  serial: number;
+  valid_after: number;
+  valid_before: number;
+  principals: string[];
+};
+
+export type SshCaPublicKeyResponse = { service_id: string; ca_public_key: string };
+
+export type SecretCheckoutRequest = { reason: string };
+export type SecretCheckoutResponse = {
+  username: string;
+  password: string;
+  url: string | null;
+  custom_fields: Record<string, string>;
+};
+
+// Management plane (subset used by scripts)
+export type UserDto = {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string | null;
+  role: "admin" | "member";
+  created_at: number;
+};
+
+export type VaultDto = {
+  id: string;
+  owner_user_id: string;
+  slug: string;
+  display_name: string;
+  lock_policy: "auto_unlock" | "ram_locked";
+  auto_lock_seconds: number | null;
+  unlocked: boolean;
+  service_count: number;
+  kek_version: number;
+  created_at: number;
+};
+
+export type ServiceKind = "mcp_remote" | "http_upstream" | "ssh_target" | "generic_secret";
+export type AuthMode = "oauth21" | "static_bearer" | "static_header" | "http_basic" | "ssh_ca" | "none";
+
+export type ServiceDto = {
+  id: string;
+  vault_id: string;
+  vault_slug: string;
+  slug: string;
+  display_name: string;
+  service_kind: ServiceKind;
+  upstream_url: string | null;
+  mcp_transport: "streamable_http" | "legacy_sse" | "auto" | null;
+  auth_mode: AuthMode;
+  audit_redaction_mode: "keys_only" | "truncated_scrubbed";
+  has_credential: boolean;
+  credential_expires_at: number | null;
+  mcp_endpoint_path: string;
+  discovered_tools: { name: string; description: string | null }[];
+  tools_synced_at: number | null;
+  enabled: boolean;
+  created_at: number;
+};
+
+export type RotateCredentialRequest = {
+  static_secret?: { header_name?: string; value: string };
+  generic_login?: {
+    username: string;
+    password: string;
+    url?: string;
+    notes?: string;
+    custom_fields?: Record<string, string>;
+    allow_break_glass_checkout?: boolean;
+  };
+  generate_ssh_ca?: boolean;
+};
+export type RotateCredentialResponse = { service: ServiceDto; ssh_ca_public_key?: string };
+
+export type AgentTokenDto = {
+  id: string;
+  label: string;
+  token_prefix: string;
+  expires_at: number | null;
+  revoked_at: number | null;
+  last_used_at: number | null;
+  created_at: number;
+};
+
+export type AgentDto = {
+  id: string;
+  owner_user_id: string;
+  slug: string;
+  display_name: string;
+  description: string;
+  disabled_at: number | null;
+  tokens: AgentTokenDto[];
+  created_at: number;
+};
+
+export type PolicyEffect = "allow" | "ask" | "deny";
+export type PolicyRuleInput = {
+  capability: string;
+  effect: PolicyEffect;
+  constraints?: Record<string, unknown>;
+  priority?: number;
+};
+
+export type GrantDto = {
+  id: string;
+  agent_id: string;
+  agent_slug: string;
+  service_id: string;
+  service_slug: string;
+  vault_slug: string;
+  unknown_tool_action: "deny" | "ask";
+  max_pending_approvals: number;
+  deny_cooldown_seconds: number;
+  revoked_at: number | null;
+  rules: (PolicyRuleInput & { id: string; constraints: Record<string, unknown>; priority: number })[];
+  created_at: number;
+};
+
+export type CreateGrantRequest = {
+  agent_id: string;
+  service_id: string;
+  unknown_tool_action?: "deny" | "ask";
+  max_pending_approvals?: number;
+  deny_cooldown_seconds?: number;
+  rules?: PolicyRuleInput[];
+};
+
+export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";
+export type ApprovalRequestDto = {
+  id: string;
+  grant_id: string;
+  agent_id: string;
+  agent_slug: string;
+  service_id: string;
+  service_slug: string;
+  vault_id: string;
+  vault_slug: string;
+  vault_locked: boolean;
+  capability: string;
+  call_hash_hex: string;
+  sanitized_args: Record<string, unknown>;
+  status: ApprovalStatus;
+  decision_scope: "once" | "lease" | "promote_allow" | null;
+  expires_at: number;
+  created_at: number;
+  decided_at: number | null;
+};
+
+// §10 Users, Invites & Bundles
+export type DirectoryResponse = {
+  users: { id: string; username: string; display_name: string }[];
+  agents: { id: string; slug: string; display_name: string; owner_username: string }[];
+};
+
+export type UserInviteDto = {
+  id: string;
+  email: string | null;
+  role: "admin" | "member";
+  created_by_user_id: string;
+  accepted_by_user_id: string | null;
+  expires_at: number;
+  accepted_at: number | null;
+  created_at: number;
+};
+
+export type CreateInviteRequest = { email?: string; role?: "admin" | "member"; expires_in_hours?: number };
+export type CreateInviteResponse = { invite: UserInviteDto; invite_token: string };
+
+export type RegisterRequest = {
+  invite_token: string;
+  username: string;
+  display_name: string;
+  email?: string;
+  password: string;
+};
+
+export type BundleServiceDto = { service_id: string; vault_slug: string; service_slug: string; tool_prefix: string };
+export type BundleDto = {
+  id: string;
+  owner_user_id: string;
+  slug: string;
+  display_name: string;
+  description: string;
+  mcp_endpoint_path: string;
+  services: BundleServiceDto[];
+  created_at: number;
+};
+export type BundleServiceInput = { service_id: string; tool_prefix: string };
+export type CreateBundleRequest = {
+  slug: string;
+  display_name: string;
+  description?: string;
+  services: BundleServiceInput[];
+};
+export type PatchBundleRequest = Partial<Omit<CreateBundleRequest, "slug">>;

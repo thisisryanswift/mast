@@ -128,15 +128,42 @@ export type ServiceDto = {
   created_at: number;
 };
 
+export type StaticSecretInput = { header_name?: string; value: string };
+
+/** §8 generic login item (1Password-style). Raw checkout stays OFF unless explicitly opted in. */
+export type GenericLoginInput = {
+  username: string;
+  password: string;
+  url?: string;
+  notes?: string;
+  custom_fields?: Record<string, string>;
+  allow_break_glass_checkout?: boolean;
+};
+
+/**
+ * `http_upstream` injection & egress settings persisted in `service.config_json`
+ * (header prefix, cookie / placeholder substitution, explicit SSRF allowlist).
+ */
+export type ProxyConfigInput = {
+  header_prefix?: string;
+  cookie_name?: string;
+  placeholder?: string;
+  allowed_cidrs?: string[];
+};
+
 export type CreateServiceRequest = {
   slug: string;
   display_name: string;
   service_kind: ServiceKind;
-  upstream_url: string;
-  mcp_transport: McpTransport;
+  upstream_url?: string;
+  mcp_transport?: McpTransport;
   auth_mode: AuthMode;
   audit_redaction_mode: AuditRedactionMode;
-  static_secret?: { header_name?: string; value: string };
+  static_secret?: StaticSecretInput;
+  generic_login?: GenericLoginInput;
+  proxy_config?: ProxyConfigInput;
+  /** `ssh_target`: generate an Ed25519 OpenSSH CA key on creation. */
+  generate_ssh_ca?: boolean;
   oauth_client?: {
     client_id: string;
     client_secret?: string;
@@ -145,9 +172,19 @@ export type CreateServiceRequest = {
     token_url?: string;
   };
 };
+export type CreateServiceResponse = { service: ServiceDto; ssh_ca_public_key?: string };
 export type PatchServiceRequest = Partial<
   Pick<CreateServiceRequest, "display_name" | "upstream_url" | "mcp_transport" | "audit_redaction_mode">
 > & { enabled?: boolean };
+
+// §8 Credential rotation, SSH CA & MITM CA
+export type RotateCredentialRequest = {
+  static_secret?: StaticSecretInput;
+  generic_login?: GenericLoginInput;
+  generate_ssh_ca?: boolean;
+};
+export type RotateCredentialResponse = { service: ServiceDto; ssh_ca_public_key?: string };
+export type SshCaPublicKeyResponse = { service_id: string; ca_public_key: string };
 
 export type OAuthCallbackMode = "server_callback" | "paste_redirect";
 export type OAuthStartRequest = {
@@ -328,3 +365,55 @@ export type AuditVerifyResponse = {
   first_invalid_seq: number | null;
   head_hash_hex: string | null;
 };
+
+// §9 OIDC SSO
+export type OidcProviderDto = { id: string; display_name: string };
+
+// §10 Users, Invites, Directory & Bundles
+export type UserRole = "admin" | "member";
+
+export type UserInviteDto = {
+  id: string;
+  email: string | null;
+  role: UserRole;
+  created_by_user_id: string;
+  accepted_by_user_id: string | null;
+  expires_at: number;
+  accepted_at: number | null;
+  created_at: number;
+};
+export type CreateInviteRequest = { email?: string; role?: UserRole; expires_in_hours?: number };
+export type CreateInviteResponse = { invite: UserInviteDto; invite_token: string };
+
+export type RegisterRequest = {
+  invite_token: string;
+  username: string;
+  display_name: string;
+  email?: string;
+  password: string;
+};
+export type RegisterResponse = { user: UserDto; default_vault: VaultDto };
+
+export type DirectoryUserDto = { id: string; username: string; display_name: string };
+export type DirectoryAgentDto = { id: string; slug: string; display_name: string; owner_username: string };
+export type DirectoryResponse = { users: DirectoryUserDto[]; agents: DirectoryAgentDto[] };
+
+export type BundleServiceDto = { service_id: string; vault_slug: string; service_slug: string; tool_prefix: string };
+export type BundleDto = {
+  id: string;
+  owner_user_id: string;
+  slug: string;
+  display_name: string;
+  description: string;
+  mcp_endpoint_path: string;
+  services: BundleServiceDto[];
+  created_at: number;
+};
+export type BundleServiceInput = { service_id: string; tool_prefix: string };
+export type CreateBundleRequest = {
+  slug: string;
+  display_name: string;
+  description?: string;
+  services: BundleServiceInput[];
+};
+export type PatchBundleRequest = Partial<Omit<CreateBundleRequest, "slug">>;

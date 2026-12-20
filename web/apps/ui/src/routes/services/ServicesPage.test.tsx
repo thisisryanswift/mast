@@ -1,0 +1,130 @@
+import { describe, expect, it } from "vitest";
+import { Route, Routes } from "react-router-dom";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { renderWithApi, service, stubApi, vault } from "@/test/utils";
+import type { ApiClient } from "@/lib/api";
+import type { ServiceDto } from "@/lib/types";
+import { ServicesPage } from "./ServicesPage";
+
+const proxySvc = service({
+  id: "http1",
+  slug: "openai",
+  display_name: "OpenAI",
+  service_kind: "http_upstream",
+  upstream_url: "https://api.openai.com",
+  mcp_transport: null,
+  auth_mode: "static_bearer",
+  discovered_tools: [],
+});
+const sshSvc = service({ id: "ssh1", slug: "prod", display_name: "Prod SSH", service_kind: "ssh_target", auth_mode: "ssh_ca", upstream_url: null, mcp_transport: null });
+
+function renderPage(services: ServiceDto[], extra: Parameters<typeof stubApi>[0] = {}): ApiClient {
+  const api = stubApi({
+    listVaults: async () => ({ vaults: [vault()] }),
+    listServices: async () => ({ services }),
+    ...extra,
+  });
+  renderWithApi(
+    <Routes>
+      <Route path="/vaults/:slug/services" element={<ServicesPage />} />
+    </Routes>,
+    api,
+    "/vaults/personal/services",
+  );
+  return api;
+}
+
+describe("ServicesPage — Slice 3 kinds", () => {
+  it("shows the /proxy URL and MITM CA download for HTTP upstreams, and no MCP tool controls", async () => {
+    renderPage([proxySvc]);
+    const card = await screen.findByRole("generic", { name: "Service OpenAI" });
+    expect(within(card).getByLabelText("Agent endpoint")).toHaveTextContent("/proxy/personal/openai/<path>");
+    expect(within(card).queryByRole("button", { name: /sync tools/i })).not.toBeInTheDocument();
+    expect(within(card).getByText("HTTP proxy")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /download mitm ca cert/i })).toBeInTheDocument();
+  });
+
+  it("explains a disabled MITM proxy when the CA cert is 404", async () => {
+    const { ApiError } = await import("@/lib/api");
+    renderPage([proxySvc], {
+      downloadCaCert: async () => {
+        throw new ApiError(404, "not_found", "Not found");
+      },
+    });
+    await userEvent.click(await screen.findByRole("button", { name: /download mitm ca cert/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/--proxy-bind/);
+  });
+
+  it("reveals the SSH CA public key on demand", async () => {
+    const api = renderPage([sshSvc], {
+      getSshCaPublicKey: async () => ({ service_id: "ssh1", ca_public_key: "ssh-ed25519 AAAA mast" }),
+    });
+    const card = await screen.findByRole("generic", { name: "Service Prod SSH" });
+    await userEvent.click(within(card).getByRole("button", { name: /show ca public key/i }));
+    expect(await within(card).findByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 AAAA mast");
+    expect(api.getSshCaPublicKey).toHaveBeenCalledWith("ssh1");
+  });
+});
+
+describe("ServicesPage — management", () => {
+  it("rotates a static credential via PUT /credential", async () => {
+    const api = renderPage([proxySvc], {
+      rotateCredential: async () => ({ service: { ...proxySvc, has_credential: true } }),
+    });
+    const card = await screen.findByRole("generic", { name: "Service OpenAI" });
+    await userEvent.click(within(card).getByRole("button", { name: /rotate credential/i }));
+    const dialog = await screen.findByRole("dialog", { name: /rotate credential/i });
+    await userEvent.type(within(dialog).getByLabelText("New Bearer token"), "sk-new");
+    await userEvent.click(within(dialog).getByRole("button", { name: /rotate credential/i }));
+
+    expect(api.rotateCredential).toHaveBeenCalledWith("http1", { static_secret: { value: "sk-new" } });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("regenerates an SSH CA only after explicit acknowledgement and shows the new key", async () => {
+    const api = renderPage([sshSvc], {
+      rotateCredential: async () => ({ service: sshSvc, ssh_ca_public_key: "ssh-ed25519 NEWKEY" }),
+    });
+    const card = await screen.findByRole("generic", { name: "Service Prod SSH" });
+    await userEvent.click(within(card).getByRole("button", { name: /regenerate ca/i }));
+    const dialog = await screen.findByRole("dialog", { name: /regenerate ssh ca/i });
+    const go = within(dialog).getByRole("button", { name: /regenerate ca/i });
+    expect(go).toBeDisabled();
+    await userEvent.click(within(dialog).getByRole("checkbox"));
+    await userEvent.click(go);
+
+    expect(api.rotateCredential).toHaveBeenCalledWith("ssh1", { generate_ssh_ca: true });
+    expect(await screen.findByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 NEWKEY");
+  });
+
+  it("warns that changing upstream_url invalidates the Credential, and PATCHes only changed fields", async () => {
+    const api = renderPage([proxySvc], {
+      patchService: async () => ({ service: { ...proxySvc, upstream_url: "https://api.other.test" } }),
+    });
+    const card = await screen.findByRole("generic", { name: "Service OpenAI" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit OpenAI" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit OpenAI" });
+    const url = within(dialog).getByLabelText("Upstream URL");
+    await userEvent.clear(url);
+    await userEvent.type(url, "https://api.other.test");
+    expect(within(dialog).getByText(/invalidates the stored credential/i)).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
+
+    expect(api.patchService).toHaveBeenCalledWith("http1", { upstream_url: "https://api.other.test" });
+  });
+
+  it("deletes a Service after typing its slug", async () => {
+    const api = renderPage([proxySvc], { deleteService: async () => undefined });
+    const card = await screen.findByRole("generic", { name: "Service OpenAI" });
+    await userEvent.click(within(card).getByRole("button", { name: "Delete OpenAI" }));
+    const dialog = await screen.findByRole("dialog", { name: /delete openai/i });
+    const confirm = within(dialog).getByRole("button", { name: "Delete Service" });
+    expect(confirm).toBeDisabled();
+    await userEvent.type(within(dialog).getByLabelText(/to confirm/i), "openai");
+    await userEvent.click(confirm);
+
+    expect(api.deleteService).toHaveBeenCalledWith("http1");
+    await waitFor(() => expect(screen.queryByRole("generic", { name: "Service OpenAI" })).not.toBeInTheDocument());
+  });
+});

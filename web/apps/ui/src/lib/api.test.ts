@@ -101,4 +101,61 @@ describe("api client", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
+
+  it("notifies the unauthorized handler on a mid-session 401, but not for /auth/* (login, step-up)", async () => {
+    const fetch = vi.fn(async () => jsonResponse(401, { error: { code: "unauthorized", message: "Session expired" } }));
+    const onUnauthorized = vi.fn();
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch, onUnauthorized });
+
+    await expect(api.listVaults()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+
+    await expect(api.login({ username: "a", password: "wrong" })).rejects.toMatchObject({ status: 401 });
+    await expect(api.stepUpPassword("wrong")).rejects.toMatchObject({ status: 401 });
+    await expect(api.authStatus()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("builds Slice 3–4 contract paths", async () => {
+    const fetch = vi.fn(async (..._args: unknown[]) => jsonResponse(200, {}));
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
+
+    await api.rotateCredential("s1", { generate_ssh_ca: true });
+    await api.getSshCaPublicKey("s1");
+    await api.register({ invite_token: "t", username: "bob", display_name: "Bob", password: "x".repeat(12) });
+    await api.oidcProviders();
+    await api.directory();
+    await api.createInvite({ role: "member" });
+    await api.deleteInvite("i1");
+    await api.createBundle({ slug: "dev", display_name: "Dev", services: [{ service_id: "s1", tool_prefix: "gh" }] });
+    await api.patchBundle("b1", { display_name: "D" });
+    await api.deleteBundle("b1");
+
+    expect(fetch.mock.calls.map(([u, i]) => `${(i as RequestInit).method} ${u as string}`)).toEqual([
+      "PUT /api/v1/services/s1/credential",
+      "GET /api/v1/services/s1/ssh/ca-pubkey",
+      "POST /api/v1/auth/register",
+      "GET /api/v1/auth/oidc/providers",
+      "GET /api/v1/users/directory",
+      "POST /api/v1/users/invites",
+      "DELETE /api/v1/users/invites/i1",
+      "POST /api/v1/bundles",
+      "PATCH /api/v1/bundles/b1",
+      "DELETE /api/v1/bundles/b1",
+    ]);
+    expect(JSON.parse((fetch.mock.calls[0]![1] as RequestInit).body as string)).toEqual({ generate_ssh_ca: true });
+    expect(api.oidcLoginUrl("google work")).toBe("/api/v1/auth/oidc/login?provider=google+work");
+  });
+
+  it("downloads the MITM CA PEM and maps a disabled proxy to not_found", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n", { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse(404, { error: { code: "not_found", message: "MITM proxy disabled" } }));
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
+
+    await expect(api.downloadCaCert()).resolves.toContain("BEGIN CERTIFICATE");
+    expect(fetch.mock.calls[0]![0]).toBe("/api/v1/ca/cert");
+    await expect(api.downloadCaCert()).rejects.toMatchObject({ status: 404, code: "not_found" });
+  });
 });

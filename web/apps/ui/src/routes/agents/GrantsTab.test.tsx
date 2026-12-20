@@ -1,0 +1,83 @@
+import { describe, expect, it } from "vitest";
+import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { renderWithApi, service, stubApi, vault } from "@/test/utils";
+import type { AgentDto, CreateGrantRequest, GrantDto } from "@/lib/types";
+import { AgentsPage } from "./AgentsPage";
+
+const mine: AgentDto = {
+  id: "01MINE",
+  owner_user_id: "01USER",
+  slug: "claude-laptop",
+  display_name: "Claude laptop",
+  description: "",
+  disabled_at: null,
+  tokens: [],
+  created_at: 0,
+};
+
+const grantFor = (b: CreateGrantRequest): GrantDto => ({
+  id: "g-new",
+  agent_id: b.agent_id,
+  agent_slug: "alice-bot",
+  service_id: b.service_id,
+  service_slug: "github",
+  vault_slug: "personal",
+  unknown_tool_action: b.unknown_tool_action ?? "deny",
+  max_pending_approvals: 5,
+  deny_cooldown_seconds: 300,
+  revoked_at: null,
+  rules: [],
+  created_at: 0,
+});
+
+function setup(directory: () => Promise<unknown>) {
+  const api = stubApi({
+    listAgents: async () => ({ agents: [mine] }),
+    listVaults: async () => ({ vaults: [vault()] }),
+    listServices: async () => ({ services: [service()] }),
+    listGrants: async () => ({ grants: [] }),
+    directory,
+    createGrant: async (b: CreateGrantRequest) => ({ grant: grantFor(b) }),
+  });
+  renderWithApi(<AgentsPage initialTab="grants" />, api);
+  return api;
+}
+
+describe("Grants — Cross-User Opt-In Grant picker", () => {
+  it("offers other Users' Agents from the directory and creates a clearly labelled cross-User Grant", async () => {
+    const api = setup(async () => ({
+      users: [],
+      agents: [
+        { id: "01MINE", slug: "claude-laptop", display_name: "Claude laptop", owner_username: "admin" },
+        { id: "01ALICE", slug: "alice-bot", display_name: "Alice bot", owner_username: "alice" },
+      ],
+    }));
+
+    const agentSelect = await screen.findByLabelText("Agent");
+    const crossGroup = await within(agentSelect).findByRole("group", { name: /cross-user opt-in grant/i });
+    expect(within(crossGroup).getByRole("option", { name: "@alice / alice-bot" })).toBeInTheDocument();
+    // Own Agents are not duplicated into the cross-User group.
+    expect(within(crossGroup).queryByRole("option", { name: /claude-laptop/ })).not.toBeInTheDocument();
+
+    await userEvent.selectOptions(agentSelect, "01ALICE");
+    await userEvent.selectOptions(screen.getByLabelText("Service"), "01SVC");
+
+    const warning = screen.getAllByRole("alert").find((a) => a.textContent?.includes("Cross-User Opt-In Grant"));
+    expect(warning).toHaveTextContent(/@alice \/ alice-bot.*another User/);
+    await userEvent.click(screen.getByRole("button", { name: /create grant/i }));
+
+    expect(api.createGrant).toHaveBeenCalledWith(expect.objectContaining({ agent_id: "01ALICE", service_id: "01SVC" }));
+    const row = await screen.findByRole("button", { name: /@alice \/ alice-bot.*personal\/github/ });
+    expect(within(row).getByText("cross-user")).toBeInTheDocument();
+  });
+
+  it("falls back to own Agents only when the directory is unavailable", async () => {
+    setup(async () => {
+      throw new Error("forbidden");
+    });
+    const agentSelect = await screen.findByLabelText("Agent");
+    await within(agentSelect).findByRole("option", { name: "Claude laptop (claude-laptop)" });
+    expect(within(agentSelect).queryByRole("group", { name: /cross-user/i })).not.toBeInTheDocument();
+  });
+});

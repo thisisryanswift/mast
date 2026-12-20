@@ -1,12 +1,13 @@
 import { useState, type FormEvent } from "react";
-import { Navigate, useLocation, useNavigate } from "react-router-dom";
-import { Fingerprint, LogIn } from "lucide-react";
+import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
+import { Fingerprint, KeyRound, LogIn, UserPlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input, Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
 import { errorMessage } from "@/lib/api";
+import { useResource } from "@/lib/hooks";
 import { getPasskeyAssertion, isWebAuthnAvailable } from "@/lib/webauthn";
 import { AuthLayout } from "./AuthLayout";
 
@@ -20,6 +21,8 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"password" | "passkey" | null>(null);
+  // Best-effort: OIDC SSO is optional, so any failure simply hides the buttons.
+  const oidc = useResource(() => api.oidcProviders().then((r) => r.providers).catch(() => []), []);
 
   if (auth.status && !auth.status.initialized) return <Navigate to="/setup" replace />;
   if (auth.status?.authenticated) return <Navigate to={from} replace />;
@@ -63,6 +66,9 @@ export function LoginPage() {
   return (
     <AuthLayout title="Sign in" subtitle="Unlock the MAST management console.">
       <form onSubmit={submit} className="flex flex-col gap-4">
+        {auth.sessionExpired && !error && (
+          <Alert tone="info" title="Session expired">Sign in again to continue where you left off.</Alert>
+        )}
         {error && <Alert tone="danger">{error}</Alert>}
         <Field label="Username">
           {(id) => (
@@ -83,6 +89,28 @@ export function LoginPage() {
           </Button>
         )}
       </form>
+      {oidc.data && oidc.data.length > 0 && (
+        <div className="mt-4 flex flex-col gap-2">
+          <div className="flex items-center gap-3 text-[11px] uppercase tracking-wide text-muted">
+            <span className="h-px flex-1 bg-border" /> or <span className="h-px flex-1 bg-border" />
+          </div>
+          {oidc.data.map((p) => (
+            <a
+              key={p.id}
+              href={api.oidcLoginUrl(p.id)}
+              className="inline-flex h-11 items-center justify-center gap-2 rounded-md border border-border-strong px-5 text-[15px] text-fg hover:bg-surface-2"
+            >
+              <KeyRound className="h-4 w-4" aria-hidden /> Sign in with {p.display_name}
+            </a>
+          ))}
+        </div>
+      )}
+      <p className="mt-6 text-center text-sm text-muted">
+        Have an invite?{" "}
+        <Link to="/register" className="inline-flex items-center gap-1 text-accent hover:underline">
+          <UserPlus className="h-3.5 w-3.5" aria-hidden /> Register
+        </Link>
+      </p>
     </AuthLayout>
   );
 }
