@@ -148,6 +148,7 @@ pub trait AgentRepo: Send + Sync {
         slug: &str,
     ) -> MastResult<Option<Agent>>;
     async fn list_agents_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Agent>>;
+    async fn list_all_agents(&self) -> MastResult<Vec<Agent>>;
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool>;
 
     async fn create_agent_token(&self, token: &AgentToken) -> MastResult<()>;
@@ -310,6 +311,67 @@ pub trait AuditRepo: Send + Sync {
     async fn list_all_audit_events_ordered(&self) -> MastResult<Vec<AuditEvent>>;
 }
 
+#[async_trait]
+pub trait InviteRepo: Send + Sync {
+    async fn create_invite(&self, invite: &UserInvite) -> MastResult<()>;
+    async fn list_invites(&self) -> MastResult<Vec<UserInvite>>;
+    async fn delete_invite(&self, id: &UserInviteId) -> MastResult<bool>;
+    /// Atomically consumes a valid unaccepted, unexpired invite and creates the new User,
+    /// default Vault, and VaultKeyWrapper inside `BEGIN IMMEDIATE`.
+    async fn accept_invite_and_create_user(
+        &self,
+        token_hash: &[u8],
+        user: &User,
+        vault: &Vault,
+        wrapper: &VaultKeyWrapper,
+        now_ms: i64,
+    ) -> MastResult<UserInvite>;
+}
+
+#[async_trait]
+pub trait BundleRepo: Send + Sync {
+    async fn create_bundle(&self, bundle: &Bundle, services: &[BundleService]) -> MastResult<()>;
+    async fn get_bundle_by_id(&self, id: &BundleId) -> MastResult<Option<Bundle>>;
+    async fn get_bundle_by_slug(&self, slug: &str) -> MastResult<Option<Bundle>>;
+    async fn list_bundles_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Bundle>>;
+    async fn update_bundle(
+        &self,
+        bundle: &Bundle,
+        services: Option<&[BundleService]>,
+    ) -> MastResult<()>;
+    async fn delete_bundle(&self, id: &BundleId) -> MastResult<bool>;
+    async fn list_bundle_services(&self, bundle_id: &BundleId) -> MastResult<Vec<BundleService>>;
+}
+
+#[async_trait]
+pub trait InboundOAuthRepo: Send + Sync {
+    async fn create_inbound_oauth_client(&self, client: &InboundOAuthClient) -> MastResult<()>;
+    async fn get_inbound_oauth_client(
+        &self,
+        client_id: &str,
+    ) -> MastResult<Option<InboundOAuthClient>>;
+    async fn create_inbound_oauth_code(&self, code: &InboundOAuthCode) -> MastResult<()>;
+    /// Atomically deletes and returns the authorization code if unexpired.
+    async fn consume_inbound_oauth_code(
+        &self,
+        code_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<InboundOAuthCode>>;
+    async fn purge_expired_inbound_oauth_codes(&self, now_ms: i64) -> MastResult<u64>;
+}
+
+#[async_trait]
+pub trait OidcRepo: Send + Sync {
+    async fn upsert_oidc_identity(&self, identity: &OidcIdentity) -> MastResult<()>;
+    async fn get_oidc_identity(
+        &self,
+        provider_id: &str,
+        subject: &str,
+    ) -> MastResult<Option<OidcIdentity>>;
+    async fn list_oidc_identities_for_user(&self, user_id: &UserId)
+    -> MastResult<Vec<OidcIdentity>>;
+}
+
 /// Every repository, for callers that want a single `Arc<dyn Store>`.
 pub trait Store:
     UserRepo
@@ -322,6 +384,10 @@ pub trait Store:
     + ApprovalRepo
     + NotificationRepo
     + AuditRepo
+    + InviteRepo
+    + BundleRepo
+    + InboundOAuthRepo
+    + OidcRepo
 {
 }
 
@@ -336,5 +402,9 @@ impl<T> Store for T where
         + ApprovalRepo
         + NotificationRepo
         + AuditRepo
+        + InviteRepo
+        + BundleRepo
+        + InboundOAuthRepo
+        + OidcRepo
 {
 }

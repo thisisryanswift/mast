@@ -62,6 +62,15 @@ impl AgentRepo for SqliteStore {
         )
     }
 
+    async fn list_all_agents(&self) -> MastResult<Vec<Agent>> {
+        map_all(
+            sqlx::query("SELECT * FROM agents ORDER BY owner_user_id, slug")
+                .fetch_all(self.pool())
+                .await,
+            rows::agent,
+        )
+    }
+
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool> {
         affected(
             sqlx::query("DELETE FROM agents WHERE id = ?")

@@ -73,3 +73,8 @@ define_id!(ApprovalRequestId);
 define_id!(LeaseId);
 define_id!(NotificationChannelId);
 define_id!(AuditEventId);
+define_id!(UserInviteId);
+define_id!(BundleId);
+define_id!(BundleServiceId);
+define_id!(InboundOAuthClientId);
+define_id!(OidcIdentityId);

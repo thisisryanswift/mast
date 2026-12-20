@@ -13,6 +13,7 @@ bytes.workspace = true
 futures.workspace = true
 hex.workspace = true
 http.workspace = true
+mast-broker.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
 mast-jit.workspace = true

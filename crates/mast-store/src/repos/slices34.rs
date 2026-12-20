@@ -1,0 +1,419 @@
+use async_trait::async_trait;
+use mast_core::*;
+
+use super::{affected, exec_done, map_all, map_opt};
+use crate::error::map_sqlx;
+use crate::rows;
+use crate::store::SqliteStore;
+use crate::traits::{BundleRepo, InboundOAuthRepo, InviteRepo, OidcRepo};
+
+#[async_trait]
+impl InviteRepo for SqliteStore {
+    async fn create_invite(&self, inv: &UserInvite) -> MastResult<()> {
+        exec_done(
+            sqlx::query(
+                "INSERT INTO user_invites (id, email, role, token_hash, created_by_user_id, \
+                 accepted_by_user_id, expires_at, accepted_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(inv.id.as_str())
+            .bind(&inv.email)
+            .bind(inv.role.as_str())
+            .bind(&inv.token_hash)
+            .bind(inv.created_by_user_id.as_str())
+            .bind(inv.accepted_by_user_id.as_ref().map(|u| u.as_str()))
+            .bind(inv.expires_at)
+            .bind(inv.accepted_at)
+            .bind(inv.created_at)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn list_invites(&self) -> MastResult<Vec<UserInvite>> {
+        map_all(
+            sqlx::query("SELECT * FROM user_invites ORDER BY created_at DESC, id DESC")
+                .fetch_all(self.pool())
+                .await,
+            rows::user_invite,
+        )
+    }
+
+    async fn delete_invite(&self, id: &UserInviteId) -> MastResult<bool> {
+        affected(
+            sqlx::query("DELETE FROM user_invites WHERE id = ?")
+                .bind(id.as_str())
+                .execute(self.pool())
+                .await,
+        )
+        .map(|n| n > 0)
+    }
+
+    async fn accept_invite_and_create_user(
+        &self,
+        token_hash: &[u8],
+        u: &User,
+        v: &Vault,
+        w: &VaultKeyWrapper,
+        now_ms: i64,
+    ) -> MastResult<UserInvite> {
+        let mut tx = self.begin_immediate().await?;
+        let row = sqlx::query(
+            "SELECT * FROM user_invites WHERE token_hash = ? \
+             AND accepted_at IS NULL AND expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(now_ms)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(row) = row else {
+            return Err(MastError::Unauthorized(
+                "Invalid, used, or expired invite token".to_string(),
+            ));
+        };
+        let mut invite = rows::user_invite(&row)?;
+
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, email, password_hash, role, \
+             disabled_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(u.id.as_str())
+        .bind(&u.username)
+        .bind(&u.display_name)
+        .bind(&u.email)
+        .bind(&u.password_hash)
+        .bind(invite.role.as_str())
+        .bind(u.disabled_at)
+        .bind(u.created_at)
+        .bind(u.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "INSERT INTO vaults (id, owner_user_id, slug, display_name, lock_policy, \
+             auto_lock_seconds, kek_version, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(v.id.as_str())
+        .bind(v.owner_user_id.as_str())
+        .bind(&v.slug)
+        .bind(&v.display_name)
+        .bind(v.lock_policy.as_str())
+        .bind(v.auto_lock_seconds)
+        .bind(v.kek_version)
+        .bind(v.created_at)
+        .bind(v.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "INSERT INTO vault_key_wrappers (id, vault_id, wrapper_kind, suite_id, kek_version, \
+             kdf_params_json, wrapped_vk, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(w.id.as_str())
+        .bind(w.vault_id.as_str())
+        .bind(w.wrapper_kind.as_str())
+        .bind(w.suite_id.as_str())
+        .bind(w.kek_version)
+        .bind(&w.kdf_params_json)
+        .bind(&w.wrapped_vk)
+        .bind(w.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "UPDATE user_invites SET accepted_by_user_id = ?, accepted_at = ? \
+             WHERE id = ? AND accepted_at IS NULL",
+        )
+        .bind(u.id.as_str())
+        .bind(now_ms)
+        .bind(invite.id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        tx.commit().await.map_err(map_sqlx)?;
+        invite.accepted_by_user_id = Some(u.id.clone());
+        invite.accepted_at = Some(now_ms);
+        Ok(invite)
+    }
+}
+
+#[async_trait]
+impl BundleRepo for SqliteStore {
+    async fn create_bundle(&self, b: &Bundle, services: &[BundleService]) -> MastResult<()> {
+        if services.iter().any(|s| s.bundle_id != b.id) {
+            return Err(MastError::Validation(
+                "bundle service bundle_id does not match target bundle".to_string(),
+            ));
+        }
+        let mut tx = self.begin_immediate().await?;
+        sqlx::query(
+            "INSERT INTO bundles (id, owner_user_id, slug, display_name, description, \
+             created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(b.id.as_str())
+        .bind(b.owner_user_id.as_str())
+        .bind(&b.slug)
+        .bind(&b.display_name)
+        .bind(&b.description)
+        .bind(b.created_at)
+        .bind(b.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        for s in services {
+            sqlx::query(
+                "INSERT INTO bundle_services (id, bundle_id, service_id, tool_prefix, position, \
+                 created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(s.id.as_str())
+            .bind(s.bundle_id.as_str())
+            .bind(s.service_id.as_str())
+            .bind(&s.tool_prefix)
+            .bind(s.position)
+            .bind(s.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn get_bundle_by_id(&self, id: &BundleId) -> MastResult<Option<Bundle>> {
+        map_opt(
+            sqlx::query("SELECT * FROM bundles WHERE id = ?")
+                .bind(id.as_str())
+                .fetch_optional(self.pool())
+                .await,
+            rows::bundle,
+        )
+    }
+
+    async fn get_bundle_by_slug(&self, slug: &str) -> MastResult<Option<Bundle>> {
+        map_opt(
+            sqlx::query("SELECT * FROM bundles WHERE slug = ?")
+                .bind(slug)
+                .fetch_optional(self.pool())
+                .await,
+            rows::bundle,
+        )
+    }
+
+    async fn list_bundles_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Bundle>> {
+        map_all(
+            sqlx::query("SELECT * FROM bundles WHERE owner_user_id = ? ORDER BY slug")
+                .bind(owner_user_id.as_str())
+                .fetch_all(self.pool())
+                .await,
+            rows::bundle,
+        )
+    }
+
+    async fn update_bundle(
+        &self,
+        b: &Bundle,
+        services: Option<&[BundleService]>,
+    ) -> MastResult<()> {
+        if let Some(svcs) = services
+            && svcs.iter().any(|s| s.bundle_id != b.id)
+        {
+            return Err(MastError::Validation(
+                "bundle service bundle_id does not match target bundle".to_string(),
+            ));
+        }
+        let mut tx = self.begin_immediate().await?;
+        let n = affected(
+            sqlx::query(
+                "UPDATE bundles SET slug = ?, display_name = ?, description = ?, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(&b.slug)
+            .bind(&b.display_name)
+            .bind(&b.description)
+            .bind(b.updated_at)
+            .bind(b.id.as_str())
+            .execute(&mut *tx)
+            .await,
+        )?;
+        if n == 0 {
+            return Err(MastError::NotFound("bundle not found".to_string()));
+        }
+        if let Some(svcs) = services {
+            sqlx::query("DELETE FROM bundle_services WHERE bundle_id = ?")
+                .bind(b.id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+            for s in svcs {
+                sqlx::query(
+                    "INSERT INTO bundle_services (id, bundle_id, service_id, tool_prefix, \
+                     position, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(s.id.as_str())
+                .bind(s.bundle_id.as_str())
+                .bind(s.service_id.as_str())
+                .bind(&s.tool_prefix)
+                .bind(s.position)
+                .bind(s.created_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+            }
+        }
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn delete_bundle(&self, id: &BundleId) -> MastResult<bool> {
+        affected(
+            sqlx::query("DELETE FROM bundles WHERE id = ?")
+                .bind(id.as_str())
+                .execute(self.pool())
+                .await,
+        )
+        .map(|n| n > 0)
+    }
+
+    async fn list_bundle_services(&self, bundle_id: &BundleId) -> MastResult<Vec<BundleService>> {
+        map_all(
+            sqlx::query(
+                "SELECT * FROM bundle_services WHERE bundle_id = ? ORDER BY position, id",
+            )
+            .bind(bundle_id.as_str())
+            .fetch_all(self.pool())
+            .await,
+            rows::bundle_service,
+        )
+    }
+}
+
+#[async_trait]
+impl InboundOAuthRepo for SqliteStore {
+    async fn create_inbound_oauth_client(&self, c: &InboundOAuthClient) -> MastResult<()> {
+        exec_done(
+            sqlx::query(
+                "INSERT INTO inbound_oauth_clients (id, client_id, client_name, \
+                 redirect_uris_json, created_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(c.id.as_str())
+            .bind(&c.client_id)
+            .bind(&c.client_name)
+            .bind(&c.redirect_uris_json)
+            .bind(c.created_at)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn get_inbound_oauth_client(
+        &self,
+        client_id: &str,
+    ) -> MastResult<Option<InboundOAuthClient>> {
+        map_opt(
+            sqlx::query("SELECT * FROM inbound_oauth_clients WHERE client_id = ?")
+                .bind(client_id)
+                .fetch_optional(self.pool())
+                .await,
+            rows::inbound_oauth_client,
+        )
+    }
+
+    async fn create_inbound_oauth_code(&self, c: &InboundOAuthCode) -> MastResult<()> {
+        exec_done(
+            sqlx::query(
+                "INSERT INTO inbound_oauth_codes (code_hash, client_id, agent_id, user_id, \
+                 redirect_uri, code_challenge, expires_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&c.code_hash)
+            .bind(&c.client_id)
+            .bind(c.agent_id.as_str())
+            .bind(c.user_id.as_str())
+            .bind(&c.redirect_uri)
+            .bind(&c.code_challenge)
+            .bind(c.expires_at)
+            .bind(c.created_at)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn consume_inbound_oauth_code(
+        &self,
+        code_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<InboundOAuthCode>> {
+        let mut tx = self.begin_immediate().await?;
+        let row = sqlx::query("DELETE FROM inbound_oauth_codes WHERE code_hash = ? RETURNING *")
+            .bind(code_hash)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        let code = row.as_ref().map(rows::inbound_oauth_code).transpose()?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(code.filter(|c| c.expires_at > now_ms))
+    }
+
+    async fn purge_expired_inbound_oauth_codes(&self, now_ms: i64) -> MastResult<u64> {
+        affected(
+            sqlx::query("DELETE FROM inbound_oauth_codes WHERE expires_at <= ?")
+                .bind(now_ms)
+                .execute(self.pool())
+                .await,
+        )
+    }
+}
+
+#[async_trait]
+impl OidcRepo for SqliteStore {
+    async fn upsert_oidc_identity(&self, ident: &OidcIdentity) -> MastResult<()> {
+        exec_done(
+            sqlx::query(
+                "INSERT INTO oidc_identities (id, user_id, provider_id, subject, email, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(provider_id, subject) DO UPDATE SET email = excluded.email",
+            )
+            .bind(ident.id.as_str())
+            .bind(ident.user_id.as_str())
+            .bind(&ident.provider_id)
+            .bind(&ident.subject)
+            .bind(&ident.email)
+            .bind(ident.created_at)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
+    async fn get_oidc_identity(
+        &self,
+        provider_id: &str,
+        subject: &str,
+    ) -> MastResult<Option<OidcIdentity>> {
+        map_opt(
+            sqlx::query("SELECT * FROM oidc_identities WHERE provider_id = ? AND subject = ?")
+                .bind(provider_id)
+                .bind(subject)
+                .fetch_optional(self.pool())
+                .await,
+            rows::oidc_identity,
+        )
+    }
+
+    async fn list_oidc_identities_for_user(
+        &self,
+        user_id: &UserId,
+    ) -> MastResult<Vec<OidcIdentity>> {
+        map_all(
+            sqlx::query("SELECT * FROM oidc_identities WHERE user_id = ? ORDER BY provider_id")
+                .bind(user_id.as_str())
+                .fetch_all(self.pool())
+                .await,
+            rows::oidc_identity,
+        )
+    }
+}

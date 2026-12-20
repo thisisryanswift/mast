@@ -7,6 +7,7 @@ members = [
     "crates/mast-policy",
     "crates/mast-mcp",
     "crates/mast-jit",
+    "crates/mast-broker",
     "crates/mast-server",
     "crates/mast",
 ]
@@ -24,6 +25,7 @@ mast-store = { path = "crates/mast-store" }
 mast-policy = { path = "crates/mast-policy" }
 mast-mcp = { path = "crates/mast-mcp" }
 mast-jit = { path = "crates/mast-jit" }
+mast-broker = { path = "crates/mast-broker" }
 mast-server = { path = "crates/mast-server" }
 
 argon2 = "0.5"
@@ -40,9 +42,14 @@ glob-match = "0.2"
 hex = "0.4"
 hkdf = "0.12"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server", "client"] }
+ipnet = "2.10"
 mime_guess = "2"
 ml-kem = "0.2"
 rand = "0.8"
+rcgen = "0.13"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots"] }
 rust-embed = "8"
@@ -51,9 +58,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
+ssh-key = { version = "0.6", features = ["ed25519", "rand_core", "std"] }
 subtle = "2.6"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "limit"] }

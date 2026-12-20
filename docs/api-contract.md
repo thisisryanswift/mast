@@ -335,3 +335,111 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - `POST | GET | DELETE /mcp/:vault/:service` (Streamable HTTP)
 - `GET /mcp/:vault/:service/sse` & `POST /mcp/:vault/:service/messages` (legacy SSE)
 - `POST | GET | DELETE /mcp/u/:username/:vault/:service` (explicit multi-user disambiguation)
+
+
+---
+
+## 8. Slice 3 — Credential Rotation, Outbound HTTP Proxy, SSH CA & Generic Secrets
+
+- `PUT /api/v1/services/:id/credential` (step-up required)
+  Body:
+  ```json
+  {
+    "static_secret"?: { "header_name"?: string, "value": string },
+    "generic_login"?: { "username": string, "password": string, "url"?: string, "notes"?: string, "custom_fields"?: Record<string, string>, "allow_break_glass_checkout"?: boolean },
+    "generate_ssh_ca"?: boolean
+  }
+  ```
+  Response `200 OK`: `{ "service": ServiceDto, "ssh_ca_public_key"?: string }`
+
+- `GET /api/v1/ca/cert` → `200 OK` (`application/x-pem-file`, MAST's local MITM Proxy Root CA certificate PEM when `--proxy-bind` is enabled, or `404` when MITM proxy is disabled).
+
+- **Outbound HTTP Reverse-Proxy (Agent Plane, `Authorization: Bearer mast_ag_...`):**
+  - `ANY /proxy/:vault/:service/*path` and `/proxy/u/:username/:vault/:service/*path`
+  - Evaluates policy capability `"<METHOD> <canonical_path>"` (e.g. `"GET /v1/conversations"`), enforces RFC 3986 path canonicalization + SSRF private-IP egress blocklist (with optional explicit allowlist in `service.config_json`), injects configured header/Bearer/Basic/Cookie/placeholder credential, and logs `AuditEvent` (`http.proxy_call`).
+
+- **Explicit HTTPS CONNECT MITM Proxy (Optional listener via `--proxy-bind`):**
+  - Authenticates via `Proxy-Authorization: Basic <base64(agent_token:vault_slug)>`, mints ephemeral in-memory leaf cert signed by MAST local CA over `rustls` + `aws-lc-rs` (`X25519MLKEM768`), enforces identical HTTP verb/path policy + RFC 3986 canonicalization + SSRF egress guard + header/cookie/placeholder substitution.
+
+- **SSH Certificate Authority:**
+  - `GET /api/v1/services/:id/ssh/ca-pubkey` (human auth OR granted Agent Bearer) → `{ "service_id": string, "ca_public_key": string }`
+  - `POST /api/v1/services/:id/ssh/sign` (Agent Bearer auth; policy capability `"ssh:sign"` with optional `arg_equals`/`arg_allowed_values` constraints on `principals`, `force_command`, `ttl_seconds`)
+    Body: `{ "public_key": string, "principals": string[], "ttl_seconds"?: number, "force_command"?: string }`
+    Response `200 OK`: `{ "certificate": string, "ca_public_key": string, "serial": number, "valid_after": number, "valid_before": number, "principals": string[] }` *(TTL strictly clamped to `60..=900` seconds, default `300`)*
+
+- **Generic Login / Password Break-Glass Checkout:**
+  - `POST /api/v1/services/:id/secret/checkout` (Agent Bearer auth; disabled unless `service.config_json.allow_break_glass_checkout == true` AND policy capability `"secret:checkout"` resolves to `allow` or approved JIT `ask`)
+    Body: `{ "reason": string }`
+    Response `200 OK`: `{ "username": string, "password": string, "url": string | null, "custom_fields": Record<string, string> }`
+
+---
+
+## 9. Slice 3 — Optional OIDC SSO & Inbound OAuth 2.1 AS
+
+- **OIDC SSO (Human Plane):**
+  - `GET /api/v1/auth/oidc/providers` → `{ "providers": [{ "id": string, "display_name": string }] }`
+  - `GET /api/v1/auth/oidc/login?provider=<id>` → `302` redirect to external OIDC IdP with PKCE + state + nonce
+  - `GET /api/v1/auth/oidc/callback?code=...&state=...` → verifies state/PKCE/ID-token or userinfo, links existing User by subject or verified email, sets `mast_session` cookie, redirects to `/vaults`
+
+- **Inbound OAuth 2.1 AS (Agent Plane for OAuth-only MCP clients):**
+  - `GET /.well-known/oauth-authorization-server` → RFC 8414 metadata (`issuer`, `authorization_endpoint`, `token_endpoint`, `registration_endpoint`, `code_challenge_methods_supported: ["S256"]`)
+  - `GET /.well-known/oauth-protected-resource` → RFC 9728 metadata pointing at MAST's AS
+  - `POST /oauth2/register` → RFC 7591 DCR returning `{ "client_id", "client_name", "redirect_uris", "token_endpoint_auth_method": "none" }`
+  - `GET /oauth2/authorize` & `POST /oauth2/authorize` (human session + CSRF) → consent screen/approval binding the OAuth client to a chosen Agent and issuing a single-use PKCE `S256` authorization code
+  - `POST /oauth2/token` (`grant_type=authorization_code`) → verifies PKCE `code_verifier`, mints a real revocable opaque 256-bit `mast_ag_...` token stored hashed in `agent_tokens`, and returns `{ "access_token", "token_type": "Bearer", "expires_in": 86400 }`
+
+---
+
+## 10. Slice 4 — Multi-User Invites, Opt-In Cross-User Grants & Curated MCP Bundles
+
+- **Users & Invites:**
+  - `GET /api/v1/users` (admin) → `{ "users": UserDto[] }`
+  - `GET /api/v1/users/directory` (authenticated) → `{ "users": [{ "id": string, "username": string, "display_name": string }], "agents": [{ "id": string, "slug": string, "display_name": string, "owner_username": string }] }` *(minimal directory for creating opt-in cross-user Grants)*
+  - `GET /api/v1/users/invites` (admin) → `{ "invites": UserInviteDto[] }`
+  - `POST /api/v1/users/invites` (admin + step-up)
+    Body: `{ "email"?: string, "role"?: "admin" | "member", "expires_in_hours"?: number }`
+    Response `201 Created`: `{ "invite": UserInviteDto, "invite_token": string }` *(token returned once!)*
+  - `DELETE /api/v1/users/invites/:id` (admin + step-up) → `204 No Content`
+  - `POST /api/v1/auth/register` (public, requires valid single-use `invite_token`)
+    Body: `{ "invite_token": string, "username": string, "display_name": string, "email"?: string, "password": string }`
+    Response `201 Created`: `{ "user": UserDto, "default_vault": VaultDto }`
+
+- **Curated MCP Bundles:**
+  - `GET /api/v1/bundles` → `{ "bundles": BundleDto[] }`
+  - `POST /api/v1/bundles` (step-up)
+    Body: `{ "slug": string, "display_name": string, "description"?: string, "services": [{ "service_id": string, "tool_prefix": string }] }`
+    Response `201 Created`: `{ "bundle": BundleDto }`
+  - `PATCH /api/v1/bundles/:id` (step-up) → `{ "bundle": BundleDto }`
+  - `DELETE /api/v1/bundles/:id` (step-up) → `204 No Content`
+  - **Agent Plane:** `POST /mcp/bundles/:bundle` (Streamable HTTP JSON-RPC; aggregates filtered `tools/list` as `<tool_prefix>__<tool>` across bundled Services the Agent has active Grants for, and dispatches `tools/call` to the matching Service with full policy, JIT approval, and audit enforcement).
+
+```ts
+type UserInviteDto = {
+  id: string;
+  email: string | null;
+  role: "admin" | "member";
+  created_by_user_id: string;
+  accepted_by_user_id: string | null;
+  expires_at: number;
+  accepted_at: number | null;
+  created_at: number;
+};
+
+type BundleServiceDto = {
+  service_id: string;
+  vault_slug: string;
+  service_slug: string;
+  tool_prefix: string;
+};
+
+type BundleDto = {
+  id: string;
+  owner_user_id: string;
+  slug: string;
+  display_name: string;
+  description: string;
+  mcp_endpoint_path: string; // /mcp/bundles/<slug>
+  services: BundleServiceDto[];
+  created_at: number;
+};
+```

@@ -4,6 +4,7 @@ mod audit;
 mod grants;
 mod notifications;
 mod services;
+mod slices34;
 mod users;
 mod vaults;
 

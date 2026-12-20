@@ -280,3 +280,74 @@ pub(crate) fn audit_event(row: &SqliteRow) -> MastResult<AuditEvent> {
         event_hash: get(row, "event_hash")?,
     })
 }
+
+pub(crate) fn user_invite(row: &SqliteRow) -> MastResult<UserInvite> {
+    Ok(UserInvite {
+        id: id(row, "id")?,
+        email: get(row, "email")?,
+        role: parse_enum(row, "role", UserRole::parse)?,
+        token_hash: get(row, "token_hash")?,
+        created_by_user_id: id(row, "created_by_user_id")?,
+        accepted_by_user_id: opt_id(row, "accepted_by_user_id")?,
+        expires_at: get(row, "expires_at")?,
+        accepted_at: get(row, "accepted_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn bundle(row: &SqliteRow) -> MastResult<Bundle> {
+    Ok(Bundle {
+        id: id(row, "id")?,
+        owner_user_id: id(row, "owner_user_id")?,
+        slug: get(row, "slug")?,
+        display_name: get(row, "display_name")?,
+        description: get(row, "description")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn bundle_service(row: &SqliteRow) -> MastResult<BundleService> {
+    Ok(BundleService {
+        id: id(row, "id")?,
+        bundle_id: id(row, "bundle_id")?,
+        service_id: id(row, "service_id")?,
+        tool_prefix: get(row, "tool_prefix")?,
+        position: get(row, "position")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn inbound_oauth_client(row: &SqliteRow) -> MastResult<InboundOAuthClient> {
+    Ok(InboundOAuthClient {
+        id: id(row, "id")?,
+        client_id: get(row, "client_id")?,
+        client_name: get(row, "client_name")?,
+        redirect_uris_json: get(row, "redirect_uris_json")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn inbound_oauth_code(row: &SqliteRow) -> MastResult<InboundOAuthCode> {
+    Ok(InboundOAuthCode {
+        code_hash: get(row, "code_hash")?,
+        client_id: get(row, "client_id")?,
+        agent_id: id(row, "agent_id")?,
+        user_id: id(row, "user_id")?,
+        redirect_uri: get(row, "redirect_uri")?,
+        code_challenge: get(row, "code_challenge")?,
+        expires_at: get(row, "expires_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn oidc_identity(row: &SqliteRow) -> MastResult<OidcIdentity> {
+    Ok(OidcIdentity {
+        id: id(row, "id")?,
+        user_id: id(row, "user_id")?,
+        provider_id: get(row, "provider_id")?,
+        subject: get(row, "subject")?,
+        email: get(row, "email")?,
+        created_at: get(row, "created_at")?,
+    })
+}

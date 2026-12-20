@@ -628,3 +628,70 @@ pub struct NewAuditEvent {
     pub reason: String,
     pub sanitized_meta_json: String,
 }
+
+// --- Slice 3 & Slice 4 Domain Models ---
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserInvite {
+    pub id: UserInviteId,
+    pub email: Option<String>,
+    pub role: UserRole,
+    pub token_hash: Vec<u8>,
+    pub created_by_user_id: UserId,
+    pub accepted_by_user_id: Option<UserId>,
+    pub expires_at: i64,
+    pub accepted_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Bundle {
+    pub id: BundleId,
+    pub owner_user_id: UserId,
+    pub slug: String,
+    pub display_name: String,
+    pub description: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BundleService {
+    pub id: BundleServiceId,
+    pub bundle_id: BundleId,
+    pub service_id: ServiceId,
+    pub tool_prefix: String,
+    pub position: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InboundOAuthClient {
+    pub id: InboundOAuthClientId,
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uris_json: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InboundOAuthCode {
+    pub code_hash: Vec<u8>,
+    pub client_id: String,
+    pub agent_id: AgentId,
+    pub user_id: UserId,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OidcIdentity {
+    pub id: OidcIdentityId,
+    pub user_id: UserId,
+    pub provider_id: String,
+    pub subject: String,
+    pub email: Option<String>,
+    pub created_at: i64,
+}
