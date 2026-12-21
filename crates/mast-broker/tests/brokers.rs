@@ -11,9 +11,10 @@ use mast_crypto::{
 use mast_store::{
     AgentRepo, ApprovalRepo, AuditRepo, GrantRepo, ServiceRepo, SqliteStore, UserRepo, VaultRepo,
 };
-use rand::rngs::OsRng;
 use serde_json::json;
-use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
+use ssh_key::{
+    Algorithm, Certificate, HashAlg, PrivateKey, PublicKey, getrandom::SysRng, rand_core::UnwrapErr,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -434,7 +435,7 @@ async fn ssh_issues_a_short_lived_signed_user_certificate() {
         broker.get_ca_public_key(&fixture.service).await.unwrap(),
         ca
     );
-    let user_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let user_key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
     let sign = |ttl_seconds, command: &str| SshSignRequest {
         public_key: user_key.public_key().to_openssh().unwrap(),
         principals: vec!["deploy".into()],

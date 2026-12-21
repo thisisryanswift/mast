@@ -35,7 +35,7 @@ pub struct PqRecoveryKeypair {
 impl PqRecoveryKeypair {
     pub fn generate() -> Self {
         let (decapsulation, encapsulation) = MlKem768::generate(&mut OsRng);
-        let x_secret = StaticSecret::random_from_rng(OsRng);
+        let x_secret = StaticSecret::random();
         let x_public = PublicKey::from(&x_secret);
 
         let mut public_bytes = x_public.as_bytes().to_vec();
@@ -112,7 +112,7 @@ pub fn seal_recovery_kit(
     let recipient_x25519 = PublicKey::from(*x_bytes);
     let recipient_mlkem = KemPublicKey::from_bytes(kem_bytes);
 
-    let ephemeral = StaticSecret::random_from_rng(OsRng);
+    let ephemeral = StaticSecret::random();
     let x_shared = ephemeral.diffie_hellman(&recipient_x25519);
     if !x_shared.was_contributory() {
         return Err(invalid_key());

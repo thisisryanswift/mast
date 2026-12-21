@@ -9,6 +9,8 @@ use serde_json::json;
 use ssh_key::{
     Algorithm, LineEnding, PrivateKey, PublicKey,
     certificate::{Builder, CertType},
+    getrandom::SysRng,
+    rand_core::UnwrapErr,
 };
 use zeroize::ZeroizeOnDrop;
 
@@ -58,7 +60,8 @@ impl<S: Store> SshCaBroker<S> {
         now_ms: i64,
     ) -> MastResult<String> {
         require_ssh_service(service)?;
-        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).map_err(ssh_crypto_error)?;
+        let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
+            .map_err(ssh_crypto_error)?;
         let public = key.public_key().to_openssh().map_err(ssh_crypto_error)?;
         let payload = SshCaSecretPayload {
             private_key_openssh: key
@@ -146,7 +149,7 @@ impl<S: Store> SshCaBroker<S> {
             let valid_after = u64::try_from(now_ms).map_err(|_| MastError::Validation("invalid certificate time".into()))? / 1000;
             let valid_before = valid_after + ttl;
             let serial = OsRng.next_u64().max(1);
-            let mut builder = Builder::new_with_random_nonce(&mut OsRng, public_key.key_data().clone(), valid_after, valid_before).map_err(ssh_crypto_error)?;
+            let mut builder = Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), public_key.key_data().clone(), valid_after, valid_before).map_err(ssh_crypto_error)?;
             builder.serial(serial).map_err(ssh_crypto_error)?;
             builder.cert_type(CertType::User).map_err(ssh_crypto_error)?;
             builder.key_id(agent.id.as_str()).map_err(ssh_crypto_error)?;
