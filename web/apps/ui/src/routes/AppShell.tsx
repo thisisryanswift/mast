@@ -6,7 +6,7 @@ import { PqBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
 import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
-import { useResource } from "@/lib/hooks";
+import { ApprovalsProvider, useApprovals } from "@/app/ApprovalsContext";
 import { cn } from "@/lib/cn";
 import { PanicLockDialog } from "./vaults/PanicLock";
 import { PasskeysDialog } from "./account/PasskeysDialog";
@@ -23,13 +23,20 @@ const NAV: NavItem[] = [
 ];
 
 export function AppShell() {
+  return (
+    <ApprovalsProvider>
+      <ShellLayout />
+    </ApprovalsProvider>
+  );
+}
+
+function ShellLayout() {
   const api = useApi();
   const auth = useAuth();
   const nav = useNavigate();
-  const pending = useResource(() => api.listApprovals("pending").then((r) => r.approvals.length), [], 10_000);
+  const { pendingCount: count } = useApprovals();
   const [panicOpen, setPanicOpen] = useState(false);
   const [passkeyOpen, setPasskeyOpen] = useState(false);
-  const count = pending.data ?? 0;
   const isAdmin = auth.status?.user?.role === "admin";
   const navItems = useMemo(() => NAV.filter((n) => !n.adminOnly || isAdmin), [isAdmin]);
 
@@ -64,7 +71,7 @@ export function AppShell() {
               <Icon className="h-4 w-4" aria-hidden />
               <span className="flex-1">{label}</span>
               {to === "/approvals" && count > 0 && (
-                <span className="rounded-full bg-amber-500 px-1.5 text-[11px] font-semibold tabular-nums text-black">{count}</span>
+                <span aria-label={`${count} pending approvals`} className="rounded-full bg-amber-500 px-1.5 text-[11px] font-semibold tabular-nums text-black">{count}</span>
               )}
             </NavLink>
           ))}
@@ -106,7 +113,7 @@ export function AppShell() {
         </header>
 
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 pb-24 sm:px-6 md:pb-10">
-          <Outlet context={{ refreshPending: pending.reload }} />
+          <Outlet />
         </main>
       </div>
 

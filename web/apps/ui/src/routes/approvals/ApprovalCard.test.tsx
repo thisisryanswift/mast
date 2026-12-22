@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { approval, renderWithApi, stubApi } from "@/test/utils";
 import { ApprovalCard } from "./ApprovalCard";
@@ -81,5 +81,36 @@ describe("ApprovalCard (mobile PWA)", () => {
     renderWithApi(<ApprovalCard approval={approval({ expires_at: Date.now() - 1000 })} />, decideStub());
     expect(screen.getByText("expired")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve/i })).not.toBeInTheDocument();
+  });
+
+  describe("live hold countdown", () => {
+    afterEach(() => vi.useRealTimers());
+
+    it("shows a 1-second live 'Agent waiting live' countdown while hold_until is in the future", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const now = Date.now();
+      renderWithApi(
+        <ApprovalCard approval={approval({ hold_until: now + 48_000, expires_at: now + 300_000, created_at: now })} />,
+        decideStub(),
+      );
+      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Agent waiting live · 48s");
+
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Agent waiting live · 47s");
+
+      act(() => vi.advanceTimersByTime(47_000));
+      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Ticket mode · agent will retry");
+    });
+
+    it("shows ticket mode when hold_until is absent", () => {
+      renderWithApi(<ApprovalCard approval={approval({ hold_until: null })} />, decideStub());
+      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Ticket mode · agent will retry");
+    });
+  });
+
+  it("Shared Vault: labels the unlock password as master or account password", () => {
+    renderWithApi(<ApprovalCard approval={approval({ vault_locked: true })} sharedVault />, decideStub());
+    expect(screen.getByLabelText("Vault master password or your account password")).toBeInTheDocument();
   });
 });

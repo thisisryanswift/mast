@@ -10,7 +10,14 @@ import { useResource } from "@/lib/hooks";
 import { errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
 import { createPasskey, isWebAuthnAvailable } from "@/lib/webauthn";
-import type { PasskeyDto } from "@/lib/types";
+import { cn } from "@/lib/cn";
+import type { PasskeyAuthenticatorType, PasskeyDto } from "@/lib/types";
+
+export const AUTHENTICATOR_TYPES: { value: PasskeyAuthenticatorType; label: string; hint: string }[] = [
+  { value: "any", label: "Any Passkey", hint: "Synced password managers, device biometrics, or keys" },
+  { value: "security_key", label: "Security Key (YubiKey)", hint: "Hardware key; password-manager extensions step aside" },
+  { value: "platform", label: "This Device", hint: "Built-in Touch ID, Windows Hello, or device authenticator" },
+];
 
 /** COSE algorithm identifiers (RFC 9053 / IANA) → human label. */
 const COSE_ALG: Record<number, string> = { [-7]: "ES256", [-8]: "EdDSA", [-35]: "ES384", [-36]: "ES512", [-257]: "RS256" };
@@ -26,6 +33,7 @@ function PasskeysPanel({ onClose }: { onClose: () => void }) {
   const api = useApi();
   const me = useResource(() => api.me(), []);
   const [label, setLabel] = useState("");
+  const [authType, setAuthType] = useState<PasskeyAuthenticatorType>("any");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -40,7 +48,7 @@ function PasskeysPanel({ onClose }: { onClose: () => void }) {
     setNotice(null);
     try {
       const l = label.trim() || "Passkey";
-      const start = await api.passkeyRegisterStart(l);
+      const start = await api.passkeyRegisterStart(l, authType);
       const credential = await createPasskey(start.publicKey);
       const r = await api.passkeyRegisterFinish({ challenge_id: start.challenge_id, label: l, credential });
       me.setData((d) => (d ? { ...d, passkeys: [...d.passkeys, r.passkey] } : d));
@@ -116,6 +124,29 @@ function PasskeysPanel({ onClose }: { onClose: () => void }) {
         )}
 
         <form onSubmit={register} className="flex flex-col gap-2 border-t border-border pt-4">
+          <fieldset className="flex flex-col gap-1.5">
+            <legend className="mb-1.5 text-xs font-medium text-muted">Key type</legend>
+            <div role="radiogroup" aria-label="Key type" className="grid grid-cols-3 gap-1 rounded-lg border border-border bg-bg p-1">
+              {AUTHENTICATOR_TYPES.map((t) => (
+                <button
+                  key={t.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={authType === t.value}
+                  title={t.hint}
+                  disabled={!webauthn}
+                  onClick={() => setAuthType(t.value)}
+                  className={cn(
+                    "rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
+                    authType === t.value ? "bg-surface-2 text-fg shadow-sm" : "text-muted hover:text-fg",
+                  )}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] text-muted">{AUTHENTICATOR_TYPES.find((t) => t.value === authType)?.hint}</p>
+          </fieldset>
           <Field label="New Passkey label">
             {(id) => (
               <Input id={id} placeholder="e.g. iPhone, YubiKey" value={label} onChange={(e) => setLabel(e.target.value)} disabled={!webauthn} />

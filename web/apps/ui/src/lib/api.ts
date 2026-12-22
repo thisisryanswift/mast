@@ -142,8 +142,11 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     logout: () => post<void>("/auth/logout"),
     me: () => get<T.MeResponse>("/auth/me"),
     stepUpPassword: (password: string) => post<T.StepUpResponse>("/auth/step-up/password", { password }),
-    passkeyRegisterStart: (label: string) =>
-      post<T.PasskeyRegisterStart>("/auth/passkeys/register/start", { label }),
+    passkeyRegisterStart: (label: string, authenticator_type?: T.PasskeyAuthenticatorType) =>
+      post<T.PasskeyRegisterStart>(
+        "/auth/passkeys/register/start",
+        authenticator_type ? { label, authenticator_type } : { label },
+      ),
     passkeyRegisterFinish: (b: { challenge_id: string; label: string; credential: object }) =>
       post<{ passkey: T.PasskeyDto }>("/auth/passkeys/register/finish", b),
     deletePasskey: (id: string) => del(`/auth/passkeys/${enc(id)}`),
@@ -173,6 +176,13 @@ export function createApiClient(opts: ApiClientOptions = {}) {
         `/vaults/${enc(id)}/recovery-kit`,
         recipient_public_key ? { recipient_public_key } : {},
       ),
+    listVaultMembers: (id: string) => get<{ members: T.VaultMemberDto[] }>(`/vaults/${enc(id)}/members`),
+    addVaultMember: (id: string, b: T.AddVaultMemberRequest) =>
+      post<{ member: T.VaultMemberDto }>(`/vaults/${enc(id)}/members`, b),
+    updateVaultMember: (id: string, userId: string, b: { role: T.VaultMemberRole }) =>
+      patch<{ member: T.VaultMemberDto }>(`/vaults/${enc(id)}/members/${enc(userId)}`, b),
+    removeVaultMember: (id: string, userId: string) => del(`/vaults/${enc(id)}/members/${enc(userId)}`),
+    rotateVaultKey: (id: string) => post<T.RotateVaultKeyResponse>(`/vaults/${enc(id)}/rotate-key`),
 
     // §3 Services
     listServices: (vaultId: string) => get<{ services: T.ServiceDto[] }>(`/vaults/${enc(vaultId)}/services`),
@@ -223,6 +233,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       get<{ approvals: T.ApprovalRequestDto[] }>(`/approvals${qs({ status })}`),
     getApproval: (id: string) => get<{ approval: T.ApprovalRequestDto }>(`/approvals/${enc(id)}`),
     decideApproval: (id: string, b: T.DecideRequest) => post<T.DecideResponse>(`/approvals/${enc(id)}/decide`, b),
+    /** SSE stream URL for `pending_changed` events (consumed via `EventSource`). */
+    approvalsStreamUrl: () => `${base}/approvals/stream`,
     listChannels: () => get<{ channels: T.NotificationChannelDto[] }>("/notifications/channels"),
     createChannel: (b: T.CreateChannelRequest) =>
       post<{ channel: T.NotificationChannelDto }>("/notifications/channels", b),

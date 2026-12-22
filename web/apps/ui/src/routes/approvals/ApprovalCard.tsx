@@ -27,9 +27,12 @@ const statusTone = { pending: "ask", approved: "allow", consumed: "allow", denie
 export function ApprovalCard({
   approval,
   onDecided,
+  sharedVault = false,
 }: {
   approval: ApprovalRequestDto;
   onDecided?: (r: DecideResponse) => void;
+  /** Shared Vault: any member may unlock with their own account password (ADR-0006). */
+  sharedVault?: boolean;
 }) {
   const api = useApi();
   const now = useNow();
@@ -43,11 +46,17 @@ export function ApprovalCard({
   const actionable = a.status === "pending" && !expired;
   const needsUnlock = a.vault_locked;
   const remainingMs = a.expires_at - now;
+  const holdMs = a.hold_until ? a.hold_until - now : 0;
+  const passwordLabel = sharedVault ? "Vault master password or your account password" : "Vault master password";
 
   const decide = async (decision: Decision, lease_ttl_seconds?: number) => {
     const key = lease_ttl_seconds ? `${decision}:${lease_ttl_seconds}` : decision;
     if (decision !== "deny" && needsUnlock && !password) {
-      setError("Enter the Vault master password to unlock and approve.");
+      setError(
+        sharedVault
+          ? "Enter the Vault master password or your account password to unlock and approve."
+          : "Enter the Vault master password to unlock and approve.",
+      );
       return;
     }
     setBusy(key);
@@ -84,6 +93,24 @@ export function ApprovalCard({
         )}
       </div>
       <CardContent className="flex flex-col gap-4">
+        {actionable && !result && (
+          holdMs > 0 ? (
+            <span
+              className="inline-flex w-fit items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium tabular-nums text-emerald-200"
+              aria-label="Agent hold status"
+            >
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" aria-hidden />
+              Agent waiting live · {Math.ceil(holdMs / 1000)}s
+            </span>
+          ) : (
+            <span
+              className="inline-flex w-fit items-center gap-1.5 rounded-full border border-border bg-surface-2 px-2.5 py-0.5 text-xs text-muted"
+              aria-label="Agent hold status"
+            >
+              Ticket mode · agent will retry
+            </span>
+          )
+        )}
         <div className="flex flex-col gap-1">
           <p className="text-xs uppercase tracking-wider text-muted">Capability</p>
           <code className="break-all font-mono text-lg font-semibold text-amber-200">{a.capability}</code>
@@ -118,7 +145,7 @@ export function ApprovalCard({
             <p className="flex items-center gap-2 text-sm font-medium text-rose-200">
               <Lock className="h-4 w-4" /> Vault “{a.vault_slug}” is locked
             </p>
-            <Field label="Vault master password">
+            <Field label={passwordLabel}>
               {(id) => (
                 <Input id={id} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
               )}

@@ -111,4 +111,38 @@ describe("VaultsPage", () => {
     await waitFor(() => expect(screen.queryByRole("generic", { name: "Vault Work" })).not.toBeInTheDocument());
     expect(screen.getByRole("generic", { name: "Vault Secrets" })).toBeInTheDocument();
   });
+
+  it("Shared Vault cards show role + member count, and hide owner-only actions for non-owners", async () => {
+    const shared = vault({ id: "v-team", slug: "team", display_name: "Team", my_role: "member", member_count: 3 });
+    const owned = vault({ id: "v-own", slug: "mine", display_name: "Mine", my_role: "owner", member_count: 1 });
+    renderWithApi(<VaultsPage />, stubApi({ listVaults: async () => ({ vaults: [shared, owned] }) }));
+
+    const team = await screen.findByRole("generic", { name: "Vault Team" });
+    expect(within(team).getByLabelText("Role member")).toBeInTheDocument();
+    expect(within(team).getByRole("button", { name: "Members of Team" })).toHaveTextContent("3");
+    expect(within(team).queryByRole("button", { name: "Delete Team" })).not.toBeInTheDocument();
+    expect(within(team).queryByRole("button", { name: "Edit Team" })).not.toBeInTheDocument();
+    expect(within(team).queryByRole("button", { name: /recovery kit/i })).not.toBeInTheDocument();
+
+    const mine = screen.getByRole("generic", { name: "Vault Mine" });
+    expect(within(mine).getByLabelText("Role owner")).toBeInTheDocument();
+    expect(within(mine).getByRole("button", { name: "Delete Mine" })).toBeInTheDocument();
+  });
+
+  it("creates a Vault with the chosen unmatched host policy", async () => {
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [] }),
+      createVault: async (b: { slug: string; display_name: string }) => ({ vault: vault({ id: "v-new", slug: b.slug, display_name: b.display_name }) }),
+    });
+    renderWithApi(<VaultsPage />, api);
+    await userEvent.click(await screen.findByRole("button", { name: /create vault/i }));
+    const dialog = await screen.findByRole("dialog", { name: "Create Vault" });
+    await userEvent.type(within(dialog).getByLabelText("Display name"), "Scraping");
+    const policy = within(dialog).getByLabelText("Unmatched host policy");
+    expect(policy).toHaveValue("deny");
+    await userEvent.selectOptions(policy, "passthrough");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Create Vault" }));
+
+    expect(api.createVault).toHaveBeenCalledWith(expect.objectContaining({ slug: "scraping", unmatched_host_policy: "passthrough" }));
+  });
 });

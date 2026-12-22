@@ -203,6 +203,57 @@ describe("MastAgentClient — MCP", () => {
     await expect(c.mcpListTools("/mcp/personal/github")).resolves.toEqual([]);
   });
 
+  it("invalidates a stale cached MCP session on 404 and retries once with a fresh initialize", async () => {
+    let sessionN = 0;
+    let live = "";
+    const calls: { method: string; session: string | null }[] = [];
+    const fetch = vi.fn<FetchLike>(async (_url, init = {}) => {
+      const body = JSON.parse(init.body as string) as { id?: number; method: string };
+      const session = new Headers(init.headers).get("mcp-session-id");
+      calls.push({ method: body.method, session });
+      if (body.method === "initialize") {
+        live = `sess-${++sessionN}`;
+        return json(200, { jsonrpc: "2.0", id: body.id, result: {} }, { "mcp-session-id": live });
+      }
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (session !== live) return json(404, { error: { code: "not_found", message: "Unknown MCP session" } });
+      return json(200, { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } });
+    });
+    const c = client(fetch);
+
+    await c.mcpCall("/mcp/personal/github", "t");
+    live = "server-restarted";
+    const second = await c.mcpCall("/mcp/personal/github", "t");
+
+    expect(second.status).toBe("ok");
+    expect(calls.map((x) => `${x.method}@${x.session ?? "-"}`)).toEqual([
+      "initialize@-",
+      "notifications/initialized@sess-1",
+      "tools/call@sess-1",
+      "tools/call@sess-1",
+      "initialize@-",
+      "notifications/initialized@sess-2",
+      "tools/call@sess-2",
+    ]);
+  });
+
+  it("does not retry a 404 on a freshly initialized session (fails closed)", async () => {
+    const { fetch, calls } = fakeMcp(() => json(404, { error: { code: "not_found", message: "No such Service" } }));
+    await expect(client(fetch).mcpCall("/mcp/personal/missing", "t")).rejects.toMatchObject({ status: 404 });
+    expect(calls.filter((c) => c.body?.method === "initialize")).toHaveLength(1);
+  });
+
+  it("resetMcpSession forces re-initialize on the next call", async () => {
+    const { fetch, calls } = fakeMcp((_m, _p, id) => json(200, { jsonrpc: "2.0", id, result: { tools: [] } }));
+    const c = client(fetch);
+    await c.mcpListTools("/mcp/personal/github");
+    c.resetMcpSession("/mcp/personal/github");
+    await c.mcpListTools("/mcp/personal/github");
+    c.resetMcpSession();
+    await c.mcpListTools("/mcp/personal/github");
+    expect(calls.filter((c) => c.body?.method === "initialize")).toHaveLength(3);
+  });
+
   it("rejects endpoint paths outside /mcp/", async () => {
     await expect(client(vi.fn<FetchLike>()).mcpCall("/api/v1/vaults", "x")).rejects.toThrow(/\/mcp\//);
   });

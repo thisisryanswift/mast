@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowRight, FileKey2, Lock, LockOpen, Pencil, Plus, ShieldAlert, Trash2, Vault as VaultIcon } from "lucide-react";
+import { ArrowRight, FileKey2, Lock, LockOpen, Pencil, Plus, ShieldAlert, Trash2, Users, Vault as VaultIcon } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge, PqBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
@@ -9,15 +9,18 @@ import { Dialog } from "@/components/ui/dialog";
 import { Input, Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
 import { errorMessage } from "@/lib/api";
 import { VAULTS_CHANGED } from "@/lib/events";
 import { slugify } from "@/lib/format";
-import type { LockPolicy, VaultDto } from "@/lib/types";
+import { canManageVault, vaultRole } from "@/lib/roles";
+import type { LockPolicy, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
 import { PanicLockDialog } from "./PanicLock";
 import { RecoveryKitDialog } from "./RecoveryKit";
+import { RoleBadge, VaultMembersDialog } from "./VaultMembersDialog";
 
 export function VaultsPage() {
   const api = useApi();
@@ -30,6 +33,7 @@ export function VaultsPage() {
   const [recovery, setRecovery] = useState<VaultDto | null>(null);
   const [editing, setEditing] = useState<VaultDto | null>(null);
   const [deleting, setDeleting] = useState<VaultDto | null>(null);
+  const [membersOf, setMembersOf] = useState<VaultDto | null>(null);
 
   useEffect(() => {
     const h = () => void vaults.reload();
@@ -79,8 +83,9 @@ export function VaultsPage() {
                 onChange={replace}
                 onUnlockRequest={() => setUnlocking(v)}
                 onRecovery={() => setRecovery(v)}
-                onEdit={() => setEditing(v)}
-                onDelete={() => setDeleting(v)}
+                onEdit={canManageVault(v) ? () => setEditing(v) : undefined}
+                onDelete={canManageVault(v) ? () => setDeleting(v) : undefined}
+                onMembers={() => setMembersOf(v)}
               />
             </li>
           ))}
@@ -95,6 +100,14 @@ export function VaultsPage() {
       <PanicLockDialog open={panic} onClose={() => setPanic(false)} />
       <UnlockVaultDialog vault={unlocking} onClose={() => setUnlocking(null)} onUnlocked={replace} />
       <RecoveryKitDialog vault={recovery} onClose={() => setRecovery(null)} />
+      <VaultMembersDialog
+        vault={membersOf}
+        onClose={() => setMembersOf(null)}
+        onChanged={(v) => {
+          if (v) replace(v);
+          void vaults.reload();
+        }}
+      />
       <EditVaultDialog vault={editing} onClose={() => setEditing(null)} onSaved={replace} />
       <ConfirmDialog
         open={!!deleting}
@@ -125,6 +138,7 @@ export function VaultCard({
   onRecovery,
   onEdit,
   onDelete,
+  onMembers,
 }: {
   vault: VaultDto;
   onChange: (v: VaultDto) => void;
@@ -132,6 +146,7 @@ export function VaultCard({
   onRecovery: () => void;
   onEdit?: () => void;
   onDelete?: () => void;
+  onMembers?: () => void;
 }) {
   const api = useApi();
   const [busy, setBusy] = useState(false);
@@ -175,6 +190,8 @@ export function VaultCard({
         </div>
         <div className="flex flex-wrap gap-1.5">
           <LockPolicyBadge policy={v.lock_policy} />
+          {v.my_role && <RoleBadge role={vaultRole(v)} />}
+          {v.unmatched_host_policy === "passthrough" && <Badge tone="ask">Passthrough</Badge>}
           <span className="text-xs text-muted">
             {v.service_count} service{v.service_count === 1 ? "" : "s"} · KEK v{v.kek_version}
             {v.auto_lock_seconds ? ` · auto-lock ${Math.round(v.auto_lock_seconds / 60)}m` : ""}
@@ -187,9 +204,19 @@ export function VaultCard({
           {v.unlocked ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
           {v.unlocked ? "Lock" : "Unlock"}
         </Button>
-        <Button size="sm" variant="ghost" onClick={onRecovery} disabled={!v.unlocked} title={v.unlocked ? undefined : "Unlock the Vault first"}>
-          <FileKey2 className="h-3.5 w-3.5" /> Recovery Kit
-        </Button>
+        {canManageVault(v) && (
+          <Button size="sm" variant="ghost" onClick={onRecovery} disabled={!v.unlocked} title={v.unlocked ? undefined : "Unlock the Vault first"}>
+            <FileKey2 className="h-3.5 w-3.5" /> Recovery Kit
+          </Button>
+        )}
+        {onMembers && (
+          <Button size="sm" variant="ghost" onClick={onMembers} aria-label={`Members of ${v.display_name}`}>
+            <Users className="h-3.5 w-3.5" /> Members
+            {v.member_count !== undefined && (
+              <span className="rounded-full bg-surface-2 px-1.5 text-[10px] tabular-nums text-fg">{v.member_count}</span>
+            )}
+          </Button>
+        )}
         <Link
           to={`/vaults/${encodeURIComponent(v.slug)}/services`}
           className="ml-auto inline-flex items-center gap-1 text-xs text-accent hover:underline"
@@ -263,7 +290,14 @@ export function UnlockVaultDialog({
 
 function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (v: VaultDto) => void }) {
   const api = useApi();
-  const blank = { display_name: "", slug: "", lock_policy: "auto_unlock" as LockPolicy, auto_lock_minutes: "", master_password: "" };
+  const blank = {
+    display_name: "",
+    slug: "",
+    lock_policy: "auto_unlock" as LockPolicy,
+    auto_lock_minutes: "",
+    master_password: "",
+    unmatched_host_policy: "deny" as UnmatchedHostPolicy,
+  };
   const [f, setF] = useState(blank);
   const [slugTouched, setSlugTouched] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -288,6 +322,7 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
         lock_policy: f.lock_policy,
         auto_lock_seconds: f.auto_lock_minutes && mins > 0 ? Math.round(mins * 60) : null,
         master_password: f.lock_policy === "ram_locked" ? f.master_password : undefined,
+        unmatched_host_policy: f.unmatched_host_policy,
       });
       onCreated(r.vault);
       close();
@@ -342,6 +377,7 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
             )}
           </Field>
         )}
+        <UnmatchedHostPolicyField value={f.unmatched_host_policy} onChange={(p) => setF((s) => ({ ...s, unmatched_host_policy: p }))} />
         <Field label="Auto-lock after (minutes, optional)">
           {(id) => (
             <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />
@@ -368,7 +404,7 @@ export function EditVaultDialog({
   onSaved: (v: VaultDto) => void;
 }) {
   const api = useApi();
-  const [f, setF] = useState({ display_name: "", auto_lock_minutes: "" });
+  const [f, setF] = useState({ display_name: "", auto_lock_minutes: "", unmatched_host_policy: "deny" as UnmatchedHostPolicy });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -377,6 +413,7 @@ export function EditVaultDialog({
     setF({
       display_name: vault.display_name,
       auto_lock_minutes: vault.auto_lock_seconds ? String(Math.round(vault.auto_lock_seconds / 60)) : "",
+      unmatched_host_policy: vault.unmatched_host_policy ?? "deny",
     });
     setError(null);
   }, [vault]);
@@ -390,7 +427,13 @@ export function EditVaultDialog({
     setBusy(true);
     setError(null);
     try {
-      const r = await api.patchVault(vault.id, { display_name: f.display_name.trim(), auto_lock_seconds });
+      const r = await api.patchVault(vault.id, {
+        display_name: f.display_name.trim(),
+        auto_lock_seconds,
+        ...(f.unmatched_host_policy !== (vault.unmatched_host_policy ?? "deny")
+          ? { unmatched_host_policy: f.unmatched_host_policy }
+          : {}),
+      });
       onSaved(r.vault);
       onClose();
     } catch (err) {
@@ -412,11 +455,25 @@ export function EditVaultDialog({
             <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />
           )}
         </Field>
+        <UnmatchedHostPolicyField value={f.unmatched_host_policy} onChange={(p) => setF((s) => ({ ...s, unmatched_host_policy: p }))} />
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" loading={busy}>Save</Button>
         </div>
       </form>
     </Dialog>
+  );
+}
+
+function UnmatchedHostPolicyField({ value, onChange }: { value: UnmatchedHostPolicy; onChange: (p: UnmatchedHostPolicy) => void }) {
+  return (
+    <Field label="Unmatched host policy" hint="Explicit HTTP/CONNECT proxy traffic to hosts with no matching Service.">
+      {(id) => (
+        <Select id={id} value={value} onChange={(e) => onChange(e.target.value as UnmatchedHostPolicy)}>
+          <option value="deny">Deny (fail-closed)</option>
+          <option value="passthrough">Passthrough (no creds)</option>
+        </Select>
+      )}
+    </Field>
   );
 }

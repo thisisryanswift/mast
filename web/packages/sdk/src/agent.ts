@@ -129,20 +129,49 @@ export class MastAgentClient {
     return s;
   }
 
+  /**
+   * Forget cached MCP session(s) so the next call re-runs `initialize`. Pass an endpoint
+   * path to reset one endpoint, or omit it to reset all of them.
+   */
+  resetMcpSession(endpointPath?: string): void {
+    if (endpointPath === undefined) this.#sessions.clear();
+    else this.#sessions.delete(MastAgentClient.#endpoint(endpointPath));
+  }
+
+  /**
+   * Run `fn` with the endpoint's MCP session. When a *cached* session is rejected with
+   * `404`/`400` (server restarted or session expired), invalidate it and retry once with a
+   * freshly initialized session instead of failing forever.
+   */
+  async #withSession<R>(endpoint: string, fn: (session: string | null) => Promise<R>): Promise<R> {
+    const cached = this.#sessions.has(endpoint);
+    const pending = this.#session(endpoint);
+    const session = await pending;
+    try {
+      return await fn(session);
+    } catch (e) {
+      const stale = e instanceof MastSdkError && (e.status === 404 || e.status === 400);
+      if (!cached || !stale || session === null) throw e;
+      if (this.#sessions.get(endpoint) === pending) this.#sessions.delete(endpoint);
+      return fn(await this.#session(endpoint));
+    }
+  }
+
   /** List tools visible to this Agent (already filtered by policy; bundles return `<prefix>__<tool>`). */
   async mcpListTools(endpointPath: string): Promise<McpTool[]> {
     const endpoint = MastAgentClient.#endpoint(endpointPath);
-    const session = await this.#session(endpoint);
-    const tools: McpTool[] = [];
-    let cursor: string | undefined;
-    do {
-      const { rpc } = await this.#rpc(endpoint, "tools/list", cursor ? { cursor } : undefined, session);
-      const r = rpc.result as { tools?: McpTool[]; nextCursor?: string } | undefined;
-      if (!r || !Array.isArray(r.tools)) throw new MastSdkError(200, "invalid_response", "tools/list result lacks tools");
-      tools.push(...r.tools);
-      cursor = typeof r.nextCursor === "string" && r.nextCursor ? r.nextCursor : undefined;
-    } while (cursor);
-    return tools;
+    return this.#withSession(endpoint, async (session) => {
+      const tools: McpTool[] = [];
+      let cursor: string | undefined;
+      do {
+        const { rpc } = await this.#rpc(endpoint, "tools/list", cursor ? { cursor } : undefined, session);
+        const r = rpc.result as { tools?: McpTool[]; nextCursor?: string } | undefined;
+        if (!r || !Array.isArray(r.tools)) throw new MastSdkError(200, "invalid_response", "tools/list result lacks tools");
+        tools.push(...r.tools);
+        cursor = typeof r.nextCursor === "string" && r.nextCursor ? r.nextCursor : undefined;
+      } while (cursor);
+      return tools;
+    });
   }
 
   /**
@@ -151,9 +180,10 @@ export class MastAgentClient {
    */
   async mcpCall(endpointPath: string, toolName: string, args: Record<string, unknown> = {}): Promise<McpCallOutcome> {
     const endpoint = MastAgentClient.#endpoint(endpointPath);
-    const session = await this.#session(endpoint);
-    const { rpc } = await this.#rpc(endpoint, "tools/call", { name: toolName, arguments: args }, session);
-    return parseMcpCallResult(rpc.result);
+    return this.#withSession(endpoint, async (session) => {
+      const { rpc } = await this.#rpc(endpoint, "tools/call", { name: toolName, arguments: args }, session);
+      return parseMcpCallResult(rpc.result);
+    });
   }
 
   // ---- HTTP proxy ----------------------------------------------------------

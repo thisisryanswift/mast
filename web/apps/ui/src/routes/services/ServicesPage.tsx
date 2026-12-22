@@ -29,6 +29,7 @@ import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
 import { ApiError, errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
+import { canEditServices } from "@/lib/roles";
 import type { AuthMode, ServiceDto, ServiceKind } from "@/lib/types";
 import { AddServiceDialog } from "./AddService";
 import { ConnectOAuthDialog } from "./ConnectOAuth";
@@ -117,6 +118,8 @@ export function ServicesPage() {
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
   const vault = data.data?.vault;
   const services = data.data?.services ?? [];
+  // `member`s view Services and grant their own Agents; only owners/editors change Services.
+  const editable = vault ? canEditServices(vault) : false;
 
   const replace = (s: ServiceDto) =>
     data.setData((d) => (d ? { ...d, services: d.services.map((x) => (x.id === s.id ? s : x)) } : d));
@@ -143,9 +146,11 @@ export function ServicesPage() {
           vault && (
             <>
               {services.some((s) => s.service_kind === "http_upstream") && <CaCertButton />}
-              <Button variant="primary" onClick={() => setAdding(true)}>
-                <Plus className="h-4 w-4" /> Add Service
-              </Button>
+              {editable && (
+                <Button variant="primary" onClick={() => setAdding(true)}>
+                  <Plus className="h-4 w-4" /> Add Service
+                </Button>
+              )}
             </>
           )
         }
@@ -184,10 +189,10 @@ export function ServicesPage() {
               <ServiceCard
                 service={s}
                 onChange={replace}
-                onConnect={() => setConnecting(s)}
-                onEdit={() => setEditing(s)}
-                onRotate={() => setRotating(s)}
-                onDelete={() => setDeleting(s)}
+                onConnect={editable ? () => setConnecting(s) : undefined}
+                onEdit={editable ? () => setEditing(s) : undefined}
+                onRotate={editable ? () => setRotating(s) : undefined}
+                onDelete={editable ? () => setDeleting(s) : undefined}
               />
             </li>
           ))}
@@ -247,10 +252,10 @@ function ServiceCard({
 }: {
   service: ServiceDto;
   onChange: (s: ServiceDto) => void;
-  onConnect: () => void;
-  onEdit: () => void;
-  onRotate: () => void;
-  onDelete: () => void;
+  onConnect?: () => void;
+  onEdit?: () => void;
+  onRotate?: () => void;
+  onDelete?: () => void;
 }) {
   const api = useApi();
   const [open, setOpen] = useState(false);
@@ -347,27 +352,31 @@ function ServiceCard({
           </>
         )}
         <div className="ml-auto flex flex-wrap gap-2">
-          {s.auth_mode === "oauth21" && (
+          {s.auth_mode === "oauth21" && onConnect && (
             <Button size="sm" variant={s.has_credential ? "secondary" : "primary"} onClick={onConnect}>
               <Plug className="h-3.5 w-3.5" /> {s.has_credential ? "Reconnect" : "Connect OAuth 2.1"}
             </Button>
           )}
-          {rotation && (
+          {rotation && onRotate && (
             <Button size="sm" onClick={onRotate}>
               <RotateCcw className="h-3.5 w-3.5" /> {rotation === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}
             </Button>
           )}
-          {isMcp && (
+          {isMcp && onEdit && (
             <Button size="sm" onClick={sync} loading={syncing}>
               <RefreshCw className="h-3.5 w-3.5" /> Sync Tools
             </Button>
           )}
-          <Button size="icon" variant="ghost" aria-label={`Edit ${s.display_name}`} onClick={onEdit}>
-            <Pencil className="h-4 w-4" />
-          </Button>
-          <Button size="icon" variant="ghost" className="text-rose-300" aria-label={`Delete ${s.display_name}`} onClick={onDelete}>
-            <Trash2 className="h-4 w-4" />
-          </Button>
+          {onEdit && (
+            <Button size="icon" variant="ghost" aria-label={`Edit ${s.display_name}`} onClick={onEdit}>
+              <Pencil className="h-4 w-4" />
+            </Button>
+          )}
+          {onDelete && (
+            <Button size="icon" variant="ghost" className="text-rose-300" aria-label={`Delete ${s.display_name}`} onClick={onDelete}>
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          )}
         </div>
       </CardFooter>
     </Card>

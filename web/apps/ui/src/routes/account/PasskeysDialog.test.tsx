@@ -58,12 +58,31 @@ describe("PasskeysDialog", () => {
     await userEvent.type(screen.getByLabelText("New Passkey label"), "Laptop");
     await userEvent.click(screen.getByRole("button", { name: /register passkey/i }));
 
-    expect(api.passkeyRegisterStart).toHaveBeenCalledWith("Laptop");
+    expect(api.passkeyRegisterStart).toHaveBeenCalledWith("Laptop", "any");
     expect(api.passkeyRegisterFinish).toHaveBeenCalledWith({
       challenge_id: "c1",
       label: "Laptop",
       credential: { id: "cred", type: "public-key" },
     });
     expect(await screen.findByRole("listitem", { name: "Passkey Laptop" })).toBeInTheDocument();
+  });
+
+  it("sends authenticator_type security_key when Security Key (YubiKey) is selected", async () => {
+    const api = stubApi({
+      me: me([]),
+      passkeyRegisterStart: async () => ({ challenge_id: "c2", publicKey: {} }),
+      passkeyRegisterFinish: async () => ({ passkey: pk({ id: "pk10", label: "YubiKey 5C" }) }),
+    });
+    renderWithApi(<PasskeysDialog open onClose={() => {}} />, api);
+
+    const group = await screen.findByRole("radiogroup", { name: "Key type" });
+    expect(within(group).getByRole("radio", { name: "Any Passkey" })).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(within(group).getByRole("radio", { name: "Security Key (YubiKey)" }));
+    expect(within(group).getByRole("radio", { name: "Security Key (YubiKey)" })).toHaveAttribute("aria-checked", "true");
+    await userEvent.type(screen.getByLabelText("New Passkey label"), "YubiKey 5C");
+    await userEvent.click(screen.getByRole("button", { name: /register passkey/i }));
+
+    expect(api.passkeyRegisterStart).toHaveBeenCalledWith("YubiKey 5C", "security_key");
+    expect(await screen.findByRole("listitem", { name: "Passkey YubiKey 5C" })).toBeInTheDocument();
   });
 });

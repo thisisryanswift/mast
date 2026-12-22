@@ -1,6 +1,7 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { Bot, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
+import { Bot, Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
+import { EffectChip } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -290,7 +291,9 @@ function GrantsTab() {
     ]);
     const own = new Set(agents.map((a) => a.id));
     const crossAgents: DirectoryAgentDto[] = (directory?.agents ?? []).filter((a) => !own.has(a.id));
-    return { agents, services, grants, crossAgents };
+    // Inbound Grants target another User's Vault: read-only here, managed by that owner.
+    const inbound = grants.filter((g) => g.direction === "inbound");
+    return { agents, services, grants: grants.filter((g) => g.direction !== "inbound"), inbound, crossAgents };
   }, []);
   const [agentId, setAgentId] = useState("");
   const [serviceId, setServiceId] = useState("");
@@ -446,9 +449,14 @@ function GrantsTab() {
         </EmptyState>
       )}
 
+      {data.data && data.data.inbound.length > 0 && <InboundGrants grants={data.data.inbound} />}
+
       {data.data && data.data.grants.length > 0 && (
         <Card>
-          <CardHeader><CardTitle>All Grants</CardTitle></CardHeader>
+          <CardHeader>
+            <CardTitle>My Services’ Grants</CardTitle>
+            <CardDescription>Grants on Services in Vaults you own or edit.</CardDescription>
+          </CardHeader>
           <CardContent>
             <ul className="divide-y divide-border rounded-md border border-border text-sm">
               {data.data.grants.map((g) => {
@@ -476,6 +484,84 @@ function GrantsTab() {
           </CardContent>
         </Card>
       )}
+    </div>
+  );
+}
+
+/** Agent-plane endpoints for an inbound cross-User Grant (`/mcp/u/<owner>/…`, `/proxy/u/<owner>/…`). */
+export function inboundEndpoints(g: GrantDto): { mcp: string; proxy: string } {
+  const owner = encodeURIComponent(g.owner_username ?? "");
+  const tail = `${encodeURIComponent(g.vault_slug)}/${encodeURIComponent(g.service_slug)}`;
+  return {
+    mcp: g.mcp_endpoint_path ?? `/mcp/u/${owner}/${tail}`,
+    proxy: `/proxy/u/${owner}/${tail}/`,
+  };
+}
+
+const absolute = (path: string) => (typeof window === "undefined" ? path : `${window.location.origin}${path}`);
+
+/** Read-only list of Grants other Users gave to my Agents. */
+function InboundGrants({ grants }: { grants: GrantDto[] }) {
+  return (
+    <Card aria-label="Shared With My Agents">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Inbox className="h-4 w-4 text-accent" /> Shared With My Agents
+        </CardTitle>
+        <CardDescription>Cross-User Grants other Users gave your Agents. Read-only — the owning User manages the policy.</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ul className="flex flex-col gap-3">
+          {grants.map((g) => {
+            const ep = inboundEndpoints(g);
+            return (
+              <li
+                key={g.id}
+                aria-label={`Inbound grant ${g.agent_slug} from @${g.owner_username ?? "unknown"}`}
+                className="flex flex-col gap-2 rounded-md border border-border p-3 text-sm"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone="info">@{g.owner_username ?? "unknown"}</Badge>
+                  <span className="text-muted">shared</span>
+                  <code className="font-mono text-xs">{g.vault_slug}/{g.service_slug}</code>
+                  <span className="text-muted">with</span>
+                  <code className="font-mono text-xs">{g.agent_slug}</code>
+                  <span className="ml-auto flex gap-1">
+                    {g.revoked_at ? <Badge tone="deny">revoked</Badge> : <Badge tone="allow">active</Badge>}
+                    <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>
+                  </span>
+                </div>
+                <EndpointRow label="MCP" path={ep.mcp} />
+                <EndpointRow label="HTTP proxy" path={ep.proxy} />
+                {g.rules.length === 0 ? (
+                  <p className="text-xs text-muted">No Policy Rules — unknown capabilities fall back to {g.unknown_tool_action}.</p>
+                ) : (
+                  <ul aria-label="Granted rules" className="flex flex-wrap gap-1.5">
+                    {g.rules.map((r) => (
+                      <li key={r.id} className="flex items-center gap-1 rounded border border-border px-1.5 py-0.5">
+                        <code className="font-mono text-xs">{r.capability}</code>
+                        <EffectChip effect={r.effect} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </CardContent>
+    </Card>
+  );
+}
+
+function EndpointRow({ label, path }: { label: string; path: string }) {
+  return (
+    <div className="flex items-center gap-2 rounded-md border border-border bg-bg px-3 py-1.5">
+      <span className="w-20 shrink-0 text-[11px] uppercase tracking-wider text-muted">{label}</span>
+      <code aria-label={`${label} endpoint`} className="min-w-0 flex-1 truncate font-mono text-xs" title={path}>
+        {path}
+      </code>
+      <CopyButton value={absolute(path)} label={`Copy ${label} URL`} />
     </div>
   );
 }

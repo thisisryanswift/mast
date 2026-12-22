@@ -127,4 +127,31 @@ describe("ServicesPage — management", () => {
     expect(api.deleteService).toHaveBeenCalledWith("http1");
     await waitFor(() => expect(screen.queryByRole("generic", { name: "Service OpenAI" })).not.toBeInTheDocument());
   });
+
+  it("Shared Vault member role: can view Services but not add, edit, rotate or delete them", async () => {
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [vault({ my_role: "member", member_count: 3 })] }),
+      listServices: async () => ({ services: [service(), proxySvc] }),
+    });
+    renderWithApi(
+      <Routes>
+        <Route path="/vaults/:slug/services" element={<ServicesPage />} />
+      </Routes>,
+      api,
+      "/vaults/personal/services",
+    );
+    const card = await screen.findByRole("generic", { name: "Service GitHub" });
+    expect(within(card).getByLabelText("Agent endpoint")).toHaveTextContent("/mcp/personal/github");
+    expect(screen.queryByRole("button", { name: /add service/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^edit /i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^delete /i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /rotate credential|reconnect|sync tools/i })).not.toBeInTheDocument();
+  });
+
+  it("Shared Vault editor role keeps Service management", async () => {
+    renderPage([service()], { listVaults: async () => ({ vaults: [vault({ my_role: "editor" })] }) });
+    const card = await screen.findByRole("generic", { name: "Service GitHub" });
+    expect(within(card).getByRole("button", { name: "Edit GitHub" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /add service/i })).toBeInTheDocument();
+  });
 });

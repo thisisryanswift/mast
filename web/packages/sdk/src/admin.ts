@@ -94,6 +94,21 @@ export class MastAdminClient {
   getService(id: string) {
     return this.#get<{ service: T.ServiceDto }>(`/services/${enc(id)}`);
   }
+  listVaultMembers(vaultId: string) {
+    return this.#get<{ members: T.VaultMemberDto[] }>(`/vaults/${enc(vaultId)}/members`);
+  }
+  addVaultMember(vaultId: string, b: T.AddVaultMemberRequest) {
+    return this.#post<{ member: T.VaultMemberDto }>(`/vaults/${enc(vaultId)}/members`, b);
+  }
+  updateVaultMember(vaultId: string, userId: string, b: { role: T.VaultMemberRole }) {
+    return this.#patch<{ member: T.VaultMemberDto }>(`/vaults/${enc(vaultId)}/members/${enc(userId)}`, b);
+  }
+  removeVaultMember(vaultId: string, userId: string) {
+    return this.#del(`/vaults/${enc(vaultId)}/members/${enc(userId)}`);
+  }
+  rotateVaultKey(vaultId: string) {
+    return this.#post<T.RotateVaultKeyResponse>(`/vaults/${enc(vaultId)}/rotate-key`);
+  }
   rotateCredential(serviceId: string, b: T.RotateCredentialRequest) {
     return this.#put<T.RotateCredentialResponse>(`/services/${enc(serviceId)}/credential`, b);
   }

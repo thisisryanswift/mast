@@ -15,6 +15,8 @@ export type SshSignResponse = {
   certificate: string;
   ca_public_key: string;
   serial: number;
+  /** Decimal string form of `serial` (safe above 2^53). */
+  serial_str?: string;
   valid_after: number;
   valid_before: number;
   principals: string[];
@@ -50,6 +52,10 @@ export type UserDto = {
   created_at: number;
 };
 
+export type VaultMemberRole = "owner" | "editor" | "member";
+export type UnmatchedHostPolicy = "deny" | "passthrough";
+export type PasskeyAuthenticatorType = "any" | "security_key" | "platform";
+
 export type VaultDto = {
   id: string;
   owner_user_id: string;
@@ -60,8 +66,24 @@ export type VaultDto = {
   unlocked: boolean;
   service_count: number;
   kek_version: number;
+  unmatched_host_policy?: UnmatchedHostPolicy;
+  my_role?: VaultMemberRole;
+  member_count?: number;
   created_at: number;
 };
+
+export type VaultMemberDto = {
+  vault_id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: VaultMemberRole;
+  has_pq_wrapper: boolean;
+  created_at: number;
+};
+
+export type AddVaultMemberRequest = { user_id: string; role: VaultMemberRole };
+export type RotateVaultKeyResponse = { vault: VaultDto; kek_version: number; reencrypted_credentials: number };
 
 export type ServiceKind = "mcp_remote" | "http_upstream" | "ssh_target" | "generic_secret";
 export type AuthMode = "oauth21" | "static_bearer" | "static_header" | "http_basic" | "ssh_ca" | "none";
@@ -143,6 +165,9 @@ export type GrantDto = {
   deny_cooldown_seconds: number;
   revoked_at: number | null;
   rules: (PolicyRuleInput & { id: string; constraints: Record<string, unknown>; priority: number })[];
+  owner_username?: string;
+  direction?: "outgoing" | "inbound" | "self";
+  mcp_endpoint_path?: string;
   created_at: number;
 };
 
@@ -172,6 +197,8 @@ export type ApprovalRequestDto = {
   status: ApprovalStatus;
   decision_scope: "once" | "lease" | "promote_allow" | null;
   expires_at: number;
+  /** Unix ms until the Agent's inline HTTP hold expires (live "Agent waiting"). */
+  hold_until?: number | null;
   created_at: number;
   decided_at: number | null;
 };

@@ -34,6 +34,41 @@ describe("buildCreateServiceRequest", () => {
     });
   });
 
+  it("http_upstream: path prefix in proxy config, separate cookie value only inside the encrypted static secret", () => {
+    const r = buildCreateServiceRequest({
+      ...base,
+      service_kind: "http_upstream",
+      upstream_url: "https://api.example.com",
+      http_auth: "static_header",
+      header_name: "X-Api-Key",
+      secret: "placeholder-secret",
+      placeholder: "{{MAST_SECRET}}",
+      cookie_name: "session",
+      cookie_value: "cookie-secret",
+      path_prefix: " /v1/read ",
+    });
+    expect(r.proxy_config).toEqual({ cookie_name: "session", placeholder: "{{MAST_SECRET}}", path_prefix: "/v1/read" });
+    expect(r.static_secret).toEqual({ header_name: "X-Api-Key", value: "placeholder-secret", cookie_value: "cookie-secret" });
+    expect(JSON.stringify(r.proxy_config)).not.toContain("cookie-secret");
+  });
+
+  it("http_upstream supports OAuth 2.1 (DCR when no client ID, static client otherwise) without a static secret", () => {
+    const dcr = buildCreateServiceRequest({ ...base, service_kind: "http_upstream", upstream_url: "https://api.example.com", http_auth: "oauth21", secret: "ignored" });
+    expect(dcr).toMatchObject({ service_kind: "http_upstream", auth_mode: "oauth21" });
+    expect(dcr.static_secret).toBeUndefined();
+    expect(dcr.oauth_client).toBeUndefined();
+
+    const fixed = buildCreateServiceRequest({
+      ...base,
+      service_kind: "http_upstream",
+      upstream_url: "https://api.example.com",
+      http_auth: "oauth21",
+      client_id: "cid",
+      scopes: "read write",
+    });
+    expect(fixed.oauth_client).toEqual({ client_id: "cid", scopes: ["read", "write"] });
+  });
+
   it("http_upstream with HTTP Basic sends a login, not a static secret", () => {
     const r = buildCreateServiceRequest({ ...base, service_kind: "http_upstream", upstream_url: "https://x.test", http_auth: "http_basic", basic_username: "svc", secret: "pw" });
     expect(r).toMatchObject({ auth_mode: "http_basic", generic_login: { username: "svc", password: "pw" } });

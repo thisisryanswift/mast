@@ -58,11 +58,14 @@ export type StepUpResponse = { step_up_valid_until: number };
 export type JsonCreationOptions = Record<string, unknown>;
 export type JsonRequestOptions = Record<string, unknown>;
 
+export type PasskeyAuthenticatorType = "any" | "security_key" | "platform";
 export type PasskeyRegisterStart = { challenge_id: string; publicKey: JsonCreationOptions };
 export type PasskeyAssertionStart = { challenge_id: string; publicKey: JsonRequestOptions };
 
 // §2 Vaults
 export type LockPolicy = "auto_unlock" | "ram_locked";
+export type VaultMemberRole = "owner" | "editor" | "member";
+export type UnmatchedHostPolicy = "deny" | "passthrough";
 
 export type VaultDto = {
   id: string;
@@ -74,8 +77,25 @@ export type VaultDto = {
   unlocked: boolean;
   service_count: number;
   kek_version: number;
+  /** Explicit HTTP/CONNECT proxy traffic to unmatched hosts (default `deny`). */
+  unmatched_host_policy?: UnmatchedHostPolicy;
+  /** The caller's Vault Membership role. */
+  my_role?: VaultMemberRole;
+  member_count?: number;
   created_at: number;
 };
+
+export type VaultMemberDto = {
+  vault_id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: VaultMemberRole;
+  has_pq_wrapper: boolean;
+  created_at: number;
+};
+export type AddVaultMemberRequest = { user_id: string; role: VaultMemberRole };
+export type RotateVaultKeyResponse = { vault: VaultDto; kek_version: number; reencrypted_credentials: number };
 
 export type CreateVaultRequest = {
   slug: string;
@@ -83,8 +103,13 @@ export type CreateVaultRequest = {
   lock_policy: LockPolicy;
   auto_lock_seconds?: number | null;
   master_password?: string;
+  unmatched_host_policy?: UnmatchedHostPolicy;
 };
-export type PatchVaultRequest = { display_name?: string; auto_lock_seconds?: number | null };
+export type PatchVaultRequest = {
+  display_name?: string;
+  auto_lock_seconds?: number | null;
+  unmatched_host_policy?: UnmatchedHostPolicy;
+};
 
 export const RECOVERY_SUITE_ID = "mlkem768-x25519-xchacha20poly1305-v1" as const;
 
@@ -130,7 +155,12 @@ export type ServiceDto = {
   created_at: number;
 };
 
-export type StaticSecretInput = { header_name?: string; value: string };
+export type StaticSecretInput = {
+  header_name?: string;
+  value: string;
+  /** Separate injected cookie value alongside a placeholder secret. */
+  cookie_value?: string;
+};
 
 /** §8 generic login item (1Password-style). Raw checkout stays OFF unless explicitly opted in. */
 export type GenericLoginInput = {
@@ -151,6 +181,9 @@ export type ProxyConfigInput = {
   cookie_name?: string;
   placeholder?: string;
   allowed_cidrs?: string[];
+  /** Literal path prefix; longest match wins when Services share a host in a Vault. */
+  path_prefix?: string;
+  cookie_value?: string;
 };
 
 export type CreateServiceRequest = {
@@ -264,6 +297,11 @@ export type GrantDto = {
   deny_cooldown_seconds: number;
   revoked_at: number | null;
   rules: PolicyRuleDto[];
+  /** Owner of the target Vault. */
+  owner_username?: string;
+  /** Relative to the authenticated caller. */
+  direction?: "outgoing" | "inbound" | "self";
+  mcp_endpoint_path?: string;
   created_at: number;
 };
 
@@ -303,6 +341,8 @@ export type ApprovalRequestDto = {
   status: ApprovalStatus;
   decision_scope: DecisionScope | null;
   expires_at: number;
+  /** Unix ms until the Agent's inline HTTP hold expires (live "Agent waiting"). */
+  hold_until?: number | null;
   created_at: number;
   decided_at: number | null;
 };
@@ -366,6 +406,13 @@ export type AuditVerifyResponse = {
   checked_count: number;
   first_invalid_seq: number | null;
   head_hash_hex: string | null;
+};
+
+/** `GET /approvals/stream` `pending_changed` payload. */
+export type PendingChangedEvent = {
+  pending_count: number;
+  approval_id?: string;
+  action: "created" | "decided" | "expired";
 };
 
 // §9 OIDC SSO

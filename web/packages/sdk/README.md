@@ -30,6 +30,8 @@ const cert = await mast.signSshCertificate(serviceId, { public_key, principals: 
 const login = await mast.checkoutSecret(serviceId, { reason: "incident 42" });
 ```
 
+MCP sessions are cached per endpoint. If the server rejects a cached session with `404`/`400` (restart or expiry), the SDK re-initializes and retries the call once. Call `mast.resetMcpSession(path?)` to drop sessions yourself.
+
 The token is sent only as `Authorization: Bearer`. Cookies are never sent, and the SDK drops any `Authorization` header you pass to `proxyFetch`.
 
 ## Management plane
