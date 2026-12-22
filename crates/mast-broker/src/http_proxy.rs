@@ -40,6 +40,7 @@ pub(crate) const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 #[serde(default)]
 pub struct HttpServiceConfig {
     pub allowed_hosts: Vec<String>,
+    pub path_prefix: Option<String>,
     pub inject_header: Option<String>,
     pub inject_prefix: Option<String>,
     pub inject_suffix: Option<String>,
@@ -72,6 +73,21 @@ impl HttpServiceConfig {
                 "invalid HTTP Credential placeholder".into(),
             ));
         }
+        if let Some(prefix) = config.path_prefix.as_mut() {
+            let literal = prefix.strip_suffix('*').unwrap_or(prefix);
+            let normalized = if literal.is_empty() && prefix.ends_with('*') {
+                String::new()
+            } else if literal.starts_with('/') {
+                canonicalize_request_path(literal)?
+            } else {
+                canonicalize_request_path(&format!("/{literal}"))?
+            };
+            *prefix = if prefix.ends_with('*') {
+                format!("{normalized}*")
+            } else {
+                normalized
+            };
+        }
         Ok(config)
     }
 
@@ -97,6 +113,22 @@ impl HttpServiceConfig {
         })
     }
 
+    pub(crate) fn path_match_length(&self, path: &str) -> Option<usize> {
+        let Some(prefix) = self.path_prefix.as_deref() else {
+            return Some(0);
+        };
+        if let Some(literal) = prefix.strip_suffix('*') {
+            return path.starts_with(literal).then_some(literal.len());
+        }
+        if prefix == "/" {
+            return Some(1);
+        }
+        let prefix = prefix.trim_end_matches('/');
+        path.strip_prefix(prefix)
+            .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+            .map(|_| prefix.len())
+    }
+
     fn egress_policy(&self) -> MastResult<EgressPolicy> {
         let allow_cidrs = self
             .allow_cidrs
@@ -115,6 +147,8 @@ impl HttpServiceConfig {
 pub struct StaticSecretPayload {
     pub header_name: Option<String>,
     pub value: String,
+    #[serde(default)]
+    pub cookie_value: Option<String>,
 }
 
 /// The caller authenticates the Agent before invoking the broker.
@@ -136,14 +170,33 @@ pub struct BrokerHttpResponse {
     pub body: Bytes,
 }
 
+#[async_trait::async_trait]
+pub trait HttpOAuthTokenProvider: Send + Sync {
+    async fn bearer_token_for_service(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<(CredentialId, Zeroizing<String>)>;
+}
+
 pub struct HttpBroker<S> {
     pub(crate) store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
+    oauth_provider: Option<Arc<dyn HttpOAuthTokenProvider>>,
 }
 
 impl<S: Store> HttpBroker<S> {
     pub fn new(store: Arc<S>, keyring: Arc<VaultKeyRing>) -> Self {
-        Self { store, keyring }
+        Self {
+            store,
+            keyring,
+            oauth_provider: None,
+        }
+    }
+
+    pub fn with_oauth_provider(mut self, provider: Arc<dyn HttpOAuthTokenProvider>) -> Self {
+        self.oauth_provider = Some(provider);
+        self
     }
 
     pub async fn store_static_secret(
@@ -226,7 +279,9 @@ impl<S: Store> HttpBroker<S> {
         }
         let path = canonicalize_request_path(&req.raw_path)?;
         let config = HttpServiceConfig::from_service(service)?;
-        if connect_host.is_some_and(|host| !config.matches_host(host)) {
+        if connect_host.is_some_and(|host| {
+            !config.matches_host(host) || config.path_match_length(&path).is_none()
+        }) {
             return Err(MastError::Forbidden("CONNECT host is unavailable".into()));
         }
         let mut url = service_url(service)?;
@@ -272,6 +327,7 @@ impl<S: Store> HttpBroker<S> {
                 default_header,
                 default_prefix,
                 additional_sensitive,
+                cookie_value,
             } = self
                 .load_credential(service, req.now_ms, credential_id)
                 .await?;
@@ -315,7 +371,10 @@ impl<S: Store> HttpBroker<S> {
                     injected = true;
                 }
             }
-            if let Some(name) = config.inject_header.as_ref().or(default_header.as_ref()) {
+            let default_header = default_header
+                .as_ref()
+                .filter(|_| service.auth_mode != AuthMode::Oauth21 || !injected);
+            if let Some(name) = config.inject_header.as_ref().or(default_header) {
                 let name =
                     HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid_injection())?;
                 if forbidden_injection_header(&name) {
@@ -331,12 +390,17 @@ impl<S: Store> HttpBroker<S> {
                 injected = true;
             }
             if let Some(name) = &config.cookie_name {
-                inject_cookie(&mut req.headers, name, &value)?;
+                inject_cookie(
+                    &mut req.headers,
+                    name,
+                    cookie_value.as_deref().unwrap_or(&value),
+                )?;
                 injected = true;
             }
             if !injected {
                 return Err(invalid_injection());
             }
+            secrets.extend(cookie_value);
             secrets.push(value);
         }
         // Combine the Service's configured query with the caller's query.
@@ -368,7 +432,24 @@ impl<S: Store> HttpBroker<S> {
         now_ms: i64,
         credential_id: &mut Option<CredentialId>,
     ) -> MastResult<HttpCredential> {
+        if service.auth_mode == AuthMode::Oauth21
+            && service.service_kind == ServiceKind::HttpUpstream
+        {
+            let provider = self.oauth_provider.as_ref().ok_or_else(|| {
+                MastError::Forbidden("HTTP OAuth token provider unavailable".into())
+            })?;
+            let (id, value) = provider.bearer_token_for_service(service, now_ms).await?;
+            *credential_id = Some(id);
+            return Ok(HttpCredential {
+                value,
+                default_header: Some("authorization".into()),
+                default_prefix: "Bearer ",
+                additional_sensitive: None,
+                cookie_value: None,
+            });
+        }
         let mut additional_sensitive = None;
+        let mut cookie_value = None;
         let kind = match service.auth_mode {
             AuthMode::StaticBearer | AuthMode::StaticHeader => CredentialKind::StaticSecret,
             AuthMode::HttpBasic => CredentialKind::GenericLogin,
@@ -407,6 +488,7 @@ impl<S: Store> HttpBroker<S> {
             _ => {
                 let mut secret: StaticSecretPayload =
                     credentials::read(&self.keyring, row, now_ms)?;
+                cookie_value = secret.cookie_value.take().map(Zeroizing::new);
                 if service.auth_mode == AuthMode::StaticBearer {
                     (
                         Zeroizing::new(std::mem::take(&mut secret.value)),
@@ -427,6 +509,7 @@ impl<S: Store> HttpBroker<S> {
             default_header,
             default_prefix,
             additional_sensitive,
+            cookie_value,
         })
     }
 }
@@ -436,10 +519,15 @@ struct HttpCredential {
     default_header: Option<String>,
     default_prefix: &'static str,
     additional_sensitive: Option<Zeroizing<String>>,
+    cookie_value: Option<Zeroizing<String>>,
 }
 
 async fn pinned_client(url: &Url, config: &HttpServiceConfig) -> MastResult<reqwest::Client> {
-    let addresses = validate_outbound_url(url, &config.egress_policy()?).await?;
+    outbound_client(url, &config.egress_policy()?).await
+}
+
+async fn outbound_client(url: &Url, policy: &EgressPolicy) -> MastResult<reqwest::Client> {
+    let addresses = validate_outbound_url(url, policy).await?;
     install_pq_crypto_provider()?;
     let mut client = reqwest::Client::builder()
         .use_rustls_tls()
@@ -453,14 +541,36 @@ async fn pinned_client(url: &Url, config: &HttpServiceConfig) -> MastResult<reqw
     client.build().map_err(upstream_error)
 }
 
-struct PreparedRequest {
+pub(crate) async fn prepare_passthrough_http(
+    url: Url,
+    method: Method,
+    mut headers: HeaderMap,
+    body: Bytes,
+    policy: &EgressPolicy,
+) -> MastResult<PreparedRequest> {
+    let client = outbound_client(&url, policy).await?;
+    strip_hop_headers(&mut headers);
+    headers.remove(header::HOST);
+    headers.remove(header::AUTHORIZATION);
+    headers.remove(header::CONTENT_LENGTH);
+    for name in ROUTING_OVERRIDE_HEADERS {
+        headers.remove(*name);
+    }
+    Ok(PreparedRequest {
+        request: client.request(method, url).headers(headers).body(body),
+        allow_set_cookie: true,
+        secrets: Vec::new(),
+    })
+}
+
+pub(crate) struct PreparedRequest {
     request: reqwest::RequestBuilder,
     allow_set_cookie: bool,
     secrets: Vec<Zeroizing<String>>,
 }
 
 impl PreparedRequest {
-    async fn send(self) -> MastResult<BrokerHttpResponse> {
+    pub(crate) async fn send(self) -> MastResult<BrokerHttpResponse> {
         let mut response = self.request.send().await.map_err(upstream_error)?;
         let status = response.status();
         let mut headers = std::mem::take(response.headers_mut());

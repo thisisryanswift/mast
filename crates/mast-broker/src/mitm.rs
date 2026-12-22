@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read, Write},
     net::IpAddr,
+    path::Path,
     sync::{Arc, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +25,7 @@ use rcgen::{
 use rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
-    pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject},
     sign::CertifiedKey,
 };
 use tokio::{
@@ -36,7 +39,11 @@ use zeroize::Zeroizing;
 use crate::{
     access::Access,
     credentials::now_ms,
-    http_proxy::{BrokerHttpRequest, HttpBroker, HttpServiceConfig, MAX_HTTP_BODY},
+    http_proxy::{
+        BrokerHttpRequest, BrokerHttpResponse, HttpBroker, HttpServiceConfig, MAX_HTTP_BODY,
+        prepare_passthrough_http,
+    },
+    ssrf::{EgressPolicy, canonicalize_request_path, validate_outbound_url},
 };
 
 const MAX_CACHED_LEAVES: usize = 128;
@@ -44,8 +51,7 @@ const LEAF_CACHE_TTL: Duration = Duration::from_secs(3600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 type ProxyResponse = Response<Full<Bytes>>;
 
-/// The Root CA and its bounded leaf cache live in memory. The caller distributes
-/// only the public PEM and retains this instance for the listener's lifetime.
+/// An in-memory signer and bounded leaf cache backed by an optional persistent Root CA.
 pub struct MitmCa {
     certificate: Certificate,
     private_key: KeyPair,
@@ -67,6 +73,10 @@ impl CachedLeaf {
 impl MitmCa {
     pub fn generate() -> MastResult<Self> {
         let private_key = KeyPair::generate().map_err(ca_error)?;
+        Self::from_key(private_key)
+    }
+
+    fn from_key(private_key: KeyPair) -> MastResult<Self> {
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -80,6 +90,55 @@ impl MitmCa {
             private_key,
             leaves: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> MastResult<Self> {
+        let cert_exists = ca_file_exists(cert_path)?;
+        let key_exists = ca_file_exists(key_path)?;
+        match (cert_exists, key_exists) {
+            (true, true) => {
+                let mut key = File::open(key_path).map_err(ca_io_error)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if key.metadata().map_err(ca_io_error)?.permissions().mode() & 0o077 != 0 {
+                        return Err(MastError::Crypto(
+                            "proxy CA key permissions are too broad".into(),
+                        ));
+                    }
+                }
+                let mut key_pem = Zeroizing::new(String::new());
+                key.read_to_string(&mut key_pem).map_err(ca_io_error)?;
+                let mut ca = Self::from_key(KeyPair::from_pem(&key_pem).map_err(ca_error)?)?;
+                let pem = fs::read_to_string(cert_path).map_err(ca_io_error)?;
+                // rcgen 0.13 gates X.509 import behind an optional feature. The
+                // broker can reconstruct its own issuer from the fixed CA profile
+                // and check the persisted certificate's subject and public key.
+                let mut persisted = rustls::RootCertStore::empty();
+                persisted
+                    .add(CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|_| invalid_ca())?)
+                    .map_err(|_| invalid_ca())?;
+                let mut reconstructed = rustls::RootCertStore::empty();
+                reconstructed
+                    .add(ca.certificate.der().clone())
+                    .map_err(|_| invalid_ca())?;
+                if persisted.roots != reconstructed.roots {
+                    return Err(invalid_ca());
+                }
+                ca.pem = pem;
+                Ok(ca)
+            }
+            (false, false) => {
+                let ca = Self::generate()?;
+                let key_pem = Zeroizing::new(ca.private_key.serialize_pem());
+                publish_ca_file(key_path, key_pem.as_bytes(), 0o600)?;
+                publish_ca_file(cert_path, ca.pem.as_bytes(), 0o644)?;
+                Ok(ca)
+            }
+            _ => Err(MastError::Crypto(
+                "proxy CA certificate and key must both exist".into(),
+            )),
+        }
     }
 
     pub fn cert_pem(&self) -> &str {
@@ -168,14 +227,78 @@ fn ca_error(_: rcgen::Error) -> MastError {
     MastError::Crypto("proxy certificate operation failed".into())
 }
 
+fn invalid_ca() -> MastError {
+    MastError::Crypto("invalid or mismatched proxy CA certificate".into())
+}
+
+fn ca_io_error(_: io::Error) -> MastError {
+    MastError::Crypto("proxy CA file operation failed".into())
+}
+
+fn ca_file_exists(path: &Path) -> MastResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(invalid_ca()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ca_io_error(error)),
+    }
+}
+
+fn publish_ca_file(path: &Path, contents: &[u8], mode: u32) -> MastResult<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut dirs = DirBuilder::new();
+    dirs.recursive(true);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        dirs.mode(0o700);
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    dirs.create(parent).map_err(ca_io_error)?;
+    let temporary = parent.join(format!(".mast-ca-{:032x}.tmp", rand::random::<u128>()));
+    let mut file = options.open(&temporary).map_err(ca_io_error)?;
+    // Publish atomically without replacing another process's CA.
+    let result = (|| {
+        file.write_all(contents)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    let result = result.and_then(|()| fs::hard_link(&temporary, path));
+    let cleanup = fs::remove_file(&temporary);
+    result.and(cleanup).map_err(ca_io_error)
+}
+
 pub struct MitmProxyServer<S> {
     broker: Arc<HttpBroker<S>>,
     ca: Arc<MitmCa>,
+    passthrough_egress: EgressPolicy,
 }
 
 impl<S: Store + 'static> MitmProxyServer<S> {
     pub fn new(broker: Arc<HttpBroker<S>>, ca: Arc<MitmCa>) -> Self {
-        Self { broker, ca }
+        Self {
+            broker,
+            ca,
+            passthrough_egress: EgressPolicy::default(),
+        }
+    }
+
+    /// Override egress restrictions for unmatched destinations on this listener.
+    pub fn with_passthrough_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.passthrough_egress = policy;
+        self
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
@@ -207,6 +330,14 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             let server = self.clone();
             let sender = sender.clone();
             async move {
+                if req.method() != Method::CONNECT {
+                    return Ok::<_, Infallible>(
+                        server
+                            .plain_request(req)
+                            .await
+                            .unwrap_or_else(ProxyFailure::reply),
+                    );
+                }
                 let response = match server.prepare_connect(req).await {
                     Ok(tunnel) => {
                         let handed_off = sender
@@ -220,7 +351,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                             response(StatusCode::SERVICE_UNAVAILABLE)
                         }
                     }
-                    Err(status) => response(status),
+                    Err(error) => error.reply(),
                 };
                 Ok::<_, Infallible>(response)
             }
@@ -240,9 +371,9 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         }
     }
 
-    async fn prepare_connect(&self, mut req: Request<Incoming>) -> Result<Tunnel, StatusCode> {
-        if req.method() != Method::CONNECT || req.version() != http::Version::HTTP_11 {
-            return Err(StatusCode::METHOD_NOT_ALLOWED);
+    async fn prepare_connect(&self, mut req: Request<Incoming>) -> Result<Tunnel, ProxyFailure> {
+        if req.version() != http::Version::HTTP_11 {
+            return Err(StatusCode::METHOD_NOT_ALLOWED.into());
         }
         if req.uri().scheme().is_some()
             || req.uri().path_and_query().is_some()
@@ -252,7 +383,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                 .get(header::CONTENT_LENGTH)
                 .is_some_and(|length| length != "0")
         {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(StatusCode::BAD_REQUEST.into());
         }
         let authority = req
             .uri()
@@ -261,55 +392,81 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             .filter(|authority| authority.port_u16().is_some_and(|port| port != 0))
             .ok_or(StatusCode::BAD_REQUEST)?;
         let host = normalized_host(&authority).ok_or(StatusCode::BAD_REQUEST)?;
-        if req
-            .headers()
-            .get_all(header::PROXY_AUTHORIZATION)
-            .iter()
-            .count()
-            != 1
-        {
-            return Err(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
-        }
-        let proxy_auth = req
-            .headers_mut()
-            .remove(header::PROXY_AUTHORIZATION)
-            .ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED)?;
-        let login =
-            parse_proxy_login(&proxy_auth).ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED)?;
-        let (token, slug) = split_login(&login).ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED)?;
+        let login = take_proxy_login(req.headers_mut())?;
+        let (agent, vault) = self.proxy_context(&login, now_ms()).await?;
+        let route = if self.match_service(&vault, &host, None).await?.is_some() {
+            TunnelRoute::Mitm {
+                tls: self.ca.tls_acceptor(&host)?,
+                login,
+                vault_id: vault.id,
+                host,
+                authority,
+            }
+        } else {
+            check_passthrough(&agent, &vault, "CONNECT host unmatched")?;
+            let url = url::Url::parse(&format!("https://{authority}/"))
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            let addresses = validate_outbound_url(&url, &self.passthrough_egress).await?;
+            self.audit_passthrough(&agent, &vault).await?;
+            let upstream = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(addresses.as_slice()))
+                .await
+                .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            TunnelRoute::Passthrough(upstream)
+        };
+        Ok(Tunnel {
+            upgrade: hyper::upgrade::on(&mut req),
+            route,
+        })
+    }
+
+    async fn proxy_context(
+        &self,
+        login: &str,
+        now_ms: i64,
+    ) -> Result<(Agent, Vault), ProxyFailure> {
+        let (token, slug) = split_login(login).ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED)?;
         let agent = self
-            .authenticate(token, now_ms())
+            .authenticate(token, now_ms)
             .await
             .map_err(status_for_authentication)?;
         let vault = match self
             .broker
             .store
             .get_vault_by_owner_slug(&agent.owner_user_id, slug)
-            .await
-            .map_err(|_| StatusCode::FORBIDDEN)?
+            .await?
         {
             Some(vault) => vault,
             None => self
                 .broker
                 .store
                 .find_unique_vault_by_slug(slug)
-                .await
-                .map_err(|_| StatusCode::FORBIDDEN)?
+                .await?
                 .ok_or(StatusCode::FORBIDDEN)?,
         };
-        let service_id = self
-            .match_service(&agent, &vault, &host, now_ms())
-            .await
-            .map_err(status_for_error)?;
-        let tls = self.ca.tls_acceptor(&host).map_err(status_for_error)?;
-        Ok(Tunnel {
-            upgrade: hyper::upgrade::on(&mut req),
-            authority,
-            host,
-            login,
-            service_id,
-            tls,
-        })
+        Ok((agent, vault))
+    }
+
+    async fn audit_passthrough(&self, agent: &Agent, vault: &Vault) -> MastResult<()> {
+        self.broker
+            .store
+            .append_audit_event(NewAuditEvent {
+                id: AuditEventId::new(),
+                occurred_at: now_ms(),
+                event_type: "http.proxy_passthrough".into(),
+                actor_kind: ActorKind::Agent,
+                actor_id: Some(agent.id.to_string()),
+                owner_user_id: Some(vault.owner_user_id.clone()),
+                vault_id: Some(vault.id.clone()),
+                service_id: None,
+                credential_id: None,
+                capability: Some("http:proxy".into()),
+                decision: AuditDecision::Allow,
+                reason: "allowed".into(),
+                sanitized_meta_json: "{}".into(),
+            })
+            .await?;
+        Ok(())
     }
 
     async fn authenticate(&self, token: &str, now_ms: i64) -> MastResult<Agent> {
@@ -337,68 +494,76 @@ impl<S: Store + 'static> MitmProxyServer<S> {
 
     async fn match_service(
         &self,
-        agent: &Agent,
         vault: &Vault,
         host: &str,
-        now_ms: i64,
-    ) -> MastResult<ServiceId> {
-        let denied = || MastError::Forbidden("CONNECT host unavailable".into());
-        let mut matched = None;
+        path: Option<&str>,
+    ) -> MastResult<Option<Service>> {
+        let mut selected = None;
+        // Reset ambiguity if a more specific Service appears later in the list.
+        let mut ambiguous = false;
         for service in self.broker.store.list_services_for_vault(&vault.id).await? {
-            if service.service_kind != ServiceKind::HttpUpstream
-                || !service.enabled
-                || !HttpServiceConfig::from_service(&service)
-                    .is_ok_and(|config| config.matches_host(host))
-            {
+            if service.service_kind != ServiceKind::HttpUpstream {
                 continue;
             }
-            let access = Access {
-                agent,
-                vault,
-                service: &service,
-                now_ms,
+            let config = HttpServiceConfig::from_service(&service)?;
+            if !config.matches_host(host) {
+                continue;
+            }
+            let Some(path) = path else {
+                return Ok(Some(service));
             };
-            match access.grant(&*self.broker.store, None).await {
-                Ok(_) if matched.is_some() => return Err(denied()),
-                Ok(_) => matched = Some(service.id),
-                Err(MastError::Forbidden(_)) => {}
-                Err(error) => return Err(error),
+            let Some(length) = config.path_match_length(path) else {
+                continue;
+            };
+            match &selected {
+                Some((best, _)) if *best > length => {}
+                Some((best, _)) if *best == length => ambiguous = true,
+                _ => {
+                    selected = Some((length, service));
+                    ambiguous = false;
+                }
             }
         }
-        matched.ok_or_else(denied)
+        if ambiguous {
+            return Err(MastError::Forbidden("ambiguous HTTP Service route".into()));
+        }
+        Ok(selected.map(|(_, service)| service))
     }
 
     async fn serve_tunnel(&self, tunnel: Tunnel) {
         let Ok(Ok(upgraded)) = timeout(HANDSHAKE_TIMEOUT, tunnel.upgrade).await else {
             return;
         };
-        let io = TokioIo::<Upgraded>::new(upgraded);
-        let Ok(Ok(stream)) = timeout(HANDSHAKE_TIMEOUT, tunnel.tls.accept(io)).await else {
+        let mut io = TokioIo::<Upgraded>::new(upgraded);
+        let (tls, login, vault_id, host, authority) = match tunnel.route {
+            TunnelRoute::Passthrough(mut upstream) => {
+                let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
+                return;
+            }
+            TunnelRoute::Mitm {
+                tls,
+                login,
+                vault_id,
+                host,
+                authority,
+            } => (tls, login, vault_id, host, authority),
+        };
+        let Ok(Ok(stream)) = timeout(HANDSHAKE_TIMEOUT, tls.accept(io)).await else {
             return;
         };
         if stream
             .get_ref()
             .1
             .server_name()
-            .is_some_and(|sni| !sni.trim_end_matches('.').eq_ignore_ascii_case(&tunnel.host))
+            .is_some_and(|sni| !sni.trim_end_matches('.').eq_ignore_ascii_case(&host))
         {
             return;
         }
         let service = service_fn(|req| async {
             Ok::<_, Infallible>(
-                match self
-                    .inner_request(
-                        req,
-                        &tunnel.host,
-                        &tunnel.authority,
-                        &tunnel.login,
-                        &tunnel.service_id,
-                    )
+                self.inner_request(req, &host, &authority, &login, &vault_id)
                     .await
-                {
-                    Ok(reply) => reply,
-                    Err(status) => response(status),
-                },
+                    .unwrap_or_else(ProxyFailure::reply),
             )
         });
         let _ = timeout(
@@ -414,62 +579,167 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         host: &str,
         authority: &Authority,
         login: &str,
-        service_id: &ServiceId,
-    ) -> Result<ProxyResponse, StatusCode> {
-        let (parts, body) = req.into_parts();
-        let apparent_authority = inner_authority(&parts.headers).ok_or(StatusCode::BAD_REQUEST)?;
-        if parts.uri.scheme().is_some()
-            || parts.uri.authority().is_some()
+        vault_id: &VaultId,
+    ) -> Result<ProxyResponse, ProxyFailure> {
+        let apparent_authority = inner_authority(req.headers()).ok_or(StatusCode::BAD_REQUEST)?;
+        if req.uri().scheme().is_some()
+            || req.uri().authority().is_some()
             || normalized_host(&apparent_authority).as_deref() != Some(host)
             || apparent_authority.port_u16().unwrap_or(443) != authority.port_u16().unwrap_or(443)
         {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN.into());
         }
         let now_ms = now_ms();
-        let (token, _) = split_login(login).ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED)?;
-        let agent = self
-            .authenticate(token, now_ms)
+        let (agent, vault) = self.proxy_context(login, now_ms).await?;
+        if &vault.id != vault_id {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
+        let path = canonicalize_request_path(req.uri().path())?;
+        let service = self
+            .match_service(&vault, host, Some(&path))
+            .await?
+            .ok_or(StatusCode::FORBIDDEN)?;
+        self.forward_service(req, &agent, &vault, service, host, now_ms)
             .await
-            .map_err(status_for_authentication)?;
-        let body = timeout(
-            Duration::from_secs(30),
-            Limited::new(body, MAX_HTTP_BODY).collect(),
+    }
+
+    async fn plain_request(
+        &self,
+        mut req: Request<Incoming>,
+    ) -> Result<ProxyResponse, ProxyFailure> {
+        if req.uri().scheme_str() != Some("http") || req.method() == Method::TRACE {
+            return Err(StatusCode::BAD_REQUEST.into());
+        }
+        let authority = req.uri().authority().ok_or(StatusCode::BAD_REQUEST)?;
+        let host = normalized_host(authority).ok_or(StatusCode::BAD_REQUEST)?;
+        let login = take_proxy_login(req.headers_mut())?;
+        let now_ms = now_ms();
+        let (agent, vault) = self.proxy_context(&login, now_ms).await?;
+        let path = canonicalize_request_path(req.uri().path())?;
+        if let Some(service) = self.match_service(&vault, &host, Some(&path)).await? {
+            return self
+                .forward_service(req, &agent, &vault, service, &host, now_ms)
+                .await;
+        }
+        check_passthrough(&agent, &vault, "HTTP host unmatched")?;
+        let mut url =
+            url::Url::parse(&req.uri().to_string()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        url.set_path(&path);
+        let (parts, body) = req.into_parts();
+        let body = request_body(body).await?;
+        let prepared = prepare_passthrough_http(
+            url,
+            parts.method,
+            parts.headers,
+            body,
+            &self.passthrough_egress,
         )
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
-        .to_bytes();
-        let response = self
+        .await?;
+        self.audit_passthrough(&agent, &vault).await?;
+        Ok(broker_reply(prepared.send().await?))
+    }
+
+    async fn forward_service(
+        &self,
+        req: Request<Incoming>,
+        agent: &Agent,
+        vault: &Vault,
+        service: Service,
+        host: &str,
+        now_ms: i64,
+    ) -> Result<ProxyResponse, ProxyFailure> {
+        if !service.enabled {
+            let access = Access {
+                agent,
+                vault,
+                service: &service,
+                now_ms,
+            };
+            let denied: MastResult<()> = Err(MastError::Forbidden("Service is disabled".into()));
+            access
+                .audit(
+                    &*self.broker.store,
+                    "http.proxy_call",
+                    None,
+                    "http:proxy",
+                    &denied,
+                    serde_json::json!({"code": "service_disabled"}),
+                )
+                .await?;
+            return Err(ProxyFailure::forbidden(
+                "service_disabled",
+                "Service is disabled",
+            ));
+        }
+        let (parts, body) = req.into_parts();
+        let reply = self
             .broker
             .broker_request(
                 BrokerHttpRequest {
-                    agent_id: agent.id,
-                    service_id: service_id.clone(),
+                    agent_id: agent.id.clone(),
+                    service_id: service.id,
                     method: parts.method,
                     raw_path: parts.uri.path().into(),
                     query: parts.uri.query().map(str::to_owned),
                     headers: parts.headers,
-                    body,
+                    body: request_body(body).await?,
                     now_ms,
                 },
                 Some(host),
             )
-            .await
-            .map_err(status_for_error)?;
-        let mut reply = Response::new(Full::new(response.body));
-        *reply.status_mut() = response.status;
-        *reply.headers_mut() = response.headers;
-        Ok(reply)
+            .await?;
+        Ok(broker_reply(reply))
     }
+}
+
+fn check_passthrough(
+    agent: &Agent,
+    vault: &Vault,
+    message: &'static str,
+) -> Result<(), ProxyFailure> {
+    // Passthrough has no Service or Grant, so only the Vault owner can use it.
+    if vault.unmatched_host_policy == UnmatchedHostPolicy::Passthrough
+        && agent.owner_user_id == vault.owner_user_id
+    {
+        Ok(())
+    } else {
+        Err(ProxyFailure::forbidden("forbidden", message))
+    }
+}
+
+async fn request_body(body: Incoming) -> Result<Bytes, ProxyFailure> {
+    Ok(timeout(
+        Duration::from_secs(30),
+        Limited::new(body, MAX_HTTP_BODY).collect(),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
+    .to_bytes())
+}
+
+fn broker_reply(mut response: BrokerHttpResponse) -> ProxyResponse {
+    let mut reply = Response::new(Full::new(response.body));
+    *reply.status_mut() = response.status;
+    response.headers.remove("x-mast-proxy-error");
+    *reply.headers_mut() = response.headers;
+    reply
 }
 
 struct Tunnel {
     upgrade: hyper::upgrade::OnUpgrade,
-    authority: Authority,
-    host: String,
-    login: Zeroizing<String>,
-    service_id: ServiceId,
-    tls: TlsAcceptor,
+    route: TunnelRoute,
+}
+
+enum TunnelRoute {
+    Passthrough(TcpStream),
+    Mitm {
+        authority: Authority,
+        host: String,
+        login: Zeroizing<String>,
+        vault_id: VaultId,
+        tls: TlsAcceptor,
+    },
 }
 
 fn connection_builder() -> http1::Builder {
@@ -506,6 +776,16 @@ fn inner_authority(headers: &HeaderMap) -> Option<Authority> {
     host.next().is_none().then_some(authority)
 }
 
+fn take_proxy_login(headers: &mut HeaderMap) -> Result<Zeroizing<String>, StatusCode> {
+    if headers.get_all(header::PROXY_AUTHORIZATION).iter().count() != 1 {
+        return Err(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+    }
+    headers
+        .remove(header::PROXY_AUTHORIZATION)
+        .and_then(|value| parse_proxy_login(&value))
+        .ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+}
+
 fn parse_proxy_login(header: &HeaderValue) -> Option<Zeroizing<String>> {
     let (scheme, encoded) = header.to_str().ok()?.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") || encoded.len() > 1024 {
@@ -526,6 +806,17 @@ fn split_login(login: &str) -> Option<(&str, &str)> {
 fn response(status: StatusCode) -> ProxyResponse {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = status;
+    if matches!(
+        status,
+        StatusCode::FORBIDDEN
+            | StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::LOCKED
+    ) {
+        response
+            .headers_mut()
+            .insert("x-mast-proxy-error", HeaderValue::from_static("true"));
+    }
     if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
         response.headers_mut().insert(
             header::PROXY_AUTHENTICATE,
@@ -533,6 +824,49 @@ fn response(status: StatusCode) -> ProxyResponse {
         );
     }
     response
+}
+
+struct ProxyFailure {
+    status: StatusCode,
+    detail: Option<(&'static str, &'static str)>,
+}
+
+impl ProxyFailure {
+    fn forbidden(code: &'static str, message: &'static str) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            detail: Some((code, message)),
+        }
+    }
+
+    fn reply(self) -> ProxyResponse {
+        let mut reply = response(self.status);
+        if let Some((code, message)) = self.detail {
+            reply.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            *reply.body_mut() = Full::new(Bytes::from(
+                serde_json::json!({"error": {"code": code, "message": message}}).to_string(),
+            ));
+        }
+        reply
+    }
+}
+
+impl From<StatusCode> for ProxyFailure {
+    fn from(status: StatusCode) -> Self {
+        Self {
+            status,
+            detail: None,
+        }
+    }
+}
+
+impl From<MastError> for ProxyFailure {
+    fn from(error: MastError) -> Self {
+        status_for_error(error).into()
+    }
 }
 
 fn status_for_error(error: MastError) -> StatusCode {

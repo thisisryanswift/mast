@@ -195,6 +195,7 @@ impl Fixture {
                 &self.service,
                 &StaticSecretPayload {
                     header_name: None,
+                    cookie_value: None,
                     value: UPSTREAM_SECRET.into(),
                 },
                 NOW,
@@ -480,6 +481,7 @@ async fn ssh_issues_a_short_lived_signed_user_certificate() {
         "192.0.2.0/24"
     );
     assert_eq!(certificate.serial(), response.serial);
+    assert_eq!(response.serial_str, certificate.serial().to_string());
     assert!(matches!(
         broker
             .sign_user_certificate(
@@ -716,5 +718,358 @@ async fn http_basic_uses_the_generic_login_and_keeps_redirects_at_the_broker() {
         .unwrap();
     assert_eq!(response.status, StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(response.headers[header::LOCATION], "/must-not-follow");
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn restarted_ca_serves_tls_and_proxy_routes_by_longest_literal_prefix() {
+    install_pq_crypto_provider().unwrap();
+    let directory = std::env::temp_dir().join(format!("mast-ca-test-{}", VaultId::new()));
+    let cert_path = directory.join("cert.pem");
+    let key_path = directory.join("secret/key.pem");
+    let original_pem = MitmCa::load_or_generate(&cert_path, &key_path)
+        .unwrap()
+        .cert_pem()
+        .to_owned();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&cert_path), 0o644);
+        assert_eq!(mode(&key_path), 0o600);
+        assert_eq!(mode(key_path.parent().unwrap()), 0o700);
+        std::fs::set_permissions(&key_path, PermissionsExt::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            MitmCa::load_or_generate(&cert_path, &key_path),
+            Err(MastError::Crypto(_))
+        ));
+        std::fs::set_permissions(&key_path, PermissionsExt::from_mode(0o600)).unwrap();
+    }
+    let ca = Arc::new(MitmCa::load_or_generate(&cert_path, &key_path).unwrap());
+    assert_eq!(ca.cert_pem(), original_pem);
+    std::fs::remove_file(&cert_path).unwrap();
+    assert!(matches!(
+        MitmCa::load_or_generate(&cert_path, &key_path),
+        Err(MastError::Crypto(_))
+    ));
+    std::fs::remove_dir_all(directory).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/items/specific",
+            any(|req: Request| async move {
+                assert!(!req.headers().contains_key(header::PROXY_AUTHORIZATION));
+                assert_eq!(
+                    req.headers()["x-placeholder"],
+                    format!("before-{UPSTREAM_SECRET}")
+                );
+                assert_eq!(
+                    req.headers()[header::COOKIE],
+                    "theme=dark; d=fixture-cookie-value"
+                );
+                "specific service"
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let fixture = Fixture::new(
+        ServiceKind::HttpUpstream,
+        AuthMode::None,
+        json!({"allowed_hosts": ["api.example.test"], "path_prefix": "items/spe*",
+            "allow_loopback": true, "placeholder": "TEST_PLACEHOLDER", "cookie_name": "d"}),
+        Some(upstream_url),
+        false,
+    )
+    .await;
+    fixture
+        .set_rule("GET /items/specific", PolicyEffect::Allow, json!({}))
+        .await;
+    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    broker
+        .store_static_secret(
+            &fixture.service,
+            &StaticSecretPayload {
+                header_name: None,
+                value: UPSTREAM_SECRET.into(),
+                cookie_value: Some("fixture-cookie-value".into()),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let mut catch_all = fixture.service.clone();
+    catch_all.id = ServiceId::new();
+    catch_all.slug = "disabled-catch-all".into();
+    catch_all.config_json = json!({"allowed_hosts": ["api.example.test"]}).to_string();
+    catch_all.enabled = false;
+    fixture.store.create_service(&catch_all).await.unwrap();
+
+    let token = fixture.token().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = tokio::spawn(Arc::new(MitmProxyServer::new(broker, ca)).serve(listener));
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(original_pem.as_bytes()).unwrap())
+        .proxy(
+            reqwest::Proxy::all(format!("http://{address}"))
+                .unwrap()
+                .basic_auth(token.plaintext.expose_secret(), &fixture.vault.slug),
+        )
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    for scheme in ["http", "https"] {
+        let reply = client
+            .get(format!("{scheme}://api.example.test/items/%73pecific"))
+            .headers(client_headers())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.text().await.unwrap(), "specific service");
+        let reply = client
+            .get(format!("{scheme}://api.example.test/other"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        assert_eq!(reply.headers()["x-mast-proxy-error"], "true");
+        assert_eq!(
+            reply.text().await.unwrap(),
+            r#"{"error":{"code":"service_disabled","message":"Service is disabled"}}"#
+        );
+    }
+    let audit = fixture.store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|event| event.service_id.as_ref() == Some(&catch_all.id)
+                && event.decision == AuditDecision::Deny)
+            .count(),
+        2
+    );
+    proxy.abort();
+    upstream.abort();
+}
+
+async fn connect_request(
+    proxy: std::net::SocketAddr,
+    target: &str,
+    token: &GeneratedToken,
+    slug: &str,
+) -> (TcpStream, String) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    let auth = STANDARD.encode(format!("{}:{slug}", token.plaintext.expose_secret()));
+    stream.write_all(format!(
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+    ).as_bytes()).await.unwrap();
+    let headers = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(stream.read_u8().await.unwrap());
+            assert!(headers.len() < 2048);
+        }
+        String::from_utf8(headers).unwrap().to_ascii_lowercase()
+    })
+    .await
+    .unwrap();
+    (stream, headers)
+}
+
+#[tokio::test]
+async fn unmatched_connect_requires_vault_opt_in_and_validated_egress() {
+    let mut fixture = Fixture::new(
+        ServiceKind::GenericSecret,
+        AuthMode::None,
+        json!({}),
+        None,
+        false,
+    )
+    .await;
+    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let token = fixture.token().await;
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_address = target.local_addr().unwrap().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy =
+        tokio::spawn(Arc::new(MitmProxyServer::new(broker.clone(), ca.clone())).serve(listener));
+    let (mut stream, headers) =
+        connect_request(address, &target_address, &token, &fixture.vault.slug).await;
+    assert!(headers.starts_with("http/1.1 403 "));
+    assert!(headers.contains("x-mast-proxy-error: true\r\n"));
+    let expected = br#"{"error":{"code":"forbidden","message":"CONNECT host unmatched"}}"#;
+    let mut body = vec![0; expected.len()];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body, expected);
+
+    fixture.vault.unmatched_host_policy = UnmatchedHostPolicy::Passthrough;
+    fixture.store.update_vault(&fixture.vault).await.unwrap();
+    let (_, headers) = connect_request(address, &target_address, &token, &fixture.vault.slug).await;
+    assert!(headers.starts_with("http/1.1 403 "));
+    assert!(headers.contains("x-mast-proxy-error: true\r\n"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err()
+    );
+    proxy.abort();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server =
+        MitmProxyServer::new(broker, ca).with_passthrough_egress_policy(ssrf::EgressPolicy {
+            allow_loopback: true,
+            ..Default::default()
+        });
+    let proxy = tokio::spawn(Arc::new(server).serve(listener));
+    let endpoint = tokio::spawn(async move {
+        let (mut stream, _) = target.accept().await.unwrap();
+        let mut request = Vec::new();
+        stream.read_to_end(&mut request).await.unwrap();
+        assert_eq!(request, b"opaque client bytes");
+        stream.write_all(b"opaque server bytes").await.unwrap();
+    });
+    let (mut stream, headers) =
+        connect_request(address, &target_address, &token, &fixture.vault.slug).await;
+    assert!(headers.starts_with("http/1.1 200 "));
+    stream.write_all(b"opaque client bytes").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, b"opaque server bytes");
+    endpoint.await.unwrap();
+    let audit = fixture.store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].event_type, "http.proxy_passthrough");
+    assert_eq!(audit[0].vault_id.as_ref(), Some(&fixture.vault.id));
+    assert!(audit[0].credential_id.is_none());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_url = format!("http://{}/plain", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/plain",
+            any(|req: Request| async move {
+                assert!(!req.headers().contains_key(header::PROXY_AUTHORIZATION));
+                assert!(!req.headers().contains_key(header::AUTHORIZATION));
+                "plain passthrough"
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .proxy(
+            reqwest::Proxy::all(format!("http://{address}"))
+                .unwrap()
+                .basic_auth(token.plaintext.expose_secret(), &fixture.vault.slug),
+        )
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let reply = client
+        .get(target_url)
+        .headers(client_headers())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.text().await.unwrap(), "plain passthrough");
+    let audit = fixture.store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[1].event_type, "http.proxy_passthrough");
+    upstream.abort();
+    proxy.abort();
+}
+
+struct FixtureOAuthProvider {
+    service_id: ServiceId,
+    credential_id: CredentialId,
+}
+
+#[async_trait::async_trait]
+impl HttpOAuthTokenProvider for FixtureOAuthProvider {
+    async fn bearer_token_for_service(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<(CredentialId, zeroize::Zeroizing<String>)> {
+        assert_eq!(service.id, self.service_id);
+        assert_eq!(now_ms, NOW);
+        Ok((
+            self.credential_id.clone(),
+            zeroize::Zeroizing::new(UPSTREAM_SECRET.into()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn oauth_http_service_requires_provider_and_injects_its_access_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/oauth",
+            any(|req: Request| async move {
+                assert_eq!(
+                    req.headers()[header::AUTHORIZATION],
+                    format!("Bearer {UPSTREAM_SECRET}")
+                );
+                "oauth ok"
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let fixture = Fixture::new(
+        ServiceKind::HttpUpstream,
+        AuthMode::Oauth21,
+        json!({"allow_loopback":true}),
+        Some(upstream_url),
+        false,
+    )
+    .await;
+    fixture
+        .set_rule("GET /oauth", PolicyEffect::Allow, json!({}))
+        .await;
+    let broker = HttpBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let request = || BrokerHttpRequest {
+        agent_id: fixture.agent.id.clone(),
+        service_id: fixture.service.id.clone(),
+        method: Method::GET,
+        raw_path: "/oauth".into(),
+        query: None,
+        headers: client_headers(),
+        body: Bytes::new(),
+        now_ms: NOW,
+    };
+    assert!(matches!(
+        broker.broker_http_request(request()).await,
+        Err(MastError::Forbidden(_))
+    ));
+    let credential_id = CredentialId::new();
+    let broker = broker.with_oauth_provider(Arc::new(FixtureOAuthProvider {
+        service_id: fixture.service.id.clone(),
+        credential_id: credential_id.clone(),
+    }));
+    let reply = broker.broker_http_request(request()).await.unwrap();
+    assert_eq!(reply.body, "oauth ok");
+    let audit = fixture.store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(
+        audit.last().unwrap().credential_id.as_ref(),
+        Some(&credential_id)
+    );
     upstream.abort();
 }

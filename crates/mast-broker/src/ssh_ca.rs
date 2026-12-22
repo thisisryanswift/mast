@@ -39,6 +39,7 @@ pub struct SshSignResponse {
     pub certificate: String,
     pub ca_public_key: String,
     pub serial: u64,
+    pub serial_str: String,
     pub valid_after: u64,
     pub valid_before: u64,
     pub principals: Vec<String>,
@@ -165,7 +166,7 @@ impl<S: Store> SshCaBroker<S> {
             let certificate = builder.sign(&key).and_then(|cert| cert.to_openssh()).map_err(ssh_crypto_error)?;
             Ok(SshSignResponse {
                 certificate, ca_public_key: key.public_key().to_openssh().map_err(ssh_crypto_error)?,
-                serial, valid_after, valid_before, principals: req.principals.clone(),
+                serial, serial_str: serial.to_string(), valid_after, valid_before, principals: req.principals.clone(),
             })
         }.await;
         access.audit(&*self.store, "ssh.cert_signed", credential_id, "ssh:sign", &outcome,
