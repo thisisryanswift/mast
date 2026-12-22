@@ -21,7 +21,7 @@ import type {
 import { SshCaKeyPanel } from "./SshCaKey";
 
 type McpAuthChoice = "oauth_dcr" | "oauth_static" | "static_bearer" | "static_header";
-export type HttpAuthChoice = "static_bearer" | "static_header" | "http_basic";
+export type HttpAuthChoice = "static_bearer" | "static_header" | "http_basic" | "oauth21";
 
 const MCP_AUTH_CHOICES: { value: McpAuthChoice; label: string }[] = [
   { value: "oauth_dcr", label: "OAuth 2.1 — Dynamic Client Registration (recommended)" },
@@ -60,6 +60,8 @@ export const blankServiceForm = {
   cookie_name: "",
   placeholder: "",
   allowed_cidrs: "",
+  path_prefix: "",
+  cookie_value: "",
   basic_username: "",
   // generic_secret
   login_username: "",
@@ -73,12 +75,24 @@ export type ServiceForm = typeof blankServiceForm;
 const list = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 const opt = <K extends string>(k: K, v: string) => (v.trim() ? ({ [k]: v.trim() } as Record<K, string>) : {});
 
+function oauthClient(f: ServiceForm): CreateServiceRequest["oauth_client"] {
+  const scopes = list(f.scopes);
+  return {
+    client_id: f.client_id.trim(),
+    ...(f.client_secret ? { client_secret: f.client_secret } : {}),
+    ...(scopes.length ? { scopes } : {}),
+    ...opt("authorize_url", f.authorize_url),
+    ...opt("token_url", f.token_url),
+  };
+}
+
 function proxyConfig(f: ServiceForm): ProxyConfigInput | undefined {
   const cidrs = list(f.allowed_cidrs);
   const cfg: ProxyConfigInput = {
     ...opt("header_prefix", f.header_prefix),
     ...opt("cookie_name", f.cookie_name),
     ...opt("placeholder", f.placeholder),
+    ...opt("path_prefix", f.path_prefix),
     ...(cidrs.length ? { allowed_cidrs: cidrs } : {}),
   };
   return Object.keys(cfg).length ? cfg : undefined;
@@ -97,20 +111,8 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
       switch (f.auth) {
         case "oauth_dcr":
           return { ...base, auth_mode: "oauth21" };
-        case "oauth_static": {
-          const scopes = list(f.scopes);
-          return {
-            ...base,
-            auth_mode: "oauth21",
-            oauth_client: {
-              client_id: f.client_id.trim(),
-              ...(f.client_secret ? { client_secret: f.client_secret } : {}),
-              ...(scopes.length ? { scopes } : {}),
-              ...opt("authorize_url", f.authorize_url),
-              ...opt("token_url", f.token_url),
-            },
-          };
-        }
+        case "oauth_static":
+          return { ...base, auth_mode: "oauth21", oauth_client: oauthClient(f) };
         case "static_bearer":
           return { ...base, auth_mode: "static_bearer", static_secret: { value: f.secret } };
         case "static_header":
@@ -127,11 +129,16 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
         auth_mode: f.http_auth,
         ...(cfg ? { proxy_config: cfg } : {}),
       };
+      // A separate cookie travels with the encrypted static secret, never in plaintext config.
+      const cookie = f.cookie_name.trim() && f.cookie_value ? { cookie_value: f.cookie_value } : {};
       switch (f.http_auth) {
         case "static_bearer":
-          return { ...base, static_secret: { value: f.secret } };
+          return { ...base, static_secret: { value: f.secret, ...cookie } };
         case "static_header":
-          return { ...base, static_secret: { header_name: f.header_name.trim(), value: f.secret } };
+          return { ...base, static_secret: { header_name: f.header_name.trim(), value: f.secret, ...cookie } };
+        case "oauth21":
+          // Empty client ID → Dynamic Client Registration on Connect.
+          return f.client_id.trim() ? { ...base, oauth_client: oauthClient(f) } : base;
         case "http_basic":
           return { ...base, generic_login: { username: f.basic_username.trim(), password: f.secret } };
       }
@@ -353,6 +360,7 @@ export function AddServiceDialog({
                   <option value="static_bearer">Authorization: Bearer &lt;secret&gt;</option>
                   <option value="static_header">Custom header / cookie / placeholder</option>
                   <option value="http_basic">HTTP Basic (username + password)</option>
+                  <option value="oauth21">OAuth 2.1 (auto-refreshing access token)</option>
                 </Select>
               )}
             </Field>
@@ -362,15 +370,31 @@ export function AddServiceDialog({
             {httpAuth === "http_basic" && (
               <Field label="Basic username">{(id) => <Input id={id} required autoComplete="off" value={f.basic_username} onChange={(e) => set("basic_username", e.target.value)} />}</Field>
             )}
-            <Field label={httpAuth === "http_basic" ? "Basic password" : httpAuth === "static_bearer" ? "Bearer token" : "Secret value"} hint="Encrypted at rest; never shown again.">
-              {(id) => <Input id={id} type="password" autoComplete="off" required value={f.secret} onChange={(e) => set("secret", e.target.value)} />}
-            </Field>
+            {httpAuth === "oauth21" ? (
+              <>
+                <Alert tone="info" className="sm:col-span-2">
+                  Leave Client ID empty to use Dynamic Client Registration. Click <b>Connect OAuth 2.1</b> after saving; MAST refreshes
+                  the access token before injecting it.
+                </Alert>
+                <Field label="Client ID (optional)">{(id) => <Input id={id} value={f.client_id} onChange={(e) => set("client_id", e.target.value)} />}</Field>
+                <Field label="Client secret (optional)">
+                  {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => set("client_secret", e.target.value)} />}
+                </Field>
+                <Field label="Scopes" hint="Space or comma separated">{(id) => <Input id={id} value={f.scopes} onChange={(e) => set("scopes", e.target.value)} />}</Field>
+                <Field label="Token URL (optional)">{(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => set("token_url", e.target.value)} />}</Field>
+                <Field label="Authorize URL (optional)" className="sm:col-span-2">{(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => set("authorize_url", e.target.value)} />}</Field>
+              </>
+            ) : (
+              <Field label={httpAuth === "http_basic" ? "Basic password" : httpAuth === "static_bearer" ? "Bearer token" : "Secret value"} hint="Encrypted at rest; never shown again.">
+                {(id) => <Input id={id} type="password" autoComplete="off" required value={f.secret} onChange={(e) => set("secret", e.target.value)} />}
+              </Field>
+            )}
             {httpAuth !== "http_basic" && (
               <Field label="Value prefix (optional)" hint='e.g. "Token " → "Token <secret>"'>
                 {(id) => <Input id={id} className="font-mono" value={f.header_prefix} onChange={(e) => set("header_prefix", e.target.value)} />}
               </Field>
             )}
-            {httpAuth === "static_header" && (
+            {(httpAuth === "static_header" || httpAuth === "oauth21") && (
               <>
                 <Field label="Cookie name (optional)" hint="Inject as a cookie instead of a header">
                   {(id) => <Input id={id} className="font-mono" value={f.cookie_name} onChange={(e) => set("cookie_name", e.target.value)} />}
@@ -380,6 +404,16 @@ export function AddServiceDialog({
                 </Field>
               </>
             )}
+            {httpAuth === "static_header" && (
+              <Field label="Separate cookie value (optional)" hint="Injected as the cookie above while the secret fills the placeholder. Encrypted at rest.">
+                {(id) => (
+                  <Input id={id} type="password" autoComplete="off" disabled={!f.cookie_name.trim()} value={f.cookie_value} onChange={(e) => set("cookie_value", e.target.value)} />
+                )}
+              </Field>
+            )}
+            <Field label="Path prefix (optional)" hint="e.g. /v1/read — longest prefix wins when Services share a host">
+              {(id) => <Input id={id} className="font-mono" placeholder="/v1/read" value={f.path_prefix} onChange={(e) => set("path_prefix", e.target.value)} />}
+            </Field>
             <Field
               label="SSRF egress allowlist (optional)"
               hint="Private/loopback/metadata IPs are blocked by default. List CIDRs to explicitly allow, e.g. 10.0.5.0/24."

@@ -68,6 +68,27 @@ describe("MastAdminClient", () => {
     ]);
   });
 
+  it("manages Vault Memberships and rotates the Vault Key at contract paths", async () => {
+    const fetch = vi.fn<FetchLike>(async () => json(200, {}));
+    const c = new MastAdminClient({ baseUrl: BASE, fetch });
+
+    await c.listVaultMembers("v1");
+    await c.addVaultMember("v1", { user_id: "u2", role: "editor" });
+    await c.updateVaultMember("v1", "u2", { role: "member" });
+    await c.removeVaultMember("v1", "u2");
+    await c.rotateVaultKey("v1");
+
+    expect(fetch.mock.calls.map(([url, init]) => `${init!.method} ${url}`)).toEqual([
+      `GET ${BASE}/api/v1/vaults/v1/members`,
+      `POST ${BASE}/api/v1/vaults/v1/members`,
+      `PATCH ${BASE}/api/v1/vaults/v1/members/u2`,
+      `DELETE ${BASE}/api/v1/vaults/v1/members/u2`,
+      `POST ${BASE}/api/v1/vaults/v1/rotate-key`,
+    ]);
+    expect(JSON.parse(fetch.mock.calls[1]![1]!.body as string)).toEqual({ user_id: "u2", role: "editor" });
+    expect(JSON.parse(fetch.mock.calls[2]![1]!.body as string)).toEqual({ role: "member" });
+  });
+
   it("surfaces step_up_required as a typed error", async () => {
     const fetch = vi.fn<FetchLike>(async () =>
       json(403, { error: { code: "step_up_required", message: "Step-up required" } }),

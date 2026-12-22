@@ -81,3 +81,62 @@ describe("Grants — Cross-User Opt-In Grant picker", () => {
     expect(within(agentSelect).queryByRole("group", { name: /cross-user/i })).not.toBeInTheDocument();
   });
 });
+
+describe("Grants — Shared With My Agents (inbound cross-User Grants)", () => {
+  const inbound: GrantDto = {
+    id: "g-in",
+    agent_id: "01BOBBOT",
+    agent_slug: "bob-bot",
+    service_id: "01ADMINSVC",
+    service_slug: "github",
+    vault_slug: "work",
+    unknown_tool_action: "ask",
+    max_pending_approvals: 5,
+    deny_cooldown_seconds: 300,
+    revoked_at: null,
+    rules: [
+      { id: "r1", capability: "list_repos", effect: "allow", constraints: {}, priority: 0 },
+      { id: "r2", capability: "create_issue", effect: "ask", constraints: {}, priority: 0 },
+    ],
+    owner_username: "admin",
+    direction: "inbound",
+    mcp_endpoint_path: "/mcp/u/admin/work/github",
+    created_at: 0,
+  };
+  const outgoing: GrantDto = { ...grantFor({ agent_id: "01MINE", service_id: "01SVC" }), id: "g-out", agent_slug: "claude-laptop", direction: "self" };
+
+  it("lists inbound Grants read-only with the owner, copyable /mcp/u/<owner>/… URL and granted rules", async () => {
+    const writes: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (v: string) => void writes.push(v) },
+    });
+    const api = stubApi({
+      listAgents: async () => ({ agents: [mine] }),
+      listVaults: async () => ({ vaults: [vault()] }),
+      listServices: async () => ({ services: [service()] }),
+      listGrants: async () => ({ grants: [outgoing, inbound] }),
+      directory: async () => ({ users: [], agents: [] }),
+    });
+    renderWithApi(<AgentsPage initialTab="grants" />, api);
+
+    const shared = await screen.findByRole("generic", { name: "Shared With My Agents" });
+    const row = within(shared).getByRole("listitem", { name: "Inbound grant bob-bot from @admin" });
+    expect(within(row).getByText("@admin")).toBeInTheDocument();
+    expect(within(row).getByLabelText("MCP endpoint")).toHaveTextContent("/mcp/u/admin/work/github");
+    expect(within(row).getByLabelText("HTTP proxy endpoint")).toHaveTextContent("/proxy/u/admin/work/github/");
+    const rules = within(row).getByRole("list", { name: "Granted rules" });
+    expect(within(rules).getByText("list_repos")).toBeInTheDocument();
+    expect(within(rules).getByText("create_issue")).toBeInTheDocument();
+    // Read-only: nothing to revoke/edit in the inbound section.
+    expect(within(shared).queryByRole("button", { name: /revoke|delete|edit/i })).not.toBeInTheDocument();
+
+    await userEvent.click(within(row).getByRole("button", { name: "Copy MCP URL" }));
+    expect(writes).toEqual([`${window.location.origin}/mcp/u/admin/work/github`]);
+
+    // Inbound Grants are not mixed into my own Services' Grants.
+    const ownList = screen.getByText("My Services’ Grants").closest("div")!.parentElement!;
+    expect(within(ownList).queryByText(/bob-bot/)).not.toBeInTheDocument();
+    expect(within(ownList).getByText("claude-laptop")).toBeInTheDocument();
+  });
+});

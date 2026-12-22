@@ -1,11 +1,13 @@
-import { useState } from "react";
-import { Link, useOutletContext } from "react-router-dom";
+import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { ChevronRight, Inbox } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
 import { Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
+import { useApprovals } from "@/app/ApprovalsContext";
+import type { ApprovalRequestDto } from "@/lib/types";
 import { useNow, useResource } from "@/lib/hooks";
 import { countdown, relativeTime } from "@/lib/format";
 import { ApprovalCard } from "./ApprovalCard";
@@ -37,21 +39,41 @@ export function ApprovalsPage() {
 
 function PendingInbox() {
   const api = useApi();
-  const ctx = useOutletContext<{ refreshPending?: () => Promise<void> } | undefined>();
-  const r = useResource(() => api.listApprovals("pending").then((x) => x.approvals), [], 5_000);
-  if (r.error) return <Alert tone="danger">{r.error}</Alert>;
-  if (r.loading && !r.data) return <p className="text-sm text-muted">Loading…</p>;
-  if (!r.data?.length)
+  const { pending, loading, error, refresh } = useApprovals();
+  // Keep just-decided cards visible (with their result) after they leave the pending list.
+  const [decided, setDecided] = useState<ApprovalRequestDto[]>([]);
+  // Shared Vaults unlock with the member's own account password (ADR-0006).
+  const vaults = useResource(() => api.listVaults().then((r) => r.vaults).catch(() => []), []);
+  const shared = useMemo(
+    () => new Set((vaults.data ?? []).filter((v) => (v.member_count ?? 1) > 1).map((v) => v.id)),
+    [vaults.data],
+  );
+
+  const items = useMemo(() => {
+    const ids = new Set(pending.map((a) => a.id));
+    return [...pending, ...decided.filter((d) => !ids.has(d.id))];
+  }, [pending, decided]);
+
+  if (error && !items.length) return <Alert tone="danger">{error}</Alert>;
+  if (loading && !items.length) return <p className="text-sm text-muted">Loading…</p>;
+  if (!items.length)
     return (
       <EmptyState icon={<Inbox className="h-8 w-8" />} title="Inbox zero">
         No pending Approval Requests. You’ll be notified via your configured channels.
       </EmptyState>
     );
   return (
-    <ul className="mx-auto flex max-w-lg flex-col gap-4">
-      {r.data.map((a) => (
+    <ul aria-label="Pending approvals inbox" className="mx-auto flex max-w-lg flex-col gap-4">
+      {items.map((a) => (
         <li key={a.id}>
-          <ApprovalCard approval={a} onDecided={() => void ctx?.refreshPending?.()} />
+          <ApprovalCard
+            approval={a}
+            sharedVault={shared.has(a.vault_id)}
+            onDecided={(r) => {
+              setDecided((prev) => [...prev.filter((d) => d.id !== r.approval.id), r.approval]);
+              void refresh();
+            }}
+          />
         </li>
       ))}
     </ul>

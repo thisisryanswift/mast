@@ -35,6 +35,35 @@ describe("api client", () => {
     for (const call of fetch.mock.calls) expect((call[1] as RequestInit).credentials).toBe("include");
   });
 
+  it("Shared Vault members, Vault Key rotation and passkey key-type use contract paths and bodies", async () => {
+    const fetch = vi.fn(async (..._args: unknown[]) => jsonResponse(200, {}));
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
+
+    await api.listVaultMembers("v1");
+    await api.addVaultMember("v1", { user_id: "u2", role: "editor" });
+    await api.updateVaultMember("v1", "u2", { role: "member" });
+    fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await api.removeVaultMember("v1", "u2");
+    await api.rotateVaultKey("v1");
+    await api.passkeyRegisterStart("YubiKey", "security_key");
+    await api.passkeyRegisterStart("Laptop");
+
+    const calls = fetch.mock.calls.map((c) => {
+      const init = c[1] as RequestInit;
+      return [`${init.method} ${c[0] as string}`, init.body ? JSON.parse(init.body as string) : undefined];
+    });
+    expect(calls).toEqual([
+      ["GET /api/v1/vaults/v1/members", undefined],
+      ["POST /api/v1/vaults/v1/members", { user_id: "u2", role: "editor" }],
+      ["PATCH /api/v1/vaults/v1/members/u2", { role: "member" }],
+      ["DELETE /api/v1/vaults/v1/members/u2", undefined],
+      ["POST /api/v1/vaults/v1/rotate-key", {}],
+      ["POST /api/v1/auth/passkeys/register/start", { label: "YubiKey", authenticator_type: "security_key" }],
+      ["POST /api/v1/auth/passkeys/register/start", { label: "Laptop" }],
+    ]);
+    expect(api.approvalsStreamUrl()).toBe("/api/v1/approvals/stream");
+  });
+
   it("builds contract paths and JSON bodies", async () => {
     const fetch = vi.fn(async (..._args: unknown[]) => jsonResponse(200, {}));
     const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
