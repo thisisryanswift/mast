@@ -57,9 +57,14 @@ impl ApprovalRepo for SqliteStore {
     ) -> MastResult<Vec<ApprovalRequest>> {
         map_all(
             sqlx::query(
-                "SELECT * FROM approval_requests WHERE approver_user_id = ? \
-                 AND (? IS NULL OR status = ?) ORDER BY created_at DESC, id DESC",
+                "SELECT ar.* FROM approval_requests ar \
+                 LEFT JOIN services s ON s.id = ar.service_id \
+                 LEFT JOIN vault_members vm ON vm.vault_id = s.vault_id AND vm.user_id = ? \
+                 WHERE (ar.approver_user_id = ? OR vm.role IN ('owner', 'editor')) \
+                   AND (? IS NULL OR ar.status = ?) \
+                 ORDER BY ar.created_at DESC, ar.id DESC",
             )
+            .bind(approver_user_id.as_str())
             .bind(approver_user_id.as_str())
             .bind(status.map(|s| s.as_str()))
             .bind(status.map(|s| s.as_str()))
@@ -122,7 +127,14 @@ impl ApprovalRepo for SqliteStore {
             sqlx::query(
                 "UPDATE approval_requests SET status = ?, decision_scope = ?, \
                  decided_by_user_id = ?, decided_at = ? \
-                 WHERE id = ? AND status = 'pending' AND expires_at > ? AND approver_user_id = ? \
+                 WHERE id = ? AND status = 'pending' AND expires_at > ? \
+                   AND (approver_user_id = ? OR EXISTS ( \
+                       SELECT 1 FROM services s \
+                       JOIN vault_members vm ON vm.vault_id = s.vault_id \
+                       WHERE s.id = approval_requests.service_id \
+                         AND vm.user_id = ? \
+                         AND vm.role IN ('owner', 'editor') \
+                   )) \
                  RETURNING *",
             )
             .bind(status.as_str())
@@ -131,6 +143,7 @@ impl ApprovalRepo for SqliteStore {
             .bind(now_ms)
             .bind(id.as_str())
             .bind(now_ms)
+            .bind(decided_by.as_str())
             .bind(decided_by.as_str())
             .fetch_optional(self.pool())
             .await,

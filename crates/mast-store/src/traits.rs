@@ -73,15 +73,35 @@ pub trait VaultRepo: Send + Sync {
     /// ambiguous across Users. Never picks one of several matches.
     async fn find_unique_vault_by_slug(&self, slug: &str) -> MastResult<Option<Vault>>;
     async fn list_vaults_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Vault>>;
+    /// All Vaults where `user_id` holds any Vault Membership (`owner`, `editor`, or `member`).
+    async fn list_vaults_for_member(
+        &self,
+        user_id: &UserId,
+    ) -> MastResult<Vec<(Vault, VaultMemberRole)>>;
     async fn list_all_auto_unlock_vaults(&self) -> MastResult<Vec<Vault>>;
     /// Updates mutable fields (`slug`, `display_name`, `lock_policy`, `auto_lock_seconds`,
-    /// `kek_version`, `updated_at`). Owner and creation time are immutable.
+    /// `kek_version`, `unmatched_host_policy`, `updated_at`). Owner and creation time are immutable.
     async fn update_vault(&self, vault: &Vault) -> MastResult<()>;
     async fn delete_vault(&self, id: &VaultId) -> MastResult<bool>;
 
     async fn add_vault_key_wrapper(&self, wrapper: &VaultKeyWrapper) -> MastResult<()>;
     async fn list_vault_key_wrappers(&self, vault_id: &VaultId)
     -> MastResult<Vec<VaultKeyWrapper>>;
+    async fn delete_vault_key_wrapper_for_user(
+        &self,
+        vault_id: &VaultId,
+        user_id: &UserId,
+    ) -> MastResult<u64>;
+    /// Atomically rotates a Vault's `kek_version`, replaces active wrappers, and updates
+    /// re-encrypted Credentials inside a single `BEGIN IMMEDIATE` transaction.
+    async fn rotate_vault_key_atomic(
+        &self,
+        vault_id: &VaultId,
+        new_kek_version: i64,
+        wrappers: &[VaultKeyWrapper],
+        credentials: &[Credential],
+        now_ms: i64,
+    ) -> MastResult<()>;
 }
 
 #[async_trait]
@@ -333,6 +353,13 @@ pub trait InviteRepo: Send + Sync {
 pub trait BundleRepo: Send + Sync {
     async fn create_bundle(&self, bundle: &Bundle, services: &[BundleService]) -> MastResult<()>;
     async fn get_bundle_by_id(&self, id: &BundleId) -> MastResult<Option<Bundle>>;
+    async fn get_bundle_by_owner_slug(
+        &self,
+        owner_user_id: &UserId,
+        slug: &str,
+    ) -> MastResult<Option<Bundle>>;
+    /// Returns the Bundle if `slug` is globally unique across users, `None` if absent,
+    /// or `MastError::Conflict` if multiple users share `slug`.
     async fn get_bundle_by_slug(&self, slug: &str) -> MastResult<Option<Bundle>>;
     async fn list_bundles_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Bundle>>;
     async fn update_bundle(
@@ -375,10 +402,34 @@ pub trait OidcRepo: Send + Sync {
     ) -> MastResult<Vec<OidcIdentity>>;
 }
 
+#[async_trait]
+pub trait VaultMemberRepo: Send + Sync {
+    async fn upsert_vault_member(&self, member: &VaultMember) -> MastResult<()>;
+    async fn get_vault_member(
+        &self,
+        vault_id: &VaultId,
+        user_id: &UserId,
+    ) -> MastResult<Option<VaultMember>>;
+    async fn list_vault_members(&self, vault_id: &VaultId) -> MastResult<Vec<VaultMember>>;
+    /// Returns all User IDs with `owner` or `editor` role on `vault_id`.
+    async fn list_vault_approvers(&self, vault_id: &VaultId) -> MastResult<Vec<UserId>>;
+    /// Removes a member (and any `user_pq_wrapped` key wrapper for them). Rejects removing
+    /// the last `owner` with `MastError::Conflict`.
+    async fn remove_vault_member(&self, vault_id: &VaultId, user_id: &UserId) -> MastResult<bool>;
+}
+
+#[async_trait]
+pub trait UserPqKeyRepo: Send + Sync {
+    async fn upsert_user_pq_key(&self, key: &UserPqKey) -> MastResult<()>;
+    async fn get_user_pq_key(&self, user_id: &UserId) -> MastResult<Option<UserPqKey>>;
+}
+
 /// Every repository, for callers that want a single `Arc<dyn Store>`.
 pub trait Store:
     UserRepo
     + VaultRepo
+    + VaultMemberRepo
+    + UserPqKeyRepo
     + ServiceRepo
     + CredentialRepo
     + OAuthFlowRepo
@@ -397,6 +448,8 @@ pub trait Store:
 impl<T> Store for T where
     T: UserRepo
         + VaultRepo
+        + VaultMemberRepo
+        + UserPqKeyRepo
         + ServiceRepo
         + CredentialRepo
         + OAuthFlowRepo

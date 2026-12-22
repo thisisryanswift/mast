@@ -83,6 +83,7 @@ pub enum WrapperKind {
     HostSealed,
     MasterPassword,
     PqRecovery,
+    UserPqWrapped,
 }
 
 impl WrapperKind {
@@ -91,6 +92,7 @@ impl WrapperKind {
             Self::HostSealed => "host_sealed",
             Self::MasterPassword => "master_password",
             Self::PqRecovery => "pq_recovery",
+            Self::UserPqWrapped => "user_pq_wrapped",
         }
     }
 
@@ -99,6 +101,33 @@ impl WrapperKind {
             "host_sealed" => Some(Self::HostSealed),
             "master_password" => Some(Self::MasterPassword),
             "pq_recovery" => Some(Self::PqRecovery),
+            "user_pq_wrapped" => Some(Self::UserPqWrapped),
+            _ => None,
+        }
+    }
+}
+
+/// Per-Vault unmatched host handling for the explicit CONNECT / HTTP proxy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnmatchedHostPolicy {
+    #[default]
+    Deny,
+    Passthrough,
+}
+
+impl UnmatchedHostPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Passthrough => "passthrough",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "deny" => Some(Self::Deny),
+            "passthrough" => Some(Self::Passthrough),
             _ => None,
         }
     }

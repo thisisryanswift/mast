@@ -17,5 +17,5 @@ pub use store::SqliteStore;
 pub use traits::{
     AgentRepo, ApprovalRepo, AuditListFilter, AuditRepo, BundleRepo, CredentialRepo,
     GrantListFilter, GrantRepo, InboundOAuthRepo, InviteRepo, NotificationRepo, OAuthFlowRepo,
-    OidcRepo, ServiceRepo, Store, UserRepo, VaultRepo,
+    OidcRepo, ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
 };

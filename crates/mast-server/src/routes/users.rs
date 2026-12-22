@@ -312,6 +312,7 @@ pub async fn register(
         lock_policy: VaultLockPolicy::AutoUnlock,
         auto_lock_seconds: None,
         kek_version: 1,
+        unmatched_host_policy: UnmatchedHostPolicy::Deny,
         created_at: now,
         updated_at: now,
     };
@@ -319,6 +320,7 @@ pub async fn register(
     let wrapper = VaultKeyWrapper {
         id: VaultKeyWrapperId::new(),
         vault_id: vault.id.clone(),
+        user_id: None,
         wrapper_kind: WrapperKind::HostSealed,
         suite_id: CryptoSuiteId::HostSealedXChaCha20Poly1305V1,
         kek_version: 1,

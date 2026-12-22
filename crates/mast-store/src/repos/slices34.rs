@@ -116,8 +116,8 @@ impl InviteRepo for SqliteStore {
 
         sqlx::query(
             "INSERT INTO vaults (id, owner_user_id, slug, display_name, lock_policy, \
-             auto_lock_seconds, kek_version, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             auto_lock_seconds, kek_version, unmatched_host_policy, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(v.id.as_str())
         .bind(v.owner_user_id.as_str())
@@ -126,6 +126,7 @@ impl InviteRepo for SqliteStore {
         .bind(v.lock_policy.as_str())
         .bind(v.auto_lock_seconds)
         .bind(v.kek_version)
+        .bind(v.unmatched_host_policy.as_str())
         .bind(v.created_at)
         .bind(v.updated_at)
         .execute(&mut *tx)
@@ -133,11 +134,26 @@ impl InviteRepo for SqliteStore {
         .map_err(map_sqlx)?;
 
         sqlx::query(
-            "INSERT INTO vault_key_wrappers (id, vault_id, wrapper_kind, suite_id, kek_version, \
-             kdf_params_json, wrapped_vk, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO vault_members (vault_id, user_id, role, added_by_user_id, \
+             created_at, updated_at) VALUES (?, ?, 'owner', ?, ?, ?)",
+        )
+        .bind(v.id.as_str())
+        .bind(u.id.as_str())
+        .bind(u.id.as_str())
+        .bind(v.created_at)
+        .bind(v.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "INSERT INTO vault_key_wrappers (id, vault_id, user_id, wrapper_kind, suite_id, \
+             kek_version, kdf_params_json, wrapped_vk, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(w.id.as_str())
         .bind(w.vault_id.as_str())
+        .bind(w.user_id.as_ref().map(|uid| uid.as_str()))
         .bind(w.wrapper_kind.as_str())
         .bind(w.suite_id.as_str())
         .bind(w.kek_version)
@@ -218,14 +234,36 @@ impl BundleRepo for SqliteStore {
         )
     }
 
-    async fn get_bundle_by_slug(&self, slug: &str) -> MastResult<Option<Bundle>> {
+    async fn get_bundle_by_owner_slug(
+        &self,
+        owner_user_id: &UserId,
+        slug: &str,
+    ) -> MastResult<Option<Bundle>> {
         map_opt(
-            sqlx::query("SELECT * FROM bundles WHERE slug = ?")
+            sqlx::query("SELECT * FROM bundles WHERE owner_user_id = ? AND slug = ?")
+                .bind(owner_user_id.as_str())
                 .bind(slug)
                 .fetch_optional(self.pool())
                 .await,
             rows::bundle,
         )
+    }
+
+    async fn get_bundle_by_slug(&self, slug: &str) -> MastResult<Option<Bundle>> {
+        let mut matches = map_all(
+            sqlx::query("SELECT * FROM bundles WHERE slug = ? LIMIT 2")
+                .bind(slug)
+                .fetch_all(self.pool())
+                .await,
+            rows::bundle,
+        )?;
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(matches.pop()),
+            _ => Err(MastError::Conflict(
+                "bundle slug is ambiguous across users".to_string(),
+            )),
+        }
     }
 
     async fn list_bundles_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Bundle>> {

@@ -465,3 +465,67 @@ type BundleDto = {
   created_at: number;
 };
 ```
+
+---
+
+## 11. v0.1 Release Wave — Shared / Team Vaults (ADR-0006), Live SSE, Passkey Hints & Proxy Parity
+
+- **Vault Extensions (`VaultDto` & Vault lifecycle):**
+  - `VaultDto` adds:
+    - `unmatched_host_policy: "deny" | "passthrough"` (default `"deny"`; applies to explicit HTTP/CONNECT proxy traffic)
+    - `my_role: "owner" | "editor" | "member"` (the caller's membership role on this Vault)
+    - `member_count: number`
+  - `POST /api/v1/vaults` and `PATCH /api/v1/vaults/:id` accept optional `unmatched_host_policy?: "deny" | "passthrough"`.
+  - `GET /api/v1/vaults` returns all Vaults where the caller holds a Vault Membership (`owner`, `editor`, or `member`).
+
+- **Vault Memberships & Per-Member PQ Key Wrapping (ADR-0006):**
+  - `GET /api/v1/vaults/:id/members` (any member of `:id`) → `{ "members": VaultMemberDto[] }`
+  - `POST /api/v1/vaults/:id/members` (`owner` + step-up; Vault must be unlocked if `ram_locked` so `VK` can be PQ-wrapped to the new member's `ML-KEM-768 + X25519` public key!)
+    Body: `{ "user_id": string, "role": "owner" | "editor" | "member" }`
+    Response `201 Created`: `{ "member": VaultMemberDto }`
+  - `PATCH /api/v1/vaults/:id/members/:user_id` (`owner` + step-up; refuses demoting the last `owner` with `409 conflict`)
+    Body: `{ "role": "owner" | "editor" | "member" }`
+    Response `200 OK`: `{ "member": VaultMemberDto }`
+  - `DELETE /api/v1/vaults/:id/members/:user_id` (`owner` + step-up; removes membership + user's `user_pq_wrapped` key wrapper; refuses removing the last `owner` with `409 conflict`) → `204 No Content`
+  - `POST /api/v1/vaults/:id/rotate-key` (`owner` + step-up + unlocked Vault; generates a fresh 256-bit `VK`, increments `kek_version`, re-wraps for host key / remaining members' PQ public keys, and re-encrypts all Credentials atomically)
+    Response `200 OK`: `{ "vault": VaultDto, "kek_version": number, "reencrypted_credentials": number }`
+  - `POST /api/v1/vaults/:id/unlock`: any member of a `ram_locked` Vault unlocks it using **their own account password** (unwrapping their `user_pq_wrapped` wrapper via `user_pq_keys`) OR (for legacy personal vaults) the vault master password.
+
+- **Real-Time Approvals SSE Stream & Live Hold Metadata:**
+  - `GET /api/v1/approvals/stream` (authenticated human session; `text/event-stream`):
+    - Emits `event: pending_changed` with JSON `{ "pending_count": number, "approval_id"?: string, "action": "created" | "decided" | "expired" }` whenever an `ApprovalRequest` relevant to the User (owned Vault or Shared Vault where User is `owner`/`editor`) is created or resolved, plus periodic `: keepalive` comments.
+  - `ApprovalRequestDto` adds optional `hold_until?: number | null` (Unix ms until the Agent's inline HTTP hold expires, so the UI can show a live *"Agent waiting"* countdown vs ticket mode).
+
+- **Passkey Registration Key-Type Picker:**
+  - `POST /api/v1/auth/passkeys/register/start` accepts optional `authenticator_type?: "any" | "security_key" | "platform"`:
+    - `"security_key"` sets WebAuthn `authenticatorAttachment: "cross-platform"` and `hints: ["security-key"]` so hardware keys (YubiKeys) bypass password-manager extension interception.
+    - `"platform"` sets `authenticatorAttachment: "platform"` and `hints: ["client-device"]`.
+
+- **Inbound Cross-User Grants & Per-User Bundles:**
+  - `GrantDto` adds:
+    - `owner_username: string` (owner of the target Vault)
+    - `direction: "outgoing" | "inbound" | "self"` (relative to the authenticated caller)
+    - `mcp_endpoint_path: string` (`/mcp/<vault>/<service>` for own Vault, `/mcp/u/<owner_username>/<vault>/<service>` for foreign Vault)
+  - `Bundle` slugs are unique per `(owner_user_id, slug)`; `/mcp/u/:username/bundles/:bundle` resolves explicitly and `/mcp/bundles/:bundle` resolves owned first, then uniquely granted foreign Bundle.
+
+- **Proxy Parity & SSH Serial Precision:**
+  - `ProxyConfigInput` adds optional `path_prefix?: string` (longest literal prefix wins when multiple Services share a host in the same Vault) and `cookie_value?: string` (separate encrypted cookie value alongside a placeholder secret).
+  - `http_upstream` Services support `auth_mode: "oauth21"` (auto-refreshing OAuth access tokens before header/placeholder injection).
+  - Proxy refusals include `X-MAST-Proxy-Error: true` and return `403` with `error.code = "service_disabled"` when a disabled Service matches.
+  - `SshSignResponse` adds `serial_str: string` alongside `serial: number` for safe JS precision above `2^53`.
+
+```ts
+type VaultMemberRole = "owner" | "editor" | "member";
+type UnmatchedHostPolicy = "deny" | "passthrough";
+type PasskeyAuthenticatorType = "any" | "security_key" | "platform";
+
+type VaultMemberDto = {
+  vault_id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: VaultMemberRole;
+  has_pq_wrapper: boolean;
+  created_at: number;
+};
+```

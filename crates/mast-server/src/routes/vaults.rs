@@ -292,6 +292,7 @@ pub async fn recovery_kit(
         .add_vault_key_wrapper(&VaultKeyWrapper {
             id: VaultKeyWrapperId::new(),
             vault_id: vault.id.clone(),
+            user_id: None,
             wrapper_kind: WrapperKind::PqRecovery,
             suite_id: CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
             kek_version: vault.kek_version,

@@ -194,6 +194,7 @@ async fn vaults_and_wrappers_round_trip() {
         s.add_vault_key_wrapper(&VaultKeyWrapper {
             id: VaultKeyWrapperId::new(),
             vault_id: v.id.clone(),
+            user_id: None,
             wrapper_kind: kind,
             suite_id: suite,
             kek_version: kek,

@@ -106,6 +106,7 @@ async fn export_kit(
         .add_vault_key_wrapper(&VaultKeyWrapper {
             id: VaultKeyWrapperId::new(),
             vault_id: vault.id.clone(),
+            user_id: None,
             wrapper_kind: WrapperKind::PqRecovery,
             suite_id: SUITE,
             kek_version: vault.kek_version,
@@ -333,6 +334,7 @@ pub async fn recovery_restore(args: RestoreArgs) -> Result<(), String> {
             VaultKeyWrapper {
                 id: VaultKeyWrapperId::new(),
                 vault_id: vault.id.clone(),
+                user_id: None,
                 wrapper_kind: WrapperKind::HostSealed,
                 suite_id: CryptoSuiteId::HostSealedXChaCha20Poly1305V1,
                 kek_version: vault.kek_version,
@@ -358,6 +360,7 @@ pub async fn recovery_restore(args: RestoreArgs) -> Result<(), String> {
             VaultKeyWrapper {
                 id: VaultKeyWrapperId::new(),
                 vault_id: vault.id.clone(),
+                user_id: None,
                 wrapper_kind: WrapperKind::MasterPassword,
                 suite_id: CryptoSuiteId::Argon2idXChaCha20Poly1305V1,
                 kek_version: vault.kek_version,

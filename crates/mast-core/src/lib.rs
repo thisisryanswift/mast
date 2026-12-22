@@ -7,7 +7,9 @@ pub mod id;
 pub mod secret;
 
 pub use canonical::canonical_json_string;
-pub use crypto_types::{CryptoSuiteId, EncryptedEnvelope, VaultLockPolicy, WrapperKind};
+pub use crypto_types::{
+    CryptoSuiteId, EncryptedEnvelope, UnmatchedHostPolicy, VaultLockPolicy, WrapperKind,
+};
 pub use domain::*;
 pub use error::{MastError, MastResult};
 pub use hashing::{

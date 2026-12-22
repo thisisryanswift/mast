@@ -87,6 +87,11 @@ pub(crate) fn vault(row: &SqliteRow) -> MastResult<Vault> {
         lock_policy: parse_enum(row, "lock_policy", VaultLockPolicy::parse)?,
         auto_lock_seconds: get(row, "auto_lock_seconds")?,
         kek_version: get(row, "kek_version")?,
+        unmatched_host_policy: parse_enum(
+            row,
+            "unmatched_host_policy",
+            UnmatchedHostPolicy::parse,
+        )?,
         created_at: get(row, "created_at")?,
         updated_at: get(row, "updated_at")?,
     })
@@ -96,12 +101,37 @@ pub(crate) fn vault_key_wrapper(row: &SqliteRow) -> MastResult<VaultKeyWrapper> 
     Ok(VaultKeyWrapper {
         id: id(row, "id")?,
         vault_id: id(row, "vault_id")?,
+        user_id: opt_id(row, "user_id")?,
         wrapper_kind: parse_enum(row, "wrapper_kind", WrapperKind::parse)?,
         suite_id: parse_enum(row, "suite_id", CryptoSuiteId::parse)?,
         kek_version: get(row, "kek_version")?,
         kdf_params_json: get(row, "kdf_params_json")?,
         wrapped_vk: get(row, "wrapped_vk")?,
         created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn vault_member(row: &SqliteRow) -> MastResult<VaultMember> {
+    Ok(VaultMember {
+        vault_id: id(row, "vault_id")?,
+        user_id: id(row, "user_id")?,
+        role: parse_enum(row, "role", VaultMemberRole::parse)?,
+        added_by_user_id: opt_id(row, "added_by_user_id")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+    })
+}
+
+pub(crate) fn user_pq_key(row: &SqliteRow) -> MastResult<UserPqKey> {
+    Ok(UserPqKey {
+        user_id: id(row, "user_id")?,
+        key_version: get(row, "key_version")?,
+        suite_id: parse_enum(row, "suite_id", CryptoSuiteId::parse)?,
+        public_key: get(row, "public_key")?,
+        kdf_params_json: get(row, "kdf_params_json")?,
+        encrypted_secret_key: get(row, "encrypted_secret_key")?,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
     })
 }
 

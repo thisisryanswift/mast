@@ -1,4 +1,4 @@
-use crate::crypto_types::{CryptoSuiteId, VaultLockPolicy, WrapperKind};
+use crate::crypto_types::{CryptoSuiteId, UnmatchedHostPolicy, VaultLockPolicy, WrapperKind};
 use crate::id::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -62,6 +62,71 @@ pub struct UserSession {
     pub created_at: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultMemberRole {
+    Owner,
+    Editor,
+    Member,
+}
+
+impl VaultMemberRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Editor => "editor",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "owner" => Some(Self::Owner),
+            "editor" => Some(Self::Editor),
+            "member" => Some(Self::Member),
+            _ => None,
+        }
+    }
+
+    pub fn can_manage_members(self) -> bool {
+        matches!(self, Self::Owner)
+    }
+
+    pub fn can_edit_services(self) -> bool {
+        matches!(self, Self::Owner | Self::Editor)
+    }
+
+    pub fn can_approve(self) -> bool {
+        matches!(self, Self::Owner | Self::Editor)
+    }
+
+    pub fn can_grant_any_agent(self) -> bool {
+        matches!(self, Self::Owner | Self::Editor)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VaultMember {
+    pub vault_id: VaultId,
+    pub user_id: UserId,
+    pub role: VaultMemberRole,
+    pub added_by_user_id: Option<UserId>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserPqKey {
+    pub user_id: UserId,
+    pub key_version: i64,
+    pub suite_id: CryptoSuiteId,
+    pub public_key: String,
+    pub kdf_params_json: String,
+    pub encrypted_secret_key: Vec<u8>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Vault {
     pub id: VaultId,
@@ -71,6 +136,8 @@ pub struct Vault {
     pub lock_policy: VaultLockPolicy,
     pub auto_lock_seconds: Option<i64>,
     pub kek_version: i64,
+    #[serde(default)]
+    pub unmatched_host_policy: UnmatchedHostPolicy,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -79,6 +146,8 @@ pub struct Vault {
 pub struct VaultKeyWrapper {
     pub id: VaultKeyWrapperId,
     pub vault_id: VaultId,
+    #[serde(default)]
+    pub user_id: Option<UserId>,
     pub wrapper_kind: WrapperKind,
     pub suite_id: CryptoSuiteId,
     pub kek_version: i64,

@@ -98,6 +98,7 @@ impl Fixture {
             lock_policy: VaultLockPolicy::RamLocked,
             auto_lock_seconds: None,
             kek_version: 1,
+            unmatched_host_policy: UnmatchedHostPolicy::Deny,
             created_at: now,
             updated_at: now,
         };

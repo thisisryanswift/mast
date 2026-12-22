@@ -62,6 +62,7 @@ pub fn vault(owner: &UserId, slug: &str) -> Vault {
         lock_policy: VaultLockPolicy::AutoUnlock,
         auto_lock_seconds: None,
         kek_version: 1,
+        unmatched_host_policy: UnmatchedHostPolicy::Deny,
         created_at: T0,
         updated_at: T0,
     }
