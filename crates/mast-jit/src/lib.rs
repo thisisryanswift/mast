@@ -4,9 +4,9 @@ pub mod coordinator;
 pub mod notify;
 
 pub use coordinator::{
-    ApprovalBroadcastEvent, DEFAULT_HOLD_WINDOW, DEFAULT_REQUEST_TTL, DecideInput, DecideOutput,
-    DecisionAction, JitConfig, JitCoordinator, JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS,
-    ONCE_LEASE_WINDOW_MS, review_path,
+    ApprovalBroadcastEvent, ApprovalStreamAction, ApprovalStreamEvent, DEFAULT_HOLD_WINDOW,
+    DEFAULT_REQUEST_TTL, DecideInput, DecideOutput, DecisionAction, JitConfig, JitCoordinator,
+    JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS, ONCE_LEASE_WINDOW_MS, review_path,
 };
 pub use notify::{
     ApprovalAlert, ChannelConfig, DeliveryResult, HttpNotificationDispatcher,

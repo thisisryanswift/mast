@@ -16,6 +16,8 @@ pub const MASTER_PASSWORD: &str = "correct horse battery staple";
 #[derive(Default)]
 pub struct RecordingDispatcher {
     pub sent: Mutex<Vec<(NotificationChannelKind, ApprovalAlert)>>,
+    /// ntfy topic of every recorded alert, identifying the receiving channel.
+    pub topics: Mutex<Vec<String>>,
 }
 
 impl RecordingDispatcher {
@@ -42,6 +44,9 @@ impl NotificationDispatcher for RecordingDispatcher {
         config: &ChannelConfig,
         alert: &ApprovalAlert,
     ) -> MastResult<DeliveryResult> {
+        if let ChannelConfig::Ntfy { topic, .. } = config {
+            self.topics.lock().unwrap().push(topic.clone());
+        }
         self.sent
             .lock()
             .unwrap()
@@ -52,6 +57,15 @@ impl NotificationDispatcher for RecordingDispatcher {
             detail: "recorded".into(),
         })
     }
+}
+
+/// Argon2id parameters cheap enough for tests.
+pub fn cheap_kdf_params() -> Argon2KdfParams {
+    let mut params = Argon2KdfParams::generate();
+    params.m = 1024;
+    params.t = 1;
+    params.p = 1;
+    params
 }
 
 pub struct Harness {
@@ -233,6 +247,110 @@ impl Harness {
         channel
     }
 
+    /// Adds an enabled ntfy channel owned by `user_id`, using `topic` to identify it.
+    pub async fn add_ntfy_for(&self, user_id: &UserId, topic: &str) {
+        let config = ChannelConfig::Ntfy {
+            base_url: "https://ntfy.example.test".into(),
+            topic: topic.into(),
+            bearer_token: None,
+            priority: None,
+            tags: vec![],
+        };
+        let id = NotificationChannelId::new();
+        let channel = NotificationChannel {
+            config_enc: encrypt_channel_config(&self.channel_key, &id, user_id, &config).unwrap(),
+            id,
+            user_id: user_id.clone(),
+            kind: config.kind(),
+            display_name: topic.into(),
+            enabled: true,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        };
+        self.store
+            .create_notification_channel(&channel)
+            .await
+            .unwrap();
+    }
+
+    /// Creates a User and adds them to the harness Vault with `role`.
+    pub async fn add_member(&self, username: &str, role: VaultMemberRole) -> User {
+        let t0 = now_ms();
+        let user = User {
+            id: UserId::new(),
+            username: username.into(),
+            display_name: username.into(),
+            email: None,
+            password_hash: None,
+            role: UserRole::Member,
+            disabled_at: None,
+            created_at: t0,
+            updated_at: t0,
+        };
+        self.store.create_user(&user).await.unwrap();
+        self.store
+            .upsert_vault_member(&VaultMember {
+                vault_id: self.vault.id.clone(),
+                user_id: user.id.clone(),
+                role,
+                added_by_user_id: Some(self.user.id.clone()),
+                created_at: t0,
+                updated_at: t0,
+            })
+            .await
+            .unwrap();
+        user
+    }
+
+    /// Gives `user` a password-sealed hybrid PQ keypair and wraps `vault_key` to it.
+    pub async fn add_user_pq_wrapper(&self, user: &User, password: &str, vault_key: &Key256) {
+        let pair = mast_crypto::UserPqKeypair::generate();
+        let params = cheap_kdf_params();
+        let sealed = mast_crypto::seal_user_pq_secret(
+            &user.id,
+            1,
+            &pair.secret_key,
+            &SecretString::new(password),
+            &params,
+        )
+        .unwrap();
+        self.store
+            .upsert_user_pq_key(&UserPqKey {
+                user_id: user.id.clone(),
+                key_version: 1,
+                suite_id: CryptoSuiteId::Argon2idXChaCha20Poly1305V1,
+                public_key: pair.public_key.clone(),
+                kdf_params_json: serde_json::to_string(&params).unwrap(),
+                encrypted_secret_key: sealed,
+                created_at: now_ms(),
+                updated_at: now_ms(),
+            })
+            .await
+            .unwrap();
+        let wrapped = mast_crypto::wrap_vault_key_for_user_pq(
+            &self.vault.id,
+            u32::try_from(self.vault.kek_version).unwrap(),
+            &user.id,
+            vault_key,
+            &pair.public_key,
+        )
+        .unwrap();
+        self.store
+            .add_vault_key_wrapper(&VaultKeyWrapper {
+                id: VaultKeyWrapperId::new(),
+                vault_id: self.vault.id.clone(),
+                user_id: Some(user.id.clone()),
+                wrapper_kind: WrapperKind::UserPqWrapped,
+                suite_id: CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
+                kek_version: self.vault.kek_version,
+                kdf_params_json: None,
+                wrapped_vk: wrapped,
+                created_at: now_ms(),
+            })
+            .await
+            .unwrap();
+    }
+
     pub async fn add_default_ntfy(&self) {
         self.add_channel(ChannelConfig::Ntfy {
             base_url: "https://ntfy.example.test".into(),
@@ -247,10 +365,7 @@ impl Harness {
     /// Stores a master-password wrapper (cheap Argon2 params) and returns the Vault Key.
     pub async fn add_master_password_wrapper(&self) -> Key256 {
         let vault_key = Key256::generate();
-        let mut params = Argon2KdfParams::generate();
-        params.m = 1024;
-        params.t = 1;
-        params.p = 1;
+        let params = cheap_kdf_params();
         let wrapped = mast_crypto::wrap_vault_key_with_password(
             &SecretString::new(MASTER_PASSWORD),
             &params,

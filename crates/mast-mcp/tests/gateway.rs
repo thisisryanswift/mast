@@ -1308,3 +1308,90 @@ async fn configured_static_auth_and_credential_free_services_broker_only_their_o
         }
     }
 }
+
+#[tokio::test]
+async fn http_upstream_oauth_services_get_singleflight_refreshed_bearer_tokens() {
+    let fixture = Fixture::new().await;
+    let now = now_ms();
+    let http_service = Service {
+        id: ServiceId::new(),
+        vault_id: fixture.vault.id.clone(),
+        slug: "rest-api".into(),
+        display_name: "REST API".into(),
+        service_kind: ServiceKind::HttpUpstream,
+        upstream_url: Some(format!("{}/api", fixture.mock.base)),
+        mcp_transport: None,
+        auth_mode: AuthMode::Oauth21,
+        config_json: "{}".into(),
+        audit_redaction_mode: AuditRedactionMode::KeysOnly,
+        discovered_tools_json: None,
+        tools_synced_at: None,
+        enabled: true,
+        created_at: now,
+        updated_at: now,
+    };
+    fixture.store.create_service(&http_service).await.unwrap();
+    let credential = fixture
+        .seed_tokens(
+            &http_service,
+            "expired-access",
+            Some("initial-refresh"),
+            now - 1_000,
+        )
+        .await;
+    let results = join_all((0..5).map(|_| {
+        fixture
+            .gateway
+            .bearer_token_for_service(&http_service, now_ms())
+    }))
+    .await;
+    for result in results {
+        let (id, token) = result.unwrap();
+        assert_eq!(id, credential);
+        assert_eq!(token.as_str(), "rotated-access");
+    }
+    assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 1);
+
+    // A fresh token is returned without contacting the authorization server.
+    let (_, token) = fixture
+        .oauth
+        .get_valid_access_token(&http_service, now_ms())
+        .await
+        .unwrap();
+    assert_eq!(token.as_str(), "rotated-access");
+    assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 1);
+
+    // A rejected token is rotated exactly once even if reported concurrently.
+    let rotated = join_all((0..3).map(|_| {
+        fixture.oauth.refresh_access_token_after_unauthorized(
+            &http_service,
+            "rotated-access",
+            now_ms(),
+        )
+    }))
+    .await;
+    assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 2);
+    for result in rotated {
+        assert_eq!(result.unwrap().1.as_str(), "rotated-access");
+    }
+
+    // Static-credential Services never expose a token through the OAuth helper.
+    let mut static_service = http_service.clone();
+    static_service.auth_mode = AuthMode::StaticBearer;
+    assert!(matches!(
+        fixture
+            .gateway
+            .bearer_token_for_service(&static_service, now_ms())
+            .await,
+        Err(MastError::Forbidden(_))
+    ));
+    // Locked Vaults fail closed.
+    fixture.keyring.lock(&fixture.vault.id);
+    assert!(matches!(
+        fixture
+            .gateway
+            .bearer_token_for_service(&http_service, now_ms())
+            .await,
+        Err(MastError::VaultLocked(_))
+    ));
+}

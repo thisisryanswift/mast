@@ -148,7 +148,24 @@ async fn bundle_lists_filtered_tools_and_dispatches_with_per_service_credentials
     }
     let denied = json_body(fixture.send(call("dns__write")).await.unwrap()).await;
     assert_refusal(&denied, "policy_denied");
-    assert_eq!(fixture.upstream_calls.lock().await.len(), 2);
+    // Each Service gets one MAST-owned upstream session before its first call.
+    assert_eq!(
+        fixture
+            .upstream_calls
+            .lock()
+            .await
+            .iter()
+            .map(|(service, request)| (service.as_str(), request["method"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            ("dns", "initialize"),
+            ("dns", "notifications/initialized"),
+            ("dns", "tools/call"),
+            ("billing", "initialize"),
+            ("billing", "notifications/initialized"),
+            ("billing", "tools/call"),
+        ]
+    );
 }
 
 #[tokio::test]

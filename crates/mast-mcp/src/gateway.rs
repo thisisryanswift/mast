@@ -19,6 +19,7 @@ use reqwest::{Client, Response};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::jit_hook::{JitApprovalHook, JitCallContext, JitResolution};
 use crate::oauth::{OAuthManager, UpstreamAuthHeader, service_endpoint, upstream};
@@ -117,7 +118,15 @@ impl<'a> Rpc<'a> {
             return Err(invalid());
         }
         match method {
-            "initialize" | "tools/list" | "tools/call" if id.is_some() => {}
+            "initialize"
+            | "tools/list"
+            | "tools/call"
+            | "resources/list"
+            | "resources/templates/list"
+            | "resources/read"
+            | "prompts/list"
+            | "prompts/get"
+                if id.is_some() => {}
             "notifications/initialized" if id.is_none() => {}
             "ping" => {}
             _ => return Err(MastError::Forbidden("Unsupported MCP method".into())),
@@ -142,6 +151,7 @@ impl<'a> Rpc<'a> {
 }
 
 struct ToolAudit {
+    event: &'static str,
     args: Value,
     matched_rule: Option<PolicyRuleId>,
     lease: Option<LeaseId>,
@@ -159,9 +169,65 @@ impl ToolAudit {
     }
 }
 
+/// Catalog methods forwarded unfiltered. Upstreams that do not implement them
+/// answer with a clean empty catalog instead of an error.
+#[derive(Clone, Copy)]
+enum CatalogKind {
+    Resources,
+    ResourceTemplates,
+    Prompts,
+}
+
+impl CatalogKind {
+    fn from_method(method: &str) -> Option<Self> {
+        match method {
+            "resources/list" => Some(Self::Resources),
+            "resources/templates/list" => Some(Self::ResourceTemplates),
+            "prompts/list" => Some(Self::Prompts),
+            _ => None,
+        }
+    }
+
+    fn result_key(self) -> &'static str {
+        match self {
+            Self::Resources => "resources",
+            Self::ResourceTemplates => "resourceTemplates",
+            Self::Prompts => "prompts",
+        }
+    }
+
+    fn outcome(self, credential: Option<CredentialId>, unsupported: bool) -> AuditOutcome<'static> {
+        let (event, reason) = match (self, unsupported) {
+            (Self::Prompts, false) => ("mcp.prompts_list", "Prompt catalog forwarded"),
+            (Self::Prompts, true) => ("mcp.prompts_list", "Upstream has no prompts"),
+            (_, false) => ("mcp.resources_list", "Resource catalog forwarded"),
+            (_, true) => ("mcp.resources_list", "Upstream has no resources"),
+        };
+        AuditOutcome {
+            event,
+            capability: None,
+            decision: AuditDecision::Allow,
+            reason,
+            credential,
+            metadata: json!({"method": self.method()}),
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Resources => "resources/list",
+            Self::ResourceTemplates => "resources/templates/list",
+            Self::Prompts => "prompts/list",
+        }
+    }
+}
+
+const METHOD_NOT_FOUND: i64 = -32601;
+
 enum Inspection {
     Forward,
     List(Vec<PolicyRule>),
+    Catalog(CatalogKind),
     Tool {
         capability: String,
         audit: ToolAudit,
@@ -187,7 +253,7 @@ impl AuditOutcome<'_> {
         reason: &'static str,
     ) -> AuditOutcome<'a> {
         AuditOutcome {
-            event: "mcp.tool_call",
+            event: audit.event,
             capability: Some(capability),
             decision,
             reason,
@@ -216,6 +282,7 @@ pub struct McpGateway<S: Store + ?Sized> {
     http_client: Client,
     sessions: RwLock<HashMap<SessionKey, HttpSession>>,
     legacy_sessions: Mutex<HashMap<SessionKey, Weak<LegacySession>>>,
+    pooled_sessions: Mutex<HashMap<PooledKey, PooledSession>>,
 }
 
 impl<S: Store + ?Sized + 'static> McpGateway<S> {
@@ -233,6 +300,58 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             jit,
             sessions: RwLock::default(),
             legacy_sessions: Mutex::default(),
+            pooled_sessions: Mutex::default(),
+        }
+    }
+
+    /// Returns a current OAuth 2.1 access token for an `mcp_remote` or
+    /// `http_upstream` Service, refreshing it (singleflight) when it is expiring.
+    pub async fn bearer_token_for_service(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<(CredentialId, Zeroizing<String>)> {
+        self.oauth.get_valid_access_token(service, now_ms).await
+    }
+
+    /// Forwards one Bundle-dispatched JSON-RPC POST to a Service through a
+    /// MAST-owned upstream session. Stateful Streamable HTTP upstreams receive
+    /// `initialize` + `notifications/initialized` before the first call, and a
+    /// stale upstream session is re-initialized once.
+    pub(crate) async fn handle_pooled_post(
+        &self,
+        mut req: McpHttpRequest,
+    ) -> MastResult<McpHttpResponse> {
+        if req.method != Method::POST {
+            return Err(MastError::Validation("Unsupported MCP HTTP method".into()));
+        }
+        let access = self.authorize(&req).await?;
+        let endpoint = service_endpoint(&access.service)?;
+        // Downstream session and protocol headers describe the Bundle session, not this upstream.
+        req.headers.remove(SESSION_HEADER);
+        req.headers.remove(PROTOCOL_HEADER);
+        let value = parse_request(&req.body)?;
+        req.body = value.to_string().into();
+        let rpc = Rpc::parse(&value)?;
+        if matches!(rpc.method, "initialize" | "notifications/initialized") {
+            return Err(MastError::Validation(
+                "Bundle upstream sessions are managed by MAST".into(),
+            ));
+        }
+        let transport = Transport {
+            endpoint,
+            upstream_id: None,
+            pooled: true,
+        };
+        match self
+            .forward_post(&req, &access, &rpc, &transport, false)
+            .await?
+        {
+            PostResult::Local(response) => Ok(response),
+            PostResult::Upstream(response) => {
+                let headers = response_headers(&response);
+                Ok(proxy_response(response, headers))
+            }
         }
     }
 
@@ -252,6 +371,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             let transport = Transport {
                 endpoint,
                 upstream_id,
+                pooled: false,
             };
             let auth = self
                 .oauth
@@ -288,6 +408,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let transport = Transport {
             endpoint,
             upstream_id,
+            pooled: false,
         };
         let result = self
             .forward_post(&req, &access, &rpc, &transport, false)
@@ -333,6 +454,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let transport = Transport {
             endpoint: endpoint.clone(),
             upstream_id: None,
+            pooled: false,
         };
         let auth = self
             .oauth
@@ -458,6 +580,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let transport = Transport {
             endpoint,
             upstream_id: None,
+            pooled: false,
         };
         match self
             .forward_post(&req, &access, &rpc, &transport, true)
@@ -497,40 +620,28 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let mut transport = Transport {
             endpoint: service_endpoint(service)?,
             upstream_id: None,
+            pooled: false,
         };
         let mut req = internal_request(service, Method::POST, now);
         let auth = self
             .oauth
             .get_valid_upstream_auth_header(service, now)
             .await?;
-        req.body = initialize_request().to_string().into();
-        let response = self.send(&req, service, &transport, &auth).await?;
-        if !response.status().is_success() {
-            if matches!(
-                response.status(),
-                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_FOUND
-            ) && matches!(service.mcp_transport, None | Some(McpTransport::Auto))
+        match self.handshake(service, &transport, &auth, now).await? {
+            Handshake::Ready {
+                upstream_id,
+                protocol,
+            } => {
+                transport.upstream_id = upstream_id;
+                req.headers.insert(PROTOCOL_HEADER, protocol);
+            }
+            Handshake::Refused(StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_FOUND)
+                if matches!(service.mcp_transport, None | Some(McpTransport::Auto)) =>
             {
                 return self.sync_legacy(service, now).await;
             }
-            return Err(upstream("Upstream MCP initialization failed"));
+            Handshake::Refused(_) => return Err(upstream("Upstream MCP initialization failed")),
         }
-        transport.upstream_id = response_session(&response)?;
-        let initialized = sse::matching_result(response, &json!(1)).await?;
-        let protocol = initialized["result"]["protocolVersion"]
-            .as_str()
-            .ok_or_else(|| upstream("Upstream MCP initialization failed"))?;
-        req.headers.insert(
-            PROTOCOL_HEADER,
-            HeaderValue::from_str(protocol)
-                .map_err(|_| upstream("Invalid upstream MCP protocol version"))?,
-        );
-        req.body = initialized_notification().to_string().into();
-        let response = self.send(&req, service, &transport, &auth).await?;
-        if !response.status().is_success() {
-            return Err(upstream("Upstream MCP initialized notification failed"));
-        }
-        drop(response);
         let mut catalog = Catalog::default();
         loop {
             req.body = catalog.request().to_string().into();
@@ -549,10 +660,174 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         }
     }
 
+    /// Runs `initialize` + `notifications/initialized` against a Streamable HTTP upstream.
+    async fn handshake(
+        &self,
+        service: &Service,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+        now: i64,
+    ) -> MastResult<Handshake> {
+        let mut req = internal_request(service, Method::POST, now);
+        req.body = initialize_request().to_string().into();
+        let response = self.send(&req, service, transport, auth).await?;
+        if !response.status().is_success() {
+            return Ok(Handshake::Refused(response.status()));
+        }
+        let upstream_id = response_session(&response)?;
+        let initialized =
+            tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, &json!(1)))
+                .await
+                .map_err(|_| sse::stream_error())??;
+        let protocol = initialized["result"]["protocolVersion"]
+            .as_str()
+            .ok_or_else(|| upstream("Upstream MCP initialization failed"))?;
+        let protocol = HeaderValue::from_str(protocol)
+            .map_err(|_| upstream("Invalid upstream MCP protocol version"))?;
+        req.headers.insert(PROTOCOL_HEADER, protocol.clone());
+        req.body = initialized_notification().to_string().into();
+        let session_transport = Transport {
+            endpoint: transport.endpoint.clone(),
+            upstream_id: upstream_id.clone(),
+            pooled: false,
+        };
+        let response = self.send(&req, service, &session_transport, auth).await?;
+        if !response.status().is_success() {
+            return Err(upstream("Upstream MCP initialized notification failed"));
+        }
+        Ok(Handshake::Ready {
+            upstream_id,
+            protocol,
+        })
+    }
+
+    /// Sends a POST either directly or through the pooled upstream session.
+    async fn send_post(
+        &self,
+        req: &McpHttpRequest,
+        access: &CallAccess,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+    ) -> MastResult<Response> {
+        if !transport.pooled {
+            return self.send(req, &access.service, transport, auth).await;
+        }
+        let key = (access.agent.id.clone(), access.service.id.clone());
+        let cached = {
+            let mut sessions = self.pooled_sessions.lock().await;
+            sessions.retain(|_, session| session.last_used.elapsed() < SESSION_TTL);
+            sessions
+                .get_mut(&key)
+                .filter(|session| {
+                    session.endpoint == transport.endpoint && session.grant_id == access.grant.id
+                })
+                .map(|session| {
+                    session.last_used = Instant::now();
+                    session.clone()
+                })
+        };
+        let (session, reused) = match cached {
+            Some(session) => (session, true),
+            None => (
+                self.open_pooled(req, access, transport, auth, &key).await?,
+                false,
+            ),
+        };
+        let response = self
+            .send_in_session(req, access, transport, auth, &session)
+            .await?;
+        if !reused
+            || !matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST
+            )
+        {
+            return Ok(response);
+        }
+        // The upstream forgot or rejected the session: re-initialize and retry once.
+        drop(response);
+        {
+            let mut sessions = self.pooled_sessions.lock().await;
+            if sessions
+                .get(&key)
+                .is_some_and(|current| current.upstream_id == session.upstream_id)
+            {
+                sessions.remove(&key);
+            }
+        }
+        let session = self.open_pooled(req, access, transport, auth, &key).await?;
+        self.send_in_session(req, access, transport, auth, &session)
+            .await
+    }
+
+    async fn open_pooled(
+        &self,
+        req: &McpHttpRequest,
+        access: &CallAccess,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+        key: &PooledKey,
+    ) -> MastResult<PooledSession> {
+        let direct = Transport {
+            endpoint: transport.endpoint.clone(),
+            upstream_id: None,
+            pooled: false,
+        };
+        let Handshake::Ready {
+            upstream_id,
+            protocol,
+        } = self
+            .handshake(&access.service, &direct, auth, req.now_ms)
+            .await?
+        else {
+            return Err(upstream("Upstream MCP initialization failed"));
+        };
+        let session = PooledSession {
+            upstream_id,
+            protocol,
+            endpoint: transport.endpoint.clone(),
+            grant_id: access.grant.id.clone(),
+            last_used: Instant::now(),
+        };
+        self.pooled_sessions
+            .lock()
+            .await
+            .insert(key.clone(), session.clone());
+        Ok(session)
+    }
+
+    async fn send_in_session(
+        &self,
+        req: &McpHttpRequest,
+        access: &CallAccess,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+        session: &PooledSession,
+    ) -> MastResult<Response> {
+        let mut headers = req.headers.clone();
+        headers.insert(PROTOCOL_HEADER, session.protocol.clone());
+        let session_req = McpHttpRequest {
+            method: Method::POST,
+            service_id: req.service_id.clone(),
+            endpoint_path: req.endpoint_path.clone(),
+            headers,
+            body: req.body.clone(),
+            now_ms: req.now_ms,
+        };
+        let session_transport = Transport {
+            endpoint: transport.endpoint.clone(),
+            upstream_id: session.upstream_id.clone(),
+            pooled: false,
+        };
+        self.send(&session_req, &access.service, &session_transport, auth)
+            .await
+    }
+
     async fn sync_legacy(&self, service: &Service, now: i64) -> MastResult<Vec<DiscoveredTool>> {
         let mut transport = Transport {
             endpoint: service_endpoint(service)?,
             upstream_id: None,
+            pooled: false,
         };
         let mut req = internal_request(service, Method::GET, now);
         let auth = self
@@ -715,11 +990,16 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         rpc: &Rpc<'_>,
     ) -> MastResult<Inspection> {
         match rpc.method {
-            "tools/call" => self.inspect_tool(req, access, rpc).await,
+            "tools/call" | "resources/read" | "prompts/get" => {
+                self.inspect_tool(req, access, rpc).await
+            }
             "tools/list" => Ok(Inspection::List(
                 self.store.list_policy_rules(&access.grant.id).await?,
             )),
-            _ => Ok(Inspection::Forward),
+            method => {
+                Ok(CatalogKind::from_method(method)
+                    .map_or(Inspection::Forward, Inspection::Catalog))
+            }
         }
     }
 
@@ -729,23 +1009,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         access: &CallAccess,
         rpc: &Rpc<'_>,
     ) -> MastResult<Inspection> {
-        let params = rpc
-            .value
-            .get("params")
-            .and_then(Value::as_object)
-            .ok_or_else(|| MastError::Validation("MCP tools/call params are required".into()))?;
-        let capability = params
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| MastError::Validation("MCP tool name is required".into()))?;
-        let empty = json!({});
-        let args = params.get("arguments").unwrap_or(&empty);
-        if !args.is_object() {
-            return Err(MastError::Validation(
-                "MCP tool arguments must be an object".into(),
-            ));
-        }
+        let (event, capability, args) = capability_call(rpc)?;
+        let (capability, args) = (capability.as_str(), &args);
         let call_hash = compute_call_hash(
             access.agent.id.as_str(),
             access.service.id.as_str(),
@@ -754,6 +1019,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         );
         let rules = self.store.list_policy_rules(&access.grant.id).await?;
         let mut audit = ToolAudit {
+            event,
             args: scrub_arguments(args, access.service.audit_redaction_mode),
             matched_rule: None,
             approval: None,
@@ -1052,8 +1318,13 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 // Record the authorization before any upstream side effect.
                 self.audit(access, req.now_ms, outcome).await?;
                 return Ok(PostResult::Upstream(
-                    self.send(req, &access.service, transport, &auth).await?,
+                    self.send_post(req, access, transport, &auth).await?,
                 ));
+            }
+            Inspection::Catalog(kind) => {
+                return self
+                    .forward_catalog(req, access, rpc, transport, legacy, kind)
+                    .await;
             }
             Inspection::List(rules) => Some(rules),
             Inspection::Forward => None,
@@ -1062,7 +1333,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .oauth
             .get_valid_upstream_auth_header(&access.service, req.now_ms)
             .await?;
-        let response = self.send(req, &access.service, transport, &auth).await?;
+        let response = self.send_post(req, access, transport, &auth).await?;
         let Some(rules) = rules.filter(|_| response.status().is_success()) else {
             return Ok(PostResult::Upstream(response));
         };
@@ -1082,6 +1353,50 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         }
         self.audit(access, req.now_ms, AuditOutcome::list(auth.credential_id))
             .await?;
+        Ok(PostResult::Local(McpHttpResponse::json(&value)))
+    }
+
+    /// Forwards `resources/list`, `resources/templates/list` or `prompts/list`.
+    /// An upstream JSON-RPC method-not-found becomes a clean empty catalog so
+    /// clients that probe every capability on connect keep working.
+    async fn forward_catalog(
+        &self,
+        req: &McpHttpRequest,
+        access: &CallAccess,
+        rpc: &Rpc<'_>,
+        transport: &Transport,
+        legacy: bool,
+        kind: CatalogKind,
+    ) -> MastResult<PostResult> {
+        let auth = self
+            .oauth
+            .get_valid_upstream_auth_header(&access.service, req.now_ms)
+            .await?;
+        let response = self.send_post(req, access, transport, &auth).await?;
+        if !response.status().is_success() {
+            return Ok(PostResult::Upstream(response));
+        }
+        if legacy && response.status() == StatusCode::ACCEPTED {
+            self.audit(access, req.now_ms, kind.outcome(auth.credential_id, false))
+                .await?;
+            return Ok(PostResult::Upstream(response));
+        }
+        let id = rpc.id.expect("catalog methods have a request ID");
+        let mut value = tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, id))
+            .await
+            .map_err(|_| sse::stream_error())??;
+        let unsupported = value["error"]["code"].as_i64() == Some(METHOD_NOT_FOUND);
+        if unsupported {
+            value = json!({"jsonrpc": "2.0", "id": id, "result": {kind.result_key(): []}});
+        } else if value.get("result").is_none() == value.get("error").is_none() {
+            return Err(upstream("Invalid upstream catalog response"));
+        }
+        self.audit(
+            access,
+            req.now_ms,
+            kind.outcome(auth.credential_id, unsupported),
+        )
+        .await?;
         Ok(PostResult::Local(McpHttpResponse::json(&value)))
     }
 
@@ -1248,6 +1563,29 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
 struct Transport {
     endpoint: Url,
     upstream_id: Option<HeaderValue>,
+    /// Use the gateway-owned upstream session for this Agent and Service,
+    /// initializing it lazily (Bundle dispatch has no downstream session).
+    pooled: bool,
+}
+
+type PooledKey = (AgentId, ServiceId);
+
+/// Upstream MCP session MAST initialized on an Agent's behalf.
+#[derive(Clone)]
+struct PooledSession {
+    upstream_id: Option<HeaderValue>,
+    protocol: HeaderValue,
+    endpoint: Url,
+    grant_id: GrantId,
+    last_used: Instant,
+}
+
+enum Handshake {
+    Ready {
+        upstream_id: Option<HeaderValue>,
+        protocol: HeaderValue,
+    },
+    Refused(StatusCode),
 }
 
 enum PostResult {
@@ -1258,6 +1596,62 @@ enum PostResult {
 pub(crate) fn parse_request(body: &[u8]) -> MastResult<Value> {
     serde_json::from_slice(body)
         .map_err(|_| MastError::Validation("Invalid MCP JSON-RPC request body".into()))
+}
+
+/// Maps a policy-gated MCP request to its audit event, Policy Rule capability and
+/// the arguments evaluated against Policy Rule constraints.
+///
+/// Resources and prompts use namespaced capabilities (`resource:<uri>`,
+/// `prompt:<name>`) so they never collide with tool names.
+fn capability_call(rpc: &Rpc<'_>) -> MastResult<(&'static str, String, Value)> {
+    let params = rpc
+        .value
+        .get("params")
+        .and_then(Value::as_object)
+        .ok_or_else(|| MastError::Validation(format!("MCP {} params are required", rpc.method)))?;
+    let required = |field: &str, what: &str| {
+        params
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| MastError::Validation(format!("MCP {what} is required")))
+    };
+    let arguments = |what: &str| {
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if args.is_object() {
+            Ok(args)
+        } else {
+            Err(MastError::Validation(format!(
+                "MCP {what} arguments must be an object"
+            )))
+        }
+    };
+    match rpc.method {
+        "tools/call" => Ok((
+            "mcp.tool_call",
+            required("name", "tool name")?.to_owned(),
+            arguments("tool")?,
+        )),
+        "prompts/get" => Ok((
+            "mcp.prompts_get",
+            format!("prompt:{}", required("name", "prompt name")?),
+            arguments("prompt")?,
+        )),
+        "resources/read" => {
+            let uri = required("uri", "resource URI")?;
+            Ok((
+                "mcp.resources_read",
+                format!("resource:{uri}"),
+                json!({ "uri": uri }),
+            ))
+        }
+        _ => Err(MastError::Internal(
+            "Unexpected MCP capability method".into(),
+        )),
+    }
 }
 
 fn active(grant: &Grant, now: i64) -> bool {
