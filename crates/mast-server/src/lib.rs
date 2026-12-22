@@ -74,6 +74,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/vaults/{id}/unlock", post(vaults::unlock))
         .route("/vaults/{id}/recovery-kit", post(vaults::recovery_kit))
         .route(
+            "/vaults/{id}/members",
+            get(vaults::list_members).post(vaults::add_member),
+        )
+        .route(
+            "/vaults/{id}/members/{user_id}",
+            patch(vaults::patch_member).delete(vaults::remove_member),
+        )
+        .route("/vaults/{id}/rotate-key", post(vaults::rotate_key))
+        .route(
             "/vaults/{id}/services",
             get(services::list).post(services::create),
         )
@@ -104,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/grants/{id}", patch(grants::patch).delete(grants::delete))
         .route("/grants/{id}/rules", put(grants::put_rules))
         .route("/approvals", get(approvals::list))
+        .route("/approvals/stream", get(approvals::stream))
         .route("/approvals/{id}", get(approvals::get))
         .route("/approvals/{id}/decide", post(approvals::decide))
         .route(

@@ -6,7 +6,7 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use mast_broker::{GenericSecretBroker, HttpBroker, MitmCa, SshCaBroker};
+use mast_broker::{GenericSecretBroker, HttpBroker, HttpOAuthTokenProvider, MitmCa, SshCaBroker};
 use mast_core::*;
 use mast_crypto::{Key256, VaultKeyRing};
 use mast_jit::{
@@ -243,6 +243,22 @@ impl JitApprovalHook for JitCoordinatorHook {
     }
 }
 
+/// Lets the HTTP broker inject auto-refreshed upstream OAuth 2.1 access tokens for
+/// `http_upstream` Services with `auth_mode: "oauth21"`, reusing the MCP gateway's
+/// token store and refresh logic.
+pub struct GatewayOAuthProvider(pub Arc<McpGateway<SqliteStore>>);
+
+#[async_trait::async_trait]
+impl HttpOAuthTokenProvider for GatewayOAuthProvider {
+    async fn bearer_token_for_service(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<(CredentialId, zeroize::Zeroizing<String>)> {
+        self.0.bearer_token_for_service(service, now_ms).await
+    }
+}
+
 /// Sliding-window in-memory rate limiter for password auth & step-up attempts.
 pub struct AuthRateLimiter {
     window_ms: i64,
@@ -357,7 +373,10 @@ impl AppState {
             oauth.clone(),
             Arc::new(JitCoordinatorHook::new(jit.clone())),
         ));
-        let http_broker = Arc::new(HttpBroker::new(store.clone(), keyring.clone()));
+        let http_broker = Arc::new(
+            HttpBroker::new(store.clone(), keyring.clone())
+                .with_oauth_provider(Arc::new(GatewayOAuthProvider(gateway.clone()))),
+        );
         let ssh_broker = Arc::new(SshCaBroker::new(store.clone(), keyring.clone()));
         let secret_broker = Arc::new(GenericSecretBroker::new(store.clone(), keyring.clone()));
         let bundle_gateway = Arc::new(BundleGateway::new(gateway.clone(), store.clone()));

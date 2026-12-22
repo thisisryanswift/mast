@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
 use mast_crypto::verify_password;
-use mast_store::{AuditRepo, UserRepo};
+use mast_store::{AuditRepo, UserPqKeyRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -19,6 +19,37 @@ use crate::dto::{passkey_dto, user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::vault_keys::{self, AdminBootstrap};
+
+/// Ensures the User has a hybrid PQ keypair (ADR-0006), generating and sealing one
+/// with Argon2id on a blocking thread under the KDF semaphore if missing.
+pub async fn ensure_user_pq_key_blocking(
+    state: &AppState,
+    user_id: &UserId,
+    account_password: &SecretString,
+) -> ApiResult<bool> {
+    if state.store.get_user_pq_key(user_id).await?.is_some() {
+        return Ok(false);
+    }
+    let key = {
+        let _permit = state
+            .kdf_semaphore
+            .acquire()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let (user_id, password) = (user_id.clone(), account_password.clone());
+        tokio::task::spawn_blocking(move || {
+            vault_keys::new_user_pq_key(&user_id, &password, now_ms())
+        })
+        .await
+        .map_err(|_| ApiError::internal())??
+    };
+    // A concurrent login may have created one meanwhile; never replace it.
+    if state.store.get_user_pq_key(user_id).await?.is_some() {
+        return Ok(false);
+    }
+    state.store.upsert_user_pq_key(&key).await?;
+    Ok(true)
+}
 
 pub async fn health() -> Json<Value> {
     Json(json!({
@@ -68,8 +99,9 @@ pub async fn setup(
         },
     )
     .await?;
+    ensure_user_pq_key_blocking(&state, &user.id, &password).await?;
     let (_, cookie) = create_session(&state, &user).await?;
-    let vault = vault_dto(&state, &vault).await?;
+    let vault = vault_dto(&state, &vault, &user.id).await?;
     Ok((
         StatusCode::CREATED,
         set_cookie_headers(cookie),
@@ -104,20 +136,36 @@ pub async fn login(
         .acquire()
         .await
         .map_err(|_| ApiError::internal())?;
+    let candidate = password.clone();
     let verified = tokio::task::spawn_blocking(move || match stored_hash.as_deref() {
-        Some(hash) => verify_password(&password, hash).unwrap_or(false),
+        Some(hash) => verify_password(&candidate, hash).unwrap_or(false),
         None => {
             // Equalize timing for unknown users.
-            let _ = mast_crypto::hash_password(&password);
+            let _ = mast_crypto::hash_password(&candidate);
             false
         }
     })
     .await
     .map_err(|_| ApiError::internal())?;
+    drop(_permit);
     let Some(user) = user.filter(|_| verified) else {
         audit_login_failure(&state, &username).await?;
         return Err(ApiError::unauthorized("Invalid username or password"));
     };
+    // Lazy backfill for Users created before per-User PQ keypairs existed.
+    if ensure_user_pq_key_blocking(&state, &user.id, &password).await? {
+        vault_keys::audit_user(
+            &*state.store,
+            &user.id,
+            "auth.pq_key_created",
+            AuditDecision::Info,
+            "hybrid ML-KEM-768 + X25519 user keypair created",
+            None,
+            None,
+            json!({ "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str() }),
+        )
+        .await?;
+    }
     let (session, cookie) = create_session(&state, &user).await?;
     vault_keys::audit_user(
         &*state.store,

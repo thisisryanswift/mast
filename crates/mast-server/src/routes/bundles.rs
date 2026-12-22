@@ -12,7 +12,7 @@ use mast_store::{BundleRepo, ServiceRepo, VaultRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiJson, owned_service};
+use super::{ApiJson, member_service};
 use crate::auth::{AuthUser, require_step_up};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -98,7 +98,7 @@ async fn build_services(
                 "tool_prefix must be unique within a Bundle",
             ));
         }
-        let (_, service) = owned_service(state, auth, input.service_id.trim()).await?;
+        let (_, service) = member_service(state, auth, input.service_id.trim()).await?;
         if service.service_kind != ServiceKind::McpRemote {
             return Err(ApiError::validation(
                 "Bundles can only include mcp_remote Services",

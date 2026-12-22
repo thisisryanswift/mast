@@ -1,7 +1,7 @@
 //! JSON DTOs from `docs/api-contract.md`. Never carry secret material.
 
 use mast_core::*;
-use mast_store::{AgentRepo, ServiceRepo, Store, VaultRepo};
+use mast_store::{AgentRepo, ServiceRepo, Store, VaultMemberRepo, VaultRepo};
 use serde_json::{Value, json};
 
 use crate::error::ApiResult;
@@ -28,8 +28,14 @@ pub fn passkey_dto(passkey: &UserPasskey) -> Value {
     })
 }
 
-pub async fn vault_dto(state: &AppState, vault: &Vault) -> ApiResult<Value> {
+/// `VaultDto` relative to `viewer` (`my_role` is the viewer's Vault Membership role).
+pub async fn vault_dto(state: &AppState, vault: &Vault, viewer: &UserId) -> ApiResult<Value> {
     let service_count = state.store.count_services_for_vault(&vault.id).await?;
+    let members = state.store.list_vault_members(&vault.id).await?;
+    let my_role = members
+        .iter()
+        .find(|m| &m.user_id == viewer)
+        .map(|m| m.role.as_str());
     Ok(json!({
         "id": vault.id,
         "owner_user_id": vault.owner_user_id,
@@ -40,7 +46,34 @@ pub async fn vault_dto(state: &AppState, vault: &Vault) -> ApiResult<Value> {
         "unlocked": state.is_vault_unlocked(vault),
         "service_count": service_count,
         "kek_version": vault.kek_version,
+        "unmatched_host_policy": vault.unmatched_host_policy.as_str(),
+        "my_role": my_role,
+        "member_count": members.len(),
         "created_at": vault.created_at,
+    }))
+}
+
+/// `VaultMemberDto` (`docs/api-contract.md` §11).
+pub async fn vault_member_dto<S: Store + ?Sized>(
+    store: &S,
+    member: &VaultMember,
+    wrappers: &[VaultKeyWrapper],
+    kek_version: i64,
+) -> ApiResult<Value> {
+    let user = store.get_user_by_id(&member.user_id).await?;
+    let has_pq_wrapper = wrappers.iter().any(|w| {
+        w.wrapper_kind == WrapperKind::UserPqWrapped
+            && w.kek_version == kek_version
+            && w.user_id.as_ref() == Some(&member.user_id)
+    });
+    Ok(json!({
+        "vault_id": member.vault_id,
+        "user_id": member.user_id,
+        "username": user.as_ref().map(|u| u.username.clone()).unwrap_or_default(),
+        "display_name": user.as_ref().map(|u| u.display_name.clone()).unwrap_or_default(),
+        "role": member.role.as_str(),
+        "has_pq_wrapper": has_pq_wrapper,
+        "created_at": member.created_at,
     }))
 }
 
@@ -143,13 +176,55 @@ pub fn rule_dto(rule: &PolicyRule) -> Value {
     })
 }
 
-pub async fn grant_dto<S: Store + ?Sized>(store: &S, grant: &Grant) -> ApiResult<Value> {
+/// `GrantDto` relative to `viewer`: `direction` is `self` when the viewer owns the
+/// Agent and is a member of the Service's Vault, `inbound` when the viewer owns the
+/// Agent but holds no membership on the Vault, and `outgoing` otherwise.
+pub async fn grant_dto<S: Store + ?Sized>(
+    store: &S,
+    grant: &Grant,
+    viewer: &UserId,
+) -> ApiResult<Value> {
     let rules = store.list_policy_rules(&grant.id).await?;
     let agent = store.get_agent_by_id(&grant.agent_id).await?;
     let service = store.get_service_by_id(&grant.service_id).await?;
     let vault = match &service {
         Some(service) => store.get_vault_by_id(&service.vault_id).await?,
         None => None,
+    };
+    let owner_username = match &vault {
+        Some(vault) => store
+            .get_user_by_id(&vault.owner_user_id)
+            .await?
+            .map(|u| u.username)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let viewer_is_member = match &vault {
+        Some(vault) => store.get_vault_member(&vault.id, viewer).await?.is_some(),
+        None => false,
+    };
+    let viewer_owns_agent = agent.as_ref().is_some_and(|a| &a.owner_user_id == viewer);
+    let direction = match (viewer_owns_agent, viewer_is_member) {
+        (true, true) => "self",
+        (true, false) => "inbound",
+        _ => "outgoing",
+    };
+    let mcp_endpoint_path = match (&vault, &service, &agent) {
+        (Some(vault), Some(service), Some(agent)) => {
+            let base = match service.service_kind {
+                ServiceKind::McpRemote => "/mcp",
+                ServiceKind::HttpUpstream => "/proxy",
+                _ => "",
+            };
+            if base.is_empty() {
+                String::new()
+            } else if vault.owner_user_id != agent.owner_user_id {
+                format!("{base}/u/{owner_username}/{}/{}", vault.slug, service.slug)
+            } else {
+                format!("{base}/{}/{}", vault.slug, service.slug)
+            }
+        }
+        _ => String::new(),
     };
     Ok(json!({
         "id": grant.id,
@@ -158,6 +233,9 @@ pub async fn grant_dto<S: Store + ?Sized>(store: &S, grant: &Grant) -> ApiResult
         "service_id": grant.service_id,
         "service_slug": service.map(|s| s.slug).unwrap_or_default(),
         "vault_slug": vault.map(|v| v.slug).unwrap_or_default(),
+        "owner_username": owner_username,
+        "direction": direction,
+        "mcp_endpoint_path": mcp_endpoint_path,
         "unknown_tool_action": grant.unknown_tool_action.as_str(),
         "max_pending_approvals": grant.max_pending_approvals,
         "deny_cooldown_seconds": grant.deny_cooldown_seconds,
@@ -198,6 +276,7 @@ pub async fn approval_dto(state: &AppState, approval: &ApprovalRequest) -> ApiRe
         "status": status.as_str(),
         "decision_scope": approval.decision_scope.map(|s| s.as_str()),
         "expires_at": approval.expires_at,
+        "hold_until": state.jit.hold_until_ms(&approval.id),
         "created_at": approval.created_at,
         "decided_at": approval.decided_at,
     }))

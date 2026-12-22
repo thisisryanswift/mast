@@ -490,10 +490,20 @@ type BundleDto = {
   - `POST /api/v1/vaults/:id/rotate-key` (`owner` + step-up + unlocked Vault; generates a fresh 256-bit `VK`, increments `kek_version`, re-wraps for host key / remaining members' PQ public keys, and re-encrypts all Credentials atomically)
     Response `200 OK`: `{ "vault": VaultDto, "kek_version": number, "reencrypted_credentials": number }`
   - `POST /api/v1/vaults/:id/unlock`: any member of a `ram_locked` Vault unlocks it using **their own account password** (unwrapping their `user_pq_wrapped` wrapper via `user_pq_keys`) OR (for legacy personal vaults) the vault master password.
+    The password travels in the existing `master_password` field. The same rule applies to `vault_master_password` on `POST /api/v1/approvals/:id/decide` (Unlock & Approve).
+  - Every User receives a hybrid PQ keypair on `auth/setup`, `auth/register`, `mast init`, or (lazily) their next password `auth/login`. A `ram_locked` Vault created by a User with a PQ key gets a `user_pq_wrapped` wrapper for them, so `master_password` becomes optional on `POST /api/v1/vaults`.
+  - `POST /api/v1/vaults/:id/members` → `404` unknown/disabled user, `409 conflict` if already a member (use `PATCH`), `423 vault_locked` if a `ram_locked` Vault is locked, `422 validation_error` if the target has no PQ key yet.
+  - `rotate-key` on a `ram_locked` Vault re-wraps for every current member with a PQ key (`422` if none); legacy master-password wrappers and Recovery Kits are bound to the old `kek_version` and stop working — export a new Recovery Kit afterwards.
+  - **Role matrix (ADR-0006):** non-members always get a silent `404`; members lacking the role get `403 forbidden`.
+    - `owner`: `PATCH`/`DELETE /vaults/:id`, `recovery-kit`, `members` (write), `rotate-key`.
+    - `owner` | `editor`: create/patch/delete Services, Credentials, OAuth enrollment, tool sync, `POST /vaults/:id/lock`, Grants for **any** Agent, viewing/deciding Approval Requests.
+    - any member: `GET /vaults`, `GET /vaults/:id/members`, `GET /vaults/:id/services`, `GET /services/:id`, `POST /vaults/:id/unlock`, and Grants for **their own** Agents only.
+    - A Grant stays effective only while its granter still holds a role entitling them to it.
 
 - **Real-Time Approvals SSE Stream & Live Hold Metadata:**
   - `GET /api/v1/approvals/stream` (authenticated human session; `text/event-stream`):
-    - Emits `event: pending_changed` with JSON `{ "pending_count": number, "approval_id"?: string, "action": "created" | "decided" | "expired" }` whenever an `ApprovalRequest` relevant to the User (owned Vault or Shared Vault where User is `owner`/`editor`) is created or resolved, plus periodic `: keepalive` comments.
+    - On connect emits a snapshot `event: pending_changed` with `{ "pending_count": number, "action": "sync" }` (also re-sent after the server drops lagged events).
+    - Emits `event: pending_changed` with JSON `{ "pending_count": number, "approval_id"?: string, "action": "created" | "decided" | "expired" }` whenever an `ApprovalRequest` relevant to the User (owned Vault or Shared Vault where User is `owner`/`editor`) is created or resolved, plus `: keepalive` comments every 15 s.
   - `ApprovalRequestDto` adds optional `hold_until?: number | null` (Unix ms until the Agent's inline HTTP hold expires, so the UI can show a live *"Agent waiting"* countdown vs ticket mode).
 
 - **Passkey Registration Key-Type Picker:**
@@ -506,10 +516,12 @@ type BundleDto = {
     - `owner_username: string` (owner of the target Vault)
     - `direction: "outgoing" | "inbound" | "self"` (relative to the authenticated caller)
     - `mcp_endpoint_path: string` (`/mcp/<vault>/<service>` for own Vault, `/mcp/u/<owner_username>/<vault>/<service>` for foreign Vault)
+  - `direction` is `"self"` when the caller owns the Agent and is a member of the Vault, `"inbound"` when the caller owns the Agent without any membership on the Vault, otherwise `"outgoing"`. `mcp_endpoint_path` uses `/proxy/...` for `http_upstream` Services and is `""` for other non-MCP kinds. `GET /api/v1/grants` lists Grants on Vaults the caller owns or edits plus inbound Grants on the caller's own Agents.
   - `Bundle` slugs are unique per `(owner_user_id, slug)`; `/mcp/u/:username/bundles/:bundle` resolves explicitly and `/mcp/bundles/:bundle` resolves owned first, then uniquely granted foreign Bundle.
 
 - **Proxy Parity & SSH Serial Precision:**
-  - `ProxyConfigInput` adds optional `path_prefix?: string` (longest literal prefix wins when multiple Services share a host in the same Vault) and `cookie_value?: string` (separate encrypted cookie value alongside a placeholder secret).
+  - `ProxyConfigInput` adds optional `path_prefix?: string` (empty, or `/`-rooted with an optional trailing `*`; at most 256 characters, no `..`; longest literal prefix wins when multiple Services share a host in the same Vault). Persisted in `service.config_json`.
+  - `StaticSecretInput` adds optional `cookie_value?: string` (`http_upstream` only; a separate value injected under `proxy_config.cookie_name` alongside a header/placeholder secret). It is stored **inside the encrypted Credential**, never in `config_json`, and is never returned. Supplying it for other `service_kind`s → `422 validation_error`.
   - `http_upstream` Services support `auth_mode: "oauth21"` (auto-refreshing OAuth access tokens before header/placeholder injection).
   - Proxy refusals include `X-MAST-Proxy-Error: true` and return `403` with `error.code = "service_disabled"` when a disabled Service matches.
   - `SshSignResponse` adds `serial_str: string` alongside `serial: number` for safe JS precision above `2^53`.

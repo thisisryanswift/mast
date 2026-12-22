@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1
+# MAST — multi-stage container build (Podman / Docker).
+#
+#   podman build -t mast -f Containerfile .
+#   podman run -d -p 8443:8443 -v mast-data:/data mast
+#
+# Stage 1 builds the embedded Web UI, stage 2 compiles the single `mast` binary
+# (which embeds web/apps/ui/dist at compile time), stage 3 is a minimal runtime.
+
+# --- 1. Web UI -------------------------------------------------------------------
+FROM docker.io/library/node:22-bookworm-slim AS web
+WORKDIR /src/web
+RUN corepack enable
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+COPY web/apps/ui/package.json apps/ui/package.json
+COPY web/packages/sdk/package.json packages/sdk/package.json
+RUN pnpm install --frozen-lockfile
+# Copy sources explicitly so a host checkout's node_modules/ and dist/ never leak in.
+COPY web/packages/sdk/src packages/sdk/src
+COPY web/packages/sdk/tsconfig.json web/packages/sdk/tsconfig.build.json packages/sdk/
+COPY web/apps/ui/src apps/ui/src
+COPY web/apps/ui/public apps/ui/public
+COPY web/apps/ui/index.html web/apps/ui/tsconfig.json web/apps/ui/vite.config.ts apps/ui/
+RUN pnpm build
+
+# --- 2. Rust binary --------------------------------------------------------------
+FROM docker.io/library/rust:1-bookworm AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY --from=web /src/web/apps/ui/dist web/apps/ui/dist
+RUN cargo build --release --locked -p mast \
+    && install -m 0755 target/release/mast /usr/local/bin/mast
+
+# --- 3. Runtime ------------------------------------------------------------------
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 mast \
+    && useradd --uid 1000 --gid 1000 --home-dir /data --no-create-home --shell /usr/sbin/nologin mast \
+    && mkdir -p /data \
+    && chown mast:mast /data \
+    && chmod 0700 /data
+COPY --from=build /usr/local/bin/mast /usr/local/bin/mast
+USER mast:mast
+WORKDIR /data
+VOLUME /data
+# 8443: HTTP API + Web UI + MCP gateway. 8446: optional HTTPS CONNECT (MITM) proxy
+# (enable with `--proxy-bind 0.0.0.0:8446`).
+EXPOSE 8443 8446
+ENV RUST_LOG=info,sqlx=warn
+ENTRYPOINT ["mast"]
+CMD ["serve", "--bind", "0.0.0.0:8443", "--db", "/data/mast.db", "--host-key", "/data/mast-host.key", "--ca-dir", "/data/ca"]

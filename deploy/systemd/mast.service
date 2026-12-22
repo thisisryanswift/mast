@@ -1,0 +1,58 @@
+# MAST — native systemd service (no container).
+#
+# Install:
+#   cargo build --release -p mast   # after `pnpm --dir web build`
+#   sudo install -m 0755 target/release/mast /usr/local/bin/mast
+#   sudo cp deploy/systemd/mast.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mast
+#
+# State lives in /var/lib/mast (created by systemd via StateDirectory).
+
+[Unit]
+Description=MAST capability broker, vault, and MCP gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=mast
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/mast
+Environment=RUST_LOG=info,sqlx=warn
+# Externally visible origin; put a TLS-terminating reverse proxy in front.
+#Environment=MAST_PUBLIC_URL=https://mast.example.com
+#Environment=MAST_PROXY_BIND=127.0.0.1:8446
+#Environment=MAST_OIDC_CONFIG=/etc/mast/oidc.json
+ExecStart=/usr/local/bin/mast serve \
+    --bind 127.0.0.1:8443 \
+    --db /var/lib/mast/mast.db \
+    --host-key /var/lib/mast/mast-host.key \
+    --ca-dir /var/lib/mast/ca
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

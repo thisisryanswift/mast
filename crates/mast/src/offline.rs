@@ -175,6 +175,10 @@ pub async fn init(args: InitArgs) -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
+    // Per-User hybrid ML-KEM-768 + X25519 keypair for Shared / Team Vaults (ADR-0006).
+    vault_keys::ensure_user_pq_key(&store, &user.id, &password, mast_core::now_ms())
+        .await
+        .map_err(|e| e.to_string())?;
     let vault_key = keyring.get(&vault.id).map_err(|e| e.to_string())?;
     let out_dir = args.recovery_dir.unwrap_or_else(|| {
         args.db

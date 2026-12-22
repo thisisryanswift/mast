@@ -281,6 +281,7 @@ pub async fn register(
     } else {
         email
     };
+    let account_password = password.clone();
     let password_hash = {
         let _permit = state
             .kdf_semaphore
@@ -347,6 +348,7 @@ pub async fn register(
         vault.lock_policy,
         vault.auto_lock_seconds,
     );
+    crate::routes::auth::ensure_user_pq_key_blocking(&state, &user.id, &account_password).await?;
     let (_, cookie) = create_session(&state, &user).await?;
     audit_user(
         &*state.store,
@@ -359,7 +361,7 @@ pub async fn register(
         json!({ "invite_id": invite.id, "username": user.username, "role": user.role.as_str() }),
     )
     .await?;
-    let vault = vault_dto(&state, &vault).await?;
+    let vault = vault_dto(&state, &vault, &user.id).await?;
     Ok((
         StatusCode::CREATED,
         set_cookie_headers(cookie),

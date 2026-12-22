@@ -252,7 +252,7 @@ async fn dispatch(
     result.map_err(ApiError::from)
 }
 
-/// `POST /mcp/bundles/{bundle}`: curated Bundle endpoint (Bundle slugs are global).
+/// `POST /mcp/bundles/{bundle}`: curated Bundle endpoint (owned first, then a uniquely granted foreign Bundle).
 pub async fn bundle(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -295,21 +295,36 @@ async fn dispatch_bundle(
     };
     let agent = authenticate_agent(state, &headers, &path, now).await?;
     let not_found = || ApiError::not_found("MCP bundle not found");
-    let bundle = state
-        .store
-        .get_bundle_by_slug(slug)
-        .await?
-        .ok_or_else(not_found)?;
-    if let Some(username) = username {
-        let owner = state
-            .store
-            .get_user_by_username(username)
-            .await?
-            .ok_or_else(not_found)?;
-        if owner.id != bundle.owner_user_id {
-            return Err(not_found());
+    // Bundle slugs are unique per owner. `/mcp/u/{username}/bundles/{slug}` pins the
+    // owner; `/mcp/bundles/{slug}` resolves the Agent owner's own Bundle first, then a
+    // globally unique foreign one (ambiguous slugs look missing, never `409`).
+    let bundle = match username {
+        Some(username) => {
+            let owner = state
+                .store
+                .get_user_by_username(username)
+                .await?
+                .filter(|user| user.disabled_at.is_none())
+                .ok_or_else(not_found)?;
+            state
+                .store
+                .get_bundle_by_owner_slug(&owner.id, slug)
+                .await?
+                .ok_or_else(not_found)?
         }
-    }
+        None => match state
+            .store
+            .get_bundle_by_owner_slug(&agent.owner_user_id, slug)
+            .await?
+        {
+            Some(bundle) => bundle,
+            None => match state.store.get_bundle_by_slug(slug).await {
+                Ok(Some(bundle)) => bundle,
+                Ok(None) | Err(MastError::Conflict(_)) => return Err(not_found()),
+                Err(other) => return Err(other.into()),
+            },
+        },
+    };
     // Foreign Bundles are visible only when the Agent holds at least one active
     // Grant on a bundled Service; otherwise they look exactly like missing ones.
     if bundle.owner_user_id != agent.owner_user_id

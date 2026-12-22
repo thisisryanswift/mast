@@ -36,15 +36,31 @@ In interactive mode, open **`http://localhost:8443`** (using `localhost` enables
 MAST_ADMIN_PASSWORD=... cargo run -p mast -- init --username admin --display-name "Admin" --password-env MAST_ADMIN_PASSWORD
 
 # Serve MAST (embedded UI + API + MCP gateway + optional CONNECT MITM proxy)
-cargo run -p mast -- serve --bind 127.0.0.1:8443 --public-url http://localhost:8443 --proxy-bind 127.0.0.1:8446
+cargo run -p mast -- serve --bind 127.0.0.1:8443 --public-url http://localhost:8443 --proxy-bind 127.0.0.1:8446 --ca-dir ./ca
 
 # Verify the entire SQLite SHA-512 audit hash chain offline
 cargo run -p mast -- audit verify --db ./mast.db
 ```
 
+### Shared / Team Vaults
+Vaults can be shared with other Users as `owner`, `editor`, or `member` (ADR-0006). Every User gets a hybrid `ML-KEM-768 + X25519` keypair sealed under their account password, so a `ram_locked` Team Vault is wrapped once per member: each member unlocks (or **Unlock & Approve**s) with **their own password**, and no vault password is ever shared. Owners manage members under **Vault → Members**; after removing someone, `POST /api/v1/vaults/:id/rotate-key` re-encrypts every Credential under a fresh Vault Key and re-wraps it for the remaining members.
+
+### Deployment
+```sh
+# Container (Podman or Docker): multi-stage build, non-root uid 1000, state in /data
+podman build -t localhost/mast:latest -f Containerfile .
+podman run -d --name mast -p 127.0.0.1:8443:8443 -v mast-data:/data localhost/mast:latest
+
+# Compose (same image; commented knobs for MAST_PUBLIC_URL, --proxy-bind, --oidc-config)
+docker compose up -d --build
+```
+- **Rootless Podman Quadlet:** [`deploy/quadlet/mast.container`](deploy/quadlet/mast.container) · **native systemd:** [`deploy/systemd/mast.service`](deploy/systemd/mast.service).
+- **Persistent MITM Root CA:** with `--proxy-bind`, the CONNECT proxy's Root CA is loaded from (or created in) `--ca-dir` (`MAST_CA_DIR`, default `<db dir>/ca`: `mast-proxy-ca.crt` + `0600` `mast-proxy-ca.key`), so clients only trust it once. Back it up with the database and host key.
+- Expose MAST through a TLS-terminating reverse proxy and set `--public-url` to the HTTPS origin (Passkeys require a DNS name).
+
 ## Documentation
 - **[`GLOSSARY.md`](GLOSSARY.md)** — Canonical domain vocabulary.
 - **[`docs/architecture.md`](docs/architecture.md)** — Architecture specification, post-quantum cryptographic posture, SQLite schema, MCP/JIT protocols, and Slice 1–4 cutline.
 - **[`docs/api-contract.md`](docs/api-contract.md)** — HTTP JSON + WebAuthn API contract shared by `mast-server` and `web/apps/ui`.
-- **[`docs/adr/`](docs/adr/)** — Architecture Decision Records (`0001`–`0005`).
+- **[`docs/adr/`](docs/adr/)** — Architecture Decision Records (`0001`–`0006`).
 - **[`AGENTS.md`](AGENTS.md)** — Contributor & agent engineering standards.

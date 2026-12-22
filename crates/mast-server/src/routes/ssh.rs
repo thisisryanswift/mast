@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::agent_auth::{authenticate_agent, granted_service_by_id, has_bearer};
-use super::{ApiJson, owned_service};
+use super::{ApiJson, member_service};
 use crate::auth::authenticate;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -42,7 +42,7 @@ pub async fn ca_pubkey(
         let auth = authenticate(&headers, &state)
             .await?
             .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
-        owned_service(&state, &auth, &id).await?.1
+        member_service(&state, &auth, &id).await?.1
     };
     if service.service_kind != ServiceKind::SshTarget {
         return Err(ApiError::not_found("SSH CA not found"));

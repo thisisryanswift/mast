@@ -418,6 +418,49 @@ mcp /mcp/bundles/ops "$BOB_TOKEN" "$(call 21 dns__list_zones '{}')"
 [ "$(jq .result.isError "$WORK/mcp.json")" = false ] || fail "bundle tools/call failed: $(cat "$WORK/mcp.json")"
 pass "opt-in cross-user Grant + curated Bundle: /mcp/bundles/ops lists dns__list_zones and brokers the call"
 
+# --- v0.1: Shared / Team Vaults, live SSE, inbound Grants, per-user Bundles ----------
+api POST /auth/step-up/password "{\"password\":\"$ADMIN_PASSWORD\"}" >/dev/null; expect 200 "step-up"
+api POST /vaults '{"slug":"team","display_name":"Team","lock_policy":"ram_locked","unmatched_host_policy":"deny"}'; team="$(cat "$RESP")"
+expect 201 "ram_locked team vault without a master password"
+TEAM_ID="$(jq -r .vault.id <<<"$team")"
+[ "$(jq -r .vault.my_role <<<"$team")" = owner ] || fail "creator should own the team vault: $team"
+BOB_ID="$(JAR="$BOB_JAR" api GET /auth/me >/dev/null; jq -r .user.id "$RESP")"
+api POST "/vaults/$TEAM_ID/members" "{\"user_id\":\"$BOB_ID\",\"role\":\"editor\"}"; member="$(cat "$RESP")"
+expect 201 "add bob to team vault"
+[ "$(jq .member.has_pq_wrapper <<<"$member")" = true ] || fail "bob should get a per-member PQ wrapper: $member"
+api POST "/vaults/$TEAM_ID/lock" >/dev/null; expect 200 "lock team vault"
+JAR="$BOB_JAR" api POST "/vaults/$TEAM_ID/unlock" '{"master_password":"demo-bob-password"}'; expect 200 "bob unlocks with his own account password"
+[ "$(jq .vault.unlocked "$RESP")" = true ] || fail "team vault should be unlocked"
+pass "Team Vault: ram_locked + PQ-wrapped per member; Bob (editor) unlocked it with HIS OWN password (ML-KEM-768 + X25519)"
+
+api POST "/vaults/$TEAM_ID/services" "{\"slug\":\"team-dns\",\"display_name\":\"Team DNS\",\"service_kind\":\"mcp_remote\",\"upstream_url\":\"$UPSTREAM_URL/mcp\",\"mcp_transport\":\"streamable_http\",\"auth_mode\":\"oauth21\"}"; expect 201 "team service"
+TEAM_DNS_ID="$(jq -r .service.id "$RESP")"
+JAR="$BOB_JAR" api GET /grants; bob_grants="$(cat "$RESP")"
+inbound="$(jq -c --arg s "$DNS_ID" '[.grants[] | select(.service_id == $s)][0]' <<<"$bob_grants")"
+[ "$(jq -r .direction <<<"$inbound")" = inbound ] && [ "$(jq -r .mcp_endpoint_path <<<"$inbound")" = /mcp/u/admin/personal/dns ] \
+  || fail "bob should see the inbound grant: $bob_grants"
+JAR="$BOB_JAR" api POST /bundles "{\"slug\":\"ops\",\"display_name\":\"Bob Ops\",\"services\":[{\"service_id\":\"$TEAM_DNS_ID\",\"tool_prefix\":\"team\"}]}"
+expect 201 "bob's own 'ops' bundle (slugs are per user)"
+pass "inbound Grant visible to Bob (direction=inbound, /mcp/u/admin/personal/dns); Bob and admin both own an 'ops' Bundle"
+
+sse="$(curl -sS --max-time 2 -b "$JAR" -H 'Accept: text/event-stream' "$MAST_URL/api/v1/approvals/stream" 2>/dev/null || true)"
+grep -q '^event: pending_changed' <<<"$sse" || fail "approvals SSE stream did not emit pending_changed: $sse"
+pass "GET /api/v1/approvals/stream emits live pending_changed events"
+
+api POST "/vaults/$TEAM_ID/rotate-key"; rotated="$(cat "$RESP")"; expect 200 "rotate team vault key"
+[ "$(jq .kek_version <<<"$rotated")" = 2 ] || fail "kek_version should increment: $rotated"
+pass "team Vault Key rotated atomically (kek_version 1 → 2, members re-wrapped)"
+
+api POST /auth/passkeys/register/start '{"label":"YubiKey","authenticator_type":"security_key"}'; expect 200 "passkey register start"
+[ "$(jq -r .publicKey.authenticatorSelection.authenticatorAttachment "$RESP")" = cross-platform ] \
+  && [ "$(jq -c .publicKey.hints "$RESP")" = '["security-key"]' ] || fail "security_key picker hints missing: $(cat "$RESP")"
+pass "Passkey key-type picker: security_key → cross-platform + hints [security-key]"
+
+[ -f "$WORK/ca/mast-proxy-ca.crt" ] && [ -f "$WORK/ca/mast-proxy-ca.key" ] || fail "MITM Root CA was not persisted under $WORK/ca"
+cmp -s "$WORK/ca/mast-proxy-ca.crt" "$WORK/mast-proxy-ca.pem" || fail "served Root CA differs from the persisted one"
+[ "$(stat -c %a "$WORK/ca/mast-proxy-ca.key" 2>/dev/null || stat -f %Lp "$WORK/ca/mast-proxy-ca.key")" = 600 ] || fail "CA key should be 0600"
+pass "MITM Root CA persisted in --ca-dir (default <db dir>/ca, key 0600) and served unchanged"
+
 api POST /audit/verify; verify="$(cat "$RESP")"
 [ "$(jq .valid <<<"$verify")" = true ] || fail "API audit verify failed: $verify"
 "$MAST" audit verify --db "$WORK/mast.db" >"$WORK/audit.json" 2>"$WORK/audit.log" || { cat "$WORK/audit.log" >&2; fail "mast audit verify failed"; }

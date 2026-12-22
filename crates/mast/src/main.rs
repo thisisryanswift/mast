@@ -56,12 +56,16 @@ enum Command {
         #[arg(long, env = "MAST_PUBLIC_URL")]
         public_url: Option<String>,
         /// Seconds an `ask` tool call is held open waiting for an inline approval.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 60, env = "MAST_JIT_HOLD_SECS")]
         jit_hold_secs: u64,
         /// Optional explicit HTTPS CONNECT (MITM) proxy listener for `http_upstream`
         /// Services. Its in-memory Root CA is served at `GET /api/v1/ca/cert`.
         #[arg(long, env = "MAST_PROXY_BIND")]
         proxy_bind: Option<SocketAddr>,
+        /// Directory holding the persistent MITM Root CA (`mast-proxy-ca.crt` +
+        /// `mast-proxy-ca.key`, created on first run). Defaults to `<db dir>/ca`.
+        #[arg(long, env = "MAST_CA_DIR")]
+        ca_dir: Option<PathBuf>,
         /// Optional JSON file with an array of OIDC SSO provider configs.
         #[arg(long, env = "MAST_OIDC_CONFIG")]
         oidc_config: Option<PathBuf>,
@@ -190,7 +194,19 @@ struct ServeArgs {
     public_url: Option<String>,
     jit_hold_secs: u64,
     proxy_bind: Option<SocketAddr>,
+    ca_dir: Option<PathBuf>,
     oidc_config: Option<PathBuf>,
+}
+
+/// `--ca-dir`, defaulting to `<db parent>/ca` (or `./ca` for a bare db file name).
+fn resolve_ca_dir(ca_dir: Option<PathBuf>, db: &std::path::Path) -> PathBuf {
+    ca_dir.unwrap_or_else(|| {
+        db.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ca")
+    })
 }
 
 fn load_oidc_config(path: &std::path::Path) -> Result<Vec<OidcProviderConfig>, String> {
@@ -221,6 +237,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         public_url,
         jit_hold_secs,
         proxy_bind,
+        ca_dir,
         oidc_config,
     } = args;
     mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
@@ -240,8 +257,14 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
                     "MITM CONNECT proxy bound to non-loopback address; Proxy-Authorization is cleartext HTTP — keep behind a private tailnet or loopback"
                 );
             }
-            let ca = Arc::new(MitmCa::generate().map_err(|e| e.to_string())?);
-            config.mitm_ca = Some(ca);
+            let ca_dir = resolve_ca_dir(ca_dir, &storage.db);
+            let ca = MitmCa::load_or_generate(
+                &ca_dir.join("mast-proxy-ca.crt"),
+                &ca_dir.join("mast-proxy-ca.key"),
+            )
+            .map_err(|e| format!("could not load MITM Root CA from {}: {e}", ca_dir.display()))?;
+            tracing::info!(ca_dir = %ca_dir.display(), "MITM Root CA loaded");
+            config.mitm_ca = Some(Arc::new(ca));
             Some(
                 tokio::net::TcpListener::bind(addr)
                     .await
@@ -342,6 +365,7 @@ async fn main() -> ExitCode {
             public_url,
             jit_hold_secs,
             proxy_bind,
+            ca_dir,
             oidc_config,
         } => {
             serve(ServeArgs {
@@ -350,6 +374,7 @@ async fn main() -> ExitCode {
                 public_url,
                 jit_hold_secs,
                 proxy_bind,
+                ca_dir,
                 oidc_config,
             })
             .await

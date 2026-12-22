@@ -1,0 +1,42 @@
+# MAST — rootless Podman Quadlet unit.
+#
+# Install:
+#   podman build -t localhost/mast:latest -f Containerfile .
+#   mkdir -p ~/.config/containers/systemd
+#   cp deploy/quadlet/mast.container ~/.config/containers/systemd/
+#   systemctl --user daemon-reload
+#   systemctl --user start mast.service
+#   loginctl enable-linger "$USER"   # keep running after logout
+#
+# State lives in the `mast-data` named volume (/data inside the container).
+
+[Unit]
+Description=MAST capability broker, vault, and MCP gateway
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/mast:latest
+ContainerName=mast
+Volume=mast-data:/data:Z
+# Loopback only; publish through a TLS-terminating reverse proxy for remote access.
+PublishPort=127.0.0.1:8443:8443
+# Optional HTTPS CONNECT (MITM) proxy (also set MAST_PROXY_BIND below).
+#PublishPort=127.0.0.1:8446:8446
+Environment=RUST_LOG=info,sqlx=warn
+#Environment=MAST_PUBLIC_URL=https://mast.example.com
+#Environment=MAST_PROXY_BIND=0.0.0.0:8446
+#Environment=MAST_JIT_HOLD_SECS=60
+#Environment=MAST_OIDC_CONFIG=/config/oidc.json
+#Volume=%h/.config/mast/oidc.json:/config/oidc.json:ro,Z
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+UserNS=keep-id:uid=1000,gid=1000
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

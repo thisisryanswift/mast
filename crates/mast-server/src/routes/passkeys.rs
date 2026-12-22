@@ -53,6 +53,25 @@ async fn load_passkeys(
 #[derive(Deserialize)]
 pub struct RegisterStartBody {
     label: String,
+    /// `"any"` (default) | `"security_key"` | `"platform"`.
+    #[serde(default)]
+    authenticator_type: Option<String>,
+}
+
+/// WebAuthn `(authenticatorAttachment, hints)` for the key-type picker.
+fn authenticator_preference(raw: Option<&str>) -> ApiResult<Option<(&'static str, &'static str)>> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("any")
+    {
+        "any" => Ok(None),
+        "security_key" => Ok(Some(("cross-platform", "security-key"))),
+        "platform" => Ok(Some(("platform", "client-device"))),
+        _ => Err(ApiError::validation(
+            "authenticator_type must be any, security_key, or platform",
+        )),
+    }
 }
 
 pub async fn register_start(
@@ -65,6 +84,7 @@ pub async fn register_start(
     if label.is_empty() || label.len() > 64 {
         return Err(ApiError::validation("label must be 1-64 characters"));
     }
+    let preference = authenticator_preference(body.authenticator_type.as_deref())?;
     let exclude: Vec<CredentialID> = load_passkeys(&state, &auth.user.id)
         .await?
         .iter()
@@ -82,13 +102,22 @@ pub async fn register_start(
             tracing::warn!("passkey registration start failed: {e}");
             ApiError::internal()
         })?;
+    let mut public_key =
+        serde_json::to_value(&options.public_key).map_err(|_| ApiError::internal())?;
+    if let Some((attachment, hint)) = preference {
+        if !public_key["authenticatorSelection"].is_object() {
+            public_key["authenticatorSelection"] = json!({});
+        }
+        public_key["authenticatorSelection"]["authenticatorAttachment"] = json!(attachment);
+        public_key["hints"] = json!([hint]);
+    }
     let challenge_id = state.insert_challenge(ChallengeKind::Registration {
         user_id: auth.user.id.clone(),
         label,
         state: registration,
     });
     Ok(Json(
-        json!({ "challenge_id": challenge_id, "publicKey": options.public_key }),
+        json!({ "challenge_id": challenge_id, "publicKey": public_key }),
     ))
 }
 

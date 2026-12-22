@@ -14,7 +14,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{ApiJson, owned_service, owned_vault};
+use super::{
+    ApiJson, editable_service, member_service, require_vault_editor, require_vault_member,
+};
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{service_dto, tool_dto};
 use crate::error::{ApiError, ApiResult};
@@ -26,7 +28,7 @@ pub async fn list(
     auth: AuthUser,
     Path(vault_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let vault = owned_vault(&state, &auth, &vault_id).await?;
+    let (vault, _) = require_vault_member(&state, &auth, &vault_id).await?;
     let mut services = Vec::new();
     for service in state.store.list_services_for_vault(&vault.id).await? {
         services.push(service_dto(&*state.store, &vault, &service).await?);
@@ -38,6 +40,9 @@ pub async fn list(
 pub struct StaticSecretBody {
     header_name: Option<String>,
     value: String,
+    /// Separate encrypted cookie value (`http_upstream` only) injected under
+    /// `proxy_config.cookie_name` alongside a header/placeholder secret.
+    cookie_value: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +72,27 @@ pub struct ProxyConfigBody {
     allowed_hosts: Option<Vec<String>>,
     allow_loopback: Option<bool>,
     allow_set_cookie: Option<bool>,
+    path_prefix: Option<String>,
+}
+
+/// `proxy_config.path_prefix`: empty, or a `/`-rooted literal (optional trailing `*`)
+/// of at most 256 characters with no `..` segments or control characters.
+fn validate_path_prefix(raw: Option<String>) -> ApiResult<Option<String>> {
+    let Some(prefix) = raw.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    if prefix.len() > 256
+        || !prefix.starts_with('/')
+        || prefix.contains("..")
+        || prefix
+            .chars()
+            .any(|c| c.is_control() || c == '?' || c == '#')
+    {
+        return Err(ApiError::validation(
+            "proxy_config.path_prefix must start with '/', be at most 256 characters, and not contain '..'",
+        ));
+    }
+    Ok(Some(prefix))
 }
 
 /// Generic login item. Moved straight into a zeroizing [`GenericLoginPayload`].
@@ -235,8 +261,10 @@ fn build_http_config(
     let allow_loopback = proxy
         .allow_loopback
         .unwrap_or_else(|| upstream_is_loopback(upstream_url));
+    let path_prefix = validate_path_prefix(proxy.path_prefix)?;
     Ok(HttpServiceConfig {
         allowed_hosts,
+        path_prefix,
         inject_header,
         inject_prefix: prefix.filter(|p| !p.is_empty()),
         inject_suffix: proxy.inject_suffix.filter(|p| !p.is_empty()),
@@ -257,7 +285,11 @@ fn supported_auth_mode(kind: ServiceKind, mode: AuthMode) -> bool {
         ),
         ServiceKind::HttpUpstream => matches!(
             mode,
-            AuthMode::StaticBearer | AuthMode::StaticHeader | AuthMode::HttpBasic | AuthMode::None
+            AuthMode::StaticBearer
+                | AuthMode::StaticHeader
+                | AuthMode::HttpBasic
+                | AuthMode::Oauth21
+                | AuthMode::None
         ),
         ServiceKind::SshTarget => matches!(mode, AuthMode::SshCa | AuthMode::None),
         ServiceKind::GenericSecret => matches!(mode, AuthMode::HttpBasic | AuthMode::None),
@@ -291,7 +323,7 @@ pub async fn create(
     ApiJson(body): ApiJson<CreateBody>,
 ) -> ApiResult<Response> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let vault = owned_vault(&state, &auth, &vault_id).await?;
+    let vault = require_vault_editor(&state, &auth, &vault_id).await?;
     let slug = body.slug.trim();
     validate_slug("service slug", slug)?;
     if body.display_name.trim().is_empty() {
@@ -549,6 +581,19 @@ async fn store_static_secret(
         .header_name
         .map(|h| h.trim().to_ascii_lowercase())
         .filter(|h| !h.is_empty());
+    let cookie_value = secret.cookie_value.filter(|c| !c.is_empty());
+    if let Some(cookie) = &cookie_value {
+        if service.service_kind != ServiceKind::HttpUpstream {
+            return Err(ApiError::validation(
+                "static_secret.cookie_value is only supported for http_upstream services",
+            ));
+        }
+        if cookie.len() > 16 * 1024 || cookie.chars().any(|c| c.is_control() || c == ';') {
+            return Err(ApiError::validation(
+                "static_secret.cookie_value is invalid",
+            ));
+        }
+    }
     match (service.service_kind, service.auth_mode) {
         (ServiceKind::McpRemote, AuthMode::StaticBearer | AuthMode::StaticHeader) => {
             if service.auth_mode == AuthMode::StaticHeader && header_name.is_none() {
@@ -581,6 +626,7 @@ async fn store_static_secret(
                     &mast_broker::StaticSecretPayload {
                         header_name,
                         value: secret.value,
+                        cookie_value,
                     },
                     now,
                 )
@@ -654,7 +700,7 @@ pub async fn get(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let (vault, service) = owned_service(&state, &auth, &id).await?;
+    let (vault, service) = member_service(&state, &auth, &id).await?;
     Ok(Json(
         json!({ "service": service_dto(&*state.store, &vault, &service).await? }),
     ))
@@ -676,7 +722,7 @@ pub async fn patch(
     ApiJson(body): ApiJson<PatchBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (vault, mut service) = owned_service(&state, &auth, &id).await?;
+    let (vault, mut service) = editable_service(&state, &auth, &id).await?;
     if let Some(name) = body.display_name {
         if name.trim().is_empty() {
             return Err(ApiError::validation("display_name cannot be empty"));
@@ -752,7 +798,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (vault, service) = owned_service(&state, &auth, &id).await?;
+    let (vault, service) = editable_service(&state, &auth, &id).await?;
     state.store.delete_service(&service.id).await?;
     audit_user(
         &*state.store,
@@ -792,7 +838,7 @@ pub async fn oauth_start(
     ApiJson(body): ApiJson<OAuthStartBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (_, service) = owned_service(&state, &auth, &id).await?;
+    let (_, service) = editable_service(&state, &auth, &id).await?;
     let public = Url::parse(&state.public_base_url).map_err(|_| ApiError::internal())?;
     let callback = format!("{}/oauth/callback", state.public_base_url);
     // Plain-HTTP loopback deployments (local demos) cannot use the HTTPS callback
@@ -862,7 +908,7 @@ pub async fn oauth_paste_redirect(
     ApiJson(body): ApiJson<PasteBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (vault, service) = owned_service(&state, &auth, &id).await?;
+    let (vault, service) = editable_service(&state, &auth, &id).await?;
     let completed = state
         .oauth
         .complete_paste_redirect_for_service(
@@ -996,7 +1042,7 @@ pub async fn tools_sync(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let (vault, service) = owned_service(&state, &auth, &id).await?;
+    let (vault, service) = editable_service(&state, &auth, &id).await?;
     let tools = state.gateway.sync_service_tools(&service, now_ms()).await?;
     audit_user(
         &*state.store,
@@ -1037,7 +1083,7 @@ pub async fn rotate_credential(
     ApiJson(body): ApiJson<RotateBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (vault, mut service) = owned_service(&state, &auth, &id).await?;
+    let (vault, mut service) = editable_service(&state, &auth, &id).await?;
     if body.static_secret.is_none() && body.generic_login.is_none() && !body.generate_ssh_ca {
         return Err(ApiError::validation(
             "one of static_secret, generic_login, or generate_ssh_ca is required",

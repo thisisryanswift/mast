@@ -20,7 +20,7 @@ pub mod vaults;
 
 use axum::extract::{FromRequest, Request};
 use mast_core::*;
-use mast_store::{AgentRepo, GrantRepo, ServiceRepo, VaultRepo};
+use mast_store::{AgentRepo, GrantRepo, ServiceRepo, VaultMemberRepo, VaultRepo};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer};
 
@@ -80,28 +80,110 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-pub async fn owned_vault(state: &AppState, auth: &AuthUser, id: &str) -> ApiResult<Vault> {
-    state
-        .store
-        .get_vault_by_id(&VaultId::from(id))
-        .await?
-        .filter(|vault| vault.owner_user_id == auth.user.id)
-        .ok_or_else(|| ApiError::not_found("Vault not found"))
-}
-
-pub async fn owned_service(
+/// Resolves a Vault the caller holds a Vault Membership on, with the caller's role.
+/// Non-members get a silent `404` (indistinguishable from a missing Vault).
+pub async fn vault_with_role(
     state: &AppState,
     auth: &AuthUser,
     id: &str,
-) -> ApiResult<(Vault, Service)> {
+) -> ApiResult<(Vault, VaultMemberRole)> {
+    let not_found = || ApiError::not_found("Vault not found");
+    let vault = state
+        .store
+        .get_vault_by_id(&VaultId::from(id))
+        .await?
+        .ok_or_else(not_found)?;
+    let member = state
+        .store
+        .get_vault_member(&vault.id, &auth.user.id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok((vault, member.role))
+}
+
+/// The caller's role on `vault`, if any.
+pub async fn role_on_vault(
+    state: &AppState,
+    user_id: &UserId,
+    vault_id: &VaultId,
+) -> ApiResult<Option<VaultMemberRole>> {
+    Ok(state
+        .store
+        .get_vault_member(vault_id, user_id)
+        .await?
+        .map(|m| m.role))
+}
+
+fn require_role(
+    role: VaultMemberRole,
+    allowed: fn(VaultMemberRole) -> bool,
+    what: &str,
+) -> ApiResult<()> {
+    if allowed(role) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(format!("Vault {what} role required")))
+    }
+}
+
+/// Any Vault Membership (`owner`, `editor`, or `member`).
+pub async fn require_vault_member(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+) -> ApiResult<(Vault, VaultMemberRole)> {
+    vault_with_role(state, auth, id).await
+}
+
+/// `owner` or `editor`; other members get `403`.
+pub async fn require_vault_editor(state: &AppState, auth: &AuthUser, id: &str) -> ApiResult<Vault> {
+    let (vault, role) = vault_with_role(state, auth, id).await?;
+    require_role(role, VaultMemberRole::can_edit_services, "owner or editor")?;
+    Ok(vault)
+}
+
+/// `owner` only; other members get `403`.
+pub async fn require_vault_owner(state: &AppState, auth: &AuthUser, id: &str) -> ApiResult<Vault> {
+    let (vault, role) = vault_with_role(state, auth, id).await?;
+    require_role(role, VaultMemberRole::can_manage_members, "owner")?;
+    Ok(vault)
+}
+
+/// Resolves a Service in a Vault the caller is a member of, with the caller's role.
+pub async fn service_with_role(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+) -> ApiResult<(Vault, Service, VaultMemberRole)> {
     let service = state
         .store
         .get_service_by_id(&ServiceId::from(id))
         .await?
         .ok_or_else(|| ApiError::not_found("Service not found"))?;
-    let vault = owned_vault(state, auth, service.vault_id.as_str())
+    let (vault, role) = vault_with_role(state, auth, service.vault_id.as_str())
         .await
         .map_err(|_| ApiError::not_found("Service not found"))?;
+    Ok((vault, service, role))
+}
+
+/// A Service visible to any member of its Vault.
+pub async fn member_service(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+) -> ApiResult<(Vault, Service)> {
+    let (vault, service, _) = service_with_role(state, auth, id).await?;
+    Ok((vault, service))
+}
+
+/// A Service the caller may modify (`owner` or `editor` of its Vault).
+pub async fn editable_service(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+) -> ApiResult<(Vault, Service)> {
+    let (vault, service, role) = service_with_role(state, auth, id).await?;
+    require_role(role, VaultMemberRole::can_edit_services, "owner or editor")?;
     Ok((vault, service))
 }
 
@@ -114,15 +196,37 @@ pub async fn owned_agent(state: &AppState, auth: &AuthUser, id: &str) -> ApiResu
         .ok_or_else(|| ApiError::not_found("Agent not found"))
 }
 
-/// A Grant the User controls: its Service's Vault is owned by the User.
-pub async fn owned_grant(state: &AppState, auth: &AuthUser, id: &str) -> ApiResult<Grant> {
+/// ADR-0006 Grant management rule: `owner`/`editor` of the Service's Vault may manage
+/// Grants for any Agent; a plain `member` only for Agents they own themselves.
+pub fn can_manage_grant_for(role: VaultMemberRole, agent: &Agent, auth: &AuthUser) -> bool {
+    role.can_grant_any_agent() || agent.owner_user_id == auth.user.id
+}
+
+/// A Grant the caller may manage (see [`can_manage_grant_for`]). Grants the caller
+/// cannot see at all yield `404`; visible-but-unmanageable ones yield `403`.
+pub async fn manageable_grant(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+) -> ApiResult<(Vault, Grant)> {
+    let not_found = || ApiError::not_found("Grant not found");
     let grant = state
         .store
         .get_grant_by_id(&GrantId::from(id))
         .await?
-        .ok_or_else(|| ApiError::not_found("Grant not found"))?;
-    owned_service(state, auth, grant.service_id.as_str())
+        .ok_or_else(not_found)?;
+    let (vault, _, role) = service_with_role(state, auth, grant.service_id.as_str())
         .await
-        .map_err(|_| ApiError::not_found("Grant not found"))?;
-    Ok(grant)
+        .map_err(|_| not_found())?;
+    let agent = state
+        .store
+        .get_agent_by_id(&grant.agent_id)
+        .await?
+        .ok_or_else(not_found)?;
+    if !can_manage_grant_for(role, &agent, auth) {
+        return Err(ApiError::forbidden(
+            "Vault members may only manage Grants for their own Agents",
+        ));
+    }
+    Ok((vault, grant))
 }

@@ -5,11 +5,11 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_store::{AgentRepo, GrantListFilter, GrantRepo, ServiceRepo};
+use mast_store::{AgentRepo, GrantListFilter, GrantRepo, ServiceRepo, VaultRepo};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{ApiJson, owned_grant, owned_service};
+use super::{ApiJson, can_manage_grant_for, manageable_grant, service_with_role};
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::grant_dto;
 use crate::error::{ApiError, ApiResult};
@@ -35,13 +35,33 @@ pub async fn list(
             .map(ServiceId::from),
         vault_id: None,
     };
-    let mut grants = Vec::new();
-    for grant in state
+    // Grants on Vaults the caller owns plus inbound Grants on the caller's own Agents.
+    let mut found = state
         .store
         .list_grants_for_user(&auth.user.id, &filter)
-        .await?
-    {
-        grants.push(grant_dto(&*state.store, &grant).await?);
+        .await?;
+    // Plus every Grant on Shared Vaults where the caller is `owner`/`editor`.
+    for (vault, role) in state.store.list_vaults_for_member(&auth.user.id).await? {
+        if !role.can_grant_any_agent() || vault.owner_user_id == auth.user.id {
+            continue;
+        }
+        let shared = GrantListFilter {
+            vault_id: Some(vault.id.clone()),
+            ..filter.clone()
+        };
+        found.extend(
+            state
+                .store
+                .list_grants_for_user(&vault.owner_user_id, &shared)
+                .await?,
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|grant| seen.insert(grant.id.clone()));
+    found.sort_by(|a, b| (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str())));
+    let mut grants = Vec::new();
+    for grant in found {
+        grants.push(grant_dto(&*state.store, &grant, &auth.user.id).await?);
     }
     Ok(Json(json!({ "grants": grants })))
 }
@@ -115,15 +135,21 @@ pub async fn create(
     ApiJson(body): ApiJson<CreateBody>,
 ) -> ApiResult<Response> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (vault, service) = owned_service(&state, &auth, &body.service_id).await?;
-    // Opt-in cross-user Grants: the Service owner may grant ANY active Agent,
-    // including Agents owned by other Users. Disabled or missing Agents are refused.
+    let (vault, service, role) = service_with_role(&state, &auth, body.service_id.trim()).await?;
+    // Opt-in cross-user Grants: an `owner`/`editor` of the Service's Vault may grant
+    // ANY active Agent, including other Users' Agents; a plain `member` only their own.
+    // Disabled or missing Agents are refused.
     let agent = state
         .store
         .get_agent_by_id(&AgentId::from(body.agent_id.trim()))
         .await?
         .filter(|agent| agent.disabled_at.is_none())
         .ok_or_else(|| ApiError::not_found("Agent not found"))?;
+    if !can_manage_grant_for(role, &agent, &auth) {
+        return Err(ApiError::forbidden(
+            "Vault members may only grant their own Agents",
+        ));
+    }
     let now = now_ms();
     let grant = Grant {
         id: GrantId::new(),
@@ -166,7 +192,7 @@ pub async fn create(
         }),
     )
     .await?;
-    let dto = grant_dto(&*state.store, &grant).await?;
+    let dto = grant_dto(&*state.store, &grant, &auth.user.id).await?;
     Ok((StatusCode::CREATED, Json(json!({ "grant": dto }))).into_response())
 }
 
@@ -185,7 +211,7 @@ pub async fn patch(
     ApiJson(body): ApiJson<PatchBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let mut grant = owned_grant(&state, &auth, &id).await?;
+    let (_, mut grant) = manageable_grant(&state, &auth, &id).await?;
     if let Some(raw) = body.unknown_tool_action {
         grant.unknown_tool_action = parse_unknown(&raw)?;
     }
@@ -226,7 +252,7 @@ pub async fn patch(
     )
     .await?;
     Ok(Json(
-        json!({ "grant": grant_dto(&*state.store, &grant).await? }),
+        json!({ "grant": grant_dto(&*state.store, &grant, &auth.user.id).await? }),
     ))
 }
 
@@ -242,7 +268,7 @@ pub async fn put_rules(
     ApiJson(body): ApiJson<RulesBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let grant = owned_grant(&state, &auth, &id).await?;
+    let (_, grant) = manageable_grant(&state, &auth, &id).await?;
     let rules = build_rules(&grant.id, body.rules)?;
     state.store.replace_policy_rules(&grant.id, &rules).await?;
     let vault_id = state
@@ -265,7 +291,7 @@ pub async fn put_rules(
     )
     .await?;
     Ok(Json(
-        json!({ "grant": grant_dto(&*state.store, &grant).await? }),
+        json!({ "grant": grant_dto(&*state.store, &grant, &auth.user.id).await? }),
     ))
 }
 
@@ -275,7 +301,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let grant = owned_grant(&state, &auth, &id).await?;
+    let (_, grant) = manageable_grant(&state, &auth, &id).await?;
     let vault_id = state
         .store
         .get_service_by_id(&grant.service_id)

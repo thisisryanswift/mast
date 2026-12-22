@@ -106,15 +106,45 @@ pub async fn active_grant(
     service: &Service,
     now: i64,
 ) -> ApiResult<Option<Grant>> {
-    Ok(state
+    let Some(grant) = state
         .store
         .get_grant_by_agent_and_service(&agent.id, &service.id)
         .await?
         .filter(|grant| {
             grant.revoked_at.is_none()
                 && grant.expires_at.is_none_or(|e| e > now)
-                && grant.granted_by_user_id == vault.owner_user_id
                 && service.vault_id == vault.id
+        })
+    else {
+        return Ok(None);
+    };
+    Ok(granter_authorized(state, &grant, vault, agent)
+        .await?
+        .then_some(grant))
+}
+
+/// A Grant only counts while its granter is entitled to it (ADR-0006): the Vault's
+/// owning User, a current `owner`/`editor`, or a current `member` granting their own
+/// Agent. Removing or demoting a member silently disables the Grants they made.
+pub async fn granter_authorized(
+    state: &AppState,
+    grant: &Grant,
+    vault: &Vault,
+    agent: &Agent,
+) -> ApiResult<bool> {
+    use mast_store::VaultMemberRepo;
+    if grant.agent_id != agent.id {
+        return Ok(false);
+    }
+    if grant.granted_by_user_id == vault.owner_user_id {
+        return Ok(true);
+    }
+    Ok(state
+        .store
+        .get_vault_member(&vault.id, &grant.granted_by_user_id)
+        .await?
+        .is_some_and(|member| {
+            member.role.can_grant_any_agent() || agent.owner_user_id == grant.granted_by_user_id
         }))
 }
 
@@ -206,7 +236,8 @@ pub async fn resolve_agent_target(
                     let Some(vault) = state.store.get_vault_by_id(&service.vault_id).await? else {
                         continue;
                     };
-                    if vault.slug == target.vault && grant.granted_by_user_id == vault.owner_user_id
+                    if vault.slug == target.vault
+                        && granter_authorized(state, &grant, &vault, agent).await?
                     {
                         matches.push((vault, service));
                     }

@@ -4,13 +4,17 @@
 
 use mast_core::*;
 use mast_crypto::{
-    Argon2KdfParams, Key256, VaultKeyRing, hash_password, unwrap_vault_key_with_host_key,
-    unwrap_vault_key_with_password, wrap_vault_key_with_host_key, wrap_vault_key_with_password,
+    Argon2KdfParams, Key256, UserPqKeypair, VaultKeyRing, hash_password, seal_user_pq_secret,
+    unseal_user_pq_secret, unwrap_vault_key_for_user_pq, unwrap_vault_key_with_host_key,
+    unwrap_vault_key_with_password, wrap_vault_key_for_user_pq, wrap_vault_key_with_host_key,
+    wrap_vault_key_with_password,
 };
 use mast_store::Store;
 use serde_json::{Value, json};
 
 pub const DEFAULT_VAULT_SLUG: &str = "personal";
+/// Version of a freshly generated per-User hybrid PQ keypair (`user_pq_keys.key_version`).
+pub const USER_PQ_KEY_VERSION: i64 = 1;
 const MIN_PASSWORD_CHARS: usize = 8;
 
 /// Lowercase URL-safe identifier: `[a-z0-9][a-z0-9-]{0,62}`.
@@ -49,6 +53,11 @@ pub struct NewVault<'a> {
     pub lock_policy: VaultLockPolicy,
     pub auto_lock_seconds: Option<i64>,
     pub master_password: Option<&'a SecretString>,
+    pub unmatched_host_policy: UnmatchedHostPolicy,
+    /// The creator's hybrid PQ public key; a `ram_locked` Vault gets a
+    /// `user_pq_wrapped` wrapper for it so the creator unlocks with their own
+    /// account password (ADR-0006).
+    pub creator_pq_public_key: Option<&'a str>,
 }
 
 /// Creates a Vault with a fresh 256-bit Vault Key, wraps it per lock policy
@@ -83,14 +92,15 @@ pub async fn create_vault<S: Store + ?Sized>(
         lock_policy: input.lock_policy,
         auto_lock_seconds: input.auto_lock_seconds,
         kek_version: 1,
-        unmatched_host_policy: UnmatchedHostPolicy::Deny,
+        unmatched_host_policy: input.unmatched_host_policy,
         created_at: now,
         updated_at: now,
     };
     let vault_key = Key256::generate();
     let version = kek_version(&vault)?;
-    let wrapper = match input.lock_policy {
-        VaultLockPolicy::AutoUnlock => VaultKeyWrapper {
+    let mut wrappers = Vec::new();
+    match input.lock_policy {
+        VaultLockPolicy::AutoUnlock => wrappers.push(VaultKeyWrapper {
             id: VaultKeyWrapperId::new(),
             vault_id: vault.id.clone(),
             user_id: None,
@@ -100,35 +110,51 @@ pub async fn create_vault<S: Store + ?Sized>(
             kdf_params_json: None,
             wrapped_vk: wrap_vault_key_with_host_key(host_key, &vault.id, version, &vault_key)?,
             created_at: now,
-        },
+        }),
         VaultLockPolicy::RamLocked => {
-            let password = input.master_password.ok_or_else(|| {
-                MastError::Validation("ram_locked vaults require master_password".into())
-            })?;
-            validate_password(password)?;
-            let params = Argon2KdfParams::generate();
-            VaultKeyWrapper {
-                id: VaultKeyWrapperId::new(),
-                vault_id: vault.id.clone(),
-                user_id: None,
-                wrapper_kind: WrapperKind::MasterPassword,
-                suite_id: CryptoSuiteId::Argon2idXChaCha20Poly1305V1,
-                kek_version: vault.kek_version,
-                kdf_params_json: Some(
-                    serde_json::to_string(&params)
-                        .map_err(|_| MastError::Internal("kdf params".into()))?,
-                ),
-                wrapped_vk: wrap_vault_key_with_password(
-                    password, &params, &vault.id, version, &vault_key,
-                )?,
-                created_at: now,
+            if input.master_password.is_none() && input.creator_pq_public_key.is_none() {
+                return Err(MastError::Validation(
+                    "ram_locked vaults require master_password (or an initialized account PQ key)"
+                        .into(),
+                ));
+            }
+            if let Some(password) = input.master_password {
+                validate_password(password)?;
+                let params = Argon2KdfParams::generate();
+                wrappers.push(VaultKeyWrapper {
+                    id: VaultKeyWrapperId::new(),
+                    vault_id: vault.id.clone(),
+                    user_id: None,
+                    wrapper_kind: WrapperKind::MasterPassword,
+                    suite_id: CryptoSuiteId::Argon2idXChaCha20Poly1305V1,
+                    kek_version: vault.kek_version,
+                    kdf_params_json: Some(
+                        serde_json::to_string(&params)
+                            .map_err(|_| MastError::Internal("kdf params".into()))?,
+                    ),
+                    wrapped_vk: wrap_vault_key_with_password(
+                        password, &params, &vault.id, version, &vault_key,
+                    )?,
+                    created_at: now,
+                });
+            }
+            if let Some(public_key) = input.creator_pq_public_key {
+                wrappers.push(user_pq_wrapper(
+                    &vault,
+                    input.owner,
+                    &vault_key,
+                    public_key,
+                    now,
+                )?);
             }
         }
-    };
+    }
     store.create_vault(&vault).await?;
-    if let Err(error) = store.add_vault_key_wrapper(&wrapper).await {
-        let _ = store.delete_vault(&vault.id).await;
-        return Err(error);
+    for wrapper in &wrappers {
+        if let Err(error) = store.add_vault_key_wrapper(wrapper).await {
+            let _ = store.delete_vault(&vault.id).await;
+            return Err(error);
+        }
     }
     keyring.unlock(
         vault.id.clone(),
@@ -160,14 +186,142 @@ pub async fn unwrap_with_host_key<S: Store + ?Sized>(
     ))
 }
 
+/// Builds a `user_pq_wrapped` Vault Key wrapper for `user_id` at the Vault's current
+/// `kek_version` (`ML-KEM-768 + X25519`, ADR-0006).
+pub fn user_pq_wrapper(
+    vault: &Vault,
+    user_id: &UserId,
+    vault_key: &Key256,
+    recipient_public_key: &str,
+    now: i64,
+) -> MastResult<VaultKeyWrapper> {
+    Ok(VaultKeyWrapper {
+        id: VaultKeyWrapperId::new(),
+        vault_id: vault.id.clone(),
+        user_id: Some(user_id.clone()),
+        wrapper_kind: WrapperKind::UserPqWrapped,
+        suite_id: CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
+        kek_version: vault.kek_version,
+        kdf_params_json: None,
+        wrapped_vk: wrap_vault_key_for_user_pq(
+            &vault.id,
+            kek_version(vault)?,
+            user_id,
+            vault_key,
+            recipient_public_key,
+        )?,
+        created_at: now,
+    })
+}
+
+/// Generates a fresh hybrid PQ keypair for `user_id` and seals its secret key under an
+/// Argon2id KEK derived from the account password. CPU-heavy: run off the async runtime.
+pub fn new_user_pq_key(
+    user_id: &UserId,
+    account_password: &SecretString,
+    now_ms: i64,
+) -> MastResult<UserPqKey> {
+    let keypair = UserPqKeypair::generate();
+    let params = Argon2KdfParams::generate();
+    let version =
+        u32::try_from(USER_PQ_KEY_VERSION).map_err(|_| MastError::Internal("version".into()))?;
+    let sealed = seal_user_pq_secret(
+        user_id,
+        version,
+        &keypair.secret_key,
+        account_password,
+        &params,
+    )?;
+    Ok(UserPqKey {
+        user_id: user_id.clone(),
+        key_version: USER_PQ_KEY_VERSION,
+        suite_id: CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
+        public_key: keypair.public_key,
+        kdf_params_json: serde_json::to_string(&params)
+            .map_err(|_| MastError::Internal("kdf params".into()))?,
+        encrypted_secret_key: sealed,
+        created_at: now_ms,
+        updated_at: now_ms,
+    })
+}
+
+/// Ensures `user_id` has a `user_pq_keys` row, generating one if missing. Returns
+/// `true` when a key was created. Runs Argon2id inline (CLI / tests); HTTP handlers
+/// use [`crate::routes::auth::ensure_user_pq_key_blocking`].
+pub async fn ensure_user_pq_key<S: Store + ?Sized>(
+    store: &S,
+    user_id: &UserId,
+    account_password: &SecretString,
+    now_ms: i64,
+) -> MastResult<bool> {
+    if store.get_user_pq_key(user_id).await?.is_some() {
+        return Ok(false);
+    }
+    let key = new_user_pq_key(user_id, account_password, now_ms)?;
+    store.upsert_user_pq_key(&key).await?;
+    Ok(true)
+}
+
+/// Unseals the member's PQ secret key with their account password and unwraps their
+/// `user_pq_wrapped` Vault Key. CPU-heavy (Argon2id): run off the async runtime.
+pub fn unwrap_with_user_pq_key(
+    vault: &Vault,
+    user_id: &UserId,
+    pq_key: &UserPqKey,
+    wrapped_vk: &[u8],
+    account_password: &SecretString,
+) -> MastResult<Key256> {
+    let params: Argon2KdfParams = serde_json::from_str(&pq_key.kdf_params_json)
+        .map_err(|_| MastError::Crypto("invalid user PQ key KDF parameters".into()))?;
+    let key_version = u32::try_from(pq_key.key_version)
+        .map_err(|_| MastError::Crypto("invalid user PQ key version".into()))?;
+    let secret = unseal_user_pq_secret(
+        user_id,
+        key_version,
+        &pq_key.encrypted_secret_key,
+        account_password,
+        &params,
+    )
+    .map_err(|_| MastError::Unauthorized("invalid account password".into()))?;
+    unwrap_vault_key_for_user_pq(&vault.id, kek_version(vault)?, user_id, wrapped_vk, &secret)
+}
+
+/// The member's `user_pq_wrapped` wrapper for the Vault's current `kek_version`.
+pub async fn member_pq_wrapper<S: Store + ?Sized>(
+    store: &S,
+    vault: &Vault,
+    user_id: &UserId,
+) -> MastResult<Option<VaultKeyWrapper>> {
+    Ok(store
+        .list_vault_key_wrappers(&vault.id)
+        .await?
+        .into_iter()
+        .find(|w| {
+            w.wrapper_kind == WrapperKind::UserPqWrapped
+                && w.kek_version == vault.kek_version
+                && w.user_id.as_ref() == Some(user_id)
+        }))
+}
+
 /// Unwraps the Vault Key with the master password. Wrong passwords yield `Unauthorized`.
 pub async fn unwrap_with_password<S: Store + ?Sized>(
     store: &S,
     vault: &Vault,
     password: &SecretString,
 ) -> MastResult<Key256> {
+    let wrappers = store.list_vault_key_wrappers(&vault.id).await?;
+    unwrap_master_password_wrappers(vault, &wrappers, password)
+}
+
+/// Synchronous core of [`unwrap_with_password`] over already-loaded wrappers.
+/// CPU-heavy (Argon2id): HTTP handlers run it on a blocking thread.
+pub fn unwrap_master_password_wrappers(
+    vault: &Vault,
+    wrappers: &[VaultKeyWrapper],
+    password: &SecretString,
+) -> MastResult<Key256> {
     let mut saw_wrapper = false;
-    for wrapper in store.list_vault_key_wrappers(&vault.id).await? {
+    for wrapper in wrappers {
         if wrapper.wrapper_kind != WrapperKind::MasterPassword {
             continue;
         }

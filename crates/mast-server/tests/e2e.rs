@@ -316,9 +316,11 @@ async fn http_api_lifecycle_auth_csrf_step_up_vaults_and_recovery() {
     let missing_pw = h
         .post(
             "/api/v1/vaults",
-            json!({"slug": "secure", "display_name": "Secure", "lock_policy": "ram_locked"}),
+            json!({"slug": "secure", "display_name": "Secure", "lock_policy": "ram_locked", "master_password": "short"}),
         )
         .await;
+    // A too-short master password is rejected. (Omitting it entirely is allowed once
+    // the creator has a per-User PQ key: the Vault is PQ-wrapped to them, ADR-0006.)
     assert_eq!(missing_pw.status, StatusCode::UNPROCESSABLE_ENTITY);
     let secure = h
         .post(
