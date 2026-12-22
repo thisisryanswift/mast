@@ -15,8 +15,12 @@ A non-human client identity (such as a coding harness, workspace context, or una
 _Avoid_: Bot, client, harness, worker
 
 **Vault**:
-A User-owned security, namespace, and lock boundary that groups Services and Credentials under a single Vault Key and Vault Lock Policy.
+A security, namespace, and lock boundary—owned by one or more Users via Vault Memberships—that groups Services and Credentials under a single Vault Key and Vault Lock Policy.
 _Avoid_: Folder, project, workspace, environment
+
+**Vault Membership**:
+An explicit role binding (`owner`, `editor`, or `member`) granting a User scoped management, Agent-granting, or JIT approval authority over a Shared Vault, backed by a per-member post-quantum Vault Key wrapper for `ram_locked` Vaults.
+_Avoid_: Team permission, share link, collaborator
 
 **Service**:
 A named upstream integration inside a Vault (such as a remote MCP server, HTTP API target, or SSH host group) exposed to Agents through MAST's policy-enforced endpoints.
