@@ -54,8 +54,8 @@ pub async fn list(
     Ok(Json(json!({ "approvals": approvals })))
 }
 
-/// An Approval Request the caller may view and decide: its designated approver, or
-/// any `owner`/`editor` of the Service's Vault (ADR-0006). Others get `404`.
+/// An Approval Request the caller may view and decide: strictly any current
+/// `owner`/`editor` of the Service's Vault (ADR-0006). Others get `403`/`404`.
 async fn owned_approval(state: &AppState, auth: &AuthUser, id: &str) -> ApiResult<ApprovalRequest> {
     let not_found = || ApiError::not_found("Approval request not found");
     let approval = state
@@ -63,9 +63,6 @@ async fn owned_approval(state: &AppState, auth: &AuthUser, id: &str) -> ApiResul
         .get_approval_request(&ApprovalRequestId::from(id))
         .await?
         .ok_or_else(not_found)?;
-    if approval.approver_user_id == auth.user.id {
-        return Ok(approval);
-    }
     let service = state
         .store
         .get_service_by_id(&approval.service_id)
@@ -121,33 +118,69 @@ async fn pending_event(
 /// `GET /api/v1/approvals/stream`: live `pending_changed` events for the caller.
 ///
 /// Emits an initial snapshot (`action: "sync"`), then one event per created/decided
-/// Approval Request the caller may decide, plus `: keepalive` comments every 15s.
+/// Approval Request the caller may decide, revalidating the caller's session on every
+/// tick so logged-out or expired sessions disconnect immediately.
 pub async fn stream(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.jit.subscribe_stream();
     let user_id = auth.user.id.clone();
+    let session_hash = auth.session.token_hash.clone();
     let stream = futures::stream::unfold(
-        (state, user_id, rx, true),
-        |(state, user_id, mut rx, first)| async move {
+        (state, user_id, session_hash, rx, true),
+        |(state, user_id, session_hash, mut rx, first)| async move {
+            use mast_store::UserRepo;
+            let session_alive = state
+                .store
+                .get_session_by_hash(&session_hash, now_ms())
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if !session_alive {
+                return None;
+            }
             if first {
                 let event = pending_event(&state, &user_id, None).await;
-                return Some((Ok(event), (state, user_id, rx, false)));
+                return Some((Ok(event), (state, user_id, session_hash, rx, false)));
             }
             loop {
-                match rx.recv().await {
-                    Ok(event) if event.approver_user_ids.contains(&user_id) => {
+                match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                    Ok(Ok(event)) if event.approver_user_ids.contains(&user_id) => {
+                        let still_alive = state
+                            .store
+                            .get_session_by_hash(&session_hash, now_ms())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if !still_alive {
+                            return None;
+                        }
                         let out = pending_event(&state, &user_id, Some(&event)).await;
-                        return Some((Ok(out), (state, user_id, rx, false)));
+                        return Some((Ok(out), (state, user_id, session_hash, rx, false)));
                     }
-                    Ok(_) => continue,
+                    Ok(Ok(_)) => continue,
                     // Missed events: resynchronize the count.
-                    Err(RecvError::Lagged(_)) => {
+                    Ok(Err(RecvError::Lagged(_))) => {
                         let out = pending_event(&state, &user_id, None).await;
-                        return Some((Ok(out), (state, user_id, rx, false)));
+                        return Some((Ok(out), (state, user_id, session_hash, rx, false)));
                     }
-                    Err(RecvError::Closed) => return None,
+                    Ok(Err(RecvError::Closed)) => return None,
+                    // Periodic session revalidation & keepalive check.
+                    Err(_) => {
+                        let still_alive = state
+                            .store
+                            .get_session_by_hash(&session_hash, now_ms())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if !still_alive {
+                            return None;
+                        }
+                    }
                 }
             }
         },
@@ -202,42 +235,9 @@ pub async fn decide(
             ));
         }
     };
-    // Unlock + Approve: unwrap with the approver's own PQ wrapper (account password)
-    // or the legacy master password, exactly like `POST /vaults/{id}/unlock`. The key
-    // is withdrawn again if the decision itself fails.
-    let mut unlocked_here = None;
-    if !matches!(decision, DecisionAction::Deny)
-        && let Some(password) = password.as_ref()
-        && let Some(vault) = approval_vault(&state, &approval).await?
-        && vault.lock_policy == VaultLockPolicy::RamLocked
-        && !state.is_vault_unlocked(&vault)
-    {
-        let key =
-            match super::vaults::unlock_ram_locked(&state, &vault, &auth.user.id, password).await {
-                Ok(key) => key,
-                Err(error) => {
-                    audit_user(
-                        &*state.store,
-                        &auth.user.id,
-                        "vault.unlock_failed",
-                        AuditDecision::Deny,
-                        "password unlock failed during approval",
-                        Some(&vault.id),
-                        Some(&approval.service_id),
-                        json!({ "approval_id": approval.id }),
-                    )
-                    .await?;
-                    return Err(error);
-                }
-            };
-        state.keyring.unlock(
-            vault.id.clone(),
-            key,
-            vault.lock_policy,
-            vault.auto_lock_seconds,
-        );
-        unlocked_here = Some(vault);
-    }
+    // Delegate Unlock & Approve directly to JitCoordinator so the unwrapped Vault Key
+    // stays private until the atomic approval decision commits (never published to the
+    // global keyring on a failed or raced decision).
     let decided = state
         .jit
         .decide_approval(
@@ -245,41 +245,36 @@ pub async fn decide(
                 approval_id: approval.id.clone(),
                 approver_user_id: auth.user.id.clone(),
                 decision,
-                vault_master_password: None,
+                vault_master_password: password,
             },
             now_ms(),
         )
         .await;
-    if let Some(vault) = &unlocked_here {
-        if decided.is_err() {
-            state.keyring.lock(&vault.id);
-        } else {
-            audit_user(
-                &*state.store,
-                &auth.user.id,
-                "vault.unlocked",
-                AuditDecision::Info,
-                "vault unlocked during approval",
-                Some(&vault.id),
-                Some(&approval.service_id),
-                json!({ "approval_id": approval.id, "slug": vault.slug }),
-            )
-            .await?;
-        }
-    }
-    let mut output = decided.map_err(|error| match error {
+    let output = decided.map_err(|error| match error {
         MastError::VaultLocked(message) => ApiError::vault_locked(message),
         MastError::Crypto(_) | MastError::Unauthorized(_) => {
-            ApiError::forbidden("Invalid vault master password")
+            ApiError::forbidden("Invalid vault password")
         }
         other => other.into(),
     })?;
+    if output.vault_unlocked
+        && let Some(vault) = approval_vault(&state, &output.approval).await?
+    {
+        audit_user(
+            &*state.store,
+            &auth.user.id,
+            "vault.unlocked",
+            AuditDecision::Info,
+            "vault unlocked during approval",
+            Some(&vault.id),
+            Some(&approval.service_id),
+            json!({ "approval_id": approval.id, "slug": vault.slug }),
+        )
+        .await?;
+    }
     let mut response = json!({ "approval": approval_dto(&state, &output.approval).await? });
     if let Some(lease_id) = output.lease_id {
         response["lease_id"] = lease_id.to_string().into();
-    }
-    if unlocked_here.is_some() {
-        output.vault_unlocked = true;
     }
     if output.vault_unlocked {
         response["vault_unlocked"] = true.into();

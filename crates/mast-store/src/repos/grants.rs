@@ -66,12 +66,13 @@ impl GrantRepo for SqliteStore {
         let mut qb = QueryBuilder::new(
             "SELECT g.* FROM grants g \
              JOIN services s ON s.id = g.service_id \
-             JOIN vaults v ON v.id = s.vault_id \
              JOIN agents a ON a.id = g.agent_id \
-             WHERE (v.owner_user_id = ",
+             WHERE (EXISTS ( \
+                 SELECT 1 FROM vault_members vm \
+                 WHERE vm.vault_id = s.vault_id AND vm.user_id = ",
         );
         qb.push_bind(user_id.as_str())
-            .push(" OR a.owner_user_id = ")
+            .push(") OR a.owner_user_id = ")
             .push_bind(user_id.as_str())
             .push(")");
         if let Some(agent_id) = &filter.agent_id {

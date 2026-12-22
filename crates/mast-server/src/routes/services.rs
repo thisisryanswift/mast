@@ -1014,9 +1014,13 @@ pub async fn oauth_callback(
         Some(vault) => vault,
         None => return Redirect::to("/vaults?oauth=connected").into_response(),
     };
+    let actor = pending_info
+        .as_ref()
+        .map(|(initiator_id, _)| initiator_id)
+        .unwrap_or(&vault.owner_user_id);
     let _ = audit_user(
         &*state.store,
-        &vault.owner_user_id,
+        actor,
         "service.oauth_connected",
         AuditDecision::Info,
         "upstream OAuth 2.1 connected (server callback)",

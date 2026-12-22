@@ -19,3 +19,25 @@ pub use traits::{
     GrantListFilter, GrantRepo, InboundOAuthRepo, InviteRepo, NotificationRepo, OAuthFlowRepo,
     OidcRepo, ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
 };
+
+/// Single source of truth for ADR-0006 Grant entitlement: a Grant remains effective
+/// ONLY while its granter (`grant.granted_by_user_id`) still holds a live membership
+/// in `vault_members` entitling them to grant that Agent:
+/// - `owner` or `editor`: may grant any Agent
+/// - `member`: may grant only their own Agents (`agent.owner_user_id == granter`)
+///
+/// Removed or demoted founders/members immediately lose Grant authority.
+pub async fn grant_granter_is_authorized<S: Store + ?Sized>(
+    store: &S,
+    vault: &mast_core::Vault,
+    agent: &mast_core::Agent,
+    grant: &mast_core::Grant,
+) -> mast_core::MastResult<bool> {
+    let Some(member) = store
+        .get_vault_member(&vault.id, &grant.granted_by_user_id)
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(member.role.can_grant_any_agent() || agent.owner_user_id == grant.granted_by_user_id)
+}

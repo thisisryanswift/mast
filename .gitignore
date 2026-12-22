@@ -17,3 +17,8 @@ web/packages/sdk/dist/
 .DS_Store
 *.log
 /tmp/
+mast-host.key
+*.key
+/ca/
+*.mastkit
+*recovery*.txt

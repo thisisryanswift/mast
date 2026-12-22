@@ -101,13 +101,17 @@ export function ServicesPage() {
   const { slug = "" } = useParams();
   const api = useApi();
   const [params, setParams] = useSearchParams();
+  const vaultIdParam = params.get("vault_id");
   const data = useResource(async () => {
     const { vaults } = await api.listVaults();
-    const vault = vaults.find((v) => v.slug === slug);
+    const vault =
+      (vaultIdParam ? vaults.find((v) => v.id === vaultIdParam) : undefined) ??
+      vaults.find((v) => v.id === slug) ??
+      vaults.find((v) => v.slug === slug);
     if (!vault) return { vault: null, services: [] as ServiceDto[] };
     const { services } = await api.listServices(vault.id);
     return { vault, services };
-  }, [slug]);
+  }, [slug, vaultIdParam]);
   const [adding, setAdding] = useState(false);
   const [connecting, setConnecting] = useState<ServiceDto | null>(null);
   const [editing, setEditing] = useState<ServiceDto | null>(null);

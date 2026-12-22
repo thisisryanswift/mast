@@ -52,6 +52,7 @@ VOLUME /data
 # 8443: HTTP API + Web UI + MCP gateway. 8446: optional HTTPS CONNECT (MITM) proxy
 # (enable with `--proxy-bind 0.0.0.0:8446`).
 EXPOSE 8443 8446
-ENV RUST_LOG=info,sqlx=warn
+ENV RUST_LOG=info,sqlx=warn \
+    MAST_PUBLIC_URL=http://localhost:8443
 ENTRYPOINT ["mast"]
 CMD ["serve", "--bind", "0.0.0.0:8443", "--db", "/data/mast.db", "--host-key", "/data/mast-host.key", "--ca-dir", "/data/ca"]

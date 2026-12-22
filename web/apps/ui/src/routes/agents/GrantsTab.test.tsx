@@ -124,7 +124,7 @@ describe("Grants — Shared With My Agents (inbound cross-User Grants)", () => {
     const row = within(shared).getByRole("listitem", { name: "Inbound grant bob-bot from @admin" });
     expect(within(row).getByText("@admin")).toBeInTheDocument();
     expect(within(row).getByLabelText("MCP endpoint")).toHaveTextContent("/mcp/u/admin/work/github");
-    expect(within(row).getByLabelText("HTTP proxy endpoint")).toHaveTextContent("/proxy/u/admin/work/github/");
+    expect(within(row).queryByLabelText("HTTP proxy endpoint")).not.toBeInTheDocument();
     const rules = within(row).getByRole("list", { name: "Granted rules" });
     expect(within(rules).getByText("list_repos")).toBeInTheDocument();
     expect(within(rules).getByText("create_issue")).toBeInTheDocument();

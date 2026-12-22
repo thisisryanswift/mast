@@ -123,29 +123,20 @@ pub async fn active_grant(
         .then_some(grant))
 }
 
-/// A Grant only counts while its granter is entitled to it (ADR-0006): the Vault's
-/// owning User, a current `owner`/`editor`, or a current `member` granting their own
-/// Agent. Removing or demoting a member silently disables the Grants they made.
+/// A Grant only counts while its granter is entitled to it (ADR-0006): a current
+/// `owner`/`editor`, or a current `member` granting their own Agent. Removing or
+/// demoting any user (including the original creator) immediately disables Grants
+/// they made that exceed their live role.
 pub async fn granter_authorized(
     state: &AppState,
     grant: &Grant,
     vault: &Vault,
     agent: &Agent,
 ) -> ApiResult<bool> {
-    use mast_store::VaultMemberRepo;
     if grant.agent_id != agent.id {
         return Ok(false);
     }
-    if grant.granted_by_user_id == vault.owner_user_id {
-        return Ok(true);
-    }
-    Ok(state
-        .store
-        .get_vault_member(&vault.id, &grant.granted_by_user_id)
-        .await?
-        .is_some_and(|member| {
-            member.role.can_grant_any_agent() || agent.owner_user_id == grant.granted_by_user_id
-        }))
+    Ok(mast_store::grant_granter_is_authorized(&*state.store, vault, agent, grant).await?)
 }
 
 /// A `/mcp/...` or `/proxy/...` target: optional owner username, Vault slug, Service slug.

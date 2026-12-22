@@ -228,5 +228,12 @@ pub async fn manageable_grant(
             "Vault members may only manage Grants for their own Agents",
         ));
     }
+    // A plain `member` may never override, rewrite rules on, or un-revoke a Grant
+    // authored by an `owner` or `editor`.
+    if !role.can_grant_any_agent() && grant.granted_by_user_id != auth.user.id {
+        return Err(ApiError::forbidden(
+            "Vault members may not modify Grants created by a Vault owner or editor",
+        ));
+    }
     Ok((vault, grant))
 }

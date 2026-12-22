@@ -225,15 +225,33 @@ impl VaultRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
-        let res = sqlx::query("UPDATE vaults SET kek_version = ?, updated_at = ? WHERE id = ?")
-            .bind(new_kek_version)
-            .bind(now_ms)
-            .bind(vault_id.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(crate::error::map_sqlx)?;
+        let old_kek_version = new_kek_version - 1;
+        let res = sqlx::query(
+            "UPDATE vaults SET kek_version = ?, updated_at = ? \
+             WHERE id = ? AND kek_version = ?",
+        )
+        .bind(new_kek_version)
+        .bind(now_ms)
+        .bind(vault_id.as_str())
+        .bind(old_kek_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::map_sqlx)?;
         if res.rows_affected() == 0 {
-            return Err(MastError::NotFound("vault not found".to_string()));
+            return Err(MastError::Conflict(
+                "vault key version changed concurrently during rotation".to_string(),
+            ));
+        }
+        let stored_cred_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM credentials WHERE vault_id = ?")
+                .bind(vault_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(crate::error::map_sqlx)?;
+        if stored_cred_count as usize != credentials.len() {
+            return Err(MastError::Conflict(
+                "vault credentials changed concurrently during key rotation".to_string(),
+            ));
         }
         sqlx::query("DELETE FROM vault_key_wrappers WHERE vault_id = ?")
             .bind(vault_id.as_str())
@@ -270,9 +288,9 @@ impl VaultRepo for SqliteStore {
                     "credential vault_id mismatch during rotation".to_string(),
                 ));
             }
-            sqlx::query(
+            let updated = sqlx::query(
                 "UPDATE credentials SET suite_id = ?, key_version = ?, wrapped_dek = ?, \
-                 ciphertext = ?, updated_at = ? WHERE id = ? AND vault_id = ?",
+                 ciphertext = ?, updated_at = ? WHERE id = ? AND vault_id = ? AND key_version = ?",
             )
             .bind(c.suite_id.as_str())
             .bind(c.key_version)
@@ -281,9 +299,15 @@ impl VaultRepo for SqliteStore {
             .bind(now_ms)
             .bind(c.id.as_str())
             .bind(vault_id.as_str())
+            .bind(old_kek_version)
             .execute(&mut *tx)
             .await
             .map_err(crate::error::map_sqlx)?;
+            if updated.rows_affected() == 0 {
+                return Err(MastError::Conflict(
+                    "credential changed concurrently during key rotation".to_string(),
+                ));
+            }
         }
         tx.commit().await.map_err(crate::error::map_sqlx)
     }

@@ -929,11 +929,27 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         service_id: &ServiceId,
         now_ms: i64,
     ) -> MastResult<Option<Grant>> {
-        Ok(self
+        let Some(grant) = self
             .store
             .get_grant_by_agent_and_service(agent_id, service_id)
             .await?
-            .filter(|grant| active(grant, now_ms)))
+            .filter(|grant| active(grant, now_ms))
+        else {
+            return Ok(None);
+        };
+        let Some(agent) = self.store.get_agent_by_id(agent_id).await? else {
+            return Ok(None);
+        };
+        let Some(service) = self.store.get_service_by_id(service_id).await? else {
+            return Ok(None);
+        };
+        let Some(vault) = self.store.get_vault_by_id(&service.vault_id).await? else {
+            return Ok(None);
+        };
+        if !mast_store::grant_granter_is_authorized(&*self.store, &vault, &agent, &grant).await? {
+            return Ok(None);
+        }
+        Ok(Some(grant))
     }
 
     pub(crate) async fn bundle_catalog(
@@ -1390,6 +1406,43 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             value = json!({"jsonrpc": "2.0", "id": id, "result": {kind.result_key(): []}});
         } else if value.get("result").is_none() == value.get("error").is_none() {
             return Err(upstream("Invalid upstream catalog response"));
+        } else if let Some(items) = value
+            .get_mut("result")
+            .and_then(|r| r.get_mut(kind.result_key()))
+            .and_then(Value::as_array_mut)
+        {
+            let rules = self.store.list_policy_rules(&access.grant.id).await?;
+            let empty_args = json!({});
+            items.retain(|item| {
+                let capability = match kind {
+                    CatalogKind::Resources => item
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .map(|u| format!("resource:{u}")),
+                    CatalogKind::ResourceTemplates => item
+                        .get("uriTemplate")
+                        .and_then(Value::as_str)
+                        .map(|u| format!("resource:{u}")),
+                    CatalogKind::Prompts => item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(|n| format!("prompt:{n}")),
+                };
+                let Some(capability) = capability else {
+                    return false;
+                };
+                !matches!(
+                    evaluate_policy(PolicyInput {
+                        grant: Some(&access.grant),
+                        rules: &rules,
+                        active_lease: None,
+                        capability: &capability,
+                        args: &empty_args,
+                        now_ms: req.now_ms,
+                    }),
+                    PolicyDecision::Deny { .. }
+                )
+            });
         }
         self.audit(
             access,

@@ -373,8 +373,15 @@ impl<S: Store + ?Sized> OAuthManager<S> {
     ) -> MastResult<StartedOAuthFlow> {
         require_oauth(service)?;
         let vault = self.vault(service).await?;
-        if &vault.owner_user_id != user_id {
-            return Err(MastError::Forbidden("Vault ownership required".into()));
+        if !self
+            .store
+            .get_vault_member(&vault.id, user_id)
+            .await?
+            .is_some_and(|member| member.role.can_edit_services())
+        {
+            return Err(MastError::Forbidden(
+                "Vault owner or editor role required".into(),
+            ));
         }
         let redirect_uri = match callback_mode {
             OAuthCallbackMode::ServerCallback => {
@@ -527,8 +534,15 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             .ok_or_else(|| MastError::NotFound("Service".into()))?;
         require_oauth(&service)?;
         let vault = self.vault(&service).await?;
-        if vault.owner_user_id != flow.initiated_by_user {
-            return Err(MastError::Forbidden("Vault ownership required".into()));
+        if !self
+            .store
+            .get_vault_member(&vault.id, &flow.initiated_by_user)
+            .await?
+            .is_some_and(|member| member.role.can_edit_services())
+        {
+            return Err(MastError::Forbidden(
+                "Vault owner or editor role required".into(),
+            ));
         }
         let _lock = self.service_lock(&service.id).await.lock_owned().await;
         let key = self.keyring.get(&service.vault_id)?;

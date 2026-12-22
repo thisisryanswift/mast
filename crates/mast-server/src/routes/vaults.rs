@@ -485,6 +485,7 @@ pub async fn add_member(
     ApiJson(body): ApiJson<AddMemberBody>,
 ) -> ApiResult<Response> {
     require_step_up(&auth, state.step_up_window_ms)?;
+    let _key_guard = state.vault_key_lock.lock().await;
     let vault = require_vault_owner(&state, &auth, &id).await?;
     let role = parse_role(&body.role)?;
     let target = state
@@ -609,6 +610,7 @@ pub async fn remove_member(
     Path((id, user_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
+    let _key_guard = state.vault_key_lock.lock().await;
     let vault = require_vault_owner(&state, &auth, &id).await?;
     let user_id = UserId::from(user_id.as_str());
     // The store refuses removing the last owner with `409 conflict`.
@@ -641,6 +643,7 @@ pub async fn rotate_key(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
+    let _key_guard = state.vault_key_lock.lock().await;
     let vault = require_vault_owner(&state, &auth, &id).await?;
     let old_vk = state
         .keyring

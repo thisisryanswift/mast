@@ -33,7 +33,8 @@ export function VaultsPage() {
   const [recovery, setRecovery] = useState<VaultDto | null>(null);
   const [editing, setEditing] = useState<VaultDto | null>(null);
   const [deleting, setDeleting] = useState<VaultDto | null>(null);
-  const [membersOf, setMembersOf] = useState<VaultDto | null>(null);
+  const [membersVaultId, setMembersVaultId] = useState<string | null>(null);
+  const membersOf = vaults.data?.find((v) => v.id === membersVaultId) ?? null;
 
   useEffect(() => {
     const h = () => void vaults.reload();
@@ -85,7 +86,7 @@ export function VaultsPage() {
                 onRecovery={() => setRecovery(v)}
                 onEdit={canManageVault(v) ? () => setEditing(v) : undefined}
                 onDelete={canManageVault(v) ? () => setDeleting(v) : undefined}
-                onMembers={() => setMembersOf(v)}
+                onMembers={() => setMembersVaultId(v.id)}
               />
             </li>
           ))}
@@ -102,7 +103,7 @@ export function VaultsPage() {
       <RecoveryKitDialog vault={recovery} onClose={() => setRecovery(null)} />
       <VaultMembersDialog
         vault={membersOf}
-        onClose={() => setMembersOf(null)}
+        onClose={() => setMembersVaultId(null)}
         onChanged={(v) => {
           if (v) replace(v);
           void vaults.reload();
@@ -218,7 +219,7 @@ export function VaultCard({
           </Button>
         )}
         <Link
-          to={`/vaults/${encodeURIComponent(v.slug)}/services`}
+          to={`/vaults/${encodeURIComponent(v.slug)}/services?vault_id=${encodeURIComponent(v.id)}`}
           className="ml-auto inline-flex items-center gap-1 text-xs text-accent hover:underline"
         >
           Services <ArrowRight className="h-3 w-3" />
@@ -271,11 +272,11 @@ export function UnlockVaultDialog({
       onClose={close}
       size="sm"
       title={`Unlock ${vault?.display_name ?? "Vault"}`}
-      description="This Vault is RAM-Locked. Enter its master password to derive the Vault Key (Argon2id) into memory."
+      description="This Vault is RAM-Locked. Enter your account password (PQ-wrapped Vault Key) or the vault's master password to unseal it into memory."
     >
       <form onSubmit={submit} className="flex flex-col gap-4">
         {error && <Alert tone="danger">{error}</Alert>}
-        <Field label="Master password">
+        <Field label="Account password (or master password)">
           {(id) => (
             <Input id={id} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
           )}
@@ -316,12 +317,13 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
     setError(null);
     try {
       const mins = Number(f.auto_lock_minutes);
+      const trimmedMaster = f.master_password.trim();
       const r = await api.createVault({
         slug: f.slug,
         display_name: f.display_name.trim(),
         lock_policy: f.lock_policy,
         auto_lock_seconds: f.auto_lock_minutes && mins > 0 ? Math.round(mins * 60) : null,
-        master_password: f.lock_policy === "ram_locked" ? f.master_password : undefined,
+        master_password: f.lock_policy === "ram_locked" && trimmedMaster ? trimmedMaster : undefined,
         unmatched_host_policy: f.unmatched_host_policy,
       });
       onCreated(r.vault);
@@ -371,9 +373,12 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
           )}
         </Field>
         {f.lock_policy === "ram_locked" && (
-          <Field label="Vault master password">
+          <Field
+            label="Vault master password (optional)"
+            hint="Leave blank to unlock with your account password via ML-KEM-768 + X25519 key wrapping, or set a 12+ character fallback master password."
+          >
             {(id) => (
-              <Input id={id} type="password" autoComplete="new-password" required minLength={12} value={f.master_password} onChange={(e) => setF((s) => ({ ...s, master_password: e.target.value }))} />
+              <Input id={id} type="password" autoComplete="new-password" minLength={12} value={f.master_password} onChange={(e) => setF((s) => ({ ...s, master_password: e.target.value }))} />
             )}
           </Field>
         )}

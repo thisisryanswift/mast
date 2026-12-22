@@ -609,12 +609,11 @@ impl<S: Store + 'static> JitCoordinator<S> {
             .get_vault_by_id(&service.vault_id)
             .await?
             .ok_or_else(|| MastError::NotFound("vault not found".into()))?;
-        let is_approver = approval.approver_user_id == input.approver_user_id
-            || self
-                .store
-                .get_vault_member(&vault.id, &input.approver_user_id)
-                .await?
-                .is_some_and(|member| member.role.can_approve());
+        let is_approver = self
+            .store
+            .get_vault_member(&vault.id, &input.approver_user_id)
+            .await?
+            .is_some_and(|member| member.role.can_approve());
         if !is_approver {
             return Err(MastError::Forbidden(
                 "only a vault owner or editor may decide this approval request".into(),
@@ -799,10 +798,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             lease_id: lease_id.clone(),
             decided_at: decided.decided_at.unwrap_or(now_ms),
         });
-        let mut approvers = self.approvers(&vault).await?;
-        if !approvers.contains(&decided.approver_user_id) {
-            approvers.push(decided.approver_user_id.clone());
-        }
+        let approvers = self.approvers(&vault).await?;
         self.publish_stream(
             &decided.id,
             &vault,
@@ -832,23 +828,36 @@ impl<S: Store + 'static> JitCoordinator<S> {
         password: &SecretString,
     ) -> MastResult<Key256> {
         let wrappers = self.store.list_vault_key_wrappers(&vault.id).await?;
+        let mut pq_error = None;
         if let Some(wrapper) = wrappers.iter().find(|w| {
             w.wrapper_kind == WrapperKind::UserPqWrapped
                 && w.kek_version == vault.kek_version
                 && w.user_id.as_ref() == Some(user_id)
         }) {
-            return self
+            match self
                 .unwrap_with_user_pq(vault, user_id, &wrapper.wrapped_vk, password)
-                .await;
+                .await
+            {
+                Ok(key) => return Ok(key),
+                Err(err) => {
+                    // Non-owner members with a PQ wrapper must unlock with their own
+                    // account password, never a legacy Vault master password. Only the
+                    // Vault's owner may fall back to a legacy master-password wrapper.
+                    if user_id != &vault.owner_user_id {
+                        return Err(err);
+                    }
+                    pq_error = Some(err);
+                }
+            }
         }
         let mut candidates = wrappers
             .iter()
             .filter(|w| w.wrapper_kind == WrapperKind::MasterPassword)
             .peekable();
         if candidates.peek().is_none() {
-            return Err(MastError::VaultLocked(
-                "vault has no master password wrapper".into(),
-            ));
+            return Err(pq_error.unwrap_or_else(|| {
+                MastError::VaultLocked("vault has no master password wrapper".into())
+            }));
         }
         for wrapper in candidates {
             let Some(params) = wrapper

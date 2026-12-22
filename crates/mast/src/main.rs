@@ -244,7 +244,12 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     let store = Arc::new(open_store(&storage.db).await?);
     let host_key =
         mast_crypto::load_or_create_host_key(&storage.host_key).map_err(|e| e.to_string())?;
-    let mut config = ServerConfig::new(public_url.unwrap_or_else(|| format!("http://{bind}")));
+    let default_public = if bind.ip().is_unspecified() {
+        format!("http://localhost:{}", bind.port())
+    } else {
+        format!("http://{bind}")
+    };
+    let mut config = ServerConfig::new(public_url.unwrap_or(default_public));
     config.jit_hold = Duration::from_secs(jit_hold_secs);
     if let Some(path) = &oidc_config {
         config.oidc_providers = load_oidc_config(path)?;

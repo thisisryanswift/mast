@@ -22,8 +22,9 @@ services:
       - mast-data:/data
     environment:
       RUST_LOG: "info,sqlx=warn"
-      # Externally visible origin (must match the URL users open in the browser).
-      # MAST_PUBLIC_URL: "https://mast.example.com"
+      # Externally visible origin (must match the URL users open in the browser;
+      # replace with https://your-host.example.com behind a TLS reverse proxy).
+      MAST_PUBLIC_URL: "http://localhost:8443"
       # Explicit CONNECT proxy listener for http_upstream Services; its Root CA is
       # persisted under /data/ca and served at /api/v1/ca/cert.
       # MAST_PROXY_BIND: "0.0.0.0:8446"
@@ -34,6 +35,8 @@ services:
     # volumes for OIDC config:
     #   - ./oidc.json:/config/oidc.json:ro
     read_only: true
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
     cap_drop:

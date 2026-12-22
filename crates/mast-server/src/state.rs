@@ -319,6 +319,8 @@ pub struct AppInner {
     pub challenges: RwLock<HashMap<String, PendingWebAuthnChallenge>>,
     pub auth_limiter: AuthRateLimiter,
     pub kdf_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Serializes Vault Key rotations against concurrent membership / wrapper writes.
+    pub vault_key_lock: tokio::sync::Mutex<()>,
     pub public_base_url: String,
     pub public_origin: String,
     /// Origins accepted by the CSRF check (the public origin, plus the `localhost`
@@ -399,6 +401,7 @@ impl AppState {
             challenges: RwLock::default(),
             auth_limiter: AuthRateLimiter::new(60_000, 20),
             kdf_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            vault_key_lock: tokio::sync::Mutex::new(()),
             public_origin: public.origin().ascii_serialization(),
             allowed_origins,
             cookie_secure: public.scheme() == "https",

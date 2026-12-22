@@ -222,7 +222,13 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
               )}
             </Field>
           </div>
-          <Button type="submit" variant="primary" disabled={!newUser || (!!busy && busy !== "add")} loading={busy === "add"}>
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={!newUser || (ramLocked && !vault.unlocked) || (!!busy && busy !== "add")}
+            title={ramLocked && !vault.unlocked ? "Unlock the Vault first" : undefined}
+            loading={busy === "add"}
+          >
             <UserPlus className="h-4 w-4" /> Add
           </Button>
         </form>
@@ -248,7 +254,9 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
           </div>
           {confirmRotate && (
             <Alert tone="warning" title="Rotate the Vault Key now?">
-              <span className="block">Removed members lose any cached copy of the old key. This cannot be undone.</span>
+              <span className="block">
+                Removed members lose any cached copy of the old key. Existing Recovery Kits and legacy master-password wrappers stop working — export a fresh Recovery Kit after rotating. This cannot be undone.
+              </span>
               <span className="mt-2 flex gap-2">
                 <Button size="sm" variant="ghost" onClick={() => setConfirmRotate(false)}>
                   Cancel

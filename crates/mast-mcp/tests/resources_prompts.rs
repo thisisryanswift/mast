@@ -37,7 +37,17 @@ async fn resource_and_prompt_catalogs_are_forwarded_and_audited() {
         "file:///docs/{name}"
     );
     let prompts = f.direct(&f.full, rpc("prompts/list", json!({}))).await;
-    assert_eq!(prompts["result"]["prompts"][0]["name"], "summarize");
+    let prompt_names: Vec<_> = prompts["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(prompt_names.contains(&"summarize"));
+    assert!(
+        !prompt_names.contains(&"dangerous"),
+        "denied prompt must be filtered out: {prompt_names:?}"
+    );
 
     assert_eq!(
         f.upstream_methods("full").await,
@@ -407,6 +417,7 @@ impl Fixture {
             let rules: Vec<_> = [
                 ("echo", PolicyEffect::Allow),
                 ("resource:file:///docs/readme.md", PolicyEffect::Allow),
+                ("resource:file:///docs/{name}", PolicyEffect::Allow),
                 ("resource:file:///secret/**", PolicyEffect::Deny),
                 ("prompt:summarize", PolicyEffect::Allow),
                 ("prompt:dangerous", PolicyEffect::Deny),

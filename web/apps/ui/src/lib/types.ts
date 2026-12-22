@@ -183,7 +183,6 @@ export type ProxyConfigInput = {
   allowed_cidrs?: string[];
   /** Literal path prefix; longest match wins when Services share a host in a Vault. */
   path_prefix?: string;
-  cookie_value?: string;
 };
 
 export type CreateServiceRequest = {
@@ -412,7 +411,7 @@ export type AuditVerifyResponse = {
 export type PendingChangedEvent = {
   pending_count: number;
   approval_id?: string;
-  action: "created" | "decided" | "expired";
+  action: "created" | "decided" | "expired" | "sync";
 };
 
 // §9 OIDC SSO

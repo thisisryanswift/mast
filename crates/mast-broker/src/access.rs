@@ -40,7 +40,7 @@ impl Access<'_> {
         {
             return Err(forbidden());
         }
-        store
+        let Some(grant) = store
             .get_grant_by_agent_and_service(&self.agent.id, &self.service.id)
             .await?
             .filter(|grant| {
@@ -48,10 +48,15 @@ impl Access<'_> {
                     && grant.service_id == self.service.id
                     && grant.revoked_at.is_none()
                     && grant.expires_at.is_none_or(|expiry| expiry > self.now_ms)
-                    && grant.granted_by_user_id == self.vault.owner_user_id
                     && expected.is_none_or(|expected| expected.id == grant.id)
             })
-            .ok_or_else(forbidden)
+        else {
+            return Err(forbidden());
+        };
+        if !mast_store::grant_granter_is_authorized(store, self.vault, self.agent, &grant).await? {
+            return Err(forbidden());
+        }
+        Ok(grant)
     }
 
     pub async fn policy(

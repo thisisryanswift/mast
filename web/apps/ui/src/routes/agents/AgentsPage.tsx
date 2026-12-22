@@ -489,11 +489,20 @@ function GrantsTab() {
 }
 
 /** Agent-plane endpoints for an inbound cross-User Grant (`/mcp/u/<owner>/…`, `/proxy/u/<owner>/…`). */
-export function inboundEndpoints(g: GrantDto): { mcp: string; proxy: string } {
+export function inboundEndpoints(g: GrantDto): { mcp?: string; proxy?: string } {
+  if (g.mcp_endpoint_path === "") {
+    return {};
+  }
+  if (g.mcp_endpoint_path?.startsWith("/proxy/")) {
+    return { proxy: g.mcp_endpoint_path.endsWith("/") ? g.mcp_endpoint_path : `${g.mcp_endpoint_path}/` };
+  }
+  if (g.mcp_endpoint_path?.startsWith("/mcp/")) {
+    return { mcp: g.mcp_endpoint_path };
+  }
   const owner = encodeURIComponent(g.owner_username ?? "");
   const tail = `${encodeURIComponent(g.vault_slug)}/${encodeURIComponent(g.service_slug)}`;
   return {
-    mcp: g.mcp_endpoint_path ?? `/mcp/u/${owner}/${tail}`,
+    mcp: `/mcp/u/${owner}/${tail}`,
     proxy: `/proxy/u/${owner}/${tail}/`,
   };
 }
@@ -531,8 +540,8 @@ function InboundGrants({ grants }: { grants: GrantDto[] }) {
                     <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>
                   </span>
                 </div>
-                <EndpointRow label="MCP" path={ep.mcp} />
-                <EndpointRow label="HTTP proxy" path={ep.proxy} />
+                {ep.mcp && <EndpointRow label="MCP" path={ep.mcp} />}
+                {ep.proxy && <EndpointRow label="HTTP proxy" path={ep.proxy} />}
                 {g.rules.length === 0 ? (
                   <p className="text-xs text-muted">No Policy Rules — unknown capabilities fall back to {g.unknown_tool_action}.</p>
                 ) : (

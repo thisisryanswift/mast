@@ -1197,3 +1197,262 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
 
     assert_audit_valid(&mut h).await;
 }
+
+// ---------------------------------------------------------------------------
+// 6. Wave 4 security regressions (Shared Vault RBAC, broker, Bundles, OAuth)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wave4_shared_vault_security_regressions() {
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let upstream = echo_upstream().await;
+    let _personal = h.setup_alice().await;
+    let alice = h.cookie.clone();
+    let alice_id = h.get("/api/v1/auth/me").await.body["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let (carol, carol_id, _) = h.invite_user("carol", CAROL_PASSWORD).await;
+
+    // Alice creates Shared Vault `ops` and adds Bob (editor) and Carol (member).
+    h.cookie = alice.clone();
+    let ops = h
+        .post(
+            "/api/v1/vaults",
+            json!({"slug": "ops", "display_name": "Ops", "lock_policy": "auto_unlock"}),
+        )
+        .await;
+    assert_eq!(ops.status, StatusCode::CREATED, "{:?}", ops.body);
+    let ops_id = ops.body["vault"]["id"].as_str().unwrap().to_owned();
+    for (uid, role) in [(&bob_id, "editor"), (&carol_id, "member")] {
+        let added = h
+            .post(
+                &format!("/api/v1/vaults/{ops_id}/members"),
+                json!({"user_id": uid, "role": role}),
+            )
+            .await;
+        assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
+    }
+
+    // Create an HTTP upstream Service and an OAuth MCP Service inside `ops`.
+    let api_svc = h
+        .post(
+            &format!("/api/v1/vaults/{ops_id}/services"),
+            json!({
+                "slug": "api", "display_name": "Ops API", "service_kind": "http_upstream",
+                "upstream_url": upstream, "auth_mode": "static_bearer",
+                "static_secret": {"value": "echo-api-token", "cookie_value": "echo-cookie-secret"},
+                "proxy_config": {"header_prefix": "Bearer ", "cookie_name": "sid"}
+            }),
+        )
+        .await;
+    assert_eq!(api_svc.status, StatusCode::CREATED, "{:?}", api_svc.body);
+    let api_svc_id = api_svc.body["service"]["id"].as_str().unwrap().to_owned();
+
+    let dns_id = h.connect_dns(&demo, &ops_id, "dns").await;
+    let (alice_agent, alice_token) = h.agent_with_token("alice-bot").await;
+    h.cookie = carol.clone();
+    let (carol_agent, carol_token) = h.agent_with_token("carol-bot").await;
+
+    // (1) Editor-created Grant works through the HTTP broker (`/proxy/u/...`).
+    h.cookie = bob.clone();
+    let bob_grant = h
+        .grant(
+            &carol_agent,
+            &api_svc_id,
+            json!([{"capability": "GET /v1/*", "effect": "allow"}]),
+        )
+        .await;
+    let bob_grant_id = bob_grant["id"].as_str().unwrap().to_owned();
+    let proxied = h
+        .agent(
+            Method::GET,
+            "/proxy/u/alice/ops/api/v1/health",
+            &carol_token,
+            None,
+        )
+        .await;
+    assert_eq!(proxied.status, StatusCode::OK, "{:?}", proxied.body);
+    assert_eq!(proxied.body["auth_ok"], true);
+
+    // (2) Plain `member` cannot un-revoke or rewrite rules on an editor/owner Grant
+    //     for their own Agent.
+    let revoked = h
+        .patch(
+            &format!("/api/v1/grants/{bob_grant_id}"),
+            json!({"revoked": true}),
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::OK, "{:?}", revoked.body);
+    h.cookie = carol.clone();
+    let unrevoke = h
+        .patch(
+            &format!("/api/v1/grants/{bob_grant_id}"),
+            json!({"revoked": false}),
+        )
+        .await;
+    assert_eq!(
+        unrevoke.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        unrevoke.body
+    );
+    let rewrite = h
+        .send(
+            Method::PUT,
+            &format!("/api/v1/grants/{bob_grant_id}/rules"),
+            Some(json!({"rules": [{"capability": "*", "effect": "allow"}]})),
+            true,
+        )
+        .await;
+    assert_eq!(rewrite.status, StatusCode::FORBIDDEN, "{:?}", rewrite.body);
+
+    // (3) Shared Vault `editor` can start OAuth enrollment on a Shared Vault Service.
+    h.cookie = bob.clone();
+    let oauth_start = h
+        .post(
+            &format!("/api/v1/services/{dns_id}/oauth/start"),
+            json!({"callback_mode": "server_callback"}),
+        )
+        .await;
+    assert_eq!(oauth_start.status, StatusCode::OK, "{:?}", oauth_start.body);
+
+    // (4) Removed founding owner loses direct MCP, Bundle, AND JIT Approval authority.
+    h.cookie = alice.clone();
+    h.grant(
+        &alice_agent,
+        &dns_id,
+        json!([{"capability": "list_zones", "effect": "allow"}]),
+    )
+    .await;
+    let bundle = h
+        .post(
+            "/api/v1/bundles",
+            json!({
+                "slug": "ops-bundle",
+                "display_name": "Ops Bundle",
+                "services": [{"service_id": dns_id, "tool_prefix": "dns"}]
+            }),
+        )
+        .await;
+    assert_eq!(bundle.status, StatusCode::CREATED, "{:?}", bundle.body);
+
+    // Promote Bob to `owner`, then Bob removes Alice (the founding owner!) from `ops`.
+    let promoted = h
+        .patch(
+            &format!("/api/v1/vaults/{ops_id}/members/{bob_id}"),
+            json!({"role": "owner"}),
+        )
+        .await;
+    assert_eq!(promoted.status, StatusCode::OK, "{:?}", promoted.body);
+    h.cookie = bob.clone();
+    let removed = h
+        .delete(&format!("/api/v1/vaults/{ops_id}/members/{alice_id}"))
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{:?}", removed.body);
+
+    // Alice's Agent is immediately blocked on both direct MCP and her Bundle.
+    let direct_blocked = h
+        .mcp(
+            "/mcp/u/alice/ops/dns",
+            &alice_token,
+            rpc(
+                1,
+                "initialize",
+                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "a", "version": "1"}}),
+            ),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            direct_blocked.status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "removed owner direct MCP should fail closed: {:?}",
+        direct_blocked
+    );
+    let bundle_blocked = h
+        .mcp(
+            "/mcp/u/alice/bundles/ops-bundle",
+            &alice_token,
+            rpc(2, "tools/list", json!({})),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            bundle_blocked.status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "removed owner Bundle should fail closed: {:?}",
+        bundle_blocked
+    );
+
+    // Carol triggers an `ask` on `dns`; removed founder Alice cannot see or decide it,
+    // while remaining owner Bob approves it cleanly.
+    h.cookie = carol.clone();
+    h.grant(
+        &carol_agent,
+        &dns_id,
+        json!([{"capability": "create_dns_record", "effect": "ask"}]),
+    )
+    .await;
+    let carol_path = "/mcp/u/alice/ops/dns";
+    let carol_session = h.mcp_session(carol_path, &carol_token).await;
+    let ask = h.spawn_call(
+        carol_path,
+        &carol_token,
+        &carol_session,
+        "create_dns_record",
+        dns_record("_wave4.example.com"),
+    );
+
+    h.cookie = bob.clone();
+    let approval = wait_for_pending(&mut h, "dns").await;
+    let approval_id = approval["id"].as_str().unwrap().to_owned();
+
+    h.cookie = alice.clone();
+    let alice_pending = h.get("/api/v1/approvals?status=pending").await;
+    assert!(
+        alice_pending.body["approvals"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "removed founder should not see pending approvals: {:?}",
+        alice_pending.body
+    );
+    let alice_decide = h
+        .post(
+            &format!("/api/v1/approvals/{approval_id}/decide"),
+            json!({"decision": "approve_once"}),
+        )
+        .await;
+    assert!(
+        matches!(
+            alice_decide.status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "removed founder should not be able to decide: {:?}",
+        alice_decide
+    );
+
+    h.cookie = bob.clone();
+    let bob_decide = h
+        .post(
+            &format!("/api/v1/approvals/{approval_id}/decide"),
+            json!({"decision": "approve_once"}),
+        )
+        .await;
+    assert_eq!(bob_decide.status, StatusCode::OK, "{:?}", bob_decide.body);
+    let call_reply = ask.await.unwrap();
+    assert_eq!(
+        call_reply.body["result"]["isError"], false,
+        "{:?}",
+        call_reply.body
+    );
+
+    assert_audit_valid(&mut h).await;
+}
