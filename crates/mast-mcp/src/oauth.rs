@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const SUITE: CryptoSuiteId = CryptoSuiteId::XChaCha20Poly1305V1;
 const FLOW_TTL_MS: i64 = 10 * 60 * 1000;
@@ -742,6 +742,62 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 "Unsupported MCP authentication mode".into(),
             )),
         }
+    }
+
+    /// Returns the current OAuth 2.1 access token for a Service, refreshing it
+    /// first when it is expired or about to expire.
+    ///
+    /// Works for every Service kind with `auth_mode = oauth21` (`mcp_remote` and
+    /// `http_upstream`), so the HTTP broker can inject bearer tokens with the same
+    /// singleflight refresh-token rotation as the MCP gateway.
+    pub async fn get_valid_access_token(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<(CredentialId, Zeroizing<String>)> {
+        require_oauth(service)?;
+        self.keyring.get(&service.vault_id)?;
+        let resource = service_endpoint(service)?;
+        require_secure_discovery(&resource, &resource)?;
+        let (credential, record) = self.tokens(service).await?;
+        if !expiring(&record.tokens, now_ms) {
+            return Ok((
+                credential.id.clone(),
+                Zeroizing::new(record.tokens.access_token.clone()),
+            ));
+        }
+        let observed: [u8; 32] = Sha256::digest(&credential.ciphertext).into();
+        drop(record);
+        self.refresh(service, now_ms, Some(observed), false).await?;
+        let (credential, record) = self.tokens(service).await?;
+        Ok((
+            credential.id.clone(),
+            Zeroizing::new(record.tokens.access_token.clone()),
+        ))
+    }
+
+    /// Forces a refresh after an upstream rejected `rejected_token`
+    /// access token, unless another caller already rotated it (singleflight).
+    pub async fn refresh_access_token_after_unauthorized(
+        &self,
+        service: &Service,
+        rejected_token: &str,
+        now_ms: i64,
+    ) -> MastResult<(CredentialId, Zeroizing<String>)> {
+        require_oauth(service)?;
+        self.keyring.get(&service.vault_id)?;
+        let (credential, record) = self.tokens(service).await?;
+        let observed: Option<[u8; 32]> = (record.tokens.access_token == rejected_token)
+            .then(|| Sha256::digest(&credential.ciphertext).into());
+        drop(record);
+        if observed.is_some() {
+            self.refresh(service, now_ms, observed, true).await?;
+        }
+        let (credential, record) = self.tokens(service).await?;
+        Ok((
+            credential.id.clone(),
+            Zeroizing::new(record.tokens.access_token.clone()),
+        ))
     }
 
     pub async fn refresh_after_unauthorized(

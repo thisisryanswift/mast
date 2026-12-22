@@ -1,16 +1,18 @@
 //! Hybrid wait-then-ticket JIT Approval coordinator (ADR 0004, architecture §6).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use mast_core::{
     ActorKind, Agent, ApprovalRequest, ApprovalRequestId, ApprovalStatus, AuditDecision,
     AuditEventId, DecisionScope, EphemeralLease, Grant, GrantId, LeaseId, MastError, MastResult,
     NewAuditEvent, PolicyEffect, PolicyRule, PolicyRuleId, SecretString, Service, UserId, Vault,
-    VaultLockPolicy, WrapperKind, canonical_json_string, compute_call_hash,
+    VaultId, VaultLockPolicy, WrapperKind, canonical_json_string, compute_call_hash,
 };
 use mast_crypto::{Argon2KdfParams, Key256, VaultKeyRing};
 use mast_store::Store;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
@@ -18,7 +20,7 @@ use tokio::time::Instant;
 use crate::notify::{ApprovalAlert, NotificationDispatcher, decrypt_channel_config};
 
 /// Default inline hold window before falling back to a `pending_approval` ticket.
-pub const DEFAULT_HOLD_WINDOW: Duration = Duration::from_secs(20);
+pub const DEFAULT_HOLD_WINDOW: Duration = Duration::from_secs(60);
 /// Default lifetime of a pending Approval Request.
 pub const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(600);
 /// Window an `approve_once` Lease stays claimable for an idempotent retry.
@@ -40,7 +42,7 @@ pub struct JitConfig {
 }
 
 impl JitConfig {
-    /// Config with the default 20s hold window and 10 minute request TTL.
+    /// Config with the default 60s hold window and 10 minute request TTL.
     pub fn new(public_base_url: impl Into<String>, channel_enc_key: Key256) -> Self {
         Self {
             hold_window: DEFAULT_HOLD_WINDOW,
@@ -123,9 +125,13 @@ impl DecisionAction {
 #[derive(Clone, Debug)]
 pub struct DecideInput {
     pub approval_id: ApprovalRequestId,
+    /// The authenticated User deciding: the request's approver or any `owner` /
+    /// `editor` member of the Service's Vault.
     pub approver_user_id: UserId,
     pub decision: DecisionAction,
     /// Enables one-step Unlock + Approve when the target Vault is RAM-Locked and locked.
+    /// For a member with a `user_pq_wrapped` Vault Key wrapper this is their own
+    /// account password; otherwise it is the Vault master password.
     pub vault_master_password: Option<SecretString>,
 }
 
@@ -147,12 +153,76 @@ pub struct ApprovalBroadcastEvent {
     pub decided_at: i64,
 }
 
+/// What happened to an Approval Request, for live approval streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStreamAction {
+    Created,
+    Decided,
+}
+
+impl ApprovalStreamAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Decided => "decided",
+        }
+    }
+}
+
+/// Published when an Approval Request is created or decided. `approver_user_ids`
+/// lists every User allowed to decide it, so a stream can route the event to
+/// each of their sessions (e.g. `GET /api/v1/approvals/stream`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ApprovalStreamEvent {
+    pub approval_id: ApprovalRequestId,
+    pub vault_id: VaultId,
+    pub approver_user_ids: Vec<UserId>,
+    pub action: ApprovalStreamAction,
+}
+
+/// Active inline holds: `hold_until_ms` plus the number of waiters holding it.
+type HoldMap = RwLock<HashMap<ApprovalRequestId, (usize, i64)>>;
+
+/// Removes its waiter from the hold map on drop, including on error or cancellation.
+struct HoldGuard<'a> {
+    holds: &'a HoldMap,
+    id: ApprovalRequestId,
+}
+
+impl<'a> HoldGuard<'a> {
+    fn register(holds: &'a HoldMap, id: &ApprovalRequestId, hold_until_ms: i64) -> Self {
+        let mut map = holds.write().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(id.clone()).or_insert((0, hold_until_ms));
+        entry.0 += 1;
+        entry.1 = entry.1.max(hold_until_ms);
+        Self {
+            holds,
+            id: id.clone(),
+        }
+    }
+}
+
+impl Drop for HoldGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.holds.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.id) {
+            entry.0 -= 1;
+            if entry.0 == 0 {
+                map.remove(&self.id);
+            }
+        }
+    }
+}
+
 pub struct JitCoordinator<S: Store> {
     store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
     dispatcher: Arc<dyn NotificationDispatcher>,
     config: JitConfig,
     events_tx: broadcast::Sender<ApprovalBroadcastEvent>,
+    stream_tx: broadcast::Sender<ApprovalStreamEvent>,
+    active_holds: HoldMap,
 }
 
 impl<S: Store + 'static> JitCoordinator<S> {
@@ -163,12 +233,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
         config: JitConfig,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (stream_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             store,
             keyring,
             dispatcher,
             config,
             events_tx,
+            stream_tx,
+            active_holds: RwLock::default(),
         }
     }
 
@@ -179,6 +252,47 @@ impl<S: Store + 'static> JitCoordinator<S> {
     /// Live decision stream (e.g. for PWA server-sent events).
     pub fn subscribe(&self) -> broadcast::Receiver<ApprovalBroadcastEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Created + decided events for every Approval Request (approval list SSE).
+    pub fn subscribe_stream(&self) -> broadcast::Receiver<ApprovalStreamEvent> {
+        self.stream_tx.subscribe()
+    }
+
+    /// When an Agent call is currently held open inline for this request, the
+    /// epoch-ms instant its hold window ends. `None` once it resolves or times out.
+    pub fn hold_until_ms(&self, id: &ApprovalRequestId) -> Option<i64> {
+        self.active_holds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|(_, until)| *until)
+    }
+
+    /// Every User allowed to decide requests for `vault`: its `owner` and `editor`
+    /// members, falling back to the Vault owner.
+    async fn approvers(&self, vault: &Vault) -> MastResult<Vec<UserId>> {
+        let mut approvers = self.store.list_vault_approvers(&vault.id).await?;
+        if approvers.is_empty() {
+            approvers.push(vault.owner_user_id.clone());
+        }
+        Ok(approvers)
+    }
+
+    fn publish_stream(
+        &self,
+        approval_id: &ApprovalRequestId,
+        vault: &Vault,
+        approver_user_ids: Vec<UserId>,
+        action: ApprovalStreamAction,
+    ) {
+        // No subscribers is fine.
+        let _ = self.stream_tx.send(ApprovalStreamEvent {
+            approval_id: approval_id.clone(),
+            vault_id: vault.id.clone(),
+            approver_user_ids,
+            action,
+        });
     }
 
     /// Runs the hybrid wait-then-ticket protocol for an `ask` call.
@@ -260,8 +374,16 @@ impl<S: Store + 'static> JitCoordinator<S> {
             .into_iter()
             .find(|r| r.grant_id == grant.id && r.call_hash == call_hash && r.expires_at > now_ms);
 
-        let approval = match existing {
-            Some(approval) => approval,
+        let hold_ms = i64::try_from(self.config.hold_window.as_millis()).unwrap_or(i64::MAX);
+        let (approval, _hold) = match existing {
+            Some(approval) => {
+                let hold = HoldGuard::register(
+                    &self.active_holds,
+                    &approval.id,
+                    now_ms.saturating_add(hold_ms),
+                );
+                (approval, hold)
+            }
             None => {
                 // 2. Per-grant pending cap.
                 let pending = self
@@ -327,7 +449,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     ))
                     .await?;
 
-                // 6. Fire-and-forget alerts.
+                // Visible to live streams before any alert or event goes out.
+                let hold = HoldGuard::register(
+                    &self.active_holds,
+                    &approval.id,
+                    now_ms.saturating_add(hold_ms),
+                );
+
+                // 6. Fire-and-forget alerts to every approver of the Vault.
+                let approvers = self.approvers(&vault).await?;
                 let alert = ApprovalAlert {
                     approval_id: approval.id.to_string(),
                     agent_slug: agent.slug.clone(),
@@ -340,9 +470,16 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     review_url: self.config.review_url(&approval.id),
                     expires_at: approval.expires_at,
                 };
-                self.dispatch_alerts(&vault.owner_user_id, alert, now_ms)
-                    .await;
-                approval
+                for user_id in &approvers {
+                    self.dispatch_alerts(user_id, alert.clone(), now_ms).await;
+                }
+                self.publish_stream(
+                    &approval.id,
+                    &vault,
+                    approvers,
+                    ApprovalStreamAction::Created,
+                );
+                (approval, hold)
             }
         };
 
@@ -396,7 +533,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     }
                 }
                 ApprovalStatus::Denied => Ok(JitOutcome::Denied {
-                    reason: "denied by vault owner".into(),
+                    reason: "denied by vault approver".into(),
                     cooldown_until: (cooldown_ms > 0).then(|| event.decided_at + cooldown_ms),
                 }),
                 _ => Ok(JitOutcome::Denied {
@@ -408,7 +545,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
 
         let review_path = review_path(&approval.id);
         let retry_hint = format!(
-            "Approval is pending. Ask the vault owner to review {}; after approval, retry the \
+            "Approval is pending. Ask a vault approver to review {}; after approval, retry the \
              identical call (same tool and arguments) before the request expires. Changing any \
              argument requires a new approval.",
             self.config.review_url(&approval.id)
@@ -457,11 +594,6 @@ impl<S: Store + 'static> JitCoordinator<S> {
             .get_approval_request(&input.approval_id)
             .await?
             .ok_or_else(|| MastError::NotFound("approval request not found".into()))?;
-        if approval.approver_user_id != input.approver_user_id {
-            return Err(MastError::Forbidden(
-                "only the vault owner may decide this approval request".into(),
-            ));
-        }
         let grant = self
             .store
             .get_grant_by_id(&approval.grant_id)
@@ -477,9 +609,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
             .get_vault_by_id(&service.vault_id)
             .await?
             .ok_or_else(|| MastError::NotFound("vault not found".into()))?;
-        if vault.owner_user_id != input.approver_user_id {
+        let is_approver = approval.approver_user_id == input.approver_user_id
+            || self
+                .store
+                .get_vault_member(&vault.id, &input.approver_user_id)
+                .await?
+                .is_some_and(|member| member.role.can_approve());
+        if !is_approver {
             return Err(MastError::Forbidden(
-                "only the vault owner may decide this approval request".into(),
+                "only a vault owner or editor may decide this approval request".into(),
             ));
         }
 
@@ -506,7 +644,10 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     "vault is locked; provide master password to unlock and approve".into(),
                 ));
             };
-            match self.unwrap_with_password(&vault, password).await {
+            match self
+                .unwrap_with_password(&vault, &input.approver_user_id, password)
+                .await
+            {
                 Ok(key) => unwrapped_key = Some(key),
                 Err(error) => {
                     self.audit_user(
@@ -515,7 +656,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                         &approval,
                         "vault.unlock_failed",
                         AuditDecision::Deny,
-                        "master password unlock failed during approval",
+                        "password unlock failed during approval",
                         json!({ "approval_id": approval.id }),
                         now_ms,
                     )
@@ -542,7 +683,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             )
             .await?
             .ok_or_else(|| {
-                MastError::Conflict("approval request is no longer pending or has expired".into())
+                MastError::Conflict("Approval request already decided or expired".into())
             })?;
 
         let mut vault_unlocked = false;
@@ -560,7 +701,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 &decided,
                 "vault.unlocked",
                 AuditDecision::Info,
-                "vault unlocked with master password during approval",
+                "vault unlocked with password during approval",
                 json!({ "approval_id": decided.id }),
                 now_ms,
             )
@@ -633,9 +774,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 AuditDecision::Deny
             },
             if approving {
-                "approved by vault owner"
+                "approved by vault approver"
             } else {
-                "denied by vault owner"
+                "denied by vault approver"
             },
             json!({
                 "approval_id": decided.id,
@@ -658,6 +799,16 @@ impl<S: Store + 'static> JitCoordinator<S> {
             lease_id: lease_id.clone(),
             decided_at: decided.decided_at.unwrap_or(now_ms),
         });
+        let mut approvers = self.approvers(&vault).await?;
+        if !approvers.contains(&decided.approver_user_id) {
+            approvers.push(decided.approver_user_id.clone());
+        }
+        self.publish_stream(
+            &decided.id,
+            &vault,
+            approvers,
+            ApprovalStreamAction::Decided,
+        );
 
         Ok(DecideOutput {
             approval: decided,
@@ -670,12 +821,26 @@ impl<S: Store + 'static> JitCoordinator<S> {
         vault.lock_policy == VaultLockPolicy::RamLocked && !self.keyring.is_unlocked(&vault.id)
     }
 
+    /// Unwraps the Vault Key for `user_id`. A member with a `user_pq_wrapped`
+    /// wrapper for the current KEK version unlocks with their own account password
+    /// (which unseals their ML-KEM-768 + X25519 secret key); otherwise the legacy
+    /// Vault master password wrapper is used.
     async fn unwrap_with_password(
         &self,
         vault: &Vault,
+        user_id: &UserId,
         password: &SecretString,
     ) -> MastResult<Key256> {
         let wrappers = self.store.list_vault_key_wrappers(&vault.id).await?;
+        if let Some(wrapper) = wrappers.iter().find(|w| {
+            w.wrapper_kind == WrapperKind::UserPqWrapped
+                && w.kek_version == vault.kek_version
+                && w.user_id.as_ref() == Some(user_id)
+        }) {
+            return self
+                .unwrap_with_user_pq(vault, user_id, &wrapper.wrapped_vk, password)
+                .await;
+        }
         let mut candidates = wrappers
             .iter()
             .filter(|w| w.wrapper_kind == WrapperKind::MasterPassword)
@@ -709,6 +874,43 @@ impl<S: Store + 'static> JitCoordinator<S> {
         Err(MastError::Unauthorized(
             "invalid vault master password".into(),
         ))
+    }
+
+    async fn unwrap_with_user_pq(
+        &self,
+        vault: &Vault,
+        user_id: &UserId,
+        wrapped_vk: &[u8],
+        password: &SecretString,
+    ) -> MastResult<Key256> {
+        let invalid = || MastError::Unauthorized("invalid account password".into());
+        let pq_key = self
+            .store
+            .get_user_pq_key(user_id)
+            .await?
+            .ok_or_else(|| MastError::VaultLocked("user has no PQ key".into()))?;
+        let params: Argon2KdfParams = serde_json::from_str(&pq_key.kdf_params_json)
+            .map_err(|_| MastError::Crypto("invalid user PQ key KDF parameters".into()))?;
+        let key_version = u32::try_from(pq_key.key_version)
+            .map_err(|_| MastError::Crypto("invalid user PQ key version".into()))?;
+        let kek_version = u32::try_from(vault.kek_version)
+            .map_err(|_| MastError::Crypto("invalid Vault KEK version".into()))?;
+        let secret = mast_crypto::unseal_user_pq_secret(
+            user_id,
+            key_version,
+            &pq_key.encrypted_secret_key,
+            password,
+            &params,
+        )
+        .map_err(|_| invalid())?;
+        mast_crypto::unwrap_vault_key_for_user_pq(
+            &vault.id,
+            kek_version,
+            user_id,
+            wrapped_vk,
+            &secret,
+        )
+        .map_err(|_| MastError::Crypto("could not unwrap member Vault Key".into()))
     }
 
     async fn dispatch_alerts(&self, user_id: &UserId, alert: ApprovalAlert, now_ms: i64) {

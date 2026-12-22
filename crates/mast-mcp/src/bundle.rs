@@ -129,7 +129,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                 };
                 value["params"]["name"] = Value::String(tool_name);
                 self.gateway
-                    .handle_streamable_http(McpHttpRequest {
+                    .handle_pooled_post(McpHttpRequest {
                         method: req.method,
                         service_id,
                         endpoint_path: format!("/mcp/bundles/{}", req.bundle.slug),
@@ -138,6 +138,14 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                         now_ms: req.now_ms,
                     })
                     .await
+            }
+            // Clients probe these eagerly on connect. Bundles expose no resources or
+            // prompts, so answer with empty catalogs rather than an error.
+            "resources/list" => Ok(rpc.respond(json!({"resources": []}))),
+            "resources/templates/list" => Ok(rpc.respond(json!({"resourceTemplates": []}))),
+            "prompts/list" => Ok(rpc.respond(json!({"prompts": []}))),
+            "resources/read" | "prompts/get" => {
+                Err(MastError::Forbidden("Unsupported MCP method".into()))
             }
             // The shared parser admits only these methods and the cases above.
             "ping" | "notifications/initialized" => Ok(rpc.respond(json!({}))),
