@@ -512,8 +512,8 @@ mast/
 │   └── packages/
 │       └── sdk/                   # Optional thin TypeScript SDK (Slice 2/3)
 ├── docs/
+│   ├── api-contract.md
 │   ├── architecture.md
-│   ├── seed-brief.md
 │   └── adr/
 ├── GLOSSARY.md
 └── README.md
