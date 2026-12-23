@@ -1621,6 +1621,7 @@ dependencies = [
  "mast-server",
  "mast-store",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

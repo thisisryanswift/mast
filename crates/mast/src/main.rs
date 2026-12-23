@@ -42,6 +42,20 @@ struct RemoteArgs {
     /// Name of the environment variable holding the account password.
     #[arg(long, default_value = "MAST_PASSWORD")]
     password_env: String,
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+impl From<&RemoteArgs> for remote::RemoteConfig {
+    fn from(args: &RemoteArgs) -> Self {
+        Self {
+            url: args.url.clone(),
+            username: args.username.clone(),
+            password_env: args.password_env.clone(),
+            json: args.json,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -92,10 +106,38 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
-    /// Lock Vaults on a running MAST instance.
+    /// Manage Vaults on a running MAST instance.
     Vault {
         #[command(subcommand)]
         command: VaultCommand,
+    },
+    /// Manage Services and OAuth 2.1 enrollments on a running MAST instance.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Manage Agents and opaque Bearer tokens on a running MAST instance.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Manage Grants and 3-state Policy Rules on a running MAST instance.
+    Grant {
+        #[command(subcommand)]
+        command: GrantCommand,
+    },
+    /// Manage curated MCP Bundles on a running MAST instance.
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+    /// Idempotently reconcile Vaults, Services, Agents, Grants, and Bundles from a JSON manifest.
+    Apply {
+        /// Path to manifest JSON file (or `-` to read from stdin).
+        #[arg(short = 'f', long)]
+        file: PathBuf,
+        #[command(flatten)]
+        remote: RemoteArgs,
     },
     /// Offline hybrid ML-KEM-768 + X25519 Recovery Kit export / restore.
     Recovery {
@@ -122,6 +164,38 @@ enum AuditCommand {
 
 #[derive(Subcommand)]
 enum VaultCommand {
+    /// List accessible Vaults.
+    List {
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Create a new Vault.
+    Create {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "auto_unlock")]
+        lock_policy: String,
+        #[arg(long, default_value = "deny")]
+        unmatched_host_policy: String,
+        #[arg(long)]
+        auto_lock_seconds: Option<i64>,
+        /// Optional env var with a fallback master password for ram_locked Vaults.
+        #[arg(long)]
+        master_password_env: Option<String>,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Unlock a Vault (by ID or slug).
+    Unlock {
+        vault: String,
+        /// Optional env var holding the unlock password (defaults to your account password).
+        #[arg(long)]
+        master_password_env: Option<String>,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
     /// Lock one Vault (by ID or slug).
     Lock {
         vault: String,
@@ -130,6 +204,215 @@ enum VaultCommand {
     },
     /// Zeroize every unlocked RAM-Locked Vault Key.
     PanicLock {
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+}
+
+#[derive(Args)]
+struct ServiceAddCliArgs {
+    #[arg(long)]
+    vault: String,
+    #[arg(long)]
+    slug: String,
+    #[arg(long)]
+    name: String,
+    /// Service kind: mcp_remote, http_upstream, ssh_target, or generic_secret.
+    #[arg(long, default_value = "mcp_remote")]
+    kind: String,
+    /// Auth mode: oauth21, static_bearer, static_header, http_basic, ssh_ca, or none.
+    #[arg(long, default_value = "oauth21")]
+    auth_mode: String,
+    #[arg(long)]
+    upstream_url: Option<String>,
+    /// MCP transport: streamable_http, legacy_sse, or auto.
+    #[arg(long)]
+    mcp_transport: Option<String>,
+    /// Audit redaction mode: keys_only or truncated_scrubbed.
+    #[arg(long, default_value = "keys_only")]
+    audit_redaction: String,
+    /// Env var holding the static bearer token or API key value.
+    #[arg(long)]
+    secret_env: Option<String>,
+    /// Header name for static_header auth (e.g. X-API-Key).
+    #[arg(long)]
+    header_name: Option<String>,
+    /// Optional Authorization/header prefix (e.g. "Bearer " or "MediaBrowser Token=").
+    #[arg(long)]
+    header_prefix: Option<String>,
+    /// Optional injected Cookie name for http_upstream.
+    #[arg(long)]
+    cookie_name: Option<String>,
+    /// Env var holding the injected cookie value for http_upstream.
+    #[arg(long)]
+    cookie_value_env: Option<String>,
+    /// Placeholder string to substitute in headers/query/body for http_upstream.
+    #[arg(long)]
+    placeholder: Option<String>,
+    /// Literal path prefix for longest-match routing on shared hosts.
+    #[arg(long)]
+    path_prefix: Option<String>,
+    /// Repeatable admin CIDR allowlist for private/tailnet HTTP upstreams (e.g. 100.64.0.1/32).
+    #[arg(long = "allowed-cidr")]
+    allowed_cidrs: Vec<String>,
+    /// Username for http_basic or generic_secret Services.
+    #[arg(long)]
+    login_username: Option<String>,
+    /// Env var holding the password for http_basic or generic_secret Services.
+    #[arg(long)]
+    login_password_env: Option<String>,
+    /// Opt in to JIT-gated break-glass raw checkout on generic_secret Services.
+    #[arg(long)]
+    allow_break_glass: bool,
+    /// Generate an Ed25519 OpenSSH CA keypair on ssh_target creation.
+    #[arg(long)]
+    generate_ssh_ca: bool,
+    #[command(flatten)]
+    remote: RemoteArgs,
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// List Services in a Vault.
+    List {
+        #[arg(long)]
+        vault: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Add a Service (MCP, HTTP upstream, SSH CA, or generic secret) to a Vault.
+    Add(Box<ServiceAddCliArgs>),
+    /// Delete a Service (by ID or slug).
+    Delete {
+        #[arg(long)]
+        vault: String,
+        service: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Start an OAuth 2.1 DCR + PKCE enrollment and print the authorize URL.
+    OauthStart {
+        #[arg(long)]
+        vault: String,
+        service: String,
+        /// server_callback or paste_redirect.
+        #[arg(long, default_value = "server_callback")]
+        callback_mode: String,
+        #[arg(long)]
+        custom_redirect_uri: Option<String>,
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Complete a paste_redirect OAuth 2.1 flow.
+    OauthPaste {
+        #[arg(long)]
+        vault: String,
+        service: String,
+        #[arg(long)]
+        state: String,
+        #[arg(long)]
+        redirect_url: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Sync the upstream MCP tool catalog for a Service.
+    SyncTools {
+        #[arg(long)]
+        vault: String,
+        service: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// List Agents owned by the current User.
+    List {
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Create a new Agent.
+    Create {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Mint a one-time opaque Bearer token for an Agent.
+    MintToken {
+        /// Agent ID or slug.
+        agent: String,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        expires_days: Option<i64>,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum GrantCommand {
+    /// List Grants visible to the current User.
+    List {
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Idempotently create or update a Grant and its Policy Rules.
+    Set {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        vault: String,
+        #[arg(long)]
+        service: String,
+        /// Fallback for unmatched capabilities: deny or ask.
+        #[arg(long, default_value = "deny")]
+        unknown: String,
+        /// Repeatable rule in the form `<capability>=allow|ask|deny` (e.g. `list_*=allow`, `GET /v1/*=allow`).
+        #[arg(long = "rule")]
+        rules: Vec<String>,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Revoke an active Grant.
+    Revoke {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        vault: String,
+        #[arg(long)]
+        service: String,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum BundleCommand {
+    /// List curated MCP Bundles.
+    List {
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
+    /// Create a curated MCP Bundle.
+    Create {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Repeatable entry in the form `<vault>/<service>=<tool_prefix>`.
+        #[arg(long = "entry")]
+        entries: Vec<String>,
         #[command(flatten)]
         remote: RemoteArgs,
     },
@@ -411,19 +694,197 @@ async fn main() -> ExitCode {
             Err(error) => Err(error),
         },
         Command::Vault { command } => match command {
-            VaultCommand::Lock { vault, remote } => {
-                remote::lock(
-                    &remote.url,
-                    &remote.username,
-                    &remote.password_env,
-                    Some(&vault),
+            VaultCommand::List { remote } => remote::vault_list(&(&remote).into()).await,
+            VaultCommand::Create {
+                slug,
+                name,
+                lock_policy,
+                unmatched_host_policy,
+                auto_lock_seconds,
+                master_password_env,
+                remote,
+            } => {
+                remote::vault_create(
+                    &(&remote).into(),
+                    remote::VaultCreateArgs {
+                        slug,
+                        display_name: name,
+                        lock_policy,
+                        unmatched_host_policy,
+                        auto_lock_seconds,
+                        master_password_env,
+                    },
                 )
                 .await
             }
-            VaultCommand::PanicLock { remote } => {
-                remote::lock(&remote.url, &remote.username, &remote.password_env, None).await
+            VaultCommand::Unlock {
+                vault,
+                master_password_env,
+                remote,
+            } => {
+                remote::vault_unlock(&(&remote).into(), &vault, master_password_env.as_deref())
+                    .await
+            }
+            VaultCommand::Lock { vault, remote } => {
+                remote::lock(&(&remote).into(), Some(&vault)).await
+            }
+            VaultCommand::PanicLock { remote } => remote::lock(&(&remote).into(), None).await,
+        },
+        Command::Service { command } => match command {
+            ServiceCommand::List { vault, remote } => {
+                remote::service_list(&(&remote).into(), &vault).await
+            }
+            ServiceCommand::Add(args) => {
+                let ServiceAddCliArgs {
+                    vault,
+                    slug,
+                    name,
+                    kind,
+                    auth_mode,
+                    upstream_url,
+                    mcp_transport,
+                    audit_redaction,
+                    secret_env,
+                    header_name,
+                    header_prefix,
+                    cookie_name,
+                    cookie_value_env,
+                    placeholder,
+                    path_prefix,
+                    allowed_cidrs,
+                    login_username,
+                    login_password_env,
+                    allow_break_glass,
+                    generate_ssh_ca,
+                    remote,
+                } = *args;
+                remote::service_add(
+                    &(&remote).into(),
+                    remote::ServiceAddArgs {
+                        vault,
+                        slug,
+                        display_name: name,
+                        service_kind: kind,
+                        auth_mode,
+                        upstream_url,
+                        mcp_transport,
+                        audit_redaction_mode: audit_redaction,
+                        secret_env,
+                        header_name,
+                        header_prefix,
+                        cookie_name,
+                        cookie_value_env,
+                        placeholder,
+                        path_prefix,
+                        allowed_cidrs,
+                        login_username,
+                        login_password_env,
+                        allow_break_glass,
+                        generate_ssh_ca,
+                    },
+                )
+                .await
+            }
+            ServiceCommand::Delete {
+                vault,
+                service,
+                remote,
+            } => remote::service_delete(&(&remote).into(), &vault, &service).await,
+            ServiceCommand::OauthStart {
+                vault,
+                service,
+                callback_mode,
+                custom_redirect_uri,
+                scopes,
+                remote,
+            } => {
+                remote::service_oauth_start(
+                    &(&remote).into(),
+                    &vault,
+                    &service,
+                    &callback_mode,
+                    custom_redirect_uri.as_deref(),
+                    &scopes,
+                )
+                .await
+            }
+            ServiceCommand::OauthPaste {
+                vault,
+                service,
+                state,
+                redirect_url,
+                remote,
+            } => {
+                remote::service_oauth_paste(
+                    &(&remote).into(),
+                    &vault,
+                    &service,
+                    &state,
+                    &redirect_url,
+                )
+                .await
+            }
+            ServiceCommand::SyncTools {
+                vault,
+                service,
+                remote,
+            } => remote::service_sync_tools(&(&remote).into(), &vault, &service).await,
+        },
+        Command::Agent { command } => match command {
+            AgentCommand::List { remote } => remote::agent_list(&(&remote).into()).await,
+            AgentCommand::Create {
+                slug,
+                name,
+                description,
+                remote,
+            } => remote::agent_create(&(&remote).into(), &slug, &name, &description).await,
+            AgentCommand::MintToken {
+                agent,
+                label,
+                expires_days,
+                remote,
+            } => remote::agent_mint_token(&(&remote).into(), &agent, &label, expires_days).await,
+        },
+        Command::Grant { command } => match command {
+            GrantCommand::List { remote } => remote::grant_list(&(&remote).into()).await,
+            GrantCommand::Set {
+                agent,
+                vault,
+                service,
+                unknown,
+                rules,
+                remote,
+            } => {
+                remote::grant_set(
+                    &(&remote).into(),
+                    &agent,
+                    &vault,
+                    &service,
+                    &unknown,
+                    &rules,
+                )
+                .await
+            }
+            GrantCommand::Revoke {
+                agent,
+                vault,
+                service,
+                remote,
+            } => remote::grant_revoke(&(&remote).into(), &agent, &vault, &service).await,
+        },
+        Command::Bundle { command } => match command {
+            BundleCommand::List { remote } => remote::bundle_list(&(&remote).into()).await,
+            BundleCommand::Create {
+                slug,
+                name,
+                description,
+                entries,
+                remote,
+            } => {
+                remote::bundle_create(&(&remote).into(), &slug, &name, &description, &entries).await
             }
         },
+        Command::Apply { file, remote } => remote::apply(&(&remote).into(), &file).await,
         Command::Recovery { command } => match command {
             RecoveryCommand::Export {
                 vault,
