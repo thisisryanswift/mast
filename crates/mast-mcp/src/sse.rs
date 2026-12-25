@@ -65,7 +65,9 @@ impl SseEvent {
         }
         Ok(Self {
             event,
-            data: (!data.is_empty()).then(|| data.join("\n")),
+            // An empty data buffer dispatches nothing (WHATWG SSE). MCP 2025-11-25
+            // servers open streams with such an event to prime `Last-Event-ID`.
+            data: Some(data.join("\n")).filter(|data| !data.is_empty()),
             raw,
         })
     }

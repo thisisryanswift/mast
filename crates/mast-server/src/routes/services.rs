@@ -6,9 +6,11 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use http::StatusCode;
-use mast_broker::{GenericLoginPayload, HttpServiceConfig};
+use mast_broker::{GenericLoginPayload, HttpServiceConfig, canonicalize_request_path};
 use mast_core::*;
-use mast_mcp::{OAuth21ClientSecretPayload, OAuthCallbackMode, StaticSecretPayload};
+use mast_mcp::{
+    OAuth21ClientSecretPayload, OAuthCallbackMode, ServiceCredentialGuard, StaticSecretPayload,
+};
 use mast_store::{CredentialRepo, OAuthFlowRepo, ServiceRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -87,9 +89,12 @@ fn validate_path_prefix(raw: Option<String>) -> ApiResult<Option<String>> {
         || prefix
             .chars()
             .any(|c| c.is_control() || c == '?' || c == '#')
+        // The broker re-canonicalizes this on every request, and one Service it cannot
+        // parse would fail routing for the whole Vault.
+        || canonicalize_request_path(prefix.strip_suffix('*').unwrap_or(&prefix)).is_err()
     {
         return Err(ApiError::validation(
-            "proxy_config.path_prefix must start with '/', be at most 256 characters, and not contain '..'",
+            "proxy_config.path_prefix must be a valid URL path starting with '/', be at most 256 characters, and not contain '..'",
         ));
     }
     Ok(Some(prefix))
@@ -550,7 +555,8 @@ async fn store_initial_credentials(
 ) -> ApiResult<Option<String>> {
     let now = now_ms();
     if let Some(secret) = creds.static_secret {
-        store_static_secret(state, service, secret, now).await?;
+        let guard = state.oauth.lock_service_credentials(&service.id).await;
+        store_static_secret(state, &guard, service, secret, now).await?;
     }
     if let Some(login) = creds.generic_login {
         let payload = login.into_payload(creds.allow_break_glass)?;
@@ -570,6 +576,7 @@ async fn store_initial_credentials(
 
 async fn store_static_secret(
     state: &AppState,
+    guard: &ServiceCredentialGuard,
     service: &Service,
     secret: StaticSecretBody,
     now: i64,
@@ -603,7 +610,8 @@ async fn store_static_secret(
             }
             state
                 .oauth
-                .store_credential(
+                .store_credential_locked(
+                    guard,
                     service,
                     CredentialKind::StaticSecret,
                     &StaticSecretPayload {
@@ -722,6 +730,9 @@ pub async fn patch(
     ApiJson(body): ApiJson<PatchBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
+    // Authorize first so strangers cannot hold the lock, then re-read under it.
+    let (_, service) = editable_service(&state, &auth, &id).await?;
+    let _guard = state.oauth.lock_service_credentials(&service.id).await;
     let (vault, mut service) = editable_service(&state, &auth, &id).await?;
     if let Some(name) = body.display_name {
         if name.trim().is_empty() {
@@ -1087,7 +1098,15 @@ pub async fn rotate_credential(
     ApiJson(body): ApiJson<RotateBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
+    let (_, requested) = editable_service(&state, &auth, &id).await?;
+    let guard = state.oauth.lock_service_credentials(&requested.id).await;
     let (vault, mut service) = editable_service(&state, &auth, &id).await?;
+    if service.upstream_url != requested.upstream_url {
+        // The caller entered this secret for the previous endpoint.
+        return Err(ApiError::conflict(
+            "Service endpoint changed while storing the credential; review it and retry",
+        ));
+    }
     if body.static_secret.is_none() && body.generic_login.is_none() && !body.generate_ssh_ca {
         return Err(ApiError::validation(
             "one of static_secret, generic_login, or generate_ssh_ca is required",
@@ -1135,7 +1154,7 @@ pub async fn rotate_credential(
             config["inject_header"] = Value::String(header.to_ascii_lowercase());
             config_changed = true;
         }
-        store_static_secret(&state, &service, secret, now).await?;
+        store_static_secret(&state, &guard, &service, secret, now).await?;
         rotated.push("static_secret");
     }
     if let Some(login) = body.generic_login {

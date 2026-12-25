@@ -407,13 +407,6 @@ export type AuditVerifyResponse = {
   head_hash_hex: string | null;
 };
 
-/** `GET /approvals/stream` `pending_changed` payload. */
-export type PendingChangedEvent = {
-  pending_count: number;
-  approval_id?: string;
-  action: "created" | "decided" | "expired" | "sync";
-};
-
 // §9 OIDC SSO
 export type OidcProviderDto = { id: string; display_name: string };
 

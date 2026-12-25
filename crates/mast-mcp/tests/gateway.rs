@@ -103,12 +103,7 @@ impl Fixture {
             updated_at: now,
         };
         store.create_vault(&vault).await.unwrap();
-        keyring.unlock(
-            vault.id.clone(),
-            Key256::generate(),
-            vault.lock_policy,
-            None,
-        );
+        keyring.unlock(&vault, Key256::generate());
         let service = Service {
             id: ServiceId::new(),
             vault_id: vault.id.clone(),
@@ -357,7 +352,7 @@ async fn mcp_upstream(
             return sse_body(Body::from_stream(
                 stream::once(async move {
                     Ok::<_, std::io::Error>(Bytes::from(format!(
-                        ": catalog\r\n\r\ndata: {value}\r\n\r\n"
+                        ": catalog\r\n\r\nid: prime\r\ndata:\r\n\r\ndata: {value}\r\n\r\n"
                     )))
                 })
                 .chain(stream::pending()),
@@ -1203,7 +1198,7 @@ async fn only_one_retry_can_execute_with_an_exact_call_lease() {
     };
     fixture
         .store
-        .create_approval_request(&approval)
+        .create_approval_request(&approval, fixture.service.upstream_url.as_deref())
         .await
         .unwrap();
     let lease = EphemeralLease {
@@ -1217,7 +1212,11 @@ async fn only_one_retry_can_execute_with_an_exact_call_lease() {
         revoked_at: None,
         created_at: now,
     };
-    fixture.store.create_lease(&lease).await.unwrap();
+    fixture
+        .store
+        .create_lease(&lease, fixture.service.upstream_url.as_deref())
+        .await
+        .unwrap();
 
     let calls = (0..2).map(|_| async {
         let response = fixture
@@ -1394,4 +1393,323 @@ async fn http_upstream_oauth_services_get_singleflight_refreshed_bearer_tokens()
             .await,
         Err(MastError::VaultLocked(_))
     ));
+}
+
+/// Approves every call, but only after withdrawing the Agent's access mid-hold.
+struct WithdrawingHook {
+    store: Arc<SqliteStore>,
+    revoke_token: Option<AgentTokenId>,
+}
+
+#[async_trait::async_trait]
+impl JitApprovalHook for WithdrawingHook {
+    async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
+        match &self.revoke_token {
+            Some(id) => {
+                self.store.revoke_agent_token(id, now_ms()).await?;
+            }
+            None => {
+                let mut service = ctx.service;
+                service.enabled = false;
+                self.store.update_service(&service).await?;
+            }
+        }
+        Ok(JitResolution::Approved {
+            approval_id: ApprovalRequestId::from_string("approved-late"),
+            lease_id: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn access_withdrawn_while_a_call_is_held_blocks_the_approved_call() {
+    for revoke in [true, false] {
+        let fixture = Fixture::new().await;
+        fixture
+            .seed_tokens(
+                &fixture.service,
+                "primary-access",
+                None,
+                now_ms() + 3_600_000,
+            )
+            .await;
+        let token_id = fixture
+            .store
+            .list_tokens_for_agent(&fixture.agent.id)
+            .await
+            .unwrap()[0]
+            .id
+            .clone();
+        let gateway = McpGateway::new(
+            fixture.store.clone(),
+            fixture.keyring.clone(),
+            fixture.oauth.clone(),
+            Arc::new(WithdrawingHook {
+                store: fixture.store.clone(),
+                revoke_token: revoke.then_some(token_id),
+            }),
+        );
+        let reply = json_body(
+            gateway
+                .handle_streamable_http(fixture.request(Method::POST, tool_call("review")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            reply["result"]["structuredContent"]["mast_error"], "policy_denied",
+            "revoke_token={revoke}: {reply}"
+        );
+        assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn catalog_requests_to_an_unresponsive_upstream_time_out() {
+    let mut fixture = Fixture::new().await;
+    // Accepts connections but never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture.service.upstream_url = Some(format!("http://{}/mcp", silent.local_addr().unwrap()));
+    fixture.service.auth_mode = AuthMode::None;
+    fixture
+        .store
+        .update_service(&fixture.service)
+        .await
+        .unwrap();
+    let fixture = Arc::new(fixture);
+    for method in ["tools/list", "resources/list"] {
+        let call = tokio::spawn({
+            let fixture = fixture.clone();
+            async move {
+                let request = fixture.request(Method::POST, rpc(1, method, json!({})));
+                fixture.gateway.handle_streamable_http(request).await.err()
+            }
+        });
+        let _connection = silent.accept().await.unwrap();
+        // All database work is done; skip ahead past the gateway's RPC timeout.
+        tokio::time::pause();
+        let outcome = tokio::time::timeout(Duration::from_secs(300), call).await;
+        tokio::time::resume();
+        let error = outcome.expect("request must not hang").unwrap();
+        assert!(
+            matches!(error, Some(MastError::Upstream(_))),
+            "{method}: {error:?}"
+        );
+    }
+}
+
+/// Between a rotation's commit and its key reaching the keyring, the Vault row names the
+/// new version while the cached key is still the old one.
+#[tokio::test]
+async fn credentials_are_never_sealed_with_a_key_from_another_version() {
+    let fixture = Fixture::new().await;
+    fixture
+        .store
+        .rotate_vault_key_atomic(&fixture.vault.id, 2, &[], &[], now_ms())
+        .await
+        .unwrap();
+    let payload = StaticSecretPayload {
+        header_name: None,
+        value: "sealed".into(),
+    };
+    let kind = CredentialKind::StaticSecret;
+    let result = fixture
+        .oauth
+        .store_credential(&fixture.service, kind, &payload, None, now_ms())
+        .await;
+    assert!(matches!(result, Err(MastError::Conflict(_))), "{result:?}");
+
+    // A write that overlaps the publication waits for the matching key.
+    let rotated = fixture
+        .store
+        .get_vault_by_id(&fixture.vault.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let publish = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fixture.keyring.unlock(&rotated, Key256::generate());
+    };
+    let write = fixture
+        .oauth
+        .store_credential(&fixture.service, kind, &payload, None, now_ms());
+    let (stored, ()) = tokio::join!(write, publish);
+    assert_eq!(stored.unwrap().key_version, 2);
+
+    // A slow unlock holding the replaced key cannot take its place.
+    let current = fixture.keyring.get(&rotated.id).unwrap();
+    fixture.keyring.unlock(&fixture.vault, Key256::generate());
+    let cached = fixture.keyring.get(&rotated.id).unwrap();
+    assert_eq!(cached.as_bytes(), current.as_bytes());
+    assert_eq!(cached.kek_version, 2);
+}
+
+/// Moves `service` to another upstream the way `PATCH /services/:id` does.
+async fn move_endpoint(store: &SqliteStore, service: &Service, upstream_url: String) -> Service {
+    let mut moved = service.clone();
+    moved.upstream_url = Some(upstream_url);
+    store
+        .delete_credentials_for_service(&service.id)
+        .await
+        .unwrap();
+    store.update_service(&moved).await.unwrap();
+    moved
+}
+
+#[tokio::test]
+async fn credentials_entered_for_a_replaced_endpoint_are_not_stored() {
+    let fixture = Fixture::new().await;
+    let kind = CredentialKind::StaticSecret;
+    let payload = StaticSecretPayload {
+        header_name: None,
+        value: "for-the-old-endpoint".into(),
+    };
+    let moved = move_endpoint(
+        &fixture.store,
+        &fixture.service,
+        "https://elsewhere.example.test/mcp".into(),
+    )
+    .await;
+    let stale = fixture
+        .oauth
+        .store_credential(&fixture.service, kind, &payload, None, now_ms())
+        .await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+    fixture
+        .oauth
+        .store_credential(&moved, kind, &payload, None, now_ms())
+        .await
+        .unwrap();
+}
+
+/// Approves every call after moving the Service to a new endpoint with new tokens.
+struct MovingHook {
+    store: Arc<SqliteStore>,
+    oauth: Arc<OAuthManager<SqliteStore>>,
+}
+
+#[async_trait::async_trait]
+impl JitApprovalHook for MovingHook {
+    async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
+        let moved = move_endpoint(
+            &self.store,
+            &ctx.service,
+            "http://127.0.0.1:9/elsewhere".into(),
+        )
+        .await;
+        let expires = now_ms() + 3_600_000;
+        let tokens = OAuth21TokenPayload {
+            access_token: "secondary-access".into(),
+            refresh_token: None,
+            token_type: "Bearer".into(),
+            scope: None,
+            expires_at_ms: Some(expires),
+        };
+        self.oauth
+            .store_credential(
+                &moved,
+                CredentialKind::Oauth21Tokens,
+                &tokens,
+                Some(expires),
+                now_ms(),
+            )
+            .await?;
+        Ok(JitResolution::Approved {
+            approval_id: ApprovalRequestId::from_string("approved-late"),
+            lease_id: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_held_call_never_sends_new_credentials_to_the_previous_endpoint() {
+    let fixture = Fixture::new().await;
+    fixture
+        .seed_tokens(
+            &fixture.service,
+            "primary-access",
+            None,
+            now_ms() + 3_600_000,
+        )
+        .await;
+    let gateway = McpGateway::new(
+        fixture.store.clone(),
+        fixture.keyring.clone(),
+        fixture.oauth.clone(),
+        Arc::new(MovingHook {
+            store: fixture.store.clone(),
+            oauth: fixture.oauth.clone(),
+        }),
+    );
+    let reply = json_body(
+        gateway
+            .handle_streamable_http(fixture.request(Method::POST, tool_call("review")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["mast_error"], "policy_denied",
+        "{reply}"
+    );
+
+    // The same holds for any request that loaded the Service before it moved.
+    let auth = fixture
+        .oauth
+        .get_valid_upstream_auth_header(&fixture.service, now_ms())
+        .await;
+    assert!(matches!(auth, Err(MastError::Conflict(_))), "{auth:?}");
+}
+
+#[tokio::test]
+async fn a_legacy_session_ends_when_its_service_or_grant_changes() {
+    for moved in [true, false] {
+        let mut fixture = Fixture::new().await;
+        fixture.service.upstream_url = Some(format!("{}/sse", fixture.mock.base));
+        fixture.service.mcp_transport = Some(McpTransport::LegacySse);
+        fixture
+            .store
+            .update_service(&fixture.service)
+            .await
+            .unwrap();
+        let expires = now_ms() + 3_600_000;
+        fixture
+            .seed_tokens(&fixture.service, "primary-access", None, expires)
+            .await;
+        let mut stream = fixture
+            .gateway
+            .handle_legacy_sse_connect(fixture.request(Method::GET, Value::Null))
+            .await
+            .unwrap();
+        let endpoint = next_event(&mut stream.body).await;
+        let session = endpoint.trim().split_once("session=").unwrap().1;
+
+        if moved {
+            let url = format!("{}/elsewhere", fixture.mock.base);
+            let service = move_endpoint(&fixture.store, &fixture.service, url).await;
+            fixture
+                .seed_tokens(&service, "primary-access", None, expires)
+                .await;
+        } else {
+            fixture.store.delete_grant(&fixture.grant.id).await.unwrap();
+            grant_for(
+                &fixture.store,
+                &fixture.user,
+                &fixture.agent,
+                &fixture.service,
+            )
+            .await;
+        }
+        let result = fixture
+            .gateway
+            .handle_legacy_sse_message(fixture.request(Method::POST, tool_call("read")), session)
+            .await
+            .map(|response| response.status);
+        assert!(
+            matches!(result, Err(MastError::NotFound(_))),
+            "moved={moved}: {result:?}"
+        );
+        assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
+    }
 }

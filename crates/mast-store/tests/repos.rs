@@ -168,12 +168,10 @@ async fn vaults_and_wrappers_round_trip() {
     assert_eq!(s.list_vaults_for_user(&alice.id).await.unwrap().len(), 2);
 
     v.display_name = "Personal".to_string();
-    v.kek_version = 2;
     v.updated_at = T0 + 1;
     s.update_vault(&v).await.unwrap();
     let got = s.get_vault_by_id(&v.id).await.unwrap().unwrap();
     assert_eq!(got.display_name, "Personal");
-    assert_eq!(got.kek_version, 2);
     assert!(matches!(
         s.update_vault(&vault(&alice.id, "ghost")).await,
         Err(MastError::NotFound(_))
@@ -312,6 +310,7 @@ async fn services_round_trip() {
 async fn credentials_upsert_keeps_identity_and_validates_vault() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
+    let url = f.service.upstream_url.as_deref();
     let cred = Credential {
         id: CredentialId::new(),
         vault_id: f.vault.id.clone(),
@@ -325,29 +324,30 @@ async fn credentials_upsert_keeps_identity_and_validates_vault() {
         created_at: T0,
         updated_at: T0,
     };
-    let first = s.upsert_credential(&cred).await.unwrap();
+    let first = s.upsert_credential(&cred, url).await.unwrap();
     assert_eq!(first.id, cred.id);
 
     let rotated = Credential {
         id: CredentialId::new(),
-        key_version: 2,
         ciphertext: vec![3; 128],
         created_at: T0 + 10,
         updated_at: T0 + 10,
         ..cred.clone()
     };
-    let second = s.upsert_credential(&rotated).await.unwrap();
+    let second = s.upsert_credential(&rotated, url).await.unwrap();
     assert_eq!(second.id, cred.id, "upsert keeps original id");
     assert_eq!(second.created_at, T0);
     assert_eq!(second.updated_at, T0 + 10);
-    assert_eq!(second.key_version, 2);
     assert_eq!(second.ciphertext, vec![3; 128]);
 
-    s.upsert_credential(&Credential {
-        id: CredentialId::new(),
-        credential_kind: CredentialKind::Oauth21Client,
-        ..cred.clone()
-    })
+    s.upsert_credential(
+        &Credential {
+            id: CredentialId::new(),
+            credential_kind: CredentialKind::Oauth21Client,
+            ..cred.clone()
+        },
+        url,
+    )
     .await
     .unwrap();
     assert_eq!(
@@ -358,13 +358,13 @@ async fn credentials_upsert_keeps_identity_and_validates_vault() {
         2
     );
     let got = s
-        .get_credential_for_service(&f.service.id, CredentialKind::Oauth21Tokens)
+        .get_credential_for_service(&f.service, CredentialKind::Oauth21Tokens)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(got.key_version, 2);
+    assert_eq!(got.ciphertext, vec![3; 128]);
     assert!(
-        s.get_credential_for_service(&f.service.id, CredentialKind::StaticSecret)
+        s.get_credential_for_service(&f.service, CredentialKind::StaticSecret)
             .await
             .unwrap()
             .is_none()
@@ -373,10 +373,13 @@ async fn credentials_upsert_keeps_identity_and_validates_vault() {
     let other_vault = vault(&f.user.id, "other");
     s.create_vault(&other_vault).await.unwrap();
     let err = s
-        .upsert_credential(&Credential {
-            vault_id: other_vault.id.clone(),
-            ..cred.clone()
-        })
+        .upsert_credential(
+            &Credential {
+                vault_id: other_vault.id.clone(),
+                ..cred.clone()
+            },
+            url,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, MastError::Validation(_)), "{err:?}");
@@ -655,13 +658,17 @@ async fn approvals_decide_only_once_and_only_by_approver() {
     let mallory = user("mallory");
     s.create_user(&mallory).await.unwrap();
     let req = approval(&f.grant, &f.user.id, vec![1; 64]);
-    s.create_approval_request(&req).await.unwrap();
+    s.create_approval_request(&req, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
     let expired = ApprovalRequest {
         id: ApprovalRequestId::new(),
         expires_at: T0 + 10,
         ..req.clone()
     };
-    s.create_approval_request(&expired).await.unwrap();
+    s.create_approval_request(&expired, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
 
     assert_eq!(
         s.count_pending_approvals_for_grant(&f.grant.id, T0)
@@ -755,7 +762,9 @@ async fn recent_denials_are_found_by_exact_call_hash_within_window() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
     let req = approval(&f.grant, &f.user.id, vec![2; 64]);
-    s.create_approval_request(&req).await.unwrap();
+    s.create_approval_request(&req, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
     s.decide_approval_request(&req.id, &f.user.id, ApprovalStatus::Denied, None, T0 + 100)
         .await
         .unwrap()
@@ -785,7 +794,9 @@ async fn leases_prefer_exact_call_and_respect_ttl_and_revocation() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
     let req = approval(&f.grant, &f.user.id, vec![1; 64]);
-    s.create_approval_request(&req).await.unwrap();
+    s.create_approval_request(&req, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
     let base = EphemeralLease {
         id: LeaseId::new(),
         approval_request_id: req.id.clone(),
@@ -810,7 +821,9 @@ async fn leases_prefer_exact_call_and_respect_ttl_and_revocation() {
         ..base.clone()
     };
     for l in [&ttl, &exact, &revoked] {
-        s.create_lease(l).await.unwrap();
+        s.create_lease(l, f.service.upstream_url.as_deref())
+            .await
+            .unwrap();
     }
     assert_eq!(
         s.list_active_leases(&f.grant.id, "delete_dns", T0)
@@ -866,18 +879,23 @@ async fn exact_lease_does_not_match_a_different_call() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
     let req = approval(&f.grant, &f.user.id, vec![1; 64]);
-    s.create_approval_request(&req).await.unwrap();
-    s.create_lease(&EphemeralLease {
-        id: LeaseId::new(),
-        approval_request_id: req.id.clone(),
-        grant_id: f.grant.id.clone(),
-        capability: "delete_dns".to_string(),
-        call_hash: Some(vec![1; 64]),
-        remaining_uses: Some(1),
-        expires_at: T0 + 1000,
-        revoked_at: None,
-        created_at: T0,
-    })
+    s.create_approval_request(&req, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+    s.create_lease(
+        &EphemeralLease {
+            id: LeaseId::new(),
+            approval_request_id: req.id.clone(),
+            grant_id: f.grant.id.clone(),
+            capability: "delete_dns".to_string(),
+            call_hash: Some(vec![1; 64]),
+            remaining_uses: Some(1),
+            expires_at: T0 + 1000,
+            revoked_at: None,
+            created_at: T0,
+        },
+        f.service.upstream_url.as_deref(),
+    )
     .await
     .unwrap();
     assert!(
@@ -1008,4 +1026,199 @@ async fn audit_chain_detects_tampering() {
     events[1].reason = "rewritten".to_string();
     let result = std::panic::catch_unwind(|| assert_valid_chain(&events));
     assert!(result.is_err(), "modified event must break the chain");
+}
+
+#[tokio::test]
+async fn stale_vault_writes_never_roll_back_a_key_rotation() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    // A settings PATCH that loaded the Vault before a concurrent key rotation.
+    let mut stale = s.get_vault_by_id(&f.vault.id).await.unwrap().unwrap();
+    s.rotate_vault_key_atomic(&f.vault.id, 2, &[], &[], T0 + 1)
+        .await
+        .unwrap();
+    stale.display_name = "Renamed".into();
+    s.update_vault(&stale).await.unwrap();
+
+    let got = s.get_vault_by_id(&f.vault.id).await.unwrap().unwrap();
+    assert_eq!(got.display_name, "Renamed");
+    assert_eq!(
+        got.kek_version, 2,
+        "only rotate_vault_key_atomic may change kek_version"
+    );
+}
+
+#[tokio::test]
+async fn credentials_sealed_under_a_superseded_vault_key_are_rejected() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    s.rotate_vault_key_atomic(&f.vault.id, 2, &[], &[], T0 + 1)
+        .await
+        .unwrap();
+    let mut credential = Credential {
+        id: CredentialId::new(),
+        vault_id: f.vault.id.clone(),
+        service_id: f.service.id.clone(),
+        credential_kind: CredentialKind::StaticSecret,
+        suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+        key_version: 1,
+        wrapped_dek: vec![1; 72],
+        ciphertext: vec![2; 128],
+        expires_at: None,
+        created_at: T0,
+        updated_at: T0,
+    };
+    assert!(matches!(
+        s.upsert_credential(&credential, f.service.upstream_url.as_deref())
+            .await,
+        Err(MastError::Conflict(_))
+    ));
+    credential.key_version = 2;
+    s.upsert_credential(&credential, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+}
+
+/// Rotation re-encrypts what it read earlier. A token refresh stored in between has the
+/// same key version, so only the ciphertext reveals it.
+#[tokio::test]
+async fn key_rotation_never_overwrites_a_concurrent_credential_refresh() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let read_by_rotation = Credential {
+        id: CredentialId::new(),
+        vault_id: f.vault.id.clone(),
+        service_id: f.service.id.clone(),
+        credential_kind: CredentialKind::Oauth21Tokens,
+        suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+        key_version: 1,
+        wrapped_dek: vec![1; 72],
+        ciphertext: vec![1; 128],
+        expires_at: None,
+        created_at: T0,
+        updated_at: T0,
+    };
+    s.upsert_credential(&read_by_rotation, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+    let refreshed = Credential {
+        ciphertext: vec![2; 128],
+        // Same millisecond: a timestamp could not tell the two apart.
+        ..read_by_rotation.clone()
+    };
+    s.upsert_credential(&refreshed, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+
+    let reencrypted = ReencryptedCredential {
+        previous_ciphertext: read_by_rotation.ciphertext.clone(),
+        credential: Credential {
+            key_version: 2,
+            ciphertext: vec![3; 128],
+            ..read_by_rotation.clone()
+        },
+    };
+    let result = s
+        .rotate_vault_key_atomic(&f.vault.id, 2, &[], &[reencrypted], T0 + 1)
+        .await;
+    assert!(matches!(result, Err(MastError::Conflict(_))), "{result:?}");
+    let stored = s
+        .get_credential_for_service(&f.service, CredentialKind::Oauth21Tokens)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.ciphertext, refreshed.ciphertext);
+    assert_eq!(stored.key_version, 1);
+    let vault = s.get_vault_by_id(&f.vault.id).await.unwrap().unwrap();
+    assert_eq!(vault.kek_version, 1, "the whole rotation rolls back");
+}
+
+fn ttl_lease(approval: &ApprovalRequest) -> EphemeralLease {
+    EphemeralLease {
+        id: LeaseId::new(),
+        approval_request_id: approval.id.clone(),
+        grant_id: approval.grant_id.clone(),
+        capability: approval.capability.clone(),
+        call_hash: None,
+        remaining_uses: None,
+        expires_at: T0 + 60_000,
+        revoked_at: None,
+        created_at: T0,
+    }
+}
+
+#[tokio::test]
+async fn moving_a_service_cancels_its_approvals_and_leases() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let old_url = f.service.upstream_url.clone();
+    let pending = approval(&f.grant, &f.user.id, vec![1; 64]);
+    s.create_approval_request(&pending, old_url.as_deref())
+        .await
+        .unwrap();
+    let lease = ttl_lease(&pending);
+    s.create_lease(&lease, old_url.as_deref()).await.unwrap();
+    let usable = async || {
+        s.list_active_leases(&f.grant.id, &pending.capability, T0)
+            .await
+            .unwrap()
+            .len()
+    };
+    let status = async || {
+        s.get_approval_request(&pending.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let mut service = f.service.clone();
+    service.display_name = "Renamed".into();
+    s.update_service(&service).await.unwrap();
+    assert_eq!(
+        (usable().await, status().await),
+        (1, ApprovalStatus::Pending)
+    );
+
+    service.upstream_url = Some("https://moved.example.test/mcp".into());
+    s.update_service(&service).await.unwrap();
+    assert_eq!(
+        (usable().await, status().await),
+        (0, ApprovalStatus::Expired)
+    );
+    assert!(
+        s.decide_approval_request(
+            &pending.id,
+            &f.user.id,
+            ApprovalStatus::Approved,
+            Some(DecisionScope::Once),
+            T0
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+/// Work that loaded the Service before the move must not recreate what it cancelled.
+#[tokio::test]
+async fn approvals_and_leases_for_a_replaced_endpoint_are_rejected() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let old_url = f.service.upstream_url.clone();
+    let mut service = f.service.clone();
+    service.upstream_url = Some("https://moved.example.test/mcp".into());
+    s.update_service(&service).await.unwrap();
+
+    let request = approval(&f.grant, &f.user.id, vec![1; 64]);
+    let stale = s
+        .create_approval_request(&request, old_url.as_deref())
+        .await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+    let url = service.upstream_url.as_deref();
+    s.create_approval_request(&request, url).await.unwrap();
+    let lease = ttl_lease(&request);
+    let stale = s.create_lease(&lease, old_url.as_deref()).await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+    s.create_lease(&lease, url).await.unwrap();
 }

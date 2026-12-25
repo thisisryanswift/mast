@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { Fingerprint, KeyRound, LogIn, UserPlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -8,8 +8,17 @@ import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
 import { errorMessage } from "@/lib/api";
 import { useResource } from "@/lib/hooks";
+import { consentReturnPath, leaveSpa, pendingConsent, rememberConsent } from "@/lib/navigation";
 import { getPasskeyAssertion, isWebAuthnAvailable } from "@/lib/webauthn";
 import { AuthLayout } from "./AuthLayout";
+
+function LeaveSpa({ to }: { to: string }) {
+  useEffect(() => {
+    rememberConsent(null);
+    leaveSpa(to);
+  }, [to]);
+  return null;
+}
 
 export function LoginPage() {
   const api = useApi();
@@ -18,6 +27,8 @@ export function LoginPage() {
   const loc = useLocation();
   const from = (loc.state as { from?: string } | null)?.from ?? "/vaults";
   const oidcParam = new URLSearchParams(loc.search).get("oidc");
+  // A failed single sign-on comes back without `next`.
+  const consent = consentReturnPath(loc.search) ?? (oidcParam ? pendingConsent() : null);
   const oidcError =
     oidcParam === "unlinked"
       ? "Your SSO account is not linked to an existing MAST user. Ask an administrator or sign in with your password."
@@ -32,12 +43,12 @@ export function LoginPage() {
   const oidc = useResource(() => api.oidcProviders().then((r) => r.providers).catch(() => []), []);
 
   if (auth.status && !auth.status.initialized) return <Navigate to="/setup" replace />;
-  if (auth.status?.authenticated) return <Navigate to={from} replace />;
+  if (auth.status?.authenticated) return consent ? <LeaveSpa to={consent} /> : <Navigate to={from} replace />;
 
   const done = async () => {
     setPassword("");
     await auth.refresh();
-    nav(from, { replace: true });
+    if (!consent) nav(from, { replace: true });
   };
 
   const submit = async (e: FormEvent) => {
@@ -105,6 +116,7 @@ export function LoginPage() {
             <a
               key={p.id}
               href={api.oidcLoginUrl(p.id)}
+              onClick={() => rememberConsent(consent)}
               className="inline-flex h-11 items-center justify-center gap-2 rounded-md border border-border-strong px-5 text-[15px] text-fg hover:bg-surface-2"
             >
               <KeyRound className="h-4 w-4" aria-hidden /> Sign in with {p.display_name}

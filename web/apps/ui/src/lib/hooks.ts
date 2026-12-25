@@ -16,29 +16,37 @@ export function useResource<T>(fn: () => Promise<T>, deps: unknown[] = [], pollM
   const [loading, setLoading] = useState(true);
   const fnRef = useRef(fn);
   fnRef.current = fn;
-  const alive = useRef(true);
+  // Requests are numbered; anything at or below `settled` is superseded, either by a
+  // newer response or because `deps` changed (or the component unmounted).
+  const issued = useRef(0);
+  const settled = useRef(0);
 
   const reload = useCallback(async () => {
+    const mine = ++issued.current;
+    const settle = (apply: () => void) => {
+      if (mine <= settled.current) return;
+      settled.current = mine;
+      apply();
+      setLoading(false);
+    };
     try {
       const v = await fnRef.current();
-      if (!alive.current) return;
-      setDataState(v);
-      setError(null);
+      settle(() => {
+        setDataState(v);
+        setError(null);
+      });
     } catch (e) {
-      if (alive.current) setError(errorMessage(e));
-    } finally {
-      if (alive.current) setLoading(false);
+      settle(() => setError(errorMessage(e)));
     }
   }, []);
 
   useEffect(() => {
-    alive.current = true;
     setLoading(true);
     void reload();
     let t: ReturnType<typeof setInterval> | undefined;
     if (pollMs) t = setInterval(() => void reload(), pollMs);
     return () => {
-      alive.current = false;
+      settled.current = issued.current;
       if (t) clearInterval(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

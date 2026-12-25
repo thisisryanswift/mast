@@ -73,7 +73,7 @@ enum Command {
         #[arg(long, default_value_t = 60, env = "MAST_JIT_HOLD_SECS")]
         jit_hold_secs: u64,
         /// Optional explicit HTTPS CONNECT (MITM) proxy listener for `http_upstream`
-        /// Services. Its in-memory Root CA is served at `GET /api/v1/ca/cert`.
+        /// Services. Its Root CA (see `--ca-dir`) is served at `GET /api/v1/ca/cert`.
         #[arg(long, env = "MAST_PROXY_BIND")]
         proxy_bind: Option<SocketAddr>,
         /// Directory holding the persistent MITM Root CA (`mast-proxy-ca.crt` +
@@ -523,6 +523,8 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         ca_dir,
         oidc_config,
     } = args;
+    // First, so that a signal during startup or right after any readiness output counts.
+    let shutdown = shutdown_signal()?;
     mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
     let store = Arc::new(open_store(&storage.db).await?);
     let host_key =
@@ -594,13 +596,35 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     println!(
         "MAST listening on http://{bind} (public URL {public}); {unlocked} auto-unlock vault(s) unsealed"
     );
-    axum_serve(listener, state).await
+    axum_serve(listener, state, shutdown).await
 }
 
-async fn axum_serve(listener: tokio::net::TcpListener, state: AppState) -> Result<(), String> {
+/// SIGINT, or SIGTERM from `podman stop` / systemd. The container runs `mast` as PID 1,
+/// where the kernel discards SIGTERM unless a handler is installed, so the handler is
+/// registered on call rather than when the returned future is first polled.
+fn shutdown_signal() -> Result<impl Future<Output = ()>, String> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("could not install the SIGTERM handler: {e}"))?;
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
+async fn axum_serve(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
     tokio::select! {
         result = mast_server::serve(listener, state) => result.map_err(|e| e.to_string()),
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown => {
             println!("shutting down; RAM-locked vault keys are discarded");
             Ok(())
         }

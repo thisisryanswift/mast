@@ -16,9 +16,16 @@ const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
 
 fn is_reserved(path: &str) -> bool {
-    ["/api", "/mcp", "/oauth"]
-        .iter()
-        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
+    [
+        "/api",
+        "/mcp",
+        "/proxy",
+        "/oauth",
+        "/oauth2",
+        "/.well-known",
+    ]
+    .iter()
+    .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
 fn asset_response(path: &str, file: rust_embed::EmbeddedFile) -> Response {
@@ -41,7 +48,7 @@ pub async fn json_not_found() -> Response {
     ApiError::not_found("Route not found").into_response()
 }
 
-/// Router fallback: JSON 404 for API/MCP/OAuth paths, static assets, else `index.html`.
+/// Router fallback: JSON 404 for API/MCP/proxy/OAuth/well-known paths, static assets, else `index.html`.
 pub async fn fallback(method: Method, uri: Uri) -> Response {
     let path = uri.path();
     if is_reserved(path) {

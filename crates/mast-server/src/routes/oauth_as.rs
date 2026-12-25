@@ -299,14 +299,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn consent_page_headers(response: &mut Response) {
-    let headers = response.headers_mut();
-    headers.insert(
-        http::header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-        ),
+/// Chromium applies `form-action` to the redirect answering a form POST, so the page must
+/// also allow the client's registered redirect origin.
+fn consent_page_headers(response: &mut Response, redirect_uri: &str) {
+    let origin = Url::parse(redirect_uri)
+        .map(|url| url.origin().ascii_serialization())
+        // A host may legally contain `;`, which would start a new CSP directive.
+        .ok()
+        .filter(|origin| {
+            origin
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b":/.-_[]".contains(&b))
+        })
+        .unwrap_or_default();
+    let policy = format!(
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {origin}; frame-ancestors 'none'; base-uri 'none'"
     );
+    let headers = response.headers_mut();
+    if let Ok(policy) = HeaderValue::from_str(&policy) {
+        headers.insert(http::header::CONTENT_SECURITY_POLICY, policy);
+    }
     no_store(headers);
 }
 
@@ -410,7 +422,7 @@ pub async fn authorize_page(
         disabled = if agents.is_empty() { " disabled" } else { "" },
     );
     let mut response = Html(page).into_response();
-    consent_page_headers(&mut response);
+    consent_page_headers(&mut response, &request.redirect_uri);
     response
 }
 

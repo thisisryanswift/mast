@@ -1038,6 +1038,13 @@ async fn inbound_oauth_authorization_server_with_pkce() {
             .unwrap()
             .contains("frame-ancestors 'none'")
     );
+    // Browsers apply `form-action` to the redirect that follows the consent POST.
+    assert!(
+        page.headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("form-action 'self' http://127.0.0.1:9876;")
+    );
     let wrong_redirect = h
         .get(&format!(
             "/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fx&code_challenge={challenge}&code_challenge_method=S256"

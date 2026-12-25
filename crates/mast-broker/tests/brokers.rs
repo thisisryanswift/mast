@@ -61,12 +61,7 @@ impl Fixture {
         };
         store.create_vault(&vault).await.unwrap();
         let keys = Arc::new(VaultKeyRing::new());
-        keys.unlock(
-            vault.id.clone(),
-            Key256::generate(),
-            vault.lock_policy,
-            None,
-        );
+        keys.unlock(&vault, Key256::generate());
         let agent = Agent {
             id: AgentId::new(),
             owner_user_id: agent_owner,
@@ -605,38 +600,44 @@ async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
     );
     fixture
         .store
-        .create_approval_request(&ApprovalRequest {
-            id: approval_id.clone(),
-            grant_id: fixture.grant.id.clone(),
-            agent_id: fixture.agent.id.clone(),
-            service_id: fixture.service.id.clone(),
-            approver_user_id: fixture.vault.owner_user_id.clone(),
-            capability: "secret:checkout".into(),
-            call_hash: call_hash.clone(),
-            sanitized_args_json: "{}".into(),
-            status: ApprovalStatus::Approved,
-            decision_scope: Some(DecisionScope::Once),
-            decided_by_user_id: Some(fixture.vault.owner_user_id.clone()),
-            decided_at: Some(NOW),
-            consumed_at: None,
-            expires_at: NOW + 1000,
-            created_at: NOW,
-        })
+        .create_approval_request(
+            &ApprovalRequest {
+                id: approval_id.clone(),
+                grant_id: fixture.grant.id.clone(),
+                agent_id: fixture.agent.id.clone(),
+                service_id: fixture.service.id.clone(),
+                approver_user_id: fixture.vault.owner_user_id.clone(),
+                capability: "secret:checkout".into(),
+                call_hash: call_hash.clone(),
+                sanitized_args_json: "{}".into(),
+                status: ApprovalStatus::Approved,
+                decision_scope: Some(DecisionScope::Once),
+                decided_by_user_id: Some(fixture.vault.owner_user_id.clone()),
+                decided_at: Some(NOW),
+                consumed_at: None,
+                expires_at: NOW + 1000,
+                created_at: NOW,
+            },
+            fixture.service.upstream_url.as_deref(),
+        )
         .await
         .unwrap();
     fixture
         .store
-        .create_lease(&EphemeralLease {
-            id: LeaseId::new(),
-            grant_id: fixture.grant.id.clone(),
-            approval_request_id: approval_id,
-            capability: "secret:checkout".into(),
-            call_hash: Some(call_hash),
-            expires_at: NOW + 1000,
-            remaining_uses: Some(1),
-            revoked_at: None,
-            created_at: NOW,
-        })
+        .create_lease(
+            &EphemeralLease {
+                id: LeaseId::new(),
+                grant_id: fixture.grant.id.clone(),
+                approval_request_id: approval_id,
+                capability: "secret:checkout".into(),
+                call_hash: Some(call_hash),
+                expires_at: NOW + 1000,
+                remaining_uses: Some(1),
+                revoked_at: None,
+                created_at: NOW,
+            },
+            fixture.service.upstream_url.as_deref(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1072,4 +1073,142 @@ async fn oauth_http_service_requires_provider_and_injects_its_access_token() {
         Some(&credential_id)
     );
     upstream.abort();
+}
+
+#[tokio::test]
+async fn proxy_listener_survives_accept_errors() {
+    let fixture = Fixture::new(
+        ServiceKind::GenericSecret,
+        AuthMode::None,
+        json!({}),
+        None,
+        false,
+    )
+    .await;
+    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // A shut-down listening socket makes every `accept` fail, like fd exhaustion does.
+    socket2::Socket::from(listener.try_clone().unwrap())
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    let listener = TcpListener::from_std(listener).unwrap();
+    let serve = Arc::new(MitmProxyServer::new(broker, ca)).serve(listener);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), serve)
+            .await
+            .is_err(),
+        "one failed accept must not stop the proxy"
+    );
+}
+
+#[tokio::test]
+async fn slow_plain_http_upstreams_outlive_the_handshake_timeout() {
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn({
+        let (arrived, release) = (arrived.clone(), release.clone());
+        async move {
+            let app = Router::new().route(
+                "/slow",
+                any(move || async move {
+                    arrived.notify_one();
+                    release.notified().await;
+                    "slow reply"
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        }
+    });
+    let fixture = Fixture::new(
+        ServiceKind::HttpUpstream,
+        AuthMode::None,
+        json!({"allowed_hosts": ["api.example.test"], "allow_loopback": true}),
+        Some(upstream_url),
+        false,
+    )
+    .await;
+    fixture
+        .set_rule("GET /slow", PolicyEffect::Allow, json!({}))
+        .await;
+    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let token = fixture.token().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let proxy = tokio::spawn(Arc::new(MitmProxyServer::new(broker, ca)).serve(listener));
+    let client = reqwest::Client::builder()
+        .proxy(
+            reqwest::Proxy::all(format!("http://{address}"))
+                .unwrap()
+                .basic_auth(token.plaintext.expose_secret(), &fixture.vault.slug),
+        )
+        .build()
+        .unwrap();
+    let call = tokio::spawn(client.get("http://api.example.test/slow").send());
+    arrived.notified().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    tokio::time::resume();
+    release.notify_one();
+    let reply = call.await.unwrap().unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.text().await.unwrap(), "slow reply");
+    proxy.abort();
+    upstream.abort();
+}
+
+/// A checkout can wait a minute for approval; the approver saw the previous endpoint.
+#[tokio::test]
+async fn an_approved_checkout_does_not_cover_a_replaced_endpoint() {
+    let fixture = Fixture::new(
+        ServiceKind::GenericSecret,
+        AuthMode::None,
+        json!({"allow_break_glass_checkout": true}),
+        Some("https://old.example.test/".into()),
+        false,
+    )
+    .await;
+    fixture
+        .set_rule("secret:checkout", PolicyEffect::Ask, json!({}))
+        .await;
+    let mut moved = fixture.service.clone();
+    moved.upstream_url = Some("https://new.example.test/".into());
+    fixture.store.update_service(&moved).await.unwrap();
+    let broker = GenericSecretBroker::new(fixture.store.clone(), fixture.keys.clone());
+    broker
+        .store_generic_login(
+            &moved,
+            &GenericLoginPayload {
+                username: "user".into(),
+                password: UPSTREAM_SECRET.into(),
+                url: None,
+                notes: None,
+                custom_fields: BTreeMap::new(),
+                allow_break_glass_checkout: true,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let checkout = async |service: &Service| {
+        broker
+            .checkout_break_glass(
+                &fixture.agent,
+                &fixture.vault,
+                service,
+                &fixture.grant,
+                "incident",
+                true,
+                NOW,
+            )
+            .await
+            .map(|login| login.password.clone())
+    };
+    let stale = checkout(&fixture.service).await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+    assert_eq!(checkout(&moved).await.unwrap(), UPSTREAM_SECRET);
 }

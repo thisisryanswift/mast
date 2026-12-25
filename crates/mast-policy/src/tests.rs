@@ -490,3 +490,45 @@ fn explicit_deny_beats_active_ttl_and_call_bound_leases() {
         }
     ));
 }
+
+/// A promoted `*` is stored as `\*`. A tool really named `\*` is a different capability.
+#[test]
+fn escaped_literals_match_exactly_one_capability() {
+    for name in ["*", "a?b", "[x]", "{a,b}", "!not", r"back\slash", r"\*"] {
+        let pattern = escape_capability(name);
+        assert!(capability_matches(&pattern, name), "{pattern} vs {name}");
+        assert!(!capability_matches(&pattern, &pattern), "{pattern}");
+        assert!(!capability_matches(&pattern, "anything"), "{pattern}");
+    }
+}
+
+/// Reading an escaped pattern strictly must not weaken a Deny rule that was typed as the
+/// literal name of a tool containing backslashes.
+#[test]
+fn deny_rules_still_match_their_own_spelling() {
+    let grant = Grant {
+        unknown_tool_action: UnknownToolAction::Ask,
+        ..grant()
+    };
+    let rules = [rule(r"danger\*", PolicyEffect::Deny)];
+    for capability in ["danger*", r"danger\*"] {
+        let decision = evaluate_policy(PolicyInput {
+            grant: Some(&grant),
+            rules: &rules,
+            active_lease: None,
+            capability,
+            args: &json!({}),
+            now_ms: NOW,
+        });
+        assert!(
+            matches!(
+                decision,
+                PolicyDecision::Deny {
+                    matched_rule_id: Some(_),
+                    ..
+                }
+            ),
+            "{capability}"
+        );
+    }
+}

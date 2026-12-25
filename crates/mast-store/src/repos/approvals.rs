@@ -1,21 +1,34 @@
 use async_trait::async_trait;
 use mast_core::*;
 
-use super::{affected, exec_done, map_all, map_opt};
-use crate::error::map_sqlx;
+use super::{affected, map_all, map_opt};
+use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::ApprovalRepo;
 
+/// Inserts are conditional on the Service still having the caller's `upstream_url`.
+fn require_current_endpoint(inserted: u64) -> MastResult<()> {
+    if inserted == 0 {
+        return Err(endpoint_changed());
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ApprovalRepo for SqliteStore {
-    async fn create_approval_request(&self, r: &ApprovalRequest) -> MastResult<()> {
-        exec_done(
+    async fn create_approval_request(
+        &self,
+        r: &ApprovalRequest,
+        upstream_url: Option<&str>,
+    ) -> MastResult<()> {
+        let inserted = affected(
             sqlx::query(
                 "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, \
                  approver_user_id, capability, call_hash, sanitized_args_json, status, \
                  decision_scope, decided_by_user_id, decided_at, consumed_at, expires_at, \
-                 created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 WHERE EXISTS (SELECT 1 FROM services WHERE id = ? AND upstream_url IS ?)",
             )
             .bind(r.id.as_str())
             .bind(r.grant_id.as_str())
@@ -32,9 +45,12 @@ impl ApprovalRepo for SqliteStore {
             .bind(r.consumed_at)
             .bind(r.expires_at)
             .bind(r.created_at)
+            .bind(r.service_id.as_str())
+            .bind(upstream_url)
             .execute(self.pool())
             .await,
-        )
+        )?;
+        require_current_endpoint(inserted)
     }
 
     async fn get_approval_request(
@@ -167,12 +183,14 @@ impl ApprovalRepo for SqliteStore {
         .map(|n| n > 0)
     }
 
-    async fn create_lease(&self, l: &EphemeralLease) -> MastResult<()> {
-        exec_done(
+    async fn create_lease(&self, l: &EphemeralLease, upstream_url: Option<&str>) -> MastResult<()> {
+        let inserted = affected(
             sqlx::query(
                 "INSERT INTO ephemeral_leases (id, approval_request_id, grant_id, capability, \
                  call_hash, remaining_uses, expires_at, revoked_at, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 WHERE EXISTS (SELECT 1 FROM grants g JOIN services s ON s.id = g.service_id \
+                 WHERE g.id = ? AND s.upstream_url IS ?)",
             )
             .bind(l.id.as_str())
             .bind(l.approval_request_id.as_str())
@@ -183,9 +201,12 @@ impl ApprovalRepo for SqliteStore {
             .bind(l.expires_at)
             .bind(l.revoked_at)
             .bind(l.created_at)
+            .bind(l.grant_id.as_str())
+            .bind(upstream_url)
             .execute(self.pool())
             .await,
-        )
+        )?;
+        require_current_endpoint(inserted)
     }
 
     async fn list_active_leases(

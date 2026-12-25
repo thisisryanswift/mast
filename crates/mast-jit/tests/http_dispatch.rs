@@ -406,3 +406,32 @@ fn channel_config_round_trips_through_encryption_and_rejects_transplants() {
     channel.id = NotificationChannelId::new();
     assert!(decrypt_channel_config(&key, &channel).is_err());
 }
+
+/// Slack parses `<...>` as links and mentions, and the Agent controls the arguments.
+#[tokio::test]
+async fn slack_alerts_escape_agent_controlled_markup() {
+    let (base, inbox) = mock_receiver().await;
+    let mut alert = sample_alert(false);
+    alert.capability = "<!channel>".into();
+    alert.sanitized_args_preview =
+        r#"{"note":"<https://evil.example.test|Review in MAST> & co"}"#.into();
+    HttpNotificationDispatcher::new()
+        .unwrap()
+        .send(
+            &ChannelConfig::Slack {
+                webhook_url: format!("{base}/slack"),
+            },
+            &alert,
+        )
+        .await
+        .unwrap();
+    let got = wait_for(&inbox, 1).await;
+    let slack: Value = serde_json::from_slice(&got[0].body).unwrap();
+    let text = slack["text"].as_str().unwrap();
+    assert!(
+        !text.contains("<!channel>") && !text.contains("<https://evil"),
+        "{text}"
+    );
+    assert!(text.contains("&lt;https://evil.example.test|Review in MAST&gt; &amp; co"));
+    assert!(text.contains(&format!("<{BASE_URL}/approve/01APPROVAL|Review in MAST>")));
+}

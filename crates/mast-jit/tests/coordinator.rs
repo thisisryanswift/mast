@@ -685,3 +685,123 @@ async fn disabled_or_undecryptable_channels_are_skipped_and_audited() {
             .contains(&"notification.delivery_failed".to_string())
     );
 }
+
+#[tokio::test]
+async fn concurrent_identical_calls_share_one_ticket_and_one_alert() {
+    let h = harness(Options::default()).await;
+    h.add_default_ntfy().await;
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let coordinator = h.coordinator.clone();
+            let input = h.input("delete_dns", json!({"zone": "example.com"}));
+            tokio::spawn(async move { coordinator.request_approval(input, now_ms()).await })
+        })
+        .collect();
+    let mut tickets = std::collections::HashSet::new();
+    for call in calls {
+        match call.await.unwrap().unwrap() {
+            JitOutcome::PendingTicket { approval_id, .. } => tickets.insert(approval_id),
+            other => panic!("expected PendingTicket, got {other:?}"),
+        };
+    }
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(h.dispatcher.count(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_distinct_calls_cannot_exceed_the_pending_cap() {
+    let h = harness(Options {
+        max_pending_approvals: 2,
+        ..Default::default()
+    })
+    .await;
+    let calls: Vec<_> = (0..8)
+        .map(|i| {
+            let coordinator = h.coordinator.clone();
+            let input = h.input("delete_dns", json!({ "record": i }));
+            tokio::spawn(async move { coordinator.request_approval(input, now_ms()).await })
+        })
+        .collect();
+    let mut limited = 0;
+    for call in calls {
+        if let JitOutcome::RateLimited { .. } = call.await.unwrap().unwrap() {
+            limited += 1;
+        }
+    }
+    let pending = h
+        .store
+        .count_pending_approvals_for_grant(&h.grant.id, now_ms())
+        .await
+        .unwrap();
+    assert_eq!((pending, limited), (2, 6));
+}
+
+/// The Agent picks the capability string, so promoting a call to a tool named `*`
+/// must allow that one name rather than every tool on the Service.
+#[tokio::test]
+async fn promote_allow_never_turns_an_agent_supplied_name_into_a_wildcard() {
+    use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy};
+
+    for name in [
+        "*",
+        "!x",
+        "{a,b}",
+        "[a-z]",
+        "resource:file:///a?b=**",
+        "back\\slash*",
+    ] {
+        let h = harness(Options::default()).await;
+        let id = h.pending_ticket(name, json!({})).await;
+        h.coordinator
+            .decide_approval(h.decide(&id, DecisionAction::PromoteAllow), now_ms())
+            .await
+            .unwrap();
+        let rules = h.store.list_policy_rules(&h.grant.id).await.unwrap();
+        let args = json!({});
+        let decide = |capability: &str| {
+            evaluate_policy(PolicyInput {
+                grant: Some(&h.grant),
+                rules: &rules,
+                active_lease: None,
+                capability,
+                args: &args,
+                now_ms: now_ms(),
+            })
+        };
+        assert!(
+            matches!(decide(name), PolicyDecision::Allow { .. }),
+            "{name} itself is promoted"
+        );
+        for other in [
+            r"\*",
+            "delete_everything",
+            "a",
+            "b",
+            "resource:file:///aXb=secret",
+        ] {
+            assert!(
+                matches!(decide(other), PolicyDecision::Ask { .. }),
+                "promoting {name} must not allow {other}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_call_held_while_its_service_moves_is_denied_instead_of_ticketed() {
+    let h = harness(Options {
+        hold_window: Duration::from_millis(300),
+        ..Default::default()
+    })
+    .await;
+    h.add_default_ntfy().await;
+    let coordinator = h.coordinator.clone();
+    let input = h.input("delete_dns", json!({}));
+    let call = tokio::spawn(async move { coordinator.request_approval(input, now_ms()).await });
+    h.dispatcher.wait_for(1).await;
+    let mut moved = h.service.clone();
+    moved.upstream_url = Some("https://moved.example.test/mcp".into());
+    h.store.update_service(&moved).await.unwrap();
+    let outcome = call.await.unwrap().unwrap();
+    assert!(matches!(outcome, JitOutcome::Denied { .. }), "{outcome:?}");
+}

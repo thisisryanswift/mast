@@ -319,11 +319,6 @@ impl HttpNotificationDispatcher {
         Ok(Self { client })
     }
 
-    /// Uses a caller-supplied client (e.g. a shared gateway client).
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self { client }
-    }
-
     async fn deliver(&self, request: reqwest::RequestBuilder) -> MastResult<DeliveryResult> {
         match request.send().await {
             Ok(response) => {
@@ -383,7 +378,11 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
                 request
             }
             ChannelConfig::Slack { webhook_url } => self.client.post(webhook_url).json(&json!({
-                "text": format!("{}\n<{}|Review in MAST>", summary_text(alert), alert.review_url),
+                "text": format!(
+                    "{}\n<{}|Review in MAST>",
+                    slack_escape(&summary_text(alert)),
+                    alert.review_url
+                ),
             })),
             ChannelConfig::Matrix {
                 webhook_url,
@@ -487,6 +486,14 @@ pub fn ntfy_body(alert: &ApprovalAlert) -> String {
 
 fn summary_text(alert: &ApprovalAlert) -> String {
     format!("*{}*\n{}", ntfy_title(alert), ntfy_body(alert))
+}
+
+/// Escapes Slack's control characters so Agent-controlled text cannot forge links or
+/// channel mentions next to the real review link.
+fn slack_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn is_header_safe(value: &str) -> bool {

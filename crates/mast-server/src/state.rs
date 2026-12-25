@@ -418,12 +418,7 @@ impl AppState {
         for vault in self.store.list_all_auto_unlock_vaults().await? {
             match vault_keys::unwrap_with_host_key(&*self.store, &self.host_key, &vault).await {
                 Ok(key) => {
-                    self.keyring.unlock(
-                        vault.id.clone(),
-                        key,
-                        vault.lock_policy,
-                        vault.auto_lock_seconds,
-                    );
+                    self.keyring.unlock(&vault, key);
                     unlocked += 1;
                 }
                 Err(error) => {

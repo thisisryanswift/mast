@@ -43,18 +43,23 @@ async fn concurrent_single_use_lease(s: SqliteStore) {
         &serde_json::json!({"zone": "example.com"}),
     );
     let req = approval(&f.grant, &f.user.id, call_hash.clone());
-    s.create_approval_request(&req).await.unwrap();
-    s.create_lease(&EphemeralLease {
-        id: LeaseId::new(),
-        approval_request_id: req.id.clone(),
-        grant_id: f.grant.id.clone(),
-        capability: "delete_dns".to_string(),
-        call_hash: Some(call_hash.clone()),
-        remaining_uses: Some(1),
-        expires_at: T0 + 60_000,
-        revoked_at: None,
-        created_at: T0,
-    })
+    s.create_approval_request(&req, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+    s.create_lease(
+        &EphemeralLease {
+            id: LeaseId::new(),
+            approval_request_id: req.id.clone(),
+            grant_id: f.grant.id.clone(),
+            capability: "delete_dns".to_string(),
+            call_hash: Some(call_hash.clone()),
+            remaining_uses: Some(1),
+            expires_at: T0 + 60_000,
+            revoked_at: None,
+            created_at: T0,
+        },
+        f.service.upstream_url.as_deref(),
+    )
     .await
     .unwrap();
 

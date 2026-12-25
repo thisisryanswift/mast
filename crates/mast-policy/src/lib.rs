@@ -4,7 +4,8 @@ pub mod mcp_filter;
 pub mod scrubber;
 
 pub use evaluator::{
-    PolicyDecision, PolicyInput, capability_matches, constraints_match, evaluate_policy,
+    PolicyDecision, PolicyInput, capability_matches, constraints_match, escape_capability,
+    evaluate_policy,
 };
 pub use mast_core::compute_call_hash;
 pub use mcp_filter::filter_tools_for_grant;

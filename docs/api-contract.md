@@ -147,12 +147,12 @@ type VaultDto = {
 
   Slice 3 rules:
   - `upstream_url` is required for `mcp_remote` and `http_upstream` (HTTPS, or HTTP on a loopback host) and optional for `ssh_target` (`ssh://host[:port]`) and `generic_secret`.
-  - Supported `auth_mode` per `service_kind`: `mcp_remote` → `oauth21` | `static_bearer` | `static_header` | `none`; `http_upstream` → `static_bearer` | `static_header` | `http_basic` | `none`; `ssh_target` → `ssh_ca` | `none`; `generic_secret` → `http_basic` | `none`. `http_basic` requires `generic_login`.
+  - Supported `auth_mode` per `service_kind`: `mcp_remote` → `oauth21` | `static_bearer` | `static_header` | `none`; `http_upstream` → `static_bearer` | `static_header` | `http_basic` | `oauth21` | `none`; `ssh_target` → `ssh_ca` | `none`; `generic_secret` → `http_basic` | `none`. `http_basic` requires `generic_login`.
   - `proxy_config` (only `http_upstream` / `generic_secret`) is persisted as the Service's HTTP broker config: `header_prefix` → `inject_prefix`, `allowed_cidrs` → `allow_cidrs`, `static_secret.header_name` (or `proxy_config.inject_header`) → `inject_header`, `generic_login.allow_break_glass_checkout` → `allow_break_glass_checkout`. `allow_loopback` defaults to `true` only when `upstream_url` is an explicit loopback host (`127.0.0.1`, `::1`, `localhost`), else `false`. `allowed_hosts` defaults to the `upstream_url` host and is matched against CONNECT hosts on the MITM proxy.
   - `generic_login` is accepted for `generic_secret` and `http_upstream`; `generate_ssh_ca: true` only for `ssh_target` (the Ed25519 CA private key never leaves the Vault; only `ssh_ca_public_key` is returned).
   - Storing any initial Credential (`static_secret`, `oauth_client`, `generic_login`, `generate_ssh_ca`) requires an unlocked Vault (`423 vault_locked`).
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
-- `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`
+- `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` deletes the stored Credentials, expires pending Approval Requests, and revokes Leases for the Service.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/services/:id/oauth/start` (step-up required)
   Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[] }`
@@ -373,6 +373,8 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   ```
   Response `200 OK`: `{ "service": ServiceDto, "ssh_ca_public_key"?: string }`
 
+  Returns `409 conflict` without storing anything if the Service's `upstream_url` changes while the request is in progress.
+
 - `GET /api/v1/ca/cert` → `200 OK` (`application/x-pem-file`, MAST's local MITM Proxy Root CA certificate PEM when `--proxy-bind` is enabled, or `404` when MITM proxy is disabled).
 
 - **Outbound HTTP Reverse-Proxy (Agent Plane, `Authorization: Bearer mast_ag_...`):**
@@ -401,7 +403,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - **OIDC SSO (Human Plane):**
   - `GET /api/v1/auth/oidc/providers` → `{ "providers": [{ "id": string, "display_name": string }] }`
   - `GET /api/v1/auth/oidc/login?provider=<id>` → `302` redirect to external OIDC IdP with PKCE + state + nonce
-  - `GET /api/v1/auth/oidc/callback?code=...&state=...` → verifies state/PKCE/ID-token or userinfo, links existing User by subject or verified email, sets `mast_session` cookie, redirects to `/vaults`
+  - `GET /api/v1/auth/oidc/callback?code=...&state=...` → verifies state/PKCE/ID-token or userinfo, links existing User by subject (or by verified email when the provider sets `allow_email_linking: true`), sets `mast_session` cookie, redirects to `/vaults`
 
 - **Inbound OAuth 2.1 AS (Agent Plane for OAuth-only MCP clients):**
   - `GET /.well-known/oauth-authorization-server` → RFC 8414 metadata (`issuer`, `authorization_endpoint`, `token_endpoint`, `registration_endpoint`, `code_challenge_methods_supported: ["S256"]`)
@@ -489,10 +491,11 @@ type BundleDto = {
   - `DELETE /api/v1/vaults/:id/members/:user_id` (`owner` + step-up; removes membership + user's `user_pq_wrapped` key wrapper; refuses removing the last `owner` with `409 conflict`) → `204 No Content`
   - `POST /api/v1/vaults/:id/rotate-key` (`owner` + step-up + unlocked Vault; generates a fresh 256-bit `VK`, increments `kek_version`, re-wraps for host key / remaining members' PQ public keys, and re-encrypts all Credentials atomically)
     Response `200 OK`: `{ "vault": VaultDto, "kek_version": number, "reencrypted_credentials": number }`
-  - `POST /api/v1/vaults/:id/unlock`: any member of a `ram_locked` Vault unlocks it using **their own account password** (unwrapping their `user_pq_wrapped` wrapper via `user_pq_keys`) OR (for legacy personal vaults) the vault master password.
+  - `POST /api/v1/vaults/:id/unlock`: `409 conflict` if the Vault Key was rotated while the unlock was in progress (retry); any member of a `ram_locked` Vault unlocks it using **their own account password** (unwrapping their `user_pq_wrapped` wrapper via `user_pq_keys`) OR (for legacy personal vaults) the vault master password.
     The password travels in the existing `master_password` field. The same rule applies to `vault_master_password` on `POST /api/v1/approvals/:id/decide` (Unlock & Approve).
   - Every User receives a hybrid PQ keypair on `auth/setup`, `auth/register`, `mast init`, or (lazily) their next password `auth/login`. A `ram_locked` Vault created by a User with a PQ key gets a `user_pq_wrapped` wrapper for them, so `master_password` becomes optional on `POST /api/v1/vaults`.
   - `POST /api/v1/vaults/:id/members` → `404` unknown/disabled user, `409 conflict` if already a member (use `PATCH`), `423 vault_locked` if a `ram_locked` Vault is locked, `422 validation_error` if the target has no PQ key yet.
+  - `rotate-key` returns `409 conflict` and changes nothing if a Credential changed while it ran (for example an OAuth token refresh); retry it.
   - `rotate-key` on a `ram_locked` Vault re-wraps for every current member with a PQ key (`422` if none); legacy master-password wrappers and Recovery Kits are bound to the old `kek_version` and stop working — export a new Recovery Kit afterwards.
   - **Role matrix (ADR-0006):** non-members always get a silent `404`; members lacking the role get `403 forbidden`.
     - `owner`: `PATCH`/`DELETE /vaults/:id`, `recovery-kit`, `members` (write), `rotate-key`.
@@ -503,7 +506,7 @@ type BundleDto = {
 - **Real-Time Approvals SSE Stream & Live Hold Metadata:**
   - `GET /api/v1/approvals/stream` (authenticated human session; `text/event-stream`):
     - On connect emits a snapshot `event: pending_changed` with `{ "pending_count": number, "action": "sync" }` (also re-sent after the server drops lagged events).
-    - Emits `event: pending_changed` with JSON `{ "pending_count": number, "approval_id"?: string, "action": "created" | "decided" | "expired" }` whenever an `ApprovalRequest` relevant to the User (owned Vault or Shared Vault where User is `owner`/`editor`) is created or resolved, plus `: keepalive` comments every 15 s.
+    - Emits `event: pending_changed` with JSON `{ "pending_count": number, "approval_id"?: string, "action": "created" | "decided" }` whenever an `ApprovalRequest` relevant to the User (owned Vault or Shared Vault where User is `owner`/`editor`) is created or decided (expiry emits no event; clients use `expires_at`), plus `: keepalive` comments every 15 s.
   - `ApprovalRequestDto` adds optional `hold_until?: number | null` (Unix ms until the Agent's inline HTTP hold expires, so the UI can show a live *"Agent waiting"* countdown vs ticket mode).
 
 - **Passkey Registration Key-Type Picker:**

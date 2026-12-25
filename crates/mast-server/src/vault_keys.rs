@@ -156,12 +156,7 @@ pub async fn create_vault<S: Store + ?Sized>(
             return Err(error);
         }
     }
-    keyring.unlock(
-        vault.id.clone(),
-        vault_key,
-        vault.lock_policy,
-        vault.auto_lock_seconds,
-    );
+    keyring.unlock(&vault, vault_key);
     Ok(vault)
 }
 
@@ -453,12 +448,7 @@ pub async fn bootstrap_admin<S: Store + ?Sized>(
     store
         .bootstrap_initial_admin(&user, &vault, &wrapper)
         .await?;
-    keyring.unlock(
-        vault.id.clone(),
-        vault_key,
-        vault.lock_policy,
-        vault.auto_lock_seconds,
-    );
+    keyring.unlock(&vault, vault_key);
     audit_user(
         store,
         &user.id,

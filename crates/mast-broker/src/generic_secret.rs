@@ -9,7 +9,7 @@ use serde_json::json;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
-    access::{Access, load_context},
+    access::{Access, load_context, require_same_endpoint},
     credentials,
 };
 
@@ -116,6 +116,7 @@ impl<S: Store> GenericSecretBroker<S> {
         }
         let agent = &active_agent;
         let vault = &active_vault;
+        let requested = service;
         let service = &active_service;
         let access = Access {
             agent,
@@ -126,6 +127,7 @@ impl<S: Store> GenericSecretBroker<S> {
         let mut credential_id = None;
         let outcome = async {
             let forbidden = || MastError::Forbidden("break-glass checkout denied".into());
+            require_same_endpoint(requested, service)?;
             let grant = access.grant(&*self.store, Some(grant)).await?;
             let config: serde_json::Value = serde_json::from_str(&service.config_json)
                 .map_err(|_| MastError::Validation("invalid Service config".into()))?;

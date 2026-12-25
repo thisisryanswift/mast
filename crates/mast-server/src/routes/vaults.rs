@@ -10,7 +10,8 @@ use mast_crypto::{
     seal_recovery_kit, wrap_vault_key_with_host_key,
 };
 use mast_store::{
-    CredentialRepo, ServiceRepo, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
+    CredentialRepo, ReencryptedCredential, ServiceRepo, UserPqKeyRepo, UserRepo, VaultMemberRepo,
+    VaultRepo,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -127,6 +128,8 @@ pub async fn patch(
     ApiJson(body): ApiJson<PatchBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
+    // A rotation republishes the settings it read together with the new Vault Key.
+    let _key_guard = state.vault_key_lock.lock().await;
     let mut vault = require_vault_owner(&state, &auth, &id).await?;
     if let Some(raw) = body.unmatched_host_policy.as_deref() {
         vault.unmatched_host_policy = parse_unmatched(raw)?;
@@ -143,11 +146,7 @@ pub async fn patch(
         }
         vault.auto_lock_seconds = auto_lock;
         // Re-arm the in-memory idle timer with the new setting.
-        if let Ok(key) = state.keyring.get(&vault.id) {
-            state
-                .keyring
-                .unlock(vault.id.clone(), key, vault.lock_policy, auto_lock);
-        }
+        state.keyring.set_auto_lock(&vault.id, auto_lock);
     }
     vault.updated_at = now_ms();
     state.store.update_vault(&vault).await?;
@@ -261,12 +260,16 @@ pub async fn unlock(
             }
         }
     };
-    state.keyring.unlock(
-        vault.id.clone(),
-        key,
-        vault.lock_policy,
-        vault.auto_lock_seconds,
-    );
+    // Argon2id takes a while: never publish a key that a rotation replaced meanwhile.
+    let _key_guard = state.vault_key_lock.lock().await;
+    let unwrapped_version = vault.kek_version;
+    let (vault, _) = require_vault_member(&state, &auth, &id).await?;
+    if vault.kek_version != unwrapped_version {
+        return Err(ApiError::conflict(
+            "Vault key was rotated during unlock; try again",
+        ));
+    }
+    state.keyring.unlock(&vault, key);
     audit_user(
         &*state.store,
         &auth.user.id,
@@ -385,7 +388,7 @@ pub async fn recovery_kit(
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let vault = require_vault_owner(&state, &auth, &id).await?;
-    let vault_key = state.keyring.get(&vault.id)?;
+    let vault_key = state.keyring.get_version(&vault.id, vault.kek_version)?;
     let kek_version = u32::try_from(vault.kek_version).map_err(|_| ApiError::internal())?;
     let (recipient, secret) = match body.recipient_public_key.filter(|k| !k.trim().is_empty()) {
         Some(public) => (public.trim().to_owned(), None),
@@ -509,7 +512,7 @@ pub async fn add_member(
     if vault.lock_policy == VaultLockPolicy::RamLocked {
         let vault_key = state
             .keyring
-            .get(&vault.id)
+            .get_version(&vault.id, vault.kek_version)
             .map_err(|_| ApiError::vault_locked("Unlock the vault before adding members"))?;
         let pq_key = state
             .store
@@ -647,7 +650,7 @@ pub async fn rotate_key(
     let vault = require_vault_owner(&state, &auth, &id).await?;
     let old_vk = state
         .keyring
-        .get(&vault.id)
+        .get_version(&vault.id, vault.kek_version)
         .map_err(|_| ApiError::vault_locked("Unlock the vault before rotating its key"))?;
     let new_vk = Key256::generate();
     let new_kek_version = vault.kek_version + 1;
@@ -664,13 +667,16 @@ pub async fn rotate_key(
             .list_credentials_for_service(&service.id)
             .await?
         {
-            reencrypted.push(reencrypt_credential(
-                &old_vk,
-                &new_vk,
-                credential,
-                new_kek_version,
-                now,
-            )?);
+            reencrypted.push(ReencryptedCredential {
+                previous_ciphertext: credential.ciphertext.clone(),
+                credential: reencrypt_credential(
+                    &old_vk,
+                    &new_vk,
+                    credential,
+                    new_kek_version,
+                    now,
+                )?,
+            });
         }
     }
 
@@ -716,12 +722,7 @@ pub async fn rotate_key(
         .store
         .rotate_vault_key_atomic(&vault.id, new_kek_version, &wrappers, &reencrypted, now)
         .await?;
-    state.keyring.unlock(
-        vault.id.clone(),
-        new_vk,
-        vault.lock_policy,
-        vault.auto_lock_seconds,
-    );
+    state.keyring.unlock(&rotated, new_vk);
     let vault = state
         .store
         .get_vault_by_id(&vault.id)

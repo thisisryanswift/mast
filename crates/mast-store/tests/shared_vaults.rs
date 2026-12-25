@@ -130,7 +130,10 @@ async fn shared_vault_members_pq_keys_approvers_and_per_user_bundles() {
         expires_at: common::T0 + 60_000,
         created_at: common::T0,
     };
-    store.create_approval_request(&req).await.unwrap();
+    store
+        .create_approval_request(&req, svc.upstream_url.as_deref())
+        .await
+        .unwrap();
 
     // Carol (member) does not see it in approver inbox and cannot decide it.
     assert!(

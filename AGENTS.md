@@ -6,7 +6,7 @@ MAST (MCP, Access & Secrets Trust) is a self-hosted capability broker, encrypted
 - [`GLOSSARY.md`](GLOSSARY.md) — Use these exact domain terms everywhere (`User`, `Agent`, `Vault`, `Service`, `Credential`, `Grant`, `Policy Rule`, `Approval Request`, `Lease`, `Bundle`, `Audit Event`, `Vault Lock Policy`, `Panic Lock`, `Recovery Kit`).
 - [`docs/architecture.md`](docs/architecture.md) — System design, PQ crypto posture, SQLite schema, MCP & JIT protocols, and Slice 1–4 cutline.
 - [`docs/api-contract.md`](docs/api-contract.md) — Authoritative HTTP JSON + WebAuthn API contract shared by `mast-server` and `web/apps/ui`.
-- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0005`).
+- [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0006`).
 
 ## Non-Negotiable Engineering & Security Rules
 1. **Fail-closed everywhere:** Missing, invalid, revoked, expired, or ungranted credentials MUST reject (`401`/`403`/`404`). Never pass through downstream `Authorization` headers to upstreams. Never fall back to a default user, vault, or allow policy.

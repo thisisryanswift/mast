@@ -13,7 +13,7 @@ use mast_store::Store;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use url::Url;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -21,6 +21,8 @@ const SUITE: CryptoSuiteId = CryptoSuiteId::XChaCha20Poly1305V1;
 const FLOW_TTL_MS: i64 = 10 * 60 * 1000;
 const REFRESH_WINDOW_MS: i64 = 60_000;
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const ROTATION_RETRIES: u32 = 20;
+const ROTATION_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Deserialize, Serialize, ZeroizeOnDrop)]
 pub struct OAuth21ClientSecretPayload {
@@ -128,6 +130,12 @@ impl UpstreamAuthHeader {
     }
 }
 
+/// Proof of holding [`OAuthManager::lock_service_credentials`] for one Service.
+pub struct ServiceCredentialGuard {
+    service_id: ServiceId,
+    _lock: OwnedMutexGuard<()>,
+}
+
 pub struct OAuthManager<S: Store + ?Sized> {
     store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
@@ -158,6 +166,16 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let lock = Arc::new(Mutex::new(()));
         locks.insert(id.clone(), Arc::downgrade(&lock));
         lock
+    }
+
+    /// Excludes token refreshes, OAuth callbacks, and Credential writes for a Service.
+    /// Hold it across every read-modify-write of the Service row, so that no edit writes
+    /// back an endpoint, or keeps a Credential, that another one just replaced.
+    pub async fn lock_service_credentials(&self, id: &ServiceId) -> ServiceCredentialGuard {
+        ServiceCredentialGuard {
+            service_id: id.clone(),
+            _lock: self.service_lock(id).await.lock_owned().await,
+        }
     }
 
     pub async fn discover_metadata(
@@ -268,18 +286,6 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             return Err(upstream("Authorization server does not support PKCE S256"));
         }
         Ok(metadata)
-    }
-
-    pub async fn register_dynamic_client(
-        &self,
-        metadata: &DiscoveredOAuthMetadata,
-        redirect_uri: &str,
-        scopes: &[String],
-    ) -> MastResult<OAuth21ClientSecretPayload> {
-        Ok(self
-            .register_client(metadata, redirect_uri, scopes)
-            .await?
-            .client)
     }
 
     async fn register_client(
@@ -402,7 +408,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 url.into()
             }
         };
-        let _lock = self.service_lock(&service.id).await.lock_owned().await;
+        let _lock = self.lock_service_credentials(&service.id).await;
         self.keyring.get(&service.vault_id)?;
         let resource = service_endpoint(service)?;
         let (registration, dynamic, issuer_required) = match self
@@ -449,7 +455,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let state = state.expose_secret();
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose_secret()));
         let key = self.keyring.get(&service.vault_id)?;
-        let key_version = key_version(vault.kek_version)?;
+        let key_version = key_version(key.kek_version)?;
         let seal = |field, secret: &str| {
             encrypt_blob(
                 &key,
@@ -527,6 +533,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         if iss.is_some() && iss != flow.issuer.as_deref() {
             return Err(MastError::Unauthorized("OAuth issuer mismatch".into()));
         }
+        // Lock before loading the Service so its endpoint cannot change underneath us.
+        let _lock = self.lock_service_credentials(&flow.service_id).await;
         let service = self
             .store
             .get_service_by_id(&flow.service_id)
@@ -544,7 +552,6 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 "Vault owner or editor role required".into(),
             ));
         }
-        let _lock = self.service_lock(&service.id).await.lock_owned().await;
         let key = self.keyring.get(&service.vault_id)?;
         let verifier = decrypt_blob(
             &key,
@@ -834,7 +841,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         observed: Option<[u8; 32]>,
         forced: bool,
     ) -> MastResult<UpstreamAuthHeader> {
-        let _lock = self.service_lock(&service.id).await.lock_owned().await;
+        let _lock = self.lock_service_credentials(&service.id).await;
         let (credential, record) = self.tokens(service).await?;
         let StoredTokens {
             tokens,
@@ -994,11 +1001,9 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         service: &Service,
         kind: CredentialKind,
     ) -> MastResult<Option<(Credential, T)>> {
-        let key = self.keyring.get(&service.vault_id)?;
-        let Some(mut credential) = self
-            .store
-            .get_credential_for_service(&service.id, kind)
-            .await?
+        // Report a locked Vault before a missing Credential.
+        self.keyring.get(&service.vault_id)?;
+        let Some(mut credential) = self.store.get_credential_for_service(service, kind).await?
         else {
             return Ok(None);
         };
@@ -1010,6 +1015,9 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 "Upstream Credential binding mismatch".into(),
             ));
         }
+        let key = self
+            .keyring
+            .get_version(&service.vault_id, credential.key_version)?;
         let sealed = SealedRecord {
             wrapped_dek: std::mem::take(&mut credential.wrapped_dek),
             ciphertext: std::mem::take(&mut credential.ciphertext),
@@ -1034,7 +1042,24 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         expires_at: Option<i64>,
         now_ms: i64,
     ) -> MastResult<Credential> {
-        let _lock = self.service_lock(&service.id).await.lock_owned().await;
+        let guard = self.lock_service_credentials(&service.id).await;
+        self.store_credential_locked(&guard, service, kind, payload, expires_at, now_ms)
+            .await
+    }
+
+    /// [`Self::store_credential`] for a caller that already holds the Service's lock.
+    pub async fn store_credential_locked<T: Serialize>(
+        &self,
+        guard: &ServiceCredentialGuard,
+        service: &Service,
+        kind: CredentialKind,
+        payload: &T,
+        expires_at: Option<i64>,
+        now_ms: i64,
+    ) -> MastResult<Credential> {
+        if guard.service_id != service.id {
+            return Err(MastError::Internal("Wrong Service lock".into()));
+        }
         self.write_payload(service, kind, payload, expires_at, now_ms)
             .await
     }
@@ -1047,36 +1072,49 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         expires_at: Option<i64>,
         now_ms: i64,
     ) -> MastResult<Credential> {
-        let vault = self.vault(service).await?;
-        let existing = self
-            .store
-            .get_credential_for_service(&service.id, kind)
-            .await?;
-        let key = self.keyring.get(&service.vault_id)?;
-        let mut credential = Credential {
-            id: existing
-                .as_ref()
-                .map_or_else(CredentialId::new, |row| row.id.clone()),
-            vault_id: service.vault_id.clone(),
-            service_id: service.id.clone(),
-            credential_kind: kind,
-            suite_id: SUITE,
-            key_version: vault.kek_version,
-            wrapped_dek: Vec::new(),
-            ciphertext: Vec::new(),
-            expires_at,
-            created_at: existing.map_or(now_ms, |row| row.created_at),
-            updated_at: now_ms,
-        };
         let plaintext = encode_secret(payload)?;
-        let sealed = encrypt_record(
-            &key,
-            &credential_envelope_aad(&credential)?,
-            plaintext.expose_secret(),
-        )?;
-        credential.wrapped_dek = sealed.wrapped_dek;
-        credential.ciphertext = sealed.ciphertext;
-        self.store.upsert_credential(&credential).await
+        let mut retries = ROTATION_RETRIES;
+        loop {
+            // The version must come from the key, not the Vault row: they briefly differ
+            // while a rotation is being published.
+            let key = self.keyring.get(&service.vault_id)?;
+            let mut credential = Credential {
+                id: CredentialId::new(),
+                vault_id: service.vault_id.clone(),
+                service_id: service.id.clone(),
+                credential_kind: kind,
+                suite_id: SUITE,
+                key_version: key.kek_version,
+                wrapped_dek: Vec::new(),
+                ciphertext: Vec::new(),
+                expires_at,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            let sealed = encrypt_record(
+                &key,
+                &credential_envelope_aad(&credential)?,
+                plaintext.expose_secret(),
+            )?;
+            credential.wrapped_dek = sealed.wrapped_dek;
+            credential.ciphertext = sealed.ciphertext;
+            // On replace, the Store keeps the original ID and creation time.
+            let stored = self
+                .store
+                .upsert_credential(&credential, service.upstream_url.as_deref())
+                .await;
+            match stored {
+                // The upstream may already have invalidated the previous refresh token, so
+                // wait out a rotation instead of dropping its replacement.
+                Err(MastError::Conflict(_))
+                    if retries > 0 && self.vault(service).await?.kek_version != key.kek_version =>
+                {
+                    retries -= 1;
+                    tokio::time::sleep(ROTATION_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
     }
 }
 

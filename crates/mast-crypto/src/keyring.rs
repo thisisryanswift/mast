@@ -2,12 +2,28 @@ use std::collections::HashMap;
 use std::sync::{RwLock, RwLockWriteGuard};
 use std::time::Instant;
 
-use mast_core::{MastError, MastResult, VaultId, VaultLockPolicy};
+use mast_core::{MastError, MastResult, Vault, VaultId, VaultLockPolicy};
 
 use crate::Key256;
 
-struct UnlockedVaultKey {
+/// A Vault Key together with the `kek_version` it belongs to. Seal with this pair rather
+/// than a version read from the Vault row, which a rotation may already have advanced.
+#[derive(Clone, Debug)]
+pub struct VersionedVaultKey {
     key: Key256,
+    pub kek_version: i64,
+}
+
+impl std::ops::Deref for VersionedVaultKey {
+    type Target = Key256;
+
+    fn deref(&self) -> &Key256 {
+        &self.key
+    }
+}
+
+struct UnlockedVaultKey {
+    key: VersionedVaultKey,
     policy: VaultLockPolicy,
     last_accessed_ms: u128,
     auto_lock_seconds: Option<i64>,
@@ -42,25 +58,59 @@ impl VaultKeyRing {
         }
     }
 
-    pub fn unlock(
-        &self,
-        vault_id: VaultId,
-        key: Key256,
-        policy: VaultLockPolicy,
-        auto_lock_seconds: Option<i64>,
-    ) {
-        self.write().insert(
-            vault_id,
+    /// Caches `key` as the Vault Key for `vault.kek_version`. A newer cached version is
+    /// kept, so a slow unlock cannot replace the result of a rotation.
+    pub fn unlock(&self, vault: &Vault, key: Key256) {
+        let mut keys = self.write();
+        let now = self.now_ms();
+        if keys.get(&vault.id).is_some_and(|cached| {
+            cached.key.kek_version > vault.kek_version && !cached.expired(now)
+        }) {
+            return;
+        }
+        keys.insert(
+            vault.id.clone(),
             UnlockedVaultKey {
-                key,
-                policy,
-                last_accessed_ms: self.now_ms(),
-                auto_lock_seconds,
+                key: VersionedVaultKey {
+                    key,
+                    kek_version: vault.kek_version,
+                },
+                policy: vault.lock_policy,
+                last_accessed_ms: now,
+                auto_lock_seconds: vault.auto_lock_seconds,
             },
         );
     }
 
-    pub fn get(&self, vault_id: &VaultId) -> MastResult<Key256> {
+    /// Changes the idle timeout of an unlocked Vault and restarts its timer.
+    pub fn set_auto_lock(&self, vault_id: &VaultId, auto_lock_seconds: Option<i64>) {
+        let mut keys = self.write();
+        let now = self.now_ms();
+        if let Some(entry) = keys.get_mut(vault_id)
+            && !entry.expired(now)
+        {
+            entry.auto_lock_seconds = auto_lock_seconds;
+            entry.last_accessed_ms = now;
+        }
+    }
+
+    /// The Vault Key for exactly `kek_version`; `Conflict` while a rotation has only
+    /// reached one of the database and this keyring.
+    pub fn get_version(
+        &self,
+        vault_id: &VaultId,
+        kek_version: i64,
+    ) -> MastResult<VersionedVaultKey> {
+        let key = self.get(vault_id)?;
+        if key.kek_version != kek_version {
+            return Err(MastError::Conflict(
+                "vault key was rotated concurrently; retry".into(),
+            ));
+        }
+        Ok(key)
+    }
+
+    pub fn get(&self, vault_id: &VaultId) -> MastResult<VersionedVaultKey> {
         let mut keys = self.write();
         let now = self.now_ms();
         if let Some(entry) = keys.get_mut(vault_id)

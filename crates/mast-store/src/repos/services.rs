@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use mast_core::*;
+use sqlx::Row;
 
 use super::{affected, exec_done, map_all, map_opt, require_one};
-use crate::error::map_sqlx;
+use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{CredentialRepo, OAuthFlowRepo, ServiceRepo};
@@ -81,6 +82,15 @@ impl ServiceRepo for SqliteStore {
     }
 
     async fn update_service(&self, s: &Service) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        let moved: bool =
+            sqlx::query_scalar("SELECT upstream_url IS NOT ? FROM services WHERE id = ?")
+                .bind(&s.upstream_url)
+                .bind(s.id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?
+                .unwrap_or(false);
         require_one(
             sqlx::query(
                 "UPDATE services SET slug = ?, display_name = ?, service_kind = ?, \
@@ -98,10 +108,31 @@ impl ServiceRepo for SqliteStore {
             .bind(i64::from(s.enabled))
             .bind(s.updated_at)
             .bind(s.id.as_str())
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await,
             "service",
-        )
+        )?;
+        if moved {
+            // Approvers decided on calls to the previous endpoint.
+            sqlx::query(
+                "UPDATE approval_requests SET status = 'expired' \
+                 WHERE service_id = ? AND status = 'pending'",
+            )
+            .bind(s.id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            sqlx::query(
+                "UPDATE ephemeral_leases SET revoked_at = ? WHERE revoked_at IS NULL \
+                 AND grant_id IN (SELECT id FROM grants WHERE service_id = ?)",
+            )
+            .bind(s.updated_at)
+            .bind(s.id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn update_service_discovered_tools(
@@ -136,19 +167,36 @@ impl ServiceRepo for SqliteStore {
 
 #[async_trait]
 impl CredentialRepo for SqliteStore {
-    async fn upsert_credential(&self, c: &Credential) -> MastResult<Credential> {
+    async fn upsert_credential(
+        &self,
+        c: &Credential,
+        upstream_url: Option<&str>,
+    ) -> MastResult<Credential> {
         let mut tx = self.begin_immediate().await?;
-        let service_vault: Option<String> =
-            sqlx::query_scalar("SELECT vault_id FROM services WHERE id = ?")
-                .bind(c.service_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
+        let service_vault: Option<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT v.id, v.kek_version, s.upstream_url FROM services s JOIN vaults v ON v.id = s.vault_id \
+             WHERE s.id = ?",
+        )
+        .bind(c.service_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         match service_vault {
             None => return Err(MastError::Validation("service does not exist".to_string())),
-            Some(v) if v != c.vault_id.as_str() => {
+            Some((v, _, _)) if v != c.vault_id.as_str() => {
                 return Err(MastError::Validation(
                     "credential vault does not match service vault".to_string(),
+                ));
+            }
+            // Never bind a Credential to a host it was not obtained for.
+            Some((_, _, endpoint)) if endpoint.as_deref() != upstream_url => {
+                return Err(endpoint_changed());
+            }
+            // Sealed under a Vault Key that a rotation has since replaced: storing it
+            // would leave a Credential nobody can decrypt.
+            Some((_, kek_version, _)) if kek_version != c.key_version => {
+                return Err(MastError::Conflict(
+                    "vault key was rotated concurrently; retry".to_string(),
                 ));
             }
             Some(_) => {}
@@ -184,17 +232,32 @@ impl CredentialRepo for SqliteStore {
 
     async fn get_credential_for_service(
         &self,
-        service_id: &ServiceId,
+        service: &Service,
         kind: CredentialKind,
     ) -> MastResult<Option<Credential>> {
-        map_opt(
-            sqlx::query("SELECT * FROM credentials WHERE service_id = ? AND credential_kind = ?")
-                .bind(service_id.as_str())
-                .bind(kind.as_str())
-                .fetch_optional(self.pool())
-                .await,
-            rows::credential,
+        // One statement reads one snapshot, so the endpoint and Credential belong together.
+        let row = sqlx::query(
+            "SELECT s.upstream_url IS ? AS endpoint_current, c.* FROM services s \
+             LEFT JOIN credentials c ON c.service_id = s.id AND c.credential_kind = ? \
+             WHERE s.id = ?",
         )
+        .bind(&service.upstream_url)
+        .bind(kind.as_str())
+        .bind(service.id.as_str())
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if !row
+            .try_get::<bool, _>("endpoint_current")
+            .map_err(map_sqlx)?
+        {
+            return Err(endpoint_changed());
+        }
+        let id: Option<String> = row.try_get("id").map_err(map_sqlx)?;
+        id.map(|_| rows::credential(&row)).transpose()
     }
 
     async fn list_credentials_for_service(

@@ -342,12 +342,7 @@ pub async fn register(
     let user = UserRepo::get_user_by_id(&*state.store, &user.id)
         .await?
         .ok_or_else(ApiError::internal)?;
-    state.keyring.unlock(
-        vault.id.clone(),
-        vault_key,
-        vault.lock_policy,
-        vault.auto_lock_seconds,
-    );
+    state.keyring.unlock(&vault, vault_key);
     crate::routes::auth::ensure_user_pq_key_blocking(&state, &user.id, &account_password).await?;
     let (_, cookie) = create_session(&state, &user).await?;
     audit_user(

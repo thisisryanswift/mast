@@ -83,6 +83,10 @@ struct HttpSession {
 }
 
 struct LegacySession {
+    /// What the stream was opened for. `endpoint` came from this Service URL and must not
+    /// receive Credentials for any other.
+    service_url: Url,
+    grant_id: GrantId,
     endpoint: RwLock<Option<Url>>,
 }
 
@@ -473,6 +477,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let session_id = opaque_id();
         let route = legacy_route(&req.endpoint_path, &session_id)?;
         let session = Arc::new(LegacySession {
+            service_url: endpoint.clone(),
+            grant_id: access.grant.id.clone(),
             endpoint: RwLock::new(None),
         });
         let key = (
@@ -554,6 +560,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             ));
         }
         let access = self.authorize(&req).await?;
+        let service_url = service_endpoint(&access.service)?;
         let key = (
             access.agent.id.clone(),
             access.service.id.clone(),
@@ -565,6 +572,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await
             .get(&key)
             .and_then(Weak::upgrade)
+            .filter(|session| {
+                session.service_url == service_url && session.grant_id == access.grant.id
+            })
             .ok_or_else(unknown_session)?;
         let endpoint = session
             .endpoint
@@ -975,7 +985,11 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     }
 
     async fn authorize(&self, req: &McpHttpRequest) -> MastResult<CallAccess> {
-        let agent = self.authenticate_agent(&req.headers, req.now_ms).await?;
+        self.authorize_at(req, req.now_ms).await
+    }
+
+    async fn authorize_at(&self, req: &McpHttpRequest, now_ms: i64) -> MastResult<CallAccess> {
+        let agent = self.authenticate_agent(&req.headers, now_ms).await?;
         let service = self
             .store
             .get_service_by_id(&req.service_id)
@@ -988,7 +1002,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await?
             .ok_or_else(|| MastError::NotFound("Vault".into()))?;
         let grant = self
-            .active_grant(&agent.id, &service.id, req.now_ms)
+            .active_grant(&agent.id, &service.id, now_ms)
             .await?
             .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
         Ok(CallAccess {
@@ -1118,10 +1132,28 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         lease_id,
                     } => {
                         let recheck_now = now_ms().max(req.now_ms);
-                        let fresh_grant = self.store.get_grant_by_id(&access.grant.id).await?;
-                        let Some(fresh_grant) =
-                            fresh_grant.filter(|grant| active(grant, recheck_now))
-                        else {
+                        // The hold can last a minute: the Agent token, Agent, Service,
+                        // Grant, or its granter may have lost access meanwhile, and the
+                        // approver only saw the endpoint this request was prepared for.
+                        let mut refusal = "Grant is no longer active";
+                        let fresh_grant = match self.authorize_at(req, recheck_now).await {
+                            Ok(fresh)
+                                if fresh.service.upstream_url != access.service.upstream_url =>
+                            {
+                                refusal = "Service endpoint changed";
+                                None
+                            }
+                            Ok(fresh) => {
+                                Some(fresh.grant).filter(|grant| grant.id == access.grant.id)
+                            }
+                            Err(
+                                MastError::Unauthorized(_)
+                                | MastError::Forbidden(_)
+                                | MastError::NotFound(_),
+                            ) => None,
+                            Err(error) => return Err(error),
+                        };
+                        let Some(fresh_grant) = fresh_grant else {
                             return self
                                 .refuse_tool(
                                     access,
@@ -1131,9 +1163,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                                         capability,
                                         &audit,
                                         AuditDecision::Deny,
-                                        "Grant is no longer active",
+                                        refusal,
                                     ),
-                                    json!({"mast_error": "policy_denied", "reason": "Grant is no longer active"}),
+                                    json!({"mast_error": "policy_denied", "reason": refusal}),
                                 )
                                 .await;
                         };
@@ -1500,6 +1532,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Ok(response)
     }
 
+    /// Sends once and waits for the response headers. Methods a human or a slow tool may
+    /// legitimately hold open are unbounded; protocol traffic gets `RPC_TIMEOUT`.
     async fn send_once(
         &self,
         req: &McpHttpRequest,
@@ -1536,10 +1570,15 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .header(CONTENT_TYPE, "application/json")
                 .body(req.body.clone());
         }
-        request
-            .send()
-            .await
-            .map_err(|_| upstream("Upstream MCP request failed"))
+        let response = request.send();
+        let response = if may_run_long(req) {
+            response.await
+        } else {
+            tokio::time::timeout(RPC_TIMEOUT, response)
+                .await
+                .map_err(|_| sse::stream_error())?
+        };
+        response.map_err(|_| upstream("Upstream MCP request failed"))
     }
 
     async fn http_session(
@@ -1705,6 +1744,18 @@ fn capability_call(rpc: &Rpc<'_>) -> MastResult<(&'static str, String, Value)> {
             "Unexpected MCP capability method".into(),
         )),
     }
+}
+
+/// SSE streams and capability calls have no gateway-imposed deadline.
+fn may_run_long(req: &McpHttpRequest) -> bool {
+    req.method == Method::GET
+        || (req.method == Method::POST
+            && serde_json::from_slice::<Value>(&req.body).is_ok_and(|value| {
+                matches!(
+                    value["method"].as_str(),
+                    Some("tools/call" | "resources/read" | "prompts/get")
+                )
+            }))
 }
 
 fn active(grant: &Grant, now: i64) -> bool {

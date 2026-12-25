@@ -25,18 +25,14 @@ pub(crate) async fn write(
     payload: &impl Serialize,
     now_ms: i64,
 ) -> MastResult<CredentialId> {
-    let vault = store
-        .get_vault_by_id(&service.vault_id)
-        .await?
-        .ok_or_else(|| MastError::NotFound("Vault".into()))?;
-    let key = keyring.get(&vault.id)?;
+    let key = keyring.get(&service.vault_id)?;
     let mut credential = Credential {
         id: CredentialId::new(),
-        vault_id: vault.id,
+        vault_id: service.vault_id.clone(),
         service_id: service.id.clone(),
         credential_kind: kind,
         suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
-        key_version: vault.kek_version,
+        key_version: key.kek_version,
         wrapped_dek: vec![],
         ciphertext: vec![],
         expires_at: None,
@@ -50,7 +46,10 @@ pub(crate) async fn write(
     let sealed = encrypt_record(&key, &aad(&credential)?, &plaintext)?;
     credential.wrapped_dek = sealed.wrapped_dek;
     credential.ciphertext = sealed.ciphertext;
-    Ok(store.upsert_credential(&credential).await?.id)
+    Ok(store
+        .upsert_credential(&credential, service.upstream_url.as_deref())
+        .await?
+        .id)
 }
 
 pub(crate) async fn find(
@@ -59,7 +58,7 @@ pub(crate) async fn find(
     kind: CredentialKind,
 ) -> MastResult<Credential> {
     store
-        .get_credential_for_service(&service.id, kind)
+        .get_credential_for_service(service, kind)
         .await?
         .filter(|row| {
             row.vault_id == service.vault_id
@@ -74,7 +73,7 @@ pub(crate) fn read<T: DeserializeOwned>(
     mut credential: Credential,
     now_ms: i64,
 ) -> MastResult<T> {
-    let key = keyring.get(&credential.vault_id)?;
+    let key = keyring.get_version(&credential.vault_id, credential.key_version)?;
     if credential.expires_at.is_some_and(|expiry| expiry <= now_ms) {
         return Err(MastError::Unauthorized("expired Credential".into()));
     }

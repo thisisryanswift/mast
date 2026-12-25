@@ -4,7 +4,7 @@
 **Date:** 2026-12-19  
 **Working Name:** `mast` — **M**CP, **A**ccess & **S**ecrets **T**rust  
 **Vocabulary:** See [`GLOSSARY.md`](../GLOSSARY.md)  
-**Decision Records:** [`docs/adr/0001`–`0005`](./adr/)
+**Decision Records:** [`docs/adr/0001`–`0006`](./adr/)
 
 ---
 

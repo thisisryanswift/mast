@@ -4,7 +4,7 @@ use mast_core::*;
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::VaultRepo;
+use crate::traits::{ReencryptedCredential, VaultRepo};
 
 #[async_trait]
 impl VaultRepo for SqliteStore {
@@ -138,14 +138,13 @@ impl VaultRepo for SqliteStore {
         require_one(
             sqlx::query(
                 "UPDATE vaults SET slug = ?, display_name = ?, lock_policy = ?, \
-                 auto_lock_seconds = ?, kek_version = ?, unmatched_host_policy = ?, \
-                 updated_at = ? WHERE id = ?",
+                 auto_lock_seconds = ?, unmatched_host_policy = ?, updated_at = ? \
+                 WHERE id = ?",
             )
             .bind(&v.slug)
             .bind(&v.display_name)
             .bind(v.lock_policy.as_str())
             .bind(v.auto_lock_seconds)
-            .bind(v.kek_version)
             .bind(v.unmatched_host_policy.as_str())
             .bind(v.updated_at)
             .bind(v.id.as_str())
@@ -221,7 +220,7 @@ impl VaultRepo for SqliteStore {
         vault_id: &VaultId,
         new_kek_version: i64,
         wrappers: &[VaultKeyWrapper],
-        credentials: &[Credential],
+        credentials: &[ReencryptedCredential],
         now_ms: i64,
     ) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
@@ -282,7 +281,8 @@ impl VaultRepo for SqliteStore {
             .await
             .map_err(crate::error::map_sqlx)?;
         }
-        for c in credentials {
+        for reencrypted in credentials {
+            let c = &reencrypted.credential;
             if &c.vault_id != vault_id {
                 return Err(MastError::Validation(
                     "credential vault_id mismatch during rotation".to_string(),
@@ -290,7 +290,8 @@ impl VaultRepo for SqliteStore {
             }
             let updated = sqlx::query(
                 "UPDATE credentials SET suite_id = ?, key_version = ?, wrapped_dek = ?, \
-                 ciphertext = ?, updated_at = ? WHERE id = ? AND vault_id = ? AND key_version = ?",
+                 ciphertext = ?, updated_at = ? WHERE id = ? AND vault_id = ? AND key_version = ? \
+                 AND ciphertext = ?",
             )
             .bind(c.suite_id.as_str())
             .bind(c.key_version)
@@ -300,6 +301,7 @@ impl VaultRepo for SqliteStore {
             .bind(c.id.as_str())
             .bind(vault_id.as_str())
             .bind(old_kek_version)
+            .bind(&reencrypted.previous_ciphertext)
             .execute(&mut *tx)
             .await
             .map_err(crate::error::map_sqlx)?;

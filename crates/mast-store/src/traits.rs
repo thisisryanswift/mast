@@ -58,6 +58,14 @@ pub trait UserRepo: Send + Sync {
     async fn delete_expired_sessions(&self, now_ms: i64) -> MastResult<u64>;
 }
 
+/// A Credential re-encrypted by a key rotation, with the ciphertext it was made from.
+/// Every seal uses a fresh nonce, so the ciphertext identifies the exact revision read.
+#[derive(Clone, Debug)]
+pub struct ReencryptedCredential {
+    pub credential: Credential,
+    pub previous_ciphertext: Vec<u8>,
+}
+
 #[async_trait]
 pub trait VaultRepo: Send + Sync {
     async fn create_vault(&self, vault: &Vault) -> MastResult<()>;
@@ -81,6 +89,9 @@ pub trait VaultRepo: Send + Sync {
     async fn list_all_auto_unlock_vaults(&self) -> MastResult<Vec<Vault>>;
     /// Updates mutable fields (`slug`, `display_name`, `lock_policy`, `auto_lock_seconds`,
     /// `kek_version`, `unmatched_host_policy`, `updated_at`). Owner and creation time are immutable.
+    /// Updates Vault settings. `kek_version` is ignored: only
+    /// `rotate_vault_key_atomic` may change it, so a writer holding a stale
+    /// [`Vault`] cannot roll back a concurrent rotation.
     async fn update_vault(&self, vault: &Vault) -> MastResult<()>;
     async fn delete_vault(&self, id: &VaultId) -> MastResult<bool>;
 
@@ -94,12 +105,15 @@ pub trait VaultRepo: Send + Sync {
     ) -> MastResult<u64>;
     /// Atomically rotates a Vault's `kek_version`, replaces active wrappers, and updates
     /// re-encrypted Credentials inside a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Fails with `Conflict`, changing nothing, if a Credential was added, removed, or
+    /// replaced since the caller read it.
     async fn rotate_vault_key_atomic(
         &self,
         vault_id: &VaultId,
         new_kek_version: i64,
         wrappers: &[VaultKeyWrapper],
-        credentials: &[Credential],
+        credentials: &[ReencryptedCredential],
         now_ms: i64,
     ) -> MastResult<()>;
 }
@@ -117,6 +131,8 @@ pub trait ServiceRepo: Send + Sync {
     async fn count_services_for_vault(&self, vault_id: &VaultId) -> MastResult<i64>;
     /// Updates mutable configuration fields. `vault_id`, `created_at`, and the
     /// discovered-tools cache are not changed (see `update_service_discovered_tools`).
+    /// Replaces the Service row. Changing `upstream_url` also expires the Service's pending
+    /// Approval Requests and revokes its Leases, in the same transaction.
     async fn update_service(&self, service: &Service) -> MastResult<()>;
     async fn update_service_discovered_tools(
         &self,
@@ -133,10 +149,20 @@ pub trait CredentialRepo: Send + Sync {
     ///
     /// On replace, the original `id` and `created_at` are kept. `vault_id` must match the
     /// Service's Vault (`Validation` otherwise). Returns the stored row.
-    async fn upsert_credential(&self, credential: &Credential) -> MastResult<Credential>;
+    ///
+    /// `upstream_url` is the endpoint this Credential was obtained for. Fails with
+    /// `Conflict` if the Service has moved since, or if the Vault Key was rotated.
+    async fn upsert_credential(
+        &self,
+        credential: &Credential,
+        upstream_url: Option<&str>,
+    ) -> MastResult<Credential>;
+    /// The Credential for `service`. Fails with `Conflict` if the stored Service no longer
+    /// has `service.upstream_url`, so a caller holding an outdated row can never send the
+    /// Credential for a new endpoint to the previous one.
     async fn get_credential_for_service(
         &self,
-        service_id: &ServiceId,
+        service: &Service,
         kind: CredentialKind,
     ) -> MastResult<Option<Credential>>;
     async fn list_credentials_for_service(
@@ -226,7 +252,13 @@ pub trait GrantRepo: Send + Sync {
 
 #[async_trait]
 pub trait ApprovalRepo: Send + Sync {
-    async fn create_approval_request(&self, request: &ApprovalRequest) -> MastResult<()>;
+    /// `upstream_url` is the endpoint the call was made for; `Conflict` if the Service has
+    /// since moved.
+    async fn create_approval_request(
+        &self,
+        request: &ApprovalRequest,
+        upstream_url: Option<&str>,
+    ) -> MastResult<()>;
     async fn get_approval_request(
         &self,
         id: &ApprovalRequestId,
@@ -267,7 +299,13 @@ pub trait ApprovalRepo: Send + Sync {
     async fn mark_approval_consumed(&self, id: &ApprovalRequestId, now_ms: i64)
     -> MastResult<bool>;
 
-    async fn create_lease(&self, lease: &EphemeralLease) -> MastResult<()>;
+    /// `upstream_url` is the endpoint the decision was made for; `Conflict` if the Service
+    /// has since moved.
+    async fn create_lease(
+        &self,
+        lease: &EphemeralLease,
+        upstream_url: Option<&str>,
+    ) -> MastResult<()>;
     /// Unrevoked, unexpired leases with uses remaining for the Grant + capability.
     async fn list_active_leases(
         &self,

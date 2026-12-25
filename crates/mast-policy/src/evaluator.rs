@@ -52,7 +52,10 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
         .rules
         .iter()
         .filter(|rule| {
-            rule.grant_id == grant.id && capability_matches(&rule.capability, input.capability)
+            rule.grant_id == grant.id
+                && (capability_matches(&rule.capability, input.capability)
+                    // A Deny also blocks its own spelling, however it was escaped.
+                    || (rule.effect == PolicyEffect::Deny && rule.capability == input.capability))
         })
         .filter(|rule| match Constraints::parse(&rule.constraints_json) {
             // A malformed Deny still blocks its capability.
@@ -134,8 +137,43 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
     }
 }
 
+/// Matches a Policy Rule capability: an exact name, an [`escape_capability`] literal, or
+/// a glob.
 pub fn capability_matches(pattern: &str, capability: &str) -> bool {
-    pattern == capability || glob_match::glob_match(pattern, capability)
+    match escaped_literal(pattern) {
+        // Only the unescaped name: `\*` means the tool `*`, never a tool named `\*`.
+        Some(literal) => literal == capability,
+        None => pattern == capability || glob_match::glob_match(pattern, capability),
+    }
+}
+
+const GLOB_METACHARACTERS: &[char] = &['*', '?', '[', ']', '{', '}', '!', '\\'];
+
+/// The one capability `pattern` stands for if it is an [`escape_capability`] result.
+fn escaped_literal(pattern: &str) -> Option<String> {
+    let mut literal = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        literal.push(match c {
+            '\\' => chars.next().filter(|c| GLOB_METACHARACTERS.contains(c))?,
+            c if GLOB_METACHARACTERS.contains(&c) => return None,
+            c => c,
+        });
+    }
+    Some(literal)
+}
+
+/// Escapes glob metacharacters so the resulting pattern matches only `capability` itself.
+/// Use it when persisting an Agent-supplied capability as a Policy Rule.
+pub fn escape_capability(capability: &str) -> String {
+    let mut pattern = String::with_capacity(capability.len());
+    for c in capability.chars() {
+        if GLOB_METACHARACTERS.contains(&c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
 }
 
 pub fn constraints_match(constraints_json: &str, args: &Value) -> bool {

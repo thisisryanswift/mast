@@ -30,3 +30,8 @@ pub(crate) fn corrupt(column: &str, raw: &str) -> MastError {
         "invalid stored value in column `{column}`: {raw:?}"
     ))
 }
+
+/// The caller's Service row is outdated: its `upstream_url` has since been replaced.
+pub(crate) fn endpoint_changed() -> MastError {
+    MastError::Conflict("service endpoint changed concurrently; retry".to_string())
+}

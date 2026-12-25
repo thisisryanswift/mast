@@ -350,12 +350,7 @@ impl Fixture {
                 updated_at: now,
             };
             store.create_vault(&vault).await.unwrap();
-            keyring.unlock(
-                vault.id.clone(),
-                Key256::generate(),
-                vault.lock_policy,
-                None,
-            );
+            keyring.unlock(&vault, Key256::generate());
             let service = Service {
                 id: ServiceId::new(),
                 vault_id: vault.id,

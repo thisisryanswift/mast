@@ -1,8 +1,10 @@
+import { useEffect } from "react";
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { AuthProvider, useAuth } from "@/app/AuthContext";
 import { StepUpProvider } from "@/app/StepUp";
 import { Alert } from "@/components/ui/alert";
+import { leaveSpa, pendingConsent, rememberConsent } from "@/lib/navigation";
 import { SetupPage } from "@/routes/Setup";
 import { LoginPage } from "@/routes/Login";
 import { RegisterPage } from "@/routes/Register";
@@ -20,6 +22,14 @@ import { UsersPage } from "@/routes/users/UsersPage";
 function RequireAuth() {
   const { status, loading, error } = useAuth();
   const loc = useLocation();
+  const authenticated = !!status?.authenticated;
+  // Single sign-on always lands here; resume the OAuth consent page it started from.
+  useEffect(() => {
+    if (!authenticated) return;
+    const consent = pendingConsent();
+    rememberConsent(null);
+    if (consent) leaveSpa(consent);
+  }, [authenticated]);
   if (loading) {
     return (
       <div className="flex min-h-dvh items-center justify-center text-muted">

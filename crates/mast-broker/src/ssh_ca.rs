@@ -15,7 +15,7 @@ use ssh_key::{
 use zeroize::ZeroizeOnDrop;
 
 use crate::{
-    access::{Access, load_context, require_allow},
+    access::{Access, load_context, require_allow, require_same_endpoint},
     credentials,
 };
 
@@ -109,6 +109,7 @@ impl<S: Store> SshCaBroker<S> {
         }
         let agent = &active_agent;
         let vault = &active_vault;
+        let requested = service;
         let service = &active_service;
         let access = Access {
             agent,
@@ -129,6 +130,7 @@ impl<S: Store> SshCaBroker<S> {
             });
         let outcome = async {
             let grant = access.grant(&*self.store, Some(grant)).await?;
+            require_same_endpoint(requested, service)?;
             require_ssh_service(service)?;
             if !principals_valid || ttl > 900 {
                 return Err(MastError::Validation("invalid SSH principals or TTL".into()));

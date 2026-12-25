@@ -1065,7 +1065,16 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
             "proxy_config": {"header_prefix": "Bearer ", "cookie_name": "sid", "path_prefix": prefix}
         })
     };
-    for bad in ["v1", "/v1/../admin", &format!("/{}", "a".repeat(300))] {
+    for bad in [
+        "v1",
+        "/v1/../admin",
+        &format!("/{}", "a".repeat(300)),
+        // The broker cannot canonicalize these; storing one would break every
+        // MITM-proxied host in the Vault.
+        "/v 1",
+        "/v1;x",
+        "/%zz",
+    ] {
         let reply = h.post(&services, echo_body(bad)).await;
         assert_eq!(
             reply.status,
@@ -1455,4 +1464,313 @@ async fn wave4_shared_vault_security_regressions() {
     );
 
     assert_audit_valid(&mut h).await;
+}
+
+// ---------------------------------------------------------------------------
+// Races between slow operations and Vault / Service changes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_unlock_that_raced_a_key_rotation_cannot_reinstate_the_old_vault_key() {
+    let mut h = Harness::start().await;
+    h.setup_alice().await;
+    let created = h
+        .post(
+            "/api/v1/vaults",
+            json!({"slug": "eng", "display_name": "Eng", "lock_policy": "ram_locked"}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let vault_id = created.body["vault"]["id"].as_str().unwrap().to_owned();
+
+    // Park the unlock after it has read the current wrapper but before Argon2id.
+    let permits = h.state.kdf_semaphore.clone().acquire_many_owned(4).await;
+    let unlock = tokio::spawn(
+        h.client
+            .post(format!("{}/api/v1/vaults/{vault_id}/unlock", h.base))
+            .header("X-MAST-CSRF", "1")
+            .header(COOKIE, h.cookie.clone().unwrap())
+            .json(&json!({ "master_password": PASSWORD }))
+            .send(),
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rotated = h
+        .post(&format!("/api/v1/vaults/{vault_id}/rotate-key"), json!({}))
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
+    let id = VaultId::from(vault_id.as_str());
+    let current = h.state.keyring.get(&id).unwrap();
+    drop(permits);
+    assert_eq!(
+        unlock.await.unwrap().unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        h.state.keyring.get(&id).unwrap().as_bytes(),
+        current.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn an_in_flight_token_refresh_cannot_outlive_an_upstream_url_change() {
+    use mast_mcp::OAuth21TokenPayload;
+    use mast_store::CredentialRepo;
+
+    let mut h = Harness::start().await;
+    let personal = h.setup_alice().await;
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idp = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn({
+        let (arrived, release) = (arrived.clone(), release.clone());
+        async move {
+            let app = axum::Router::new().route(
+                "/token",
+                axum::routing::post(move || async move {
+                    arrived.notify_one();
+                    release.notified().await;
+                    axum::Json(json!({
+                        "access_token": "refreshed", "refresh_token": "next",
+                        "token_type": "Bearer", "expires_in": 3600,
+                    }))
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        }
+    });
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "dns", "display_name": "DNS", "service_kind": "mcp_remote",
+                "upstream_url": format!("{idp}/mcp"), "auth_mode": "oauth21",
+                "oauth_client": {
+                    "client_id": "c", "authorize_url": format!("{idp}/authorize"),
+                    "token_url": format!("{idp}/token"),
+                },
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let id = ServiceId::from(created.body["service"]["id"].as_str().unwrap());
+    let service = h.state.store.get_service_by_id(&id).await.unwrap().unwrap();
+    let expired = now_ms() - 1;
+    h.state
+        .oauth
+        .store_credential(
+            &service,
+            CredentialKind::Oauth21Tokens,
+            &OAuth21TokenPayload {
+                access_token: "old".into(),
+                refresh_token: Some("current".into()),
+                token_type: "Bearer".into(),
+                scope: None,
+                expires_at_ms: Some(expired),
+            },
+            Some(expired),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    let refresh = tokio::spawn({
+        let state = h.state.clone();
+        async move {
+            state
+                .oauth
+                .get_valid_access_token(&service, now_ms())
+                .await
+                .is_ok()
+        }
+    });
+    arrived.notified().await;
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        release.notify_one();
+    });
+    let patched = h
+        .patch(
+            &format!("/api/v1/services/{id}"),
+            json!({ "upstream_url": "https://elsewhere.example.test/mcp" }),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
+    releaser.await.unwrap();
+    let _ = refresh.await.unwrap();
+    let left = h
+        .state
+        .store
+        .list_credentials_for_service(&id)
+        .await
+        .unwrap();
+    assert!(
+        left.is_empty(),
+        "tokens for the old upstream must not be bound to the new one"
+    );
+}
+
+/// Starts a management request without waiting for it, then gives it time to park.
+async fn park(
+    h: &Harness,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> tokio::task::JoinHandle<StatusCode> {
+    let request = h
+        .client
+        .request(method, format!("{}{path}", h.base))
+        .header("X-MAST-CSRF", "1")
+        .header(COOKIE, h.cookie.clone().unwrap())
+        .json(&body)
+        .send();
+    let task = tokio::spawn(async move { request.await.unwrap().status() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    task
+}
+
+#[tokio::test]
+async fn service_edits_never_write_back_a_stale_row() {
+    use mast_store::CredentialRepo;
+
+    let mut h = Harness::start().await;
+    let personal = h.setup_alice().await;
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "api", "display_name": "API", "service_kind": "http_upstream",
+                "upstream_url": "https://old.example.test/", "auth_mode": "static_header",
+                "static_secret": {"header_name": "x-api-key", "value": "first"},
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let id = ServiceId::from(created.body["service"]["id"].as_str().unwrap());
+    let path = format!("/api/v1/services/{id}");
+
+    // Whichever edit goes first, neither may revert the other's field.
+    let guard = h.state.oauth.lock_service_credentials(&id).await;
+    let moving = park(
+        &h,
+        Method::PATCH,
+        &path,
+        json!({"upstream_url": "https://new.example.test/"}),
+    )
+    .await;
+    let disabling = park(&h, Method::PATCH, &path, json!({"enabled": false})).await;
+    drop(guard);
+    assert_eq!(moving.await.unwrap(), StatusCode::OK);
+    assert_eq!(disabling.await.unwrap(), StatusCode::OK);
+    let service = h.state.store.get_service_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(
+        service.upstream_url.as_deref(),
+        Some("https://new.example.test/")
+    );
+    assert!(
+        !service.enabled,
+        "the URL edit re-enabled a disabled Service"
+    );
+
+    // Credential rotation also rewrites the row (`inject_header`), so it has to queue as
+    // well. The secret was entered for the endpoint that is replaced while it waits.
+    let guard = h.state.oauth.lock_service_credentials(&id).await;
+    let rotating = park(
+        &h,
+        Method::PUT,
+        &format!("{path}/credential"),
+        json!({"static_secret": {"header_name": "x-new-key", "value": "second"}}),
+    )
+    .await;
+    assert!(!rotating.is_finished(), "rotation ignored the Service lock");
+    let mut moved = service.clone();
+    moved.upstream_url = Some("https://newest.example.test/".into());
+    h.state.store.update_service(&moved).await.unwrap();
+    drop(guard);
+    assert_eq!(rotating.await.unwrap(), StatusCode::CONFLICT);
+    let service = h.state.store.get_service_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(
+        service.upstream_url.as_deref(),
+        Some("https://newest.example.test/")
+    );
+    assert!(!service.config_json.contains("x-new-key"));
+    let left = h
+        .state
+        .store
+        .list_credentials_for_service(&id)
+        .await
+        .unwrap();
+    assert!(
+        left.is_empty(),
+        "the secret must not reach the new endpoint"
+    );
+}
+
+#[tokio::test]
+async fn a_lease_approved_for_one_endpoint_does_not_release_the_next_ones_secret() {
+    let mut h = Harness::start().await;
+    let personal = h.setup_alice().await;
+    let login = |password: &str| json!({"username": "root", "password": password, "allow_break_glass_checkout": true});
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "router", "display_name": "Router", "service_kind": "generic_secret",
+                "upstream_url": "https://old.example.test/", "auth_mode": "none",
+                "generic_login": login("old-password"),
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let (agent_id, token) = h.agent_with_token("ops").await;
+    h.grant(
+        &agent_id,
+        &id,
+        json!([{"capability": "secret:checkout", "effect": "ask"}]),
+    )
+    .await;
+    let checkout = |h: &Harness| {
+        let request = h
+            .client
+            .post(format!("{}/api/v1/services/{id}/secret/checkout", h.base))
+            .bearer_auth(&token)
+            .json(&json!({"reason": "incident"}))
+            .send();
+        tokio::spawn(async move { to_reply(request.await.unwrap()).await })
+    };
+
+    let first = checkout(&h);
+    let approval = wait_for_pending(&mut h, "router").await;
+    let decided = h
+        .post(
+            &format!(
+                "/api/v1/approvals/{}/decide",
+                approval["id"].as_str().unwrap()
+            ),
+            json!({"decision": "approve_lease", "lease_ttl_seconds": 900}),
+        )
+        .await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    assert_eq!(first.await.unwrap().body["password"], "old-password");
+
+    let path = format!("/api/v1/services/{id}");
+    let moved = h
+        .patch(&path, json!({"upstream_url": "https://new.example.test/"}))
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{:?}", moved.body);
+    let rotated = h
+        .send(
+            Method::PUT,
+            &format!("{path}/credential"),
+            Some(json!({"generic_login": login("new-password")})),
+            true,
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
+
+    // The Lease is gone, so the same call has to ask again.
+    let second = checkout(&h);
+    wait_for_pending(&mut h, "router").await;
+    assert!(!second.is_finished());
+    second.abort();
 }

@@ -223,6 +223,8 @@ pub struct JitCoordinator<S: Store> {
     events_tx: broadcast::Sender<ApprovalBroadcastEvent>,
     stream_tx: broadcast::Sender<ApprovalStreamEvent>,
     active_holds: HoldMap,
+    /// Makes "find a matching ticket, check the pending cap, create one" atomic.
+    ticket_lock: tokio::sync::Mutex<()>,
 }
 
 impl<S: Store + 'static> JitCoordinator<S> {
@@ -242,6 +244,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             events_tx,
             stream_tx,
             active_holds: RwLock::default(),
+            ticket_lock: tokio::sync::Mutex::default(),
         }
     }
 
@@ -363,6 +366,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
         // 3. Subscribe before persisting/notifying so no decision can be missed.
         let mut events = self.events_tx.subscribe();
 
+        let ticket_guard = self.ticket_lock.lock().await;
         // Idempotent retry while still pending: reuse the ticket, no new alert.
         let existing = self
             .store
@@ -377,6 +381,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
         let hold_ms = i64::try_from(self.config.hold_window.as_millis()).unwrap_or(i64::MAX);
         let (approval, _hold) = match existing {
             Some(approval) => {
+                drop(ticket_guard);
                 let hold = HoldGuard::register(
                     &self.active_holds,
                     &approval.id,
@@ -432,7 +437,10 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     expires_at: now_ms.saturating_add(ttl_ms),
                     created_at: now_ms,
                 };
-                self.store.create_approval_request(&approval).await?;
+                self.store
+                    .create_approval_request(&approval, service.upstream_url.as_deref())
+                    .await?;
+                drop(ticket_guard);
 
                 // 5. Audit.
                 self.store
@@ -543,6 +551,18 @@ impl<S: Store + 'static> JitCoordinator<S> {
             };
         }
 
+        // Moving the Service cancels its tickets without a decision event.
+        if self
+            .store
+            .get_approval_request(&approval.id)
+            .await?
+            .is_none_or(|r| r.status == ApprovalStatus::Expired)
+        {
+            return Ok(JitOutcome::Denied {
+                reason: "approval request is no longer pending".into(),
+                cooldown_until: None,
+            });
+        }
         let review_path = review_path(&approval.id);
         let retry_hint = format!(
             "Approval is pending. Ask a vault approver to review {}; after approval, retry the \
@@ -687,12 +707,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
 
         let mut vault_unlocked = false;
         if let Some(key) = unwrapped_key {
-            self.keyring.unlock(
-                vault.id.clone(),
-                key,
-                vault.lock_policy,
-                vault.auto_lock_seconds,
-            );
+            self.keyring.unlock(&vault, key);
             vault_unlocked = true;
             self.audit_user(
                 &input.approver_user_id,
@@ -720,7 +735,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
             created_at: now_ms,
         };
         let lease = match input.decision {
-            DecisionAction::ApproveOnce => Some(once_lease(now_ms + ONCE_LEASE_WINDOW_MS)),
+            DecisionAction::ApproveOnce | DecisionAction::PromoteAllow => {
+                Some(once_lease(now_ms + ONCE_LEASE_WINDOW_MS))
+            }
             DecisionAction::ApproveLease { ttl_seconds } => Some(EphemeralLease {
                 id: LeaseId::new(),
                 approval_request_id: decided.id.clone(),
@@ -732,32 +749,36 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 revoked_at: None,
                 created_at: now_ms,
             }),
-            DecisionAction::PromoteAllow => {
-                let rules = self.store.list_policy_rules(&grant.id).await?;
-                if !rules.iter().any(|r| {
-                    r.capability == decided.capability
-                        && r.effect == PolicyEffect::Allow
-                        && r.constraints_json.trim() == "{}"
-                }) {
-                    self.store
-                        .append_policy_rule(&PolicyRule {
-                            id: PolicyRuleId::new(),
-                            grant_id: grant.id.clone(),
-                            capability: decided.capability.clone(),
-                            effect: PolicyEffect::Allow,
-                            constraints_json: "{}".into(),
-                            priority: 0,
-                            created_at: now_ms,
-                            updated_at: now_ms,
-                        })
-                        .await?;
-                }
-                Some(once_lease(now_ms + ONCE_LEASE_WINDOW_MS))
-            }
             DecisionAction::Deny => None,
         };
         if let Some(lease) = &lease {
-            self.store.create_lease(lease).await?;
+            self.store
+                .create_lease(lease, service.upstream_url.as_deref())
+                .await?;
+        }
+        // After the Lease, which fails if the Service moved during the decision.
+        if input.decision == DecisionAction::PromoteAllow {
+            // The Agent chose this name: allow it literally, never as a wildcard.
+            let capability = mast_policy::escape_capability(&decided.capability);
+            let rules = self.store.list_policy_rules(&grant.id).await?;
+            if !rules.iter().any(|r| {
+                r.capability == capability
+                    && r.effect == PolicyEffect::Allow
+                    && r.constraints_json.trim() == "{}"
+            }) {
+                self.store
+                    .append_policy_rule(&PolicyRule {
+                        id: PolicyRuleId::new(),
+                        grant_id: grant.id.clone(),
+                        capability,
+                        effect: PolicyEffect::Allow,
+                        constraints_json: "{}".into(),
+                        priority: 0,
+                        created_at: now_ms,
+                        updated_at: now_ms,
+                    })
+                    .await?;
+            }
         }
         let lease_id = lease.map(|l| l.id);
 

@@ -1156,6 +1156,12 @@ async fn embedded_spa_and_json_404s() {
         "/api/v1/vaults/x/y/z",
         "/mcp/unknown",
         "/oauth/unknown",
+        "/oauth2/unknown",
+        "/proxy",
+        // MCP clients probe the RFC 9728 path-suffixed form first and only fall back
+        // to the root document on a 404, never on an HTML 200.
+        "/.well-known/oauth-protected-resource/mcp/personal/dns",
+        "/.well-known/openid-configuration",
     ] {
         let reply = h.get(path).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");

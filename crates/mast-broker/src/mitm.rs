@@ -49,6 +49,10 @@ use crate::{
 const MAX_CACHED_LEAVES: usize = 128;
 const LEAF_CACHE_TTL: Duration = Duration::from_secs(3600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound on one HTTP/1.1 connection. Idle and half-sent requests are cut off much
+/// sooner by `header_read_timeout`; this only has to outlast a slow upstream.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 type ProxyResponse = Response<Full<Bytes>>;
 
 /// An in-memory signer and bounded leaf cache backed by an optional persistent Root CA.
@@ -308,7 +312,15 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             tokio::select! {
                 _ = clients.join_next(), if !clients.is_empty() => {}
                 incoming = listener.accept() => {
-                    let (stream, _) = incoming?;
+                    let stream = match incoming {
+                        Ok((stream, _)) => stream,
+                        // Aborted handshakes and fd exhaustion pass; keep listening.
+                        Err(error) => {
+                            tracing::warn!(%error, "proxy accept failed");
+                            tokio::time::sleep(ACCEPT_BACKOFF).await;
+                            continue;
+                        }
+                    };
                     if let Ok(permit) = capacity.clone().try_acquire_owned() {
                         let server = self.clone();
                         clients.spawn(async move {
@@ -357,7 +369,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             }
         });
         let result = timeout(
-            HANDSHAKE_TIMEOUT,
+            CONNECTION_TIMEOUT,
             connection_builder()
                 .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades(),
@@ -567,7 +579,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             )
         });
         let _ = timeout(
-            Duration::from_secs(300),
+            CONNECTION_TIMEOUT,
             connection_builder().serve_connection(TokioIo::new(stream), service),
         )
         .await;

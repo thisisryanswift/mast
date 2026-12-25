@@ -17,7 +17,8 @@ pub use store::SqliteStore;
 pub use traits::{
     AgentRepo, ApprovalRepo, AuditListFilter, AuditRepo, BundleRepo, CredentialRepo,
     GrantListFilter, GrantRepo, InboundOAuthRepo, InviteRepo, NotificationRepo, OAuthFlowRepo,
-    OidcRepo, ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
+    OidcRepo, ReencryptedCredential, ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo,
+    VaultRepo,
 };
 
 /// Single source of truth for ADR-0006 Grant entitlement: a Grant remains effective

@@ -115,6 +115,16 @@ impl Access<'_> {
     }
 }
 
+/// Refuses a request that was resolved, and perhaps approved, for another endpoint.
+pub(crate) fn require_same_endpoint(requested: &Service, current: &Service) -> MastResult<()> {
+    if requested.upstream_url != current.upstream_url {
+        return Err(MastError::Conflict(
+            "service endpoint changed concurrently; retry".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn require_allow(decision: PolicyDecision) -> MastResult<()> {
     if matches!(decision, PolicyDecision::Allow { .. }) {
         Ok(())
