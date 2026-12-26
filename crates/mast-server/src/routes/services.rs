@@ -55,6 +55,34 @@ pub struct OAuthClientBody {
     scopes: Vec<String>,
     authorize_url: Option<String>,
     token_url: Option<String>,
+    issuer: Option<String>,
+    token_auth_method: Option<String>,
+}
+
+fn parse_oauth_token_auth_method(raw: Option<&str>) -> ApiResult<bool> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("post") | Some("client_secret_post") => Ok(false),
+        Some("basic") | Some("client_secret_basic") => Ok(true),
+        Some(_) => Err(ApiError::validation(
+            "oauth_client.token_auth_method must be 'post' or 'basic'",
+        )),
+    }
+}
+
+fn validate_oauth_url(field: &str, raw: &str) -> ApiResult<String> {
+    let url = Url::parse(raw.trim())
+        .map_err(|_| ApiError::validation(format!("{field} is not a valid URL")))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ApiError::validation(format!(
+            "{field} must be an http(s) URL without credentials or fragment"
+        )));
+    }
+    Ok(url.to_string())
 }
 
 /// `http_upstream` injection & egress settings persisted in `service.config_json`.
@@ -231,15 +259,12 @@ fn build_http_config(
         .filter(|h| !h.is_empty())
         .collect();
     if allowed_hosts.len() > 64
-        || allowed_hosts.iter().any(|h| {
-            h.len() > 253
-                || !h
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-.*:[]".contains(&b))
-        })
+        || allowed_hosts
+            .iter()
+            .any(|h| !mast_broker::is_valid_allowed_host_pattern(h))
     {
         return Err(ApiError::validation(
-            "proxy_config.allowed_hosts is invalid",
+            "proxy_config.allowed_hosts entries must be valid hostnames, IPs, or *.domain.tld wildcards",
         ));
     }
     let inject_header = clean_opt(proxy.inject_header)
@@ -565,7 +590,10 @@ async fn store_initial_credentials(
             .store_generic_login(service, &payload, now)
             .await?;
     }
-    store_oauth_client(state, service, creds.oauth_client, now).await?;
+    if let Some(client) = creds.oauth_client {
+        let guard = state.oauth.lock_service_credentials(&service.id).await;
+        store_oauth_client(state, &guard, service, client, now).await?;
+    }
     if creds.generate_ssh_ca {
         return Ok(Some(
             state.ssh_broker.generate_and_store_ca(service, now).await?,
@@ -649,58 +677,194 @@ async fn store_static_secret(
     Ok(())
 }
 
-async fn store_oauth_client(
+async fn prepare_oauth_client(
     state: &AppState,
     service: &Service,
-    oauth_client: Option<OAuthClientBody>,
+    client: OAuthClientBody,
+) -> ApiResult<OAuth21ClientSecretPayload> {
+    if service.auth_mode != AuthMode::Oauth21 {
+        return Err(ApiError::validation(
+            "oauth_client is only supported for auth_mode = oauth21",
+        ));
+    }
+    let client_id = client.client_id.trim().to_owned();
+    if client_id.is_empty() {
+        return Err(ApiError::validation("oauth_client.client_id is required"));
+    }
+    let basic_auth = parse_oauth_token_auth_method(client.token_auth_method.as_deref())?;
+    let client_secret = client.client_secret.filter(|s| !s.is_empty());
+    if basic_auth && client_secret.is_none() {
+        return Err(ApiError::validation(
+            "oauth_client.token_auth_method 'basic' requires client_secret",
+        ));
+    }
+    let explicit_authorize = match client.authorize_url.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            Some(validate_oauth_url("oauth_client.authorize_url", raw)?)
+        }
+        _ => None,
+    };
+    let explicit_token = match client.token_url.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(validate_oauth_url("oauth_client.token_url", raw)?),
+        _ => None,
+    };
+    let explicit_issuer = match client.issuer.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(validate_oauth_url("oauth_client.issuer", raw)?),
+        _ => None,
+    };
+    let (authorization_endpoint, token_endpoint, issuer) =
+        match (explicit_authorize, explicit_token) {
+            (Some(authorize), Some(token)) => (authorize, token, explicit_issuer),
+            (authorize_opt, token_opt) => {
+                let upstream = service.upstream_url.as_deref().ok_or_else(|| {
+                    ApiError::validation("upstream_url is required for OAuth discovery")
+                })?;
+                let metadata = state.oauth.discover_metadata(upstream).await?;
+                (
+                    authorize_opt.unwrap_or(metadata.authorization_endpoint.clone()),
+                    token_opt.unwrap_or(metadata.token_endpoint.clone()),
+                    explicit_issuer.or(Some(metadata.issuer.clone())),
+                )
+            }
+        };
+    Ok(OAuth21ClientSecretPayload {
+        client_id,
+        client_secret,
+        authorization_endpoint,
+        token_endpoint,
+        issuer,
+        scopes: client.scopes,
+        basic_auth,
+    })
+}
+
+async fn store_oauth_client(
+    state: &AppState,
+    guard: &ServiceCredentialGuard,
+    service: &Service,
+    client: OAuthClientBody,
     now: i64,
 ) -> ApiResult<()> {
-    if let Some(client) = oauth_client
-        && service.auth_mode == AuthMode::Oauth21
-    {
-        if client.client_id.trim().is_empty() {
-            return Err(ApiError::validation("oauth_client.client_id is required"));
-        }
-        let (authorization_endpoint, token_endpoint, issuer) =
-            match (client.authorize_url.clone(), client.token_url.clone()) {
-                (Some(authorize), Some(token)) => (authorize, token, None),
-                _ => {
-                    let upstream = service.upstream_url.as_deref().ok_or_else(|| {
-                        ApiError::validation("upstream_url is required for OAuth discovery")
-                    })?;
-                    let metadata = state.oauth.discover_metadata(upstream).await?;
-                    (
-                        client
-                            .authorize_url
-                            .clone()
-                            .unwrap_or(metadata.authorization_endpoint.clone()),
-                        client
-                            .token_url
-                            .clone()
-                            .unwrap_or(metadata.token_endpoint.clone()),
-                        Some(metadata.issuer.clone()),
-                    )
-                }
-            };
-        state
-            .oauth
-            .store_credential(
-                service,
-                CredentialKind::Oauth21Client,
-                &OAuth21ClientSecretPayload {
-                    client_id: client.client_id.trim().to_owned(),
-                    client_secret: client.client_secret.clone().filter(|s| !s.is_empty()),
-                    authorization_endpoint,
-                    token_endpoint,
-                    issuer,
-                    scopes: client.scopes.clone(),
-                },
-                None,
-                now,
-            )
-            .await?;
-    }
+    let payload = prepare_oauth_client(state, service, client).await?;
+    state
+        .oauth
+        .store_credential_locked(
+            guard,
+            service,
+            CredentialKind::Oauth21Client,
+            &payload,
+            None,
+            now,
+        )
+        .await?;
     Ok(())
+}
+
+/// Applies partial `proxy_config` updates onto an existing `HttpServiceConfig`.
+fn merge_http_config(
+    existing: HttpServiceConfig,
+    patch: ProxyConfigBody,
+) -> ApiResult<HttpServiceConfig> {
+    let allow_cidrs = match patch.allowed_cidrs.or(patch.allow_cidrs) {
+        Some(list) => {
+            let cleaned: Vec<String> = list
+                .into_iter()
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if cleaned.len() > 64 || cleaned.iter().any(|c| !valid_cidr(c)) {
+                return Err(ApiError::validation(
+                    "proxy_config.allowed_cidrs must be valid CIDR blocks",
+                ));
+            }
+            cleaned
+        }
+        None => existing.allow_cidrs,
+    };
+    let allowed_hosts = match patch.allowed_hosts {
+        Some(list) => {
+            let cleaned: Vec<String> = list
+                .into_iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect();
+            if cleaned.len() > 64
+                || cleaned
+                    .iter()
+                    .any(|h| !mast_broker::is_valid_allowed_host_pattern(h))
+            {
+                return Err(ApiError::validation(
+                    "proxy_config.allowed_hosts entries must be valid hostnames, IPs, or *.domain.tld wildcards",
+                ));
+            }
+            cleaned
+        }
+        None => existing.allowed_hosts,
+    };
+    let inject_header = match patch.inject_header {
+        Some(raw) => {
+            let cleaned = clean_opt(Some(raw)).map(|h| h.to_ascii_lowercase());
+            if cleaned
+                .as_deref()
+                .is_some_and(|h| http::HeaderName::from_bytes(h.as_bytes()).is_err())
+            {
+                return Err(ApiError::validation("inject header name is invalid"));
+            }
+            cleaned
+        }
+        None => existing.inject_header,
+    };
+    let inject_prefix = match patch.header_prefix.or(patch.inject_prefix) {
+        Some(value) => {
+            if value.len() > 256 || value.chars().any(char::is_control) {
+                return Err(ApiError::validation("inject prefix/suffix is invalid"));
+            }
+            (!value.is_empty()).then_some(value)
+        }
+        None => existing.inject_prefix,
+    };
+    let inject_suffix = match patch.inject_suffix {
+        Some(value) => {
+            if value.len() > 256 || value.chars().any(char::is_control) {
+                return Err(ApiError::validation("inject prefix/suffix is invalid"));
+            }
+            (!value.is_empty()).then_some(value)
+        }
+        None => existing.inject_suffix,
+    };
+    let cookie_name = match patch.cookie_name {
+        Some(raw) => clean_opt(Some(raw)),
+        None => existing.cookie_name,
+    };
+    let placeholder = match patch.placeholder {
+        Some(raw) => {
+            let cleaned = clean_opt(Some(raw));
+            if cleaned.as_ref().is_some_and(|p| p.len() > 256) {
+                return Err(ApiError::validation(
+                    "proxy_config.placeholder must be 1-256 characters",
+                ));
+            }
+            cleaned
+        }
+        None => existing.placeholder,
+    };
+    let path_prefix = match patch.path_prefix {
+        Some(raw) => validate_path_prefix(Some(raw))?,
+        None => existing.path_prefix,
+    };
+    Ok(HttpServiceConfig {
+        allowed_hosts,
+        path_prefix,
+        inject_header,
+        inject_prefix,
+        inject_suffix,
+        cookie_name,
+        placeholder,
+        allow_cidrs,
+        allow_loopback: patch.allow_loopback.unwrap_or(existing.allow_loopback),
+        allow_break_glass_checkout: existing.allow_break_glass_checkout,
+        allow_set_cookie: patch.allow_set_cookie.unwrap_or(existing.allow_set_cookie),
+    })
 }
 
 pub async fn get(
@@ -721,6 +885,8 @@ pub struct PatchBody {
     mcp_transport: Option<String>,
     audit_redaction_mode: Option<String>,
     enabled: Option<bool>,
+    proxy_config: Option<ProxyConfigBody>,
+    oauth_client: Option<OAuthClientBody>,
 }
 
 pub async fn patch(
@@ -732,7 +898,7 @@ pub async fn patch(
     require_step_up(&auth, state.step_up_window_ms)?;
     // Authorize first so strangers cannot hold the lock, then re-read under it.
     let (_, service) = editable_service(&state, &auth, &id).await?;
-    let _guard = state.oauth.lock_service_credentials(&service.id).await;
+    let guard = state.oauth.lock_service_credentials(&service.id).await;
     let (vault, mut service) = editable_service(&state, &auth, &id).await?;
     if let Some(name) = body.display_name {
         if name.trim().is_empty() {
@@ -766,6 +932,62 @@ pub async fn patch(
     if let Some(enabled) = body.enabled {
         service.enabled = enabled;
     }
+    let proxy_config_updated = body.proxy_config.is_some();
+    if let Some(proxy_patch) = body.proxy_config {
+        if service.service_kind != ServiceKind::HttpUpstream {
+            return Err(ApiError::validation(
+                "proxy_config is only supported for http_upstream services",
+            ));
+        }
+        let existing: HttpServiceConfig =
+            serde_json::from_str(&service.config_json).unwrap_or_default();
+        let prev_hosts: std::collections::HashSet<String> = if existing.allowed_hosts.is_empty() {
+            service
+                .upstream_url
+                .as_deref()
+                .and_then(|u| Url::parse(u).ok())
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .into_iter()
+                .collect()
+        } else {
+            existing
+                .allowed_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect()
+        };
+        let merged = merge_http_config(existing, proxy_patch)?;
+        if auth.user.role != UserRole::Admin
+            && (!merged.allow_cidrs.is_empty() || merged.allow_loopback)
+        {
+            return Err(ApiError::forbidden(
+                "Private or loopback egress overrides require an administrator",
+            ));
+        }
+        // Expanding allowed_hosts adds new egress targets; invalidate pre-existing
+        // bound credentials just like an upstream_url change so stored secrets cannot
+        // be redirected to newly added hosts.
+        if merged
+            .allowed_hosts
+            .iter()
+            .any(|h| !prev_hosts.contains(&h.trim().to_ascii_lowercase()))
+        {
+            endpoint_changed = true;
+        }
+        service.config_json = serde_json::to_string(&merged).map_err(|_| ApiError::internal())?;
+    }
+    let prepared_oauth_client = match body.oauth_client {
+        Some(client) => {
+            state.keyring.get(&vault.id)?;
+            // Replacing the OAuth client (e.g. token_endpoint) must invalidate any
+            // existing OAuth tokens so a stored refresh_token can never be sent to
+            // a newly configured token endpoint.
+            endpoint_changed = true;
+            Some(prepare_oauth_client(&state, &service, client).await?)
+        }
+        None => None,
+    };
+    let oauth_client_updated = prepared_oauth_client.is_some();
     let now = now_ms();
     service.updated_at = now;
     if endpoint_changed {
@@ -782,6 +1004,19 @@ pub async fn patch(
         service.discovered_tools_json = None;
         service.tools_synced_at = None;
     }
+    if let Some(payload) = prepared_oauth_client {
+        state
+            .oauth
+            .store_credential_locked(
+                &guard,
+                &service,
+                CredentialKind::Oauth21Client,
+                &payload,
+                None,
+                now,
+            )
+            .await?;
+    }
     state.store.update_service(&service).await?;
     audit_user(
         &*state.store,
@@ -795,7 +1030,12 @@ pub async fn patch(
         },
         Some(&vault.id),
         Some(&service.id),
-        json!({ "enabled": service.enabled, "credentials_invalidated": endpoint_changed }),
+        json!({
+            "enabled": service.enabled,
+            "credentials_invalidated": endpoint_changed,
+            "proxy_config_updated": proxy_config_updated,
+            "oauth_client_updated": oauth_client_updated,
+        }),
     )
     .await?;
     Ok(Json(

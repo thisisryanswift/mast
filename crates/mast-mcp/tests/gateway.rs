@@ -186,6 +186,7 @@ impl Fixture {
                     token_endpoint: format!("{}/token", self.mock.base),
                     issuer: Some(format!("{}/issuer", self.mock.base)),
                     scopes: vec!["tools".into()],
+                    basic_auth: false,
                 },
                 None,
                 timestamp,
@@ -1712,4 +1713,197 @@ async fn a_legacy_session_ends_when_its_service_or_grant_changes() {
         );
         assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn http_upstream_static_oauth_omits_resource_preserves_query_accepts_unsolicited_iss_and_supports_basic_auth()
+ {
+    use axum::{Form, Router, extract::State, http::HeaderMap as AxumHeaders, routing::post};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::sync::Mutex as StdMutex;
+    use tokio::net::TcpListener;
+
+    type TokenRequest = (Option<String>, HashMap<String, String>);
+
+    #[derive(Default)]
+    struct TokenSpy {
+        requests: StdMutex<Vec<TokenRequest>>,
+    }
+
+    async fn token_handler(
+        State(spy): State<Arc<TokenSpy>>,
+        headers: AxumHeaders,
+        Form(params): Form<HashMap<String, String>>,
+    ) -> axum::Json<Value> {
+        let auth = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        spy.requests.lock().unwrap().push((auth, params.clone()));
+        let grant = params.get("grant_type").map(String::as_str).unwrap_or("");
+        if grant == "authorization_code" {
+            axum::Json(json!({
+                "access_token": "google-or-x-access-1",
+                "refresh_token": "google-or-x-refresh-1",
+                "token_type": "Bearer",
+                "expires_in": 1
+            }))
+        } else {
+            axum::Json(json!({
+                "access_token": "google-or-x-access-2",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }))
+        }
+    }
+
+    let spy = Arc::new(TokenSpy::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/token", post(token_handler))
+        .with_state(spy.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let fixture = Fixture::new().await;
+    let timestamp = now_ms();
+    let http_service = Service {
+        id: ServiceId::new(),
+        vault_id: fixture.vault.id.clone(),
+        slug: "google-api".into(),
+        display_name: "Google API".into(),
+        service_kind: ServiceKind::HttpUpstream,
+        upstream_url: Some(format!("{base}/api")),
+        mcp_transport: None,
+        auth_mode: AuthMode::Oauth21,
+        audit_redaction_mode: AuditRedactionMode::KeysOnly,
+        config_json: "{}".into(),
+        discovered_tools_json: None,
+        tools_synced_at: None,
+        enabled: true,
+        created_at: timestamp,
+        updated_at: timestamp,
+    };
+    fixture.store.create_service(&http_service).await.unwrap();
+    fixture
+        .oauth
+        .store_credential(
+            &http_service,
+            CredentialKind::Oauth21Client,
+            &OAuth21ClientSecretPayload {
+                client_id: "x-client-id".into(),
+                client_secret: Some("x-client-secret".into()),
+                authorization_endpoint: format!(
+                    "{base}/authorize?access_type=offline&prompt=consent"
+                ),
+                token_endpoint: format!("{base}/token"),
+                issuer: None,
+                scopes: vec!["tweet.read".into(), "offline.access".into()],
+                basic_auth: true,
+            },
+            None,
+            timestamp,
+        )
+        .await
+        .unwrap();
+
+    // 1. Authorize URL preserves extra query params and omits RFC 8707 `resource`.
+    let started = fixture
+        .oauth
+        .start_oauth_flow(
+            &http_service,
+            &fixture.user.id,
+            OAuthCallbackMode::ServerCallback,
+            "https://mast.example.test",
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    let parsed = Url::parse(&started.authorize_url).unwrap();
+    let qp: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(qp.get("access_type").map(String::as_str), Some("offline"));
+    assert_eq!(qp.get("prompt").map(String::as_str), Some("consent"));
+    assert!(
+        !qp.contains_key("resource"),
+        "http_upstream OAuth flow must omit RFC 8707 resource param"
+    );
+
+    // 2. Callback accepts unsolicited RFC 9207 `iss` when static client issuer is None,
+    //    and uses HTTP Basic auth without `resource` on token exchange.
+    fixture
+        .oauth
+        .complete_oauth_callback(
+            &started.state,
+            "auth-code-123",
+            Some("https://accounts.google.com"),
+            timestamp + 10,
+        )
+        .await
+        .unwrap();
+
+    // 3. Refresh also uses HTTP Basic auth and omits `resource`.
+    let refreshed = fixture
+        .gateway
+        .bearer_token_for_service(&http_service, timestamp + 5_000)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.1.as_str(), "google-or-x-access-2");
+
+    let expected_basic = format!("Basic {}", STANDARD.encode("x-client-id:x-client-secret"));
+    {
+        let requests = spy.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (auth, params) in requests.iter() {
+            assert_eq!(auth.as_deref(), Some(expected_basic.as_str()));
+            assert!(!params.contains_key("client_id"));
+            assert!(!params.contains_key("client_secret"));
+            assert!(!params.contains_key("resource"));
+        }
+    }
+
+    // 4. When issuer IS explicitly configured, a mismatched `iss` is still rejected.
+    fixture
+        .oauth
+        .store_credential(
+            &http_service,
+            CredentialKind::Oauth21Client,
+            &OAuth21ClientSecretPayload {
+                client_id: "x-client-id".into(),
+                client_secret: Some("x-client-secret".into()),
+                authorization_endpoint: format!("{base}/authorize"),
+                token_endpoint: format!("{base}/token"),
+                issuer: Some("https://accounts.google.com".into()),
+                scopes: vec!["openid".into()],
+                basic_auth: false,
+            },
+            None,
+            timestamp + 6_000,
+        )
+        .await
+        .unwrap();
+    let started2 = fixture
+        .oauth
+        .start_oauth_flow(
+            &http_service,
+            &fixture.user.id,
+            OAuthCallbackMode::ServerCallback,
+            "https://mast.example.test",
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    let mismatch = fixture
+        .oauth
+        .complete_oauth_callback(
+            &started2.state,
+            "auth-code-456",
+            Some("https://evil.example.com"),
+            timestamp + 6_010,
+        )
+        .await;
+    assert!(matches!(mismatch, Err(MastError::Unauthorized(_))));
+
+    server.abort();
 }

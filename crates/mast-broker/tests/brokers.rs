@@ -1441,3 +1441,455 @@ async fn the_proxy_authorizes_again_after_receiving_the_body() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[tokio::test]
+async fn streaming_http_proxy_delivers_chunks_incrementally_and_aborts_on_split_secret_echo() {
+    use http_body_util::BodyExt as _;
+
+    install_pq_crypto_provider().unwrap();
+    let release_second_chunk = Arc::new(tokio::sync::Notify::new());
+    let gate = release_second_chunk.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let app = Router::new()
+        .route(
+            "/stream",
+            any({
+                let gate = gate.clone();
+                move || {
+                    let gate = gate.clone();
+                    async move {
+                        let stream = futures::stream::unfold(0u8, move |step| {
+                            let gate = gate.clone();
+                            async move {
+                                match step {
+                                    0 => Some((
+                                        Ok::<_, std::io::Error>(Bytes::from_static(
+                                            b"data: {\"chunk\":1}\n\n",
+                                        )),
+                                        1,
+                                    )),
+                                    1 => {
+                                        gate.notified().await;
+                                        Some((
+                                            Ok::<_, std::io::Error>(Bytes::from_static(
+                                                b"data: {\"chunk\":2}\n\n",
+                                            )),
+                                            2,
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        });
+                        axum::response::Response::builder()
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(axum::body::Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/leak-split",
+            any(|| async {
+                let half = UPSTREAM_SECRET.len() / 2;
+                let first = format!("safe-prefix:{}", &UPSTREAM_SECRET[..half]);
+                let second = format!("{}:tail", &UPSTREAM_SECRET[half..]);
+                let stream = futures::stream::iter(vec![
+                    Ok::<_, std::io::Error>(Bytes::from(first)),
+                    Ok::<_, std::io::Error>(Bytes::from(second)),
+                ]);
+                axum::response::Response::builder()
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }),
+        );
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let fixture = Fixture::new(
+        ServiceKind::HttpUpstream,
+        AuthMode::StaticBearer,
+        json!({
+            "allowed_hosts": ["stream.example.test"],
+            "allow_loopback": true,
+        }),
+        Some(upstream_url),
+        false,
+    )
+    .await;
+    fixture
+        .set_rule("GET /*", PolicyEffect::Allow, json!({}))
+        .await;
+    let broker = Arc::new(
+        HttpBroker::new(fixture.store.clone(), fixture.keys.clone())
+            .with_upstream_timeout(Duration::from_secs(10)),
+    );
+    broker
+        .store_static_secret(
+            &fixture.service,
+            &StaticSecretPayload {
+                header_name: None,
+                cookie_value: None,
+                value: UPSTREAM_SECRET.into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    // 1. True incremental streaming: chunk 1 arrives BEFORE chunk 2 is released.
+    let mut streamed = broker
+        .broker_http_stream(BrokerHttpRequest {
+            agent_id: fixture.agent.id.clone(),
+            service_id: fixture.service.id.clone(),
+            method: Method::GET,
+            raw_path: "/stream".into(),
+            query: None,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            now_ms: NOW,
+        })
+        .await
+        .unwrap();
+    assert_eq!(streamed.status, StatusCode::OK);
+    let first_frame = tokio::time::timeout(Duration::from_secs(2), streamed.body.frame())
+        .await
+        .expect("first SSE chunk must arrive before upstream finishes")
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(first_frame, Bytes::from_static(b"data: {\"chunk\":1}\n\n"));
+    release_second_chunk.notify_one();
+    let second_frame = tokio::time::timeout(Duration::from_secs(2), streamed.body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(second_frame, Bytes::from_static(b"data: {\"chunk\":2}\n\n"));
+    assert!(streamed.body.frame().await.is_none());
+
+    // 2. Secret split across two chunks aborts the stream without emitting any secret bytes.
+    let mut leaked = broker
+        .broker_http_stream(BrokerHttpRequest {
+            agent_id: fixture.agent.id.clone(),
+            service_id: fixture.service.id.clone(),
+            method: Method::GET,
+            raw_path: "/leak-split".into(),
+            query: None,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            now_ms: NOW,
+        })
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    let mut saw_error = false;
+    while let Some(frame) = leaked.body.frame().await {
+        match frame {
+            Ok(data) => {
+                if let Ok(bytes) = data.into_data() {
+                    received.extend_from_slice(&bytes);
+                }
+            }
+            Err(_) => {
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_error, "split secret echo must abort stream");
+    let received_text = String::from_utf8_lossy(&received);
+    assert_eq!(received_text, "safe-prefix:");
+    assert!(!received_text.contains(&UPSTREAM_SECRET[..4]));
+
+    // 3. Also verify true streaming through MitmProxyServer (explicit HTTPS CONNECT).
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_server = Arc::new(MitmProxyServer::new(broker.clone(), ca.clone()));
+    let proxy_task = tokio::spawn(proxy_server.serve(proxy_listener));
+    let token = fixture.token().await;
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(ca.cert_pem().as_bytes()).unwrap())
+        .proxy(
+            reqwest::Proxy::all(format!("http://{proxy_addr}"))
+                .unwrap()
+                .basic_auth(token.plaintext.expose_secret(), &fixture.vault.slug),
+        )
+        .build()
+        .unwrap();
+    let mut resp = client
+        .get("https://stream.example.test/stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let chunk1 = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+        .await
+        .expect("MITM proxy must stream first chunk before upstream finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk1, Bytes::from_static(b"data: {\"chunk\":1}\n\n"));
+    release_second_chunk.notify_one();
+    let chunk2 = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk2, Bytes::from_static(b"data: {\"chunk\":2}\n\n"));
+
+    proxy_task.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn path_placeholder_substitutes_after_policy_and_rejects_unsafe_secrets() {
+    let seen_path = Arc::new(std::sync::Mutex::new(String::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let seen = seen_path.clone();
+    let app = Router::new().fallback(any(move |req: Request| {
+        let seen = seen.clone();
+        async move {
+            *seen.lock().unwrap() = req.uri().path().to_owned();
+            "ok"
+        }
+    }));
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let fixture = Fixture::new(
+        ServiceKind::HttpUpstream,
+        AuthMode::StaticHeader,
+        json!({
+            "placeholder": "BOT_TOKEN_PLACEHOLDER",
+            "allow_loopback": true,
+        }),
+        Some(upstream_url.clone()),
+        false,
+    )
+    .await;
+    fixture
+        .set_rule(
+            "POST /botBOT_TOKEN_PLACEHOLDER/sendMessage",
+            PolicyEffect::Allow,
+            json!({}),
+        )
+        .await;
+    let broker = HttpBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let bot_token = "123456789:AAHdqTcvCH1vGWJxf_Seof-SAs0";
+    broker
+        .store_static_secret(
+            &fixture.service,
+            &StaticSecretPayload {
+                header_name: None,
+                cookie_value: None,
+                value: bot_token.into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    let reply = broker
+        .broker_http_request(BrokerHttpRequest {
+            agent_id: fixture.agent.id.clone(),
+            service_id: fixture.service.id.clone(),
+            method: Method::POST,
+            raw_path: "/botBOT_TOKEN_PLACEHOLDER/sendMessage".into(),
+            query: None,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"{\"chat_id\":1}"),
+            now_ms: NOW,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        *seen_path.lock().unwrap(),
+        format!("/bot{bot_token}/sendMessage")
+    );
+    // Audit log must never contain the substituted secret.
+    let audit = fixture.store.list_all_audit_events_ordered().await.unwrap();
+    assert!(!serde_json::to_string(&audit).unwrap().contains(bot_token));
+
+    // Secrets containing path-breaking characters must be rejected before hitting upstream.
+    broker
+        .store_static_secret(
+            &fixture.service,
+            &StaticSecretPayload {
+                header_name: None,
+                cookie_value: None,
+                value: "bad/../admin".into(),
+            },
+            NOW + 1,
+        )
+        .await
+        .unwrap();
+    let err = broker
+        .broker_http_request(BrokerHttpRequest {
+            agent_id: fixture.agent.id.clone(),
+            service_id: fixture.service.id.clone(),
+            method: Method::POST,
+            raw_path: "/botBOT_TOKEN_PLACEHOLDER/sendMessage".into(),
+            query: None,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            now_ms: NOW + 2,
+        })
+        .await;
+    assert!(matches!(err, Err(MastError::Validation(_))));
+
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn exact_host_match_beats_wildcard_host_in_mitm_routing() {
+    install_pq_crypto_provider().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let app = Router::new().fallback(any(|req: Request| async move {
+        match req
+            .headers()
+            .get("x-service-tag")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some("secret-for-exact-service") => "matched-exact",
+            Some("secret-for-wildcard-service") => "matched-wildcard",
+            _ => "missing",
+        }
+    }));
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let fixture = Fixture::new(
+        ServiceKind::HttpUpstream,
+        AuthMode::StaticHeader,
+        json!({
+            "allowed_hosts": ["*.example.test"],
+            "allow_loopback": true,
+            "inject_header": "x-service-tag",
+        }),
+        Some(upstream_url.clone()),
+        false,
+    )
+    .await;
+    fixture
+        .set_rule("GET /*", PolicyEffect::Allow, json!({}))
+        .await;
+    let exact_service = Service {
+        id: ServiceId::new(),
+        vault_id: fixture.vault.id.clone(),
+        slug: "exact-host".into(),
+        display_name: "Exact Host".into(),
+        service_kind: ServiceKind::HttpUpstream,
+        upstream_url: Some(upstream_url),
+        mcp_transport: None,
+        auth_mode: AuthMode::StaticHeader,
+        audit_redaction_mode: AuditRedactionMode::KeysOnly,
+        config_json: json!({
+            "allowed_hosts": ["exact.example.test"],
+            "allow_loopback": true,
+            "inject_header": "x-service-tag",
+        })
+        .to_string(),
+        discovered_tools_json: None,
+        tools_synced_at: None,
+        enabled: true,
+        created_at: NOW,
+        updated_at: NOW,
+    };
+    fixture.store.create_service(&exact_service).await.unwrap();
+    let exact_grant = Grant {
+        id: GrantId::new(),
+        agent_id: fixture.agent.id.clone(),
+        service_id: exact_service.id.clone(),
+        granted_by_user_id: fixture.grant.granted_by_user_id.clone(),
+        unknown_tool_action: UnknownToolAction::Deny,
+        max_pending_approvals: 5,
+        deny_cooldown_seconds: 60,
+        expires_at: None,
+        revoked_at: None,
+        created_at: NOW,
+        updated_at: NOW,
+    };
+    fixture.store.create_grant(&exact_grant).await.unwrap();
+    fixture
+        .store
+        .append_policy_rule(&PolicyRule {
+            id: PolicyRuleId::new(),
+            grant_id: exact_grant.id.clone(),
+            capability: "GET /*".into(),
+            effect: PolicyEffect::Allow,
+            constraints_json: "{}".into(),
+            priority: 10,
+            created_at: NOW,
+            updated_at: NOW,
+        })
+        .await
+        .unwrap();
+
+    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    broker
+        .store_static_secret(
+            &fixture.service,
+            &StaticSecretPayload {
+                header_name: None,
+                cookie_value: None,
+                value: "secret-for-wildcard-service".into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    broker
+        .store_static_secret(
+            &exact_service,
+            &StaticSecretPayload {
+                header_name: None,
+                cookie_value: None,
+                value: "secret-for-exact-service".into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy =
+        tokio::spawn(Arc::new(MitmProxyServer::new(broker, ca.clone())).serve(proxy_listener));
+    let token = fixture.token().await;
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(ca.cert_pem().as_bytes()).unwrap())
+        .proxy(
+            reqwest::Proxy::all(format!("http://{proxy_addr}"))
+                .unwrap()
+                .basic_auth(token.plaintext.expose_secret(), &fixture.vault.slug),
+        )
+        .build()
+        .unwrap();
+
+    let exact_resp = client
+        .get("https://exact.example.test/ping")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exact_resp.status(), StatusCode::OK);
+    assert_eq!(exact_resp.text().await.unwrap(), "matched-exact");
+
+    let wildcard_resp = client
+        .get("https://other.example.test/ping")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wildcard_resp.status(), StatusCode::OK);
+    assert_eq!(wildcard_resp.text().await.unwrap(), "matched-wildcard");
+
+    proxy.abort();
+    upstream.abort();
+}

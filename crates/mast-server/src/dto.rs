@@ -117,6 +117,18 @@ pub async fn service_dto<S: Store + ?Sized>(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let allowed_hosts: Vec<String> = cfg["allowed_hosts"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let path_prefix = cfg["path_prefix"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok(json!({
         "id": service.id,
         "vault_id": service.vault_id,
@@ -132,6 +144,8 @@ pub async fn service_dto<S: Store + ?Sized>(
         "credential_expires_at": credential_expires_at,
         "allow_break_glass_checkout": allow_break_glass_checkout,
         "static_header_name": static_header_name,
+        "allowed_hosts": allowed_hosts,
+        "path_prefix": path_prefix,
         "mcp_endpoint_path": format!("/mcp/{}/{}", vault.slug, service.slug),
         "discovered_tools": discovered_tools(service).iter().map(tool_dto).collect::<Vec<_>>(),
         "tools_synced_at": service.tools_synced_at,

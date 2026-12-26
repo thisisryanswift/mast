@@ -103,6 +103,8 @@ export type ServiceDto = {
   credential_expires_at: number | null;
   allow_break_glass_checkout?: boolean;
   static_header_name?: string | null;
+  allowed_hosts?: string[];
+  path_prefix?: string | null;
   mcp_endpoint_path: string;
   discovered_tools: { name: string; description: string | null }[];
   tools_synced_at: number | null;

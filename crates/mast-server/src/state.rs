@@ -33,6 +33,8 @@ pub const DEFAULT_STEP_UP_WINDOW_MS: i64 = 300_000;
 pub const DEFAULT_JIT_STEP_UP_WINDOW_MS: i64 = 60_000;
 /// Browser session lifetime (`--session-ttl-hours`): 7 days.
 pub const DEFAULT_SESSION_TTL_HOURS: i64 = 168;
+/// Idle-read timeout for proxied upstream HTTP requests (`--proxy-timeout-secs`).
+pub const DEFAULT_PROXY_TIMEOUT_SECS: u64 = 120;
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 /// Pending OIDC login (`state` → nonce + PKCE verifier) lifetime.
 pub const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
@@ -101,6 +103,8 @@ pub struct ServerConfig {
     pub step_up_window_ms: i64,
     pub jit_step_up_window_ms: i64,
     pub session_ttl_ms: i64,
+    /// Idle-read timeout for proxied upstream HTTP requests and streams.
+    pub proxy_timeout: Duration,
     /// Root CA of the optional HTTPS CONNECT MITM listener (`--proxy-bind`).
     pub mitm_ca: Option<Arc<MitmCa>>,
     /// Optional OIDC SSO providers (`--oidc-config`).
@@ -115,6 +119,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("step_up_window_ms", &self.step_up_window_ms)
             .field("jit_step_up_window_ms", &self.jit_step_up_window_ms)
             .field("session_ttl_ms", &self.session_ttl_ms)
+            .field("proxy_timeout", &self.proxy_timeout)
             .field("mitm_ca", &self.mitm_ca.is_some())
             .field("oidc_providers", &self.oidc_providers)
             .finish()
@@ -129,6 +134,7 @@ impl ServerConfig {
             step_up_window_ms: DEFAULT_STEP_UP_WINDOW_MS,
             jit_step_up_window_ms: DEFAULT_JIT_STEP_UP_WINDOW_MS,
             session_ttl_ms: DEFAULT_SESSION_TTL_HOURS * 3_600_000,
+            proxy_timeout: Duration::from_secs(DEFAULT_PROXY_TIMEOUT_SECS),
             mitm_ca: None,
             oidc_providers: Vec::new(),
         }
@@ -393,7 +399,8 @@ impl AppState {
         ));
         let http_broker = Arc::new(
             HttpBroker::new(store.clone(), keyring.clone())
-                .with_oauth_provider(Arc::new(GatewayOAuthProvider(gateway.clone()))),
+                .with_oauth_provider(Arc::new(GatewayOAuthProvider(gateway.clone())))
+                .with_upstream_timeout(config.proxy_timeout),
         );
         let ssh_broker = Arc::new(SshCaBroker::new(store.clone(), keyring.clone()));
         let secret_broker = Arc::new(GenericSecretBroker::new(store.clone(), keyring.clone()));

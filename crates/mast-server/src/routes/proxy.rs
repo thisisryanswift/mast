@@ -72,7 +72,7 @@ async fn dispatch(
     let raw_path = raw_suffix(uri.path(), username.is_some());
     let response = state
         .http_broker
-        .broker_http_request(BrokerHttpRequest {
+        .broker_http_stream(BrokerHttpRequest {
             agent_id: agent.id.clone(),
             service_id: service.id.clone(),
             method,
@@ -83,7 +83,7 @@ async fn dispatch(
             now_ms: now,
         })
         .await?;
-    let mut out = Response::new(Body::from(response.body));
+    let mut out = Response::new(Body::new(response.body));
     *out.status_mut() = response.status;
     *out.headers_mut() = response.headers;
     Ok(out)

@@ -317,7 +317,22 @@ async fn cli_imperative_and_declarative_apply_lifecycle() {
                 "auth_mode": "static_bearer",
                 "upstream_url": "https://declared.example.test",
                 "secret_env": "TEST_API_KEY",
-                "path_prefix": "/api"
+                "path_prefix": "/api",
+                "allowed_hosts": ["declared.example.test", "*.declared.example.test"]
+            },
+            {
+                "vault": "declared",
+                "slug": "static-oauth-http",
+                "display_name": "Static OAuth HTTP",
+                "service_kind": "http_upstream",
+                "auth_mode": "oauth21",
+                "upstream_url": "https://api.example.test",
+                "oauth_client_id_env": "TEST_OAUTH_CID",
+                "oauth_client_secret_env": "TEST_OAUTH_CSEC",
+                "oauth_scopes": ["read", "offline.access"],
+                "oauth_authorize_url": "https://auth.example.test/authorize?access_type=offline&prompt=consent",
+                "oauth_token_url": "https://auth.example.test/token",
+                "oauth_token_auth_method": "basic"
             },
             {
                 "vault": "declared",
@@ -363,29 +378,58 @@ async fn cli_imperative_and_declarative_apply_lifecycle() {
     .unwrap();
     let manifest_str = manifest_path.to_string_lossy().to_string();
 
-    let first = run_mast_json(
-        &base,
-        &["apply", "-f", &manifest_str],
-        &[("TEST_API_KEY", SECRET_API_TOKEN)],
-    )
-    .await;
+    let envs = [
+        ("TEST_API_KEY", SECRET_API_TOKEN),
+        ("TEST_OAUTH_CID", "test-client-id"),
+        ("TEST_OAUTH_CSEC", "test-client-secret"),
+    ];
+    let first = run_mast_json(&base, &["apply", "-f", &manifest_str], &envs).await;
     assert_eq!(first["vaults_created"], 1);
-    assert_eq!(first["services_created"], 2);
+    assert_eq!(first["services_created"], 3);
     assert_eq!(first["agents_created"], 1);
     assert_eq!(first["grants_upserted"], 1);
     assert_eq!(first["bundles_upserted"], 1);
-    assert_eq!(first["oauth_pending"], json!(["declared/remote-mcp"]));
+    assert_eq!(
+        first["oauth_pending"],
+        json!(["declared/static-oauth-http", "declared/remote-mcp"])
+    );
 
-    let second = run_mast_json(
-        &base,
-        &["apply", "-f", &manifest_str],
-        &[("TEST_API_KEY", SECRET_API_TOKEN)],
-    )
-    .await;
+    let second = run_mast_json(&base, &["apply", "-f", &manifest_str], &envs).await;
     assert_eq!(second["vaults_created"], 0);
     assert_eq!(second["services_created"], 0);
-    assert_eq!(second["services_existing"], 2);
+    assert_eq!(second["services_existing"], 3);
     assert_eq!(second["agents_created"], 0);
+
+    // Updating allowed_hosts in the manifest reconciles existing Services via PATCH.
+    let mut updated_manifest = manifest.clone();
+    updated_manifest["services"][0]["allowed_hosts"] = json!([
+        "declared.example.test",
+        "*.declared.example.test",
+        "extra.example.test"
+    ]);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&updated_manifest).unwrap(),
+    )
+    .unwrap();
+    let third = run_mast_json(&base, &["apply", "-f", &manifest_str], &envs).await;
+    assert_eq!(third["services_updated"], 2); // upstream-api (allowed_hosts) + static-oauth-http (un-enrolled oauth_client)
+
+    let listed = run_mast_json(&base, &["service", "list", "--vault", "declared"], &[]).await;
+    let upstream_svc = listed["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slug"] == "upstream-api")
+        .unwrap();
+    assert_eq!(
+        upstream_svc["allowed_hosts"],
+        json!([
+            "declared.example.test",
+            "*.declared.example.test",
+            "extra.example.test"
+        ])
+    );
 
     let _ = std::fs::remove_file(&manifest_path);
 }

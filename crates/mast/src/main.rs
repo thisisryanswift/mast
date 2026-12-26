@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use mast_broker::{MitmCa, MitmProxyServer};
-use mast_server::state::{DEFAULT_SESSION_TTL_HOURS, OidcProviderConfig};
+use mast_server::state::{
+    DEFAULT_PROXY_TIMEOUT_SECS, DEFAULT_SESSION_TTL_HOURS, OidcProviderConfig,
+};
 use mast_server::{AppState, ServerConfig};
 use mast_store::SqliteStore;
 
@@ -81,6 +83,15 @@ enum Command {
             env = "MAST_SESSION_TTL_HOURS"
         )]
         session_ttl_hours: i64,
+        /// Idle-read timeout in seconds for proxied upstream HTTP requests and streams
+        /// (5 to 3600 seconds; default 120).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_PROXY_TIMEOUT_SECS,
+            value_parser = clap::value_parser!(u64).range(5..=3600),
+            env = "MAST_PROXY_TIMEOUT_SECS"
+        )]
+        proxy_timeout_secs: u64,
         /// Optional explicit HTTPS CONNECT (MITM) proxy listener for `http_upstream`
         /// Services. Its Root CA (see `--ca-dir`) is served at `GET /api/v1/ca/cert`.
         #[arg(long, env = "MAST_PROXY_BIND")]
@@ -261,9 +272,33 @@ struct ServiceAddCliArgs {
     /// Literal path prefix for longest-match routing on shared hosts.
     #[arg(long)]
     path_prefix: Option<String>,
+    /// Repeatable allowed hostnames or `*.domain.tld` wildcards for MITM proxy routing.
+    #[arg(long = "allowed-host")]
+    allowed_hosts: Vec<String>,
     /// Repeatable admin CIDR allowlist for private/tailnet HTTP upstreams (e.g. 100.64.0.1/32).
     #[arg(long = "allowed-cidr")]
     allowed_cidrs: Vec<String>,
+    /// Env var holding a static OAuth 2.1 client_id (skips Dynamic Client Registration).
+    #[arg(long)]
+    oauth_client_id_env: Option<String>,
+    /// Env var holding a static OAuth 2.1 client_secret.
+    #[arg(long)]
+    oauth_client_secret_env: Option<String>,
+    /// Repeatable OAuth 2.1 scopes for a static OAuth client.
+    #[arg(long = "oauth-scope")]
+    oauth_scopes: Vec<String>,
+    /// Static OAuth 2.1 authorization endpoint URL (may include provider params like `?access_type=offline&prompt=consent`).
+    #[arg(long)]
+    oauth_authorize_url: Option<String>,
+    /// Static OAuth 2.1 token endpoint URL.
+    #[arg(long)]
+    oauth_token_url: Option<String>,
+    /// Optional expected RFC 9207 OAuth issuer URL for a static OAuth client.
+    #[arg(long)]
+    oauth_issuer: Option<String>,
+    /// Token endpoint authentication method for a static OAuth client: `post` (default) or `basic`.
+    #[arg(long)]
+    oauth_token_auth_method: Option<String>,
     /// Username for http_basic or generic_secret Services.
     #[arg(long)]
     login_username: Option<String>,
@@ -486,6 +521,7 @@ struct ServeArgs {
     public_url: Option<String>,
     jit_hold_secs: u64,
     session_ttl_hours: i64,
+    proxy_timeout_secs: u64,
     proxy_bind: Option<SocketAddr>,
     ca_dir: Option<PathBuf>,
     oidc_config: Option<PathBuf>,
@@ -530,6 +566,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         public_url,
         jit_hold_secs,
         session_ttl_hours,
+        proxy_timeout_secs,
         proxy_bind,
         ca_dir,
         oidc_config,
@@ -548,6 +585,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     let mut config = ServerConfig::new(public_url.unwrap_or(default_public));
     config.jit_hold = Duration::from_secs(jit_hold_secs);
     config.session_ttl_ms = session_ttl_hours * 3_600_000;
+    config.proxy_timeout = Duration::from_secs(proxy_timeout_secs);
     if let Some(path) = &oidc_config {
         config.oidc_providers = load_oidc_config(path)?;
     }
@@ -689,6 +727,7 @@ async fn main() -> ExitCode {
             public_url,
             jit_hold_secs,
             session_ttl_hours,
+            proxy_timeout_secs,
             proxy_bind,
             ca_dir,
             oidc_config,
@@ -699,6 +738,7 @@ async fn main() -> ExitCode {
                 public_url,
                 jit_hold_secs,
                 session_ttl_hours,
+                proxy_timeout_secs,
                 proxy_bind,
                 ca_dir,
                 oidc_config,
@@ -789,7 +829,15 @@ async fn main() -> ExitCode {
                     cookie_value_env,
                     placeholder,
                     path_prefix,
+                    allowed_hosts,
                     allowed_cidrs,
+                    oauth_client_id_env,
+                    oauth_client_secret_env,
+                    oauth_scopes,
+                    oauth_authorize_url,
+                    oauth_token_url,
+                    oauth_issuer,
+                    oauth_token_auth_method,
                     login_username,
                     login_password_env,
                     allow_break_glass,
@@ -814,7 +862,15 @@ async fn main() -> ExitCode {
                         cookie_value_env,
                         placeholder,
                         path_prefix,
+                        allowed_hosts,
                         allowed_cidrs,
+                        oauth_client_id_env,
+                        oauth_client_secret_env,
+                        oauth_scopes,
+                        oauth_authorize_url,
+                        oauth_token_url,
+                        oauth_issuer,
+                        oauth_token_auth_method,
                         login_username,
                         login_password_env,
                         allow_break_glass,

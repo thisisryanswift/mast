@@ -32,6 +32,10 @@ pub struct OAuth21ClientSecretPayload {
     pub token_endpoint: String,
     pub issuer: Option<String>,
     pub scopes: Vec<String>,
+    /// When true, authenticate to the token endpoint with HTTP Basic
+    /// (`client_secret_basic`) instead of POST form parameters (`client_secret_post`).
+    #[serde(default)]
+    pub basic_auth: bool,
 }
 
 #[derive(Deserialize, Serialize, ZeroizeOnDrop)]
@@ -64,8 +68,14 @@ struct PendingClient {
     registration: RegisteredClient,
     dynamic: bool,
     issuer_required: bool,
+    #[serde(default = "default_true")]
+    include_resource: bool,
     resource: String,
     redirect_uri: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize, ZeroizeOnDrop)]
@@ -364,6 +374,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 token_endpoint: metadata.token_endpoint.clone(),
                 issuer: Some(metadata.issuer.clone()),
                 scopes: scopes.to_vec(),
+                basic_auth: method == "client_secret_basic",
             },
         })
     }
@@ -412,17 +423,18 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         self.keyring.get(&service.vault_id)?;
         let resource = service_endpoint(service)?;
         let (registration, dynamic, issuer_required) = match self
-            .read_payload(service, CredentialKind::Oauth21Client)
+            .read_payload::<OAuth21ClientSecretPayload>(service, CredentialKind::Oauth21Client)
             .await?
         {
-            Some((_, client)) => (
-                RegisteredClient {
-                    client,
-                    basic_auth: false,
-                },
-                false,
-                false,
-            ),
+            Some((_, client)) => {
+                if client.basic_auth && client.client_secret.as_deref().is_none_or(str::is_empty) {
+                    return Err(MastError::Validation(
+                        "OAuth client_secret_basic requires a client_secret".into(),
+                    ));
+                }
+                let basic_auth = client.basic_auth;
+                (RegisteredClient { client, basic_auth }, false, false)
+            }
             None => {
                 let metadata = self.discover_metadata(resource.as_str()).await?;
                 let registration = self
@@ -435,10 +447,12 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 )
             }
         };
+        let include_resource = service.service_kind == ServiceKind::McpRemote;
         let pending = PendingClient {
             registration,
             dynamic,
             issuer_required,
+            include_resource,
             resource: resource.to_string(),
             redirect_uri: redirect_uri.clone(),
         };
@@ -488,19 +502,38 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             created_at: timestamp,
         };
         let mut authorize = endpoint_url(&client.authorization_endpoint)?;
-        authorize
-            .query_pairs_mut()
-            .append_pair("response_type", "code")
-            .append_pair("client_id", &client.client_id)
-            .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("state", state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("resource", resource.as_str());
-        if !scopes.is_empty() {
-            authorize
-                .query_pairs_mut()
-                .append_pair("scope", &scopes.join(" "));
+        if authorize.query_pairs().any(|(k, _)| {
+            matches!(
+                k.as_ref(),
+                "response_type"
+                    | "client_id"
+                    | "redirect_uri"
+                    | "state"
+                    | "code_challenge"
+                    | "code_challenge_method"
+                    | "scope"
+                    | "resource"
+            )
+        }) {
+            return Err(MastError::Validation(
+                "Authorization URL must not pre-specify reserved OAuth parameters".into(),
+            ));
+        }
+        {
+            let mut pairs = authorize.query_pairs_mut();
+            pairs
+                .append_pair("response_type", "code")
+                .append_pair("client_id", &client.client_id)
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("state", state)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+            if pending.include_resource {
+                pairs.append_pair("resource", resource.as_str());
+            }
+            if !scopes.is_empty() {
+                pairs.append_pair("scope", &scopes.join(" "));
+            }
         }
         self.store.create_oauth_flow(&flow).await?;
         Ok(StartedOAuthFlow {
@@ -530,7 +563,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             .await?
             .filter(|flow| flow.expires_at > now_ms)
             .ok_or_else(|| MastError::Unauthorized("Invalid or expired OAuth state".into()))?;
-        if iss.is_some() && iss != flow.issuer.as_deref() {
+        if iss.is_some() && flow.issuer.is_some() && iss != flow.issuer.as_deref() {
             return Err(MastError::Unauthorized("OAuth issuer mismatch".into()));
         }
         // Lock before loading the Service so its endpoint cannot change underneath us.
@@ -594,24 +627,24 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             if configured.client_id != client.client_id
                 || configured.client_secret != client.client_secret
                 || configured.token_endpoint != client.token_endpoint
+                || configured.basic_auth != client.basic_auth
             {
                 return Err(MastError::Conflict(
                     "OAuth client changed during enrollment; restart OAuth".into(),
                 ));
             }
         }
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &flow.redirect_uri),
+            ("code_verifier", verifier),
+        ];
+        if pending.include_resource {
+            form.push(("resource", resource.as_str()));
+        }
         let tokens = self
-            .exchange(
-                &pending.registration,
-                &[
-                    ("grant_type", "authorization_code"),
-                    ("code", code),
-                    ("redirect_uri", &flow.redirect_uri),
-                    ("code_verifier", verifier),
-                    ("resource", resource.as_str()),
-                ],
-                now_ms,
-            )
+            .exchange(&pending.registration, &resource, &form, now_ms)
             .await?;
         let expires = tokens.expires_at_ms;
         let record = StoredTokens {
@@ -865,27 +898,25 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let client = if let Some(client) = &dynamic_client {
             client
         } else {
-            let (_, configured) = self
+            let (_, configured): (_, OAuth21ClientSecretPayload) = self
                 .required_payload(service, CredentialKind::Oauth21Client)
                 .await?;
+            let basic_auth = configured.basic_auth;
             static_client = RegisteredClient {
                 client: configured,
-                basic_auth: false,
+                basic_auth,
             };
             &static_client
         };
         let resource = service_endpoint(service)?;
-        let mut replacement = self
-            .exchange(
-                client,
-                &[
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", refresh_token),
-                    ("resource", resource.as_str()),
-                ],
-                now_ms,
-            )
-            .await?;
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ];
+        if service.service_kind == ServiceKind::McpRemote {
+            form.push(("resource", resource.as_str()));
+        }
+        let mut replacement = self.exchange(client, &resource, &form, now_ms).await?;
         if replacement.refresh_token.is_none() {
             replacement.refresh_token = Some(refresh_token.to_owned());
         }
@@ -912,6 +943,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
     async fn exchange(
         &self,
         registration: &RegisteredClient,
+        resource: &Url,
         form: &[(&str, &str)],
         now_ms: i64,
     ) -> MastResult<OAuth21TokenPayload> {
@@ -925,11 +957,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         }
         let client = &registration.client;
         let endpoint = endpoint_url(&client.token_endpoint)?;
-        let resource = form
-            .iter()
-            .find(|(name, _)| *name == "resource")
-            .ok_or_else(|| MastError::Internal("Missing OAuth resource".into()))?;
-        require_secure_discovery(&endpoint_url(resource.1)?, &endpoint)?;
+        require_secure_discovery(resource, &endpoint)?;
         let mut form = form.to_vec();
         let mut request = self.client.post(endpoint).timeout(OAUTH_TIMEOUT);
         if registration.basic_auth {

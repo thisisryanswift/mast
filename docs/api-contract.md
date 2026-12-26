@@ -577,3 +577,27 @@ type VaultMemberDto = {
   - `422 validation_error`: empty `current_password`, or `new_password` shorter than 12 characters. `403 forbidden`: wrong `current_password` (also for Users without a password), or `step_up_required`. `409 conflict`: the password or keypair changed concurrently; nothing was changed. `429 rate_limited`: too many attempts.
 
 - **Browser session TTL:** `mast serve --session-ttl-hours <1..=720>` (`MAST_SESSION_TTL_HOURS`, default `168` = 7 days; other values refuse to start) sets the `mast_session` lifetime for new sessions. Step-up windows are unaffected: 5 minutes for management actions and 60 seconds for `POST /api/v1/approvals/:id/decide`.
+
+---
+
+## 13. v0.3 — Streaming HTTP Proxy, Wildcard Host Routing, Path Placeholders & Static OAuth 2.0/2.1 Clients
+
+- **Streaming HTTP proxy & configurable timeout:**
+  - Both `/proxy/...` and the explicit HTTP/HTTPS CONNECT (MITM) listener stream upstream responses incrementally (supporting SSE / LLM token streams and responses larger than 16 MiB) while scanning across chunk boundaries so injected Credential material never crosses the wire even when split across chunks.
+  - `mast serve --proxy-timeout-secs <5..=3600>` (`MAST_PROXY_TIMEOUT_SECS`, default `120`) configures the upstream idle-read timeout; active streaming responses stay open as long as chunks arrive within the read timeout.
+
+- **Wildcard & multi-host routing (`proxy_config.allowed_hosts`):**
+  - `proxy_config.allowed_hosts` accepts exact DNS hostnames, IP literals, or `*.<domain.tld>` wildcards (at least two DNS labels after `*.`; `*`, `*.com`, ports, schemes, and paths are rejected with `422 validation_error`).
+  - When a CONNECT / HTTP proxy request matches a Service whose `upstream_url` host belongs to (or is the apex of) `allowed_hosts`, MAST forwards to the matched request host with full SSRF egress DNS validation and pinning.
+  - Routing precedence inside a Vault: exact host match beats wildcard host match; ties break by longest literal `path_prefix`; identical specificity remains fail-closed (`403`).
+  - `ServiceDto` exposes `allowed_hosts: string[]` and `path_prefix: string | null`.
+
+- **URL path placeholder substitution:**
+  - When `proxy_config.placeholder` appears in the canonicalized request path, MAST evaluates Policy Rules and records the Audit Event against the placeholder path first, then substitutes the secret into the upstream path before dispatch.
+  - Secrets containing path-breaking characters (`/`, `?`, `#`, `%`, whitespace, control chars, or `.`/`..` segments) are rejected (`422`) before contacting the upstream.
+
+- **Static OAuth 2.0 / 2.1 clients & `PATCH /api/v1/services/:id`:**
+  - `oauth_client` (on `POST /api/v1/vaults/:id/services` and `PATCH /api/v1/services/:id`) adds optional `issuer?: string` and `token_auth_method?: "post" | "basic"` (default `"post"`; `"basic"` requires `client_secret` and authenticates to the token endpoint with HTTP Basic).
+  - For `http_upstream` Services, OAuth 2.1 flows omit the MCP-specific RFC 8707 `resource` parameter, preserve non-reserved query parameters on `authorize_url` (e.g. `?access_type=offline&prompt=consent`), and accept unsolicited RFC 9207 `iss` callback parameters when `oauth_client.issuer` is omitted (strict equality still applies whenever `issuer` is set or discovered via DCR).
+  - `PATCH /api/v1/services/:id` accepts optional `proxy_config` (partial merge for `http_upstream` Services; private CIDRs / loopback still require Admin) and `oauth_client` (for `auth_mode = oauth21`, requiring an unlocked Vault).
+  - `mast apply` and `mast service add` support `allowed_hosts` (`--allowed-host`) and static OAuth client fields (`oauth_client_id_env`, `oauth_client_secret_env`, `oauth_scopes`, `oauth_authorize_url`, `oauth_token_url`, `oauth_issuer`, `oauth_token_auth_method`).

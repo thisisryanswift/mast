@@ -39,8 +39,8 @@ use crate::{
     access::Access,
     credentials::now_ms,
     http_proxy::{
-        BrokerHttpRequest, BrokerHttpResponse, HttpBroker, HttpServiceConfig, MAX_HTTP_BODY,
-        prepare_passthrough_http,
+        BrokerHttpRequest, BrokerHttpStreamResponse, HttpBroker, HttpServiceConfig, MAX_HTTP_BODY,
+        ProxyBody, prepare_passthrough_http,
     },
     ssrf::{EgressPolicy, canonicalize_request_path, validate_outbound_url},
 };
@@ -48,11 +48,11 @@ use crate::{
 const MAX_CACHED_LEAVES: usize = 128;
 const LEAF_CACHE_TTL: Duration = Duration::from_secs(3600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Upper bound on one HTTP/1.1 connection. Idle and half-sent requests are cut off much
-/// sooner by `header_read_timeout`; this only has to outlast a slow upstream.
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Minimum upper bound on one HTTP/1.1 connection. Idle and half-sent requests are cut off
+/// much sooner by `header_read_timeout`; this scales with the broker's upstream timeout.
+const MIN_CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
-type ProxyResponse = Response<Full<Bytes>>;
+type ProxyResponse = Response<ProxyBody>;
 
 /// An in-memory signer and bounded leaf cache backed by an optional persistent Root CA.
 pub struct MitmCa {
@@ -334,6 +334,13 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         }
     }
 
+    fn connection_timeout(&self) -> Duration {
+        self.broker
+            .upstream_timeout()
+            .saturating_mul(2)
+            .max(MIN_CONNECTION_TIMEOUT)
+    }
+
     async fn serve_connection(self: Arc<Self>, stream: TcpStream) {
         // Drive HTTP and the upgraded tunnel in the same task so the connection
         // limit and listener cancellation cover both phases.
@@ -370,7 +377,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             }
         });
         let result = timeout(
-            CONNECTION_TIMEOUT,
+            self.connection_timeout(),
             connection_builder()
                 .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades(),
@@ -496,28 +503,30 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         host: &str,
         path: Option<&str>,
     ) -> MastResult<Option<Service>> {
-        let mut selected = None;
+        let mut selected: Option<((u8, usize), Service)> = None;
         // Reset ambiguity if a more specific Service appears later in the list.
+        // Exact host (2) beats wildcard host (1); ties break by longest literal path_prefix.
         let mut ambiguous = false;
         for service in self.broker.store.list_services_for_vault(&vault.id).await? {
             if service.service_kind != ServiceKind::HttpUpstream {
                 continue;
             }
             let config = HttpServiceConfig::from_service(&service)?;
-            if !config.matches_host(host) {
+            let Some(host_specificity) = config.host_match_specificity(host) else {
                 continue;
-            }
+            };
             let Some(path) = path else {
                 return Ok(Some(service));
             };
             let Some(length) = config.path_match_length(path) else {
                 continue;
             };
+            let rank = (host_specificity, length);
             match &selected {
-                Some((best, _)) if *best > length => {}
-                Some((best, _)) if *best == length => ambiguous = true,
+                Some((best, _)) if *best > rank => {}
+                Some((best, _)) if *best == rank => ambiguous = true,
                 _ => {
-                    selected = Some((length, service));
+                    selected = Some((rank, service));
                     ambiguous = false;
                 }
             }
@@ -565,7 +574,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             )
         });
         let _ = timeout(
-            CONNECTION_TIMEOUT,
+            self.connection_timeout(),
             connection_builder().serve_connection(TokioIo::new(stream), service),
         )
         .await;
@@ -652,10 +661,11 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             parts.headers,
             body,
             &self.passthrough_egress,
+            self.broker.upstream_timeout(),
         )
         .await?;
         self.audit_passthrough(&agent, &vault).await?;
-        Ok(broker_reply(prepared.send().await?))
+        Ok(broker_reply(prepared.send_stream().await?))
     }
 
     /// Authenticates `login` and finds the Service for this request, as of now.
@@ -716,7 +726,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
     ) -> Result<ProxyResponse, ProxyFailure> {
         let reply = self
             .broker
-            .broker_request(
+            .broker_request_stream(
                 BrokerHttpRequest {
                     agent_id: agent.id.clone(),
                     service_id: service.id,
@@ -792,8 +802,12 @@ async fn request_body(body: Incoming) -> Result<Bytes, ProxyFailure> {
     .to_bytes())
 }
 
-fn broker_reply(mut response: BrokerHttpResponse) -> ProxyResponse {
-    let mut reply = Response::new(Full::new(response.body));
+fn full_body(bytes: Bytes) -> ProxyBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
+
+fn broker_reply(mut response: BrokerHttpStreamResponse) -> ProxyResponse {
+    let mut reply = Response::new(response.body);
     *reply.status_mut() = response.status;
     response.headers.remove("x-mast-proxy-error");
     *reply.headers_mut() = response.headers;
@@ -878,7 +892,7 @@ fn split_login(login: &str) -> Option<(&str, &str)> {
 }
 
 fn response(status: StatusCode) -> ProxyResponse {
-    let mut response = Response::new(Full::new(Bytes::new()));
+    let mut response = Response::new(full_body(Bytes::new()));
     *response.status_mut() = status;
     if matches!(
         status,
@@ -920,7 +934,7 @@ impl ProxyFailure {
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             );
-            *reply.body_mut() = Full::new(Bytes::from(
+            *reply.body_mut() = full_body(Bytes::from(
                 serde_json::json!({"error": {"code": code, "message": message}}).to_string(),
             ));
         }

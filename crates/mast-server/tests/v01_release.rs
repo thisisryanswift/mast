@@ -2395,3 +2395,204 @@ async fn v02_security_regressions_quick_action_https_and_stale_unlock() {
     assert!(matches!(err, MastError::Conflict(_)), "{err:?}");
     assert!(!h.state.keyring.is_unlocked(&vault_id));
 }
+
+#[tokio::test]
+async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy() {
+    let mut h = Harness::start().await;
+    let vault_id = h.setup_alice().await;
+    let services = format!("/api/v1/vaults/{vault_id}/services");
+
+    // 1. Overly broad wildcard allowed_hosts are rejected on create.
+    for bad in ["*", "*.com", "https://slack.com", "slack.com:443"] {
+        let bad_resp = h
+            .post(
+                &services,
+                json!({
+                    "slug": "bad-host",
+                    "display_name": "Bad Host",
+                    "service_kind": "http_upstream",
+                    "upstream_url": "https://slack.com",
+                    "auth_mode": "static_bearer",
+                    "static_secret": {"value": "tok"},
+                    "proxy_config": {"allowed_hosts": [bad]}
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_resp.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "pattern {bad}: {:?}",
+            bad_resp.body
+        );
+    }
+
+    // 2. Valid wildcard allowed_hosts + path_prefix are persisted and exposed in ServiceDto,
+    //    and PATCH /services/:id can merge proxy_config and update oauth_client.
+    let created = h
+        .post(
+            &services,
+            json!({
+                "slug": "google-api",
+                "display_name": "Google API",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://www.googleapis.com",
+                "auth_mode": "oauth21",
+                "proxy_config": {
+                    "allowed_hosts": ["www.googleapis.com", "*.googleapis.com"],
+                    "path_prefix": "/gmail/v1"
+                },
+                "oauth_client": {
+                    "client_id": "cid-1",
+                    "client_secret": "csec-1",
+                    "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+                    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent",
+                    "token_url": "https://oauth2.googleapis.com/token",
+                    "token_auth_method": "post"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let svc_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        created.body["service"]["allowed_hosts"],
+        json!(["www.googleapis.com", "*.googleapis.com"])
+    );
+    assert_eq!(created.body["service"]["path_prefix"], json!("/gmail/v1"));
+
+    // PATCH with basic auth and missing client_secret is rejected.
+    let bad_basic = h
+        .patch(
+            &format!("/api/v1/services/{svc_id}"),
+            json!({
+                "oauth_client": {
+                    "client_id": "cid-2",
+                    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+                    "token_url": "https://oauth2.googleapis.com/token",
+                    "token_auth_method": "basic"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(bad_basic.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // PATCH updates allowed_hosts and switches oauth_client to basic auth + issuer.
+    let patched = h
+        .patch(
+            &format!("/api/v1/services/{svc_id}"),
+            json!({
+                "proxy_config": {
+                    "allowed_hosts": ["gmail.googleapis.com", "*.googleapis.com"]
+                },
+                "oauth_client": {
+                    "client_id": "cid-2",
+                    "client_secret": "csec-2",
+                    "scopes": ["openid"],
+                    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent",
+                    "token_url": "https://oauth2.googleapis.com/token",
+                    "issuer": "https://accounts.google.com",
+                    "token_auth_method": "basic"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
+    assert_eq!(
+        patched.body["service"]["allowed_hosts"],
+        json!(["gmail.googleapis.com", "*.googleapis.com"])
+    );
+    // Partial proxy_config merge preserved existing path_prefix.
+    assert_eq!(patched.body["service"]["path_prefix"], json!("/gmail/v1"));
+
+    // 3. Reverse proxy `/proxy/...` streams chunked SSE responses end-to-end.
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
+    let upstream_app = axum::Router::new().route(
+        "/events",
+        axum::routing::get(|| async {
+            let chunks = vec![
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: part-1\n\n")),
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: part-2\n\n")),
+            ];
+            axum::response::Response::builder()
+                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                .body(axum::body::Body::from_stream(futures::stream::iter(chunks)))
+                .unwrap()
+        }),
+    );
+    let upstream_task =
+        tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await.unwrap() });
+    let sse_svc = h
+        .post(
+            &services,
+            json!({
+                "slug": "sse-api",
+                "display_name": "SSE API",
+                "service_kind": "http_upstream",
+                "upstream_url": upstream_url,
+                "auth_mode": "static_bearer",
+                "static_secret": {"value": "sse-secret-token"}
+            }),
+        )
+        .await;
+    assert_eq!(sse_svc.status, StatusCode::CREATED, "{:?}", sse_svc.body);
+    let sse_svc_id = sse_svc.body["service"]["id"].as_str().unwrap().to_owned();
+    let (agent_id, token) = h.agent_with_token("sse-agent").await;
+    h.grant(
+        &agent_id,
+        &sse_svc_id,
+        json!([{"capability": "GET /events", "effect": "allow"}]),
+    )
+    .await;
+    let mut resp = h
+        .client
+        .get(format!("{}/proxy/personal/sse-api/events", h.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut collected = String::new();
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+        collected.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert_eq!(collected, "data: part-1\n\ndata: part-2\n\n");
+
+    // 4. Expanding allowed_hosts via PATCH invalidates bound credentials so stored secrets
+    //    cannot be redirected to a newly added host; narrowing keeps credentials intact.
+    let multi = h
+        .post(
+            &services,
+            json!({
+                "slug": "multi-host",
+                "display_name": "Multi Host",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://api.example.test",
+                "auth_mode": "static_bearer",
+                "static_secret": {"value": "bound-secret"},
+                "proxy_config": {"allowed_hosts": ["api.example.test", "extra.example.test"]}
+            }),
+        )
+        .await;
+    assert_eq!(multi.status, StatusCode::CREATED);
+    let multi_id = multi.body["service"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(multi.body["service"]["has_credential"], true);
+    let narrowed = h
+        .patch(
+            &format!("/api/v1/services/{multi_id}"),
+            json!({"proxy_config": {"allowed_hosts": ["api.example.test"]}}),
+        )
+        .await;
+    assert_eq!(narrowed.status, StatusCode::OK);
+    assert_eq!(narrowed.body["service"]["has_credential"], true);
+    let expanded = h
+        .patch(
+            &format!("/api/v1/services/{multi_id}"),
+            json!({"proxy_config": {"allowed_hosts": ["api.example.test", "attacker.example.test"]}}),
+        )
+        .await;
+    assert_eq!(expanded.status, StatusCode::OK);
+    assert_eq!(expanded.body["service"]["has_credential"], false);
+
+    upstream_task.abort();
+}

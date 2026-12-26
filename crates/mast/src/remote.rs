@@ -373,7 +373,15 @@ pub struct ServiceAddArgs {
     pub cookie_value_env: Option<String>,
     pub placeholder: Option<String>,
     pub path_prefix: Option<String>,
+    pub allowed_hosts: Vec<String>,
     pub allowed_cidrs: Vec<String>,
+    pub oauth_client_id_env: Option<String>,
+    pub oauth_client_secret_env: Option<String>,
+    pub oauth_scopes: Vec<String>,
+    pub oauth_authorize_url: Option<String>,
+    pub oauth_token_url: Option<String>,
+    pub oauth_issuer: Option<String>,
+    pub oauth_token_auth_method: Option<String>,
     pub login_username: Option<String>,
     pub login_password_env: Option<String>,
     pub allow_break_glass: bool,
@@ -439,6 +447,9 @@ fn build_service_payload(args: &ServiceAddArgs) -> Result<Value, String> {
     if let Some(path_prefix) = &args.path_prefix {
         proxy_cfg.insert("path_prefix".into(), json!(path_prefix));
     }
+    if !args.allowed_hosts.is_empty() {
+        proxy_cfg.insert("allowed_hosts".into(), json!(args.allowed_hosts));
+    }
     if !args.allowed_cidrs.is_empty() {
         proxy_cfg.insert("allowed_cidrs".into(), json!(args.allowed_cidrs));
     }
@@ -446,10 +457,54 @@ fn build_service_payload(args: &ServiceAddArgs) -> Result<Value, String> {
         payload["proxy_config"] = Value::Object(proxy_cfg);
     }
 
+    if let Some(oauth_client) = build_oauth_client_payload(args)? {
+        payload["oauth_client"] = oauth_client;
+    }
+
     if args.generate_ssh_ca {
         payload["generate_ssh_ca"] = json!(true);
     }
     Ok(payload)
+}
+
+fn build_oauth_client_payload(args: &ServiceAddArgs) -> Result<Option<Value>, String> {
+    let Some(id_env) = &args.oauth_client_id_env else {
+        if args.oauth_client_secret_env.is_some()
+            || args.oauth_authorize_url.is_some()
+            || args.oauth_token_url.is_some()
+            || args.oauth_issuer.is_some()
+            || args.oauth_token_auth_method.is_some()
+            || !args.oauth_scopes.is_empty()
+        {
+            return Err(
+                "oauth_* options require --oauth-client-id-env / oauth_client_id_env".into(),
+            );
+        }
+        return Ok(None);
+    };
+    let client_id = read_secret_env(id_env)?;
+    let mut obj = Map::new();
+    obj.insert("client_id".into(), json!(client_id.expose_secret()));
+    if let Some(secret_env) = &args.oauth_client_secret_env {
+        let client_secret = read_secret_env(secret_env)?;
+        obj.insert("client_secret".into(), json!(client_secret.expose_secret()));
+    }
+    if !args.oauth_scopes.is_empty() {
+        obj.insert("scopes".into(), json!(args.oauth_scopes));
+    }
+    if let Some(url) = &args.oauth_authorize_url {
+        obj.insert("authorize_url".into(), json!(url));
+    }
+    if let Some(url) = &args.oauth_token_url {
+        obj.insert("token_url".into(), json!(url));
+    }
+    if let Some(issuer) = &args.oauth_issuer {
+        obj.insert("issuer".into(), json!(issuer));
+    }
+    if let Some(method) = &args.oauth_token_auth_method {
+        obj.insert("token_auth_method".into(), json!(method));
+    }
+    Ok(Some(Value::Object(obj)))
 }
 
 pub async fn service_add(cfg: &RemoteConfig, args: ServiceAddArgs) -> Result<(), String> {
@@ -1070,7 +1125,17 @@ struct ManifestService {
     placeholder: Option<String>,
     path_prefix: Option<String>,
     #[serde(default)]
+    allowed_hosts: Vec<String>,
+    #[serde(default)]
     allowed_cidrs: Vec<String>,
+    oauth_client_id_env: Option<String>,
+    oauth_client_secret_env: Option<String>,
+    #[serde(default)]
+    oauth_scopes: Vec<String>,
+    oauth_authorize_url: Option<String>,
+    oauth_token_url: Option<String>,
+    oauth_issuer: Option<String>,
+    oauth_token_auth_method: Option<String>,
     login_username: Option<String>,
     login_password_env: Option<String>,
     #[serde(default)]
@@ -1133,6 +1198,39 @@ fn default_keys_only() -> String {
     "keys_only".into()
 }
 
+fn manifest_service_to_add_args(ms: &ManifestService) -> ServiceAddArgs {
+    ServiceAddArgs {
+        vault: ms.vault.clone(),
+        slug: ms.slug.clone(),
+        display_name: ms.display_name.clone(),
+        service_kind: ms.service_kind.clone(),
+        auth_mode: ms.auth_mode.clone(),
+        upstream_url: ms.upstream_url.clone(),
+        mcp_transport: ms.mcp_transport.clone(),
+        audit_redaction_mode: ms.audit_redaction_mode.clone(),
+        secret_env: ms.secret_env.clone(),
+        header_name: ms.header_name.clone(),
+        header_prefix: ms.header_prefix.clone(),
+        cookie_name: ms.cookie_name.clone(),
+        cookie_value_env: ms.cookie_value_env.clone(),
+        placeholder: ms.placeholder.clone(),
+        path_prefix: ms.path_prefix.clone(),
+        allowed_hosts: ms.allowed_hosts.clone(),
+        allowed_cidrs: ms.allowed_cidrs.clone(),
+        oauth_client_id_env: ms.oauth_client_id_env.clone(),
+        oauth_client_secret_env: ms.oauth_client_secret_env.clone(),
+        oauth_scopes: ms.oauth_scopes.clone(),
+        oauth_authorize_url: ms.oauth_authorize_url.clone(),
+        oauth_token_url: ms.oauth_token_url.clone(),
+        oauth_issuer: ms.oauth_issuer.clone(),
+        oauth_token_auth_method: ms.oauth_token_auth_method.clone(),
+        login_username: ms.login_username.clone(),
+        login_password_env: ms.login_password_env.clone(),
+        allow_break_glass: ms.allow_break_glass,
+        generate_ssh_ca: ms.generate_ssh_ca,
+    }
+}
+
 pub async fn apply(cfg: &RemoteConfig, file: &Path) -> Result<(), String> {
     let raw = if file == Path::new("-") {
         use std::io::Read;
@@ -1161,6 +1259,7 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path) -> Result<(), String> {
             "vaults_created": 0,
             "vaults_updated": 0,
             "services_created": 0,
+            "services_updated": 0,
             "services_existing": 0,
             "agents_created": 0,
             "grants_upserted": 0,
@@ -1225,6 +1324,57 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path) -> Result<(), String> {
                 .as_array()
                 .and_then(|arr| arr.iter().find(|s| s["slug"] == ms.slug));
             if let Some(svc) = existing {
+                let sid = svc["id"].as_str().ok_or("missing service id")?;
+                let mut patch = Map::new();
+                if ms.service_kind == "http_upstream" {
+                    let mut proxy_patch = Map::new();
+                    if !ms.allowed_hosts.is_empty() {
+                        let current_hosts: Vec<String> = svc["allowed_hosts"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let desired_hosts: Vec<String> = ms
+                            .allowed_hosts
+                            .iter()
+                            .map(|h| h.trim().to_ascii_lowercase())
+                            .collect();
+                        if current_hosts != desired_hosts {
+                            proxy_patch.insert("allowed_hosts".into(), json!(ms.allowed_hosts));
+                        }
+                    }
+                    if let Some(prefix) = &ms.path_prefix
+                        && svc["path_prefix"].as_str() != Some(prefix.as_str())
+                    {
+                        proxy_patch.insert("path_prefix".into(), json!(prefix));
+                    }
+                    if !proxy_patch.is_empty() {
+                        patch.insert("proxy_config".into(), Value::Object(proxy_patch));
+                    }
+                }
+                if svc["auth_mode"] == "oauth21"
+                    && !svc["has_credential"].as_bool().unwrap_or(false)
+                    && ms.oauth_client_id_env.is_some()
+                {
+                    let oauth_args = manifest_service_to_add_args(ms);
+                    if let Some(oauth_client) = build_oauth_client_payload(&oauth_args)? {
+                        patch.insert("oauth_client".into(), oauth_client);
+                    }
+                }
+                if !patch.is_empty() {
+                    session
+                        .call_json(
+                            Method::PATCH,
+                            &format!("/services/{sid}"),
+                            Some(&Value::Object(patch)),
+                        )
+                        .await?;
+                    summary["services_updated"] =
+                        json!(summary["services_updated"].as_i64().unwrap_or(0) + 1);
+                }
                 summary["services_existing"] =
                     json!(summary["services_existing"].as_i64().unwrap_or(0) + 1);
                 if svc["auth_mode"] == "oauth21" && !svc["has_credential"].as_bool().unwrap_or(false)
@@ -1235,28 +1385,7 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path) -> Result<(), String> {
                         .push(json!(format!("{}/{}", ms.vault, ms.slug)));
                 }
             } else {
-                let add_args = ServiceAddArgs {
-                    vault: ms.vault.clone(),
-                    slug: ms.slug.clone(),
-                    display_name: ms.display_name.clone(),
-                    service_kind: ms.service_kind.clone(),
-                    auth_mode: ms.auth_mode.clone(),
-                    upstream_url: ms.upstream_url.clone(),
-                    mcp_transport: ms.mcp_transport.clone(),
-                    audit_redaction_mode: ms.audit_redaction_mode.clone(),
-                    secret_env: ms.secret_env.clone(),
-                    header_name: ms.header_name.clone(),
-                    header_prefix: ms.header_prefix.clone(),
-                    cookie_name: ms.cookie_name.clone(),
-                    cookie_value_env: ms.cookie_value_env.clone(),
-                    placeholder: ms.placeholder.clone(),
-                    path_prefix: ms.path_prefix.clone(),
-                    allowed_cidrs: ms.allowed_cidrs.clone(),
-                    login_username: ms.login_username.clone(),
-                    login_password_env: ms.login_password_env.clone(),
-                    allow_break_glass: ms.allow_break_glass,
-                    generate_ssh_ca: ms.generate_ssh_ca,
-                };
+                let add_args = manifest_service_to_add_args(ms);
                 let payload = build_service_payload(&add_args)?;
                 let created = session
                     .call_json(

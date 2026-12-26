@@ -30,6 +30,8 @@ Environment=MAST_PUBLIC_URL=http://localhost:8443
 #Environment=MAST_JIT_HOLD_SECS=60
 # Browser session lifetime in hours (1-720; default 168 = 7 days). Step-up stays short.
 #Environment=MAST_SESSION_TTL_HOURS=168
+# Idle-read timeout in seconds for proxied upstream HTTP requests and streams (5-3600).
+#Environment=MAST_PROXY_TIMEOUT_SECS=120
 #Environment=MAST_OIDC_CONFIG=/config/oidc.json
 #Volume=%h/.config/mast/oidc.json:/config/oidc.json:ro,Z
 ReadOnly=true

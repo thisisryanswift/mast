@@ -1,11 +1,14 @@
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
+use hyper::body::Frame;
 use mast_core::*;
 use mast_crypto::{VaultKeyRing, install_pq_crypto_provider};
 use mast_store::Store;
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::{Host, Url};
@@ -35,6 +38,12 @@ const ROUTING_OVERRIDE_HEADERS: &[&str] = &[
 ];
 
 pub(crate) const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
+/// Default idle-read timeout for proxied upstream HTTP requests and streams.
+pub const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Boxed streaming body returned by the HTTP proxy (both reverse proxy and MITM).
+pub type ProxyBody = BoxBody<Bytes, std::io::Error>;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -63,6 +72,14 @@ impl HttpServiceConfig {
                     .ok_or_else(invalid_upstream)?
                     .to_owned(),
             );
+        } else {
+            for pattern in &config.allowed_hosts {
+                if !is_valid_allowed_host_pattern(pattern) {
+                    return Err(MastError::Validation(
+                        "invalid allowed_hosts pattern".into(),
+                    ));
+                }
+            }
         }
         if config
             .placeholder
@@ -92,25 +109,52 @@ impl HttpServiceConfig {
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
-        let host = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        self.allowed_hosts.iter().any(|pattern| {
-            let pattern = pattern
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
+        self.host_match_specificity(host).is_some()
+    }
+
+    /// Returns host match specificity for proxy routing: `Some(2)` for an exact
+    /// host match, `Some(1)` for a wildcard (`*.domain`) match, or `None`.
+    pub fn host_match_specificity(&self, host: &str) -> Option<u8> {
+        let host = normalize_host_str(host);
+        if host.is_empty() {
+            return None;
+        }
+        let is_ip = host.parse::<IpAddr>().is_ok();
+        let mut best: Option<u8> = None;
+        for pattern in &self.allowed_hosts {
+            let pattern = normalize_host_str(pattern);
             match pattern.strip_prefix("*.") {
-                Some(suffix) if !suffix.is_empty() => host
-                    .strip_suffix(suffix)
-                    .is_some_and(|label| label.len() > 1 && label.ends_with('.')),
-                Some(_) => false,
-                None => host == pattern,
+                Some(suffix) if !suffix.is_empty() && !is_ip => {
+                    if host
+                        .strip_suffix(suffix)
+                        .is_some_and(|label| label.len() > 1 && label.ends_with('.'))
+                    {
+                        best = Some(best.map_or(1, |prev| prev.max(1)));
+                    }
+                }
+                Some(_) => {}
+                None if host == pattern => return Some(2),
+                None => {}
             }
-        })
+        }
+        best
+    }
+
+    /// Returns true when `upstream_url`'s host belongs to (or is the apex of)
+    /// `allowed_hosts`, meaning a matched `connect_host` (e.g. a `*.domain` subdomain
+    /// or secondary host in `allowed_hosts`) should be forwarded to directly rather than
+    /// routed to a separate alias origin.
+    pub(crate) fn forwards_to_connect_host(&self, configured_host: &str) -> bool {
+        let configured = normalize_host_str(configured_host);
+        if configured.is_empty() {
+            return false;
+        }
+        self.matches_host(&configured)
+            || self.allowed_hosts.iter().any(|pattern| {
+                normalize_host_str(pattern)
+                    .strip_prefix("*.")
+                    .is_some_and(|suffix| suffix == configured)
+            })
     }
 
     pub(crate) fn path_match_length(&self, path: &str) -> Option<usize> {
@@ -170,6 +214,12 @@ pub struct BrokerHttpResponse {
     pub body: Bytes,
 }
 
+pub struct BrokerHttpStreamResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: ProxyBody,
+}
+
 #[async_trait::async_trait]
 pub trait HttpOAuthTokenProvider: Send + Sync {
     async fn bearer_token_for_service(
@@ -183,6 +233,7 @@ pub struct HttpBroker<S> {
     pub(crate) store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
     oauth_provider: Option<Arc<dyn HttpOAuthTokenProvider>>,
+    upstream_timeout: Duration,
 }
 
 impl<S: Store> HttpBroker<S> {
@@ -191,12 +242,22 @@ impl<S: Store> HttpBroker<S> {
             store,
             keyring,
             oauth_provider: None,
+            upstream_timeout: DEFAULT_PROXY_TIMEOUT,
         }
     }
 
     pub fn with_oauth_provider(mut self, provider: Arc<dyn HttpOAuthTokenProvider>) -> Self {
         self.oauth_provider = Some(provider);
         self
+    }
+
+    pub fn with_upstream_timeout(mut self, timeout: Duration) -> Self {
+        self.upstream_timeout = timeout;
+        self
+    }
+
+    pub fn upstream_timeout(&self) -> Duration {
+        self.upstream_timeout
     }
 
     pub async fn store_static_secret(
@@ -226,11 +287,36 @@ impl<S: Store> HttpBroker<S> {
         self.broker_request(req, None).await
     }
 
+    pub async fn broker_http_stream(
+        &self,
+        req: BrokerHttpRequest,
+    ) -> MastResult<BrokerHttpStreamResponse> {
+        self.broker_request_stream(req, None).await
+    }
+
     pub(crate) async fn broker_request(
         &self,
         req: BrokerHttpRequest,
         connect_host: Option<&str>,
     ) -> MastResult<BrokerHttpResponse> {
+        let prepared = self.prepare_and_audit(req, connect_host).await?;
+        prepared.send().await
+    }
+
+    pub(crate) async fn broker_request_stream(
+        &self,
+        req: BrokerHttpRequest,
+        connect_host: Option<&str>,
+    ) -> MastResult<BrokerHttpStreamResponse> {
+        let prepared = self.prepare_and_audit(req, connect_host).await?;
+        prepared.send_stream().await
+    }
+
+    async fn prepare_and_audit(
+        &self,
+        req: BrokerHttpRequest,
+        connect_host: Option<&str>,
+    ) -> MastResult<PreparedRequest> {
         let (agent, vault, service) =
             load_context(&*self.store, &req.agent_id, &req.service_id).await?;
         let access = Access {
@@ -255,7 +341,7 @@ impl<S: Store> HttpBroker<S> {
                 json!({}),
             )
             .await?;
-        prepared?.send().await
+        prepared
     }
 
     async fn prepare(
@@ -285,8 +371,26 @@ impl<S: Store> HttpBroker<S> {
             return Err(MastError::Forbidden("CONNECT host is unavailable".into()));
         }
         let mut url = service_url(service)?;
+        if let Some(host) = connect_host {
+            let target_host = normalize_connect_host(host)?;
+            let configured_host = url.host_str().map(normalize_host_str);
+            if configured_host.as_deref().is_some_and(|cfg_host| {
+                cfg_host != target_host.as_str() && config.forwards_to_connect_host(cfg_host)
+            }) {
+                // Matched via wildcard or multi-host allowed_hosts: forward to the
+                // matched host while preserving the Service's configured scheme/port.
+                let url_host = if target_host.contains(':') {
+                    format!("[{target_host}]")
+                } else {
+                    target_host
+                };
+                url.set_host(Some(&url_host))
+                    .map_err(|_| invalid_upstream())?;
+            }
+        }
         let base_path = canonicalize_request_path(url.path())?;
-        let upstream_path = format!("{}{path}", base_path.trim_end_matches('/'));
+        let mut upstream_path =
+            Zeroizing::new(format!("{}{path}", base_path.trim_end_matches('/')));
         let args = json!({});
         require_allow(
             access
@@ -301,8 +405,7 @@ impl<S: Store> HttpBroker<S> {
         if req.body.len() > MAX_HTTP_BODY {
             return Err(MastError::Validation("HTTP request body too large".into()));
         }
-        url.set_path(&upstream_path);
-        let client = pinned_client(&url, &config).await?;
+        let client = pinned_client(&url, &config, self.upstream_timeout).await?;
 
         strip_hop_headers(&mut req.headers);
         req.headers.remove(header::HOST);
@@ -366,6 +469,25 @@ impl<S: Store> HttpBroker<S> {
                         injected = true;
                     }
                 }
+                if upstream_path.contains(placeholder) {
+                    if !is_safe_path_secret(&value) {
+                        return Err(invalid_injection());
+                    }
+                    let substituted = Zeroizing::new(replace_bounded(
+                        &upstream_path,
+                        placeholder,
+                        &value,
+                        8 * 1024,
+                    )?);
+                    if substituted
+                        .split('/')
+                        .any(|segment| segment == "." || segment == "..")
+                    {
+                        return Err(invalid_injection());
+                    }
+                    upstream_path = substituted;
+                    injected = true;
+                }
                 if let Some(replaced) = substitute_body(&body, placeholder, &value)? {
                     body = replaced;
                     injected = true;
@@ -403,6 +525,7 @@ impl<S: Store> HttpBroker<S> {
             secrets.extend(cookie_value);
             secrets.push(value);
         }
+        url.set_path(&upstream_path);
         // Combine the Service's configured query with the caller's query.
         if let Some(query) = query.as_deref() {
             let query = match url.query() {
@@ -522,11 +645,19 @@ struct HttpCredential {
     cookie_value: Option<Zeroizing<String>>,
 }
 
-async fn pinned_client(url: &Url, config: &HttpServiceConfig) -> MastResult<reqwest::Client> {
-    outbound_client(url, &config.egress_policy()?).await
+async fn pinned_client(
+    url: &Url,
+    config: &HttpServiceConfig,
+    upstream_timeout: Duration,
+) -> MastResult<reqwest::Client> {
+    outbound_client(url, &config.egress_policy()?, upstream_timeout).await
 }
 
-async fn outbound_client(url: &Url, policy: &EgressPolicy) -> MastResult<reqwest::Client> {
+async fn outbound_client(
+    url: &Url,
+    policy: &EgressPolicy,
+    upstream_timeout: Duration,
+) -> MastResult<reqwest::Client> {
     let addresses = validate_outbound_url(url, policy).await?;
     install_pq_crypto_provider()?;
     let mut client = reqwest::Client::builder()
@@ -534,7 +665,8 @@ async fn outbound_client(url: &Url, policy: &EgressPolicy) -> MastResult<reqwest
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(60));
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .read_timeout(upstream_timeout);
     if let Some(Host::Domain(host)) = url.host() {
         client = client.resolve_to_addrs(host, &addresses);
     }
@@ -547,8 +679,9 @@ pub(crate) async fn prepare_passthrough_http(
     mut headers: HeaderMap,
     body: Bytes,
     policy: &EgressPolicy,
+    upstream_timeout: Duration,
 ) -> MastResult<PreparedRequest> {
-    let client = outbound_client(&url, policy).await?;
+    let client = outbound_client(&url, policy, upstream_timeout).await?;
     strip_hop_headers(&mut headers);
     headers.remove(header::HOST);
     headers.remove(header::AUTHORIZATION);
@@ -570,7 +703,14 @@ pub(crate) struct PreparedRequest {
 }
 
 impl PreparedRequest {
-    pub(crate) async fn send(self) -> MastResult<BrokerHttpResponse> {
+    async fn send_headers(
+        self,
+    ) -> MastResult<(
+        reqwest::Response,
+        StatusCode,
+        HeaderMap,
+        Vec<Zeroizing<String>>,
+    )> {
         let mut response = self.request.send().await.map_err(upstream_error)?;
         let status = response.status();
         let mut headers = std::mem::take(response.headers_mut());
@@ -579,7 +719,12 @@ impl PreparedRequest {
         if !self.allow_set_cookie {
             headers.remove(header::SET_COOKIE);
         }
-        if !self.secrets.is_empty()
+        let secrets: Vec<Zeroizing<String>> = self
+            .secrets
+            .into_iter()
+            .filter(|secret| !secret.is_empty())
+            .collect();
+        if !secrets.is_empty()
             && headers
                 .get_all(header::CONTENT_ENCODING)
                 .iter()
@@ -593,6 +738,22 @@ impl PreparedRequest {
                 "upstream ignored identity response encoding".into(),
             ));
         }
+        // Upstream errors and debug endpoints can echo injected values in headers.
+        if secrets.iter().any(|secret| {
+            let secret = secret.as_bytes();
+            headers
+                .values()
+                .any(|header| contains(header.as_bytes(), secret))
+        }) {
+            return Err(MastError::Upstream(
+                "upstream response contains Credential material".into(),
+            ));
+        }
+        Ok((response, status, headers, secrets))
+    }
+
+    pub(crate) async fn send(self) -> MastResult<BrokerHttpResponse> {
+        let (mut response, status, headers, secrets) = self.send_headers().await?;
         let mut body = Zeroizing::new(Vec::new());
         while let Some(chunk) = response.chunk().await.map_err(upstream_error)? {
             if body.len() + chunk.len() > MAX_HTTP_BODY {
@@ -600,15 +761,10 @@ impl PreparedRequest {
             }
             body.extend_from_slice(&chunk);
         }
-        // Upstream errors and debug endpoints can echo injected values. Block
-        // direct echoes in both headers and body before returning a response.
-        if self.secrets.iter().any(|secret| {
-            let secret = secret.as_bytes();
-            contains(&body, secret)
-                || headers
-                    .values()
-                    .any(|header| contains(header.as_bytes(), secret))
-        }) {
+        if secrets
+            .iter()
+            .any(|secret| contains(&body, secret.as_bytes()))
+        {
             return Err(MastError::Upstream(
                 "upstream response contains Credential material".into(),
             ));
@@ -619,6 +775,189 @@ impl PreparedRequest {
             body: Bytes::from_owner(body),
         })
     }
+
+    pub(crate) async fn send_stream(self) -> MastResult<BrokerHttpStreamResponse> {
+        let (response, status, headers, secrets) = self.send_headers().await?;
+        let body = streaming_body(response, secrets);
+        Ok(BrokerHttpStreamResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+struct StreamingRedactor {
+    response: Option<reqwest::Response>,
+    secrets: Vec<Zeroizing<String>>,
+    pending: Zeroizing<Vec<u8>>,
+}
+
+/// Streams upstream chunks immediately while withholding only the longest suffix
+/// that is a proper prefix of any injected secret. If a complete secret ever
+/// appears (including split across chunk boundaries), the stream aborts with an
+/// I/O error before emitting any byte of that secret.
+fn streaming_body(response: reqwest::Response, secrets: Vec<Zeroizing<String>>) -> ProxyBody {
+    let state = StreamingRedactor {
+        response: Some(response),
+        secrets,
+        pending: Zeroizing::new(Vec::new()),
+    };
+    let stream = futures::stream::unfold(state, |mut state| async move {
+        loop {
+            let response = state.response.as_mut()?;
+            match response.chunk().await {
+                Err(_) => {
+                    state.pending.clear();
+                    state.response = None;
+                    return Some((
+                        Err(std::io::Error::other("HTTP upstream stream failed")),
+                        state,
+                    ));
+                }
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if state.secrets.is_empty() {
+                        return Some((Ok(Frame::data(chunk)), state));
+                    }
+                    state.pending.extend_from_slice(&chunk);
+                    if state
+                        .secrets
+                        .iter()
+                        .any(|secret| contains(&state.pending, secret.as_bytes()))
+                    {
+                        state.pending.clear();
+                        state.response = None;
+                        return Some((
+                            Err(std::io::Error::other(
+                                "upstream response contains Credential material",
+                            )),
+                            state,
+                        ));
+                    }
+                    let overlap = max_prefix_overlap(&state.pending, &state.secrets);
+                    let flush_len = state.pending.len().saturating_sub(overlap);
+                    if flush_len > 0 {
+                        let out = Bytes::copy_from_slice(&state.pending[..flush_len]);
+                        state.pending.drain(..flush_len);
+                        return Some((Ok(Frame::data(out)), state));
+                    }
+                }
+                Ok(None) => {
+                    state.response = None;
+                    if !state.pending.is_empty() {
+                        let out = Bytes::copy_from_slice(&state.pending);
+                        state.pending.clear();
+                        return Some((Ok(Frame::data(out)), state));
+                    }
+                    return None;
+                }
+            }
+        }
+    });
+    StreamBody::new(stream).boxed()
+}
+
+fn max_prefix_overlap(pending: &[u8], secrets: &[Zeroizing<String>]) -> usize {
+    let mut overlap = 0;
+    for secret in secrets {
+        let needle = secret.as_bytes();
+        let max_check = pending.len().min(needle.len().saturating_sub(1));
+        for len in (overlap + 1..=max_check).rev() {
+            if pending.ends_with(&needle[..len]) {
+                overlap = len;
+                break;
+            }
+        }
+    }
+    overlap
+}
+
+fn normalize_host_str(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn normalize_connect_host(host: &str) -> MastResult<String> {
+    let normalized = normalize_host_str(host);
+    if normalized.is_empty() || normalized.len() > 253 {
+        return Err(MastError::Forbidden("CONNECT host is unavailable".into()));
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    match ServerName::try_from(normalized.as_str()) {
+        Ok(ServerName::DnsName(_)) => Ok(normalized),
+        _ => Err(MastError::Forbidden("CONNECT host is unavailable".into())),
+    }
+}
+
+/// Validates an `allowed_hosts` entry: exact DNS name, IP literal, or wildcard
+/// `*.<at-least-two-DNS-labels>` (rejects `*`, `*.com`, schemes, ports, paths).
+pub fn is_valid_allowed_host_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    let normalized = normalize_host_str(trimmed);
+    if normalized.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = normalized.strip_prefix("*.") {
+        if suffix.contains('*') || !suffix.contains('.') || suffix.parse::<IpAddr>().is_ok() {
+            return false;
+        }
+        return is_valid_dns_name(suffix);
+    }
+    if normalized.contains('*') {
+        return false;
+    }
+    if normalized.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    is_valid_dns_name(&normalized)
+}
+
+fn is_valid_dns_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let valid_labels = name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    valid_labels && matches!(ServerName::try_from(name), Ok(ServerName::DnsName(_)))
+}
+
+/// Single-segment RFC 3986 `pchar` excluding `%`, `/`, `?`, `#`, whitespace, and control
+/// characters, so path substitution cannot inject segments, query params, or traversal.
+fn is_safe_path_secret(secret: &str) -> bool {
+    !secret.is_empty()
+        && secret != "."
+        && secret != ".."
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b))
 }
 
 fn service_url(service: &Service) -> MastResult<Url> {
@@ -806,4 +1145,107 @@ fn inject_cookie(headers: &mut HeaderMap, name: &str, secret: &str) -> MastResul
     cookies.push_str(secret);
     headers.insert(header::COOKIE, sensitive_header(&cookies)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_host_pattern_validation() {
+        for good in [
+            "slack.com",
+            "api.slack.com",
+            "*.slack.com",
+            "*.sub.example.com",
+            "10.0.0.1",
+            "::1",
+        ] {
+            assert!(is_valid_allowed_host_pattern(good), "should accept {good}");
+        }
+        for bad in [
+            "",
+            "*",
+            "*.",
+            "*.com",
+            "*.127.0.0.1",
+            "a.*.slack.com",
+            "https://slack.com",
+            "slack.com:443",
+            "slack.com/api",
+            "-bad.example.com",
+            "bad-.example.com",
+            "bad..example.com",
+            "has space.example.com",
+        ] {
+            assert!(!is_valid_allowed_host_pattern(bad), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn forwards_to_connect_host_distinguishes_wildcard_from_alias() {
+        let slack = HttpServiceConfig {
+            allowed_hosts: vec!["*.slack.com".into()],
+            ..Default::default()
+        };
+        assert!(slack.forwards_to_connect_host("slack.com"));
+        assert!(slack.forwards_to_connect_host("team.slack.com"));
+        assert_eq!(slack.host_match_specificity("team.slack.com"), Some(1));
+        assert_eq!(slack.host_match_specificity("slack.com"), None);
+
+        let google = HttpServiceConfig {
+            allowed_hosts: vec![
+                "www.googleapis.com".into(),
+                "gmail.googleapis.com".into(),
+                "*.googleapis.com".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(google.forwards_to_connect_host("www.googleapis.com"));
+        assert_eq!(
+            google.host_match_specificity("gmail.googleapis.com"),
+            Some(2)
+        );
+        assert_eq!(
+            google.host_match_specificity("calendar.googleapis.com"),
+            Some(1)
+        );
+
+        let local_alias = HttpServiceConfig {
+            allowed_hosts: vec!["api.example.test".into(), "*.api.example.test".into()],
+            ..Default::default()
+        };
+        assert!(!local_alias.forwards_to_connect_host("localhost"));
+        assert!(!local_alias.forwards_to_connect_host("127.0.0.1"));
+    }
+
+    #[test]
+    fn max_prefix_overlap_tracks_split_secrets() {
+        let secrets = vec![Zeroizing::new("sk-secret-token-99".to_owned())];
+        assert_eq!(
+            max_prefix_overlap(b"data: {\"delta\":\"hello\"}\n\n", &secrets),
+            0
+        );
+        assert_eq!(max_prefix_overlap(b"prefix sk-sec", &secrets), 6);
+        assert_eq!(max_prefix_overlap(b"prefix s", &secrets), 1);
+        assert_eq!(max_prefix_overlap(b"prefix sk-secX", &secrets), 0);
+    }
+
+    #[test]
+    fn path_secret_validation() {
+        assert!(is_safe_path_secret("123456789:AAHdqTcvCH1vGWJxf_Seof-SAs0"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a?b=1",
+            "a#frag",
+            "a%2fb",
+            "has space",
+            "line\nbreak",
+        ] {
+            assert!(!is_safe_path_secret(bad), "should reject {bad:?}");
+        }
+    }
 }

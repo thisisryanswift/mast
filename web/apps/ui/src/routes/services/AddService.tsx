@@ -51,6 +51,8 @@ export const blankServiceForm = {
   scopes: "",
   authorize_url: "",
   token_url: "",
+  issuer: "",
+  token_auth_method: "post" as "post" | "basic",
   // static secrets (mcp_remote + http_upstream)
   header_name: "X-API-Key",
   secret: "",
@@ -59,6 +61,7 @@ export const blankServiceForm = {
   header_prefix: "",
   cookie_name: "",
   placeholder: "",
+  allowed_hosts: "",
   allowed_cidrs: "",
   path_prefix: "",
   cookie_value: "",
@@ -83,16 +86,20 @@ function oauthClient(f: ServiceForm): CreateServiceRequest["oauth_client"] {
     ...(scopes.length ? { scopes } : {}),
     ...opt("authorize_url", f.authorize_url),
     ...opt("token_url", f.token_url),
+    ...opt("issuer", f.issuer),
+    ...(f.token_auth_method === "basic" ? { token_auth_method: "basic" as const } : {}),
   };
 }
 
 function proxyConfig(f: ServiceForm): ProxyConfigInput | undefined {
+  const hosts = list(f.allowed_hosts);
   const cidrs = list(f.allowed_cidrs);
   const cfg: ProxyConfigInput = {
     ...opt("header_prefix", f.header_prefix),
     ...opt("cookie_name", f.cookie_name),
     ...opt("placeholder", f.placeholder),
     ...opt("path_prefix", f.path_prefix),
+    ...(hosts.length ? { allowed_hosts: hosts } : {}),
     ...(cidrs.length ? { allowed_cidrs: cidrs } : {}),
   };
   return Object.keys(cfg).length ? cfg : undefined;
@@ -336,9 +343,17 @@ export function AddServiceDialog({
                   {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => set("client_secret", e.target.value)} />}
                 </Field>
                 <Field label="Scopes" hint="Space or comma separated">{(id) => <Input id={id} value={f.scopes} onChange={(e) => set("scopes", e.target.value)} />}</Field>
-                <div />
+                <Field label="Token auth method">
+                  {(id) => (
+                    <Select id={id} value={f.token_auth_method} onChange={(e) => set("token_auth_method", e.target.value as "post" | "basic")}>
+                      <option value="post">POST body (default)</option>
+                      <option value="basic">HTTP Basic</option>
+                    </Select>
+                  )}
+                </Field>
                 <Field label="Authorize URL (optional)">{(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => set("authorize_url", e.target.value)} />}</Field>
                 <Field label="Token URL (optional)">{(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => set("token_url", e.target.value)} />}</Field>
+                <Field label="Expected issuer (optional)" className="sm:col-span-2">{(id) => <Input id={id} type="url" placeholder="https://accounts.example.com" value={f.issuer} onChange={(e) => set("issuer", e.target.value)} />}</Field>
               </>
             )}
             {f.auth === "static_header" && (
@@ -381,8 +396,17 @@ export function AddServiceDialog({
                   {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => set("client_secret", e.target.value)} />}
                 </Field>
                 <Field label="Scopes" hint="Space or comma separated">{(id) => <Input id={id} value={f.scopes} onChange={(e) => set("scopes", e.target.value)} />}</Field>
+                <Field label="Token auth method">
+                  {(id) => (
+                    <Select id={id} value={f.token_auth_method} onChange={(e) => set("token_auth_method", e.target.value as "post" | "basic")}>
+                      <option value="post">POST body (default)</option>
+                      <option value="basic">HTTP Basic</option>
+                    </Select>
+                  )}
+                </Field>
+                <Field label="Authorize URL (optional)">{(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => set("authorize_url", e.target.value)} />}</Field>
                 <Field label="Token URL (optional)">{(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => set("token_url", e.target.value)} />}</Field>
-                <Field label="Authorize URL (optional)" className="sm:col-span-2">{(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => set("authorize_url", e.target.value)} />}</Field>
+                <Field label="Expected issuer (optional)" className="sm:col-span-2">{(id) => <Input id={id} type="url" placeholder="https://accounts.example.com" value={f.issuer} onChange={(e) => set("issuer", e.target.value)} />}</Field>
               </>
             ) : (
               <Field label={httpAuth === "http_basic" ? "Basic password" : httpAuth === "static_bearer" ? "Bearer token" : "Secret value"} hint="Encrypted at rest; never shown again.">
@@ -413,6 +437,9 @@ export function AddServiceDialog({
             )}
             <Field label="Path prefix (optional)" hint="e.g. /v1/read — longest prefix wins when Services share a host">
               {(id) => <Input id={id} className="font-mono" placeholder="/v1/read" value={f.path_prefix} onChange={(e) => set("path_prefix", e.target.value)} />}
+            </Field>
+            <Field label="Allowed hosts (optional)" hint="Comma-separated hosts or *.domain.tld wildcards">
+              {(id) => <Input id={id} className="font-mono" placeholder="slack.com, *.slack.com" value={f.allowed_hosts} onChange={(e) => set("allowed_hosts", e.target.value)} />}
             </Field>
             <Field
               label="SSRF egress allowlist (optional)"

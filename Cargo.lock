@@ -1646,6 +1646,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "futures",
  "http",
  "http-body-util",
  "hyper",

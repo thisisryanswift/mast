@@ -150,6 +150,8 @@ export type ServiceDto = {
   credential_expires_at: number | null;
   allow_break_glass_checkout?: boolean;
   static_header_name?: string | null;
+  allowed_hosts?: string[];
+  path_prefix?: string | null;
   mcp_endpoint_path: string;
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
@@ -182,9 +184,20 @@ export type ProxyConfigInput = {
   header_prefix?: string;
   cookie_name?: string;
   placeholder?: string;
+  allowed_hosts?: string[];
   allowed_cidrs?: string[];
   /** Literal path prefix; longest match wins when Services share a host in a Vault. */
   path_prefix?: string;
+};
+
+export type OAuthClientInput = {
+  client_id: string;
+  client_secret?: string;
+  scopes?: string[];
+  authorize_url?: string;
+  token_url?: string;
+  issuer?: string;
+  token_auth_method?: "post" | "basic";
 };
 
 export type CreateServiceRequest = {
@@ -200,17 +213,14 @@ export type CreateServiceRequest = {
   proxy_config?: ProxyConfigInput;
   /** `ssh_target`: generate an Ed25519 OpenSSH CA key on creation. */
   generate_ssh_ca?: boolean;
-  oauth_client?: {
-    client_id: string;
-    client_secret?: string;
-    scopes?: string[];
-    authorize_url?: string;
-    token_url?: string;
-  };
+  oauth_client?: OAuthClientInput;
 };
 export type CreateServiceResponse = { service: ServiceDto; ssh_ca_public_key?: string };
 export type PatchServiceRequest = Partial<
-  Pick<CreateServiceRequest, "display_name" | "upstream_url" | "mcp_transport" | "audit_redaction_mode">
+  Pick<
+    CreateServiceRequest,
+    "display_name" | "upstream_url" | "mcp_transport" | "audit_redaction_mode" | "proxy_config" | "oauth_client"
+  >
 > & { enabled?: boolean };
 
 // §8 Credential rotation, SSH CA & MITM CA
