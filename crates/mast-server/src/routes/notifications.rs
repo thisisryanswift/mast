@@ -17,15 +17,21 @@ use crate::state::AppState;
 use crate::vault_keys::audit_user;
 
 fn channel_dto(state: &AppState, channel: &NotificationChannel) -> Value {
-    let preview = decrypt_channel_config(&state.host_key, channel)
-        .map(|config| config.redacted_target_preview())
-        .unwrap_or_else(|_| "[unreadable]".into());
+    let (preview, allow_quick_actions) = decrypt_channel_config(&state.host_key, channel)
+        .map(|config| {
+            (
+                config.redacted_target_preview(),
+                config.allows_quick_actions(),
+            )
+        })
+        .unwrap_or_else(|_| ("[unreadable]".into(), false));
     json!({
         "id": channel.id,
         "kind": channel.kind.as_str(),
         "display_name": channel.display_name,
         "target_preview": preview,
         "enabled": channel.enabled,
+        "allow_quick_actions": allow_quick_actions,
         "created_at": channel.created_at,
     })
 }
@@ -153,7 +159,12 @@ pub async fn create(
         "notification channel created",
         None,
         None,
-        json!({ "channel_id": channel.id, "kind": kind.as_str(), "target": config.redacted_target_preview() }),
+        json!({
+            "channel_id": channel.id,
+            "kind": kind.as_str(),
+            "target": config.redacted_target_preview(),
+            "allow_quick_actions": config.allows_quick_actions(),
+        }),
     )
     .await?;
     Ok((

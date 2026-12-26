@@ -15,8 +15,8 @@ pub mod traits;
 
 pub use store::SqliteStore;
 pub use traits::{
-    AgentRepo, ApprovalDecision, ApprovalOutcome, ApprovalRepo, AuditListFilter, AuditRepo,
-    BundleRepo, CredentialRepo, GrantListFilter, GrantRepo, InboundOAuthRepo, InviteRepo,
-    NotificationRepo, OAuthFlowRepo, OidcRepo, ReencryptedCredential, ServiceRepo, Store,
-    UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
+    AgentRepo, ApprovalActionTokenRepo, ApprovalDecision, ApprovalOutcome, ApprovalRepo,
+    AuditListFilter, AuditRepo, BundleRepo, CredentialRepo, GrantListFilter, GrantRepo,
+    InboundOAuthRepo, InviteRepo, NotificationRepo, OAuthFlowRepo, OidcRepo, PasswordChange,
+    ReencryptedCredential, ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
 };

@@ -6,19 +6,22 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
 use mast_crypto::verify_password;
-use mast_store::{AuditRepo, UserPqKeyRepo, UserRepo};
+use mast_store::{AuditRepo, PasswordChange, UserPqKeyRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ApiJson;
 use crate::auth::{
-    AuthUser, authenticate, clear_cookie, create_session, hash_token, session_token_from_headers,
-    set_cookie_headers,
+    AuthUser, authenticate, clear_cookie, create_session, hash_token, require_step_up,
+    session_token_from_headers, set_cookie_headers,
 };
 use crate::dto::{passkey_dto, user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::vault_keys::{self, AdminBootstrap};
+
+/// Minimum length of a password set through `change-password`.
+const MIN_NEW_PASSWORD_CHARS: usize = 12;
 
 /// Ensures the User has a hybrid PQ keypair (ADR-0006), generating and sealing one
 /// with Argon2id on a blocking thread under the KDF semaphore if missing.
@@ -290,4 +293,110 @@ pub async fn step_up_password(
     Ok(Json(
         json!({ "step_up_valid_until": now + state.step_up_window_ms }),
     ))
+}
+
+#[derive(Deserialize)]
+pub struct ChangePasswordBody {
+    current_password: String,
+    new_password: String,
+}
+
+/// `POST /api/v1/auth/change-password`: replaces the password, re-seals the User's PQ
+/// keypair under it, and signs out every other session.
+pub async fn change_password(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(body): ApiJson<ChangePasswordBody>,
+) -> ApiResult<Json<Value>> {
+    let current = SecretString::new(body.current_password);
+    let new = SecretString::new(body.new_password);
+    require_step_up(&auth, state.step_up_window_ms)?;
+    if current.is_empty() {
+        return Err(ApiError::validation("current_password is required"));
+    }
+    if new.expose_secret().chars().count() < MIN_NEW_PASSWORD_CHARS {
+        return Err(ApiError::validation(format!(
+            "new_password must be at least {MIN_NEW_PASSWORD_CHARS} characters"
+        )));
+    }
+    state
+        .auth_limiter
+        .check_and_record(&format!("change_password:{}", auth.user.username), now_ms())?;
+    let user = auth.user;
+    let previous_pq_key = state.store.get_user_pq_key(&user.id).await?;
+
+    let permit = state
+        .kdf_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let (stored_hash, pq_key, user_id) = (
+        user.password_hash.clone(),
+        previous_pq_key.clone(),
+        user.id.clone(),
+    );
+    // `None` means the current password is wrong.
+    let derived = tokio::task::spawn_blocking(move || {
+        // Held by the thread doing the work, even if the caller goes away.
+        let _permit = permit;
+        let verified = stored_hash
+            .as_deref()
+            .is_some_and(|hash| verify_password(&current, hash).unwrap_or(false));
+        if !verified {
+            return MastResult::Ok(None);
+        }
+        let now = now_ms();
+        let new_pq_key = match &pq_key {
+            Some(key) => vault_keys::reseal_user_pq_key(key, &current, &new, now)?,
+            None => vault_keys::new_user_pq_key(&user_id, &new, now)?,
+        };
+        Ok(Some((mast_crypto::hash_password(&new)?, new_pq_key)))
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    let Some((new_password_hash, new_pq_key)) = derived else {
+        vault_keys::audit_user(
+            &*state.store,
+            &user.id,
+            "auth.password_change_failed",
+            AuditDecision::Deny,
+            "current password was wrong",
+            None,
+            None,
+            json!({}),
+        )
+        .await?;
+        return Err(ApiError::forbidden("Invalid password"));
+    };
+
+    let now = now_ms();
+    let audit_event = NewAuditEvent {
+        id: AuditEventId::new(),
+        occurred_at: now,
+        event_type: "auth.password_changed".into(),
+        actor_kind: ActorKind::User,
+        actor_id: Some(user.id.to_string()),
+        owner_user_id: Some(user.id.clone()),
+        vault_id: None,
+        service_id: None,
+        credential_id: None,
+        capability: None,
+        decision: AuditDecision::Info,
+        reason: "account password changed; other sessions revoked".into(),
+        sanitized_meta_json: json!({ "pq_key_created": previous_pq_key.is_none() }).to_string(),
+    };
+    state
+        .store
+        .update_user_password_and_pq_key(PasswordChange {
+            user,
+            new_password_hash,
+            previous_pq_key,
+            new_pq_key,
+            keep_session: auth.session.id,
+            audit_event,
+            now_ms: now,
+        })
+        .await?;
+    Ok(Json(json!({ "changed": true })))
 }

@@ -316,6 +316,7 @@ type NotificationChannelDto = {
   display_name: string;
   target_preview: string; // redacted URL / topic without auth secrets
   enabled: boolean;
+  allow_quick_actions: boolean; // ntfy only (§12); always false for other kinds
   created_at: number;
 };
 ```
@@ -544,3 +545,35 @@ type VaultMemberDto = {
   created_at: number;
 };
 ```
+
+---
+
+## 12. v0.2 — One-Tap ntfy Quick Actions, Session TTL & Password Change
+
+- **Opt-in quick actions (`allow_quick_actions`):**
+  - `POST /api/v1/notifications/channels` with `kind: "ntfy"` accepts `config.allow_quick_actions?: boolean` (a JSON boolean inside `config`, default `false`; ignored for other kinds). It is stored inside the encrypted channel config and returned as the top-level `NotificationChannelDto.allow_quick_actions`.
+  - When enabled, each Approval Request alert on that channel carries an ntfy `Actions` header:
+    - Vault unlocked: `Approve Once`, `Deny`, and an `Inspect` link to the review page.
+    - `ram_locked` Vault that is locked: `Deny` and an `Unlock & Approve` link only. No `approve_once` token is minted.
+  - `approve_lease` and `promote_allow` are never available as quick actions. `POST /api/v1/notifications/channels/:id/test` never sends action buttons.
+  - Each button holds its own opaque `mast_act_<base64url>` token (256-bit, stored only as a SHA-512 digest) bound to one Approval Request, `call_hash`, recipient User, and action. It expires with the Approval Request and works once.
+  - **Trust note:** a button skips Passkey / password step-up. Anyone who can read the ntfy topic, including the ntfy server operator, can use it. Enable this only for a private, access-controlled topic. Deleting a channel does not revoke tokens already sent; they end when their Approval Request is decided or expires.
+
+- `POST /api/v1/approvals/quick-decide` (`Authorization: Bearer mast_act_...`; no session cookie or `X-MAST-CSRF`; the request body is ignored)
+  Response `200 OK`: `{ "approval": ApprovalRequestDto, "lease_id"?: string }` (`lease_id` only for `approve_once`)
+  - `401 unauthorized`: missing, malformed, unknown, used, invalidated, or expired token, or its User is disabled.
+  - `403 forbidden`: the User is no longer an `owner` / `editor` of the Vault, or the Grant is no longer active.
+  - `409 conflict`: the Approval Request was already decided or expired.
+  - `423 vault_locked`: `approve_once` on a Vault that was locked after the alert was sent.
+  - A token is spent on its first use even if the decision is then refused; the review page (and, after `423`, the `Deny` button) still works.
+  - Any decision, from the UI or a button, invalidates every other token of that Approval Request in the same transaction.
+  - Audit: refusals are `approval.quick_decide_denied`. `approval.decided` metadata now includes `"via": "session" | "quick_action"`.
+
+- `POST /api/v1/auth/change-password` (session + CSRF + step-up required)
+  Body: `{ "current_password": string, "new_password": string }`
+  Response `200 OK`: `{ "changed": true }`
+  - Re-seals the User's existing `ML-KEM-768 + X25519` keypair under the new password (or creates one if missing), so Vaults wrapped to it stay accessible, now with the new password. Legacy Vault master passwords do not change.
+  - Signs out every other session of the User and keeps the calling one. The password hash, keypair, sessions, and `auth.password_changed` Audit Event change in one transaction.
+  - `422 validation_error`: empty `current_password`, or `new_password` shorter than 12 characters. `403 forbidden`: wrong `current_password` (also for Users without a password), or `step_up_required`. `409 conflict`: the password or keypair changed concurrently; nothing was changed. `429 rate_limited`: too many attempts.
+
+- **Browser session TTL:** `mast serve --session-ttl-hours <1..=720>` (`MAST_SESSION_TTL_HOURS`, default `168` = 7 days; other values refuse to start) sets the `mast_session` lifetime for new sessions. Step-up windows are unaffected: 5 minutes for management actions and 60 seconds for `POST /api/v1/approvals/:id/decide`.

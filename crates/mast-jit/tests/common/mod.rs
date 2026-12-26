@@ -267,6 +267,7 @@ impl Harness {
             bearer_token: None,
             priority: None,
             tags: vec![],
+            allow_quick_actions: false,
         };
         let id = NotificationChannelId::new();
         let channel = NotificationChannel {
@@ -370,6 +371,7 @@ impl Harness {
             bearer_token: None,
             priority: None,
             tags: vec![],
+            allow_quick_actions: false,
         })
         .await;
     }
@@ -408,6 +410,7 @@ impl Harness {
             approval_id: approval_id.clone(),
             approver_user_id: self.user.id.clone(),
             decision,
+            via: DecisionVia::Session,
             vault_master_password: None,
         }
     }

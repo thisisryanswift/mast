@@ -558,6 +558,61 @@ pub struct EphemeralLease {
     pub created_at: i64,
 }
 
+/// A decision a one-tap notification button may carry. Broader decisions (a TTL Lease or
+/// a standing allow rule) always require the reviewing UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickDecisionAction {
+    ApproveOnce,
+    Deny,
+}
+
+impl QuickDecisionAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ApproveOnce => "approve_once",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "approve_once" => Some(Self::ApproveOnce),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// A single-use token authorizing `user_id` to take one [`QuickDecisionAction`] on one
+/// Approval Request. Holds only the SHA-512 digest, never the plaintext token.
+#[derive(Clone)]
+pub struct ApprovalActionToken {
+    pub id: ApprovalActionTokenId,
+    pub token_hash: Vec<u8>,
+    pub approval_request_id: ApprovalRequestId,
+    pub user_id: UserId,
+    pub action: QuickDecisionAction,
+    pub call_hash: Vec<u8>,
+    pub expires_at: i64,
+    pub used_at: Option<i64>,
+    pub created_at: i64,
+}
+
+impl std::fmt::Debug for ApprovalActionToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalActionToken")
+            .field("id", &self.id)
+            .field("token_hash", &"[REDACTED]")
+            .field("approval_request_id", &self.approval_request_id)
+            .field("user_id", &self.user_id)
+            .field("action", &self.action)
+            .field("expires_at", &self.expires_at)
+            .field("used_at", &self.used_at)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationChannelKind {

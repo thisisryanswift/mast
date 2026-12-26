@@ -17,7 +17,9 @@ use mast_jit::{
 use mast_mcp::{
     BundleGateway, JitApprovalHook, JitCallContext, JitResolution, McpGateway, OAuthManager,
 };
-use mast_store::{InboundOAuthRepo, OAuthFlowRepo, SqliteStore, UserRepo, VaultRepo};
+use mast_store::{
+    ApprovalActionTokenRepo, InboundOAuthRepo, OAuthFlowRepo, SqliteStore, UserRepo, VaultRepo,
+};
 use serde::{Deserialize, Deserializer};
 use url::Url;
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration};
@@ -29,7 +31,8 @@ use crate::vault_keys;
 pub const DEFAULT_STEP_UP_WINDOW_MS: i64 = 300_000;
 /// JIT approval step-up window (architecture §4.1: "e.g., 60s for JIT approvals").
 pub const DEFAULT_JIT_STEP_UP_WINDOW_MS: i64 = 60_000;
-pub const DEFAULT_SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+/// Browser session lifetime (`--session-ttl-hours`): 7 days.
+pub const DEFAULT_SESSION_TTL_HOURS: i64 = 168;
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 /// Pending OIDC login (`state` → nonce + PKCE verifier) lifetime.
 pub const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
@@ -125,7 +128,7 @@ impl ServerConfig {
             jit_hold: mast_jit::DEFAULT_HOLD_WINDOW,
             step_up_window_ms: DEFAULT_STEP_UP_WINDOW_MS,
             jit_step_up_window_ms: DEFAULT_JIT_STEP_UP_WINDOW_MS,
-            session_ttl_ms: DEFAULT_SESSION_TTL_MS,
+            session_ttl_ms: DEFAULT_SESSION_TTL_HOURS * 3_600_000,
             mitm_ca: None,
             oidc_providers: Vec::new(),
         }
@@ -470,6 +473,9 @@ impl AppState {
         }
         if let Err(error) = self.store.purge_expired_inbound_oauth_codes(now).await {
             tracing::warn!(%error, "inbound oauth code sweep failed");
+        }
+        if let Err(error) = self.store.purge_expired_approval_action_tokens(now).await {
+            tracing::warn!(%error, "approval action token sweep failed");
         }
         let instant = Instant::now();
         self.challenges_write()

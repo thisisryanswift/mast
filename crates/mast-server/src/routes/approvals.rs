@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::Stream;
+use mast_access::agent::bearer_token;
 use mast_core::*;
-use mast_jit::{ApprovalStreamEvent, DecideInput, DecisionAction};
-use mast_store::{ApprovalRepo, ServiceRepo};
+use mast_jit::{ApprovalStreamEvent, DecideInput, DecideOutput, DecisionAction, DecisionVia};
+use mast_store::{ApprovalActionTokenRepo, ApprovalRepo, AuditRepo, ServiceRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
@@ -245,6 +247,7 @@ pub async fn decide(
                 approval_id: approval.id.clone(),
                 approver_user_id: auth.user.id.clone(),
                 decision,
+                via: DecisionVia::Session,
                 vault_master_password: password,
             },
             now_ms(),
@@ -272,12 +275,137 @@ pub async fn decide(
         )
         .await?;
     }
-    let mut response = json!({ "approval": approval_dto(&state, &output.approval).await? });
-    if let Some(lease_id) = output.lease_id {
+    decision_response(&state, &output).await
+}
+
+async fn decision_response(state: &AppState, output: &DecideOutput) -> ApiResult<Json<Value>> {
+    let mut response = json!({ "approval": approval_dto(state, &output.approval).await? });
+    if let Some(lease_id) = &output.lease_id {
         response["lease_id"] = lease_id.to_string().into();
     }
     if output.vault_unlocked {
         response["vault_unlocked"] = true.into();
     }
     Ok(Json(response))
+}
+
+/// `POST /api/v1/approvals/quick-decide`: redeems a single-use `mast_act_...` token from a
+/// notification button. The token fixes the User, the request, and the decision; the
+/// request body is ignored. A token is spent even if its decision is then refused.
+pub async fn quick_decide(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let now = now_ms();
+    let hash = bearer_token(&headers)
+        .and_then(|token| mast_crypto::hash_action_token(token.expose_secret()));
+    let Some(hash) = hash else {
+        return deny_quick(&state, None, "missing or malformed action token").await;
+    };
+    let Some(token) = state
+        .store
+        .consume_approval_action_token(&hash, now)
+        .await?
+    else {
+        return deny_quick(&state, None, "unknown, used, or expired action token").await;
+    };
+    let user_enabled = state
+        .store
+        .get_user_by_id(&token.user_id)
+        .await?
+        .is_some_and(|user| user.disabled_at.is_none());
+    if !user_enabled {
+        return deny_quick(&state, Some(&token), "user is disabled").await;
+    }
+    let matches_request = state
+        .store
+        .get_approval_request(&token.approval_request_id)
+        .await?
+        .is_some_and(|a| a.id == token.approval_request_id && a.call_hash == token.call_hash);
+    if !matches_request {
+        return deny_quick(
+            &state,
+            Some(&token),
+            "action token does not match its request",
+        )
+        .await;
+    }
+
+    let decided = state
+        .jit
+        .decide_approval(
+            DecideInput {
+                approval_id: token.approval_request_id.clone(),
+                approver_user_id: token.user_id.clone(),
+                decision: match token.action {
+                    QuickDecisionAction::ApproveOnce => DecisionAction::ApproveOnce,
+                    QuickDecisionAction::Deny => DecisionAction::Deny,
+                },
+                via: DecisionVia::QuickAction,
+                vault_master_password: None,
+            },
+            now,
+        )
+        .await;
+    match decided {
+        // The decision's transaction already invalidated every sibling token.
+        Ok(output) => decision_response(&state, &output).await,
+        Err(error) => {
+            audit_quick_denied(&state, Some(&token), error.api_code()).await?;
+            if matches!(error, MastError::Conflict(_)) {
+                // Usually already decided or expired, so its other buttons are dead too.
+                state
+                    .store
+                    .invalidate_approval_action_tokens(&token.approval_request_id, now)
+                    .await?;
+            }
+            Err(match error {
+                MastError::VaultLocked(_) => {
+                    ApiError::vault_locked("Vault is locked; open MAST to unlock and approve")
+                }
+                other => other.into(),
+            })
+        }
+    }
+}
+
+async fn deny_quick(
+    state: &AppState,
+    token: Option<&ApprovalActionToken>,
+    reason: &str,
+) -> ApiResult<Json<Value>> {
+    audit_quick_denied(state, token, reason).await?;
+    Err(ApiError::unauthorized("Invalid or expired action token"))
+}
+
+async fn audit_quick_denied(
+    state: &AppState,
+    token: Option<&ApprovalActionToken>,
+    reason: &str,
+) -> ApiResult<()> {
+    let user_id = token.map(|t| t.user_id.clone());
+    state
+        .store
+        .append_audit_event(NewAuditEvent {
+            id: AuditEventId::new(),
+            occurred_at: now_ms(),
+            event_type: "approval.quick_decide_denied".into(),
+            actor_kind: ActorKind::User,
+            actor_id: user_id.as_ref().map(UserId::to_string),
+            owner_user_id: user_id,
+            vault_id: None,
+            service_id: None,
+            credential_id: None,
+            capability: None,
+            decision: AuditDecision::Deny,
+            reason: reason.into(),
+            sanitized_meta_json: json!({
+                "via": "quick_action",
+                "approval_id": token.map(|t| &t.approval_request_id),
+                "action": token.map(|t| t.action.as_str()),
+            })
+            .to_string(),
+        })
+        .await?;
+    Ok(())
 }

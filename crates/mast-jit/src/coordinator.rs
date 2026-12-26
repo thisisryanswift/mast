@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
-    ActorKind, Agent, ApprovalRequest, ApprovalRequestId, ApprovalStatus, AuditDecision,
-    AuditEventId, DecisionScope, EphemeralLease, Grant, GrantId, LeaseId, MastError, MastResult,
-    NewAuditEvent, PolicyEffect, PolicyRule, PolicyRuleId, SecretString, Service, UserId, Vault,
-    VaultId, VaultLockPolicy, canonical_json_string, compute_call_hash,
+    ActorKind, Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest,
+    ApprovalRequestId, ApprovalStatus, AuditDecision, AuditEventId, DecisionScope, EphemeralLease,
+    Grant, GrantId, LeaseId, MastError, MastResult, NewAuditEvent, PolicyEffect, PolicyRule,
+    PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId, Vault, VaultId,
+    VaultLockPolicy, canonical_json_string, compute_call_hash,
 };
 use mast_crypto::Key256;
 use mast_store::{ApprovalDecision, ApprovalOutcome, Store};
@@ -18,7 +19,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
-use crate::notify::{ApprovalAlert, NotificationDispatcher, decrypt_channel_config};
+use crate::notify::{
+    ApprovalAlert, NotificationDispatcher, QuickActionTokens, decrypt_channel_config,
+};
 
 /// Default inline hold window before falling back to a `pending_approval` ticket.
 pub const DEFAULT_HOLD_WINDOW: Duration = Duration::from_secs(60);
@@ -58,6 +61,14 @@ impl JitConfig {
             "{}{}",
             self.public_base_url.trim_end_matches('/'),
             review_path(approval_id)
+        )
+    }
+
+    /// Endpoint redeeming a single-use quick-action token.
+    fn quick_decide_url(&self) -> String {
+        format!(
+            "{}/api/v1/approvals/quick-decide",
+            self.public_base_url.trim_end_matches('/')
         )
     }
 }
@@ -112,6 +123,24 @@ pub enum DecisionAction {
     Deny,
 }
 
+/// How the deciding User was authenticated, recorded in the audit trail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionVia {
+    /// A browser session with step-up.
+    Session,
+    /// A single-use notification button token.
+    QuickAction,
+}
+
+impl DecisionVia {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::QuickAction => "quick_action",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DecideInput {
     pub approval_id: ApprovalRequestId,
@@ -119,6 +148,7 @@ pub struct DecideInput {
     /// `editor` member of the Service's Vault.
     pub approver_user_id: UserId,
     pub decision: DecisionAction,
+    pub via: DecisionVia,
     /// Enables one-step Unlock + Approve when the target Vault is RAM-Locked and locked.
     /// For a member with a `user_pq_wrapped` Vault Key wrapper this is their own
     /// account password; otherwise it is the Vault master password.
@@ -467,9 +497,11 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     vault_locked: self.vault_is_locked(&vault),
                     review_url: self.config.review_url(&approval.id),
                     expires_at: approval.expires_at,
+                    quick_actions: None,
                 };
                 for user_id in &approvers {
-                    self.dispatch_alerts(user_id, alert.clone(), now_ms).await;
+                    self.dispatch_alerts(user_id, &approval, &alert, now_ms)
+                        .await;
                 }
                 self.publish_stream(
                     &approval.id,
@@ -784,6 +816,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 "decision_scope": scope.map(|s| s.as_str()),
                 "lease_id": lease_id,
                 "vault_unlocked": vault_unlocked,
+                "via": input.via.as_str(),
             }),
             now_ms,
         ));
@@ -834,7 +867,13 @@ impl<S: Store + 'static> JitCoordinator<S> {
             && !self.unlocker.keyring().is_unlocked(&vault.id)
     }
 
-    async fn dispatch_alerts(&self, user_id: &UserId, alert: ApprovalAlert, now_ms: i64) {
+    async fn dispatch_alerts(
+        &self,
+        user_id: &UserId,
+        approval: &ApprovalRequest,
+        alert: &ApprovalAlert,
+        now_ms: i64,
+    ) {
         let channels = match self
             .store
             .list_notification_channels_for_user(user_id)
@@ -866,9 +905,30 @@ impl<S: Store + 'static> JitCoordinator<S> {
             };
             let store = Arc::clone(&self.store);
             let dispatcher = Arc::clone(&self.dispatcher);
-            let alert = alert.clone();
+            let mut alert = alert.clone();
             let user_id = user_id.clone();
+            let quick = config
+                .allows_quick_actions()
+                .then(|| (approval.clone(), self.config.quick_decide_url()));
             tokio::spawn(async move {
+                if let Some((approval, url)) = quick {
+                    match mint_quick_actions(
+                        &*store,
+                        &approval,
+                        &user_id,
+                        url,
+                        alert.vault_locked,
+                        now_ms,
+                    )
+                    .await
+                    {
+                        Ok(tokens) => alert.quick_actions = Some(tokens),
+                        // The alert still links to the review page.
+                        Err(error) => {
+                            tracing::warn!(channel_id = %channel.id, %error, "quick action tokens unavailable");
+                        }
+                    }
+                }
                 let failure = match dispatcher.send(&config, &alert).await {
                     Ok(result) if result.delivered => None,
                     Ok(result) => Some(result.detail),
@@ -889,6 +949,43 @@ impl<S: Store + 'static> JitCoordinator<S> {
             });
         }
     }
+}
+
+/// Mints this recipient's single-use button tokens, storing only their digests. A locked
+/// Vault gets no `approve_once` token: approving it needs a password.
+async fn mint_quick_actions<S: Store>(
+    store: &S,
+    approval: &ApprovalRequest,
+    user_id: &UserId,
+    url: String,
+    vault_locked: bool,
+    now_ms: i64,
+) -> MastResult<QuickActionTokens> {
+    let mint = async |action| {
+        let (token, token_hash) = mast_crypto::generate_action_token();
+        store
+            .create_approval_action_token(&ApprovalActionToken {
+                id: ApprovalActionTokenId::new(),
+                token_hash,
+                approval_request_id: approval.id.clone(),
+                user_id: user_id.clone(),
+                action,
+                call_hash: approval.call_hash.clone(),
+                expires_at: approval.expires_at,
+                used_at: None,
+                created_at: now_ms,
+            })
+            .await?;
+        MastResult::Ok(token)
+    };
+    let mut tokens = QuickActionTokens::default();
+    tokens.deny_token = Some(mint(QuickDecisionAction::Deny).await?);
+    tokens.deny_url = Some(url.clone());
+    if !vault_locked {
+        tokens.approve_once_token = Some(mint(QuickDecisionAction::ApproveOnce).await?);
+        tokens.approve_once_url = Some(url);
+    }
+    Ok(tokens)
 }
 
 /// An Audit Event attributed to the User deciding `approval`.

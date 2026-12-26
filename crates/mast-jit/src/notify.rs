@@ -10,13 +10,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mast_core::{
     MastError, MastResult, NotificationChannel, NotificationChannelId, NotificationChannelKind,
-    UserId,
+    SecretString, UserId,
 };
 use mast_crypto::Key256;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha512};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Header carrying the generic webhook body signature (`sha512=<hex>`).
 pub const SIGNATURE_HEADER: &str = "X-MAST-Signature";
@@ -40,6 +40,20 @@ pub struct ApprovalAlert {
     pub vault_locked: bool,
     pub review_url: String,
     pub expires_at: i64,
+    /// One-tap buttons for this one delivery. Never serialized, so only the ntfy
+    /// `Actions` header can carry the tokens.
+    #[serde(skip)]
+    pub quick_actions: Option<QuickActionTokens>,
+}
+
+/// Plaintext single-use tokens minted for one recipient on one channel. `Debug` redacts
+/// the tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct QuickActionTokens {
+    pub approve_once_url: Option<String>,
+    pub approve_once_token: Option<SecretString>,
+    pub deny_url: Option<String>,
+    pub deny_token: Option<SecretString>,
 }
 
 /// Outcome of one delivery attempt. `detail` never contains URLs or secrets.
@@ -64,6 +78,10 @@ pub enum ChannelConfig {
         priority: Option<u8>,
         #[serde(default)]
         tags: Vec<String>,
+        /// Opt-in one-tap `Approve Once` / `Deny` buttons. Anyone who can read the topic
+        /// (including the ntfy server) can then decide Approval Requests.
+        #[serde(default)]
+        allow_quick_actions: bool,
     },
     Matrix {
         webhook_url: String,
@@ -88,6 +106,17 @@ impl ChannelConfig {
             Self::Slack { .. } => NotificationChannelKind::Slack,
             Self::Webhook { .. } => NotificationChannelKind::Webhook,
         }
+    }
+
+    /// Whether alerts on this channel may carry one-tap decision tokens.
+    pub fn allows_quick_actions(&self) -> bool {
+        matches!(
+            self,
+            Self::Ntfy {
+                allow_quick_actions: true,
+                ..
+            }
+        )
     }
 
     /// Parses the API shape `{ "kind": ..., "config": {...} }` into a validated config.
@@ -356,6 +385,7 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
                 bearer_token,
                 priority,
                 tags,
+                allow_quick_actions,
             } => {
                 let url = format!("{}/{topic}", base_url.trim_end_matches('/'));
                 let mut request = self
@@ -371,6 +401,9 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
                     .body(ntfy_body(alert));
                 if !tags.is_empty() {
                     request = request.header("Tags", tags.join(","));
+                }
+                if *allow_quick_actions && let Some(tokens) = &alert.quick_actions {
+                    request = request.header("Actions", ntfy_actions(alert, tokens)?);
                 }
                 if let Some(token) = bearer_token {
                     request = request.bearer_auth(token);
@@ -496,6 +529,61 @@ fn slack_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// ntfy's `Actions` header (at most three actions). A locked Vault never gets an
+/// `Approve Once` button, because approving needs its password.
+fn ntfy_actions(
+    alert: &ApprovalAlert,
+    tokens: &QuickActionTokens,
+) -> MastResult<reqwest::header::HeaderValue> {
+    let mut actions = Zeroizing::new(String::new());
+    let mut push_decision = |label: &str, url: &Option<String>, token: &Option<SecretString>| {
+        if let (Some(url), Some(token)) = (url, token) {
+            for part in [
+                "http, ",
+                label,
+                ", ",
+                &action_url(url),
+                ", method=POST, headers.Authorization=Bearer ",
+                token.expose_secret(),
+                ", clear=true; ",
+            ] {
+                actions.push_str(part);
+            }
+        }
+    };
+    if !alert.vault_locked {
+        push_decision(
+            "Approve Once",
+            &tokens.approve_once_url,
+            &tokens.approve_once_token,
+        );
+    }
+    push_decision("Deny", &tokens.deny_url, &tokens.deny_token);
+    actions.push_str(if alert.vault_locked {
+        "view, Unlock & Approve, "
+    } else {
+        "view, Inspect, "
+    });
+    actions.push_str(&action_url(&alert.review_url));
+    let mut value = reqwest::header::HeaderValue::from_str(&actions)
+        .map_err(|_| MastError::Internal("invalid ntfy actions header".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// Percent-encodes everything that could end the URL field of an ntfy action, or the header.
+fn action_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for byte in url.bytes() {
+        if byte.is_ascii_graphic() && !matches!(byte, b',' | b';' | b'"' | b'\'') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn is_header_safe(value: &str) -> bool {
     value.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
@@ -525,6 +613,8 @@ pub async fn test_channel(
         vault_locked: false,
         review_url: format!("{}/approvals", public_base_url.trim_end_matches('/')),
         expires_at: 0,
+        // Nothing to decide, so a test ping never carries action tokens.
+        quick_actions: None,
     };
     match dispatcher.send(channel_config, &alert).await {
         Ok(result) => result,

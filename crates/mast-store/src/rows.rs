@@ -371,6 +371,20 @@ pub(crate) fn inbound_oauth_code(row: &SqliteRow) -> MastResult<InboundOAuthCode
     })
 }
 
+pub(crate) fn approval_action_token(row: &SqliteRow) -> MastResult<ApprovalActionToken> {
+    Ok(ApprovalActionToken {
+        id: id(row, "id")?,
+        token_hash: get(row, "token_hash")?,
+        approval_request_id: id(row, "approval_request_id")?,
+        user_id: id(row, "user_id")?,
+        action: parse_enum(row, "action", QuickDecisionAction::parse)?,
+        call_hash: get(row, "call_hash")?,
+        expires_at: get(row, "expires_at")?,
+        used_at: get(row, "used_at")?,
+        created_at: get(row, "created_at")?,
+    })
+}
+
 pub(crate) fn oidc_identity(row: &SqliteRow) -> MastResult<OidcIdentity> {
     Ok(OidcIdentity {
         id: id(row, "id")?,

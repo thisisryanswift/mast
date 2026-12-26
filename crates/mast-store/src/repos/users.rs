@@ -1,11 +1,28 @@
 use async_trait::async_trait;
 use mast_core::*;
+use sqlx::SqliteConnection;
 
+use super::audit::append_event;
+use super::shared_vaults::upsert_pq_key;
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::UserRepo;
+use crate::traits::{PasswordChange, UserRepo};
+
+async fn delete_other_sessions(
+    conn: &mut SqliteConnection,
+    user_id: &UserId,
+    keep: &SessionId,
+) -> MastResult<u64> {
+    affected(
+        sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND id <> ?")
+            .bind(user_id.as_str())
+            .bind(keep.as_str())
+            .execute(conn)
+            .await,
+    )
+}
 
 #[async_trait]
 impl UserRepo for SqliteStore {
@@ -272,6 +289,62 @@ impl UserRepo for SqliteStore {
                 .await,
         )
         .map(|n| n > 0)
+    }
+
+    async fn delete_other_sessions_for_user(
+        &self,
+        user_id: &UserId,
+        keep: &SessionId,
+    ) -> MastResult<u64> {
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        delete_other_sessions(&mut conn, user_id, keep).await
+    }
+
+    async fn update_user_password_and_pq_key(&self, change: PasswordChange) -> MastResult<()> {
+        let PasswordChange {
+            user,
+            new_password_hash,
+            previous_pq_key,
+            new_pq_key,
+            keep_session,
+            audit_event,
+            now_ms,
+        } = change;
+        if new_pq_key.user_id != user.id {
+            return Err(MastError::Validation(
+                "PQ key does not belong to the user".to_string(),
+            ));
+        }
+        // Every early return below drops, and so rolls back, the transaction.
+        let mut tx = self.begin_immediate().await?;
+        let updated = affected(
+            sqlx::query(
+                "UPDATE users SET password_hash = ?, updated_at = ? \
+                 WHERE id = ? AND password_hash IS ? AND disabled_at IS NULL",
+            )
+            .bind(&new_password_hash)
+            .bind(now_ms)
+            .bind(user.id.as_str())
+            .bind(&user.password_hash)
+            .execute(&mut *tx)
+            .await,
+        )?;
+        // Each seal uses a fresh nonce, so the ciphertext identifies the exact revision.
+        let current_pq_key: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT encrypted_secret_key FROM user_pq_keys WHERE user_id = ?")
+                .bind(user.id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        if updated == 0 || current_pq_key != previous_pq_key.map(|k| k.encrypted_secret_key) {
+            return Err(MastError::Conflict(
+                "Password was changed concurrently; try again".to_string(),
+            ));
+        }
+        upsert_pq_key(&mut tx, &new_pq_key).await?;
+        delete_other_sessions(&mut tx, &user.id, &keep_session).await?;
+        append_event(&mut tx, audit_event).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn delete_expired_sessions(&self, now_ms: i64) -> MastResult<u64> {

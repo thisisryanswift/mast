@@ -1947,3 +1947,325 @@ async fn both_unlock_paths_wait_for_the_same_kdf_limit() {
     }
     assert!(h.state.keyring.is_unlocked(&target.0));
 }
+
+// ---------------------------------------------------------------------------
+// ntfy quick actions and account password changes
+// ---------------------------------------------------------------------------
+
+type ActionHeaders = Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+/// An ntfy stand-in recording the `Actions` header of every published alert.
+async fn ntfy_actions_receiver() -> (String, ActionHeaders) {
+    let seen = ActionHeaders::default();
+    let recorded = seen.clone();
+    let app = axum::Router::new().route(
+        "/{topic}",
+        axum::routing::post(move |headers: http::HeaderMap| async move {
+            let actions = headers
+                .get("Actions")
+                .map(|v| v.to_str().unwrap().to_owned());
+            recorded.lock().unwrap().push(actions);
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, seen)
+}
+
+/// The `n`th alert's `Actions` header, waiting for it to arrive.
+async fn nth_actions(seen: &ActionHeaders, n: usize) -> Option<String> {
+    for _ in 0..200 {
+        if let Some(actions) = seen.lock().unwrap().get(n) {
+            return actions.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("alert {n} never arrived");
+}
+
+/// The Bearer token of the `http` action labeled `label`, if offered.
+fn button_token(actions: &str, label: &str) -> Option<String> {
+    let action = actions
+        .split("; ")
+        .find(|a| a.starts_with(&format!("http, {label}, ")))?;
+    let (_, rest) = action.split_once("headers.Authorization=Bearer ")?;
+    Some(rest.split(',').next().unwrap().to_owned())
+}
+
+const QUICK_DECIDE: &str = "/api/v1/approvals/quick-decide";
+
+#[tokio::test]
+async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let personal = h.setup_alice().await;
+    let secure = h
+        .post(
+            "/api/v1/vaults",
+            json!({"slug": "secure", "display_name": "Secure", "lock_policy": "ram_locked"}),
+        )
+        .await;
+    let secure = secure.body["vault"]["id"].as_str().unwrap().to_owned();
+    let dns_id = h.connect_dns(&demo, &personal, "dns").await;
+    let locked_id = h.connect_dns(&demo, &secure, "dns-prod").await;
+    let (agent_id, token) = h.agent_with_token("laptop").await;
+    for service in [&dns_id, &locked_id] {
+        h.grant(
+            &agent_id,
+            service,
+            json!([{"capability": "create_dns_record", "effect": "ask"}]),
+        )
+        .await;
+    }
+
+    // Opt-in is visible on the channel, and off by default.
+    let (ntfy, seen) = ntfy_actions_receiver().await;
+    let mut channels = Vec::new();
+    for config in [
+        json!({"server_url": ntfy, "topic": "plain"}),
+        json!({"server_url": ntfy, "topic": "quick", "allow_quick_actions": true}),
+    ] {
+        let created = h
+            .post(
+                "/api/v1/notifications/channels",
+                json!({"kind": "ntfy", "display_name": "Phone", "config": config}),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+        channels.push(created.body["channel"].clone());
+    }
+    assert_eq!(channels[0]["allow_quick_actions"], false);
+    assert_eq!(channels[1]["allow_quick_actions"], true);
+    let plain = channels[0]["id"].as_str().unwrap();
+    h.delete(&format!("/api/v1/notifications/channels/{plain}"))
+        .await;
+
+    // A test ping has nothing to decide.
+    let quick = channels[1]["id"].as_str().unwrap();
+    h.post(
+        &format!("/api/v1/notifications/channels/{quick}/test"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(nth_actions(&seen, 0).await, None);
+
+    // Tapping Approve Once completes the held call in the same turn, with no cookie or
+    // CSRF header.
+    let path = "/mcp/personal/dns";
+    let session = h.mcp_session(path, &token).await;
+    let call = h.spawn_call(
+        path,
+        &token,
+        &session,
+        "create_dns_record",
+        dns_record("one.example.com"),
+    );
+    let actions = nth_actions(&seen, 1).await.unwrap();
+    let approve = button_token(&actions, "Approve Once").unwrap();
+    let deny = button_token(&actions, "Deny").unwrap();
+    for bad in [&token, "mast_act_short", &format!("{approve}x")] {
+        let refused = h.agent(Method::POST, QUICK_DECIDE, bad, None).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+    let missing = h
+        .client
+        .post(format!("{}{QUICK_DECIDE}", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    let decided = h.agent(Method::POST, QUICK_DECIDE, &approve, None).await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    assert!(decided.body["lease_id"].is_string());
+    assert_eq!(decided.body["approval"]["decision_scope"], "once");
+    let result = call.await.unwrap();
+    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    for spent in [&approve, &deny] {
+        let replay = h.agent(Method::POST, QUICK_DECIDE, spent, None).await;
+        assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+    }
+
+    // A decision in the UI also kills the buttons.
+    let call = h.spawn_call(
+        path,
+        &token,
+        &session,
+        "create_dns_record",
+        dns_record("two.example.com"),
+    );
+    let actions = nth_actions(&seen, 2).await.unwrap();
+    let approval = wait_for_pending(&mut h, "dns").await;
+    let decide_path = format!(
+        "/api/v1/approvals/{}/decide",
+        approval["id"].as_str().unwrap()
+    );
+    let denied = h.post(&decide_path, json!({"decision": "deny"})).await;
+    assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
+    assert_eq!(call.await.unwrap().body["result"]["isError"], true);
+    let late = button_token(&actions, "Approve Once").unwrap();
+    let late = h.agent(Method::POST, QUICK_DECIDE, &late, None).await;
+    assert_eq!(late.status, StatusCode::UNAUTHORIZED);
+
+    // The Vault locks after the alert went out: approving needs the password, denying
+    // still works.
+    let path = "/mcp/secure/dns-prod";
+    let session = h.mcp_session(path, &token).await;
+    let call = h.spawn_call(
+        path,
+        &token,
+        &session,
+        "create_dns_record",
+        dns_record("three.example.com"),
+    );
+    let actions = nth_actions(&seen, 3).await.unwrap();
+    h.post(&format!("/api/v1/vaults/{secure}/lock"), json!({}))
+        .await;
+    let approve = button_token(&actions, "Approve Once").unwrap();
+    let refused = h.agent(Method::POST, QUICK_DECIDE, &approve, None).await;
+    assert_eq!(refused.status, StatusCode::LOCKED, "{:?}", refused.body);
+    let deny = button_token(&actions, "Deny").unwrap();
+    let decided = h.agent(Method::POST, QUICK_DECIDE, &deny, None).await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    assert_eq!(decided.body["approval"]["status"], "denied");
+    assert!(decided.body.get("lease_id").is_none());
+    assert_eq!(call.await.unwrap().body["result"]["isError"], true);
+
+    // Already locked: an Approve Once token is never minted.
+    let call = h.spawn_call(
+        path,
+        &token,
+        &session,
+        "create_dns_record",
+        dns_record("four.example.com"),
+    );
+    let actions = nth_actions(&seen, 4).await.unwrap();
+    assert_eq!(button_token(&actions, "Approve Once"), None);
+    assert!(actions.contains("view, Unlock & Approve, "), "{actions}");
+    let deny = button_token(&actions, "Deny").unwrap();
+    let decided = h.agent(Method::POST, QUICK_DECIDE, &deny, None).await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    call.await.unwrap();
+
+    let audit = h.get("/api/v1/audit?limit=500").await;
+    let events = audit.body["events"].as_array().unwrap();
+    let via = |kind: &str, via: &str| {
+        events
+            .iter()
+            .filter(|e| e["event_type"] == kind && e["sanitized_meta"]["via"] == via)
+            .count()
+    };
+    assert_eq!(via("approval.decided", "quick_action"), 3);
+    assert_eq!(via("approval.decided", "session"), 1);
+    assert!(via("approval.quick_decide_denied", "quick_action") >= 1);
+    assert!(!audit.body.to_string().contains("mast_act_"));
+    assert_audit_valid(&mut h).await;
+}
+
+#[tokio::test]
+async fn password_change_keeps_pq_wrapped_vaults_and_revokes_other_sessions() {
+    use mast_store::UserPqKeyRepo;
+    const NEW_PASSWORD: &str = "an entirely new passphrase";
+    const CHANGE: &str = "/api/v1/auth/change-password";
+    let login = |password: &str| json!({"username": "alice", "password": password});
+
+    let mut h = Harness::start().await;
+    h.setup_alice().await;
+    let mine = h.cookie.clone();
+    let user_id = h.get("/api/v1/auth/me").await.body["user"]["id"]
+        .as_str()
+        .map(UserId::from)
+        .unwrap();
+    let vault = h
+        .post(
+            "/api/v1/vaults",
+            json!({"slug": "eng", "display_name": "Eng", "lock_policy": "ram_locked"}),
+        )
+        .await;
+    let vault = vault.body["vault"]["id"].as_str().unwrap().to_owned();
+    let public_key = async |h: &Harness| {
+        let key = h.state.store.get_user_pq_key(&user_id).await.unwrap();
+        key.unwrap().public_key
+    };
+    let key_before = public_key(&h).await;
+    h.cookie = None;
+    let second = h.post("/api/v1/auth/login", login(PASSWORD)).await;
+    assert_eq!(second.status, StatusCode::OK);
+    let max_age = second.headers[SET_COOKIE].to_str().unwrap();
+    assert!(max_age.contains("Max-Age=604800"), "{max_age}");
+    let other = std::mem::replace(&mut h.cookie, mine.clone());
+
+    let body = json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD});
+    for (bad, expected) in [
+        (
+            json!({"current_password": PASSWORD, "new_password": "elevenchars"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"current_password": "", "new_password": NEW_PASSWORD}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"current_password": "wrong", "new_password": NEW_PASSWORD}),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(h.post(CHANGE, bad).await.status, expected);
+    }
+    let no_csrf = h
+        .send(Method::POST, CHANGE, Some(body.clone()), false)
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    h.cookie = None;
+    let anonymous = h.post(CHANGE, body.clone()).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    // A session whose step-up has aged out may not change the password.
+    h.cookie = mine.clone();
+    set_step_up(&h, now_ms() - 3_600_000).await;
+    let stale = h.post(CHANGE, body.clone()).await;
+    assert_eq!(stale.body["error"]["code"], "step_up_required");
+    set_step_up(&h, now_ms()).await;
+
+    let changed = h.post(CHANGE, body).await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    assert_eq!(changed.body, json!({"changed": true}));
+
+    assert_eq!(h.get("/api/v1/auth/me").await.status, StatusCode::OK);
+    h.cookie = other;
+    let revoked = h.get("/api/v1/auth/me").await;
+    assert_eq!(revoked.status, StatusCode::UNAUTHORIZED);
+    h.cookie = None;
+    let old = h.post("/api/v1/auth/login", login(PASSWORD)).await;
+    assert_eq!(old.status, StatusCode::UNAUTHORIZED);
+    let new = h.post("/api/v1/auth/login", login(NEW_PASSWORD)).await;
+    assert_eq!(new.status, StatusCode::OK, "{:?}", new.body);
+
+    // Same keypair, so the Vault wrapped to it opens with the new password only.
+    assert_eq!(public_key(&h).await, key_before);
+    h.post(&format!("/api/v1/vaults/{vault}/lock"), json!({}))
+        .await;
+    let unlock = format!("/api/v1/vaults/{vault}/unlock");
+    let old = h.post(&unlock, json!({"master_password": PASSWORD})).await;
+    assert_eq!(old.status, StatusCode::FORBIDDEN);
+    let new = h
+        .post(&unlock, json!({"master_password": NEW_PASSWORD}))
+        .await;
+    assert_eq!(new.status, StatusCode::OK, "{:?}", new.body);
+    assert_eq!(new.body["vault"]["unlocked"], true);
+
+    let audit = h.get("/api/v1/audit?limit=200").await;
+    find(&audit.body, "events", "event_type", "auth.password_changed");
+    assert!(!audit.body.to_string().contains(NEW_PASSWORD));
+    assert_audit_valid(&mut h).await;
+}
+
+/// Sets when the current session last stepped up.
+async fn set_step_up(h: &Harness, at: i64) {
+    use mast_store::UserRepo;
+    let cookie = h.cookie.as_deref().unwrap();
+    let hash = mast_server::auth::hash_token(cookie.trim_start_matches("mast_session="));
+    let session = h.state.store.get_session_by_hash(&hash, now_ms()).await;
+    let id = session.unwrap().unwrap().id;
+    h.state.store.update_session_step_up(&id, at).await.unwrap();
+}

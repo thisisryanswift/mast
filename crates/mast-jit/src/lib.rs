@@ -5,11 +5,12 @@ pub mod notify;
 
 pub use coordinator::{
     ApprovalBroadcastEvent, ApprovalStreamAction, ApprovalStreamEvent, DEFAULT_HOLD_WINDOW,
-    DEFAULT_REQUEST_TTL, DecideInput, DecideOutput, DecisionAction, JitConfig, JitCoordinator,
-    JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS, ONCE_LEASE_WINDOW_MS, review_path,
+    DEFAULT_REQUEST_TTL, DecideInput, DecideOutput, DecisionAction, DecisionVia, JitConfig,
+    JitCoordinator, JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS, ONCE_LEASE_WINDOW_MS,
+    review_path,
 };
 pub use notify::{
     ApprovalAlert, ChannelConfig, DeliveryResult, HttpNotificationDispatcher,
-    NotificationDispatcher, SIGNATURE_HEADER, decrypt_channel_config, encrypt_channel_config,
-    hmac_sha512, sign_webhook_body, test_channel,
+    NotificationDispatcher, QuickActionTokens, SIGNATURE_HEADER, decrypt_channel_config,
+    encrypt_channel_config, hmac_sha512, sign_webhook_body, test_channel,
 };

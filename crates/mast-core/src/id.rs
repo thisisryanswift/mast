@@ -71,6 +71,7 @@ define_id!(GrantId);
 define_id!(PolicyRuleId);
 define_id!(ApprovalRequestId);
 define_id!(LeaseId);
+define_id!(ApprovalActionTokenId);
 define_id!(NotificationChannelId);
 define_id!(AuditEventId);
 define_id!(UserInviteId);

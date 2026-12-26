@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use mast_core::*;
+use sqlx::SqliteConnection;
 
 use super::{exec_done, map_all, map_opt};
 use crate::error::map_sqlx;
@@ -139,30 +140,35 @@ impl VaultMemberRepo for SqliteStore {
     }
 }
 
+pub(super) async fn upsert_pq_key(conn: &mut SqliteConnection, k: &UserPqKey) -> MastResult<()> {
+    exec_done(
+        sqlx::query(
+            "INSERT INTO user_pq_keys (user_id, key_version, suite_id, public_key, \
+             kdf_params_json, encrypted_secret_key, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (user_id) DO UPDATE SET \
+             key_version = excluded.key_version, suite_id = excluded.suite_id, \
+             public_key = excluded.public_key, kdf_params_json = excluded.kdf_params_json, \
+             encrypted_secret_key = excluded.encrypted_secret_key, updated_at = excluded.updated_at",
+        )
+        .bind(k.user_id.as_str())
+        .bind(k.key_version)
+        .bind(k.suite_id.as_str())
+        .bind(&k.public_key)
+        .bind(&k.kdf_params_json)
+        .bind(&k.encrypted_secret_key)
+        .bind(k.created_at)
+        .bind(k.updated_at)
+        .execute(conn)
+        .await,
+    )
+}
+
 #[async_trait]
 impl UserPqKeyRepo for SqliteStore {
     async fn upsert_user_pq_key(&self, k: &UserPqKey) -> MastResult<()> {
-        exec_done(
-            sqlx::query(
-                "INSERT INTO user_pq_keys (user_id, key_version, suite_id, public_key, \
-                 kdf_params_json, encrypted_secret_key, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (user_id) DO UPDATE SET \
-                 key_version = excluded.key_version, suite_id = excluded.suite_id, \
-                 public_key = excluded.public_key, kdf_params_json = excluded.kdf_params_json, \
-                 encrypted_secret_key = excluded.encrypted_secret_key, updated_at = excluded.updated_at",
-            )
-            .bind(k.user_id.as_str())
-            .bind(k.key_version)
-            .bind(k.suite_id.as_str())
-            .bind(&k.public_key)
-            .bind(&k.kdf_params_json)
-            .bind(&k.encrypted_secret_key)
-            .bind(k.created_at)
-            .bind(k.updated_at)
-            .execute(self.pool())
-            .await,
-        )
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        upsert_pq_key(&mut conn, k).await
     }
 
     async fn get_user_pq_key(&self, user_id: &UserId) -> MastResult<Option<UserPqKey>> {

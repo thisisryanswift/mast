@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use mast_broker::{MitmCa, MitmProxyServer};
-use mast_server::state::OidcProviderConfig;
+use mast_server::state::{DEFAULT_SESSION_TTL_HOURS, OidcProviderConfig};
 use mast_server::{AppState, ServerConfig};
 use mast_store::SqliteStore;
 
@@ -72,6 +72,15 @@ enum Command {
         /// Seconds an `ask` tool call is held open waiting for an inline approval.
         #[arg(long, default_value_t = 60, env = "MAST_JIT_HOLD_SECS")]
         jit_hold_secs: u64,
+        /// Hours a browser session stays signed in (1 hour to 30 days). Step-up windows
+        /// are separate and stay short.
+        #[arg(
+            long,
+            default_value_t = DEFAULT_SESSION_TTL_HOURS,
+            value_parser = clap::value_parser!(i64).range(1..=720),
+            env = "MAST_SESSION_TTL_HOURS"
+        )]
+        session_ttl_hours: i64,
         /// Optional explicit HTTPS CONNECT (MITM) proxy listener for `http_upstream`
         /// Services. Its Root CA (see `--ca-dir`) is served at `GET /api/v1/ca/cert`.
         #[arg(long, env = "MAST_PROXY_BIND")]
@@ -476,6 +485,7 @@ struct ServeArgs {
     storage: StorageArgs,
     public_url: Option<String>,
     jit_hold_secs: u64,
+    session_ttl_hours: i64,
     proxy_bind: Option<SocketAddr>,
     ca_dir: Option<PathBuf>,
     oidc_config: Option<PathBuf>,
@@ -519,6 +529,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         storage,
         public_url,
         jit_hold_secs,
+        session_ttl_hours,
         proxy_bind,
         ca_dir,
         oidc_config,
@@ -536,6 +547,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     };
     let mut config = ServerConfig::new(public_url.unwrap_or(default_public));
     config.jit_hold = Duration::from_secs(jit_hold_secs);
+    config.session_ttl_ms = session_ttl_hours * 3_600_000;
     if let Some(path) = &oidc_config {
         config.oidc_providers = load_oidc_config(path)?;
     }
@@ -676,6 +688,7 @@ async fn main() -> ExitCode {
             storage,
             public_url,
             jit_hold_secs,
+            session_ttl_hours,
             proxy_bind,
             ca_dir,
             oidc_config,
@@ -685,6 +698,7 @@ async fn main() -> ExitCode {
                 storage,
                 public_url,
                 jit_hold_secs,
+                session_ttl_hours,
                 proxy_bind,
                 ca_dir,
                 oidc_config,

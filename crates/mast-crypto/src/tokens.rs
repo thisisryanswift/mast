@@ -6,6 +6,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const LABEL: &str = "mast_ag_";
+const ACTION_LABEL: &str = "mast_act_";
 const PREFIX_LEN: usize = 12;
 const TOKEN_BYTES: usize = 32;
 const ENCODED_LEN: usize = 43;
@@ -52,6 +53,20 @@ pub fn generate_session_token() -> (SecretString, Vec<u8>) {
     (SecretString::new(token), hash)
 }
 
+/// A single-use quick-action token (`mast_act_<base64url>`) and its SHA-512 digest.
+pub fn generate_action_token() -> (SecretString, Vec<u8>) {
+    let mut token = String::with_capacity(ACTION_LABEL.len() + ENCODED_LEN);
+    token.push_str(ACTION_LABEL);
+    append_token_secret(&mut token);
+    let hash = Sha512::digest(&token).to_vec();
+    (SecretString::new(token), hash)
+}
+
+/// The digest to look up for a well-formed `mast_act_...` token, else `None`.
+pub fn hash_action_token(token: &str) -> Option<Vec<u8>> {
+    is_token_secret(token.strip_prefix(ACTION_LABEL)?).then(|| Sha512::digest(token).to_vec())
+}
+
 fn append_token_secret(token: &mut String) {
     let mut secret = Zeroizing::new([0; TOKEN_BYTES]);
     OsRng.fill_bytes(&mut *secret);
@@ -60,12 +75,14 @@ fn append_token_secret(token: &mut String) {
 
 fn agent_token_prefix(token: &str) -> Option<&str> {
     let (prefix, secret) = token.strip_prefix(LABEL)?.split_once('_')?;
-    if prefix.len() != PREFIX_LEN
-        || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        || secret.len() != ENCODED_LEN
-    {
+    if prefix.len() != PREFIX_LEN || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
         return None;
     }
+    is_token_secret(secret).then_some(prefix)
+}
+
+fn is_token_secret(secret: &str) -> bool {
     let mut decoded = Zeroizing::new([0; TOKEN_BYTES]);
-    (URL_SAFE_NO_PAD.decode_slice(secret, &mut *decoded).ok()? == TOKEN_BYTES).then_some(prefix)
+    secret.len() == ENCODED_LEN
+        && URL_SAFE_NO_PAD.decode_slice(secret, &mut *decoded) == Ok(TOKEN_BYTES)
 }

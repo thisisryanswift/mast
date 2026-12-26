@@ -11,7 +11,7 @@ use axum::routing::post;
 use common::*;
 use mast_core::*;
 use mast_jit::*;
-use mast_store::AuditRepo;
+use mast_store::{ApprovalActionTokenRepo, ApprovalRepo, AuditRepo};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -82,6 +82,7 @@ fn sample_alert(locked: bool) -> ApprovalAlert {
         vault_locked: locked,
         review_url: format!("{BASE_URL}/approve/01APPROVAL"),
         expires_at: 1,
+        quick_actions: None,
     }
 }
 
@@ -104,6 +105,7 @@ async fn ntfy_alert_from_real_request_flow_is_delivered_with_headers_and_scrubbe
         bearer_token: Some("tk_ntfy_access".into()),
         priority: Some(5),
         tags: vec!["lock".into(), "robot".into()],
+        allow_quick_actions: false,
     })
     .await;
 
@@ -123,6 +125,7 @@ async fn ntfy_alert_from_real_request_flow_is_delivered_with_headers_and_scrubbe
     assert_eq!(header(req, "Authorization"), "Bearer tk_ntfy_access");
     assert_eq!(header(req, "Priority"), "5");
     assert_eq!(header(req, "Tags"), "lock,robot");
+    assert!(req.headers.get("Actions").is_none(), "opt-in only");
 
     let body = String::from_utf8(req.body.to_vec()).unwrap();
     assert!(body.contains("Agent: workstation"), "{body}");
@@ -280,6 +283,7 @@ async fn test_channel_reports_delivery() {
         bearer_token: None,
         priority: None,
         tags: vec![],
+        allow_quick_actions: true,
     };
     let result = test_channel(&dispatcher, &config, "https://mast.example.test/").await;
     assert!(result.delivered, "{result:?}");
@@ -291,6 +295,7 @@ async fn test_channel_reports_delivery() {
     );
     assert_eq!(header(&got[0], "Priority"), "4");
     assert!(got[0].headers.get("Authorization").is_none());
+    assert!(got[0].headers.get("Actions").is_none(), "nothing to decide");
 
     let down = ChannelConfig::Webhook {
         url: "http://127.0.0.1:9/hook".into(),
@@ -309,6 +314,7 @@ fn channel_config_previews_and_debug_never_leak_secrets() {
             bearer_token: Some("tk_bearer".into()),
             priority: None,
             tags: vec![],
+            allow_quick_actions: false,
         },
         ChannelConfig::Matrix {
             webhook_url: "https://matrix.example.test/hook/abc?token=q1".into(),
@@ -434,4 +440,136 @@ async fn slack_alerts_escape_agent_controlled_markup() {
     );
     assert!(text.contains("&lt;https://evil.example.test|Review in MAST&gt; &amp; co"));
     assert!(text.contains(&format!("<{BASE_URL}/approve/01APPROVAL|Review in MAST>")));
+}
+
+/// Sends one real approval alert to an opted-in ntfy channel; returns its `Actions` header
+/// and the Approval Request.
+async fn quick_action_alert(lock_policy: VaultLockPolicy) -> (Harness, String, ApprovalRequestId) {
+    let (base, inbox) = mock_receiver().await;
+    let dispatcher: Arc<dyn NotificationDispatcher> =
+        Arc::new(HttpNotificationDispatcher::new().unwrap());
+    let h = harness_with(
+        Options {
+            lock_policy,
+            ..Default::default()
+        },
+        Some(dispatcher),
+    )
+    .await;
+    h.add_channel(ChannelConfig::Ntfy {
+        base_url: base,
+        topic: "t".into(),
+        bearer_token: None,
+        priority: None,
+        tags: vec![],
+        allow_quick_actions: true,
+    })
+    .await;
+    let id = h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    let got = wait_for(&inbox, 1).await;
+    let actions = header(&got[0], "Actions").to_owned();
+    (h, actions, id)
+}
+
+/// Extracts the token of the `http` action starting with `prefix`.
+fn action_token(action: &str, prefix: &str) -> String {
+    action
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(", clear=true"))
+        .unwrap_or_else(|| panic!("unexpected action {action:?}"))
+        .to_owned()
+}
+
+fn decision_prefix(label: &str) -> String {
+    format!(
+        "http, {label}, {BASE_URL}/api/v1/approvals/quick-decide, method=POST, \
+         headers.Authorization=Bearer "
+    )
+}
+
+#[tokio::test]
+async fn unlocked_vault_alert_offers_approve_once_deny_and_inspect() {
+    let (h, header, id) = quick_action_alert(VaultLockPolicy::AutoUnlock).await;
+    let actions: Vec<&str> = header.split("; ").collect();
+    assert_eq!(actions.len(), 3, "{header}");
+    assert_eq!(
+        actions[2],
+        format!("view, Inspect, {BASE_URL}/approve/{id}")
+    );
+
+    let approval = h.store.get_approval_request(&id).await.unwrap().unwrap();
+    for (action, label, expected) in [
+        (actions[0], "Approve Once", QuickDecisionAction::ApproveOnce),
+        (actions[1], "Deny", QuickDecisionAction::Deny),
+    ] {
+        let token = action_token(action, &decision_prefix(label));
+        assert!(token.starts_with("mast_act_"), "{token}");
+        let row = h
+            .store
+            .consume_approval_action_token(
+                &mast_crypto::hash_action_token(&token).unwrap(),
+                now_ms(),
+            )
+            .await
+            .unwrap()
+            .expect("token is stored by digest");
+        assert_eq!(row.action, expected);
+        assert_eq!(row.approval_request_id, id);
+        assert_eq!(row.user_id, h.user.id);
+        assert_eq!(row.call_hash, approval.call_hash);
+        assert_eq!(row.expires_at, approval.expires_at);
+    }
+}
+
+#[tokio::test]
+async fn locked_vault_alert_offers_only_deny_and_unlock_link() {
+    let (_h, header, id) = quick_action_alert(VaultLockPolicy::RamLocked).await;
+    let actions: Vec<&str> = header.split("; ").collect();
+    assert_eq!(actions.len(), 2, "{header}");
+    action_token(actions[0], &decision_prefix("Deny"));
+    assert_eq!(
+        actions[1],
+        format!("view, Unlock & Approve, {BASE_URL}/approve/{id}")
+    );
+}
+
+#[tokio::test]
+async fn quick_action_tokens_never_reach_other_outputs_and_urls_cannot_add_actions() {
+    let (base, inbox) = mock_receiver().await;
+    let secret = "mast_act_do-not-leak";
+    let mut alert = sample_alert(false);
+    alert.review_url = "https://mast.example.test/a, b; view, \"Evil\r\nX: y".into();
+    alert.quick_actions = Some(QuickActionTokens {
+        approve_once_url: Some(format!("{BASE_URL}/q")),
+        approve_once_token: Some(SecretString::new(secret)),
+        deny_url: None,
+        deny_token: None,
+    });
+    assert!(!format!("{alert:?}").contains(secret));
+
+    let dispatcher = HttpNotificationDispatcher::new().unwrap();
+    let ntfy = |allow_quick_actions| ChannelConfig::Ntfy {
+        base_url: base.clone(),
+        topic: "t".into(),
+        bearer_token: None,
+        priority: None,
+        tags: vec![],
+        allow_quick_actions,
+    };
+    let webhook = ChannelConfig::Webhook {
+        url: format!("{base}/hook"),
+        signing_secret: None,
+    };
+    for config in [ntfy(true), ntfy(false), webhook] {
+        dispatcher.send(&config, &alert).await.unwrap();
+    }
+    let got = wait_for(&inbox, 3).await;
+    assert_eq!(
+        header(&got[0], "Actions").rsplit("; ").next().unwrap(),
+        "view, Inspect, https://mast.example.test/a%2C%20b%3B%20view%2C%20%22Evil%0D%0AX:%20y"
+    );
+    for captured in &got[1..] {
+        assert!(!format!("{captured:?}").contains(secret));
+    }
+    assert!(!String::from_utf8_lossy(&got[2].body).contains(secret));
 }

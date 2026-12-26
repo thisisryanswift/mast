@@ -30,6 +30,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/login", post(auth_routes::login))
         .route("/auth/logout", post(auth_routes::logout))
         .route("/auth/me", get(auth_routes::me))
+        .route("/auth/change-password", post(auth_routes::change_password))
         .route(
             "/auth/step-up/password",
             post(auth_routes::step_up_password),
@@ -136,13 +137,15 @@ pub fn build_router(state: AppState) -> Router {
             auth::csrf_guard,
         ));
 
-    // Agent-plane endpoints under /api/v1 authenticate with Bearer tokens (never
+    // Agent-plane and quick-action endpoints under /api/v1 authenticate with Bearer tokens (never
     // cookies), so they sit outside the browser CSRF middleware. `ssh/ca-pubkey` is a
     // read-only GET that also accepts the owning human session.
     let agent_api = Router::new()
         .route("/services/{id}/ssh/ca-pubkey", get(ssh::ca_pubkey))
         .route("/services/{id}/ssh/sign", post(ssh::sign))
         .route("/services/{id}/secret/checkout", post(ssh::checkout))
+        // Authenticated by a single-use `mast_act_...` token from a notification button.
+        .route("/approvals/quick-decide", post(approvals::quick_decide))
         .layer(axum::middleware::map_response(|r| async {
             mcp::with_bearer_challenge(r)
         }));

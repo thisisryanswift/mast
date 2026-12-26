@@ -5,8 +5,8 @@
 use mast_core::*;
 use mast_crypto::{
     Argon2KdfParams, Key256, UserPqKeypair, VaultKeyRing, hash_password, seal_user_pq_secret,
-    unwrap_vault_key_with_host_key, wrap_vault_key_for_user_pq, wrap_vault_key_with_host_key,
-    wrap_vault_key_with_password,
+    unseal_user_pq_secret, unwrap_vault_key_with_host_key, wrap_vault_key_for_user_pq,
+    wrap_vault_key_with_host_key, wrap_vault_key_with_password,
 };
 use mast_store::Store;
 use serde_json::{Value, json};
@@ -236,6 +236,41 @@ pub fn new_user_pq_key(
         encrypted_secret_key: sealed,
         created_at: now_ms,
         updated_at: now_ms,
+    })
+}
+
+/// Re-seals the same hybrid PQ keypair under a new account password, so every
+/// `user_pq_wrapped` Vault Key wrapper stays valid. CPU-heavy: run off the async runtime.
+pub fn reseal_user_pq_key(
+    key: &UserPqKey,
+    current_password: &SecretString,
+    new_password: &SecretString,
+    now_ms: i64,
+) -> MastResult<UserPqKey> {
+    let version =
+        u32::try_from(key.key_version).map_err(|_| MastError::Crypto("invalid version".into()))?;
+    let current_params: Argon2KdfParams = serde_json::from_str(&key.kdf_params_json)
+        .map_err(|_| MastError::Crypto("invalid kdf params".into()))?;
+    let secret = unseal_user_pq_secret(
+        &key.user_id,
+        version,
+        &key.encrypted_secret_key,
+        current_password,
+        &current_params,
+    )?;
+    let params = Argon2KdfParams::generate();
+    Ok(UserPqKey {
+        kdf_params_json: serde_json::to_string(&params)
+            .map_err(|_| MastError::Internal("kdf params".into()))?,
+        encrypted_secret_key: seal_user_pq_secret(
+            &key.user_id,
+            version,
+            &secret,
+            new_password,
+            &params,
+        )?,
+        updated_at: now_ms,
+        ..key.clone()
     })
 }
 

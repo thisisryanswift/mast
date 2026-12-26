@@ -13,6 +13,22 @@
 use async_trait::async_trait;
 use mast_core::*;
 
+/// Input for [`UserRepo::update_user_password_and_pq_key`].
+#[derive(Debug)]
+pub struct PasswordChange {
+    /// The User as read when the current password was verified.
+    pub user: User,
+    pub new_password_hash: String,
+    /// The PQ key row `new_pq_key` was derived from; `None` if the User had none.
+    pub previous_pq_key: Option<UserPqKey>,
+    /// Sealed under the new password. Belongs to `user`.
+    pub new_pq_key: UserPqKey,
+    /// The caller's own session; every other session of the User is deleted.
+    pub keep_session: SessionId,
+    pub audit_event: NewAuditEvent,
+    pub now_ms: i64,
+}
+
 #[async_trait]
 pub trait UserRepo: Send + Sync {
     async fn count_users(&self) -> MastResult<i64>;
@@ -54,6 +70,18 @@ pub trait UserRepo: Send + Sync {
     ) -> MastResult<Option<UserSession>>;
     async fn update_session_step_up(&self, id: &SessionId, step_up_at: i64) -> MastResult<()>;
     async fn delete_session_by_hash(&self, token_hash: &[u8]) -> MastResult<bool>;
+    /// Deletes every session of `user_id` except `keep`; returns how many were removed.
+    async fn delete_other_sessions_for_user(
+        &self,
+        user_id: &UserId,
+        keep: &SessionId,
+    ) -> MastResult<u64>;
+    /// Replaces the password hash and the PQ key sealed under it, deletes the User's other
+    /// sessions, and audits the change in one `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Fails with `Conflict`, changing nothing, if the password hash or PQ key is no longer
+    /// the one the caller read.
+    async fn update_user_password_and_pq_key(&self, change: PasswordChange) -> MastResult<()>;
     /// Removes sessions with `expires_at <= now_ms`; returns how many were removed.
     async fn delete_expired_sessions(&self, now_ms: i64) -> MastResult<u64>;
 }
@@ -308,8 +336,9 @@ pub trait ApprovalRepo: Send + Sync {
         call_hash: &[u8],
         since_ms: i64,
     ) -> MastResult<Option<ApprovalRequest>>;
-    /// Decides a request and writes its Lease, promoted Policy Rule, and Audit Events in
-    /// one `BEGIN IMMEDIATE` transaction: either all of them are stored or none is.
+    /// Decides a request, writes its Lease, promoted Policy Rule, and Audit Events, and
+    /// invalidates its remaining quick-action tokens in one `BEGIN IMMEDIATE` transaction:
+    /// either all of it is stored or none is.
     ///
     /// Returns the updated row, or `Ok(None)` if the request is no longer `pending`, has
     /// expired, or `decided_by` is not an `owner` / `editor` of its Vault. An approval
@@ -358,6 +387,28 @@ pub trait ApprovalRepo: Send + Sync {
     async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64>;
     /// Revokes all unrevoked leases on any Grant targeting a Service in `vault_id`.
     async fn revoke_leases_for_vault(&self, vault_id: &VaultId, now_ms: i64) -> MastResult<u64>;
+}
+
+/// Single-use tokens behind notification quick actions. Deciding an Approval Request
+/// ([`ApprovalRepo::decide_approval_request`]) invalidates its tokens too.
+#[async_trait]
+pub trait ApprovalActionTokenRepo: Send + Sync {
+    async fn create_approval_action_token(&self, token: &ApprovalActionToken) -> MastResult<()>;
+    /// Atomically marks an unused, unexpired token as used and returns it. `Ok(None)` if it
+    /// is unknown, already used or invalidated, or expired.
+    async fn consume_approval_action_token(
+        &self,
+        token_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<ApprovalActionToken>>;
+    /// Marks every unused token of the Approval Request as used.
+    async fn invalidate_approval_action_tokens(
+        &self,
+        approval_id: &ApprovalRequestId,
+        now_ms: i64,
+    ) -> MastResult<()>;
+    /// Deletes tokens with `expires_at <= now_ms`; returns how many were removed.
+    async fn purge_expired_approval_action_tokens(&self, now_ms: i64) -> MastResult<u64>;
 }
 
 #[async_trait]
@@ -502,6 +553,7 @@ pub trait Store:
     + AgentRepo
     + GrantRepo
     + ApprovalRepo
+    + ApprovalActionTokenRepo
     + NotificationRepo
     + AuditRepo
     + InviteRepo
@@ -522,6 +574,7 @@ impl<T> Store for T where
         + AgentRepo
         + GrantRepo
         + ApprovalRepo
+        + ApprovalActionTokenRepo
         + NotificationRepo
         + AuditRepo
         + InviteRepo

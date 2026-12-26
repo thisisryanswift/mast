@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use mast_core::*;
 use sqlx::SqliteConnection;
 
+use super::action_tokens::invalidate_for_approval;
 use super::audit::append_event;
 use super::grants::insert_policy_rule;
 use super::{affected, map_all, map_opt};
@@ -270,6 +271,7 @@ impl ApprovalRepo for SqliteStore {
                 promote_rule(&mut tx, rule).await?;
             }
         }
+        invalidate_for_approval(&mut tx, &decided.id, now_ms).await?;
         for event in audit_events {
             append_event(&mut tx, event).await?;
         }
