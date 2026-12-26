@@ -94,7 +94,7 @@ function PasskeysPanel({ onClose }: { onClose: () => void }) {
             Register one so step-up approvals don’t require your master password.
           </Alert>
         ) : (
-          <ul aria-label="Registered Passkeys" className="divide-y divide-border rounded-md border border-border">
+          <ul aria-label="Registered Passkeys" className="divide-y divide-border rounded-sm border border-border">
             {passkeys.map((p) => (
               <li key={p.id} aria-label={`Passkey ${p.label}`} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
                 <Fingerprint className="h-4 w-4 text-muted" aria-hidden />
@@ -126,7 +126,7 @@ function PasskeysPanel({ onClose }: { onClose: () => void }) {
         <form onSubmit={register} className="flex flex-col gap-2 border-t border-border pt-4">
           <fieldset className="flex flex-col gap-1.5">
             <legend className="mb-1.5 text-xs font-medium text-muted">Key type</legend>
-            <div role="radiogroup" aria-label="Key type" className="grid grid-cols-3 gap-1 rounded-lg border border-border bg-bg p-1">
+            <div role="radiogroup" aria-label="Key type" className="grid grid-cols-3 gap-1 rounded-sm border border-border bg-bg p-1">
               {AUTHENTICATOR_TYPES.map((t) => (
                 <button
                   key={t.value}
@@ -137,8 +137,8 @@ function PasskeysPanel({ onClose }: { onClose: () => void }) {
                   disabled={!webauthn}
                   onClick={() => setAuthType(t.value)}
                   className={cn(
-                    "rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
-                    authType === t.value ? "bg-surface-2 text-fg shadow-sm" : "text-muted hover:text-fg",
+                    "rounded-sm px-2 py-1.5 text-xs font-medium transition-colors",
+                    authType === t.value ? "bg-accent text-accent-fg" : "text-muted hover:text-fg",
                   )}
                 >
                   {t.label}

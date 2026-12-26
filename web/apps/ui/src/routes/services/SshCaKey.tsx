@@ -17,7 +17,7 @@ export function SshCaKeyPanel({ serviceId, initialKey }: { serviceId: string; in
 
   return (
     <div className="flex flex-col gap-3 text-sm">
-      <div className="flex items-start gap-2 rounded-md border border-border bg-bg p-3">
+      <div className="flex items-start gap-2 rounded-sm border border-border bg-bg p-3">
         <code aria-label="SSH CA public key" className="min-w-0 flex-1 break-all font-mono text-xs">
           {key.data}
         </code>

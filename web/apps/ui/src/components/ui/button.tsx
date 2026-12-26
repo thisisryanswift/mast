@@ -3,13 +3,13 @@ import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/cn";
 
 const variants = {
-  primary: "bg-accent text-accent-fg hover:bg-accent/90 font-semibold",
-  secondary: "bg-surface-2 text-fg border border-border hover:border-border-strong hover:bg-[#1d2127]",
+  primary: "bg-accent text-accent-fg hover:bg-accent/90 font-medium",
+  secondary: "bg-surface-2 text-fg border border-border-strong hover:border-control",
   ghost: "text-muted hover:text-fg hover:bg-surface-2",
-  danger: "bg-rose-600 text-white hover:bg-rose-500 font-semibold",
-  success: "bg-emerald-600 text-white hover:bg-emerald-500 font-semibold",
-  warning: "bg-amber-500 text-black hover:bg-amber-400 font-semibold",
-  outline: "border border-border-strong text-fg hover:bg-surface-2",
+  danger: "bg-deny-fill text-on-deny-fill hover:bg-deny-fill/90 font-medium",
+  success: "bg-allow-fill text-on-allow-fill hover:bg-allow-fill/90 font-medium",
+  warning: "bg-ask-fill text-on-ask-fill hover:bg-ask-fill/90 font-medium",
+  outline: "border border-control text-fg hover:bg-surface-2",
 } as const;
 
 const sizes = {
@@ -36,7 +36,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       className={cn(
-        "inline-flex items-center justify-center whitespace-nowrap rounded-md transition-colors",
+        "inline-flex items-center justify-center whitespace-nowrap rounded-sm transition-colors",
         "disabled:pointer-events-none disabled:opacity-50 select-none",
         variants[variant],
         sizes[size],

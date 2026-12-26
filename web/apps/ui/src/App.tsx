@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { AuthProvider, useAuth } from "@/app/AuthContext";
+import { ThemeProvider } from "@/app/ThemeContext";
 import { StepUpProvider } from "@/app/StepUp";
 import { Alert } from "@/components/ui/alert";
 import { leaveSpa, pendingConsent, rememberConsent } from "@/lib/navigation";
@@ -80,12 +81,14 @@ export function AppRoutes() {
 
 export function App() {
   return (
-    <BrowserRouter>
+    <ThemeProvider>
+      <BrowserRouter>
       <AuthProvider>
         <StepUpBridge>
           <AppRoutes />
         </StepUpBridge>
       </AuthProvider>
     </BrowserRouter>
+    </ThemeProvider>
   );
 }

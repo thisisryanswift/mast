@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { BellRing, Plus, Send, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -78,7 +78,7 @@ export function ChannelsPanel() {
             Add ntfy for instant mobile push to the PWA approval card.
           </EmptyState>
         ) : (
-          <ul className="divide-y divide-border rounded-md border border-border">
+          <ul className="divide-y divide-border rounded-sm border border-border">
             {r.data?.map((c) => {
               const t = tests[c.id];
               return (
@@ -86,12 +86,14 @@ export function ChannelsPanel() {
                   <Badge tone="accent">{c.kind}</Badge>
                   <span className="font-medium">{c.display_name}</span>
                   <code className="truncate font-mono text-xs text-muted">{c.target_preview}</code>
+                  {c.allow_quick_actions && <Badge tone="info">Quick actions</Badge>}
                   {!c.enabled && <Badge>disabled</Badge>}
-                  <span className="ml-auto flex items-center gap-2">
+                  <span className="ml-auto flex min-w-0 items-center gap-2">
                     {t && t !== "pending" && (
-                      <Badge tone={t.delivered ? "allow" : "deny"} title={t.detail}>
-                        {t.delivered ? "delivered" : "failed"}
-                      </Badge>
+                      <span role="status" className="flex min-w-0 flex-wrap items-center gap-2">
+                        <Badge tone={t.delivered ? "allow" : "deny"}>{t.delivered ? "delivered" : "failed"}</Badge>
+                        {!t.delivered && <span className="min-w-0 text-xs text-deny-ink wrap-anywhere">{t.detail}</span>}
+                      </span>
                     )}
                     <Button size="sm" onClick={() => test(c)} loading={t === "pending"}>
                       <Send className="h-3.5 w-3.5" /> Test
@@ -113,15 +115,18 @@ export function ChannelsPanel() {
 
 function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (c: NotificationChannelDto) => void }) {
   const api = useApi();
+  const quickId = useId();
   const [kind, setKind] = useState<ChannelKind>("ntfy");
   const [name, setName] = useState("");
   const [config, setConfig] = useState<Record<string, string>>({});
+  const [quickActions, setQuickActions] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const close = () => {
     setName("");
     setConfig({});
+    setQuickActions(false);
     setError(null);
     onClose();
   };
@@ -131,7 +136,8 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
     setBusy(true);
     setError(null);
     try {
-      const cfg = Object.fromEntries(Object.entries(config).filter(([k, v]) => v.trim() && CHANNEL_FIELDS[kind].some((f) => f.key === k)));
+      const cfg: Record<string, unknown> = Object.fromEntries(Object.entries(config).filter(([k, v]) => v.trim() && CHANNEL_FIELDS[kind].some((f) => f.key === k)));
+      if (kind === "ntfy") cfg.allow_quick_actions = quickActions;
       const r = await api.createChannel({ kind, display_name: name.trim() || kind, config: cfg, enabled: true });
       onCreated(r.channel);
       close();
@@ -172,6 +178,24 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
             )}
           </Field>
         ))}
+        {kind === "ntfy" && (
+          <div className="flex items-start gap-2.5">
+            <input
+              id={quickId}
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 shrink-0"
+              checked={quickActions}
+              onChange={(e) => setQuickActions(e.target.checked)}
+              aria-describedby={`${quickId}-hint`}
+            />
+            <div className="flex flex-col gap-1">
+              <label htmlFor={quickId} className="text-sm">Enable one-tap notification actions (Approve Once / Deny)</label>
+              <p id={`${quickId}-hint`} className="text-xs text-muted">
+                Recommended only for private/self-hosted ntfy servers. Locked RAM-Locked Vaults still require opening MAST.
+              </p>
+            </div>
+          </div>
+        )}
         <div className="flex justify-end">
           <Button type="submit" variant="primary" loading={busy}>Add channel</Button>
         </div>

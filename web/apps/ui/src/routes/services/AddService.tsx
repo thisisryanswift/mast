@@ -252,13 +252,13 @@ export function AddServiceDialog({
                 aria-checked={kind === value}
                 onClick={() => set("service_kind", value)}
                 className={cn(
-                  "flex flex-col items-start gap-1 rounded-lg border p-2.5 text-left text-sm transition-colors",
+                  "flex flex-col items-start gap-1 rounded-sm border p-2.5 text-left text-sm transition-colors",
                   kind === value ? "border-accent bg-accent/10 text-fg" : "border-border text-muted hover:border-border-strong",
                 )}
               >
                 <Icon className="h-4 w-4" aria-hidden />
                 <span className="font-medium">{label}</span>
-                <span className="font-mono text-[10px] opacity-80">{hint}</span>
+                <span className="font-mono text-[11px]">{hint}</span>
               </button>
             ))}
           </div>
@@ -459,7 +459,7 @@ export function AddServiceDialog({
 /** Explicit opt-in for raw secret checkout; OFF by default. */
 export function BreakGlassToggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-border p-3 sm:col-span-2">
+    <div className="flex flex-col gap-2 rounded-sm border border-border p-3 sm:col-span-2">
       <label className="flex items-start gap-2 text-sm">
         <input type="checkbox" className="mt-0.5" checked={checked} onChange={(e) => onChange(e.target.checked)} />
         <span>

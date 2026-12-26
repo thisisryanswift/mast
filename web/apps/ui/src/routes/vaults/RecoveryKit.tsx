@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 import { Field, Textarea } from "@/components/ui/input";
 import { PqBadge } from "@/components/badges";
+import { DitherPlate } from "@/components/DitherPlate";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
 import { errorMessage } from "@/lib/api";
@@ -51,7 +52,7 @@ export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; 
       size="lg"
       title={
         <span className="inline-flex items-center gap-2">
-          <FileKey2 className="h-4 w-4 text-violet-300" /> Export PQ Recovery Kit — {vault?.display_name}
+          <FileKey2 className="h-4 w-4 text-accent" /> Export PQ Recovery Kit — {vault?.display_name}
         </span>
       }
       description="An offline hybrid ML-KEM-768 + X25519 encrypted backup of this Vault's key material."
@@ -64,10 +65,13 @@ export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; 
       {!kit ? (
         <form onSubmit={submit} className="flex flex-col gap-4">
           {error && <Alert tone="danger">{error}</Alert>}
-          <div className="flex flex-wrap gap-1.5">
-            <PqBadge>ML-KEM-768</PqBadge>
+          <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
+            <DitherPlate variant="seal" />
+            <div className="flex flex-wrap gap-1.5">
+              <PqBadge>ML-KEM-768</PqBadge>
             <PqBadge>X25519</PqBadge>
             <PqBadge>XChaCha20-Poly1305</PqBadge>
+            </div>
           </div>
           <Field label="Recipient public key (optional)" hint="Leave blank and MAST will generate a fresh hybrid keypair and show its secret key once.">
             {(id) => <Textarea id={id} value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="age1pq1…" />}
@@ -92,10 +96,10 @@ export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; 
               </Alert>
               <section aria-label="Recovery secret key" className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-medium uppercase tracking-wider text-rose-300">One-time secret key</h4>
+                  <h4 className="text-xs font-medium text-deny-ink">One-time secret key</h4>
                   <CopyButton value={kit.recovery_secret_key} label="Copy secret key" />
                 </div>
-                <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-rose-500/40 bg-rose-500/5 p-3 font-mono text-xs">
+                <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-sm border border-deny/40 bg-deny/5 p-3 font-mono text-xs">
                   {kit.recovery_secret_key}
                 </pre>
               </section>
@@ -103,20 +107,20 @@ export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; 
           )}
           <section aria-label="Armored recovery kit" className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
-              <h4 className="text-xs font-medium uppercase tracking-wider text-muted">Armored kit</h4>
+              <h4 className="text-xs font-medium text-muted">Armored kit</h4>
               <CopyButton value={kit.armored_kit} label="Copy kit" />
             </div>
-            <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md border border-border bg-bg p-3 font-mono text-[11px]">
+            <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-sm border border-border bg-bg p-3 font-mono text-[11px]">
               {kit.armored_kit}
             </pre>
           </section>
           <section className="flex flex-col gap-1">
-            <h4 className="text-xs font-medium uppercase tracking-wider text-muted">Recipient public key</h4>
+            <h4 className="text-xs font-medium text-muted">Recipient public key</h4>
             <code className="break-all font-mono text-[11px] text-muted">{kit.recipient_public_key}</code>
           </section>
           {holdsSecret && (
             <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} className="accent-[var(--color-accent)]" />
+              <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} />
               I have copied the secret key and stored it offline.
             </label>
           )}

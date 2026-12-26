@@ -89,6 +89,23 @@ describe("MastAdminClient", () => {
     expect(JSON.parse(fetch.mock.calls[2]![1]!.body as string)).toEqual({ role: "member" });
   });
 
+  it("changes the User's password at the contract path", async () => {
+    const fetch = vi.fn<FetchLike>(async () => json(200, { changed: true }));
+    const c = new MastAdminClient({ baseUrl: BASE, sessionCookie: "s", fetch });
+
+    await expect(
+      c.changePassword({ current_password: "old-password-123", new_password: "new-password-456" }),
+    ).resolves.toEqual({ changed: true });
+
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(`${init!.method} ${url}`).toBe(`POST ${BASE}/api/v1/auth/change-password`);
+    expect(new Headers(init!.headers).get("x-mast-csrf")).toBe("1");
+    expect(JSON.parse(init!.body as string)).toEqual({
+      current_password: "old-password-123",
+      new_password: "new-password-456",
+    });
+  });
+
   it("surfaces step_up_required as a typed error", async () => {
     const fetch = vi.fn<FetchLike>(async () =>
       json(403, { error: { code: "step_up_required", message: "Step-up required" } }),

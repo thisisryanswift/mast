@@ -31,7 +31,7 @@ export function Tabs<K extends string>({
   };
 
   return (
-    <div role="tablist" className={cn("inline-flex gap-1 rounded-lg border border-border bg-surface p-1", className)}>
+    <div role="tablist" className={cn("flex gap-5 border-b border-border-strong", className)}>
       {items.map((t, i) => {
         const selected = t.key === value;
         return (
@@ -49,13 +49,13 @@ export function Tabs<K extends string>({
             onClick={() => onChange(t.key)}
             onKeyDown={(e) => onKey(e, i)}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm transition-colors",
-              selected ? "bg-surface-2 text-fg shadow-sm" : "text-muted hover:text-fg",
+              "inline-flex items-center gap-1.5 -mb-px border-b-2 px-0.5 py-2 text-sm transition-colors",
+              selected ? "border-accent text-fg font-medium" : "border-transparent text-muted hover:text-fg",
             )}
           >
             {t.label}
             {t.count !== undefined && (
-              <span className="rounded bg-bg px-1.5 text-[11px] tabular-nums text-muted">{t.count}</span>
+              <span className="rounded-sm bg-surface-2 px-1.5 font-mono text-[11px] tabular-nums text-muted">{t.count}</span>
             )}
           </button>
         );

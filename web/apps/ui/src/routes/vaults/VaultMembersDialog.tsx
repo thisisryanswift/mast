@@ -136,7 +136,7 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
       {members.loading && !members.data ? (
         <p className="text-sm text-muted">Loading members…</p>
       ) : (
-        <ul aria-label="Vault members" className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+        <ul aria-label="Vault members" className="divide-y divide-border overflow-hidden rounded-sm border border-border">
           {list.map((m) => {
             const soleOwner = m.role === "owner" && ownerCount <= 1;
             return (
@@ -176,7 +176,7 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
                   <Button
                     size="icon"
                     variant="ghost"
-                    className="h-8 w-8 text-rose-300"
+                    className="h-8 w-8 text-deny-ink"
                     aria-label={`Remove ${m.username}`}
                     title={soleOwner ? "Cannot remove the sole owner" : undefined}
                     disabled={soleOwner || !!busy}
@@ -194,7 +194,7 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
       )}
 
       {isOwner && (
-        <form onSubmit={add} aria-label="Add member" className="flex flex-col gap-3 rounded-lg border border-border p-3 sm:flex-row sm:items-end">
+        <form onSubmit={add} aria-label="Add member" className="flex flex-col gap-3 rounded-sm border border-border p-3 sm:flex-row sm:items-end">
           <div className="flex-1">
             <Field label="User to add">
               {(id) => (
@@ -238,7 +238,7 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
       )}
 
       {isOwner && (
-        <div className="flex flex-col gap-2 rounded-lg border border-border p-3">
+        <div className="flex flex-col gap-2 rounded-sm border border-border p-3">
           <div className="flex items-center justify-between gap-2">
             <div>
               <p className="text-sm font-medium">Rotate Vault Key</p>

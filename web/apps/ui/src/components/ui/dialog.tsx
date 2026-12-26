@@ -52,9 +52,9 @@ export function Dialog({ open, onClose, title, description, children, footer, si
   if (!open) return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
+    <div className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center">
       <div
-        className="absolute inset-0 bg-black/70 backdrop-blur-[2px]"
+        className="absolute inset-0 bg-scrim"
         aria-hidden
         onClick={() => dismissible && onClose()}
       />
@@ -66,14 +66,13 @@ export function Dialog({ open, onClose, title, description, children, footer, si
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
         className={cn(
-          "relative z-10 flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-border-strong bg-surface shadow-2xl",
-          "sm:rounded-xl",
+          "plate z-10 flex max-h-[90dvh] w-full flex-col",
           widths[size],
         )}
       >
         <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-4">
           <div className="flex flex-col gap-1">
-            <h2 id={titleId} className="text-base font-semibold tracking-tight">
+            <h2 id={titleId} className="text-2xl leading-tight">
               {title}
             </h2>
             {description && (
@@ -87,7 +86,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
               type="button"
               data-dialog-close
               onClick={onClose}
-              className="rounded-md p-1 text-muted hover:bg-surface-2 hover:text-fg"
+              className="rounded-sm p-1 text-muted hover:bg-surface-2 hover:text-fg"
               aria-label="Close"
             >
               <X className="h-4 w-4" />

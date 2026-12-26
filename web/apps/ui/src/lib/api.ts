@@ -142,6 +142,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     logout: () => post<void>("/auth/logout"),
     me: () => get<T.MeResponse>("/auth/me"),
     stepUpPassword: (password: string) => post<T.StepUpResponse>("/auth/step-up/password", { password }),
+    changePassword: (b: T.ChangePasswordRequest) => post<T.ChangePasswordResponse>("/auth/change-password", b),
     passkeyRegisterStart: (label: string, authenticator_type?: T.PasskeyAuthenticatorType) =>
       post<T.PasskeyRegisterStart>(
         "/auth/passkeys/register/start",

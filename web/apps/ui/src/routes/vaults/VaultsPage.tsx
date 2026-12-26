@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowRight, FileKey2, Lock, LockOpen, Pencil, Plus, ShieldAlert, Trash2, Users, Vault as VaultIcon } from "lucide-react";
+import { ArrowRight, FileKey2, Lock, LockOpen, Pencil, Plus, ShieldAlert, Trash2, Users } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge, PqBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
@@ -72,11 +72,11 @@ export function VaultsPage() {
       {vaults.loading && !vaults.data ? (
         <p className="text-sm text-muted">Loading Vaults…</p>
       ) : vaults.data?.length === 0 ? (
-        <EmptyState icon={<VaultIcon className="h-8 w-8" />} title="No Vaults yet">
+        <EmptyState plate="lock" title="No Vaults yet">
           Create a Vault to start adding MCP Services and Credentials.
         </EmptyState>
       ) : (
-        <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <ul className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
           {vaults.data?.map((v) => (
             <li key={v.id}>
               <VaultCard
@@ -172,7 +172,7 @@ export function VaultCard({
       <CardContent className="flex flex-1 flex-col gap-3">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <h3 className="truncate font-semibold tracking-tight">{v.display_name}</h3>
+            <h3 className="truncate text-[22px] leading-tight">{v.display_name}</h3>
             <p className="font-mono text-xs text-muted">{v.slug}</p>
           </div>
           <div className="flex items-center gap-1">
@@ -183,7 +183,7 @@ export function VaultCard({
               </Button>
             )}
             {onDelete && (
-              <Button size="icon" variant="ghost" className="h-7 w-7 text-rose-300" aria-label={`Delete ${v.display_name}`} onClick={onDelete}>
+              <Button size="icon" variant="ghost" className="h-7 w-7 text-deny-ink" aria-label={`Delete ${v.display_name}`} onClick={onDelete}>
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
             )}
@@ -214,7 +214,7 @@ export function VaultCard({
           <Button size="sm" variant="ghost" onClick={onMembers} aria-label={`Members of ${v.display_name}`}>
             <Users className="h-3.5 w-3.5" /> Members
             {v.member_count !== undefined && (
-              <span className="rounded-full bg-surface-2 px-1.5 text-[10px] tabular-nums text-fg">{v.member_count}</span>
+              <span className="rounded-sm bg-surface-2 font-mono px-1.5 text-[10px] tabular-nums text-fg">{v.member_count}</span>
             )}
           </Button>
         )}

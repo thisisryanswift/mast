@@ -3,11 +3,11 @@ import { cn } from "@/lib/cn";
 
 const tones = {
   neutral: "border-border-strong bg-surface-2 text-muted",
-  allow: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
-  ask: "border-amber-500/40 bg-amber-500/10 text-amber-300",
-  deny: "border-rose-500/40 bg-rose-500/10 text-rose-300",
-  info: "border-sky-500/40 bg-sky-500/10 text-sky-300",
-  pq: "border-violet-500/40 bg-violet-500/10 text-violet-300 font-mono",
+  allow: "border-allow/40 bg-allow/10 text-allow-ink",
+  ask: "border-ask/40 bg-ask/10 text-ask-ink",
+  deny: "border-deny/40 bg-deny/10 text-deny-ink",
+  info: "border-border-strong bg-surface text-fg",
+  pq: "border-accent/50 bg-transparent text-accent font-mono",
   accent: "border-accent/40 bg-accent/10 text-accent",
 } as const;
 
@@ -17,7 +17,7 @@ export function Badge({ className, tone = "neutral", ...props }: HTMLAttributes<
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap",
+        "inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 font-sans text-[11px] font-medium leading-4 whitespace-nowrap",
         tones[tone],
         className,
       )}

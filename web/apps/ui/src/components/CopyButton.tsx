@@ -24,7 +24,7 @@ export function CopyButton({
       }}
       {...props}
     >
-      {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+      {copied ? <Check className="h-3.5 w-3.5 text-allow-ink" /> : <Copy className="h-3.5 w-3.5" />}
       {copied ? "Copied" : label}
     </Button>
   );

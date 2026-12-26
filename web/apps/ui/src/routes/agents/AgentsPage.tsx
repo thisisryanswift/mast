@@ -1,5 +1,5 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { Bot, Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
+import { Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { EffectChip } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
@@ -87,11 +87,11 @@ function AgentsTab() {
       {agents.loading && !agents.data ? (
         <p className="text-sm text-muted">Loading Agents…</p>
       ) : agents.data?.length === 0 ? (
-        <EmptyState icon={<Bot className="h-8 w-8" />} title="No Agents yet">
+        <EmptyState plate="compass" title="No Agents yet">
           Register an Agent (e.g. a coding harness) and mint it a token.
         </EmptyState>
       ) : (
-        <ul className="flex flex-col gap-3">
+        <ul className="flex flex-col gap-6">
           {agents.data?.map((a) => (
             <li key={a.id}>
               <Card>
@@ -116,7 +116,7 @@ function AgentsTab() {
                   {a.tokens.length === 0 ? (
                     <p className="text-sm text-muted">No tokens.</p>
                   ) : (
-                    <ul className="divide-y divide-border rounded-md border border-border">
+                    <ul className="divide-y divide-border rounded-sm border border-border">
                       {a.tokens.map((t) => {
                         const st = tokenState(t);
                         return (
@@ -129,7 +129,7 @@ function AgentsTab() {
                               {t.expires_at ? ` · expires ${relativeTime(t.expires_at)}` : ""}
                             </span>
                             {!t.revoked_at && (
-                              <Button size="sm" variant="ghost" className="text-rose-300" onClick={() => revoke(a, t)}>
+                              <Button size="sm" variant="ghost" className="text-deny-ink" onClick={() => revoke(a, t)}>
                                 <XCircle className="h-3.5 w-3.5" /> Revoke
                               </Button>
                             )}
@@ -250,7 +250,7 @@ function MintTokenDialog({ agent, onClose, onMinted }: { agent: AgentDto | null;
           <Alert tone="danger" title="This token will never be shown again">
             MAST stores only a hash. Configure your Agent with it now, e.g. <code className="font-mono">Authorization: Bearer …</code>
           </Alert>
-          <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+          <div className="flex items-center gap-2 rounded-sm border border-ask/40 bg-ask/5 p-3">
             <code aria-label="Plaintext token" className="min-w-0 flex-1 break-all font-mono text-xs">{plaintext}</code>
             <CopyButton value={plaintext} label="Copy token" />
           </div>
@@ -362,7 +362,7 @@ function GrantsTab() {
   const servicesByVault = useMemo(() => groupByVault(data.data?.services ?? []), [data.data]);
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-6">
       {data.error && <Alert tone="danger">{data.error}</Alert>}
       <Card>
         <CardContent className="grid gap-3 sm:grid-cols-2">
@@ -418,12 +418,12 @@ function GrantsTab() {
                     <Button size="sm" variant="primary" onClick={restoreGrant}>
                       Restore Grant
                     </Button>
-                    <Button size="sm" variant="ghost" className="text-rose-300" onClick={deleteGrant}>
+                    <Button size="sm" variant="ghost" className="text-deny-ink" onClick={deleteGrant}>
                       Delete
                     </Button>
                   </>
                 ) : (
-                  <Button size="sm" variant="ghost" className="text-rose-300" onClick={revokeGrant}>
+                  <Button size="sm" variant="ghost" className="text-deny-ink" onClick={revokeGrant}>
                     <XCircle className="h-3.5 w-3.5" /> Revoke Grant
                   </Button>
                 )}
@@ -444,7 +444,7 @@ function GrantsTab() {
           </CardContent>
         </Card>
       ) : (
-        <EmptyState icon={<ShieldCheck className="h-8 w-8" />} title="Select an Agent and a Service">
+        <EmptyState plate="seal" title="Select an Agent and a Service">
           Every Agent ↔ Service pair needs an explicit Grant. Without one, MAST refuses all calls.
         </EmptyState>
       )}
@@ -458,7 +458,7 @@ function GrantsTab() {
             <CardDescription>Grants on Services in Vaults you own or edit.</CardDescription>
           </CardHeader>
           <CardContent>
-            <ul className="divide-y divide-border rounded-md border border-border text-sm">
+            <ul className="divide-y divide-border rounded-sm border border-border text-sm">
               {data.data.grants.map((g) => {
                 const cross = crossById.get(g.agent_id);
                 return (
@@ -527,7 +527,7 @@ function InboundGrants({ grants }: { grants: GrantDto[] }) {
               <li
                 key={g.id}
                 aria-label={`Inbound grant ${g.agent_slug} from @${g.owner_username ?? "unknown"}`}
-                className="flex flex-col gap-2 rounded-md border border-border p-3 text-sm"
+                className="flex flex-col gap-2 rounded-sm border border-border p-3 text-sm"
               >
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone="info">@{g.owner_username ?? "unknown"}</Badge>
@@ -547,7 +547,7 @@ function InboundGrants({ grants }: { grants: GrantDto[] }) {
                 ) : (
                   <ul aria-label="Granted rules" className="flex flex-wrap gap-1.5">
                     {g.rules.map((r) => (
-                      <li key={r.id} className="flex items-center gap-1 rounded border border-border px-1.5 py-0.5">
+                      <li key={r.id} className="flex items-center gap-1 rounded-sm border border-border px-1.5 py-0.5">
                         <code className="font-mono text-xs">{r.capability}</code>
                         <EffectChip effect={r.effect} />
                       </li>
@@ -565,8 +565,8 @@ function InboundGrants({ grants }: { grants: GrantDto[] }) {
 
 function EndpointRow({ label, path }: { label: string; path: string }) {
   return (
-    <div className="flex items-center gap-2 rounded-md border border-border bg-bg px-3 py-1.5">
-      <span className="w-20 shrink-0 text-[11px] uppercase tracking-wider text-muted">{label}</span>
+    <div className="flex items-center gap-2 rounded-sm border border-border bg-bg px-3 py-1.5">
+      <span className="w-20 shrink-0 text-xs text-muted">{label}</span>
       <code aria-label={`${label} endpoint`} className="min-w-0 flex-1 truncate font-mono text-xs" title={path}>
         {path}
       </code>

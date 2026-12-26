@@ -1,41 +1,184 @@
 @import "tailwindcss";
 
-@theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+/*
+ * Ink palettes. `@theme` holds `brass` (the default); the other palettes override the same
+ * custom properties through `data-theme` on <html>.
+ *
+ * `allow` / `ask` / `deny` are the palette hues: borders, tints, fills. As small text some of
+ * them miss WCAG AA, so text always uses the matching `*-ink`, and solid buttons use
+ * `*-fill` + `on-*-fill`. `src/theme.contrast.test.ts` checks every pairing.
+ */
+@theme static {
+  --font-display: "Instrument Serif", Georgia, serif;
+  --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
 
-  --color-bg: #0a0b0d;
-  --color-surface: #111317;
-  --color-surface-2: #171a1f;
-  --color-border: #23272e;
-  --color-border-strong: #313741;
-  --color-fg: #e8eaed;
-  --color-muted: #8b93a1;
-  --color-accent: #7c9cff;
-  --color-accent-fg: #0a0b0d;
+  --radius-sm: 2px;
+
+  --color-bg: #101214;
+  --color-surface: #15181b;
+  --color-surface-2: #1c2024;
+  --color-fg: #e8e0cf;
+  --color-muted: #938c7e;
+  --color-border: #32373d;
+  --color-border-strong: #4a5058;
+  --color-control: #6c737c;
+  --color-accent: #c8a25e;
+  --color-accent-fg: #12100c;
+  --color-allow: #6ea88b;
+  --color-allow-ink: #84bb9f;
+  --color-allow-fill: #6ea88b;
+  --color-on-allow-fill: #12100c;
+  --color-ask: #d4a259;
+  --color-ask-ink: #dcae69;
+  --color-ask-fill: #d4a259;
+  --color-on-ask-fill: #12100c;
+  --color-deny: #c45454;
+  --color-deny-ink: #e58f88;
+  --color-deny-fill: #ab4040;
+  --color-on-deny-fill: #fbf3e6;
+  --color-scrim: rgb(6 7 8 / 0.78);
+  --color-plate-light: #e8e0cf;
+  --color-plate-dark: #101214;
 }
 
 @layer base {
   :root {
     color-scheme: dark;
   }
+  :root[data-theme="pelagic"] {
+    --color-bg: #0c1417;
+    --color-surface: #111c20;
+    --color-surface-2: #17262b;
+    --color-fg: #e2e8e4;
+    --color-muted: #829699;
+    --color-border: #24383f;
+    --color-border-strong: #37555e;
+    --color-control: #587984;
+    --color-accent: #6fb3a3;
+    --color-accent-fg: #0a1412;
+    --color-allow: #6fb3a3;
+    --color-allow-ink: #82c4b4;
+    --color-allow-fill: #6fb3a3;
+    --color-on-allow-fill: #0a1412;
+    --color-ask: #d8a55b;
+    --color-ask-ink: #dfb06c;
+    --color-ask-fill: #d8a55b;
+    --color-on-ask-fill: #0a1412;
+    --color-deny: #c95c5c;
+    --color-deny-ink: #e8958f;
+    --color-deny-fill: #ab4343;
+    --color-on-deny-fill: #fbf5ee;
+    --color-scrim: rgb(4 9 11 / 0.78);
+    --color-plate-light: #cfe3da;
+    --color-plate-dark: #0c1417;
+  }
+  :root[data-theme="vellum"] {
+    color-scheme: light;
+    --color-bg: #f3ede0;
+    --color-surface: #faf6ec;
+    --color-surface-2: #ebe3d2;
+    --color-fg: #17191b;
+    --color-muted: #615b4f;
+    --color-border: #c8bea8;
+    --color-border-strong: #8b816e;
+    --color-control: #857b68;
+    --color-accent: #24425c;
+    --color-accent-fg: #faf6ec;
+    --color-allow: #2c6b51;
+    --color-allow-ink: #235a43;
+    --color-allow-fill: #2c6b51;
+    --color-on-allow-fill: #faf6ec;
+    --color-ask: #9c6718;
+    --color-ask-ink: #74490b;
+    --color-ask-fill: #875610;
+    --color-on-ask-fill: #faf6ec;
+    --color-deny: #a43434;
+    --color-deny-ink: #912a2a;
+    --color-deny-fill: #a43434;
+    --color-on-deny-fill: #faf6ec;
+    --color-scrim: rgb(35 32 25 / 0.6);
+    --color-plate-light: #faf6ec;
+    --color-plate-dark: #24425c;
+  }
+
   html,
   body,
   #root {
     min-height: 100%;
   }
+  html {
+    scrollbar-color: var(--color-border-strong) transparent;
+  }
   body {
     @apply bg-bg text-fg font-sans antialiased;
-    font-feature-settings: "cv11", "ss01", "tnum";
+  }
+  /* Instrument Serif ships one weight; never let the browser fake a bold. */
+  h1,
+  h2,
+  h3 {
+    @apply font-display font-normal;
+    font-synthesis: none;
+    text-wrap: balance;
+  }
+  code,
+  pre,
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+  a {
+    text-underline-offset: 0.2em;
   }
   ::selection {
-    @apply bg-accent/30;
+    @apply bg-accent text-accent-fg;
   }
   :focus-visible {
     @apply outline-2 outline-offset-2 outline-accent;
+  }
+  input[type="checkbox"],
+  input[type="radio"] {
+    accent-color: var(--color-accent);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      transition-duration: 0.01ms !important;
+    }
   }
 }
 
 @utility pb-safe {
   padding-bottom: max(env(safe-area-inset-bottom), 0.5rem);
+}
+
+/*
+ * Engraved plate: hairline, 3px gutter, hairline, with registration ticks on the four outer
+ * corners. The gutter sits outside the border box, so content never collides with it.
+ */
+@utility plate {
+  --tick: var(--color-muted);
+  position: relative;
+  border: 1px solid var(--color-border);
+  border-radius: 2px;
+  background-color: var(--color-surface);
+  box-shadow:
+    0 0 0 3px var(--color-surface),
+    0 0 0 4px var(--color-border-strong);
+  &::before {
+    content: "";
+    position: absolute;
+    inset: -5px;
+    pointer-events: none;
+    background:
+      linear-gradient(var(--tick) 0 0) 0 0 / 9px 1px,
+      linear-gradient(var(--tick) 0 0) 0 0 / 1px 9px,
+      linear-gradient(var(--tick) 0 0) 100% 0 / 9px 1px,
+      linear-gradient(var(--tick) 0 0) 100% 0 / 1px 9px,
+      linear-gradient(var(--tick) 0 0) 0 100% / 9px 1px,
+      linear-gradient(var(--tick) 0 0) 0 100% / 1px 9px,
+      linear-gradient(var(--tick) 0 0) 100% 100% / 9px 1px,
+      linear-gradient(var(--tick) 0 0) 100% 100% / 1px 9px;
+    background-repeat: no-repeat;
+  }
 }
