@@ -31,10 +31,11 @@ jobs:
         run: corepack enable
 
       - name: Web UI — install, test, build
+        working-directory: web
         run: |
-          pnpm --dir web install --frozen-lockfile
-          pnpm --dir web test
-          pnpm --dir web build
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm build
 
       - uses: dtolnay/rust-toolchain@stable
         with:
