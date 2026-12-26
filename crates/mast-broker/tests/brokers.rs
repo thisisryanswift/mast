@@ -1212,3 +1212,191 @@ async fn an_approved_checkout_does_not_cover_a_replaced_endpoint() {
     assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
     assert_eq!(checkout(&moved).await.unwrap(), UPSTREAM_SECRET);
 }
+
+/// What changes while the proxy is still receiving the request body.
+#[derive(Clone, Copy, Debug)]
+enum DuringBody {
+    Nothing,
+    TokenRevoked,
+    TokenExpires,
+    GrantExpires,
+    ServiceDisabled,
+}
+
+/// Sends a request head and half of its body, lets `during` happen, then sends the rest.
+/// Returns the response and how many requests reached the upstream.
+async fn slow_body_request(during: DuringBody, tunnel: bool, passthrough: bool) -> (String, usize) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+    impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = listener.local_addr().unwrap();
+    let counter = hits.clone();
+    let app = Router::new().fallback(any(move |body: Bytes| async move {
+        counter.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(body, "abcd");
+        "upstream ok"
+    }));
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut fixture = Fixture::new(
+        ServiceKind::HttpUpstream,
+        AuthMode::None,
+        json!({"allowed_hosts": ["api.example.test"], "allow_loopback": true}),
+        Some(format!("http://{upstream_address}")),
+        false,
+    )
+    .await;
+    fixture
+        .set_rule("POST /upload", PolicyEffect::Allow, json!({}))
+        .await;
+    fixture.vault.unmatched_host_policy = UnmatchedHostPolicy::Passthrough;
+    fixture.store.update_vault(&fixture.vault).await.unwrap();
+
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        roots
+            .add(CertificateDer::from_pem_slice(ca.cert_pem().as_bytes()).unwrap())
+            .unwrap();
+    }
+    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = MitmProxyServer::new(broker, ca).with_passthrough_egress_policy(EgressPolicy {
+        allow_loopback: true,
+        ..Default::default()
+    });
+    let proxy = tokio::spawn(Arc::new(server).serve(listener));
+
+    let expiry = now_ms() + 1_000;
+    let token = generate_agent_token();
+    let row = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: fixture.agent.id.clone(),
+        label: "test".into(),
+        token_prefix: token.prefix.clone(),
+        token_hash: token.hash.clone(),
+        expires_at: matches!(during, DuringBody::TokenExpires).then_some(expiry),
+        revoked_at: None,
+        last_used_at: None,
+        created_at: NOW,
+    };
+    fixture.store.create_agent_token(&row).await.unwrap();
+    if matches!(during, DuringBody::GrantExpires) {
+        fixture.grant.expires_at = Some(expiry);
+        fixture.store.update_grant(&fixture.grant).await.unwrap();
+    }
+
+    let host = if passthrough {
+        upstream_address.to_string()
+    } else {
+        "api.example.test".into()
+    };
+    let (mut stream, head): (Box<dyn Io>, String) = if tunnel {
+        let (stream, headers) =
+            connect_request(address, "api.example.test:443", &token, &fixture.vault.slug).await;
+        assert!(headers.starts_with("http/1.1 200 "), "{headers}");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("api.example.test".try_into().unwrap(), stream)
+            .await
+            .unwrap();
+        (Box::new(tls), "POST /upload HTTP/1.1\r\n".into())
+    } else {
+        let login = STANDARD.encode(format!(
+            "{}:{}",
+            token.plaintext.expose_secret(),
+            fixture.vault.slug
+        ));
+        (
+            Box::new(TcpStream::connect(address).await.unwrap()),
+            format!("POST http://{host}/upload HTTP/1.1\r\nProxy-Authorization: Basic {login}\r\n"),
+        )
+    };
+    let request = format!("{head}Host: {host}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    // Long enough for the proxy to authenticate the head and wait for the body.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    match during {
+        DuringBody::Nothing => {}
+        DuringBody::TokenRevoked => {
+            let revoked = fixture.store.revoke_agent_token(&row.id, now_ms()).await;
+            assert!(revoked.unwrap());
+        }
+        DuringBody::TokenExpires | DuringBody::GrantExpires => {
+            let left = u64::try_from(expiry - now_ms()).unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(left + 50)).await;
+        }
+        DuringBody::ServiceDisabled => {
+            fixture.service.enabled = false;
+            fixture
+                .store
+                .update_service(&fixture.service)
+                .await
+                .unwrap();
+        }
+    }
+    stream.write_all(b"cd").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reply = Vec::new();
+    // A TLS peer may close without close_notify, after the whole response.
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply))
+        .await
+        .unwrap();
+    proxy.abort();
+    upstream.abort();
+    (
+        String::from_utf8(reply).unwrap(),
+        hits.load(Ordering::SeqCst),
+    )
+}
+
+/// A client can take 30 seconds to send a body. Access is decided when the request is
+/// forwarded, not when its headers arrived.
+#[tokio::test]
+async fn the_proxy_authorizes_again_after_receiving_the_body() {
+    use DuringBody::*;
+    let cases = [
+        // (change, through a TLS tunnel, to an unmatched host, status)
+        (Nothing, false, false, 200),
+        (Nothing, true, false, 200),
+        (Nothing, false, true, 200),
+        (TokenRevoked, false, false, 407),
+        (TokenRevoked, true, false, 407),
+        (TokenRevoked, false, true, 407),
+        (TokenExpires, false, false, 407),
+        (TokenExpires, true, false, 407),
+        (TokenExpires, false, true, 407),
+        (GrantExpires, false, false, 403),
+        (GrantExpires, true, false, 403),
+        (ServiceDisabled, false, false, 403),
+        (ServiceDisabled, true, false, 403),
+    ];
+    let runs = cases.map(|(during, tunnel, passthrough, status)| {
+        tokio::spawn(async move {
+            let (reply, hits) = slow_body_request(during, tunnel, passthrough).await;
+            let correct = reply.starts_with(&format!("HTTP/1.1 {status} "))
+                && hits == usize::from(status == 200);
+            (!correct).then(|| {
+                let line = reply.lines().next().unwrap_or_default().to_owned();
+                format!("{during:?} tunnel={tunnel} passthrough={passthrough}: {line}, {hits} hits, expected {status}")
+            })
+        })
+    });
+    let mut wrong = Vec::new();
+    for run in runs {
+        wrong.extend(run.await.unwrap());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

@@ -584,17 +584,20 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         {
             return Err(StatusCode::FORBIDDEN.into());
         }
-        let now_ms = now_ms();
-        let (agent, vault) = self.proxy_context(login, now_ms).await?;
-        if &vault.id != vault_id {
-            return Err(StatusCode::FORBIDDEN.into());
-        }
-        let path = canonicalize_request_path(req.uri().path())?;
-        let service = self
-            .match_service(&vault, host, Some(&path))
-            .await?
-            .ok_or(StatusCode::FORBIDDEN)?;
-        self.forward_service(req, &agent, &vault, service, host, now_ms)
+        let raw_path = req.uri().path().to_owned();
+        let route = || async {
+            let access = self.route(login, host, &raw_path).await?;
+            if &access.vault.id != vault_id {
+                return Err(StatusCode::FORBIDDEN.into());
+            }
+            let service = access.service.ok_or(StatusCode::FORBIDDEN)?;
+            Ok::<_, ProxyFailure>((access.agent, service, access.now_ms))
+        };
+        route().await?;
+        let (parts, body) = req.into_parts();
+        let body = request_body(body).await?;
+        let (agent, service, now_ms) = route().await?;
+        self.forward_service(parts, body, &agent, service, host, now_ms)
             .await
     }
 
@@ -608,20 +611,32 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         let authority = req.uri().authority().ok_or(StatusCode::BAD_REQUEST)?;
         let host = normalized_host(authority).ok_or(StatusCode::BAD_REQUEST)?;
         let login = take_proxy_login(req.headers_mut())?;
-        let now_ms = now_ms();
-        let (agent, vault) = self.proxy_context(&login, now_ms).await?;
-        let path = canonicalize_request_path(req.uri().path())?;
-        if let Some(service) = self.match_service(&vault, &host, Some(&path)).await? {
-            return self
-                .forward_service(req, &agent, &vault, service, &host, now_ms)
-                .await;
-        }
-        check_passthrough(&agent, &vault, "HTTP host unmatched")?;
-        let mut url =
-            url::Url::parse(&req.uri().to_string()).map_err(|_| StatusCode::BAD_REQUEST)?;
-        url.set_path(&path);
+        let raw_path = req.uri().path().to_owned();
+        let route = || async {
+            let access = self.route(&login, &host, &raw_path).await?;
+            if access.service.is_none() {
+                check_passthrough(&access.agent, &access.vault, "HTTP host unmatched")?;
+            }
+            Ok::<_, ProxyFailure>(access)
+        };
+        route().await?;
         let (parts, body) = req.into_parts();
         let body = request_body(body).await?;
+        let RequestAccess {
+            agent,
+            vault,
+            service,
+            path,
+            now_ms,
+        } = route().await?;
+        if let Some(service) = service {
+            return self
+                .forward_service(parts, body, &agent, service, &host, now_ms)
+                .await;
+        }
+        let mut url =
+            url::Url::parse(&parts.uri.to_string()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        url.set_path(&path);
         let prepared = prepare_passthrough_http(
             url,
             parts.method,
@@ -634,20 +649,26 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         Ok(broker_reply(prepared.send().await?))
     }
 
-    async fn forward_service(
+    /// Authenticates `login` and finds the Service for this request, as of now.
+    ///
+    /// Callers check this twice: before reading the body, so that nobody else can make the
+    /// proxy buffer one, and again after. A client can take 30 seconds to send it, and must
+    /// still have access when the request is forwarded.
+    async fn route(
         &self,
-        req: Request<Incoming>,
-        agent: &Agent,
-        vault: &Vault,
-        service: Service,
+        login: &str,
         host: &str,
-        now_ms: i64,
-    ) -> Result<ProxyResponse, ProxyFailure> {
-        if !service.enabled {
+        raw_path: &str,
+    ) -> Result<RequestAccess, ProxyFailure> {
+        let now_ms = now_ms();
+        let (agent, vault) = self.proxy_context(login, now_ms).await?;
+        let path = canonicalize_request_path(raw_path)?;
+        let service = self.match_service(&vault, host, Some(&path)).await?;
+        if let Some(service) = service.as_ref().filter(|service| !service.enabled) {
             let access = Access {
-                agent,
-                vault,
-                service: &service,
+                agent: &agent,
+                vault: &vault,
+                service,
                 now_ms,
             };
             let denied: MastResult<()> = Err(MastError::Forbidden("Service is disabled".into()));
@@ -666,7 +687,24 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                 "Service is disabled",
             ));
         }
-        let (parts, body) = req.into_parts();
+        Ok(RequestAccess {
+            agent,
+            vault,
+            service,
+            path,
+            now_ms,
+        })
+    }
+
+    async fn forward_service(
+        &self,
+        parts: http::request::Parts,
+        body: Bytes,
+        agent: &Agent,
+        service: Service,
+        host: &str,
+        now_ms: i64,
+    ) -> Result<ProxyResponse, ProxyFailure> {
         let reply = self
             .broker
             .broker_request(
@@ -677,7 +715,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                     raw_path: parts.uri.path().into(),
                     query: parts.uri.query().map(str::to_owned),
                     headers: parts.headers,
-                    body: request_body(body).await?,
+                    body,
                     now_ms,
                 },
                 Some(host),
@@ -685,6 +723,16 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             .await?;
         Ok(broker_reply(reply))
     }
+}
+
+/// Who sent a request, and the enabled Service it is for, if any.
+struct RequestAccess {
+    agent: Agent,
+    vault: Vault,
+    service: Option<Service>,
+    /// Canonical form of the request path.
+    path: String,
+    now_ms: i64,
 }
 
 fn check_passthrough(
