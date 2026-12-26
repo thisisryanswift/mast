@@ -5,12 +5,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use mast_access::agent::{authorize_service, bearer_token, verify_token};
 use mast_core::*;
-use mast_crypto::{
-    VaultKeyRing, generate_session_token, parse_agent_token_prefix, verify_agent_token,
-};
+use mast_crypto::{VaultKeyRing, generate_session_token};
 use mast_policy::{
     PolicyDecision, PolicyInput, evaluate_policy, filter_tools_for_grant, scrub_arguments,
 };
@@ -904,62 +903,39 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         now_ms: i64,
     ) -> MastResult<Agent> {
         let unauthorized = || MastError::Unauthorized("Valid Agent token required".into());
-        let mut auth = headers.get_all(AUTHORIZATION).iter();
-        let token = auth
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, token)| token)
-            .ok_or_else(unauthorized)?;
-        if auth.next().is_some() {
-            return Err(unauthorized());
-        }
-        let prefix = parse_agent_token_prefix(token).ok_or_else(unauthorized)?;
-        let token_row = self
-            .store
-            .get_agent_token_by_prefix(&prefix)
+        let token = bearer_token(headers).ok_or_else(unauthorized)?;
+        verify_token(&*self.store, token.expose_secret(), now_ms)
             .await?
-            .filter(|row| {
-                row.revoked_at.is_none()
-                    && row.expires_at.is_none_or(|expires| expires > now_ms)
-                    && verify_agent_token(token, &row.token_hash)
-            })
-            .ok_or_else(unauthorized)?;
-        self.store
-            .get_agent_by_id(&token_row.agent_id)
-            .await?
-            .filter(|agent| agent.disabled_at.is_none())
-            .ok_or_else(unauthorized)
+            .map(|verified| verified.agent)
+            .map_err(|_| unauthorized())
     }
 
-    pub(crate) async fn active_grant(
+    /// The MCP Service `service_id` and the Agent's Grant to use it, from current rows.
+    pub(crate) async fn granted_service(
         &self,
         agent_id: &AgentId,
         service_id: &ServiceId,
         now_ms: i64,
-    ) -> MastResult<Option<Grant>> {
-        let Some(grant) = self
-            .store
-            .get_grant_by_agent_and_service(agent_id, service_id)
-            .await?
-            .filter(|grant| active(grant, now_ms))
-        else {
-            return Ok(None);
-        };
+    ) -> MastResult<Option<(Service, Grant)>> {
         let Some(agent) = self.store.get_agent_by_id(agent_id).await? else {
             return Ok(None);
         };
-        let Some(service) = self.store.get_service_by_id(service_id).await? else {
+        let Some(service) = self
+            .store
+            .get_service_by_id(service_id)
+            .await?
+            .filter(|service| require_service(service).is_ok())
+        else {
             return Ok(None);
         };
         let Some(vault) = self.store.get_vault_by_id(&service.vault_id).await? else {
             return Ok(None);
         };
-        if !mast_store::grant_granter_is_authorized(&*self.store, &vault, &agent, &grant).await? {
-            return Ok(None);
-        }
-        Ok(Some(grant))
+        Ok(
+            authorize_service(&*self.store, &agent, &vault, &service, now_ms)
+                .await?
+                .map(|grant| (service, grant)),
+        )
     }
 
     pub(crate) async fn bundle_catalog(
@@ -1001,8 +977,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .get_vault_by_id(&service.vault_id)
             .await?
             .ok_or_else(|| MastError::NotFound("Vault".into()))?;
-        let grant = self
-            .active_grant(&agent.id, &service.id, now_ms)
+        let grant = authorize_service(&*self.store, &agent, &vault, &service, now_ms)
             .await?
             .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
         Ok(CallAccess {
@@ -1756,10 +1731,6 @@ fn may_run_long(req: &McpHttpRequest) -> bool {
                     Some("tools/call" | "resources/read" | "prompts/get")
                 )
             }))
-}
-
-fn active(grant: &Grant, now: i64) -> bool {
-    grant.revoked_at.is_none() && grant.expires_at.is_none_or(|expires| expires > now)
 }
 
 pub(crate) fn require_service(service: &Service) -> MastResult<()> {

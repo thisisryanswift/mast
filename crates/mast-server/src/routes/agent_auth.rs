@@ -9,8 +9,10 @@
 
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
+use mast_access::agent::{
+    TokenDenial, VerifiedAgent, active_grant, bearer_token, grant_is_effective, verify_token,
+};
 use mast_core::*;
-use mast_crypto::{parse_agent_token_prefix, verify_agent_token};
 use mast_store::{AgentRepo, AuditRepo, GrantRepo, ServiceRepo, UserRepo, VaultRepo};
 use serde_json::json;
 
@@ -33,41 +35,22 @@ pub async fn authenticate_agent(
     path: &str,
     now: i64,
 ) -> ApiResult<Agent> {
-    let mut values = headers.get_all(AUTHORIZATION).iter();
-    let token = values
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| SecretString::new(token.trim()));
-    let duplicate = values.next().is_some();
-    let (reason, agent_id) = match token.filter(|_| !duplicate) {
-        None => ("missing or malformed bearer token", None),
-        Some(token) => match parse_agent_token_prefix(token.expose_secret()) {
-            None => ("malformed agent token", None),
-            Some(prefix) => match state.store.get_agent_token_by_prefix(&prefix).await? {
-                None => ("unknown agent token", None),
-                Some(row) if !verify_agent_token(token.expose_secret(), &row.token_hash) => {
-                    ("invalid agent token", None)
-                }
-                Some(row) if row.revoked_at.is_some() => {
-                    ("revoked agent token", Some(row.agent_id))
-                }
-                Some(row) if row.expires_at.is_some_and(|e| e <= now) => {
-                    ("expired agent token", Some(row.agent_id))
-                }
-                Some(row) => match state.store.get_agent_by_id(&row.agent_id).await? {
-                    Some(agent) if agent.disabled_at.is_none() => {
-                        state
-                            .store
-                            .touch_agent_token_last_used(&row.id, now)
-                            .await?;
-                        return Ok(agent);
-                    }
-                    _ => ("agent disabled or missing", Some(row.agent_id)),
-                },
-            },
-        },
+    let verified = match bearer_token(headers) {
+        Some(token) => verify_token(&*state.store, token.expose_secret(), now).await?,
+        None => Err(TokenDenial {
+            reason: "missing or malformed bearer token",
+            agent_id: None,
+        }),
+    };
+    let TokenDenial { reason, agent_id } = match verified {
+        Ok(VerifiedAgent { agent, token_id }) => {
+            state
+                .store
+                .touch_agent_token_last_used(&token_id, now)
+                .await?;
+            return Ok(agent);
+        }
+        Err(denial) => denial,
     };
     let owner = match &agent_id {
         Some(id) => state
@@ -96,47 +79,6 @@ pub async fn authenticate_agent(
         })
         .await?;
     Err(ApiError::unauthorized("Valid Agent token required"))
-}
-
-/// The Agent's active Grant on `service`, issued by the owner of `vault`.
-pub async fn active_grant(
-    state: &AppState,
-    agent: &Agent,
-    vault: &Vault,
-    service: &Service,
-    now: i64,
-) -> ApiResult<Option<Grant>> {
-    let Some(grant) = state
-        .store
-        .get_grant_by_agent_and_service(&agent.id, &service.id)
-        .await?
-        .filter(|grant| {
-            grant.revoked_at.is_none()
-                && grant.expires_at.is_none_or(|e| e > now)
-                && service.vault_id == vault.id
-        })
-    else {
-        return Ok(None);
-    };
-    Ok(granter_authorized(state, &grant, vault, agent)
-        .await?
-        .then_some(grant))
-}
-
-/// A Grant only counts while its granter is entitled to it (ADR-0006): a current
-/// `owner`/`editor`, or a current `member` granting their own Agent. Removing or
-/// demoting any user (including the original creator) immediately disables Grants
-/// they made that exceed their live role.
-pub async fn granter_authorized(
-    state: &AppState,
-    grant: &Grant,
-    vault: &Vault,
-    agent: &Agent,
-) -> ApiResult<bool> {
-    if grant.agent_id != agent.id {
-        return Ok(false);
-    }
-    Ok(mast_store::grant_granter_is_authorized(&*state.store, vault, agent, grant).await?)
 }
 
 /// A `/mcp/...` or `/proxy/...` target: optional owner username, Vault slug, Service slug.
@@ -213,10 +155,6 @@ pub async fn resolve_agent_target(
                     .await?;
                 let mut matches = Vec::new();
                 for grant in grants {
-                    if grant.revoked_at.is_some() || grant.expires_at.is_some_and(|exp| exp <= now)
-                    {
-                        continue;
-                    }
                     let Some(service) = state.store.get_service_by_id(&grant.service_id).await?
                     else {
                         continue;
@@ -228,7 +166,8 @@ pub async fn resolve_agent_target(
                         continue;
                     };
                     if vault.slug == target.vault
-                        && granter_authorized(state, &grant, &vault, agent).await?
+                        && grant_is_effective(&*state.store, &grant, agent, &vault, &service, now)
+                            .await?
                     {
                         matches.push((vault, service));
                     }
@@ -242,7 +181,7 @@ pub async fn resolve_agent_target(
         }
     };
     if vault.owner_user_id != agent.owner_user_id
-        && active_grant(state, agent, &vault, &service, now)
+        && active_grant(&*state.store, agent, &vault, &service, now)
             .await?
             .is_none()
     {
@@ -270,7 +209,7 @@ pub async fn granted_service_by_id(
         .get_vault_by_id(&service.vault_id)
         .await?
         .ok_or_else(not_found)?;
-    let grant = active_grant(state, agent, &vault, &service, now)
+    let grant = active_grant(&*state.store, agent, &vault, &service, now)
         .await?
         .ok_or_else(not_found)?;
     Ok((vault, service, grant))

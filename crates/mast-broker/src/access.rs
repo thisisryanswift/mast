@@ -33,30 +33,16 @@ pub(crate) struct Access<'a> {
 
 impl Access<'_> {
     pub async fn grant(&self, store: &impl Store, expected: Option<&Grant>) -> MastResult<Grant> {
-        let forbidden = || MastError::Forbidden("no active Grant for this Service".into());
-        if self.agent.disabled_at.is_some()
-            || !self.service.enabled
-            || self.service.vault_id != self.vault.id
-        {
-            return Err(forbidden());
-        }
-        let Some(grant) = store
-            .get_grant_by_agent_and_service(&self.agent.id, &self.service.id)
-            .await?
-            .filter(|grant| {
-                grant.agent_id == self.agent.id
-                    && grant.service_id == self.service.id
-                    && grant.revoked_at.is_none()
-                    && grant.expires_at.is_none_or(|expiry| expiry > self.now_ms)
-                    && expected.is_none_or(|expected| expected.id == grant.id)
-            })
-        else {
-            return Err(forbidden());
-        };
-        if !mast_store::grant_granter_is_authorized(store, self.vault, self.agent, &grant).await? {
-            return Err(forbidden());
-        }
-        Ok(grant)
+        mast_access::agent::authorize_service(
+            store,
+            self.agent,
+            self.vault,
+            self.service,
+            self.now_ms,
+        )
+        .await?
+        .filter(|grant| expected.is_none_or(|expected| expected.id == grant.id))
+        .ok_or_else(|| MastError::Forbidden("no active Grant for this Service".into()))
     }
 
     pub async fn policy(

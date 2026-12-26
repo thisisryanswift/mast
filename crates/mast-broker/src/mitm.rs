@@ -16,7 +16,6 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, upgrade::Upgraded};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use mast_core::*;
-use mast_crypto::{parse_agent_token_prefix, verify_agent_token};
 use mast_store::Store;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -482,26 +481,10 @@ impl<S: Store + 'static> MitmProxyServer<S> {
     }
 
     async fn authenticate(&self, token: &str, now_ms: i64) -> MastResult<Agent> {
-        let unauthorized = || MastError::Unauthorized("invalid proxy authentication".into());
-        let prefix = parse_agent_token_prefix(token).ok_or_else(unauthorized)?;
-        let row = self
-            .broker
-            .store
-            .get_agent_token_by_prefix(&prefix)
+        mast_access::agent::verify_token(&*self.broker.store, token, now_ms)
             .await?
-            .ok_or_else(unauthorized)?;
-        if !verify_agent_token(token, &row.token_hash)
-            || row.revoked_at.is_some()
-            || row.expires_at.is_some_and(|expiry| expiry <= now_ms)
-        {
-            return Err(unauthorized());
-        }
-        self.broker
-            .store
-            .get_agent_by_id(&row.agent_id)
-            .await?
-            .filter(|agent| agent.disabled_at.is_none())
-            .ok_or_else(unauthorized)
+            .map(|verified| verified.agent)
+            .map_err(|_| MastError::Unauthorized("invalid proxy authentication".into()))
     }
 
     async fn match_service(

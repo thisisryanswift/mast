@@ -1,0 +1,11 @@
+[package]
+name = "mast-access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+http.workspace = true
+mast-core.workspace = true
+mast-crypto.workspace = true
+mast-store.workspace = true

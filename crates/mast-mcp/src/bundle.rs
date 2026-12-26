@@ -9,9 +9,7 @@ use mast_policy::filter_tools_for_grant;
 use mast_store::Store;
 use serde_json::{Value, json};
 
-use crate::gateway::{
-    McpGateway, McpHttpRequest, McpHttpResponse, Rpc, parse_request, require_service,
-};
+use crate::gateway::{McpGateway, McpHttpRequest, McpHttpResponse, Rpc, parse_request};
 
 const TOOL_SEPARATOR: &str = "__";
 
@@ -167,25 +165,13 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             {
                 continue;
             }
-            let Some(grant) = self
+            let Some((service, grant)) = self
                 .gateway
-                .active_grant(&req.agent.id, &entry.service_id, req.now_ms)
+                .granted_service(&req.agent.id, &entry.service_id, req.now_ms)
                 .await?
             else {
                 continue;
             };
-            let Some(service) = self.store.get_service_by_id(&entry.service_id).await? else {
-                continue;
-            };
-            if require_service(&service).is_err()
-                || self
-                    .store
-                    .get_vault_by_id(&service.vault_id)
-                    .await?
-                    .is_none()
-            {
-                continue;
-            }
             services.push(GrantedService {
                 prefix: entry.tool_prefix,
                 service,
@@ -206,11 +192,11 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             // Live discovery may take time. Re-read the Grant and its Policy Rules
             // before exposing any catalog entries.
             let now = mast_core::now_ms().max(now_ms);
-            let Some(grant) = self
+            let Some((_, grant)) = self
                 .gateway
-                .active_grant(&entry.grant.agent_id, &entry.service.id, now)
+                .granted_service(&entry.grant.agent_id, &entry.service.id, now)
                 .await?
-                .filter(|grant| grant.id == entry.grant.id)
+                .filter(|(_, grant)| grant.id == entry.grant.id)
             else {
                 continue;
             };

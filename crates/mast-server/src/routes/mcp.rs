@@ -360,7 +360,7 @@ async fn agent_has_bundle_grant(
         let Some(vault) = state.store.get_vault_by_id(&service.vault_id).await? else {
             continue;
         };
-        if super::agent_auth::active_grant(state, agent, &vault, &service, now)
+        if mast_access::agent::active_grant(&*state.store, agent, &vault, &service, now)
             .await?
             .is_some()
         {

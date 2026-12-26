@@ -1627,6 +1627,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mast-access"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "mast-core",
+ "mast-crypto",
+ "mast-store",
+]
+
+[[package]]
 name = "mast-broker"
 version = "0.1.0"
 dependencies = [
@@ -1639,6 +1649,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "mast-access",
  "mast-core",
  "mast-crypto",
  "mast-policy",
@@ -1724,6 +1735,7 @@ dependencies = [
  "bytes",
  "futures",
  "http",
+ "mast-access",
  "mast-core",
  "mast-crypto",
  "mast-policy",
@@ -1760,6 +1772,7 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "mast-access",
  "mast-broker",
  "mast-core",
  "mast-crypto",

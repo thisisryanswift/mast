@@ -5,6 +5,7 @@ members = [
     "crates/mast-crypto",
     "crates/mast-store",
     "crates/mast-policy",
+    "crates/mast-access",
     "crates/mast-mcp",
     "crates/mast-jit",
     "crates/mast-broker",
@@ -23,6 +24,7 @@ mast-core = { path = "crates/mast-core" }
 mast-crypto = { path = "crates/mast-crypto" }
 mast-store = { path = "crates/mast-store" }
 mast-policy = { path = "crates/mast-policy" }
+mast-access = { path = "crates/mast-access" }
 mast-mcp = { path = "crates/mast-mcp" }
 mast-jit = { path = "crates/mast-jit" }
 mast-broker = { path = "crates/mast-broker" }

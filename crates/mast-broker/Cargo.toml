@@ -13,6 +13,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 ipnet.workspace = true
+mast-access.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
 mast-policy.workspace = true
