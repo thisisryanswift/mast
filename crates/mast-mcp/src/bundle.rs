@@ -188,7 +188,14 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
     ) -> MastResult<Vec<Value>> {
         let mut visible = Vec::new();
         for entry in services {
-            let tools = self.gateway.bundle_catalog(&entry.service, now_ms).await?;
+            let tools = match self.gateway.bundle_catalog(&entry.service, now_ms).await {
+                Ok(tools) => tools,
+                Err(_error) => {
+                    // One un-enrolled, locked, or temporarily unreachable Service must not
+                    // hide healthy Services in the same curated Bundle.
+                    continue;
+                }
+            };
             // Live discovery may take time. Re-read the Grant and its Policy Rules
             // before exposing any catalog entries.
             let now = mast_core::now_ms().max(now_ms);

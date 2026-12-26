@@ -252,3 +252,48 @@ async fn password_change_from_a_stale_read_changes_nothing() {
     assert_eq!(live_sessions(&s, &[1, 2]).await, [1, 2]);
     assert!(s.list_all_audit_events_ordered().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn session_creation_requires_matching_password_and_pq_backfill_is_idempotent() {
+    let s = store().await;
+    let alice = user("alice");
+    s.create_user(&alice).await.unwrap();
+    let initial_key = pq_key(&alice, 1);
+    assert!(s.insert_user_pq_key_if_absent(&initial_key).await.unwrap());
+    // A second concurrent backfill must never overwrite an existing keypair.
+    assert!(
+        !s.insert_user_pq_key_if_absent(&pq_key(&alice, 9))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        s.get_user_pq_key(&alice.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .encrypted_secret_key,
+        vec![1; 8]
+    );
+
+    let mine = session(&alice, 1);
+    assert!(
+        s.create_session_if_password_matches(&mine, alice.password_hash.as_deref().unwrap())
+            .await
+            .unwrap()
+    );
+    s.update_user_password_and_pq_key(change(&alice, Some(initial_key), &mine))
+        .await
+        .unwrap();
+
+    // A login that verified the old password before the change must not mint a live session.
+    let stale_login = session(&alice, 2);
+    assert!(
+        !s.create_session_if_password_matches(
+            &stale_login,
+            alice.password_hash.as_deref().unwrap()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(live_sessions(&s, &[1, 2]).await, [1]);
+}

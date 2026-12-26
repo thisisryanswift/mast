@@ -264,6 +264,28 @@ async fn cross_user_grant_authorizes_bobs_service_and_routes_ask_to_bobs_vault()
     }
 }
 
+#[tokio::test]
+async fn bundle_tools_list_skips_un_enrolled_service_without_hiding_healthy_ones() {
+    let fixture = Fixture::new().await;
+    // Remove billing's credential (simulating an OAuth service not yet enrolled).
+    fixture
+        .store
+        .delete_credentials_for_service(&fixture.billing.id)
+        .await
+        .unwrap();
+    grant_for(&fixture.store, &fixture.alice, &fixture.agent, &fixture.dns).await;
+    grant_for(
+        &fixture.store,
+        &fixture.bob,
+        &fixture.agent,
+        &fixture.billing,
+    )
+    .await;
+
+    let listed = json_body(fixture.send(rpc("tools/list", json!({}))).await.unwrap()).await;
+    assert_eq!(tool_names(&listed), ["dns__read", "dns__review"]);
+}
+
 fn tool_names(response: &Value) -> Vec<&str> {
     response["result"]["tools"]
         .as_array()

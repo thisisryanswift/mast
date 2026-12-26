@@ -500,7 +500,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     quick_actions: None,
                 };
                 for user_id in &approvers {
-                    self.dispatch_alerts(user_id, &approval, &alert, now_ms)
+                    self.dispatch_alerts(user_id, &vault, &approval, &alert, now_ms)
                         .await;
                 }
                 self.publish_stream(
@@ -721,6 +721,21 @@ impl<S: Store + 'static> JitCoordinator<S> {
         // Read before committing: nothing after the commit may report a failure.
         let approvers = self.approvers(&vault).await?;
 
+        // Serialize against Vault Lock / Panic Lock: if an already-unlocked Vault was
+        // locked while we awaited above, refuse with VaultLocked instead of committing
+        // a Lease after Panic Lock cleared active Leases.
+        let _lock_guard = if approving && pending_unlock.is_none() {
+            let guard = self.unlocker.acquire_key_lock().await;
+            if self.vault_is_locked(&vault) {
+                return Err(MastError::VaultLocked(
+                    "vault was locked before approval could commit".into(),
+                ));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
         // 3. Decide, materialize the decision, and audit it in one transaction.
         let new_lease = |call_hash, remaining_uses, expires_at| {
             Box::new(EphemeralLease {
@@ -870,6 +885,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
     async fn dispatch_alerts(
         &self,
         user_id: &UserId,
+        vault: &Vault,
         approval: &ApprovalRequest,
         alert: &ApprovalAlert,
         now_ms: i64,
@@ -905,19 +921,40 @@ impl<S: Store + 'static> JitCoordinator<S> {
             };
             let store = Arc::clone(&self.store);
             let dispatcher = Arc::clone(&self.dispatcher);
+            let keyring = Arc::clone(self.unlocker.keyring());
             let mut alert = alert.clone();
             let user_id = user_id.clone();
-            let quick = config
-                .allows_quick_actions()
-                .then(|| (approval.clone(), self.config.quick_decide_url()));
+            let quick = (config.allows_quick_actions()
+                && crate::notify::is_quick_action_safe_url(&self.config.public_base_url))
+            .then(|| {
+                (
+                    approval.clone(),
+                    vault.clone(),
+                    self.config.quick_decide_url(),
+                )
+            });
             tokio::spawn(async move {
-                if let Some((approval, url)) = quick {
+                if let Some((approval, vault, url)) = quick {
+                    // Re-check live approval & lock state right before minting buttons so
+                    // delayed tasks never mint stale tokens after a decision or Vault Lock.
+                    let still_pending = store
+                        .get_approval_request(&approval.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|a| a.status == ApprovalStatus::Pending);
+                    if !still_pending {
+                        return;
+                    }
+                    let currently_locked = vault.lock_policy == VaultLockPolicy::RamLocked
+                        && !keyring.is_unlocked(&vault.id);
+                    alert.vault_locked = currently_locked;
                     match mint_quick_actions(
                         &*store,
                         &approval,
                         &user_id,
                         url,
-                        alert.vault_locked,
+                        currently_locked,
                         now_ms,
                     )
                     .await

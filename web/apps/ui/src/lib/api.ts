@@ -84,9 +84,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   let stepUpHandler: StepUpHandler | undefined = opts.onStepUpRequired;
   let unauthorizedHandler: UnauthorizedHandler | undefined = opts.onUnauthorized;
 
-  /** Login/step-up/registration errors are expected 401s, not an expired session. */
+  /** Login/step-up/registration errors are expected 401s; change-password 401 means expired session. */
   const fail = (path: string, err: ApiError): never => {
-    if (err.status === 401 && !path.startsWith("/auth/") && unauthorizedHandler) unauthorizedHandler(err);
+    const isAuthAttempt = path.startsWith("/auth/") && path !== "/auth/change-password";
+    if (err.status === 401 && !isAuthAttempt && unauthorizedHandler) unauthorizedHandler(err);
     throw err;
   };
 

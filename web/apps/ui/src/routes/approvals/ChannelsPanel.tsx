@@ -191,7 +191,7 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
             <div className="flex flex-col gap-1">
               <label htmlFor={quickId} className="text-sm">Enable one-tap notification actions (Approve Once / Deny)</label>
               <p id={`${quickId}-hint`} className="text-xs text-muted">
-                Recommended only for private/self-hosted ntfy servers. Locked RAM-Locked Vaults still require opening MAST.
+                Requires HTTPS and a private, access-controlled ntfy topic. Any topic reader can Approve Once or Deny without Passkey step-up; locked RAM-Locked Vaults still require opening MAST.
               </p>
             </div>
           </div>

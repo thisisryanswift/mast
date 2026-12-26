@@ -225,6 +225,10 @@ impl ApprovalRepo for SqliteStore {
                  decided_by_user_id = ?, decided_at = ? \
                  WHERE id = ? AND status = 'pending' AND expires_at > ? \
                    AND EXISTS ( \
+                       SELECT 1 FROM users u \
+                       WHERE u.id = ? AND u.disabled_at IS NULL \
+                   ) \
+                   AND EXISTS ( \
                        SELECT 1 FROM services s \
                        JOIN vault_members vm ON vm.vault_id = s.vault_id \
                        WHERE s.id = approval_requests.service_id \
@@ -239,6 +243,7 @@ impl ApprovalRepo for SqliteStore {
             .bind(now_ms)
             .bind(approval_id.as_str())
             .bind(checked_at)
+            .bind(decided_by.as_str())
             .bind(decided_by.as_str())
             .fetch_optional(&mut *tx)
             .await,

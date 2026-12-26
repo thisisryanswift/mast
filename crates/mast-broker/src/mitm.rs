@@ -168,6 +168,8 @@ impl MitmCa {
         }
         let private = KeyPair::generate().map_err(ca_error)?;
         let mut params = CertificateParams::new(vec![host.to_owned()]).map_err(ca_error)?;
+        // Required by strict X.509 validators (e.g. Python 3.13+ VERIFY_X509_STRICT).
+        params.use_authority_key_identifier_extension = true;
         let unix_now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| MastError::Crypto("proxy certificate clock unavailable".into()))?;
@@ -414,7 +416,8 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                 authority,
             }
         } else {
-            check_passthrough(&agent, &vault, "CONNECT host unmatched")?;
+            self.check_passthrough(&agent, &vault, now_ms(), "CONNECT host unmatched")
+                .await?;
             let url = url::Url::parse(&format!("https://{authority}/"))
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
             let addresses = validate_outbound_url(&url, &self.passthrough_egress).await?;
@@ -615,7 +618,13 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         let route = || async {
             let access = self.route(&login, &host, &raw_path).await?;
             if access.service.is_none() {
-                check_passthrough(&access.agent, &access.vault, "HTTP host unmatched")?;
+                self.check_passthrough(
+                    &access.agent,
+                    &access.vault,
+                    access.now_ms,
+                    "HTTP host unmatched",
+                )
+                .await?;
             }
             Ok::<_, ProxyFailure>(access)
         };
@@ -723,6 +732,43 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             .await?;
         Ok(broker_reply(reply))
     }
+
+    /// Passthrough requires `unmatched_host_policy = passthrough`, Vault ownership, AND
+    /// at least one active Grant for this Agent in the Vault so ungranted Agents owned by
+    /// the same User cannot hijack open public egress.
+    async fn check_passthrough(
+        &self,
+        agent: &Agent,
+        vault: &Vault,
+        now_ms: i64,
+        message: &'static str,
+    ) -> Result<(), ProxyFailure> {
+        if vault.unmatched_host_policy != UnmatchedHostPolicy::Passthrough
+            || agent.owner_user_id != vault.owner_user_id
+        {
+            return Err(ProxyFailure::forbidden("forbidden", message));
+        }
+        let grants = self
+            .broker
+            .store
+            .list_grants_for_user(
+                &vault.owner_user_id,
+                &mast_store::GrantListFilter {
+                    agent_id: Some(agent.id.clone()),
+                    service_id: None,
+                    vault_id: Some(vault.id.clone()),
+                },
+            )
+            .await?;
+        let has_active_grant = grants.iter().any(|grant| {
+            grant.revoked_at.is_none() && grant.expires_at.is_none_or(|exp| exp > now_ms)
+        });
+        if has_active_grant {
+            Ok(())
+        } else {
+            Err(ProxyFailure::forbidden("forbidden", message))
+        }
+    }
 }
 
 /// Who sent a request, and the enabled Service it is for, if any.
@@ -733,21 +779,6 @@ struct RequestAccess {
     /// Canonical form of the request path.
     path: String,
     now_ms: i64,
-}
-
-fn check_passthrough(
-    agent: &Agent,
-    vault: &Vault,
-    message: &'static str,
-) -> Result<(), ProxyFailure> {
-    // Passthrough has no Service or Grant, so only the Vault owner can use it.
-    if vault.unmatched_host_policy == UnmatchedHostPolicy::Passthrough
-        && agent.owner_user_id == vault.owner_user_id
-    {
-        Ok(())
-    } else {
-        Err(ProxyFailure::forbidden("forbidden", message))
-    }
 }
 
 async fn request_body(body: Incoming) -> Result<Bytes, ProxyFailure> {
@@ -929,5 +960,23 @@ fn status_for_authentication(error: MastError) -> StatusCode {
     match error {
         MastError::Unauthorized(_) => StatusCode::PROXY_AUTHENTICATION_REQUIRED,
         error => status_for_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mitm_leaf_cert_embeds_authority_key_identifier() {
+        let ca = MitmCa::generate().unwrap();
+        let leaf = ca.leaf("api.example.test").unwrap();
+        // X.509 Authority Key Identifier OID 2.5.29.35 (required by Python 3.13+ VERIFY_X509_STRICT).
+        let aki_oid = [0x06u8, 0x03, 0x55, 0x1d, 0x23];
+        let cert_der = leaf.cert[0].as_ref();
+        assert!(
+            cert_der.windows(aki_oid.len()).any(|w| w == aki_oid),
+            "generated MITM leaf certificate is missing Authority Key Identifier extension"
+        );
     }
 }

@@ -28,6 +28,8 @@ Environment=RUST_LOG=info,sqlx=warn
 Environment=MAST_PUBLIC_URL=http://localhost:8443
 #Environment=MAST_PROXY_BIND=0.0.0.0:8446
 #Environment=MAST_JIT_HOLD_SECS=60
+# Browser session lifetime in hours (1-720; default 168 = 7 days). Step-up stays short.
+#Environment=MAST_SESSION_TTL_HOURS=168
 #Environment=MAST_OIDC_CONFIG=/config/oidc.json
 #Volume=%h/.config/mast/oidc.json:/config/oidc.json:ro,Z
 ReadOnly=true

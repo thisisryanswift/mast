@@ -138,6 +138,12 @@ pub async fn create(
     }
     let normalized = normalize_channel_config(kind, &body.config)?;
     let config = ChannelConfig::from_kind_and_json(kind, &normalized)?;
+    if config.allows_quick_actions() && !mast_jit::is_quick_action_safe_url(&state.public_base_url)
+    {
+        return Err(ApiError::validation(
+            "Quick actions require MAST public_base_url to use HTTPS (or loopback for local testing)",
+        ));
+    }
     let now = now_ms();
     let id = NotificationChannelId::new();
     let channel = NotificationChannel {

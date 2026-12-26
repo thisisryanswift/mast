@@ -992,6 +992,47 @@ async fn unmatched_connect_requires_vault_opt_in_and_validated_egress() {
     let audit = fixture.store.list_all_audit_events_ordered().await.unwrap();
     assert_eq!(audit.len(), 2);
     assert_eq!(audit[1].event_type, "http.proxy_passthrough");
+
+    // An Agent of the same owner with NO Grant on the passthrough Vault must be refused.
+    let ungranted_agent = Agent {
+        id: AgentId::new(),
+        owner_user_id: fixture.vault.owner_user_id.clone(),
+        slug: "ungranted".into(),
+        display_name: "Ungranted".into(),
+        description: String::new(),
+        disabled_at: None,
+        created_at: NOW,
+        updated_at: NOW,
+    };
+    fixture.store.create_agent(&ungranted_agent).await.unwrap();
+    let ungranted_token = generate_agent_token();
+    fixture
+        .store
+        .create_agent_token(&AgentToken {
+            id: AgentTokenId::new(),
+            agent_id: ungranted_agent.id.clone(),
+            token_prefix: ungranted_token.prefix.clone(),
+            token_hash: ungranted_token.hash.clone(),
+            label: "ungranted".into(),
+            expires_at: None,
+            last_used_at: None,
+            revoked_at: None,
+            created_at: NOW,
+        })
+        .await
+        .unwrap();
+    let (_, headers) = connect_request(
+        address,
+        &target_address,
+        &ungranted_token,
+        &fixture.vault.slug,
+    )
+    .await;
+    assert!(
+        headers.starts_with("http/1.1 403 "),
+        "ungranted agent must not use passthrough vault: {headers}"
+    );
+
     upstream.abort();
     proxy.abort();
 }

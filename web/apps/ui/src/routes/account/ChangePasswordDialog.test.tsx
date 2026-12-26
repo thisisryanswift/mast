@@ -46,14 +46,23 @@ describe("ChangePasswordDialog", () => {
     expect(screen.queryByLabelText("Current password")).not.toBeInTheDocument();
   });
 
-  it("shows the server's refusal and keeps the form open", async () => {
+  it("shows a 403 wrong-password refusal inline and keeps the form open", async () => {
     const onUnauthorized = vi.fn();
-    const fetch = respond(401, { error: { code: "unauthorized", message: "Current password is incorrect" } });
+    const fetch = respond(403, { error: { code: "forbidden", message: "Invalid password" } });
     renderWithApi(<ChangePasswordDialog open onClose={() => {}} />, createApiClient({ fetch, onUnauthorized }));
     await fill("wrong-password", NEXT, NEXT);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Current password is incorrect");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid password");
     expect(screen.getByLabelText("New password")).toHaveValue(NEXT);
     expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it("triggers session reset on 401 expired session", async () => {
+    const onUnauthorized = vi.fn();
+    const fetch = respond(401, { error: { code: "unauthorized", message: "Authentication required" } });
+    renderWithApi(<ChangePasswordDialog open onClose={() => {}} />, createApiClient({ fetch, onUnauthorized }));
+    await fill(OLD, NEXT, NEXT);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Authentication required");
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
 
   it("opens from the top bar, beside Passkeys", async () => {

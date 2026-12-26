@@ -297,6 +297,8 @@ pub async fn quick_decide(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let now = now_ms();
+    // Bound unauthenticated admission before touching SQLite or the serialized audit writer.
+    state.auth_limiter.check_and_record("quick_decide", now)?;
     let hash = bearer_token(&headers)
         .and_then(|token| mast_crypto::hash_action_token(token.expose_secret()));
     let Some(hash) = hash else {
@@ -352,13 +354,6 @@ pub async fn quick_decide(
         Ok(output) => decision_response(&state, &output).await,
         Err(error) => {
             audit_quick_denied(&state, Some(&token), error.api_code()).await?;
-            if matches!(error, MastError::Conflict(_)) {
-                // Usually already decided or expired, so its other buttons are dead too.
-                state
-                    .store
-                    .invalidate_approval_action_tokens(&token.approval_request_id, now)
-                    .await?;
-            }
             Err(match error {
                 MastError::VaultLocked(_) => {
                     ApiError::vault_locked("Vault is locked; open MAST to unlock and approve")

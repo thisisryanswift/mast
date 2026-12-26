@@ -28,7 +28,7 @@ function ChangePasswordPanel({ onClose }: { onClose: () => void }) {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!form.current) return setError("Enter your current password.");
-    if (form.next.length < MIN_PASSWORD) return setError(`New password must be at least ${MIN_PASSWORD} characters.`);
+    if (Array.from(form.next).length < MIN_PASSWORD) return setError(`New password must be at least ${MIN_PASSWORD} characters.`);
     if (form.next !== form.confirm) return setError("New passwords do not match.");
     setBusy(true);
     setError(null);

@@ -557,7 +557,7 @@ type VaultMemberDto = {
     - `ram_locked` Vault that is locked: `Deny` and an `Unlock & Approve` link only. No `approve_once` token is minted.
   - `approve_lease` and `promote_allow` are never available as quick actions. `POST /api/v1/notifications/channels/:id/test` never sends action buttons.
   - Each button holds its own opaque `mast_act_<base64url>` token (256-bit, stored only as a SHA-512 digest) bound to one Approval Request, `call_hash`, recipient User, and action. It expires with the Approval Request and works once.
-  - **Trust note:** a button skips Passkey / password step-up. Anyone who can read the ntfy topic, including the ntfy server operator, can use it. Enable this only for a private, access-controlled topic. Deleting a channel does not revoke tokens already sent; they end when their Approval Request is decided or expires.
+  - **Transport & trust requirements:** enabling `allow_quick_actions` requires HTTPS (or loopback `http://127.0.0.1` / `localhost` / `[::1]` for local testing) on both the ntfy server URL and MAST's `public_base_url`; otherwise creation returns `422 validation_error` and delivery refuses to send action tokens. A button skips Passkey / password step-up: anyone who can read the ntfy topic, including the ntfy server operator, can use it. Enable this only for a private, access-controlled topic. Deleting a channel does not revoke tokens already sent; they end when their Approval Request is decided or expires.
 
 - `POST /api/v1/approvals/quick-decide` (`Authorization: Bearer mast_act_...`; no session cookie or `X-MAST-CSRF`; the request body is ignored)
   Response `200 OK`: `{ "approval": ApprovalRequestDto, "lease_id"?: string }` (`lease_id` only for `approve_once`)

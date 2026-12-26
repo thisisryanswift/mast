@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use mast_core::*;
 use sqlx::SqliteConnection;
 
-use super::{exec_done, map_all, map_opt};
+use super::{affected, exec_done, map_all, map_opt};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
@@ -169,6 +169,27 @@ impl UserPqKeyRepo for SqliteStore {
     async fn upsert_user_pq_key(&self, k: &UserPqKey) -> MastResult<()> {
         let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
         upsert_pq_key(&mut conn, k).await
+    }
+
+    async fn insert_user_pq_key_if_absent(&self, k: &UserPqKey) -> MastResult<bool> {
+        affected(
+            sqlx::query(
+                "INSERT OR IGNORE INTO user_pq_keys (user_id, key_version, suite_id, public_key, \
+                 kdf_params_json, encrypted_secret_key, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(k.user_id.as_str())
+            .bind(k.key_version)
+            .bind(k.suite_id.as_str())
+            .bind(&k.public_key)
+            .bind(&k.kdf_params_json)
+            .bind(&k.encrypted_secret_key)
+            .bind(k.created_at)
+            .bind(k.updated_at)
+            .execute(self.pool())
+            .await,
+        )
+        .map(|n| n > 0)
     }
 
     async fn get_user_pq_key(&self, user_id: &UserId) -> MastResult<Option<UserPqKey>> {

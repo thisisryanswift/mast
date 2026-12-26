@@ -199,7 +199,10 @@ pub async fn lock(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let vault = require_vault_editor(&state, &auth, &id).await?;
-    state.keyring.lock(&vault.id);
+    {
+        let _key_guard = state.vault_key_lock.lock().await;
+        state.keyring.lock(&vault.id);
+    }
     audit_user(
         &*state.store,
         &auth.user.id,
@@ -298,12 +301,15 @@ pub async fn panic_lock(State(state): State<AppState>, auth: AuthUser) -> ApiRes
 
     let now = now_ms();
     let mut locked = Vec::new();
-    for (vault, role) in state.store.list_vaults_for_member(&auth.user.id).await? {
-        // Panic Lock covers every RAM-Locked Vault the User may lock (`owner`/`editor`).
-        if vault.lock_policy == VaultLockPolicy::RamLocked && role.can_edit_services() {
-            let _ = state.store.revoke_leases_for_vault(&vault.id, now).await?;
-            if state.keyring.lock(&vault.id) {
-                locked.push(vault.id.to_string());
+    {
+        let _key_guard = state.vault_key_lock.lock().await;
+        for (vault, role) in state.store.list_vaults_for_member(&auth.user.id).await? {
+            // Panic Lock covers every RAM-Locked Vault the User may lock (`owner`/`editor`).
+            if vault.lock_policy == VaultLockPolicy::RamLocked && role.can_edit_services() {
+                let _ = state.store.revoke_leases_for_vault(&vault.id, now).await?;
+                if state.keyring.lock(&vault.id) {
+                    locked.push(vault.id.to_string());
+                }
             }
         }
     }

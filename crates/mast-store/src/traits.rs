@@ -62,6 +62,13 @@ pub trait UserRepo: Send + Sync {
     async fn delete_passkey(&self, user_id: &UserId, id: &PasskeyId) -> MastResult<bool>;
 
     async fn create_session(&self, session: &UserSession) -> MastResult<()>;
+    /// Inserts `session` only if the User is enabled and still holds `expected_password_hash`.
+    /// Returns `false` if a concurrent password change or disablement intervened.
+    async fn create_session_if_password_matches(
+        &self,
+        session: &UserSession,
+        expected_password_hash: &str,
+    ) -> MastResult<bool>;
     /// Returns the session for `token_hash` only if it has not expired at `now_ms`.
     async fn get_session_by_hash(
         &self,
@@ -538,6 +545,9 @@ pub trait VaultMemberRepo: Send + Sync {
 #[async_trait]
 pub trait UserPqKeyRepo: Send + Sync {
     async fn upsert_user_pq_key(&self, key: &UserPqKey) -> MastResult<()>;
+    /// Inserts a per-User PQ keypair only if the User has none yet (`INSERT OR IGNORE`),
+    /// so lazy login backfill can never overwrite a keypair created by a password change.
+    async fn insert_user_pq_key_if_absent(&self, key: &UserPqKey) -> MastResult<bool>;
     async fn get_user_pq_key(&self, user_id: &UserId) -> MastResult<Option<UserPqKey>>;
 }
 

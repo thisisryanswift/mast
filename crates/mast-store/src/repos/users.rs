@@ -255,6 +255,33 @@ impl UserRepo for SqliteStore {
         )
     }
 
+    async fn create_session_if_password_matches(
+        &self,
+        s: &UserSession,
+        expected_password_hash: &str,
+    ) -> MastResult<bool> {
+        affected(
+            sqlx::query(
+                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, expires_at, \
+                 created_at) \
+                 SELECT ?, ?, ?, ?, ?, ? \
+                 FROM users \
+                 WHERE id = ? AND disabled_at IS NULL AND password_hash = ?",
+            )
+            .bind(s.id.as_str())
+            .bind(s.user_id.as_str())
+            .bind(&s.token_hash)
+            .bind(s.step_up_at)
+            .bind(s.expires_at)
+            .bind(s.created_at)
+            .bind(s.user_id.as_str())
+            .bind(expected_password_hash)
+            .execute(self.pool())
+            .await,
+        )
+        .map(|n| n > 0)
+    }
+
     async fn get_session_by_hash(
         &self,
         token_hash: &[u8],

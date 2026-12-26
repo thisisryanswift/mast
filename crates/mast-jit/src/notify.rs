@@ -143,9 +143,16 @@ impl ChannelConfig {
                 topic,
                 priority,
                 tags,
+                allow_quick_actions,
                 ..
             } => {
                 parse_http_url(base_url)?;
+                if *allow_quick_actions && !is_quick_action_safe_url(base_url) {
+                    return Err(MastError::Validation(
+                        "ntfy quick actions require an https:// server URL (or loopback for local testing)"
+                            .into(),
+                    ));
+                }
                 if topic.is_empty()
                     || topic.len() > 64
                     || !topic
@@ -240,6 +247,30 @@ impl Drop for ChannelConfig {
             }
         }
     }
+}
+
+/// Quick-action tokens carry live decision authority and MUST traverse HTTPS (with
+/// explicit loopback HTTP allowed for local development and tests).
+pub fn is_quick_action_safe_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() == "https" && url.host_str().is_some() {
+        return true;
+    }
+    if url.scheme() == "http" {
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+        return trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    false
 }
 
 fn parse_http_url(raw: &str) -> MastResult<reqwest::Url> {
@@ -402,7 +433,18 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
                 if !tags.is_empty() {
                     request = request.header("Tags", tags.join(","));
                 }
-                if *allow_quick_actions && let Some(tokens) = &alert.quick_actions {
+                if *allow_quick_actions
+                    && is_quick_action_safe_url(base_url)
+                    && let Some(tokens) = &alert.quick_actions
+                    && tokens
+                        .deny_url
+                        .as_deref()
+                        .is_none_or(is_quick_action_safe_url)
+                    && tokens
+                        .approve_once_url
+                        .as_deref()
+                        .is_none_or(is_quick_action_safe_url)
+                {
                     request = request.header("Actions", ntfy_actions(alert, tokens)?);
                 }
                 if let Some(token) = bearer_token {

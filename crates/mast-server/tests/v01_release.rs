@@ -2269,3 +2269,129 @@ async fn set_step_up(h: &Harness, at: i64) {
     let id = session.unwrap().unwrap().id;
     h.state.store.update_session_step_up(&id, at).await.unwrap();
 }
+
+#[tokio::test]
+async fn v02_security_regressions_quick_action_https_and_stale_unlock() {
+    // 1. Plain HTTP non-loopback ntfy server cannot enable quick actions.
+    let mut h = Harness::start().await;
+    let _personal = h.setup_alice().await;
+    let bad_ntfy = h
+        .post(
+            "/api/v1/notifications/channels",
+            json!({
+                "kind": "ntfy",
+                "display_name": "cleartext-ntfy",
+                "config": {
+                    "server_url": "http://ntfy.example.test",
+                    "topic": "approvals",
+                    "allow_quick_actions": true
+                },
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_ntfy.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        bad_ntfy.body
+    );
+
+    // 2. Non-HTTPS non-loopback public_base_url refuses allow_quick_actions even for HTTPS ntfy.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
+    let config = ServerConfig::new("http://mast.example.test".to_string());
+    let state = AppState::new(store, Key256::generate(), config).unwrap();
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        mast_server::serve(listener, server_state).await.unwrap();
+    });
+    let mut h_http = Harness {
+        base,
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        cookie: None,
+        state,
+        _server: server,
+    };
+    let _ = h_http.setup_alice().await;
+    let bad_public = h_http
+        .post(
+            "/api/v1/notifications/channels",
+            json!({
+                "kind": "ntfy",
+                "display_name": "https-ntfy-http-mast",
+                "config": {
+                    "server_url": "https://ntfy.example.test",
+                    "topic": "approvals",
+                    "allow_quick_actions": true
+                },
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_public.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        bad_public.body
+    );
+
+    // 3. A Vault key unwrapped under an old password cannot be published after password change.
+    use mast_store::UserRepo;
+    let vault_reply = h
+        .post(
+            "/api/v1/vaults",
+            json!({"slug": "race-vault", "display_name": "Race Vault", "lock_policy": "ram_locked"}),
+        )
+        .await;
+    assert_eq!(vault_reply.status, StatusCode::CREATED);
+    let vault_id = VaultId::from_string(vault_reply.body["vault"]["id"].as_str().unwrap());
+    let vault = h
+        .state
+        .store
+        .get_vault_by_id(&vault_id)
+        .await
+        .unwrap()
+        .unwrap();
+    h.post(
+        &format!("/api/v1/vaults/{}/lock", vault_id.as_str()),
+        json!({}),
+    )
+    .await;
+    let alice = h
+        .state
+        .store
+        .get_user_by_username("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_unwrapped = h
+        .state
+        .vault_unlocker
+        .unwrap_key(&vault, &alice.id, &SecretString::from(PASSWORD.to_string()))
+        .await
+        .unwrap();
+
+    // Change Alice's password before the stale unwrap reaches publication.
+    let changed = h
+        .post(
+            "/api/v1/auth/change-password",
+            json!({"current_password": PASSWORD, "new_password": "new passphrase after race"}),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    let err = h
+        .state
+        .vault_unlocker
+        .prepare(stale_unwrapped)
+        .await
+        .err()
+        .expect("stale unlock after password change must be refused");
+    assert!(matches!(err, MastError::Conflict(_)), "{err:?}");
+    assert!(!h.state.keyring.is_unlocked(&vault_id));
+}

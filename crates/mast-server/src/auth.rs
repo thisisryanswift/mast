@@ -95,6 +95,42 @@ pub async fn create_session(
         created_at: now,
     };
     state.store.create_session(&session).await?;
+    session_cookie_header(state, token, session)
+}
+
+/// Creates a password-login session only if the User is still enabled and holds
+/// `expected_password_hash`, preventing an old-password login from surviving a concurrent
+/// password change.
+pub async fn create_session_for_password(
+    state: &AppState,
+    user: &User,
+    expected_password_hash: &str,
+) -> ApiResult<Option<(UserSession, HeaderValue)>> {
+    let (token, token_hash) = generate_session_token();
+    let now = now_ms();
+    let session = UserSession {
+        id: SessionId::new(),
+        user_id: user.id.clone(),
+        token_hash,
+        step_up_at: Some(now),
+        expires_at: now + state.session_ttl_ms,
+        created_at: now,
+    };
+    if !state
+        .store
+        .create_session_if_password_matches(&session, expected_password_hash)
+        .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(session_cookie_header(state, token, session)?))
+}
+
+fn session_cookie_header(
+    state: &AppState,
+    token: SecretString,
+    session: UserSession,
+) -> ApiResult<(UserSession, HeaderValue)> {
     let cookie = format!(
         "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
         token.expose_secret(),

@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::ApiJson;
 use crate::auth::{
-    AuthUser, authenticate, clear_cookie, create_session, hash_token, require_step_up,
-    session_token_from_headers, set_cookie_headers,
+    AuthUser, authenticate, clear_cookie, create_session, create_session_for_password, hash_token,
+    require_step_up, session_token_from_headers, set_cookie_headers,
 };
 use crate::dto::{passkey_dto, user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
@@ -46,12 +46,8 @@ pub async fn ensure_user_pq_key_blocking(
         .await
         .map_err(|_| ApiError::internal())??
     };
-    // A concurrent login may have created one meanwhile; never replace it.
-    if state.store.get_user_pq_key(user_id).await?.is_some() {
-        return Ok(false);
-    }
-    state.store.upsert_user_pq_key(&key).await?;
-    Ok(true)
+    // Atomic insert-if-absent so a concurrent password change's keypair is never overwritten.
+    Ok(state.store.insert_user_pq_key_if_absent(&key).await?)
 }
 
 pub async fn health() -> Json<Value> {
@@ -151,7 +147,18 @@ pub async fn login(
     .await
     .map_err(|_| ApiError::internal())?;
     drop(_permit);
-    let Some(user) = user.filter(|_| verified) else {
+    let Some(verified_hash) = user
+        .as_ref()
+        .filter(|_| verified)
+        .and_then(|u| u.password_hash.clone())
+    else {
+        audit_login_failure(&state, &username).await?;
+        return Err(ApiError::unauthorized("Invalid username or password"));
+    };
+    let user = user.expect("checked above");
+    let Some((session, cookie)) =
+        create_session_for_password(&state, &user, &verified_hash).await?
+    else {
         audit_login_failure(&state, &username).await?;
         return Err(ApiError::unauthorized("Invalid username or password"));
     };
@@ -169,7 +176,6 @@ pub async fn login(
         )
         .await?;
     }
-    let (session, cookie) = create_session(&state, &user).await?;
     vault_keys::audit_user(
         &*state.store,
         &user.id,
@@ -386,17 +392,22 @@ pub async fn change_password(
         reason: "account password changed; other sessions revoked".into(),
         sanitized_meta_json: json!({ "pq_key_created": previous_pq_key.is_none() }).to_string(),
     };
-    state
-        .store
-        .update_user_password_and_pq_key(PasswordChange {
-            user,
-            new_password_hash,
-            previous_pq_key,
-            new_pq_key,
-            keep_session: auth.session.id,
-            audit_event,
-            now_ms: now,
-        })
-        .await?;
+    {
+        // Serialize against in-flight PQ unlocks so an old-password unlock cannot publish
+        // its Vault Key after the password has changed.
+        let _key_guard = state.vault_key_lock.lock().await;
+        state
+            .store
+            .update_user_password_and_pq_key(PasswordChange {
+                user,
+                new_password_hash,
+                previous_pq_key,
+                new_pq_key,
+                keep_session: auth.session.id,
+                audit_event,
+                now_ms: now,
+            })
+            .await?;
+    }
     Ok(Json(json!({ "changed": true })))
 }

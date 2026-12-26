@@ -38,6 +38,9 @@ impl From<MastError> for UnlockError {
 pub struct UnwrappedVaultKey {
     vault_id: VaultId,
     kek_version: i64,
+    /// When unwrapped via a User's PQ keypair, records `(user_id, encrypted_secret_key)`
+    /// so `prepare()` refuses publication if the account password changed mid-KDF.
+    pq_seal: Option<(UserId, Vec<u8>)>,
     key: Key256,
 }
 
@@ -47,6 +50,16 @@ impl UnwrappedVaultKey {
         Self {
             vault_id: vault.id.clone(),
             kek_version: vault.kek_version,
+            pq_seal: None,
+            key,
+        }
+    }
+
+    fn with_pq_seal(vault: &Vault, key: Key256, user_id: UserId, sealed: Vec<u8>) -> Self {
+        Self {
+            vault_id: vault.id.clone(),
+            kek_version: vault.kek_version,
+            pq_seal: Some((user_id, sealed)),
             key,
         }
     }
@@ -99,6 +112,11 @@ impl<S: Store + ?Sized> VaultUnlocker<S> {
         &self.keyring
     }
 
+    /// Acquires the shared Vault Key / lock-transition guard.
+    pub async fn acquire_key_lock(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.key_lock).lock_owned().await
+    }
+
     /// Unwraps the Vault Key for `user_id`: with their account password if they have a
     /// `user_pq_wrapped` wrapper (it unseals their ML-KEM-768 + X25519 secret key), else
     /// with the legacy Vault master password.
@@ -139,26 +157,50 @@ impl<S: Store + ?Sized> VaultUnlocker<S> {
             .await
             .map_err(|_| MastError::Internal("password derivation unavailable".into()))?;
         let (row, password) = (vault.clone(), password.clone());
-        let key = tokio::task::spawn_blocking(move || {
+        let (key, pq_seal) = tokio::task::spawn_blocking(move || {
             // Held by the thread doing the work: a caller that goes away must not free
             // its slot while the derivation is still running.
             let _permit = permit;
-            member
-                .and_then(|(wrapper, pq_key)| {
+            if let Some((wrapper, pq_key)) = member
+                && let Some(key) =
                     unwrap_with_user_pq_key(&row, &pq_key, &wrapper.wrapped_vk, &password)
-                })
-                .or_else(|| unwrap_with_master_password(&row, &wrappers, &password))
+            {
+                return Some((key, Some((pq_key.user_id, pq_key.encrypted_secret_key))));
+            }
+            unwrap_with_master_password(&row, &wrappers, &password).map(|key| (key, None))
         })
         .await
         .map_err(|_| MastError::Internal("password derivation failed".into()))?
         .ok_or(UnlockError::WrongPassword)?;
-        Ok(UnwrappedVaultKey::new(vault, key))
+        Ok(match pq_seal {
+            Some((uid, sealed)) => UnwrappedVaultKey::with_pq_seal(vault, key, uid, sealed),
+            None => UnwrappedVaultKey::new(vault, key),
+        })
     }
 
-    /// Waits for any running rotation, then checks that `unwrapped` is still the current
-    /// Vault Key. Fails with `Conflict` if it was rotated since.
+    /// Waits for any running rotation or password change, then checks that `unwrapped` is
+    /// still valid (current `kek_version`, enabled User, and unchanged PQ seal).
     pub async fn prepare(&self, unwrapped: UnwrappedVaultKey) -> MastResult<PendingUnlock> {
         let key_guard = Arc::clone(&self.key_lock).lock_owned().await;
+        if let Some((user_id, expected_sealed)) = &unwrapped.pq_seal {
+            let enabled = self
+                .store
+                .get_user_by_id(user_id)
+                .await?
+                .is_some_and(|u| u.disabled_at.is_none());
+            if !enabled {
+                return Err(MastError::Unauthorized("Account is disabled".into()));
+            }
+            let current = self.store.get_user_pq_key(user_id).await?;
+            if current
+                .as_ref()
+                .is_none_or(|k| k.encrypted_secret_key != *expected_sealed)
+            {
+                return Err(MastError::Conflict(
+                    "Account password changed during unlock; try again".into(),
+                ));
+            }
+        }
         let vault = self
             .store
             .get_vault_by_id(&unwrapped.vault_id)

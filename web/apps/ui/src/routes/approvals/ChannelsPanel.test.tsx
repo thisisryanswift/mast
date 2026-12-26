@@ -73,7 +73,7 @@ describe("ChannelsPanel", () => {
     await userEvent.type(form.getByLabelText("Topic"), "approvals");
     const box = form.getByRole("checkbox", { name: OPT_IN });
     expect(box).not.toBeChecked();
-    expect(box).toHaveAccessibleDescription(/private\/self-hosted ntfy servers/);
+    expect(box).toHaveAccessibleDescription(/Requires HTTPS and a private, access-controlled ntfy topic/);
     if (optIn) await userEvent.click(box);
     await userEvent.click(form.getByRole("button", { name: "Add channel" }));
 
