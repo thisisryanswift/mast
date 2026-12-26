@@ -198,7 +198,15 @@ pub async fn checkout(
                 )
                 .await?;
             match outcome {
-                JitOutcome::ApprovedInline { .. } => checkout(true).await,
+                JitOutcome::ApprovedInline { .. } => {
+                    // The hold can last a minute: the token may have lapsed meanwhile. The
+                    // broker re-checks everything else, but never sees the token.
+                    let current = authenticate_agent(&state, &headers, &path, now_ms()).await?;
+                    if current.id != agent.id {
+                        return Err(ApiError::unauthorized("Valid Agent token required"));
+                    }
+                    checkout(true).await
+                }
                 JitOutcome::PendingTicket {
                     approval_id,
                     review_path,

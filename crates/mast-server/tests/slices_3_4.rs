@@ -930,6 +930,89 @@ async fn generic_login_break_glass_checkout_with_jit() {
     assert_audit_valid(&mut h).await;
 }
 
+/// The human may take a minute to approve. The token must still be good afterwards.
+#[tokio::test]
+async fn an_approved_checkout_is_refused_if_the_token_lapsed_while_waiting() {
+    use mast_core::{AgentId, AgentToken, AgentTokenId, now_ms};
+    use mast_store::AgentRepo;
+    const LOGIN_PASSWORD: &str = "break-glass-pa55word-value";
+    let mut h = Harness::start_with(|config| config.jit_hold = Duration::from_secs(20)).await;
+    let personal = h.setup().await;
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{personal}/services"),
+            json!({
+                "slug": "db-admin", "display_name": "DB Admin", "service_kind": "generic_secret",
+                "auth_mode": "http_basic",
+                "generic_login": {"username": "dbadmin", "password": LOGIN_PASSWORD, "allow_break_glass_checkout": true}
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let (agent_id, _) = h.agent_with_token("oncall").await;
+    h.grant(
+        &agent_id,
+        &service_id,
+        json!([{"capability": "secret:checkout", "effect": "ask"}]),
+    )
+    .await;
+
+    for expires in [false, true] {
+        let expires_at = expires.then(|| now_ms() + 1_500);
+        let generated = mast_crypto::generate_agent_token();
+        let token = AgentToken {
+            id: AgentTokenId::new(),
+            agent_id: AgentId::from(agent_id.as_str()),
+            label: "short".into(),
+            token_prefix: generated.prefix,
+            token_hash: generated.hash,
+            expires_at,
+            revoked_at: None,
+            last_used_at: None,
+            created_at: now_ms(),
+        };
+        h.state.store.create_agent_token(&token).await.unwrap();
+        let request = tokio::spawn(
+            h.client
+                .post(format!(
+                    "{}/api/v1/services/{service_id}/secret/checkout",
+                    h.base
+                ))
+                .bearer_auth(generated.plaintext.expose_secret())
+                .json(&json!({"reason": format!("incident, expires: {expires}")}))
+                .send(),
+        );
+        let approval = wait_for_pending(&mut h, "db-admin").await;
+        match expires_at {
+            Some(at) => {
+                let left = u64::try_from(at - now_ms()).unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(left + 50)).await;
+            }
+            None => {
+                let revoked = h.state.store.revoke_agent_token(&token.id, now_ms()).await;
+                assert!(revoked.unwrap());
+            }
+        }
+        let decided = h
+            .post(
+                &format!(
+                    "/api/v1/approvals/{}/decide",
+                    approval["id"].as_str().unwrap()
+                ),
+                json!({"decision": "approve_once"}),
+            )
+            .await;
+        assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+        let reply = to_reply(request.await.unwrap().unwrap()).await;
+        assert!(!reply.body.to_string().contains(LOGIN_PASSWORD));
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
+    }
+    let audit = audit_dump(&mut h).await;
+    assert!(audit.contains("revoked agent token") && audit.contains("expired agent token"));
+    assert!(!audit.contains("secret.break_glass_checkout"));
+}
+
 // ---------------------------------------------------------------------------
 // 5. Inbound OAuth 2.1 AS (PKCE S256)
 // ---------------------------------------------------------------------------
