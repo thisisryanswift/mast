@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Boxes, Link2, Pencil, Plus, Trash2 } from "lucide-react";
+import { Link2, Pencil, Plus, Trash2 } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -64,20 +64,20 @@ export function BundlesPage() {
       {data.loading && !data.data ? (
         <p className="text-sm text-muted">Loading Bundles…</p>
       ) : bundles.length === 0 ? (
-        <EmptyState icon={<Boxes className="h-8 w-8" />} title="No Bundles yet">
+        <EmptyState plate="compass" title="No Bundles yet">
           Combine Services into one MCP endpoint for harnesses that prefer a single server.
         </EmptyState>
       ) : (
-        <ul className="grid gap-3 lg:grid-cols-2">
+        <ul className="grid gap-6 lg:grid-cols-2">
           {bundles.map((b) => (
             <li key={b.id}>
               <Card aria-label={`Bundle ${b.display_name}`} className="flex h-full flex-col">
                 <CardContent className="flex flex-1 flex-col gap-3">
                   <div>
-                    <h3 className="font-semibold tracking-tight">{b.display_name}</h3>
+                    <h3 className="text-[22px] leading-tight">{b.display_name}</h3>
                     {b.description && <p className="text-sm text-muted">{b.description}</p>}
                   </div>
-                  <div className="flex items-center gap-2 rounded-md border border-border bg-bg px-3 py-2">
+                  <div className="flex items-center gap-2 rounded-sm border border-border bg-bg px-3 py-2">
                     <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
                     <code className="min-w-0 flex-1 truncate font-mono text-xs">{b.mcp_endpoint_path}</code>
                     <CopyButton value={mcpEndpointUrl(b.mcp_endpoint_path)} label="Copy URL" />
@@ -97,7 +97,7 @@ export function BundlesPage() {
                   <Button size="sm" onClick={() => setEditing(b)}>
                     <Pencil className="h-3.5 w-3.5" /> Edit
                   </Button>
-                  <Button size="sm" variant="ghost" className="text-rose-300" aria-label={`Delete ${b.display_name}`} onClick={() => setDeleting(b)}>
+                  <Button size="sm" variant="ghost" className="text-deny-ink" aria-label={`Delete ${b.display_name}`} onClick={() => setDeleting(b)}>
                     <Trash2 className="h-3.5 w-3.5" /> Delete
                   </Button>
                 </CardFooter>
@@ -224,7 +224,7 @@ function BundleDialog({
             <p className="text-sm text-muted">No MCP Services yet. Add one in a Vault first.</p>
           ) : (
             groups.map(([vault, list]) => (
-              <div key={vault} className="rounded-md border border-border">
+              <div key={vault} className="rounded-sm border border-border">
                 <p className="border-b border-border px-3 py-1.5 font-mono text-[11px] text-muted">{vault}</p>
                 <ul className="divide-y divide-border">
                   {list.map((s) => {

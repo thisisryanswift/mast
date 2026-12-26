@@ -62,7 +62,7 @@ function UsersAdmin() {
           </Button>
         }
       />
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-6">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2"><Users className="h-4 w-4 text-accent" /> Users</CardTitle>
@@ -72,7 +72,7 @@ function UsersAdmin() {
             {users.loading && !users.data ? (
               <p className="text-sm text-muted">Loading Users…</p>
             ) : (
-              <ul aria-label="Users" className="divide-y divide-border rounded-md border border-border text-sm">
+              <ul aria-label="Users" className="divide-y divide-border rounded-sm border border-border text-sm">
                 {users.data?.map((u) => (
                   <li key={u.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
                     <span className="font-medium">{u.display_name}</span>
@@ -103,7 +103,7 @@ function UsersAdmin() {
                 Create an Invite to let someone register their own MAST account.
               </EmptyState>
             ) : (
-              <ul aria-label="Invites" className="divide-y divide-border rounded-md border border-border text-sm">
+              <ul aria-label="Invites" className="divide-y divide-border rounded-sm border border-border text-sm">
                 {invites.data?.map((i) => {
                   const st = inviteState(i);
                   return (
@@ -115,7 +115,7 @@ function UsersAdmin() {
                         {i.accepted_at ? `accepted ${relativeTime(i.accepted_at)}` : `expires ${relativeTime(i.expires_at)}`}
                       </span>
                       {!i.accepted_at && (
-                        <Button size="icon" variant="ghost" className="text-rose-300" aria-label={`Revoke invite ${i.email ?? i.id}`} onClick={() => setRevoking(i)}>
+                        <Button size="icon" variant="ghost" className="text-deny-ink" aria-label={`Revoke invite ${i.email ?? i.id}`} onClick={() => setRevoking(i)}>
                           <Trash2 className="h-4 w-4" />
                         </Button>
                       )}
@@ -197,7 +197,7 @@ function CreateInviteDialog({ open, onClose, onCreated }: { open: boolean; onClo
           <Alert tone="warning" title="This link is shown once">
             Anyone with it can register a single account. Send it over a trusted channel.
           </Alert>
-          <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+          <div className="flex items-center gap-2 rounded-sm border border-ask/40 bg-ask/5 p-3">
             <code aria-label="Invite link" className="min-w-0 flex-1 break-all font-mono text-xs">{link}</code>
             <CopyButton value={link} label="Copy link" />
           </div>

@@ -109,7 +109,7 @@ export function LoginPage() {
       </form>
       {oidc.data && oidc.data.length > 0 && (
         <div className="mt-4 flex flex-col gap-2">
-          <div className="flex items-center gap-3 text-[11px] uppercase tracking-wide text-muted">
+          <div className="flex items-center gap-3 text-xs text-muted">
             <span className="h-px flex-1 bg-border" /> or <span className="h-px flex-1 bg-border" />
           </div>
           {oidc.data.map((p) => (
@@ -117,7 +117,7 @@ export function LoginPage() {
               key={p.id}
               href={api.oidcLoginUrl(p.id)}
               onClick={() => rememberConsent(consent)}
-              className="inline-flex h-11 items-center justify-center gap-2 rounded-md border border-border-strong px-5 text-[15px] text-fg hover:bg-surface-2"
+              className="inline-flex h-11 items-center justify-center gap-2 rounded-sm border border-control px-5 text-[15px] text-fg hover:bg-surface-2"
             >
               <KeyRound className="h-4 w-4" aria-hidden /> Sign in with {p.display_name}
             </a>

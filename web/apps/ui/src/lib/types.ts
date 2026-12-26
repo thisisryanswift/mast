@@ -52,6 +52,8 @@ export type SetupResponse = { user: UserDto; default_vault: VaultDto };
 export type LoginRequest = { username: string; password: string };
 export type LoginResponse = { user: UserDto; step_up_valid_until: number };
 export type MeResponse = { user: UserDto; passkeys: PasskeyDto[]; step_up_valid_until: number | null };
+export type ChangePasswordRequest = { current_password: string; new_password: string };
+export type ChangePasswordResponse = { changed: true };
 export type StepUpResponse = { step_up_valid_until: number };
 
 /** JSON form of WebAuthn options as served by the server (binary fields are base64url). */
@@ -364,6 +366,8 @@ export type NotificationChannelDto = {
   display_name: string;
   target_preview: string;
   enabled: boolean;
+  /** ntfy only: notifications carry one-tap Approve Once / Deny buttons. */
+  allow_quick_actions?: boolean;
   created_at: number;
 };
 export type CreateChannelRequest = {

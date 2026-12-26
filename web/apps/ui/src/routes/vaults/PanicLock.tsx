@@ -48,7 +48,7 @@ export function PanicLockDialog({
       onClose={close}
       size="sm"
       title={
-        <span className="inline-flex items-center gap-2 text-rose-300">
+        <span className="inline-flex items-center gap-2 text-deny-ink">
           <ShieldAlert className="h-4 w-4" /> Panic Lock
         </span>
       }

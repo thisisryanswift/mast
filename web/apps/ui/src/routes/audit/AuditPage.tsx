@@ -109,7 +109,7 @@ export function AuditPage() {
       )}
       {(page.error || error) && <Alert tone="danger" className="mb-4">{page.error ?? error}</Alert>}
 
-      <Card className="mb-4">
+      <Card className="mb-6">
         <CardContent className="grid gap-3 sm:grid-cols-3">
           <Field label="Decision">
             {(id) => (
@@ -138,18 +138,18 @@ export function AuditPage() {
         </CardContent>
       </Card>
 
-      <div className="overflow-x-auto rounded-xl border border-border bg-surface">
+      <div className="plate"><div className="overflow-x-auto">
         <table className="w-full min-w-[720px] text-sm">
-          <thead className="border-b border-border text-left text-xs uppercase tracking-wider text-muted">
+          <thead className="border-b-[3px] border-double border-border-strong text-left font-mono text-xs text-muted">
             <tr>
               <th className="w-8 px-3 py-2" />
-              <th className="px-3 py-2">Seq</th>
-              <th className="px-3 py-2">Time</th>
-              <th className="px-3 py-2">Decision</th>
-              <th className="px-3 py-2">Event</th>
-              <th className="px-3 py-2">Actor</th>
-              <th className="px-3 py-2">Capability</th>
-              <th className="px-3 py-2">Hash</th>
+              <th className="px-3 py-2 font-medium">Seq</th>
+              <th className="px-3 py-2 font-medium">Time</th>
+              <th className="px-3 py-2 font-medium">Decision</th>
+              <th className="px-3 py-2 font-medium">Event</th>
+              <th className="px-3 py-2 font-medium">Actor</th>
+              <th className="px-3 py-2 font-medium">Capability</th>
+              <th className="px-3 py-2 font-medium">Hash</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border">
@@ -201,7 +201,7 @@ export function AuditPage() {
             })}
           </tbody>
         </table>
-      </div>
+      </div></div>
       {cursor !== null && (
         <div className="mt-4 flex justify-center">
           <Button onClick={loadMore} loading={loadingMore}>Load older events</Button>

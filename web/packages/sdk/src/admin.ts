@@ -80,6 +80,10 @@ export class MastAdminClient {
   stepUpPassword(password: string) {
     return this.#post<{ step_up_valid_until: number }>("/auth/step-up/password", { password });
   }
+  /** Signs out the User's other sessions and re-seals their post-quantum keypair under the new password. */
+  changePassword(b: T.ChangePasswordRequest) {
+    return this.#post<T.ChangePasswordResponse>("/auth/change-password", b);
+  }
   register(b: T.RegisterRequest) {
     return this.#post<{ user: T.UserDto; default_vault: T.VaultDto }>("/auth/register", b);
   }

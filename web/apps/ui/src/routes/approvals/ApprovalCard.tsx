@@ -79,12 +79,12 @@ export function ApprovalCard({
   const approveVerb = needsUnlock ? "Unlock & Approve" : "Approve";
 
   return (
-    <Card aria-label={`Approval request ${a.capability}`} className="overflow-hidden">
+    <Card aria-label={`Approval request ${a.capability}`}>
       <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-2/50 px-4 py-2.5">
         <Badge tone={statusTone[a.status]}>{expired && a.status === "pending" ? "expired" : a.status}</Badge>
         {a.status === "pending" && (
           <span
-            className={`inline-flex items-center gap-1 font-mono text-sm tabular-nums ${remainingMs < 60_000 ? "text-rose-300" : "text-amber-300"}`}
+            className={`inline-flex items-center gap-1 font-mono text-sm tabular-nums ${remainingMs < 60_000 ? "text-deny-ink" : "text-ask-ink"}`}
             aria-label="Time remaining"
             role="timer"
           >
@@ -96,15 +96,15 @@ export function ApprovalCard({
         {actionable && !result && (
           holdMs > 0 ? (
             <span
-              className="inline-flex w-fit items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium tabular-nums text-emerald-200"
+              className="inline-flex w-fit items-center gap-1.5 rounded-sm border border-allow/40 bg-allow/10 px-2.5 py-0.5 text-xs font-medium tabular-nums text-allow-ink"
               aria-label="Agent hold status"
             >
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" aria-hidden />
+              <span className="h-1.5 w-1.5 rounded-full motion-safe:animate-pulse bg-allow" aria-hidden />
               Agent waiting live · {Math.ceil(holdMs / 1000)}s
             </span>
           ) : (
             <span
-              className="inline-flex w-fit items-center gap-1.5 rounded-full border border-border bg-surface-2 px-2.5 py-0.5 text-xs text-muted"
+              className="inline-flex w-fit items-center gap-1.5 rounded-sm border border-border bg-surface-2 px-2.5 py-0.5 text-xs text-muted"
               aria-label="Agent hold status"
             >
               Ticket mode · agent will retry
@@ -112,8 +112,8 @@ export function ApprovalCard({
           )
         )}
         <div className="flex flex-col gap-1">
-          <p className="text-xs uppercase tracking-wider text-muted">Capability</p>
-          <code className="break-all font-mono text-lg font-semibold text-amber-200">{a.capability}</code>
+          <p className="text-xs text-muted">Capability</p>
+          <code className="break-all font-mono text-lg font-medium text-ask-ink">{a.capability}</code>
         </div>
         <dl className="grid grid-cols-2 gap-3 text-sm">
           <div>
@@ -141,8 +141,8 @@ export function ApprovalCard({
         </div>
 
         {actionable && needsUnlock && (
-          <div className="flex flex-col gap-2 rounded-lg border border-rose-500/40 bg-rose-500/5 p-3">
-            <p className="flex items-center gap-2 text-sm font-medium text-rose-200">
+          <div className="flex flex-col gap-2 rounded-sm border border-deny/40 bg-deny/5 p-3">
+            <p className="flex items-center gap-2 text-sm font-medium text-deny-ink">
               <Lock className="h-4 w-4" /> Vault “{a.vault_slug}” is locked
             </p>
             <Field label={passwordLabel}>

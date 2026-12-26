@@ -2,8 +2,8 @@ import { forwardRef, useId, type InputHTMLAttributes, type ReactNode, type Texta
 import { cn } from "@/lib/cn";
 
 const field =
-  "w-full rounded-md border border-border bg-bg px-3 text-sm text-fg placeholder:text-muted/60 " +
-  "focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:opacity-50";
+  "w-full rounded-sm border border-control bg-bg px-3 text-sm text-fg placeholder:text-muted " +
+  "focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50";
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input(
   { className, ...props },
@@ -39,7 +39,7 @@ export function Field({
     <div className={cn("flex flex-col gap-1.5", className)}>
       <Label htmlFor={id}>{label}</Label>
       {children(id)}
-      {hint && <p className="text-[11px] text-muted">{hint}</p>}
+      {hint && <p className="text-xs text-muted">{hint}</p>}
     </div>
   );
 }

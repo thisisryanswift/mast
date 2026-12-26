@@ -231,6 +231,21 @@ export type RegisterRequest = {
   password: string;
 };
 
+export type ChangePasswordRequest = { current_password: string; new_password: string };
+export type ChangePasswordResponse = { changed: true };
+
+export type ChannelKind = "ntfy" | "matrix" | "slack" | "webhook";
+export type NotificationChannelDto = {
+  id: string;
+  kind: ChannelKind;
+  display_name: string;
+  target_preview: string;
+  enabled: boolean;
+  /** ntfy only: notifications carry one-tap Approve Once / Deny buttons. */
+  allow_quick_actions?: boolean;
+  created_at: number;
+};
+
 export type BundleServiceDto = { service_id: string; vault_slug: string; service_slug: string; tool_prefix: string };
 export type BundleDto = {
   id: string;

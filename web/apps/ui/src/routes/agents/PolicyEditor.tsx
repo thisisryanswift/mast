@@ -26,9 +26,9 @@ export type GrantSettings = {
 };
 
 const effectStyles: Record<PolicyEffect, string> = {
-  allow: "aria-pressed:bg-emerald-500/20 aria-pressed:text-emerald-300 aria-pressed:border-emerald-500/50",
-  ask: "aria-pressed:bg-amber-500/20 aria-pressed:text-amber-300 aria-pressed:border-amber-500/50",
-  deny: "aria-pressed:bg-rose-500/20 aria-pressed:text-rose-300 aria-pressed:border-rose-500/50",
+  allow: "aria-pressed:bg-allow/20 aria-pressed:text-allow-ink aria-pressed:border-allow/50",
+  ask: "aria-pressed:bg-ask/20 aria-pressed:text-ask-ink aria-pressed:border-ask/50",
+  deny: "aria-pressed:bg-deny/20 aria-pressed:text-deny-ink aria-pressed:border-deny/50",
 };
 
 export function EffectToggle({
@@ -41,7 +41,7 @@ export function EffectToggle({
   onToggle: (e: PolicyEffect) => void;
 }) {
   return (
-    <div role="group" aria-label={`Effect for ${capability}`} className="inline-flex overflow-hidden rounded-md border border-border">
+    <div role="group" aria-label={`Effect for ${capability}`} className="inline-flex overflow-hidden rounded-sm border border-border">
       {EFFECTS.map((e) => (
         <button
           key={e}
@@ -167,7 +167,7 @@ export function PolicyEditor({
         </div>
       </div>
 
-      <div className="overflow-hidden rounded-lg border border-border">
+      <div className="overflow-hidden rounded-sm border border-border">
         {rows.length === 0 ? (
           <p className="p-4 text-sm text-muted">No discovered tools. Sync tools on the Service or add a custom capability glob below.</p>
         ) : (

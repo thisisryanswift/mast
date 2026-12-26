@@ -111,7 +111,7 @@ export function ConnectOAuthDialog({
           </>
         ) : (
           <form onSubmit={finish} className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 rounded-md border border-border bg-bg p-2">
+            <div className="flex items-center gap-2 rounded-sm border border-border bg-bg p-2">
               <code className="min-w-0 flex-1 truncate font-mono text-xs">{flow.authorize_url}</code>
               <CopyButton value={flow.authorize_url} label="Copy" />
               <a href={flow.authorize_url} target="_blank" rel="noopener noreferrer" className="text-xs text-accent hover:underline">

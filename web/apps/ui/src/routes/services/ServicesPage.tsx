@@ -12,7 +12,6 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Server,
   Terminal,
   Trash2,
   Wrench,
@@ -92,7 +91,7 @@ function CaCertButton() {
       <Button onClick={download} loading={busy}>
         <Download className="h-4 w-4" /> Download MITM CA Cert
       </Button>
-      {error && <span role="alert" className="max-w-xs text-right text-[11px] text-amber-300">{error}</span>}
+      {error && <span role="alert" className="max-w-xs text-right text-[11px] text-ask-ink">{error}</span>}
     </span>
   );
 }
@@ -179,15 +178,15 @@ export function ServicesPage() {
       {data.loading && !data.data ? (
         <p className="text-sm text-muted">Loading Services…</p>
       ) : !vault ? (
-        <EmptyState icon={<Server className="h-8 w-8" />} title="Vault not found">
+        <EmptyState plate="compass" title="Vault not found">
           No Vault with slug <code className="font-mono">{slug}</code>.
         </EmptyState>
       ) : services.length === 0 ? (
-        <EmptyState icon={<Plug className="h-8 w-8" />} title="No Services yet">
+        <EmptyState plate="mast" title="No Services yet">
           Add a remote MCP server, HTTP API, SSH target, or login item to broker it to Agents through MAST’s policy-enforced gateway.
         </EmptyState>
       ) : (
-        <ul className="flex flex-col gap-3">
+        <ul className="flex flex-col gap-6">
           {services.map((s) => (
             <li key={s.id}>
               <ServiceCard
@@ -290,7 +289,7 @@ function ServiceCard({
       <CardContent className="flex flex-col gap-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
-            <h3 className="flex items-center gap-2 font-semibold tracking-tight">
+            <h3 className="flex items-center gap-2 text-[22px] leading-tight">
               {s.display_name}
               {!s.enabled && <Badge>disabled</Badge>}
             </h3>
@@ -304,7 +303,7 @@ function ServiceCard({
           </div>
         </div>
         {agentPath && (
-          <div className="flex items-center gap-2 rounded-md border border-border bg-bg px-3 py-2">
+          <div className="flex items-center gap-2 rounded-sm border border-border bg-bg px-3 py-2">
             <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
             <code aria-label="Agent endpoint" className="min-w-0 flex-1 truncate font-mono text-xs" title={url}>
               {agentPath}
@@ -314,7 +313,7 @@ function ServiceCard({
           </div>
         )}
         {s.service_kind === "ssh_target" && (
-          <div className="rounded-md border border-border bg-bg px-3 py-2">
+          <div className="rounded-sm border border-border bg-bg px-3 py-2">
             <Button size="sm" variant="ghost" onClick={() => setShowCa((v) => !v)} aria-expanded={showCa}>
               <Terminal className="h-3.5 w-3.5" /> {showCa ? "Hide" : "Show"} CA public key
             </Button>
@@ -329,7 +328,7 @@ function ServiceCard({
         )}
         {error && <Alert tone="danger">{error}</Alert>}
         {isMcp && open && (
-          <div className="rounded-md border border-border">
+          <div className="rounded-sm border border-border">
             {s.discovered_tools.length === 0 ? (
               <p className="p-3 text-sm text-muted">No tools discovered yet.</p>
             ) : (
@@ -377,7 +376,7 @@ function ServiceCard({
             </Button>
           )}
           {onDelete && (
-            <Button size="icon" variant="ghost" className="text-rose-300" aria-label={`Delete ${s.display_name}`} onClick={onDelete}>
+            <Button size="icon" variant="ghost" className="text-deny-ink" aria-label={`Delete ${s.display_name}`} onClick={onDelete}>
               <Trash2 className="h-4 w-4" />
             </Button>
           )}

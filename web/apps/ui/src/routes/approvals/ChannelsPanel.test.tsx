@@ -1,0 +1,102 @@
+import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it } from "vitest";
+import { renderWithApi, stubApi } from "@/test/utils";
+import type { CreateChannelRequest, NotificationChannelDto } from "@/lib/types";
+import { ChannelsPanel } from "./ChannelsPanel";
+
+const channel = (over: Partial<NotificationChannelDto> = {}): NotificationChannelDto => ({
+  id: "01CH",
+  kind: "ntfy",
+  display_name: "Phone",
+  target_preview: "ntfy.example.com/…",
+  enabled: true,
+  created_at: 1_700_000_000_000,
+  ...over,
+});
+
+const OPT_IN = "Enable one-tap notification actions (Approve Once / Deny)";
+
+/** Echoes the created channel the way the server does. */
+const createChannel = async (b: CreateChannelRequest) => ({
+  channel: channel({ id: "01NEW", kind: b.kind, display_name: b.display_name, allow_quick_actions: b.config.allow_quick_actions === true }),
+});
+
+async function openForm() {
+  await userEvent.click(await screen.findByRole("button", { name: "Add channel" }));
+  return within(screen.getByRole("dialog", { name: "Add Notification Channel" }));
+}
+
+describe("ChannelsPanel", () => {
+  it("shows why a test failed next to the failed badge", async () => {
+    const api = stubApi({
+      listChannels: async () => ({ channels: [channel()] }),
+      testChannel: async () => ({ delivered: false, detail: "HTTP 403" }),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Test" }));
+    const result = await screen.findByRole("status");
+    expect(result).toHaveTextContent("failed");
+    expect(within(result).getByText("HTTP 403")).toBeVisible();
+  });
+
+  it("shows the error when the test request itself fails", async () => {
+    const api = stubApi({
+      listChannels: async () => ({ channels: [channel()] }),
+      testChannel: async () => Promise.reject(new Error("connection refused")),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Test" }));
+    expect(await screen.findByText("connection refused")).toBeVisible();
+  });
+
+  it("badges only channels with quick actions enabled", async () => {
+    const api = stubApi({
+      listChannels: async () => ({
+        channels: [channel({ allow_quick_actions: true }), channel({ id: "02CH", display_name: "Tablet", allow_quick_actions: false })],
+      }),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    const [phone, tablet] = await screen.findAllByRole("listitem");
+    expect(within(phone!).getByText("Quick actions")).toBeVisible();
+    expect(within(tablet!).queryByText("Quick actions")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [false, "leaves quick actions off by default"],
+    [true, "sends the quick-actions opt-in and badges the new channel"],
+  ])("ntfy, opted in: %s — %s", async (optIn) => {
+    const api = stubApi({ listChannels: async () => ({ channels: [] }), createChannel });
+    renderWithApi(<ChannelsPanel />, api);
+    const form = await openForm();
+    await userEvent.type(form.getByLabelText("Server URL"), "https://ntfy.example.com");
+    await userEvent.type(form.getByLabelText("Topic"), "approvals");
+    const box = form.getByRole("checkbox", { name: OPT_IN });
+    expect(box).not.toBeChecked();
+    expect(box).toHaveAccessibleDescription(/private\/self-hosted ntfy servers/);
+    if (optIn) await userEvent.click(box);
+    await userEvent.click(form.getByRole("button", { name: "Add channel" }));
+
+    await screen.findByRole("listitem");
+    expect(api.createChannel).toHaveBeenCalledWith({
+      kind: "ntfy",
+      display_name: "ntfy",
+      config: { server_url: "https://ntfy.example.com", topic: "approvals", allow_quick_actions: optIn },
+      enabled: true,
+    });
+    expect(screen.queryAllByText("Quick actions")).toHaveLength(optIn ? 1 : 0);
+  });
+
+  it("offers quick actions for ntfy only", async () => {
+    const api = stubApi({ listChannels: async () => ({ channels: [] }), createChannel });
+    renderWithApi(<ChannelsPanel />, api);
+    const form = await openForm();
+    await userEvent.click(form.getByRole("checkbox", { name: OPT_IN }));
+    await userEvent.selectOptions(form.getByLabelText("Kind"), "slack");
+    expect(form.queryByRole("checkbox")).not.toBeInTheDocument();
+    await userEvent.type(form.getByLabelText("Incoming webhook URL"), "https://hooks.example.com/x");
+    await userEvent.click(form.getByRole("button", { name: "Add channel" }));
+    await screen.findByRole("listitem");
+    expect(api.createChannel).toHaveBeenCalledWith(expect.objectContaining({ config: { webhook_url: "https://hooks.example.com/x" } }));
+  });
+});

@@ -132,7 +132,7 @@ function StepUpDialog({
         )}
         <form onSubmit={viaPassword} className="flex flex-col gap-3">
           {webauthn && (
-            <div className="flex items-center gap-3 text-[11px] uppercase tracking-wider text-muted">
+            <div className="flex items-center gap-3 text-xs text-muted">
               <span className="h-px flex-1 bg-border" /> or password <span className="h-px flex-1 bg-border" />
             </div>
           )}
