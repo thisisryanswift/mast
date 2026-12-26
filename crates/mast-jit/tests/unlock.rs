@@ -131,3 +131,36 @@ async fn unlock_and_approve_that_raced_a_key_rotation_decides_nothing() {
     assert_eq!(status(&h, &id).await, ApprovalStatus::Pending);
     assert_eq!(h.audit_types().await, ["approval.requested"]);
 }
+
+#[tokio::test]
+async fn a_grant_revoked_during_unlock_and_approve_gains_no_lease_or_rule() {
+    let h = locked_harness().await;
+    h.add_master_password_wrapper().await;
+    let id = h.pending_ticket("delete_dns", json!({})).await;
+
+    let busy = h.kdf_permits.clone().acquire_owned().await.unwrap();
+    let mut input = h.decide(&id, DecisionAction::PromoteAllow);
+    input.vault_master_password = Some(SecretString::new(MASTER_PASSWORD));
+    let coordinator = h.coordinator.clone();
+    let decision = tokio::spawn(async move { coordinator.decide_approval(input, now_ms()).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut revoked = h.grant.clone();
+    revoked.revoked_at = Some(now_ms());
+    h.store.update_grant(&revoked).await.unwrap();
+    drop(busy);
+
+    let error = decision.await.unwrap().unwrap_err();
+    assert!(matches!(error, MastError::Forbidden(_)), "{error:?}");
+    assert!(!h.keyring.is_unlocked(&h.vault.id));
+    assert_eq!(status(&h, &id).await, ApprovalStatus::Pending);
+
+    h.store.update_grant(&h.grant).await.unwrap();
+    let leases = h
+        .store
+        .list_active_leases(&h.grant.id, "delete_dns", now_ms())
+        .await
+        .unwrap();
+    assert!(leases.is_empty());
+    let rules = h.store.list_policy_rules(&h.grant.id).await.unwrap();
+    assert!(rules.is_empty());
+}

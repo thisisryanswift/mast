@@ -127,7 +127,7 @@ async fn shared_vault_members_pq_keys_approvers_and_per_user_bundles() {
         decided_by_user_id: None,
         decided_at: None,
         consumed_at: None,
-        expires_at: common::T0 + 60_000,
+        expires_at: common::FAR_FUTURE,
         created_at: common::T0,
     };
     store

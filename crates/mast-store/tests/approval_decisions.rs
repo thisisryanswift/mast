@@ -204,3 +204,64 @@ async fn promoting_an_already_allowed_capability_adds_no_duplicate_rule() {
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].id, existing.id);
 }
+
+/// A decision can wait for a password derivation, a key rotation, or the write lock after
+/// its caller read the clock and the Grant.
+#[tokio::test]
+async fn an_approval_is_refused_once_its_grant_is_no_longer_active() {
+    type Change = fn(&mut Grant);
+    let changes: [(&str, Change); 2] = [
+        ("revoked", |grant| grant.revoked_at = Some(now_ms() - 1)),
+        // Active at the caller's stale `T0 + 1`, but not now.
+        ("expired", |grant| grant.expires_at = Some(now_ms() - 1)),
+    ];
+    for (name, change) in changes {
+        let p = pending().await;
+        let mut grant = p.grant.clone();
+        change(&mut grant);
+        p.store.update_grant(&grant).await.unwrap();
+
+        let refused = p.store.decide_approval_request(p.promote()).await;
+        assert!(
+            matches!(refused, Err(MastError::Forbidden(_))),
+            "{name}: {refused:?}"
+        );
+        assert_eq!(p.stored().await, UNTOUCHED, "{name}");
+        // Reactivating the Grant brings nothing to life.
+        p.store.update_grant(&p.grant).await.unwrap();
+        assert_eq!(p.stored().await, UNTOUCHED, "{name}");
+
+        // Denying needs no Grant.
+        p.store.update_grant(&grant).await.unwrap();
+        let denied = p
+            .store
+            .decide_approval_request(deny(&p.request, &p.user.id, T0 + 1))
+            .await
+            .unwrap();
+        assert_eq!(denied.unwrap().status, ApprovalStatus::Denied, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_expired_while_the_decision_waited_is_not_decided() {
+    let p = pending().await;
+    let request = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        expires_at: now_ms() - 1,
+        ..p.request.clone()
+    };
+    let url = service(&VaultId::new(), "any").upstream_url;
+    p.store
+        .create_approval_request(&request, url.as_deref())
+        .await
+        .unwrap();
+    // The caller's clock reading predates the expiry.
+    for decision in [
+        approve(&request, &p.user.id, T0 + 1),
+        deny(&request, &p.user.id, T0 + 1),
+    ] {
+        let decided = p.store.decide_approval_request(decision).await.unwrap();
+        assert!(decided.is_none(), "{decided:?}");
+    }
+    assert_eq!(p.stored().await, UNTOUCHED);
+}

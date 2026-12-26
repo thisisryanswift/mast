@@ -18,6 +18,28 @@ fn require_current_endpoint(inserted: u64) -> MastResult<()> {
     Ok(())
 }
 
+/// A Lease or Policy Rule added to a revoked or expired Grant would take effect if the
+/// Grant is ever reactivated.
+async fn require_active_grant(
+    conn: &mut SqliteConnection,
+    grant_id: &GrantId,
+    now_ms: i64,
+) -> MastResult<()> {
+    let active: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM grants WHERE id = ? AND revoked_at IS NULL \
+         AND (expires_at IS NULL OR expires_at > ?)",
+    )
+    .bind(grant_id.as_str())
+    .bind(now_ms)
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)?;
+    if active.is_none() {
+        return Err(MastError::Forbidden("grant is no longer active".into()));
+    }
+    Ok(())
+}
+
 async fn insert_lease(
     conn: &mut SqliteConnection,
     l: &EphemeralLease,
@@ -194,6 +216,8 @@ impl ApprovalRepo for SqliteStore {
         };
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
+        // The caller read the clock before deriving a password or waiting for this lock.
+        let checked_at = mast_core::now_ms().max(now_ms);
         let decided = map_opt(
             sqlx::query(
                 "UPDATE approval_requests SET status = ?, decision_scope = ?, \
@@ -213,7 +237,7 @@ impl ApprovalRepo for SqliteStore {
             .bind(decided_by.as_str())
             .bind(now_ms)
             .bind(approval_id.as_str())
-            .bind(now_ms)
+            .bind(checked_at)
             .bind(decided_by.as_str())
             .fetch_optional(&mut *tx)
             .await,
@@ -240,6 +264,7 @@ impl ApprovalRepo for SqliteStore {
                     "lease or policy rule does not belong to the approval request".to_string(),
                 ));
             }
+            require_active_grant(&mut tx, &decided.grant_id, checked_at).await?;
             insert_lease(&mut tx, lease, upstream_url.as_deref()).await?;
             if let Some(rule) = promoted_rule {
                 promote_rule(&mut tx, rule).await?;

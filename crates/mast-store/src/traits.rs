@@ -312,7 +312,11 @@ pub trait ApprovalRepo: Send + Sync {
     /// one `BEGIN IMMEDIATE` transaction: either all of them are stored or none is.
     ///
     /// Returns the updated row, or `Ok(None)` if the request is no longer `pending`, has
-    /// expired at `now_ms`, or `decided_by` is not an `owner` / `editor` of its Vault.
+    /// expired, or `decided_by` is not an `owner` / `editor` of its Vault. An approval
+    /// fails with `Forbidden` if its Grant was revoked or has expired. Both expiries are
+    /// checked inside the transaction against the later of `now_ms` and the real clock,
+    /// because the caller may have waited since reading `now_ms`.
+    ///
     /// Fails with `Conflict` if the Service has moved from the outcome's `upstream_url`,
     /// and with `Validation` if the Lease or rule does not belong to the request.
     async fn decide_approval_request(

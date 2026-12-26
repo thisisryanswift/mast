@@ -6,6 +6,8 @@ use mast_core::*;
 use mast_store::*;
 
 pub const T0: i64 = 1_700_000_000_000;
+/// Later than both `T0` and the real clock, which decisions also check.
+pub const FAR_FUTURE: i64 = 4_000_000_000_000;
 
 pub async fn store() -> SqliteStore {
     SqliteStore::connect_in_memory()
@@ -150,7 +152,7 @@ pub fn approval(g: &Grant, approver: &UserId, call_hash: Vec<u8>) -> ApprovalReq
         decided_by_user_id: None,
         decided_at: None,
         consumed_at: None,
-        expires_at: T0 + 60_000,
+        expires_at: FAR_FUTURE,
         created_at: T0,
     }
 }
