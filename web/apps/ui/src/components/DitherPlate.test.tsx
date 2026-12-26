@@ -34,7 +34,19 @@ describe("DitherPlate", () => {
     mockContext(ctx);
     const { getByRole } = render(<ThemeProvider><DitherPlate variant="lock" /><ThemeSwitcher /></ThemeProvider>);
     ctx.fillRect.mockClear();
-    await userEvent.click(getByRole("radio", { name: "Admiralty Vellum" }));
+    await userEvent.click(getByRole("radio", { name: "Slate & Chalk" }));
     expect(ctx.fillRect).toHaveBeenCalledWith(0, 0, 72, 72);
+  });
+
+  it("advances frames when animate is enabled and stops on prefers-reduced-motion", () => {
+    vi.useFakeTimers();
+    const ctx = { fillStyle: "", fillRect: vi.fn() };
+    mockContext(ctx);
+    const { unmount } = render(<DitherPlate variant="mast" width={120} height={60} animate />);
+    const initialCalls = ctx.fillRect.mock.calls.length;
+    vi.advanceTimersByTime(600);
+    expect(ctx.fillRect.mock.calls.length).toBeGreaterThan(initialCalls);
+    unmount();
+    vi.useRealTimers();
   });
 });

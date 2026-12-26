@@ -1,11 +1,10 @@
 import { useState, type FormEvent } from "react";
-import { MailPlus, ShieldCheck, Trash2, Users } from "lucide-react";
+import { MailPlus, ShieldCheck, Trash2 } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -55,77 +54,71 @@ function UsersAdmin() {
     <>
       <PageHeader
         title="Users"
-        description="Each User owns their own Vaults and Agents. Sharing happens only through explicit cross-User Grants."
+        description="Accounts and single-use registration invites."
         actions={
           <Button variant="primary" onClick={() => setCreating(true)}>
             <MailPlus className="h-4 w-4" /> Create Invite
           </Button>
         }
       />
-      <div className="flex flex-col gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2"><Users className="h-4 w-4 text-accent" /> Users</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {users.error && <Alert tone="danger">{users.error}</Alert>}
-            {users.loading && !users.data ? (
-              <p className="text-sm text-muted">Loading Users…</p>
-            ) : (
-              <ul aria-label="Users" className="divide-y divide-border rounded-sm border border-border text-sm">
-                {users.data?.map((u) => (
-                  <li key={u.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
-                    <span className="font-medium">{u.display_name}</span>
-                    <code className="font-mono text-xs text-muted">@{u.username}</code>
-                    {u.email && <span className="text-xs text-muted">{u.email}</span>}
-                    <Badge tone={u.role === "admin" ? "accent" : "neutral"} className="ml-auto">
-                      {u.role === "admin" && <ShieldCheck className="h-3 w-3" />} {u.role}
-                    </Badge>
-                    <span className="text-[11px] text-muted">joined {relativeTime(u.created_at)}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
+      <div className="flex flex-col gap-8">
+        <section>
+          <h2 className="mb-3 text-base font-semibold text-fg">Accounts</h2>
+          {users.error && <Alert tone="danger" className="mb-3">{users.error}</Alert>}
+          {users.loading && !users.data ? (
+            <p className="text-sm text-muted">Loading Users…</p>
+          ) : (
+            <ul aria-label="Users" className="divide-y divide-border rounded-sm border border-border bg-surface text-sm">
+              {users.data?.map((u) => (
+                <li key={u.id} className="flex flex-wrap items-center gap-2.5 px-5 py-3.5">
+                  <span className="font-medium text-fg">{u.display_name}</span>
+                  <code className="font-mono text-[13px] text-muted">@{u.username}</code>
+                  {u.email && <span className="text-[13px] text-muted">{u.email}</span>}
+                  <Badge tone={u.role === "admin" ? "accent" : "neutral"} className="ml-auto">
+                    {u.role === "admin" && <ShieldCheck className="h-3 w-3" />} {u.role}
+                  </Badge>
+                  <span className="text-xs text-muted">joined {relativeTime(u.created_at)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
 
-        <Card>
-          <CardHeader>
-            <CardTitle>Invites</CardTitle>
-            <CardDescription>Single-use registration links. The token is shown once at creation.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {invites.error && <Alert tone="danger">{invites.error}</Alert>}
-            {invites.loading && !invites.data ? (
-              <p className="text-sm text-muted">Loading Invites…</p>
-            ) : invites.data?.length === 0 ? (
-              <EmptyState icon={<MailPlus className="h-8 w-8" />} title="No Invites">
-                Create an Invite to let someone register their own MAST account.
-              </EmptyState>
-            ) : (
-              <ul aria-label="Invites" className="divide-y divide-border rounded-sm border border-border text-sm">
-                {invites.data?.map((i) => {
-                  const st = inviteState(i);
-                  return (
-                    <li key={i.id} aria-label={`Invite ${i.email ?? i.id}`} className="flex flex-wrap items-center gap-2 px-3 py-2">
-                      <span>{i.email ?? <span className="text-muted">any email</span>}</span>
-                      <Badge>{i.role}</Badge>
-                      <Badge tone={st.tone}>{st.label}</Badge>
-                      <span className="ml-auto text-[11px] text-muted">
-                        {i.accepted_at ? `accepted ${relativeTime(i.accepted_at)}` : `expires ${relativeTime(i.expires_at)}`}
-                      </span>
-                      {!i.accepted_at && (
-                        <Button size="icon" variant="ghost" className="text-deny-ink" aria-label={`Revoke invite ${i.email ?? i.id}`} onClick={() => setRevoking(i)}>
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
+        <section>
+          <div className="mb-3 flex items-baseline justify-between gap-2">
+            <h2 className="text-base font-semibold text-fg">Invites</h2>
+            <span className="text-[13px] text-muted">Single-use links; token is shown once.</span>
+          </div>
+          {invites.error && <Alert tone="danger" className="mb-3">{invites.error}</Alert>}
+          {invites.loading && !invites.data ? (
+            <p className="text-sm text-muted">Loading Invites…</p>
+          ) : invites.data?.length === 0 ? (
+            <EmptyState icon={<MailPlus className="h-8 w-8" />} title="No Invites">
+              Create an Invite to let someone register their own MAST account.
+            </EmptyState>
+          ) : (
+            <ul aria-label="Invites" className="divide-y divide-border rounded-sm border border-border bg-surface text-sm">
+              {invites.data?.map((i) => {
+                const st = inviteState(i);
+                return (
+                  <li key={i.id} aria-label={`Invite ${i.email ?? i.id}`} className="flex flex-wrap items-center gap-2.5 px-5 py-3.5">
+                    <span>{i.email ?? <span className="text-muted">any email</span>}</span>
+                    <Badge>{i.role}</Badge>
+                    <Badge tone={st.tone}>{st.label}</Badge>
+                    <span className="ml-auto text-xs text-muted">
+                      {i.accepted_at ? `accepted ${relativeTime(i.accepted_at)}` : `expires ${relativeTime(i.expires_at)}`}
+                    </span>
+                    {!i.accepted_at && (
+                      <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Revoke invite ${i.email ?? i.id}`} onClick={() => setRevoking(i)}>
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
       </div>
 
       <CreateInviteDialog open={creating} onClose={() => setCreating(false)} onCreated={(i) => invites.setData((l) => [i, ...(l ?? [])])} />

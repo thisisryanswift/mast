@@ -2,7 +2,6 @@ import { useId, useState, type FormEvent } from "react";
 import { BellRing, Plus, Send, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -61,55 +60,50 @@ export function ChannelsPanel() {
   };
 
   return (
-    <Card>
-      <CardHeader className="flex-row items-center justify-between">
-        <div>
-          <CardTitle>Notification Channels</CardTitle>
-          <CardDescription>Where MAST pings you when an Agent triggers an ask-rule. Payloads never include secrets or raw arguments.</CardDescription>
-        </div>
+    <div>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <p className="text-[14px] text-muted">Where MAST pings you for ask-rules. Payloads never include secrets or raw arguments.</p>
         <Button variant="primary" size="sm" onClick={() => setAdding(true)}>
           <Plus className="h-3.5 w-3.5" /> Add channel
         </Button>
-      </CardHeader>
-      <CardContent>
-        {(r.error || error) && <Alert tone="danger" className="mb-3">{r.error ?? error}</Alert>}
-        {r.data?.length === 0 ? (
-          <EmptyState icon={<BellRing className="h-8 w-8" />} title="No channels configured">
-            Add ntfy for instant mobile push to the PWA approval card.
-          </EmptyState>
-        ) : (
-          <ul className="divide-y divide-border rounded-sm border border-border">
-            {r.data?.map((c) => {
-              const t = tests[c.id];
-              return (
-                <li key={c.id} className="flex flex-wrap items-center gap-2 px-3 py-2.5 text-sm">
-                  <Badge tone="accent">{c.kind}</Badge>
-                  <span className="font-medium">{c.display_name}</span>
-                  <code className="truncate font-mono text-xs text-muted">{c.target_preview}</code>
-                  {c.allow_quick_actions && <Badge tone="info">Quick actions</Badge>}
-                  {!c.enabled && <Badge>disabled</Badge>}
-                  <span className="ml-auto flex min-w-0 items-center gap-2">
-                    {t && t !== "pending" && (
-                      <span role="status" className="flex min-w-0 flex-wrap items-center gap-2">
-                        <Badge tone={t.delivered ? "allow" : "deny"}>{t.delivered ? "delivered" : "failed"}</Badge>
-                        {!t.delivered && <span className="min-w-0 text-xs text-deny-ink wrap-anywhere">{t.detail}</span>}
-                      </span>
-                    )}
-                    <Button size="sm" onClick={() => test(c)} loading={t === "pending"}>
-                      <Send className="h-3.5 w-3.5" /> Test
-                    </Button>
-                    <Button size="icon" variant="ghost" aria-label={`Delete ${c.display_name}`} onClick={() => remove(c)}>
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </CardContent>
+      </div>
+      {(r.error || error) && <Alert tone="danger" className="mb-3">{r.error ?? error}</Alert>}
+      {r.data?.length === 0 ? (
+        <EmptyState icon={<BellRing className="h-8 w-8" />} title="No channels configured">
+          Add ntfy for instant mobile push to the PWA approval card.
+        </EmptyState>
+      ) : (
+        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
+          {r.data?.map((c) => {
+            const t = tests[c.id];
+            return (
+              <li key={c.id} className="flex flex-wrap items-center gap-2.5 px-5 py-3.5 text-sm">
+                <Badge tone="accent">{c.kind}</Badge>
+                <span className="font-medium text-fg">{c.display_name}</span>
+                <code className="truncate font-mono text-[13px] text-muted">{c.target_preview}</code>
+                {c.allow_quick_actions && <Badge tone="info">Quick actions</Badge>}
+                {!c.enabled && <Badge>disabled</Badge>}
+                <span className="ml-auto flex min-w-0 items-center gap-2">
+                  {t && t !== "pending" && (
+                    <span role="status" className="flex min-w-0 flex-wrap items-center gap-2">
+                      <Badge tone={t.delivered ? "allow" : "deny"}>{t.delivered ? "delivered" : "failed"}</Badge>
+                      {!t.delivered && <span className="min-w-0 text-[13px] text-deny-ink wrap-anywhere">{t.detail}</span>}
+                    </span>
+                  )}
+                  <Button size="sm" onClick={() => test(c)} loading={t === "pending"}>
+                    <Send className="h-3.5 w-3.5" /> Test
+                  </Button>
+                  <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${c.display_name}`} onClick={() => remove(c)}>
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       <AddChannelDialog open={adding} onClose={() => setAdding(false)} onCreated={(c) => r.setData((l) => [...(l ?? []), c])} />
-    </Card>
+    </div>
   );
 }
 

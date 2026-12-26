@@ -49,13 +49,13 @@ export function Tabs<K extends string>({
             onClick={() => onChange(t.key)}
             onKeyDown={(e) => onKey(e, i)}
             className={cn(
-              "inline-flex items-center gap-1.5 -mb-px border-b-2 px-0.5 py-2 text-sm transition-colors",
+              "inline-flex items-center gap-1.5 -mb-px border-b-2 px-0.5 py-2.5 text-[15px] transition-colors",
               selected ? "border-accent text-fg font-medium" : "border-transparent text-muted hover:text-fg",
             )}
           >
             {t.label}
             {t.count !== undefined && (
-              <span className="rounded-sm bg-surface-2 px-1.5 font-mono text-[11px] tabular-nums text-muted">{t.count}</span>
+              <span className="rounded-sm bg-surface-2 px-1.5 font-mono text-xs tabular-nums text-muted">{t.count}</span>
             )}
           </button>
         );

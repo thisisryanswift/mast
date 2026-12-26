@@ -1,14 +1,13 @@
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 
 export const THEMES = [
-  { value: "brass", label: "Iron-Gall & Brass" },
-  { value: "pelagic", label: "Sea-Chart & Verdigris" },
   { value: "vellum", label: "Admiralty Vellum" },
+  { value: "slate", label: "Slate & Chalk" },
 ] as const;
 export type Theme = (typeof THEMES)[number]["value"];
 
 export const THEME_KEY = "mast.theme";
-const DEFAULT_THEME: Theme = "brass";
+const DEFAULT_THEME: Theme = "vellum";
 
 function storedTheme(): Theme {
   try {

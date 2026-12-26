@@ -15,32 +15,29 @@ describe("ink palettes", () => {
   beforeEach(reset);
   afterEach(reset);
 
-  it("defaults to brass", () => {
+  it("defaults to vellum", () => {
     mount();
     expect(screen.getByRole("group", { name: "Ink palette" })).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: "Iron-Gall & Brass" })).toBeChecked();
-    expect(active()).toBe("brass");
+    expect(screen.getByRole("radio", { name: "Admiralty Vellum" })).toBeChecked();
+    expect(active()).toBe("vellum");
   });
 
-  it.each([
-    ["Sea-Chart & Verdigris", "pelagic"],
-    ["Admiralty Vellum", "vellum"],
-  ])("switches to %s and keeps it after a reload", async (label, value) => {
+  it("switches to Slate & Chalk and keeps it after a reload", async () => {
     const first = mount();
-    await userEvent.click(screen.getByRole("radio", { name: label }));
-    expect(active()).toBe(value);
-    expect(localStorage.getItem(THEME_KEY)).toBe(value);
+    await userEvent.click(screen.getByRole("radio", { name: "Slate & Chalk" }));
+    expect(active()).toBe("slate");
+    expect(localStorage.getItem(THEME_KEY)).toBe("slate");
 
     first.unmount();
     delete document.documentElement.dataset.theme;
     mount();
-    expect(screen.getByRole("radio", { name: label })).toBeChecked();
-    expect(active()).toBe(value);
+    expect(screen.getByRole("radio", { name: "Slate & Chalk" })).toBeChecked();
+    expect(active()).toBe("slate");
   });
 
-  it("falls back to brass when the stored value is unknown", () => {
+  it("falls back to vellum when the stored value is unknown", () => {
     localStorage.setItem(THEME_KEY, "neon");
     mount();
-    expect(active()).toBe("brass");
+    expect(active()).toBe("vellum");
   });
 });

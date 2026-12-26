@@ -1,10 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowRight, FileKey2, Lock, LockOpen, Pencil, Plus, ShieldAlert, Trash2, Users } from "lucide-react";
+import { ChevronRight, FileKey2, Lock, LockOpen, Pencil, Plus, Trash2, Users } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
-import { LockBadge, LockPolicyBadge, PqBadge } from "@/components/badges";
+import { LockBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -18,9 +17,8 @@ import { VAULTS_CHANGED } from "@/lib/events";
 import { slugify } from "@/lib/format";
 import { canManageVault, vaultRole } from "@/lib/roles";
 import type { LockPolicy, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
-import { PanicLockDialog } from "./PanicLock";
 import { RecoveryKitDialog } from "./RecoveryKit";
-import { RoleBadge, VaultMembersDialog } from "./VaultMembersDialog";
+import { VaultMembersDialog } from "./VaultMembersDialog";
 
 export function VaultsPage() {
   const api = useApi();
@@ -28,7 +26,6 @@ export function VaultsPage() {
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
   const vaults = useResource(() => api.listVaults().then((r) => r.vaults), []);
   const [creating, setCreating] = useState(false);
-  const [panic, setPanic] = useState(false);
   const [unlocking, setUnlocking] = useState<VaultDto | null>(null);
   const [recovery, setRecovery] = useState<VaultDto | null>(null);
   const [editing, setEditing] = useState<VaultDto | null>(null);
@@ -48,16 +45,11 @@ export function VaultsPage() {
     <>
       <PageHeader
         title="Vaults"
-        description="Lock boundaries for Services and Credentials. Each Vault Key is wrapped with a versioned PQ-agile suite."
+        description="Encrypted lock boundaries for Services and Credentials."
         actions={
-          <>
-            <Button variant="danger" onClick={() => setPanic(true)}>
-              <ShieldAlert className="h-4 w-4" /> Panic Lock
-            </Button>
-            <Button variant="primary" onClick={() => setCreating(true)}>
-              <Plus className="h-4 w-4" /> Create Vault
-            </Button>
-          </>
+          <Button variant="primary" onClick={() => setCreating(true)}>
+            <Plus className="h-4 w-4" /> Create Vault
+          </Button>
         }
       />
       {oauthError && (
@@ -76,7 +68,7 @@ export function VaultsPage() {
           Create a Vault to start adding MCP Services and Credentials.
         </EmptyState>
       ) : (
-        <ul className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
           {vaults.data?.map((v) => (
             <li key={v.id}>
               <VaultCard
@@ -98,7 +90,6 @@ export function VaultsPage() {
         onClose={() => setCreating(false)}
         onCreated={(v) => vaults.setData((l) => [...(l ?? []), v])}
       />
-      <PanicLockDialog open={panic} onClose={() => setPanic(false)} />
       <UnlockVaultDialog vault={unlocking} onClose={() => setUnlocking(null)} onUnlocked={replace} />
       <RecoveryKitDialog vault={recovery} onClose={() => setRecovery(null)} />
       <VaultMembersDialog
@@ -167,65 +158,125 @@ export function VaultCard({
     }
   };
 
+  const showSlug = v.slug !== v.display_name.trim().toLowerCase();
+  const servicesUrl = `/vaults/${encodeURIComponent(v.slug)}/services?vault_id=${encodeURIComponent(v.id)}`;
+  const role = vaultRole(v);
+  const showRole = Boolean(v.my_role) && ((v.member_count ?? 1) > 1 || role !== "owner");
+
   return (
-    <Card className="flex h-full flex-col" aria-label={`Vault ${v.display_name}`}>
-      <CardContent className="flex flex-1 flex-col gap-3">
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <h3 className="truncate text-[22px] leading-tight">{v.display_name}</h3>
-            <p className="font-mono text-xs text-muted">{v.slug}</p>
-          </div>
-          <div className="flex items-center gap-1">
-            <LockBadge unlocked={v.unlocked} />
-            {onEdit && (
-              <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={`Edit ${v.display_name}`} onClick={onEdit}>
-                <Pencil className="h-3.5 w-3.5" />
-              </Button>
-            )}
-            {onDelete && (
-              <Button size="icon" variant="ghost" className="h-7 w-7 text-deny-ink" aria-label={`Delete ${v.display_name}`} onClick={onDelete}>
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          <LockPolicyBadge policy={v.lock_policy} />
-          {v.my_role && <RoleBadge role={vaultRole(v)} />}
+    <div
+      className="group flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-surface-2/40 sm:flex-row sm:items-center sm:gap-4"
+      aria-label={`Vault ${v.display_name}`}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Link
+            to={servicesUrl}
+            className="truncate text-[17px] font-semibold leading-snug text-fg hover:text-accent hover:underline"
+          >
+            {v.display_name}
+          </Link>
+          {showSlug && <span className="font-mono text-xs text-muted">{v.slug}</span>}
+          <LockBadge unlocked={v.unlocked} />
           {v.unmatched_host_policy === "passthrough" && <Badge tone="ask">Passthrough</Badge>}
-          <span className="text-xs text-muted">
-            {v.service_count} service{v.service_count === 1 ? "" : "s"} · KEK v{v.kek_version}
-            {v.auto_lock_seconds ? ` · auto-lock ${Math.round(v.auto_lock_seconds / 60)}m` : ""}
-          </span>
         </div>
-        {error && <Alert tone="danger">{error}</Alert>}
-      </CardContent>
-      <CardFooter>
-        <Button size="sm" variant={v.unlocked ? "secondary" : "success"} onClick={toggle} loading={busy}>
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
+          <span>
+            {v.service_count} service{v.service_count === 1 ? "" : "s"}
+          </span>
+          <span aria-hidden>·</span>
+          <span>{v.lock_policy === "ram_locked" ? "RAM-Locked" : "Auto-Unlock"}</span>
+          {v.my_role && (
+            <span
+              aria-label={`Role ${role}`}
+              className={showRole ? "inline-flex items-center gap-2 capitalize" : "sr-only"}
+            >
+              {showRole && <span aria-hidden>·</span>}
+              {role}
+            </span>
+          )}
+          {v.auto_lock_seconds ? (
+            <>
+              <span aria-hidden>·</span>
+              <span>auto-lock {Math.round(v.auto_lock_seconds / 60)}m</span>
+            </>
+          ) : null}
+        </div>
+        {error && <Alert tone="danger" className="mt-2">{error}</Alert>}
+      </div>
+
+      <div className="flex shrink-0 flex-wrap items-center gap-1">
+        <Button
+          size="sm"
+          variant={v.unlocked ? "secondary" : "success"}
+          className="mr-1"
+          onClick={toggle}
+          loading={busy}
+        >
           {v.unlocked ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
           {v.unlocked ? "Lock" : "Unlock"}
         </Button>
-        {canManageVault(v) && (
-          <Button size="sm" variant="ghost" onClick={onRecovery} disabled={!v.unlocked} title={v.unlocked ? undefined : "Unlock the Vault first"}>
-            <FileKey2 className="h-3.5 w-3.5" /> Recovery Kit
-          </Button>
-        )}
         {onMembers && (
-          <Button size="sm" variant="ghost" onClick={onMembers} aria-label={`Members of ${v.display_name}`}>
-            <Users className="h-3.5 w-3.5" /> Members
+          <Button
+            size="sm"
+            variant="ghost"
+            className="px-2"
+            onClick={onMembers}
+            aria-label={`Members of ${v.display_name}`}
+            title="Vault members"
+          >
+            <Users className="h-4 w-4" />
             {v.member_count !== undefined && (
-              <span className="rounded-sm bg-surface-2 font-mono px-1.5 text-[10px] tabular-nums text-fg">{v.member_count}</span>
+              <span className="font-mono text-xs tabular-nums">{v.member_count}</span>
             )}
           </Button>
         )}
+        {canManageVault(v) && (
+          <Button
+            size="icon"
+            variant="ghost"
+            className="h-8 w-8"
+            onClick={onRecovery}
+            disabled={!v.unlocked}
+            aria-label="Recovery Kit"
+            title={v.unlocked ? "Export Recovery Kit" : "Unlock the Vault first to export a Recovery Kit"}
+          >
+            <FileKey2 className="h-4 w-4" />
+          </Button>
+        )}
+        {onEdit && (
+          <Button
+            size="icon"
+            variant="ghost"
+            className="h-8 w-8"
+            aria-label={`Edit ${v.display_name}`}
+            title={`Edit ${v.display_name}`}
+            onClick={onEdit}
+          >
+            <Pencil className="h-4 w-4" />
+          </Button>
+        )}
+        {onDelete && (
+          <Button
+            size="icon"
+            variant="ghost"
+            className="h-8 w-8 text-muted hover:text-deny-ink"
+            aria-label={`Delete ${v.display_name}`}
+            title={`Delete ${v.display_name}`}
+            onClick={onDelete}
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        )}
         <Link
-          to={`/vaults/${encodeURIComponent(v.slug)}/services?vault_id=${encodeURIComponent(v.id)}`}
-          className="ml-auto inline-flex items-center gap-1 text-xs text-accent hover:underline"
+          to={servicesUrl}
+          aria-label={`Open ${v.display_name} services`}
+          className="ml-1 inline-flex h-8 w-8 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
         >
-          Services <ArrowRight className="h-3 w-3" />
+          <ChevronRight className="h-4 w-4" />
         </Link>
-      </CardFooter>
-    </Card>
+      </div>
+    </div>
   );
 }
 
@@ -388,8 +439,7 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
             <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />
           )}
         </Field>
-        <div className="flex items-center justify-between">
-          <PqBadge>XChaCha20-Poly1305</PqBadge>
+        <div className="flex justify-end">
           <Button type="submit" variant="primary" loading={busy}>
             Create Vault
           </Button>

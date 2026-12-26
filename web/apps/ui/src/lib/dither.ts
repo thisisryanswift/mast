@@ -39,11 +39,18 @@ function sailTone(s: Sail, x: number, y: number, line: number): number | null {
   return 0.9 - 0.42 * clamp((u + 0.5) / 1.5) - 0.3 * Math.pow(v / foot, 3);
 }
 
-function sea(x: number, y: number, horizon: number, moonX: number): number {
+function sea(x: number, y: number, horizon: number, moonX: number, phase: number): number {
   const depth = (y - horizon) / (1 - horizon);
-  const swell = 0.5 + 0.5 * Math.sin(y * 150 - depth * 40 + Math.sin(x * 9 + y * 30) * 1.6);
-  const path = Math.exp(-Math.pow((x - moonX) / (0.1 + depth * 0.22), 2));
-  return 0.05 + 0.2 * swell + path * 0.65 * swell;
+  const drift = phase * 0.55;
+  const swell =
+    0.5 +
+    0.5 *
+      Math.sin(
+        y * 150 - depth * 40 - drift * 2.2 + Math.sin(x * 9 + y * 30 + drift * 0.9) * 1.6,
+      );
+  const path = Math.exp(-Math.pow((x - moonX) / (0.1 + depth * 0.24), 2));
+  const shimmer = 0.85 + 0.15 * Math.sin(x * 26 - y * 48 + drift * 3.1);
+  return 0.05 + 0.2 * swell + path * 0.65 * swell * shimmer;
 }
 
 function sky(x: number, y: number, horizon: number, moonX: number, moonY: number, r: number): number {
@@ -53,31 +60,37 @@ function sky(x: number, y: number, horizon: number, moonX: number, moonY: number
 }
 
 /** A three-masted ship, moonlit, for wide plates. */
-function ship(cell: number): Tone {
-  const horizon = 0.8;
+function ship(cell: number, phase: number): Tone {
+  const horizon = 0.72;
   const line = cell * 0.9;
+  const moonX = 0.54;
+  const moonY = 0.25;
   const masts = [
-    { x: -0.36, top: 0.2, s: 0.82 },
-    { x: 0, top: 0.07, s: 1 },
-    { x: 0.34, top: 0.16, s: 0.86 },
+    { x: -0.34, top: 0.16, s: 0.78 },
+    { x: 0, top: 0.05, s: 0.94 },
+    { x: 0.32, top: 0.13, s: 0.82 },
   ];
   const sails: Sail[] = masts.flatMap(({ x, top, s }) => {
-    const h = 0.68 - top;
+    const h = 0.62 - top;
     return [
-      { cx: x, top: top + h * 0.05, bottom: top + h * 0.28, w0: 0.075 * s, w1: 0.1 * s },
-      { cx: x, top: top + h * 0.28, bottom: top + h * 0.64, w0: 0.105 * s, w1: 0.145 * s },
-      { cx: x, top: top + h * 0.64, bottom: top + h * 1.0, w0: 0.15 * s, w1: 0.165 * s },
+      { cx: x, top: top + h * 0.05, bottom: top + h * 0.28, w0: 0.072 * s, w1: 0.096 * s },
+      { cx: x, top: top + h * 0.28, bottom: top + h * 0.64, w0: 0.1 * s, w1: 0.14 * s },
+      { cx: x, top: top + h * 0.64, bottom: top + h * 1.0, w0: 0.145 * s, w1: 0.16 * s },
     ];
   });
   return (x, y) => {
+    // Subtle breathing stern lantern at the aft rail.
+    if (Math.hypot(x + 0.45, y - 0.58) < cell * 1.45) {
+      return 0.82 + 0.18 * Math.sin(phase * 1.7);
+    }
     // Hull: sheer rises toward stern (left) and stem (right).
-    const deck = 0.7 - 0.05 * Math.pow(Math.abs(x) / 0.56, 2.5) - (x < -0.38 ? 0.03 : 0);
-    const keel = 0.84;
-    const reach = 0.54 - (y - 0.66) * (x > 0 ? 0.5 : 0.22);
+    const deck = 0.64 - 0.048 * Math.pow(Math.abs(x) / 0.54, 2.5) - (x < -0.36 ? 0.028 : 0);
+    const keel = 0.75;
+    const reach = 0.51 - (y - 0.6) * (x > 0 ? 0.5 : 0.22);
     if (y > deck && y < keel && Math.abs(x) < reach) {
       const v = (y - deck) / (keel - deck);
       if (v < 0.12) return 0.95;
-      const port = Math.abs(((x + 1) % 0.072) - 0.036) < 0.013;
+      const port = Math.abs(((x + 1) % 0.068) - 0.034) < 0.012;
       if (v > 0.3 && v < 0.52) return port ? 0 : 0.8;
       return 0.04;
     }
@@ -85,19 +98,30 @@ function ship(cell: number): Tone {
       const t = sailTone(s, x, y, line);
       if (t !== null) return t;
     }
-    for (const m of masts) if (y > m.top && y < 0.72 && Math.abs(x - m.x) < line * 0.6) return 0;
+    for (const m of masts) if (y > m.top && y < 0.66 && Math.abs(x - m.x) < line * 0.6) return 0;
     const rig = Math.min(
-      segment(x, y, 0.5, 0.67, 0.76, 0.56),
-      segment(x, y, 0.76, 0.56, 0.34, 0.18),
-      segment(x, y, 0.62, 0.62, 0.34, 0.4),
-      segment(x, y, 0.34, 0.18, 0, 0.09),
-      segment(x, y, 0, 0.09, -0.36, 0.22),
-      segment(x, y, -0.36, 0.22, -0.55, 0.64),
+      segment(x, y, 0.47, 0.61, 0.72, 0.51),
+      segment(x, y, 0.72, 0.51, 0.32, 0.15),
+      segment(x, y, 0.59, 0.56, 0.32, 0.36),
+      segment(x, y, 0.32, 0.15, 0, 0.07),
+      segment(x, y, 0, 0.07, -0.34, 0.18),
+      segment(x, y, -0.34, 0.18, -0.52, 0.58),
     );
-    if (rig < line * 0.55) return y < 0.68 && x < 0.52 ? 0 : 0.95;
-    if (y > horizon) return sea(x, y, horizon, 0.52);
-    if (y < 0.5 && hash(Math.floor(x / cell), Math.floor(y / cell)) > 0.996) return 1;
-    return sky(x, y, horizon, 0.52, 0.32, 0.2);
+    if (rig < line * 0.55) return y < 0.62 && x < 0.49 ? 0 : 0.95;
+    if (y > horizon) return sea(x, y, horizon, moonX, phase);
+    if (y < horizon - 0.08) {
+      const gx = Math.floor(x / cell);
+      const gy = Math.floor(y / cell);
+      const star = hash(gx, gy);
+      if (star > 0.9945) {
+        // Soft, asynchronous twinkling across the starfield.
+        const speed = 0.7 + (star - 0.9945) * 260;
+        const offset = hash(gy, gx) * Math.PI * 2;
+        const pulse = 0.5 + 0.5 * Math.sin(phase * speed + offset);
+        if (pulse > 0.28) return 1;
+      }
+    }
+    return sky(x, y, horizon, moonX, moonY, 0.17);
   };
 }
 
@@ -210,15 +234,15 @@ function seal(cell: number): Tone {
   };
 }
 
-function toneFor(variant: DitherVariant, width: number, height: number): Tone {
+function toneFor(variant: DitherVariant, width: number, height: number, phase: number): Tone {
   const cell = 1 / height;
-  if (variant === "mast") return width / height > 1.5 ? ship(cell) : mast(cell);
+  if (variant === "mast") return width / height > 1.5 ? ship(cell, phase) : mast(cell);
   return { compass, lock, seal }[variant](cell);
 }
 
 /** Row-major cells: 1 where the plate is lit. */
-export function ditherPlate(variant: DitherVariant, width: number, height: number): Uint8Array {
-  const tone = toneFor(variant, width, height);
+export function ditherPlate(variant: DitherVariant, width: number, height: number, phase = 0): Uint8Array {
+  const tone = toneFor(variant, width, height, phase);
   const out = new Uint8Array(width * height);
   for (let py = 0; py < height; py++) {
     for (let px = 0; px < width; px++) {

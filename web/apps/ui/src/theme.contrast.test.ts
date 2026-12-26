@@ -11,11 +11,10 @@ function tokens(selector: string): Record<string, string> {
   return Object.fromEntries([...block.matchAll(/--color-([\w-]+):\s*(#[0-9a-f]{6})/g)].map((m) => [m[1]!, m[2]!]));
 }
 
-const brass = tokens("@theme static");
+const vellum = tokens("@theme static");
 const palettes = {
-  brass,
-  pelagic: { ...brass, ...tokens(':root[data-theme="pelagic"]') },
-  vellum: { ...brass, ...tokens(':root[data-theme="vellum"]') },
+  vellum,
+  slate: { ...vellum, ...tokens(':root[data-theme="slate"]') },
 };
 
 type Rgb = [number, number, number];

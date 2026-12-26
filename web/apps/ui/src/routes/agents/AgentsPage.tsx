@@ -25,7 +25,7 @@ export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | 
     <>
       <PageHeader
         title="Agents"
-        description="Non-human identities authenticated with opaque, revocable Bearer tokens and governed by Grants."
+        description="Agent identities, revocable tokens, and Service Grants."
       />
       <Tabs
         className="mb-5"
@@ -91,55 +91,54 @@ function AgentsTab() {
           Register an Agent (e.g. a coding harness) and mint it a token.
         </EmptyState>
       ) : (
-        <ul className="flex flex-col gap-6">
+        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
           {agents.data?.map((a) => (
-            <li key={a.id}>
-              <Card>
-                <CardHeader className="flex-row items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <CardTitle className="flex items-center gap-2">
-                      {a.display_name} {a.disabled_at && <Badge tone="deny">disabled</Badge>}
-                    </CardTitle>
-                    <CardDescription className="font-mono text-xs">{a.slug}</CardDescription>
-                    {a.description && <p className="mt-1 text-sm text-muted">{a.description}</p>}
+            <li key={a.id} className="px-5 py-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-[17px] font-semibold leading-snug text-fg">{a.display_name}</h3>
+                    {a.slug !== a.display_name.trim().toLowerCase() && (
+                      <span className="font-mono text-xs text-muted">{a.slug}</span>
+                    )}
+                    {a.disabled_at && <Badge tone="deny">disabled</Badge>}
                   </div>
-                  <div className="flex gap-1">
-                    <Button size="sm" onClick={() => setMinting(a)}>
-                      <KeyRound className="h-3.5 w-3.5" /> Mint token
-                    </Button>
-                    <Button size="icon" variant="ghost" aria-label={`Delete ${a.display_name}`} onClick={() => remove(a)}>
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </CardHeader>
-                <CardContent>
-                  {a.tokens.length === 0 ? (
-                    <p className="text-sm text-muted">No tokens.</p>
-                  ) : (
-                    <ul className="divide-y divide-border rounded-sm border border-border">
-                      {a.tokens.map((t) => {
-                        const st = tokenState(t);
-                        return (
-                          <li key={t.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
-                            <code className="font-mono text-xs">{t.token_prefix}…</code>
-                            <span className="text-muted">{t.label}</span>
-                            <Badge tone={st.tone}>{st.label}</Badge>
-                            <span className="ml-auto text-[11px] text-muted">
-                              used {relativeTime(t.last_used_at)}
-                              {t.expires_at ? ` · expires ${relativeTime(t.expires_at)}` : ""}
-                            </span>
-                            {!t.revoked_at && (
-                              <Button size="sm" variant="ghost" className="text-deny-ink" onClick={() => revoke(a, t)}>
-                                <XCircle className="h-3.5 w-3.5" /> Revoke
-                              </Button>
-                            )}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </CardContent>
-              </Card>
+                  {a.description && <p className="mt-0.5 text-[13px] text-muted">{a.description}</p>}
+                </div>
+                <div className="flex items-center gap-1">
+                  <Button size="sm" onClick={() => setMinting(a)}>
+                    <KeyRound className="h-3.5 w-3.5" /> Mint token
+                  </Button>
+                  <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${a.display_name}`} onClick={() => remove(a)}>
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
+              {a.tokens.length === 0 ? (
+                <p className="mt-2.5 text-[13px] text-muted">No tokens minted yet.</p>
+              ) : (
+                <ul className="mt-3 divide-y divide-border/60 border-t border-border/60">
+                  {a.tokens.map((t) => {
+                    const st = tokenState(t);
+                    return (
+                      <li key={t.id} className="flex flex-wrap items-center gap-2.5 py-2 text-sm">
+                        <code className="font-mono text-[13px]">{t.token_prefix}…</code>
+                        <span className="text-muted">{t.label}</span>
+                        <Badge tone={st.tone}>{st.label}</Badge>
+                        <span className="ml-auto text-xs text-muted">
+                          used {relativeTime(t.last_used_at)}
+                          {t.expires_at ? ` · expires ${relativeTime(t.expires_at)}` : ""}
+                        </span>
+                        {!t.revoked_at && (
+                          <Button size="sm" variant="ghost" className="text-deny-ink" onClick={() => revoke(a, t)}>
+                            <XCircle className="h-3.5 w-3.5" /> Revoke
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </li>
           ))}
         </ul>
@@ -364,39 +363,37 @@ function GrantsTab() {
   return (
     <div className="flex flex-col gap-6">
       {data.error && <Alert tone="danger">{data.error}</Alert>}
-      <Card>
-        <CardContent className="grid gap-3 sm:grid-cols-2">
-          <Field label="Agent">
-            {(id) => (
-              <Select id={id} value={agentId} onChange={(e) => { setAgentId(e.target.value); setSaved(false); }}>
-                <option value="">Select an Agent…</option>
-                <optgroup label="My Agents">
-                  {data.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.display_name} ({a.slug})</option>)}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Agent">
+          {(id) => (
+            <Select id={id} value={agentId} onChange={(e) => { setAgentId(e.target.value); setSaved(false); }}>
+              <option value="">Select an Agent…</option>
+              <optgroup label="My Agents">
+                {data.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.display_name} ({a.slug})</option>)}
+              </optgroup>
+              {data.data && data.data.crossAgents.length > 0 && (
+                <optgroup label="Other Users’ Agents — Cross-User Opt-In Grant">
+                  {data.data.crossAgents.map((a) => (
+                    <option key={a.id} value={a.id}>@{a.owner_username} / {a.slug}</option>
+                  ))}
                 </optgroup>
-                {data.data && data.data.crossAgents.length > 0 && (
-                  <optgroup label="Other Users’ Agents — Cross-User Opt-In Grant">
-                    {data.data.crossAgents.map((a) => (
-                      <option key={a.id} value={a.id}>@{a.owner_username} / {a.slug}</option>
-                    ))}
-                  </optgroup>
-                )}
-              </Select>
-            )}
-          </Field>
-          <Field label="Service">
-            {(id) => (
-              <Select id={id} value={serviceId} onChange={(e) => { setServiceId(e.target.value); setSaved(false); }}>
-                <option value="">Select a Service…</option>
-                {servicesByVault.map(([vault, list]) => (
-                  <optgroup key={vault} label={vault}>
-                    {list.map((s) => <option key={s.id} value={s.id}>{s.display_name}</option>)}
-                  </optgroup>
-                ))}
-              </Select>
-            )}
-          </Field>
-        </CardContent>
-      </Card>
+              )}
+            </Select>
+          )}
+        </Field>
+        <Field label="Service">
+          {(id) => (
+            <Select id={id} value={serviceId} onChange={(e) => { setServiceId(e.target.value); setSaved(false); }}>
+              <option value="">Select a Service…</option>
+              {servicesByVault.map(([vault, list]) => (
+                <optgroup key={vault} label={vault}>
+                  {list.map((s) => <option key={s.id} value={s.id}>{s.display_name}</option>)}
+                </optgroup>
+              ))}
+            </Select>
+          )}
+        </Field>
+      </div>
 
       {agentId && service ? (
         <Card>

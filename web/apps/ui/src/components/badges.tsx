@@ -15,11 +15,7 @@ export function LockBadge({ unlocked }: { unlocked: boolean }) {
 }
 
 export function LockPolicyBadge({ policy }: { policy: LockPolicy }) {
-  return policy === "auto_unlock" ? (
-    <Badge tone="info">Auto-Unlock</Badge>
-  ) : (
-    <Badge tone="ask">RAM-Locked</Badge>
-  );
+  return <Badge tone="neutral">{policy === "auto_unlock" ? "Auto-Unlock" : "RAM-Locked"}</Badge>;
 }
 
 const effectIcon = { allow: ShieldCheck, ask: ShieldQuestion, deny: ShieldX } as const;

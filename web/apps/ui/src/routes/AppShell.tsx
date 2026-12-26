@@ -2,7 +2,6 @@ import { useMemo, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { Bell, Bot, Boxes, Fingerprint, KeyRound, LogOut, ScrollText, ShieldAlert, Users, Vault as VaultIcon, Inbox } from "lucide-react";
 import { Wordmark } from "@/components/Logo";
-import { PqBadge } from "@/components/badges";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { Button } from "@/components/ui/button";
 import { useApi } from "@/app/ApiContext";
@@ -55,8 +54,8 @@ function ShellLayout() {
   return (
     <div className="flex min-h-dvh">
       {/* Desktop sidebar */}
-      <aside className="sticky top-0 hidden h-dvh w-56 shrink-0 flex-col border-r border-border bg-surface px-3 py-4 md:flex">
-        <div className="px-2 pb-6">
+      <aside className="sticky top-0 hidden h-dvh w-56 shrink-0 flex-col border-r border-border/70 bg-surface px-3 py-5 md:flex">
+        <div className="px-2.5 pb-6">
           <Wordmark />
         </div>
         <nav aria-label="Primary" className="flex flex-col gap-0.5">
@@ -66,37 +65,57 @@ function ShellLayout() {
               to={to}
               className={({ isActive }) =>
                 cn(
-                  "flex items-center gap-2.5 rounded-sm px-2.5 py-2 text-sm transition-colors",
-                  isActive ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2 hover:text-fg",
+                  "flex items-center gap-2.5 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
+                  isActive ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
                 )
               }
             >
               <Icon className="h-4 w-4" aria-hidden />
               <span className="flex-1">{label}</span>
               {to === "/approvals" && count > 0 && (
-                <span aria-label={`${count} pending approvals`} className="rounded-sm bg-ask-fill px-1.5 font-mono text-[11px] font-medium text-on-ask-fill">{count}</span>
+                <span aria-label={`${count} pending approvals`} className="rounded-sm bg-ask-fill px-1.5 font-mono text-xs font-medium text-on-ask-fill">{count}</span>
               )}
             </NavLink>
           ))}
         </nav>
-        <div className="mt-auto flex flex-col items-start gap-2 px-2 text-xs text-muted">
-          <ThemeSwitcher className="-ml-1.5" />
-          <PqBadge />
-          <span className="max-w-full truncate">Signed in as {auth.status?.user?.username}</span>
+        <div className="mt-auto flex flex-col gap-3 border-t border-border/60 pt-4">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="w-full justify-start border border-deny/30 text-deny-ink hover:border-deny-fill hover:bg-deny-fill hover:text-on-deny-fill"
+            onClick={() => setPanicOpen(true)}
+          >
+            <ShieldAlert className="h-3.5 w-3.5" /> Panic Lock
+          </Button>
+          <div className="flex flex-col items-start gap-2 px-1 text-[13px] text-muted">
+            <ThemeSwitcher className="-ml-1" />
+            <span className="max-w-full truncate">{auth.status?.user?.username}</span>
+          </div>
         </div>
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top bar */}
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-0.5 border-b border-border bg-bg px-3 sm:gap-2 sm:px-4">
-          <div className="md:hidden">
+        <header className="sticky top-0 z-30 flex h-12 items-center gap-1 bg-bg/95 px-4 backdrop-blur-xs sm:px-6">
+          <div className="flex items-center gap-2 md:hidden">
             <Wordmark />
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 text-deny-ink hover:bg-deny-fill hover:text-on-deny-fill"
+              aria-label="Panic Lock"
+              title="Panic Lock"
+              onClick={() => setPanicOpen(true)}
+            >
+              <ShieldAlert className="h-4 w-4" />
+            </Button>
           </div>
           <div className="flex-1" />
           <NavLink
             to="/approvals"
-            className="relative inline-flex h-9 w-9 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
+            className="relative inline-flex h-8 w-8 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
             aria-label={`Pending approvals: ${count}`}
+            title="Approvals"
           >
             <Bell className="h-4 w-4" aria-hidden />
             {count > 0 && (
@@ -105,21 +124,18 @@ function ShellLayout() {
               </span>
             )}
           </NavLink>
-          <Button variant="ghost" size="icon" aria-label="Manage Passkeys" onClick={() => setPasskeyOpen(true)}>
+          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Manage Passkeys" title="Passkeys" onClick={() => setPasskeyOpen(true)}>
             <Fingerprint className="h-4 w-4" />
           </Button>
-          <Button variant="ghost" size="icon" aria-label="Change Password" onClick={() => setPasswordOpen(true)}>
+          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Change Password" title="Change password" onClick={() => setPasswordOpen(true)}>
             <KeyRound className="h-4 w-4" />
           </Button>
-          <Button variant="danger" size="sm" onClick={() => setPanicOpen(true)}>
-            <ShieldAlert className="h-4 w-4" /> <span className="hidden sm:inline">Panic Lock</span>
-          </Button>
-          <Button variant="ghost" size="icon" aria-label="Log out" onClick={logout}>
+          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Log out" title="Log out" onClick={logout}>
             <LogOut className="h-4 w-4" />
           </Button>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 pb-24 sm:px-6 md:pb-10">
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 sm:px-8 md:pb-12">
           <Outlet />
           <ThemeSwitcher className="mt-10 justify-center md:hidden" />
         </main>

@@ -19,7 +19,7 @@ export function ApprovalsPage() {
   const [tab, setTab] = useState<Tab>("pending");
   return (
     <>
-      <PageHeader title="Approvals" description="Just-in-time decisions for ask-rules. Each request is bound to the SHA-512 hash of the exact call." />
+      <PageHeader title="Approvals" description="Just-in-time decisions bound to the exact call hash." />
       <Tabs
         className="mb-5"
         items={[
@@ -89,19 +89,19 @@ function History() {
   if (r.error) return <Alert tone="danger">{r.error}</Alert>;
   if (r.loading && !r.data) return <p className="text-sm text-muted">Loading…</p>;
   return (
-    <ul className="plate divide-y divide-border">
-      {r.data?.length === 0 && <li className="p-4 text-sm text-muted">No Approval Requests yet.</li>}
+    <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
+      {r.data?.length === 0 && <li className="p-5 text-sm text-muted">No Approval Requests yet.</li>}
       {r.data?.map((a) => (
         <li key={a.id}>
-          <Link to={`/approve/${encodeURIComponent(a.id)}`} className="flex items-center gap-3 px-4 py-3 hover:bg-surface-2">
+          <Link to={`/approve/${encodeURIComponent(a.id)}`} className="flex items-center gap-3 px-5 py-3.5 hover:bg-surface-2">
             <Badge tone={tone[a.status]}>{a.status}</Badge>
             <div className="min-w-0 flex-1">
-              <code className="block truncate font-mono text-sm">{a.capability}</code>
-              <span className="text-xs text-muted">
+              <code className="block truncate font-mono text-[15px]">{a.capability}</code>
+              <span className="text-[13px] text-muted">
                 {a.agent_slug} → {a.vault_slug}/{a.service_slug} · {relativeTime(a.created_at, now)}
               </span>
             </div>
-            {a.status === "pending" && <span className="font-mono text-xs text-ask-ink">{countdown(a.expires_at, now)}</span>}
+            {a.status === "pending" && <span className="font-mono text-[13px] text-ask-ink">{countdown(a.expires_at, now)}</span>}
             {a.decision_scope && <Badge>{a.decision_scope}</Badge>}
             <ChevronRight className="h-4 w-4 text-muted" />
           </Link>

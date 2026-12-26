@@ -26,7 +26,7 @@ export function Alert({
       <Icon className={cn("mt-0.5 h-4 w-4 shrink-0", ink)} aria-hidden />
       <div className="flex min-w-0 flex-col gap-0.5">
         {title && <p className={cn("font-semibold", ink)}>{title}</p>}
-        {children && <div className="text-[13px]">{children}</div>}
+        {children && <div className="text-sm leading-relaxed">{children}</div>}
       </div>
     </div>
   );

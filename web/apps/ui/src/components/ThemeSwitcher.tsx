@@ -4,9 +4,8 @@ import { cn } from "@/lib/cn";
 
 /** Ground and accent of each palette; swatches show their own palette, not the active one. */
 const SWATCH: Record<Theme, [ground: string, ink: string]> = {
-  brass: ["#101214", "#c8a25e"],
-  pelagic: ["#0c1417", "#6fb3a3"],
   vellum: ["#f3ede0", "#24425c"],
+  slate: ["#1d2128", "#f0ede6"],
 };
 
 export function ThemeSwitcher({ className }: { className?: string }) {

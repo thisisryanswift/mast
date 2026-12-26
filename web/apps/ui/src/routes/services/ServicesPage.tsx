@@ -21,7 +21,6 @@ import { LockBadge, LockPolicyBadge } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Alert } from "@/components/ui/alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
@@ -129,8 +128,8 @@ export function ServicesPage() {
 
   return (
     <>
-      <Link to="/vaults" className="mb-3 inline-flex items-center gap-1 text-xs text-muted hover:text-fg">
-        <ChevronLeft className="h-3 w-3" /> Vaults
+      <Link to="/vaults" className="mb-3 inline-flex items-center gap-1 text-[13px] font-medium text-muted hover:text-fg">
+        <ChevronLeft className="h-3.5 w-3.5" /> Vaults
       </Link>
       <PageHeader
         title={
@@ -186,7 +185,7 @@ export function ServicesPage() {
           Add a remote MCP server, HTTP API, SSH target, or login item to broker it to Agents through MAST’s policy-enforced gateway.
         </EmptyState>
       ) : (
-        <ul className="flex flex-col gap-6">
+        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
           {services.map((s) => (
             <li key={s.id}>
               <ServiceCard
@@ -285,76 +284,33 @@ function ServiceCard({
   };
 
   return (
-    <Card aria-label={`Service ${s.display_name}`}>
-      <CardContent className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0">
-            <h3 className="flex items-center gap-2 text-[22px] leading-tight">
-              {s.display_name}
-              {!s.enabled && <Badge>disabled</Badge>}
-            </h3>
-            <p className="truncate font-mono text-xs text-muted">{s.upstream_url ?? s.slug}</p>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            <Badge tone="info">{SERVICE_KIND_LABEL[s.service_kind]}</Badge>
-            <Badge tone="accent">{AUTH_MODE_LABEL[s.auth_mode]}</Badge>
-            {s.mcp_transport && <Badge>{s.mcp_transport}</Badge>}
+    <div className="flex flex-col gap-3 px-5 py-4" aria-label={`Service ${s.display_name}`}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h3 className="text-[17px] font-semibold leading-snug text-fg">{s.display_name}</h3>
+            {!s.enabled && <Badge>disabled</Badge>}
             <CredentialStatus s={s} />
           </div>
-        </div>
-        {agentPath && (
-          <div className="flex items-center gap-2 rounded-sm border border-border bg-bg px-3 py-2">
-            <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
-            <code aria-label="Agent endpoint" className="min-w-0 flex-1 truncate font-mono text-xs" title={url}>
-              {agentPath}
-              {!isMcp && <span className="text-muted">&lt;path&gt;</span>}
-            </code>
-            <CopyButton value={url} label="Copy URL" />
-          </div>
-        )}
-        {s.service_kind === "ssh_target" && (
-          <div className="rounded-sm border border-border bg-bg px-3 py-2">
-            <Button size="sm" variant="ghost" onClick={() => setShowCa((v) => !v)} aria-expanded={showCa}>
-              <Terminal className="h-3.5 w-3.5" /> {showCa ? "Hide" : "Show"} CA public key
-            </Button>
-            {showCa && <div className="mt-2"><SshCaKeyPanel serviceId={s.id} /></div>}
-          </div>
-        )}
-        {s.service_kind === "generic_secret" && (
-          <p className="text-xs text-muted">
-            Brokered by injection. Raw checkout via <code className="font-mono">secret:checkout</code> only if this item opted in to
-            break-glass and a JIT Approval is granted.
-          </p>
-        )}
-        {error && <Alert tone="danger">{error}</Alert>}
-        {isMcp && open && (
-          <div className="rounded-sm border border-border">
-            {s.discovered_tools.length === 0 ? (
-              <p className="p-3 text-sm text-muted">No tools discovered yet.</p>
-            ) : (
-              <ul className="divide-y divide-border">
-                {s.discovered_tools.map((t) => (
-                  <li key={t.name} className="flex flex-col gap-0.5 px-3 py-2">
-                    <code className="font-mono text-xs text-fg">{t.name}</code>
-                    {t.description && <span className="text-xs text-muted">{t.description}</span>}
-                  </li>
-                ))}
-              </ul>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-muted">
+            <span>{SERVICE_KIND_LABEL[s.service_kind]}</span>
+            <span aria-hidden>·</span>
+            <span>{AUTH_MODE_LABEL[s.auth_mode]}</span>
+            {s.mcp_transport === "legacy_sse" && (
+              <>
+                <span aria-hidden>·</span>
+                <span className="font-mono text-xs">{s.mcp_transport}</span>
+              </>
+            )}
+            {s.upstream_url && (
+              <>
+                <span aria-hidden>·</span>
+                <span className="truncate font-mono text-xs">{s.upstream_url}</span>
+              </>
             )}
           </div>
-        )}
-      </CardContent>
-      <CardFooter>
-        {isMcp && (
-          <>
-            <Button size="sm" variant="ghost" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-              {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-              <Wrench className="h-3.5 w-3.5" /> {s.discovered_tools.length} tools
-            </Button>
-            <span className="text-[11px] text-muted">synced {relativeTime(s.tools_synced_at)}</span>
-          </>
-        )}
-        <div className="ml-auto flex flex-wrap gap-2">
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           {s.auth_mode === "oauth21" && onConnect && (
             <Button size="sm" variant={s.has_credential ? "secondary" : "primary"} onClick={onConnect}>
               <Plug className="h-3.5 w-3.5" /> {s.has_credential ? "Reconnect" : "Connect OAuth 2.1"}
@@ -366,22 +322,77 @@ function ServiceCard({
             </Button>
           )}
           {isMcp && onEdit && (
-            <Button size="sm" onClick={sync} loading={syncing}>
+            <Button size="sm" variant="ghost" onClick={sync} loading={syncing}>
               <RefreshCw className="h-3.5 w-3.5" /> Sync Tools
             </Button>
           )}
           {onEdit && (
-            <Button size="icon" variant="ghost" aria-label={`Edit ${s.display_name}`} onClick={onEdit}>
+            <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={`Edit ${s.display_name}`} onClick={onEdit}>
               <Pencil className="h-4 w-4" />
             </Button>
           )}
           {onDelete && (
-            <Button size="icon" variant="ghost" className="text-deny-ink" aria-label={`Delete ${s.display_name}`} onClick={onDelete}>
+            <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${s.display_name}`} onClick={onDelete}>
               <Trash2 className="h-4 w-4" />
             </Button>
           )}
         </div>
-      </CardFooter>
-    </Card>
+      </div>
+
+      {agentPath && (
+        <div className="flex items-center gap-2.5 rounded-sm bg-bg/70 px-3 py-2">
+          <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+          <code aria-label="Agent endpoint" className="min-w-0 flex-1 truncate font-mono text-[13px]" title={url}>
+            {agentPath}
+            {!isMcp && <span className="text-muted">&lt;path&gt;</span>}
+          </code>
+          <CopyButton value={url} label="Copy URL" />
+        </div>
+      )}
+
+      {s.service_kind === "ssh_target" && (
+        <div>
+          <Button size="sm" variant="ghost" className="-ml-2" onClick={() => setShowCa((v) => !v)} aria-expanded={showCa}>
+            <Terminal className="h-3.5 w-3.5" /> {showCa ? "Hide" : "Show"} CA public key
+          </Button>
+          {showCa && <div className="mt-2"><SshCaKeyPanel serviceId={s.id} /></div>}
+        </div>
+      )}
+
+      {s.service_kind === "generic_secret" && (
+        <p className="text-[13px] text-muted">
+          Brokered by injection; raw checkout via <code className="font-mono">secret:checkout</code> requires opt-in break-glass + JIT Approval.
+        </p>
+      )}
+
+      {isMcp && (
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="ghost" className="-ml-2" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+            {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            <Wrench className="h-3.5 w-3.5" /> {s.discovered_tools.length} tools
+          </Button>
+          <span className="text-xs text-muted">synced {relativeTime(s.tools_synced_at)}</span>
+        </div>
+      )}
+
+      {error && <Alert tone="danger">{error}</Alert>}
+
+      {isMcp && open && (
+        <div className="border-t border-border/70 pt-2">
+          {s.discovered_tools.length === 0 ? (
+            <p className="py-1.5 text-sm text-muted">No tools discovered yet.</p>
+          ) : (
+            <ul className="divide-y divide-border/60">
+              {s.discovered_tools.map((t) => (
+                <li key={t.name} className="flex flex-col gap-0.5 py-2">
+                  <code className="font-mono text-[13px] font-medium text-fg">{t.name}</code>
+                  {t.description && <span className="text-[13px] leading-snug text-muted">{t.description}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

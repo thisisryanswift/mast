@@ -11,7 +11,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
       <select
         ref={ref}
         className={cn(
-          "h-9 w-full appearance-none rounded-sm border border-control bg-bg pl-3 pr-8 text-sm text-fg",
+          "h-10 w-full appearance-none rounded-sm border border-control bg-bg pl-3 pr-8 text-[15px] text-fg",
           "focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50",
           className,
         )}
@@ -19,7 +19,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
       >
         {children}
       </select>
-      <ChevronDown className="pointer-events-none absolute right-2.5 top-2.5 h-4 w-4 text-muted" aria-hidden />
+      <ChevronDown className="pointer-events-none absolute right-2.5 top-3 h-4 w-4 text-muted" aria-hidden />
     </div>
   );
 });

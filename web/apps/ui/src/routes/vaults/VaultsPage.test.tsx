@@ -3,6 +3,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithApi, stubApi, vault } from "@/test/utils";
 import { VaultsPage } from "./VaultsPage";
+import { PanicLockDialog } from "./PanicLock";
 import type { VaultDto } from "@/lib/types";
 
 const auto = vault({ id: "v-auto", slug: "work", display_name: "Work", lock_policy: "auto_unlock", unlocked: true });
@@ -64,17 +65,22 @@ describe("VaultsPage", () => {
         return { locked_vault_ids: ["v-auto"] };
       },
     });
-    renderWithApi(<VaultsPage />, api);
+    renderWithApi(
+      <>
+        <VaultsPage />
+        <PanicLockDialog open onClose={() => undefined} />
+      </>,
+      api,
+    );
     await screen.findByRole("generic", { name: "Vault Work" });
 
-    await userEvent.click(screen.getByRole("button", { name: /panic lock/i }));
     const dialog = await screen.findByRole("dialog", { name: /panic lock/i });
     expect(api.panicLock).not.toHaveBeenCalled();
     await userEvent.click(within(dialog).getByRole("button", { name: /lock everything now/i }));
 
     expect(api.panicLock).toHaveBeenCalledTimes(1);
     expect(await within(dialog).findByText(/1 Vault locked/)).toBeInTheDocument();
-    expect(await screen.findByLabelText("Vault locked")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText("Vault locked")).toBeInTheDocument());
   });
 
   it("edits display name and idle auto-lock via PATCH", async () => {

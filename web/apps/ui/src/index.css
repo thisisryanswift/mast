@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 /*
- * Ink palettes. `@theme` holds `brass` (the default); the other palettes override the same
- * custom properties through `data-theme` on <html>.
+ * Ink palettes. `@theme` holds `vellum` (the default light Admiralty Ledger); `:root[data-theme="slate"]`
+ * provides the high-clarity dark counterpart (Slate & Chalk).
  *
  * `allow` / `ask` / `deny` are the palette hues: borders, tints, fills. As small text some of
  * them miss WCAG AA, so text always uses the matching `*-ink`, and solid buttons use
@@ -15,91 +15,64 @@
 
   --radius-sm: 2px;
 
-  --color-bg: #101214;
-  --color-surface: #15181b;
-  --color-surface-2: #1c2024;
-  --color-fg: #e8e0cf;
-  --color-muted: #938c7e;
-  --color-border: #32373d;
-  --color-border-strong: #4a5058;
-  --color-control: #6c737c;
-  --color-accent: #c8a25e;
-  --color-accent-fg: #12100c;
-  --color-allow: #6ea88b;
-  --color-allow-ink: #84bb9f;
-  --color-allow-fill: #6ea88b;
-  --color-on-allow-fill: #12100c;
-  --color-ask: #d4a259;
-  --color-ask-ink: #dcae69;
-  --color-ask-fill: #d4a259;
-  --color-on-ask-fill: #12100c;
-  --color-deny: #c45454;
-  --color-deny-ink: #e58f88;
-  --color-deny-fill: #ab4040;
-  --color-on-deny-fill: #fbf3e6;
-  --color-scrim: rgb(6 7 8 / 0.78);
-  --color-plate-light: #e8e0cf;
-  --color-plate-dark: #101214;
+  --color-bg: #f3ede0;
+  --color-surface: #faf6ec;
+  --color-surface-2: #ebe3d2;
+  --color-fg: #17191b;
+  --color-muted: #554f44;
+  --color-border: #c8bea8;
+  --color-border-strong: #8b816e;
+  --color-control: #857b68;
+  --color-accent: #24425c;
+  --color-accent-fg: #faf6ec;
+  --color-allow: #2c6b51;
+  --color-allow-ink: #235a43;
+  --color-allow-fill: #2c6b51;
+  --color-on-allow-fill: #faf6ec;
+  --color-ask: #9c6718;
+  --color-ask-ink: #74490b;
+  --color-ask-fill: #875610;
+  --color-on-ask-fill: #faf6ec;
+  --color-deny: #a43434;
+  --color-deny-ink: #912a2a;
+  --color-deny-fill: #a43434;
+  --color-on-deny-fill: #faf6ec;
+  --color-scrim: rgb(35 32 25 / 0.6);
+  --color-plate-light: #faf6ec;
+  --color-plate-dark: #24425c;
 }
 
 @layer base {
   :root {
-    color-scheme: dark;
-  }
-  :root[data-theme="pelagic"] {
-    --color-bg: #0c1417;
-    --color-surface: #111c20;
-    --color-surface-2: #17262b;
-    --color-fg: #e2e8e4;
-    --color-muted: #829699;
-    --color-border: #24383f;
-    --color-border-strong: #37555e;
-    --color-control: #587984;
-    --color-accent: #6fb3a3;
-    --color-accent-fg: #0a1412;
-    --color-allow: #6fb3a3;
-    --color-allow-ink: #82c4b4;
-    --color-allow-fill: #6fb3a3;
-    --color-on-allow-fill: #0a1412;
-    --color-ask: #d8a55b;
-    --color-ask-ink: #dfb06c;
-    --color-ask-fill: #d8a55b;
-    --color-on-ask-fill: #0a1412;
-    --color-deny: #c95c5c;
-    --color-deny-ink: #e8958f;
-    --color-deny-fill: #ab4343;
-    --color-on-deny-fill: #fbf5ee;
-    --color-scrim: rgb(4 9 11 / 0.78);
-    --color-plate-light: #cfe3da;
-    --color-plate-dark: #0c1417;
-  }
-  :root[data-theme="vellum"] {
     color-scheme: light;
-    --color-bg: #f3ede0;
-    --color-surface: #faf6ec;
-    --color-surface-2: #ebe3d2;
-    --color-fg: #17191b;
-    --color-muted: #615b4f;
-    --color-border: #c8bea8;
-    --color-border-strong: #8b816e;
-    --color-control: #857b68;
-    --color-accent: #24425c;
-    --color-accent-fg: #faf6ec;
-    --color-allow: #2c6b51;
-    --color-allow-ink: #235a43;
-    --color-allow-fill: #2c6b51;
-    --color-on-allow-fill: #faf6ec;
-    --color-ask: #9c6718;
-    --color-ask-ink: #74490b;
-    --color-ask-fill: #875610;
-    --color-on-ask-fill: #faf6ec;
-    --color-deny: #a43434;
-    --color-deny-ink: #912a2a;
-    --color-deny-fill: #a43434;
-    --color-on-deny-fill: #faf6ec;
-    --color-scrim: rgb(35 32 25 / 0.6);
-    --color-plate-light: #faf6ec;
-    --color-plate-dark: #24425c;
+  }
+  :root[data-theme="slate"] {
+    color-scheme: dark;
+    --color-bg: #0d0f12;
+    --color-surface: #1d2128;
+    --color-surface-2: #282e38;
+    --color-fg: #f7f8fa;
+    --color-muted: #b4bcc8;
+    --color-border: #303743;
+    --color-border-strong: #4b5566;
+    --color-control: #788496;
+    --color-accent: #f0ede6;
+    --color-accent-fg: #111317;
+    --color-allow: #4ab986;
+    --color-allow-ink: #8ee0b9;
+    --color-allow-fill: #5cc494;
+    --color-on-allow-fill: #081710;
+    --color-ask: #d8a552;
+    --color-ask-ink: #efc272;
+    --color-ask-fill: #dfa94f;
+    --color-on-ask-fill: #171005;
+    --color-deny: #e06262;
+    --color-deny-ink: #f7a59f;
+    --color-deny-fill: #b83c3c;
+    --color-on-deny-fill: #fbf5ee;
+    --color-scrim: rgb(6 7 9 / 0.78);
+    --color-plate-light: #f4f2ec;
+    --color-plate-dark: #0d1117;
   }
 
   html,
@@ -111,14 +84,20 @@
     scrollbar-color: var(--color-border-strong) transparent;
   }
   body {
-    @apply bg-bg text-fg font-sans antialiased;
+    @apply bg-bg text-fg font-sans text-[15px] leading-relaxed;
   }
-  /* Instrument Serif ships one weight; never let the browser fake a bold. */
-  h1,
-  h2,
-  h3 {
+  p {
+    text-wrap: pretty;
+  }
+  /* Instrument Serif shines at page-display size (h1); card & section headings use sturdy Plex Sans. */
+  h1 {
     @apply font-display font-normal;
     font-synthesis: none;
+    text-wrap: balance;
+  }
+  h2,
+  h3 {
+    @apply font-sans font-semibold tracking-[-0.012em];
     text-wrap: balance;
   }
   code,

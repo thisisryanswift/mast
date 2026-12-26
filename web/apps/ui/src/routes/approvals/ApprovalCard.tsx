@@ -79,7 +79,7 @@ export function ApprovalCard({
   const approveVerb = needsUnlock ? "Unlock & Approve" : "Approve";
 
   return (
-    <Card aria-label={`Approval request ${a.capability}`}>
+    <Card variant="plate" aria-label={`Approval request ${a.capability}`}>
       <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-2/50 px-4 py-2.5">
         <Badge tone={statusTone[a.status]}>{expired && a.status === "pending" ? "expired" : a.status}</Badge>
         {a.status === "pending" && (
@@ -112,31 +112,31 @@ export function ApprovalCard({
           )
         )}
         <div className="flex flex-col gap-1">
-          <p className="text-xs text-muted">Capability</p>
+          <p className="text-[13px] font-medium text-muted">Capability</p>
           <code className="break-all font-mono text-lg font-medium text-ask-ink">{a.capability}</code>
         </div>
-        <dl className="grid grid-cols-2 gap-3 text-sm">
+        <dl className="grid grid-cols-2 gap-3.5 text-sm">
           <div>
-            <dt className="text-xs text-muted">Agent</dt>
-            <dd className="flex items-center gap-1 font-mono"><Bot className="h-3.5 w-3.5 text-muted" />{a.agent_slug}</dd>
+            <dt className="text-[13px] text-muted">Agent</dt>
+            <dd className="flex items-center gap-1.5 font-mono"><Bot className="h-3.5 w-3.5 text-muted" />{a.agent_slug}</dd>
           </div>
           <div>
-            <dt className="text-xs text-muted">Target</dt>
+            <dt className="text-[13px] text-muted">Target</dt>
             <dd className="font-mono">{a.vault_slug}/{a.service_slug}</dd>
           </div>
           <div>
-            <dt className="text-xs text-muted">Requested</dt>
-            <dd className="flex items-center gap-1"><Clock className="h-3.5 w-3.5 text-muted" />{formatTime(a.created_at)}</dd>
+            <dt className="text-[13px] text-muted">Requested</dt>
+            <dd className="flex items-center gap-1.5"><Clock className="h-3.5 w-3.5 text-muted" />{formatTime(a.created_at)}</dd>
           </div>
           <div>
-            <dt className="text-xs text-muted">Call hash (SHA-512)</dt>
-            <dd className="flex items-center gap-1 font-mono text-xs" title={a.call_hash_hex}>
+            <dt className="text-[13px] text-muted">Call hash (SHA-512)</dt>
+            <dd className="flex items-center gap-1.5 font-mono text-[13px]" title={a.call_hash_hex}>
               <Hash className="h-3.5 w-3.5 text-muted" />{truncateHash(a.call_hash_hex, 10, 6)}
             </dd>
           </div>
         </dl>
         <div className="flex flex-col gap-1.5">
-          <p className="text-xs text-muted">Arguments (scrubbed)</p>
+          <p className="text-[13px] font-medium text-muted">Arguments (scrubbed)</p>
           <JsonBlock value={a.sanitized_args} label="Sanitized arguments" />
         </div>
 

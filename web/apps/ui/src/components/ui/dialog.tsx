@@ -72,7 +72,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       >
         <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-4">
           <div className="flex flex-col gap-1">
-            <h2 id={titleId} className="text-2xl leading-tight">
+            <h2 id={titleId} className="text-xl font-semibold leading-snug text-fg">
               {title}
             </h2>
             {description && (

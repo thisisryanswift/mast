@@ -5,7 +5,6 @@ import { CopyButton } from "@/components/CopyButton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
@@ -53,7 +52,7 @@ export function BundlesPage() {
     <>
       <PageHeader
         title="Bundles"
-        description="Curated MCP endpoints aggregating tools from several Services as <prefix>__<tool>. Each call is still checked against the Agent’s Grants."
+        description="Single MCP endpoints combining tools from multiple Services."
         actions={
           <Button variant="primary" onClick={() => setEditing("new")} disabled={!data.data}>
             <Plus className="h-4 w-4" /> New Bundle
@@ -68,40 +67,40 @@ export function BundlesPage() {
           Combine Services into one MCP endpoint for harnesses that prefer a single server.
         </EmptyState>
       ) : (
-        <ul className="grid gap-6 lg:grid-cols-2">
+        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
           {bundles.map((b) => (
             <li key={b.id}>
-              <Card aria-label={`Bundle ${b.display_name}`} className="flex h-full flex-col">
-                <CardContent className="flex flex-1 flex-col gap-3">
-                  <div>
-                    <h3 className="text-[22px] leading-tight">{b.display_name}</h3>
-                    {b.description && <p className="text-sm text-muted">{b.description}</p>}
+              <div aria-label={`Bundle ${b.display_name}`} className="flex flex-col gap-3 px-5 py-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-[17px] font-semibold leading-snug text-fg">{b.display_name}</h3>
+                    {b.description && <p className="mt-0.5 text-[13px] text-muted">{b.description}</p>}
                   </div>
-                  <div className="flex items-center gap-2 rounded-sm border border-border bg-bg px-3 py-2">
-                    <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
-                    <code className="min-w-0 flex-1 truncate font-mono text-xs">{b.mcp_endpoint_path}</code>
-                    <CopyButton value={mcpEndpointUrl(b.mcp_endpoint_path)} label="Copy URL" />
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button size="sm" variant="ghost" onClick={() => setEditing(b)}>
+                      <Pencil className="h-3.5 w-3.5" /> Edit
+                    </Button>
+                    <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${b.display_name}`} onClick={() => setDeleting(b)}>
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
                   </div>
-                  <ul aria-label={`${b.display_name} Services`} className="flex flex-wrap gap-1.5">
-                    {b.services.map((s) => (
-                      <li key={s.service_id}>
-                        <Badge title={`${s.vault_slug}/${s.service_slug}`}>
-                          <span className="font-mono">{s.tool_prefix}__*</span>
-                          <span className="text-muted">← {s.vault_slug}/{s.service_slug}</span>
-                        </Badge>
-                      </li>
-                    ))}
-                  </ul>
-                </CardContent>
-                <CardFooter className="justify-end">
-                  <Button size="sm" onClick={() => setEditing(b)}>
-                    <Pencil className="h-3.5 w-3.5" /> Edit
-                  </Button>
-                  <Button size="sm" variant="ghost" className="text-deny-ink" aria-label={`Delete ${b.display_name}`} onClick={() => setDeleting(b)}>
-                    <Trash2 className="h-3.5 w-3.5" /> Delete
-                  </Button>
-                </CardFooter>
-              </Card>
+                </div>
+                <div className="flex items-center gap-2.5 rounded-sm bg-bg/70 px-3 py-2">
+                  <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                  <code className="min-w-0 flex-1 truncate font-mono text-[13px]">{b.mcp_endpoint_path}</code>
+                  <CopyButton value={mcpEndpointUrl(b.mcp_endpoint_path)} label="Copy URL" />
+                </div>
+                <ul aria-label={`${b.display_name} Services`} className="flex flex-wrap gap-1.5">
+                  {b.services.map((s) => (
+                    <li key={s.service_id}>
+                      <Badge title={`${s.vault_slug}/${s.service_slug}`}>
+                        <span className="font-mono">{s.tool_prefix}__*</span>
+                        <span className="text-muted">← {s.vault_slug}/{s.service_slug}</span>
+                      </Badge>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             </li>
           ))}
         </ul>

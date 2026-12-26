@@ -4,7 +4,6 @@ import { PageHeader } from "@/components/PageHeader";
 import { JsonBlock } from "@/components/PageHeader";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import { Select } from "@/components/ui/select";
 import { Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
@@ -83,7 +82,7 @@ export function AuditPage() {
     <>
       <PageHeader
         title="Audit Log"
-        description="Append-only, SHA-512 hash-chained record of every allow, refusal, approval, and vault lifecycle change."
+        description="Append-only, SHA-512 hash-chained ledger of every decision and vault event."
         actions={
           <Button variant="primary" onClick={runVerify} loading={verifying}>
             <Link2 className="h-4 w-4" /> Verify SHA-512 Chain
@@ -109,47 +108,45 @@ export function AuditPage() {
       )}
       {(page.error || error) && <Alert tone="danger" className="mb-4">{page.error ?? error}</Alert>}
 
-      <Card className="mb-6">
-        <CardContent className="grid gap-3 sm:grid-cols-3">
-          <Field label="Decision">
-            {(id) => (
-              <Select id={id} value={decision} onChange={(e) => setDecision(e.target.value as AuditDecision | "")}>
-                <option value="">All decisions</option>
-                {(["allow", "ask", "deny", "error", "info"] as const).map((d) => <option key={d} value={d}>{d}</option>)}
-              </Select>
-            )}
-          </Field>
-          <Field label="Service">
-            {(id) => (
-              <Select id={id} value={serviceId} onChange={(e) => setServiceId(e.target.value)}>
-                <option value="">All services</option>
-                {lookups.data?.services.map((s) => <option key={s.id} value={s.id}>{s.vault_slug}/{s.slug}</option>)}
-              </Select>
-            )}
-          </Field>
-          <Field label="Agent">
-            {(id) => (
-              <Select id={id} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-                <option value="">All agents</option>
-                {lookups.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.slug}</option>)}
-              </Select>
-            )}
-          </Field>
-        </CardContent>
-      </Card>
+      <div className="mb-5 grid gap-3 sm:grid-cols-3">
+        <Field label="Decision">
+          {(id) => (
+            <Select id={id} value={decision} onChange={(e) => setDecision(e.target.value as AuditDecision | "")}>
+              <option value="">All decisions</option>
+              {(["allow", "ask", "deny", "error", "info"] as const).map((d) => <option key={d} value={d}>{d}</option>)}
+            </Select>
+          )}
+        </Field>
+        <Field label="Service">
+          {(id) => (
+            <Select id={id} value={serviceId} onChange={(e) => setServiceId(e.target.value)}>
+              <option value="">All services</option>
+              {lookups.data?.services.map((s) => <option key={s.id} value={s.id}>{s.vault_slug}/{s.slug}</option>)}
+            </Select>
+          )}
+        </Field>
+        <Field label="Agent">
+          {(id) => (
+            <Select id={id} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+              <option value="">All agents</option>
+              {lookups.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.slug}</option>)}
+            </Select>
+          )}
+        </Field>
+      </div>
 
-      <div className="plate"><div className="overflow-x-auto">
-        <table className="w-full min-w-[720px] text-sm">
-          <thead className="border-b-[3px] border-double border-border-strong text-left font-mono text-xs text-muted">
+      <div className="overflow-x-auto rounded-sm border border-border bg-surface">
+        <table className="w-full min-w-[740px] text-sm">
+          <thead className="border-b-[3px] border-double border-border-strong text-left font-mono text-xs uppercase tracking-wider text-muted">
             <tr>
-              <th className="w-8 px-3 py-2" />
-              <th className="px-3 py-2 font-medium">Seq</th>
-              <th className="px-3 py-2 font-medium">Time</th>
-              <th className="px-3 py-2 font-medium">Decision</th>
-              <th className="px-3 py-2 font-medium">Event</th>
-              <th className="px-3 py-2 font-medium">Actor</th>
-              <th className="px-3 py-2 font-medium">Capability</th>
-              <th className="px-3 py-2 font-medium">Hash</th>
+              <th className="w-8 px-3 py-2.5" />
+              <th className="px-3 py-2.5 font-medium">Seq</th>
+              <th className="px-3 py-2.5 font-medium">Time</th>
+              <th className="px-3 py-2.5 font-medium">Decision</th>
+              <th className="px-3 py-2.5 font-medium">Event</th>
+              <th className="px-3 py-2.5 font-medium">Actor</th>
+              <th className="px-3 py-2.5 font-medium">Capability</th>
+              <th className="px-3 py-2.5 font-medium">Hash</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border">
@@ -164,32 +161,32 @@ export function AuditPage() {
               return (
                 <Fragment key={e.seq}>
                   <tr className="cursor-pointer hover:bg-surface-2/60" onClick={() => setExpanded(open ? null : e.seq)}>
-                    <td className="px-3 py-2">
+                    <td className="px-3 py-2.5">
                       <button type="button" aria-label={open ? "Collapse" : "Expand"} aria-expanded={open} className="text-muted">
-                        {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                        {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
                       </button>
                     </td>
-                    <td className="px-3 py-2 font-mono text-xs tabular-nums text-muted">{e.seq}</td>
-                    <td className="whitespace-nowrap px-3 py-2 text-xs">{formatTime(e.occurred_at)}</td>
-                    <td className="px-3 py-2"><Badge tone={decisionTone[e.decision]}>{e.decision}</Badge></td>
-                    <td className="px-3 py-2 font-mono text-xs">{e.event_type}</td>
-                    <td className="px-3 py-2 text-xs">
+                    <td className="px-3 py-2.5 font-mono text-[13px] tabular-nums text-muted">{e.seq}</td>
+                    <td className="whitespace-nowrap px-3 py-2.5 text-[13px]">{formatTime(e.occurred_at)}</td>
+                    <td className="px-3 py-2.5"><Badge tone={decisionTone[e.decision]}>{e.decision}</Badge></td>
+                    <td className="px-3 py-2.5 font-mono text-[13px]">{e.event_type}</td>
+                    <td className="px-3 py-2.5 text-[13px]">
                       <span className="text-muted">{e.actor_kind}</span>{" "}
                       {e.actor_id && <span className="font-mono">{names.get(e.actor_id) ?? truncateHash(e.actor_id, 6, 4)}</span>}
                     </td>
-                    <td className="px-3 py-2 font-mono text-xs">{e.capability ?? "—"}</td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-muted" title={e.event_hash_hex}>{truncateHash(e.event_hash_hex, 8, 4)}</td>
+                    <td className="px-3 py-2.5 font-mono text-[13px]">{e.capability ?? "—"}</td>
+                    <td className="px-3 py-2.5 font-mono text-xs text-muted" title={e.event_hash_hex}>{truncateHash(e.event_hash_hex, 8, 4)}</td>
                   </tr>
                   {open && (
                     <tr className="bg-bg/60">
                       <td />
-                      <td colSpan={7} className="px-3 py-3">
-                        <div className="grid gap-3 md:grid-cols-2">
-                          <div className="flex flex-col gap-1.5 text-xs">
+                      <td colSpan={7} className="px-3 py-4">
+                        <div className="grid gap-4 md:grid-cols-2">
+                          <div className="flex flex-col gap-2 text-[13px]">
                             <p><span className="text-muted">Reason:</span> {e.reason}</p>
                             {e.service_id && <p><span className="text-muted">Service:</span> <code className="font-mono">{names.get(e.service_id) ?? e.service_id}</code></p>}
                             {e.vault_id && <p><span className="text-muted">Vault:</span> <code className="font-mono">{e.vault_id}</code></p>}
-                            <p className="break-all"><span className="text-muted">SHA-512:</span> <code className="font-mono text-[11px]">{e.event_hash_hex}</code></p>
+                            <p className="break-all"><span className="text-muted">SHA-512:</span> <code className="font-mono text-xs">{e.event_hash_hex}</code></p>
                           </div>
                           <JsonBlock value={e.sanitized_meta} label="Sanitized metadata" />
                         </div>
@@ -201,7 +198,7 @@ export function AuditPage() {
             })}
           </tbody>
         </table>
-      </div></div>
+      </div>
       {cursor !== null && (
         <div className="mt-4 flex justify-center">
           <Button onClick={loadMore} loading={loadingMore}>Load older events</Button>
