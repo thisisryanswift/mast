@@ -805,3 +805,106 @@ async fn a_call_held_while_its_service_moves_is_denied_instead_of_ticketed() {
     let outcome = call.await.unwrap().unwrap();
     assert!(matches!(outcome, JitOutcome::Denied { .. }), "{outcome:?}");
 }
+
+/// Polls `future` up to `polls` times, then drops it as a crash or disconnect would.
+async fn abandon_after<F: Future>(future: F, polls: usize) -> Option<F::Output> {
+    let mut future = Box::pin(future);
+    let mut left = polls;
+    std::future::poll_fn(move |cx| {
+        if left == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        left -= 1;
+        match future.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => std::task::Poll::Ready(Some(output)),
+            std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// Interrupting a decision at any await point leaves it either not made at all, or made
+/// together with its Lease, Policy Rule, and Audit Event.
+#[tokio::test]
+async fn an_interrupted_decision_is_never_partially_stored() {
+    let mut interrupted = 0;
+    for polls in 1.. {
+        let h = harness(Options {
+            hold_window: Duration::from_millis(1),
+            ..Default::default()
+        })
+        .await;
+        let id = h.pending_ticket("delete_dns", json!({})).await;
+        let finished = abandon_after(
+            h.coordinator
+                .decide_approval(h.decide(&id, DecisionAction::PromoteAllow), now_ms()),
+            polls,
+        )
+        .await;
+
+        let approval = h.store.get_approval_request(&id).await.unwrap().unwrap();
+        let leases = h
+            .store
+            .list_active_leases(&h.grant.id, "delete_dns", now_ms())
+            .await
+            .unwrap()
+            .len();
+        let rules = h.store.list_policy_rules(&h.grant.id).await.unwrap().len();
+        let audited = h
+            .audit_types()
+            .await
+            .iter()
+            .filter(|event| *event == "approval.decided")
+            .count();
+        let stored = (approval.status, leases, rules, audited);
+        assert!(
+            stored == (ApprovalStatus::Pending, 0, 0, 0)
+                || stored == (ApprovalStatus::Approved, 1, 1, 1),
+            "partially stored after {polls} polls: {stored:?}"
+        );
+        if let Some(output) = finished {
+            output.unwrap();
+            assert_eq!(stored.0, ApprovalStatus::Approved);
+            break;
+        }
+        interrupted += 1;
+    }
+    assert!(interrupted > 5, "only {interrupted} interruption points");
+}
+
+#[tokio::test]
+async fn racing_deciders_store_exactly_one_complete_decision() {
+    let h = harness(Options::default()).await;
+    let id = h.pending_ticket("delete_dns", json!({})).await;
+    let deciders: Vec<_> = (0..8)
+        .map(|i| {
+            let coordinator = h.coordinator.clone();
+            let action = if i % 2 == 0 {
+                DecisionAction::ApproveOnce
+            } else {
+                DecisionAction::Deny
+            };
+            let input = h.decide(&id, action);
+            tokio::spawn(async move { coordinator.decide_approval(input, now_ms()).await })
+        })
+        .collect();
+    let mut winners = Vec::new();
+    for decider in deciders {
+        match decider.await.unwrap() {
+            Ok(output) => winners.push(output),
+            Err(error) => assert!(matches!(error, MastError::Conflict(_)), "{error:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let leases = h
+        .store
+        .list_active_leases(&h.grant.id, "delete_dns", now_ms())
+        .await
+        .unwrap();
+    assert_eq!(leases.first().map(|l| &l.id), winners[0].lease_id.as_ref());
+    assert_eq!(
+        h.audit_types().await,
+        ["approval.requested", "approval.decided"]
+    );
+}

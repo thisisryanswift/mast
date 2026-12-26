@@ -682,40 +682,23 @@ async fn approvals_decide_only_once_and_only_by_approver() {
             .unwrap(),
         1
     );
-    assert!(matches!(
-        s.decide_approval_request(&req.id, &f.user.id, ApprovalStatus::Consumed, None, T0)
-            .await,
-        Err(MastError::Validation(_))
-    ));
     assert!(
-        s.decide_approval_request(&req.id, &mallory.id, ApprovalStatus::Approved, None, T0)
+        s.decide_approval_request(approve(&req, &mallory.id, T0))
             .await
             .unwrap()
             .is_none(),
         "non-approver cannot decide"
     );
     assert!(
-        s.decide_approval_request(
-            &expired.id,
-            &f.user.id,
-            ApprovalStatus::Approved,
-            None,
-            T0 + 20
-        )
-        .await
-        .unwrap()
-        .is_none(),
+        s.decide_approval_request(approve(&expired, &f.user.id, T0 + 20))
+            .await
+            .unwrap()
+            .is_none(),
         "expired request cannot be decided"
     );
 
     let decided = s
-        .decide_approval_request(
-            &req.id,
-            &f.user.id,
-            ApprovalStatus::Approved,
-            Some(DecisionScope::Once),
-            T0 + 1,
-        )
+        .decide_approval_request(approve(&req, &f.user.id, T0 + 1))
         .await
         .unwrap()
         .unwrap();
@@ -723,7 +706,7 @@ async fn approvals_decide_only_once_and_only_by_approver() {
     assert_eq!(decided.decision_scope, Some(DecisionScope::Once));
     assert_eq!(decided.decided_by_user_id, Some(f.user.id.clone()));
     assert!(
-        s.decide_approval_request(&req.id, &f.user.id, ApprovalStatus::Denied, None, T0 + 2)
+        s.decide_approval_request(deny(&req, &f.user.id, T0 + 2))
             .await
             .unwrap()
             .is_none(),
@@ -765,7 +748,7 @@ async fn recent_denials_are_found_by_exact_call_hash_within_window() {
     s.create_approval_request(&req, f.service.upstream_url.as_deref())
         .await
         .unwrap();
-    s.decide_approval_request(&req.id, &f.user.id, ApprovalStatus::Denied, None, T0 + 100)
+    s.decide_approval_request(deny(&req, &f.user.id, T0 + 100))
         .await
         .unwrap()
         .unwrap();
@@ -1133,20 +1116,6 @@ async fn key_rotation_never_overwrites_a_concurrent_credential_refresh() {
     assert_eq!(vault.kek_version, 1, "the whole rotation rolls back");
 }
 
-fn ttl_lease(approval: &ApprovalRequest) -> EphemeralLease {
-    EphemeralLease {
-        id: LeaseId::new(),
-        approval_request_id: approval.id.clone(),
-        grant_id: approval.grant_id.clone(),
-        capability: approval.capability.clone(),
-        call_hash: None,
-        remaining_uses: None,
-        expires_at: T0 + 60_000,
-        revoked_at: None,
-        created_at: T0,
-    }
-}
-
 #[tokio::test]
 async fn moving_a_service_cancels_its_approvals_and_leases() {
     let s = store().await;
@@ -1187,16 +1156,10 @@ async fn moving_a_service_cancels_its_approvals_and_leases() {
         (0, ApprovalStatus::Expired)
     );
     assert!(
-        s.decide_approval_request(
-            &pending.id,
-            &f.user.id,
-            ApprovalStatus::Approved,
-            Some(DecisionScope::Once),
-            T0
-        )
-        .await
-        .unwrap()
-        .is_none()
+        s.decide_approval_request(approve(&pending, &f.user.id, T0))
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 

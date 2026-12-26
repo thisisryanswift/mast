@@ -11,7 +11,7 @@ use mast_core::{
     VaultId, VaultLockPolicy, WrapperKind, canonical_json_string, compute_call_hash,
 };
 use mast_crypto::{Argon2KdfParams, Key256, VaultKeyRing};
-use mast_store::Store;
+use mast_store::{ApprovalDecision, ApprovalOutcome, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -109,17 +109,6 @@ pub enum DecisionAction {
     ApproveLease { ttl_seconds: i64 },
     PromoteAllow,
     Deny,
-}
-
-impl DecisionAction {
-    fn scope(self) -> Option<DecisionScope> {
-        match self {
-            Self::ApproveOnce => Some(DecisionScope::Once),
-            Self::ApproveLease { .. } => Some(DecisionScope::Lease),
-            Self::PromoteAllow => Some(DecisionScope::PromoteAllow),
-            Self::Deny => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -669,124 +658,103 @@ impl<S: Store + 'static> JitCoordinator<S> {
             {
                 Ok(key) => unwrapped_key = Some(key),
                 Err(error) => {
-                    self.audit_user(
-                        &input.approver_user_id,
-                        &vault,
-                        &approval,
-                        "vault.unlock_failed",
-                        AuditDecision::Deny,
-                        "password unlock failed during approval",
-                        json!({ "approval_id": approval.id }),
-                        now_ms,
-                    )
-                    .await?;
+                    self.store
+                        .append_audit_event(user_event(
+                            &input.approver_user_id,
+                            &vault,
+                            &approval,
+                            "vault.unlock_failed",
+                            AuditDecision::Deny,
+                            "password unlock failed during approval",
+                            json!({ "approval_id": approval.id }),
+                            now_ms,
+                        ))
+                        .await?;
                     return Err(error);
                 }
             }
         }
 
-        // 3. Atomic decision.
-        let status = if approving {
-            ApprovalStatus::Approved
-        } else {
-            ApprovalStatus::Denied
-        };
-        let decided = self
-            .store
-            .decide_approval_request(
-                &approval.id,
-                &input.approver_user_id,
-                status,
-                input.decision.scope(),
-                now_ms,
-            )
-            .await?
-            .ok_or_else(|| {
-                MastError::Conflict("Approval request already decided or expired".into())
-            })?;
+        // Read before committing: nothing after the commit may report a failure.
+        let approvers = self.approvers(&vault).await?;
 
-        let mut vault_unlocked = false;
-        if let Some(key) = unwrapped_key {
-            self.keyring.unlock(&vault, key);
-            vault_unlocked = true;
-            self.audit_user(
+        // 3. Decide, materialize the decision, and audit it in one transaction.
+        let new_lease = |call_hash, remaining_uses, expires_at| {
+            Box::new(EphemeralLease {
+                id: LeaseId::new(),
+                approval_request_id: approval.id.clone(),
+                grant_id: approval.grant_id.clone(),
+                capability: approval.capability.clone(),
+                call_hash,
+                remaining_uses,
+                expires_at,
+                revoked_at: None,
+                created_at: now_ms,
+            })
+        };
+        let once_lease = || {
+            new_lease(
+                Some(approval.call_hash.clone()),
+                Some(1),
+                now_ms + ONCE_LEASE_WINDOW_MS,
+            )
+        };
+        let approved = |scope, lease, promoted_rule| ApprovalOutcome::Approved {
+            scope,
+            lease,
+            upstream_url: service.upstream_url.clone(),
+            promoted_rule,
+        };
+        let outcome = match input.decision {
+            DecisionAction::ApproveOnce => approved(DecisionScope::Once, once_lease(), None),
+            DecisionAction::ApproveLease { ttl_seconds } => approved(
+                DecisionScope::Lease,
+                new_lease(None, None, now_ms + ttl_seconds * 1000),
+                None,
+            ),
+            DecisionAction::PromoteAllow => approved(
+                DecisionScope::PromoteAllow,
+                once_lease(),
+                Some(PolicyRule {
+                    id: PolicyRuleId::new(),
+                    grant_id: grant.id.clone(),
+                    // The Agent chose this name: allow it literally, never as a wildcard.
+                    capability: mast_policy::escape_capability(&approval.capability),
+                    effect: PolicyEffect::Allow,
+                    constraints_json: "{}".into(),
+                    priority: 0,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                }),
+            ),
+            DecisionAction::Deny => ApprovalOutcome::Denied,
+        };
+        let (status, scope, lease_id) = match &outcome {
+            ApprovalOutcome::Approved { scope, lease, .. } => (
+                ApprovalStatus::Approved,
+                Some(*scope),
+                Some(lease.id.clone()),
+            ),
+            ApprovalOutcome::Denied => (ApprovalStatus::Denied, None, None),
+        };
+        let vault_unlocked = unwrapped_key.is_some();
+        let mut audit_events = Vec::new();
+        if vault_unlocked {
+            audit_events.push(user_event(
                 &input.approver_user_id,
                 &vault,
-                &decided,
+                &approval,
                 "vault.unlocked",
                 AuditDecision::Info,
                 "vault unlocked with password during approval",
-                json!({ "approval_id": decided.id }),
+                json!({ "approval_id": approval.id }),
                 now_ms,
-            )
-            .await?;
+            ));
         }
-
-        // 4. Materialize the decision.
-        let once_lease = |expires_at: i64| EphemeralLease {
-            id: LeaseId::new(),
-            approval_request_id: decided.id.clone(),
-            grant_id: decided.grant_id.clone(),
-            capability: decided.capability.clone(),
-            call_hash: Some(decided.call_hash.clone()),
-            remaining_uses: Some(1),
-            expires_at,
-            revoked_at: None,
-            created_at: now_ms,
-        };
-        let lease = match input.decision {
-            DecisionAction::ApproveOnce | DecisionAction::PromoteAllow => {
-                Some(once_lease(now_ms + ONCE_LEASE_WINDOW_MS))
-            }
-            DecisionAction::ApproveLease { ttl_seconds } => Some(EphemeralLease {
-                id: LeaseId::new(),
-                approval_request_id: decided.id.clone(),
-                grant_id: decided.grant_id.clone(),
-                capability: decided.capability.clone(),
-                call_hash: None,
-                remaining_uses: None,
-                expires_at: now_ms + ttl_seconds * 1000,
-                revoked_at: None,
-                created_at: now_ms,
-            }),
-            DecisionAction::Deny => None,
-        };
-        if let Some(lease) = &lease {
-            self.store
-                .create_lease(lease, service.upstream_url.as_deref())
-                .await?;
-        }
-        // After the Lease, which fails if the Service moved during the decision.
-        if input.decision == DecisionAction::PromoteAllow {
-            // The Agent chose this name: allow it literally, never as a wildcard.
-            let capability = mast_policy::escape_capability(&decided.capability);
-            let rules = self.store.list_policy_rules(&grant.id).await?;
-            if !rules.iter().any(|r| {
-                r.capability == capability
-                    && r.effect == PolicyEffect::Allow
-                    && r.constraints_json.trim() == "{}"
-            }) {
-                self.store
-                    .append_policy_rule(&PolicyRule {
-                        id: PolicyRuleId::new(),
-                        grant_id: grant.id.clone(),
-                        capability,
-                        effect: PolicyEffect::Allow,
-                        constraints_json: "{}".into(),
-                        priority: 0,
-                        created_at: now_ms,
-                        updated_at: now_ms,
-                    })
-                    .await?;
-            }
-        }
-        let lease_id = lease.map(|l| l.id);
-
-        // 5. Audit.
-        self.audit_user(
+        audit_events.push(user_event(
             &input.approver_user_id,
             &vault,
-            &decided,
+            &approval,
             "approval.decided",
             if approving {
                 AuditDecision::Allow
@@ -799,18 +767,35 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 "denied by vault approver"
             },
             json!({
-                "approval_id": decided.id,
-                "grant_id": decided.grant_id,
-                "status": decided.status.as_str(),
-                "decision_scope": decided.decision_scope.map(|s| s.as_str()),
+                "approval_id": approval.id,
+                "grant_id": approval.grant_id,
+                "status": status.as_str(),
+                "decision_scope": scope.map(|s| s.as_str()),
                 "lease_id": lease_id,
                 "vault_unlocked": vault_unlocked,
             }),
             now_ms,
-        )
-        .await?;
+        ));
+        let decided = self
+            .store
+            .decide_approval_request(ApprovalDecision {
+                approval_id: approval.id.clone(),
+                decided_by: input.approver_user_id.clone(),
+                outcome,
+                audit_events,
+                now_ms,
+            })
+            .await?
+            .ok_or_else(|| {
+                MastError::Conflict("Approval request already decided or expired".into())
+            })?;
 
-        // 6. Wake any inline waiter (no receivers is fine).
+        // 4. Only a committed decision publishes the Vault Key.
+        if let Some(key) = unwrapped_key {
+            self.keyring.unlock(&vault, key);
+        }
+
+        // 5. Wake any inline waiter (no receivers is fine).
         let _ = self.events_tx.send(ApprovalBroadcastEvent {
             approval_id: decided.id.clone(),
             approver_user_id: decided.approver_user_id.clone(),
@@ -819,7 +804,6 @@ impl<S: Store + 'static> JitCoordinator<S> {
             lease_id: lease_id.clone(),
             decided_at: decided.decided_at.unwrap_or(now_ms),
         });
-        let approvers = self.approvers(&vault).await?;
         self.publish_stream(
             &decided.id,
             &vault,
@@ -998,37 +982,34 @@ impl<S: Store + 'static> JitCoordinator<S> {
             });
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    async fn audit_user(
-        &self,
-        user_id: &UserId,
-        vault: &Vault,
-        approval: &ApprovalRequest,
-        event_type: &str,
-        decision: AuditDecision,
-        reason: &str,
-        meta: Value,
-        now_ms: i64,
-    ) -> MastResult<()> {
-        self.store
-            .append_audit_event(NewAuditEvent {
-                id: AuditEventId::new(),
-                occurred_at: now_ms,
-                event_type: event_type.into(),
-                actor_kind: ActorKind::User,
-                actor_id: Some(user_id.to_string()),
-                owner_user_id: Some(vault.owner_user_id.clone()),
-                vault_id: Some(vault.id.clone()),
-                service_id: Some(approval.service_id.clone()),
-                credential_id: None,
-                capability: Some(approval.capability.clone()),
-                decision,
-                reason: reason.into(),
-                sanitized_meta_json: meta.to_string(),
-            })
-            .await
-            .map(|_| ())
+/// An Audit Event attributed to the User deciding `approval`.
+#[allow(clippy::too_many_arguments)]
+fn user_event(
+    user_id: &UserId,
+    vault: &Vault,
+    approval: &ApprovalRequest,
+    event_type: &str,
+    decision: AuditDecision,
+    reason: &str,
+    meta: Value,
+    now_ms: i64,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: AuditEventId::new(),
+        occurred_at: now_ms,
+        event_type: event_type.into(),
+        actor_kind: ActorKind::User,
+        actor_id: Some(user_id.to_string()),
+        owner_user_id: Some(vault.owner_user_id.clone()),
+        vault_id: Some(vault.id.clone()),
+        service_id: Some(approval.service_id.clone()),
+        credential_id: None,
+        capability: Some(approval.capability.clone()),
+        decision,
+        reason: reason.into(),
+        sanitized_meta_json: meta.to_string(),
     }
 }
 

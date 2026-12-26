@@ -1,16 +1,68 @@
 use async_trait::async_trait;
 use mast_core::*;
+use sqlx::SqliteConnection;
 
+use super::audit::append_event;
+use super::grants::insert_policy_rule;
 use super::{affected, map_all, map_opt};
 use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::ApprovalRepo;
+use crate::traits::{ApprovalDecision, ApprovalOutcome, ApprovalRepo};
 
 /// Inserts are conditional on the Service still having the caller's `upstream_url`.
 fn require_current_endpoint(inserted: u64) -> MastResult<()> {
     if inserted == 0 {
         return Err(endpoint_changed());
+    }
+    Ok(())
+}
+
+async fn insert_lease(
+    conn: &mut SqliteConnection,
+    l: &EphemeralLease,
+    upstream_url: Option<&str>,
+) -> MastResult<()> {
+    let inserted = affected(
+        sqlx::query(
+            "INSERT INTO ephemeral_leases (id, approval_request_id, grant_id, capability, \
+                 call_hash, remaining_uses, expires_at, revoked_at, created_at) \
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 WHERE EXISTS (SELECT 1 FROM grants g JOIN services s ON s.id = g.service_id \
+                 WHERE g.id = ? AND s.upstream_url IS ?)",
+        )
+        .bind(l.id.as_str())
+        .bind(l.approval_request_id.as_str())
+        .bind(l.grant_id.as_str())
+        .bind(&l.capability)
+        .bind(&l.call_hash)
+        .bind(l.remaining_uses)
+        .bind(l.expires_at)
+        .bind(l.revoked_at)
+        .bind(l.created_at)
+        .bind(l.grant_id.as_str())
+        .bind(upstream_url)
+        .execute(conn)
+        .await,
+    )?;
+    require_current_endpoint(inserted)
+}
+
+/// Adds `rule` unless the Grant already has the same rule, whatever its priority.
+async fn promote_rule(conn: &mut SqliteConnection, rule: &PolicyRule) -> MastResult<()> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM policy_rules WHERE grant_id = ? AND capability = ? AND effect = ? \
+         AND TRIM(constraints_json) = ? LIMIT 1",
+    )
+    .bind(rule.grant_id.as_str())
+    .bind(&rule.capability)
+    .bind(rule.effect.as_str())
+    .bind(&rule.constraints_json)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    if existing.is_none() {
+        insert_policy_rule(conn, rule).await?;
     }
     Ok(())
 }
@@ -127,18 +179,22 @@ impl ApprovalRepo for SqliteStore {
 
     async fn decide_approval_request(
         &self,
-        id: &ApprovalRequestId,
-        decided_by: &UserId,
-        status: ApprovalStatus,
-        scope: Option<DecisionScope>,
-        now_ms: i64,
+        decision: ApprovalDecision,
     ) -> MastResult<Option<ApprovalRequest>> {
-        if !matches!(status, ApprovalStatus::Approved | ApprovalStatus::Denied) {
-            return Err(MastError::Validation(
-                "approval decision must be approved or denied".to_string(),
-            ));
-        }
-        map_opt(
+        let ApprovalDecision {
+            approval_id,
+            decided_by,
+            outcome,
+            audit_events,
+            now_ms,
+        } = decision;
+        let (status, scope) = match &outcome {
+            ApprovalOutcome::Denied => (ApprovalStatus::Denied, None),
+            ApprovalOutcome::Approved { scope, .. } => (ApprovalStatus::Approved, Some(*scope)),
+        };
+        // Every early return below drops, and so rolls back, the transaction.
+        let mut tx = self.begin_immediate().await?;
+        let decided = map_opt(
             sqlx::query(
                 "UPDATE approval_requests SET status = ?, decision_scope = ?, \
                  decided_by_user_id = ?, decided_at = ? \
@@ -156,13 +212,44 @@ impl ApprovalRepo for SqliteStore {
             .bind(scope.map(|s| s.as_str()))
             .bind(decided_by.as_str())
             .bind(now_ms)
-            .bind(id.as_str())
+            .bind(approval_id.as_str())
             .bind(now_ms)
             .bind(decided_by.as_str())
-            .fetch_optional(self.pool())
+            .fetch_optional(&mut *tx)
             .await,
             rows::approval_request,
-        )
+        )?;
+        let Some(decided) = decided else {
+            return Ok(None);
+        };
+        if let ApprovalOutcome::Approved {
+            lease,
+            upstream_url,
+            promoted_rule,
+            ..
+        } = &outcome
+        {
+            if lease.approval_request_id != decided.id
+                || lease.grant_id != decided.grant_id
+                || lease.capability != decided.capability
+                || promoted_rule
+                    .as_ref()
+                    .is_some_and(|rule| rule.grant_id != decided.grant_id)
+            {
+                return Err(MastError::Validation(
+                    "lease or policy rule does not belong to the approval request".to_string(),
+                ));
+            }
+            insert_lease(&mut tx, lease, upstream_url.as_deref()).await?;
+            if let Some(rule) = promoted_rule {
+                promote_rule(&mut tx, rule).await?;
+            }
+        }
+        for event in audit_events {
+            append_event(&mut tx, event).await?;
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(decided))
     }
 
     async fn mark_approval_consumed(
@@ -183,30 +270,13 @@ impl ApprovalRepo for SqliteStore {
         .map(|n| n > 0)
     }
 
-    async fn create_lease(&self, l: &EphemeralLease, upstream_url: Option<&str>) -> MastResult<()> {
-        let inserted = affected(
-            sqlx::query(
-                "INSERT INTO ephemeral_leases (id, approval_request_id, grant_id, capability, \
-                 call_hash, remaining_uses, expires_at, revoked_at, created_at) \
-                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? \
-                 WHERE EXISTS (SELECT 1 FROM grants g JOIN services s ON s.id = g.service_id \
-                 WHERE g.id = ? AND s.upstream_url IS ?)",
-            )
-            .bind(l.id.as_str())
-            .bind(l.approval_request_id.as_str())
-            .bind(l.grant_id.as_str())
-            .bind(&l.capability)
-            .bind(&l.call_hash)
-            .bind(l.remaining_uses)
-            .bind(l.expires_at)
-            .bind(l.revoked_at)
-            .bind(l.created_at)
-            .bind(l.grant_id.as_str())
-            .bind(upstream_url)
-            .execute(self.pool())
-            .await,
-        )?;
-        require_current_endpoint(inserted)
+    async fn create_lease(
+        &self,
+        lease: &EphemeralLease,
+        upstream_url: Option<&str>,
+    ) -> MastResult<()> {
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        insert_lease(&mut conn, lease, upstream_url).await
     }
 
     async fn list_active_leases(

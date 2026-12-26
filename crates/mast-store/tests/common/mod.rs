@@ -232,3 +232,43 @@ pub async fn fixture(s: &SqliteStore, username: &str) -> Fixture {
         grant: g,
     }
 }
+
+pub fn ttl_lease(approval: &ApprovalRequest) -> EphemeralLease {
+    EphemeralLease {
+        id: LeaseId::new(),
+        approval_request_id: approval.id.clone(),
+        grant_id: approval.grant_id.clone(),
+        capability: approval.capability.clone(),
+        call_hash: None,
+        remaining_uses: None,
+        expires_at: T0 + 60_000,
+        revoked_at: None,
+        created_at: T0,
+    }
+}
+
+/// Approves `request` on the fixture Service endpoint, with a Lease and one Audit Event.
+pub fn approve(request: &ApprovalRequest, by: &UserId, now_ms: i64) -> ApprovalDecision {
+    ApprovalDecision {
+        approval_id: request.id.clone(),
+        decided_by: by.clone(),
+        outcome: ApprovalOutcome::Approved {
+            scope: DecisionScope::Once,
+            lease: Box::new(ttl_lease(request)),
+            upstream_url: service(&VaultId::new(), "any").upstream_url,
+            promoted_rule: None,
+        },
+        audit_events: vec![audit_event("approved")],
+        now_ms,
+    }
+}
+
+pub fn deny(request: &ApprovalRequest, by: &UserId, now_ms: i64) -> ApprovalDecision {
+    ApprovalDecision {
+        approval_id: request.id.clone(),
+        decided_by: by.clone(),
+        outcome: ApprovalOutcome::Denied,
+        audit_events: vec![audit_event("denied")],
+        now_ms,
+    }
+}

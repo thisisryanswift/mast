@@ -1,12 +1,34 @@
 use async_trait::async_trait;
 use mast_core::*;
-use sqlx::QueryBuilder;
+use sqlx::{QueryBuilder, SqliteConnection};
 
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{GrantListFilter, GrantRepo};
+
+pub(super) async fn insert_policy_rule(
+    conn: &mut SqliteConnection,
+    r: &PolicyRule,
+) -> MastResult<()> {
+    exec_done(
+        sqlx::query(
+            "INSERT INTO policy_rules (id, grant_id, capability, effect, constraints_json, \
+             priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(r.id.as_str())
+        .bind(r.grant_id.as_str())
+        .bind(&r.capability)
+        .bind(r.effect.as_str())
+        .bind(&r.constraints_json)
+        .bind(r.priority)
+        .bind(r.created_at)
+        .bind(r.updated_at)
+        .execute(conn)
+        .await,
+    )
+}
 
 #[async_trait]
 impl GrantRepo for SqliteStore {
@@ -144,21 +166,7 @@ impl GrantRepo for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         for r in rules {
-            sqlx::query(
-                "INSERT INTO policy_rules (id, grant_id, capability, effect, constraints_json, \
-                 priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(r.id.as_str())
-            .bind(r.grant_id.as_str())
-            .bind(&r.capability)
-            .bind(r.effect.as_str())
-            .bind(&r.constraints_json)
-            .bind(r.priority)
-            .bind(r.created_at)
-            .bind(r.updated_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
+            insert_policy_rule(&mut tx, r).await?;
         }
         sqlx::query(
             "UPDATE ephemeral_leases SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL",
@@ -181,21 +189,7 @@ impl GrantRepo for SqliteStore {
         if exists.is_none() {
             return Err(MastError::NotFound("grant not found".to_string()));
         }
-        sqlx::query(
-            "INSERT INTO policy_rules (id, grant_id, capability, effect, constraints_json, \
-             priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(r.id.as_str())
-        .bind(r.grant_id.as_str())
-        .bind(&r.capability)
-        .bind(r.effect.as_str())
-        .bind(&r.constraints_json)
-        .bind(r.priority)
-        .bind(r.created_at)
-        .bind(r.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
+        insert_policy_rule(&mut tx, r).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 

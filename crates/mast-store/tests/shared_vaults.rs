@@ -145,13 +145,7 @@ async fn shared_vault_members_pq_keys_approvers_and_per_user_bundles() {
     );
     assert!(
         store
-            .decide_approval_request(
-                &req.id,
-                &carol.id,
-                ApprovalStatus::Approved,
-                Some(DecisionScope::Once),
-                common::T0 + 100
-            )
+            .decide_approval_request(common::approve(&req, &carol.id, common::T0 + 100))
             .await
             .unwrap()
             .is_none()
@@ -167,26 +161,14 @@ async fn shared_vault_members_pq_keys_approvers_and_per_user_bundles() {
         1
     );
     let decided = store
-        .decide_approval_request(
-            &req.id,
-            &bob.id,
-            ApprovalStatus::Approved,
-            Some(DecisionScope::Once),
-            common::T0 + 200,
-        )
+        .decide_approval_request(common::approve(&req, &bob.id, common::T0 + 200))
         .await
         .unwrap()
         .expect("editor must be able to decide shared vault approval");
     assert_eq!(decided.decided_by_user_id.as_ref(), Some(&bob.id));
     assert!(
         store
-            .decide_approval_request(
-                &req.id,
-                &alice.id,
-                ApprovalStatus::Denied,
-                None,
-                common::T0 + 300
-            )
+            .decide_approval_request(common::deny(&req, &alice.id, common::T0 + 300))
             .await
             .unwrap()
             .is_none()

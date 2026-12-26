@@ -250,6 +250,32 @@ pub trait GrantRepo: Send + Sync {
     async fn list_policy_rules(&self, grant_id: &GrantId) -> MastResult<Vec<PolicyRule>>;
 }
 
+/// What a decision does to its Approval Request. An approval cannot be expressed without
+/// the Lease that makes it usable.
+#[derive(Clone, Debug)]
+pub enum ApprovalOutcome {
+    Denied,
+    Approved {
+        scope: DecisionScope,
+        lease: Box<EphemeralLease>,
+        /// The Service endpoint the decision was made for.
+        upstream_url: Option<String>,
+        /// Allow rule added to the Grant unless it already has an equivalent one.
+        promoted_rule: Option<PolicyRule>,
+    },
+}
+
+/// Input for [`ApprovalRepo::decide_approval_request`].
+#[derive(Clone, Debug)]
+pub struct ApprovalDecision {
+    pub approval_id: ApprovalRequestId,
+    pub decided_by: UserId,
+    pub outcome: ApprovalOutcome,
+    /// Appended in order, after every other write.
+    pub audit_events: Vec<NewAuditEvent>,
+    pub now_ms: i64,
+}
+
 #[async_trait]
 pub trait ApprovalRepo: Send + Sync {
     /// `upstream_url` is the endpoint the call was made for; `Conflict` if the Service has
@@ -282,18 +308,16 @@ pub trait ApprovalRepo: Send + Sync {
         call_hash: &[u8],
         since_ms: i64,
     ) -> MastResult<Option<ApprovalRequest>>;
-    /// Atomically decides a request. Succeeds only if it is still `pending`, has not
-    /// expired at `now_ms`, and `decided_by` is its `approver_user_id`.
+    /// Decides a request and writes its Lease, promoted Policy Rule, and Audit Events in
+    /// one `BEGIN IMMEDIATE` transaction: either all of them are stored or none is.
     ///
-    /// `status` must be `Approved` or `Denied` (`Validation` otherwise). Returns the
-    /// updated row, or `Ok(None)` if any precondition failed.
+    /// Returns the updated row, or `Ok(None)` if the request is no longer `pending`, has
+    /// expired at `now_ms`, or `decided_by` is not an `owner` / `editor` of its Vault.
+    /// Fails with `Conflict` if the Service has moved from the outcome's `upstream_url`,
+    /// and with `Validation` if the Lease or rule does not belong to the request.
     async fn decide_approval_request(
         &self,
-        id: &ApprovalRequestId,
-        decided_by: &UserId,
-        status: ApprovalStatus,
-        scope: Option<DecisionScope>,
-        now_ms: i64,
+        decision: ApprovalDecision,
     ) -> MastResult<Option<ApprovalRequest>>;
     /// Transitions `approved` → `consumed`. Returns `false` if not currently `approved`.
     async fn mark_approval_consumed(&self, id: &ApprovalRequestId, now_ms: i64)
