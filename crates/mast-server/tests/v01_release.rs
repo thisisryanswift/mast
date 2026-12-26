@@ -1774,3 +1774,176 @@ async fn a_lease_approved_for_one_endpoint_does_not_release_the_next_ones_secret
     assert!(!second.is_finished());
     second.abort();
 }
+
+// ---------------------------------------------------------------------------
+// `/vaults/{id}/unlock` and Unlock & Approve are the same unlock
+// ---------------------------------------------------------------------------
+
+const VAULT_PASSWORD: &str = "the vault's legacy master password";
+
+/// A `ram_locked` Vault that Alice owns, with both her own key wrapper and a legacy master
+/// password, and Bob as an editor. Returns its ID, a Service, an Agent, and their Grant.
+async fn legacy_shared_vault(
+    h: &mut Harness,
+    bob_id: &str,
+) -> (VaultId, ServiceId, AgentId, GrantId) {
+    let created = h
+        .post(
+            "/api/v1/vaults",
+            json!({"slug": "eng", "display_name": "Eng", "lock_policy": "ram_locked", "master_password": VAULT_PASSWORD}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let vault_id = created.body["vault"]["id"].as_str().unwrap().to_owned();
+    let added = h
+        .post(
+            &format!("/api/v1/vaults/{vault_id}/members"),
+            json!({"user_id": bob_id, "role": "editor"}),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
+    let service = h
+        .post(
+            &format!("/api/v1/vaults/{vault_id}/services"),
+            json!({
+                "slug": "dns", "display_name": "DNS", "service_kind": "mcp_remote",
+                "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "none",
+            }),
+        )
+        .await;
+    assert_eq!(service.status, StatusCode::CREATED, "{:?}", service.body);
+    let service_id = service.body["service"]["id"].as_str().unwrap().to_owned();
+    let (agent_id, _) = h.agent_with_token("bot").await;
+    let grant = h.grant(&agent_id, &service_id, json!([])).await;
+    (
+        VaultId::from(vault_id.as_str()),
+        ServiceId::from(service_id.as_str()),
+        AgentId::from(agent_id.as_str()),
+        GrantId::from(grant["id"].as_str().unwrap()),
+    )
+}
+
+/// Stores a pending Approval Request and returns the path that decides it.
+async fn pending_decision(
+    h: &Harness,
+    (vault_id, service_id, agent_id, grant_id): &(VaultId, ServiceId, AgentId, GrantId),
+) -> String {
+    use mast_store::ApprovalRepo;
+    let vault = h.state.store.get_vault_by_id(vault_id).await.unwrap();
+    let request = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        grant_id: grant_id.clone(),
+        agent_id: agent_id.clone(),
+        service_id: service_id.clone(),
+        approver_user_id: vault.unwrap().owner_user_id,
+        capability: "create_dns_record".into(),
+        call_hash: vec![7; 64],
+        sanitized_args_json: "{}".into(),
+        status: ApprovalStatus::Pending,
+        decision_scope: None,
+        decided_by_user_id: None,
+        decided_at: None,
+        consumed_at: None,
+        expires_at: now_ms() + 600_000,
+        created_at: now_ms(),
+    };
+    h.state
+        .store
+        .create_approval_request(&request, Some("https://mcp.example.test/mcp"))
+        .await
+        .unwrap();
+    format!("/api/v1/approvals/{}/decide", request.id)
+}
+
+#[tokio::test]
+async fn both_unlock_paths_accept_and_refuse_the_same_passwords() {
+    let mut h = Harness::start().await;
+    h.setup_alice().await;
+    let alice = h.cookie.clone();
+    let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let target = legacy_shared_vault(&mut h, &bob_id).await;
+    let unlock_path = format!("/api/v1/vaults/{}/unlock", target.0);
+
+    for (who, cookie, password, accepted) in [
+        ("owner, account password", &alice, PASSWORD, true),
+        ("owner, master password", &alice, VAULT_PASSWORD, true),
+        ("owner, member's password", &alice, BOB_PASSWORD, false),
+        ("editor, account password", &bob, BOB_PASSWORD, true),
+        // Bob has his own wrapper, so the shared password is not his to use.
+        ("editor, master password", &bob, VAULT_PASSWORD, false),
+        ("editor, owner's password", &bob, PASSWORD, false),
+    ] {
+        h.cookie = cookie.clone();
+        let decide_path = pending_decision(&h, &target).await;
+        for (path, body) in [
+            (&unlock_path, json!({ "master_password": password })),
+            (
+                &decide_path,
+                json!({ "decision": "approve_once", "vault_master_password": password }),
+            ),
+        ] {
+            h.state.keyring.lock(&target.0);
+            let reply = h.post(path, body).await;
+            let expected = if accepted {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(reply.status, expected, "{who}: {path}: {:?}", reply.body);
+            assert_eq!(
+                h.state.keyring.is_unlocked(&target.0),
+                accepted,
+                "{who}: {path}"
+            );
+        }
+    }
+    h.cookie = alice;
+    assert_audit_valid(&mut h).await;
+}
+
+#[tokio::test]
+async fn both_unlock_paths_wait_for_the_same_kdf_limit() {
+    let mut h = Harness::start().await;
+    h.setup_alice().await;
+    let (_, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let target = legacy_shared_vault(&mut h, &bob_id).await;
+    let decide_path = pending_decision(&h, &target).await;
+    h.state.keyring.lock(&target.0);
+
+    let limit = u32::try_from(h.state.kdf_semaphore.available_permits()).unwrap();
+    let permits = h
+        .state
+        .kdf_semaphore
+        .clone()
+        .acquire_many_owned(limit)
+        .await;
+    let requests = [
+        (
+            format!("/api/v1/vaults/{}/unlock", target.0),
+            json!({ "master_password": PASSWORD }),
+        ),
+        (
+            decide_path,
+            json!({ "decision": "approve_once", "vault_master_password": PASSWORD }),
+        ),
+    ]
+    .map(|(path, body)| {
+        tokio::spawn(
+            h.client
+                .post(format!("{}{path}", h.base))
+                .header("X-MAST-CSRF", "1")
+                .header(COOKIE, h.cookie.clone().unwrap())
+                .json(&body)
+                .send(),
+        )
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(requests.iter().all(|request| !request.is_finished()));
+    assert!(!h.state.keyring.is_unlocked(&target.0));
+
+    drop(permits);
+    for request in requests {
+        assert_eq!(request.await.unwrap().unwrap().status(), StatusCode::OK);
+    }
+    assert!(h.state.keyring.is_unlocked(&target.0));
+}

@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
+use mast_access::vault::{UnlockError, UnwrappedVaultKey};
 use mast_core::*;
 use mast_crypto::{
     EnvelopeAad, Key256, PqRecoveryKeypair, SealedRecord, decrypt_record, encrypt_record,
@@ -227,10 +228,11 @@ pub async fn unlock(
     ApiJson(body): ApiJson<UnlockBody>,
 ) -> ApiResult<Json<Value>> {
     let (vault, _) = require_vault_member(&state, &auth, &id).await?;
-    let key = match vault.lock_policy {
-        VaultLockPolicy::AutoUnlock => {
-            vault_keys::unwrap_with_host_key(&*state.store, &state.host_key, &vault).await?
-        }
+    let unwrapped = match vault.lock_policy {
+        VaultLockPolicy::AutoUnlock => UnwrappedVaultKey::new(
+            &vault,
+            vault_keys::unwrap_with_host_key(&*state.store, &state.host_key, &vault).await?,
+        ),
         VaultLockPolicy::RamLocked => {
             let password = body
                 .master_password
@@ -241,8 +243,12 @@ pub async fn unlock(
                         "master_password (your account password or the vault master password) is required to unlock a ram_locked vault",
                     )
                 })?;
-            match unlock_ram_locked(&state, &vault, &auth.user.id, &password).await {
-                Ok(key) => key,
+            match state
+                .vault_unlocker
+                .unwrap_key(&vault, &auth.user.id, &password)
+                .await
+            {
+                Ok(unwrapped) => unwrapped,
                 Err(error) => {
                     audit_user(
                         &*state.store,
@@ -255,21 +261,21 @@ pub async fn unlock(
                         json!({ "slug": vault.slug }),
                     )
                     .await?;
-                    return Err(error);
+                    return Err(match error {
+                        UnlockError::WrongPassword => ApiError::forbidden("Invalid password"),
+                        UnlockError::NoKeyWrapper => ApiError::forbidden(
+                            "You have no key wrapper for this vault; ask a vault owner to re-add you",
+                        ),
+                        UnlockError::Other(error) => error.into(),
+                    });
                 }
             }
         }
     };
-    // Argon2id takes a while: never publish a key that a rotation replaced meanwhile.
-    let _key_guard = state.vault_key_lock.lock().await;
-    let unwrapped_version = vault.kek_version;
-    let (vault, _) = require_vault_member(&state, &auth, &id).await?;
-    if vault.kek_version != unwrapped_version {
-        return Err(ApiError::conflict(
-            "Vault key was rotated during unlock; try again",
-        ));
-    }
-    state.keyring.unlock(&vault, key);
+    // Argon2id takes a while: the caller may have lost access to the Vault meanwhile.
+    let pending = state.vault_unlocker.prepare(unwrapped).await?;
+    require_vault_member(&state, &auth, &id).await?;
+    let vault = pending.publish();
     audit_user(
         &*state.store,
         &auth.user.id,
@@ -284,66 +290,6 @@ pub async fn unlock(
     Ok(Json(
         json!({ "vault": vault_dto(&state, &vault, &auth.user.id).await? }),
     ))
-}
-
-/// Unlocks a `ram_locked` Vault for `user_id`: first via their own `user_pq_wrapped`
-/// wrapper (account password unseals their ML-KEM-768 + X25519 secret key), then
-/// the legacy Vault master password wrapper. Argon2id runs on a blocking thread.
-pub(crate) async fn unlock_ram_locked(
-    state: &AppState,
-    vault: &Vault,
-    user_id: &UserId,
-    password: &SecretString,
-) -> ApiResult<Key256> {
-    let pq_wrapper = vault_keys::member_pq_wrapper(&*state.store, vault, user_id).await?;
-    let pq_key = match &pq_wrapper {
-        Some(_) => state.store.get_user_pq_key(user_id).await?,
-        None => None,
-    };
-    let _permit = state
-        .kdf_semaphore
-        .acquire()
-        .await
-        .map_err(|_| ApiError::internal())?;
-    if let (Some(wrapper), Some(pq_key)) = (pq_wrapper.as_ref(), pq_key) {
-        let (vault, user_id, wrapped, password) = (
-            vault.clone(),
-            user_id.clone(),
-            wrapper.wrapped_vk.clone(),
-            password.clone(),
-        );
-        let unwrapped = tokio::task::spawn_blocking(move || {
-            vault_keys::unwrap_with_user_pq_key(&vault, &user_id, &pq_key, &wrapped, &password)
-        })
-        .await
-        .map_err(|_| ApiError::internal())?;
-        if let Ok(key) = unwrapped {
-            return Ok(key);
-        }
-    }
-    let wrappers = state.store.list_vault_key_wrappers(&vault.id).await?;
-    if !wrappers
-        .iter()
-        .any(|w| w.wrapper_kind == WrapperKind::MasterPassword)
-    {
-        return Err(if pq_wrapper.is_some() {
-            ApiError::forbidden("Invalid password")
-        } else {
-            ApiError::forbidden(
-                "You have no key wrapper for this vault; ask a vault owner to re-add you",
-            )
-        });
-    }
-    let (vault, password) = (vault.clone(), password.clone());
-    tokio::task::spawn_blocking(move || {
-        vault_keys::unwrap_master_password_wrappers(&vault, &wrappers, &password)
-    })
-    .await
-    .map_err(|_| ApiError::internal())?
-    .map_err(|error| match error {
-        MastError::Unauthorized(_) => ApiError::forbidden("Invalid password"),
-        other => other.into(),
-    })
 }
 
 /// Zeroizes every unlocked RAM-Locked Vault Key owned by the User and revokes active Leases on them.

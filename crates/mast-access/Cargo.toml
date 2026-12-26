@@ -9,3 +9,5 @@ http.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
 mast-store.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

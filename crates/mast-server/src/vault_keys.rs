@@ -5,8 +5,7 @@
 use mast_core::*;
 use mast_crypto::{
     Argon2KdfParams, Key256, UserPqKeypair, VaultKeyRing, hash_password, seal_user_pq_secret,
-    unseal_user_pq_secret, unwrap_vault_key_for_user_pq, unwrap_vault_key_with_host_key,
-    unwrap_vault_key_with_password, wrap_vault_key_for_user_pq, wrap_vault_key_with_host_key,
+    unwrap_vault_key_with_host_key, wrap_vault_key_for_user_pq, wrap_vault_key_with_host_key,
     wrap_vault_key_with_password,
 };
 use mast_store::Store;
@@ -257,97 +256,24 @@ pub async fn ensure_user_pq_key<S: Store + ?Sized>(
     Ok(true)
 }
 
-/// Unseals the member's PQ secret key with their account password and unwraps their
-/// `user_pq_wrapped` Vault Key. CPU-heavy (Argon2id): run off the async runtime.
-pub fn unwrap_with_user_pq_key(
-    vault: &Vault,
-    user_id: &UserId,
-    pq_key: &UserPqKey,
-    wrapped_vk: &[u8],
-    account_password: &SecretString,
-) -> MastResult<Key256> {
-    let params: Argon2KdfParams = serde_json::from_str(&pq_key.kdf_params_json)
-        .map_err(|_| MastError::Crypto("invalid user PQ key KDF parameters".into()))?;
-    let key_version = u32::try_from(pq_key.key_version)
-        .map_err(|_| MastError::Crypto("invalid user PQ key version".into()))?;
-    let secret = unseal_user_pq_secret(
-        user_id,
-        key_version,
-        &pq_key.encrypted_secret_key,
-        account_password,
-        &params,
-    )
-    .map_err(|_| MastError::Unauthorized("invalid account password".into()))?;
-    unwrap_vault_key_for_user_pq(&vault.id, kek_version(vault)?, user_id, wrapped_vk, &secret)
-}
-
-/// The member's `user_pq_wrapped` wrapper for the Vault's current `kek_version`.
-pub async fn member_pq_wrapper<S: Store + ?Sized>(
-    store: &S,
-    vault: &Vault,
-    user_id: &UserId,
-) -> MastResult<Option<VaultKeyWrapper>> {
-    Ok(store
-        .list_vault_key_wrappers(&vault.id)
-        .await?
-        .into_iter()
-        .find(|w| {
-            w.wrapper_kind == WrapperKind::UserPqWrapped
-                && w.kek_version == vault.kek_version
-                && w.user_id.as_ref() == Some(user_id)
-        }))
-}
-
 /// Unwraps the Vault Key with the master password. Wrong passwords yield `Unauthorized`.
+/// Runs Argon2id inline (CLI only); the server uses [`mast_access::vault::VaultUnlocker`].
 pub async fn unwrap_with_password<S: Store + ?Sized>(
     store: &S,
     vault: &Vault,
     password: &SecretString,
 ) -> MastResult<Key256> {
     let wrappers = store.list_vault_key_wrappers(&vault.id).await?;
-    unwrap_master_password_wrappers(vault, &wrappers, password)
-}
-
-/// Synchronous core of [`unwrap_with_password`] over already-loaded wrappers.
-/// CPU-heavy (Argon2id): HTTP handlers run it on a blocking thread.
-pub fn unwrap_master_password_wrappers(
-    vault: &Vault,
-    wrappers: &[VaultKeyWrapper],
-    password: &SecretString,
-) -> MastResult<Key256> {
-    let mut saw_wrapper = false;
-    for wrapper in wrappers {
-        if wrapper.wrapper_kind != WrapperKind::MasterPassword {
-            continue;
-        }
-        saw_wrapper = true;
-        let Some(params) = wrapper
-            .kdf_params_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Argon2KdfParams>(raw).ok())
-        else {
-            continue;
-        };
-        let Ok(version) = u32::try_from(wrapper.kek_version) else {
-            continue;
-        };
-        if let Ok(key) = unwrap_vault_key_with_password(
-            password,
-            &params,
-            &vault.id,
-            version,
-            &wrapper.wrapped_vk,
-        ) {
-            return Ok(key);
-        }
-    }
-    if saw_wrapper {
-        Err(MastError::Unauthorized("invalid master password".into()))
-    } else {
-        Err(MastError::Validation(
+    if !wrappers
+        .iter()
+        .any(|w| w.wrapper_kind == WrapperKind::MasterPassword)
+    {
+        return Err(MastError::Validation(
             "vault has no master password wrapper".into(),
-        ))
+        ));
     }
+    mast_access::vault::unwrap_with_master_password(vault, &wrappers, password)
+        .ok_or_else(|| MastError::Unauthorized("invalid master password".into()))
 }
 
 /// Appends a User-attributed Audit Event.

@@ -1634,6 +1634,8 @@ dependencies = [
  "mast-core",
  "mast-crypto",
  "mast-store",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1710,6 +1712,7 @@ dependencies = [
  "async-trait",
  "axum",
  "hex",
+ "mast-access",
  "mast-core",
  "mast-crypto",
  "mast-policy",

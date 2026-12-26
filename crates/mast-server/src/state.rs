@@ -6,6 +6,7 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use mast_access::vault::VaultUnlocker;
 use mast_broker::{GenericSecretBroker, HttpBroker, HttpOAuthTokenProvider, MitmCa, SshCaBroker};
 use mast_core::*;
 use mast_crypto::{Key256, VaultKeyRing};
@@ -32,6 +33,7 @@ pub const DEFAULT_SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 /// Pending OIDC login (`state` → nonce + PKCE verifier) lifetime.
 pub const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
+const MAX_CONCURRENT_KDFS: usize = 4;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// An optional external OIDC identity provider for human SSO (architecture §9).
@@ -318,9 +320,12 @@ pub struct AppInner {
     pub webauthn: Arc<Webauthn>,
     pub challenges: RwLock<HashMap<String, PendingWebAuthnChallenge>>,
     pub auth_limiter: AuthRateLimiter,
+    /// Limits concurrent Argon2id derivations.
     pub kdf_semaphore: Arc<tokio::sync::Semaphore>,
     /// Serializes Vault Key rotations against concurrent membership / wrapper writes.
-    pub vault_key_lock: tokio::sync::Mutex<()>,
+    pub vault_key_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Password unlock shared with the JIT coordinator's Unlock & Approve.
+    pub vault_unlocker: Arc<VaultUnlocker<SqliteStore>>,
     pub public_base_url: String,
     pub public_origin: String,
     /// Origins accepted by the CSRF check (the public origin, plus the `localhost`
@@ -363,9 +368,17 @@ impl AppState {
             Arc::new(HttpNotificationDispatcher::new()?);
         let mut jit_config = JitConfig::new(config.public_base_url.clone(), host_key.clone());
         jit_config.hold_window = config.jit_hold;
-        let jit = Arc::new(JitCoordinator::new(
+        let kdf_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_KDFS));
+        let vault_key_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let vault_unlocker = Arc::new(VaultUnlocker::new(
             store.clone(),
             keyring.clone(),
+            kdf_semaphore.clone(),
+            vault_key_lock.clone(),
+        ));
+        let jit = Arc::new(JitCoordinator::new(
+            store.clone(),
+            vault_unlocker.clone(),
             dispatcher.clone(),
             jit_config,
         ));
@@ -400,8 +413,9 @@ impl AppState {
             webauthn: Arc::new(webauthn),
             challenges: RwLock::default(),
             auth_limiter: AuthRateLimiter::new(60_000, 20),
-            kdf_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-            vault_key_lock: tokio::sync::Mutex::new(()),
+            kdf_semaphore,
+            vault_key_lock,
+            vault_unlocker,
             public_origin: public.origin().ascii_serialization(),
             allowed_origins,
             cookie_secure: public.scheme() == "https",

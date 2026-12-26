@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
     ActorKind, Agent, ApprovalRequest, ApprovalRequestId, ApprovalStatus, AuditDecision,
     AuditEventId, DecisionScope, EphemeralLease, Grant, GrantId, LeaseId, MastError, MastResult,
     NewAuditEvent, PolicyEffect, PolicyRule, PolicyRuleId, SecretString, Service, UserId, Vault,
-    VaultId, VaultLockPolicy, WrapperKind, canonical_json_string, compute_call_hash,
+    VaultId, VaultLockPolicy, canonical_json_string, compute_call_hash,
 };
-use mast_crypto::{Argon2KdfParams, Key256, VaultKeyRing};
+use mast_crypto::Key256;
 use mast_store::{ApprovalDecision, ApprovalOutcome, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -206,7 +207,7 @@ impl Drop for HoldGuard<'_> {
 
 pub struct JitCoordinator<S: Store> {
     store: Arc<S>,
-    keyring: Arc<VaultKeyRing>,
+    unlocker: Arc<VaultUnlocker<S>>,
     dispatcher: Arc<dyn NotificationDispatcher>,
     config: JitConfig,
     events_tx: broadcast::Sender<ApprovalBroadcastEvent>,
@@ -219,7 +220,7 @@ pub struct JitCoordinator<S: Store> {
 impl<S: Store + 'static> JitCoordinator<S> {
     pub fn new(
         store: Arc<S>,
-        keyring: Arc<VaultKeyRing>,
+        unlocker: Arc<VaultUnlocker<S>>,
         dispatcher: Arc<dyn NotificationDispatcher>,
         config: JitConfig,
     ) -> Self {
@@ -227,7 +228,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
         let (stream_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             store,
-            keyring,
+            unlocker,
             dispatcher,
             config,
             events_tx,
@@ -643,9 +644,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
             return Err(MastError::Forbidden("grant is no longer active".into()));
         }
 
-        // 2. Unlock + Approve: verify the master password before deciding, but only
-        // publish the Vault Key into the keyring once the decision has succeeded.
-        let mut unwrapped_key = None;
+        // 2. Unlock + Approve: verify the password before deciding, but only publish the
+        // Vault Key into the keyring once the decision has succeeded.
+        let mut pending_unlock = None;
         if approving && self.vault_is_locked(&vault) {
             let Some(password) = input.vault_master_password.as_ref() else {
                 return Err(MastError::VaultLocked(
@@ -653,10 +654,12 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 ));
             };
             match self
-                .unwrap_with_password(&vault, &input.approver_user_id, password)
+                .unlocker
+                .unwrap_key(&vault, &input.approver_user_id, password)
                 .await
             {
-                Ok(key) => unwrapped_key = Some(key),
+                // Holds off rotations until the decision commits, so publishing cannot fail.
+                Ok(key) => pending_unlock = Some(self.unlocker.prepare(key).await?),
                 Err(error) => {
                     self.store
                         .append_audit_event(user_event(
@@ -670,7 +673,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
                             now_ms,
                         ))
                         .await?;
-                    return Err(error);
+                    return Err(match error {
+                        UnlockError::WrongPassword => {
+                            MastError::Unauthorized("invalid vault password".into())
+                        }
+                        UnlockError::NoKeyWrapper => {
+                            MastError::VaultLocked("vault has no master password wrapper".into())
+                        }
+                        UnlockError::Other(error) => error,
+                    });
                 }
             }
         }
@@ -737,7 +748,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             ),
             ApprovalOutcome::Denied => (ApprovalStatus::Denied, None, None),
         };
-        let vault_unlocked = unwrapped_key.is_some();
+        let vault_unlocked = pending_unlock.is_some();
         let mut audit_events = Vec::new();
         if vault_unlocked {
             audit_events.push(user_event(
@@ -791,8 +802,8 @@ impl<S: Store + 'static> JitCoordinator<S> {
             })?;
 
         // 4. Only a committed decision publishes the Vault Key.
-        if let Some(key) = unwrapped_key {
-            self.keyring.unlock(&vault, key);
+        if let Some(unlock) = pending_unlock {
+            unlock.publish();
         }
 
         // 5. Wake any inline waiter (no receivers is fine).
@@ -819,112 +830,8 @@ impl<S: Store + 'static> JitCoordinator<S> {
     }
 
     fn vault_is_locked(&self, vault: &Vault) -> bool {
-        vault.lock_policy == VaultLockPolicy::RamLocked && !self.keyring.is_unlocked(&vault.id)
-    }
-
-    /// Unwraps the Vault Key for `user_id`. A member with a `user_pq_wrapped`
-    /// wrapper for the current KEK version unlocks with their own account password
-    /// (which unseals their ML-KEM-768 + X25519 secret key); otherwise the legacy
-    /// Vault master password wrapper is used.
-    async fn unwrap_with_password(
-        &self,
-        vault: &Vault,
-        user_id: &UserId,
-        password: &SecretString,
-    ) -> MastResult<Key256> {
-        let wrappers = self.store.list_vault_key_wrappers(&vault.id).await?;
-        let mut pq_error = None;
-        if let Some(wrapper) = wrappers.iter().find(|w| {
-            w.wrapper_kind == WrapperKind::UserPqWrapped
-                && w.kek_version == vault.kek_version
-                && w.user_id.as_ref() == Some(user_id)
-        }) {
-            match self
-                .unwrap_with_user_pq(vault, user_id, &wrapper.wrapped_vk, password)
-                .await
-            {
-                Ok(key) => return Ok(key),
-                Err(err) => {
-                    // Non-owner members with a PQ wrapper must unlock with their own
-                    // account password, never a legacy Vault master password. Only the
-                    // Vault's owner may fall back to a legacy master-password wrapper.
-                    if user_id != &vault.owner_user_id {
-                        return Err(err);
-                    }
-                    pq_error = Some(err);
-                }
-            }
-        }
-        let mut candidates = wrappers
-            .iter()
-            .filter(|w| w.wrapper_kind == WrapperKind::MasterPassword)
-            .peekable();
-        if candidates.peek().is_none() {
-            return Err(pq_error.unwrap_or_else(|| {
-                MastError::VaultLocked("vault has no master password wrapper".into())
-            }));
-        }
-        for wrapper in candidates {
-            let Some(params) = wrapper
-                .kdf_params_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Argon2KdfParams>(raw).ok())
-            else {
-                continue;
-            };
-            let Ok(kek_version) = u32::try_from(wrapper.kek_version) else {
-                continue;
-            };
-            if let Ok(key) = mast_crypto::unwrap_vault_key_with_password(
-                password,
-                &params,
-                &vault.id,
-                kek_version,
-                &wrapper.wrapped_vk,
-            ) {
-                return Ok(key);
-            }
-        }
-        Err(MastError::Unauthorized(
-            "invalid vault master password".into(),
-        ))
-    }
-
-    async fn unwrap_with_user_pq(
-        &self,
-        vault: &Vault,
-        user_id: &UserId,
-        wrapped_vk: &[u8],
-        password: &SecretString,
-    ) -> MastResult<Key256> {
-        let invalid = || MastError::Unauthorized("invalid account password".into());
-        let pq_key = self
-            .store
-            .get_user_pq_key(user_id)
-            .await?
-            .ok_or_else(|| MastError::VaultLocked("user has no PQ key".into()))?;
-        let params: Argon2KdfParams = serde_json::from_str(&pq_key.kdf_params_json)
-            .map_err(|_| MastError::Crypto("invalid user PQ key KDF parameters".into()))?;
-        let key_version = u32::try_from(pq_key.key_version)
-            .map_err(|_| MastError::Crypto("invalid user PQ key version".into()))?;
-        let kek_version = u32::try_from(vault.kek_version)
-            .map_err(|_| MastError::Crypto("invalid Vault KEK version".into()))?;
-        let secret = mast_crypto::unseal_user_pq_secret(
-            user_id,
-            key_version,
-            &pq_key.encrypted_secret_key,
-            password,
-            &params,
-        )
-        .map_err(|_| invalid())?;
-        mast_crypto::unwrap_vault_key_for_user_pq(
-            &vault.id,
-            kek_version,
-            user_id,
-            wrapped_vk,
-            &secret,
-        )
-        .map_err(|_| MastError::Crypto("could not unwrap member Vault Key".into()))
+        vault.lock_policy == VaultLockPolicy::RamLocked
+            && !self.unlocker.keyring().is_unlocked(&vault.id)
     }
 
     async fn dispatch_alerts(&self, user_id: &UserId, alert: ApprovalAlert, now_ms: i64) {

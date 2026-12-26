@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use mast_access::vault::VaultUnlocker;
 use mast_core::*;
 use mast_crypto::{Argon2KdfParams, Key256, VaultKeyRing};
 use mast_jit::*;
@@ -71,6 +72,8 @@ pub fn cheap_kdf_params() -> Argon2KdfParams {
 pub struct Harness {
     pub store: Arc<SqliteStore>,
     pub keyring: Arc<VaultKeyRing>,
+    pub kdf_permits: Arc<tokio::sync::Semaphore>,
+    pub key_lock: Arc<tokio::sync::Mutex<()>>,
     pub dispatcher: Arc<RecordingDispatcher>,
     pub coordinator: Arc<JitCoordinator<SqliteStore>>,
     pub channel_key: Key256,
@@ -185,15 +188,24 @@ pub async fn harness_with(
     config.hold_window = opts.hold_window;
     let active: Arc<dyn NotificationDispatcher> =
         dispatcher_override.unwrap_or_else(|| dispatcher.clone());
+    let kdf_permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let key_lock = Arc::new(tokio::sync::Mutex::new(()));
     let coordinator = Arc::new(JitCoordinator::new(
         store.clone(),
-        keyring.clone(),
+        Arc::new(VaultUnlocker::new(
+            store.clone(),
+            keyring.clone(),
+            kdf_permits.clone(),
+            key_lock.clone(),
+        )),
         active,
         config,
     ));
     Harness {
         store,
         keyring,
+        kdf_permits,
+        key_lock,
         dispatcher,
         coordinator,
         channel_key,
