@@ -949,7 +949,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             read_json(checked_send(request.form(&form)).await?).await?;
         let payload = OAuth21TokenPayload {
             access_token: std::mem::take(&mut response.access_token),
-            refresh_token: response.refresh_token.take(),
+            refresh_token: response.refresh_token.take().filter(|t| !t.is_empty()),
             token_type: std::mem::take(&mut response.token_type),
             scope: response.scope.take(),
             expires_at_ms: response
@@ -1156,13 +1156,16 @@ fn expiring(tokens: &OAuth21TokenPayload, now: i64) -> bool {
 }
 
 fn validate_tokens(tokens: &OAuth21TokenPayload) -> MastResult<()> {
+    // Allow any visible non-whitespace ASCII token (0x21..=0x7e, e.g. Cloudflare's
+    // colon-delimited `<user>:<grant>:<secret>` opaque tokens) while rejecting
+    // spaces, control bytes (CR/LF header injection), and non-ASCII.
     if !tokens.token_type.eq_ignore_ascii_case("bearer")
         || tokens.access_token.is_empty()
         || tokens.refresh_token.as_ref().is_some_and(String::is_empty)
         || !tokens
             .access_token
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+            .all(|byte| byte.is_ascii_graphic())
     {
         return Err(MastError::Unauthorized("Invalid OAuth bearer token".into()));
     }
@@ -1288,4 +1291,34 @@ pub(crate) fn build_http_client() -> MastResult<Client> {
 
 pub(crate) fn upstream(reason: &str) -> MastError {
     MastError::Upstream(reason.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(access: &str, token_type: &str) -> OAuth21TokenPayload {
+        OAuth21TokenPayload {
+            access_token: access.into(),
+            refresh_token: None,
+            token_type: token_type.into(),
+            scope: None,
+            expires_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn validate_tokens_accepts_colon_delimited_opaque_tokens() {
+        assert!(validate_tokens(&token("user123:grant456:secret_token.v1", "bearer")).is_ok());
+        assert!(validate_tokens(&token("eyJhbGciOiJSUzI1NiJ9.a.b", "Bearer")).is_ok());
+    }
+
+    #[test]
+    fn validate_tokens_rejects_header_injection_and_whitespace() {
+        assert!(validate_tokens(&token("", "Bearer")).is_err());
+        assert!(validate_tokens(&token("abc def", "Bearer")).is_err());
+        assert!(validate_tokens(&token("abc\r\nX-Injected: 1", "Bearer")).is_err());
+        assert!(validate_tokens(&token("abc\n", "Bearer")).is_err());
+        assert!(validate_tokens(&token("abc", "MAC")).is_err());
+    }
 }
