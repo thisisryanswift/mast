@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_store::UserRepo;
+use mast_store::{MfaRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
@@ -15,7 +15,10 @@ use webauthn_rs::prelude::{
 };
 
 use super::ApiJson;
-use crate::auth::{AuthUser, create_session, require_step_up, set_cookie_headers};
+use crate::auth::{
+    AuthUser, create_session_with_method, require_step_up, require_strong_local_step_up,
+    set_cookie_headers,
+};
 use crate::dto::{passkey_dto, user_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, ChallengeKind};
@@ -74,12 +77,25 @@ fn authenticator_preference(raw: Option<&str>) -> ApiResult<Option<(&'static str
     }
 }
 
+async fn require_passkey_mgmt_step_up(state: &AppState, auth: &AuthUser) -> ApiResult<()> {
+    let totp_enabled = state
+        .store
+        .get_user_totp(&auth.user.id)
+        .await?
+        .is_some_and(|totp| totp.enabled);
+    if totp_enabled || auth.user.require_strong_auth {
+        require_strong_local_step_up(auth, state.step_up_window_ms)
+    } else {
+        require_step_up(auth, state.step_up_window_ms)
+    }
+}
+
 pub async fn register_start(
     State(state): State<AppState>,
     auth: AuthUser,
     ApiJson(body): ApiJson<RegisterStartBody>,
 ) -> ApiResult<Json<Value>> {
-    require_step_up(&auth, state.step_up_window_ms)?;
+    require_passkey_mgmt_step_up(&state, &auth).await?;
     let label = body.label.trim().to_owned();
     if label.is_empty() || label.len() > 64 {
         return Err(ApiError::validation("label must be 1-64 characters"));
@@ -133,7 +149,7 @@ pub async fn register_finish(
     auth: AuthUser,
     ApiJson(body): ApiJson<RegisterFinishBody>,
 ) -> ApiResult<Response> {
-    require_step_up(&auth, state.step_up_window_ms)?;
+    require_passkey_mgmt_step_up(&state, &auth).await?;
     let Some(ChallengeKind::Registration {
         user_id,
         label,
@@ -193,7 +209,7 @@ pub async fn delete_passkey(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    require_step_up(&auth, state.step_up_window_ms)?;
+    require_passkey_mgmt_step_up(&state, &auth).await?;
     if !state
         .store
         .delete_passkey(&auth.user.id, &PasskeyId::from(id.as_str()))
@@ -305,7 +321,7 @@ pub async fn login_finish(
         .await?
         .filter(|u| u.disabled_at.is_none())
         .ok_or_else(|| ApiError::unauthorized("Passkey verification failed"))?;
-    let (session, cookie) = create_session(&state, &user).await?;
+    let (session, cookie) = create_session_with_method(&state, &user, "passkey").await?;
     audit_user(
         &*state.store,
         &user.id,
@@ -383,7 +399,7 @@ pub async fn step_up_finish(
     let now = now_ms();
     state
         .store
-        .update_session_step_up(&auth.session.id, now)
+        .update_session_step_up(&auth.session.id, now, "passkey")
         .await?;
     Ok(Json(
         json!({ "step_up_valid_until": now + state.step_up_window_ms }),

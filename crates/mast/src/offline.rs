@@ -11,7 +11,9 @@ use mast_crypto::{
     wrap_vault_key_with_password,
 };
 use mast_server::vault_keys::{self, AdminBootstrap};
-use mast_store::{AuditRepo, CredentialRepo, ServiceRepo, SqliteStore, VaultRepo};
+use mast_store::{
+    AuditRepo, CredentialRepo, MfaRepo, ServiceRepo, SqliteStore, UserRepo, VaultRepo,
+};
 use serde_json::json;
 
 use crate::{open_store, read_secret_env};
@@ -399,5 +401,61 @@ pub async fn recovery_restore(args: RestoreArgs) -> Result<(), String> {
         vault.slug,
         wrapper.wrapper_kind.as_str()
     );
+    Ok(())
+}
+
+/// Offline break-glass recovery: disables TOTP 2FA, deletes recovery codes, and resets
+/// `require_strong_auth` for `username`, recording a tamper-evident audit event.
+pub async fn mfa_disable(db: &Path, username: &str) -> Result<(), String> {
+    if !db.exists() {
+        return Err(format!("database {} does not exist", db.display()));
+    }
+    let normalized = username.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("username is required".into());
+    }
+    let store = open_store(db).await?;
+    let user = store
+        .get_user_by_username(&normalized)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("user '{normalized}' not found"))?;
+    let changed = store
+        .disable_user_mfa(&user.id, None, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    store
+        .append_audit_event(NewAuditEvent {
+            id: AuditEventId::new(),
+            occurred_at: now_ms(),
+            event_type: "mfa.disabled_offline".into(),
+            actor_kind: ActorKind::System,
+            actor_id: Some("mast-cli".into()),
+            owner_user_id: Some(user.id.clone()),
+            vault_id: None,
+            service_id: None,
+            credential_id: None,
+            capability: None,
+            decision: AuditDecision::Info,
+            reason: "2FA and strong-auth login policy disabled offline (CLI break-glass)".into(),
+            sanitized_meta_json: json!({
+                "username": user.username,
+                "changed": changed,
+            })
+            .to_string(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    if changed {
+        println!(
+            "Disabled 2FA and cleared strong-auth login policy for user '{}' ({}).",
+            user.username, user.id
+        );
+    } else {
+        println!(
+            "User '{}' ({}) had neither 2FA nor strong-auth login policy enabled.",
+            user.username, user.id
+        );
+    }
     Ok(())
 }

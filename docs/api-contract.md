@@ -35,15 +35,16 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
 
 - `POST /api/v1/auth/login`
   Body: `{ "username": string, "password": string }`
-  Response `200 OK`: `{ "user": UserDto, "step_up_valid_until": number }` (sets `mast_session` cookie)
+  Response `200 OK`: either `{ "user": UserDto, "step_up_valid_until": number }` (sets `mast_session` cookie) or, when TOTP 2FA is enabled, `{ "mfa_required": true, "mfa_challenge_id": string, "methods": ("totp" | "recovery_code" | "passkey")[] }` with **no** session cookie (see §14). Returns `403 forbidden` when `require_strong_auth` is enabled without TOTP (Passkey-only account).
 
 - `POST /api/v1/auth/logout` → `204 No Content` (clears session cookie & deletes DB session)
 
-- `GET /api/v1/auth/me` → `200 OK` `{ "user": UserDto, "passkeys": PasskeyDto[], "step_up_valid_until": number | null }`
+- `GET /api/v1/auth/me` → `200 OK` `{ "user": UserDto, "passkeys": PasskeyDto[], "mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }, "step_up_valid_until": number | null }`
 
 - `POST /api/v1/auth/step-up/password`
   Body: `{ "password": string }`
   Response `200 OK`: `{ "step_up_valid_until": number }`
+  Returns `403 forbidden` when TOTP 2FA or `require_strong_auth` is enabled (use `/auth/step-up/totp` or Passkey step-up instead).
 
 - **WebAuthn / Passkeys:**
   - `POST /api/v1/auth/passkeys/register/start` (step-up required) Body: `{ "label": string }` → `{ "challenge_id": string, "publicKey": PublicKeyCredentialCreationOptions }`
@@ -152,7 +153,7 @@ type VaultDto = {
   - `generic_login` is accepted for `generic_secret` and `http_upstream`; `generate_ssh_ca: true` only for `ssh_target` (the Ed25519 CA private key never leaves the Vault; only `ssh_ca_public_key` is returned).
   - Storing any initial Credential (`static_secret`, `oauth_client`, `generic_login`, `generate_ssh_ca`) requires an unlocked Vault (`423 vault_locked`).
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
-- `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` deletes the stored Credentials, expires pending Approval Requests, and revokes Leases for the Service.
+- `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean` and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/services/:id/oauth/start` (step-up required)
   Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[] }`
@@ -604,7 +605,7 @@ type VaultMemberDto = {
 
 ---
 
-## 14. v0.4 — 2FA / MFA (TOTP + Single-Use Recovery Codes)
+## 14. v0.4 — 2FA / MFA (TOTP, Recovery Codes & Strong-Auth Policy)
 
 - **Enforced second factor on password login (`POST /api/v1/auth/login`):**
   - When a User has TOTP 2FA enabled, `POST /api/v1/auth/login` verifies the password, issues **no** `mast_session` cookie, and returns `200 OK`:
@@ -615,29 +616,42 @@ type VaultMemberDto = {
       "methods": ["totp", "recovery_code"]
     }
     ```
-    (`"passkey"` is also listed in `methods` when the User has Passkeys registered.)
-  - Challenges expire after 5 minutes, are single-use on success, burn after 5 failed attempts, and fail closed if the User's password changes or the account is disabled before completion.
+    (`"passkey"` is also listed in `methods` when the User has Passkeys registered; selecting Passkey runs the passwordless WebAuthn assertion flow.)
+  - When `require_strong_auth` is enabled without TOTP, `POST /api/v1/auth/login` rejects password-only login with `403 forbidden` after password verification.
+  - Challenges expire after 5 minutes, serialize concurrent verification (`409 conflict` if in-flight), are single-use on success, burn after 5 failed attempts, and fail closed if the User's password changes or the account is disabled before completion.
+  - Consecutive failed TOTP/recovery verifications trigger persistent progressive lockout on `user_totp` (5 failures → 30s, 6 → 60s, 7 → 5m, 8+ → 15m; returns `429 rate_limited` and emits `mfa.lockout`). Passkey login is unaffected by TOTP lockout.
+  - **OIDC SSO note:** Linked OIDC logins establish an `"oidc"` session directly; however, when TOTP or `require_strong_auth` is enabled, mutating local authentication factors (registering/deleting Passkeys, changing password, regenerating recovery codes, disabling 2FA, or turning off `require_strong_auth`) still requires local strong-factor proof (TOTP, recovery code, or Passkey).
 - `POST /api/v1/auth/mfa/verify` (CSRF required)
   Body: `{ "challenge_id": string, "code": string }` (accepts a 6-digit RFC 6238 TOTP code or a `XXXX-XXXX-XXXX` single-use recovery code)
   Response `200 OK` + `Set-Cookie: mast_session=...`: `{ "user": UserDto, "step_up_valid_until": number, "recovery_codes_remaining": number }`
   - `401 unauthorized`: invalid/replayed TOTP code, invalid/reused recovery code, expired/burned challenge, or password changed concurrently.
-  - `429 rate_limited`: too many attempts.
-- `POST /api/v1/auth/mfa/totp/setup` (session + CSRF + step-up required)
-  Response `200 OK`: `{ "secret_base32": string, "otpauth_uri": string, "issuer": "MAST", "account": string, "digits": 6, "period": 30 }`
-  - Generates a 160-bit TOTP secret encrypted at rest under the host key (`XChaCha20-Poly1305` + User-bound AAD + `suite_id`). Returns `409 conflict` if TOTP is already enabled.
+  - `409 conflict`: concurrent verification already in progress for the same challenge.
+  - `429 rate_limited`: rate limit exceeded or progressive lockout active.
+- `POST /api/v1/auth/mfa/totp/setup` (session + CSRF + step-up required; strong local step-up if `require_strong_auth`)
+  Response `200 OK` (`Cache-Control: no-store`): `{ "secret_base32": string, "otpauth_uri": string, "issuer": "MAST", "account": string, "digits": 6, "period": 30 }`
+  - Generates a 160-bit TOTP secret encrypted at rest under the host key (`XChaCha20-Poly1305` + User-bound AAD + `suite_id`), bound to the initiating session with a 15-minute TTL. Returns `409 conflict` if TOTP is already enabled.
 - `POST /api/v1/auth/mfa/totp/confirm` (session + CSRF + step-up required)
   Body: `{ "code": string }`
-  Response `200 OK`: `{ "totp_enabled": true, "recovery_codes": string[] }` (10 single-use codes shown once, stored only as domain-separated SHA-512 hashes; confirming TOTP step is recorded for replay protection).
-- `POST /api/v1/auth/mfa/totp/disable` (session + CSRF + step-up required)
-  Body: `{ "code": string }` (requires a valid current TOTP or recovery code)
+  Response `200 OK` (`Cache-Control: no-store`): `{ "totp_enabled": true, "recovery_codes": string[] }` (10 single-use codes shown once, stored only as domain-separated SHA-512 hashes; confirming TOTP step is recorded, all other sessions for the User are revoked atomically, and the confirming session's step-up is upgraded to `totp`).
+  - Errors: `404 not_found` (no pending setup), `409 conflict` (already enabled, expired, or replaced/started in another session), `422 validation_error` (invalid 6-digit code).
+- `POST /api/v1/auth/mfa/totp/disable` (session + CSRF required)
+  Body: `{ "code": string }` (requires a valid current TOTP or recovery code directly)
   Response `200 OK`: `{ "totp_enabled": false }` (deletes TOTP secret and all recovery codes).
-- `POST /api/v1/auth/mfa/recovery-codes/regenerate` (session + CSRF + step-up required)
-  Response `200 OK`: `{ "recovery_codes": string[] }` (replaces all existing recovery codes atomically).
+  - Errors: `403 forbidden` (invalid/replayed code — never `401`, so the session stays intact), `409 conflict` (blocked by `require_strong_auth` with no Passkeys, or concurrent TOTP swap), `429 rate_limited`.
+- `POST /api/v1/auth/mfa/recovery-codes/regenerate` (session + CSRF required)
+  Body: `{ "code": string }` (requires a valid current TOTP or recovery code directly)
+  Response `200 OK` (`Cache-Control: no-store`): `{ "recovery_codes": string[] }` (replaces all existing recovery codes atomically).
+  - Errors: `403 forbidden` (invalid/replayed code), `409 conflict` (not enabled or changed concurrently), `429 rate_limited`.
+- `POST /api/v1/auth/mfa/policy` (session + CSRF + step-up required; strong local step-up required to turn off or when already protected)
+  Body: `{ "require_strong_auth": boolean }`
+  Response `200 OK`: `{ "require_strong_auth": boolean }` (enabling requires at least one Passkey or enabled TOTP and revokes other sessions; `422 validation_error` otherwise).
 - `POST /api/v1/auth/step-up/totp` (session + CSRF required)
   Body: `{ "code": string }` (6-digit TOTP code only; replay-protected)
   Response `200 OK`: `{ "step_up_valid_until": number }`
-- **DTO & CLI updates:**
-  - `GET /api/v1/auth/me` includes `"mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number }`.
-  - `GET /api/v1/users` (admin) includes `"mfa_enabled": boolean` on each User.
-  - `mast` CLI automatically handles `mfa_required: true` by reading `MAST_TOTP_CODE` (when set) or prompting on `/dev/tty` for a 6-digit TOTP or recovery code.
-  - Audit events: `mfa.enrolled`, `mfa.verified`, `mfa.recovery_code_used`, `mfa.recovery_codes_regenerated`, `mfa.failed`, `mfa.disabled`, and `auth.step_up` (`method: "totp"`). Secrets and codes are never logged.
+  - Errors: `403 forbidden` (invalid/replayed code), `429 rate_limited`.
+- **DTO, CLI & offline recovery updates:**
+  - `GET /api/v1/auth/me` includes `"mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }`.
+  - `GET /api/v1/users` (admin) includes `"mfa_enabled": boolean`, `"totp_enabled": boolean`, and `"require_strong_auth": boolean` on each User.
+  - `mast` CLI automatically handles `mfa_required: true` via `MAST_TOTP_CODE` (single command; configurable via `--totp-code-env`) or a no-echo `/dev/tty` prompt, and skips redundant password step-up after fresh login.
+  - Offline break-glass recovery: `mast mfa disable --db <path> <username>` disables TOTP, removes recovery codes, clears `require_strong_auth`, and appends a tamper-evident `mfa.disabled_offline` audit event.
+  - Audit events: `mfa.enrolled`, `mfa.verified`, `mfa.recovery_code_used`, `mfa.recovery_codes_regenerated`, `mfa.failed`, `mfa.lockout`, `mfa.policy_updated`, `mfa.disabled`, `mfa.disabled_offline`, and `auth.step_up` (`method: "totp"`). Secrets and codes are never logged.

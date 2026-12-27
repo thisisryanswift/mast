@@ -69,16 +69,25 @@ export class MastAdminClient {
 
   // Auth
   login(username: string, password: string) {
-    return this.#post<{ user: T.UserDto; step_up_valid_until: number }>("/auth/login", { username, password });
+    return this.#post<T.LoginResponse>("/auth/login", { username, password });
+  }
+  verifyMfaLogin(b: T.MfaVerifyRequest) {
+    return this.#post<T.LoginSuccessResponse>("/auth/mfa/verify", b);
   }
   logout() {
     return this.#post<void>("/auth/logout");
   }
   me() {
-    return this.#get<{ user: T.UserDto; step_up_valid_until: number | null }>("/auth/me");
+    return this.#get<{ user: T.UserDto; mfa?: T.MfaStatusDto; step_up_valid_until: number | null }>("/auth/me");
   }
   stepUpPassword(password: string) {
     return this.#post<{ step_up_valid_until: number }>("/auth/step-up/password", { password });
+  }
+  stepUpTotp(code: string) {
+    return this.#post<{ step_up_valid_until: number }>("/auth/step-up/totp", { code });
+  }
+  updateMfaPolicy(require_strong_auth: boolean) {
+    return this.#post<T.MfaPolicyResponse>("/auth/mfa/policy", { require_strong_auth });
   }
   /** Signs out the User's other sessions and re-seals their post-quantum keypair under the new password. */
   changePassword(b: T.ChangePasswordRequest) {

@@ -1,7 +1,7 @@
 //! JSON DTOs from `docs/api-contract.md`. Never carry secret material.
 
 use mast_core::*;
-use mast_store::{AgentRepo, ServiceRepo, Store, VaultMemberRepo, VaultRepo};
+use mast_store::{AgentRepo, CredentialRepo, ServiceRepo, Store, VaultMemberRepo, VaultRepo};
 use serde_json::{Value, json};
 
 use crate::error::ApiResult;
@@ -93,18 +93,40 @@ pub fn tool_dto(tool: &DiscoveredTool) -> Value {
     value
 }
 
-pub async fn service_dto<S: Store + ?Sized>(
-    store: &S,
-    vault: &Vault,
-    service: &Service,
-) -> ApiResult<Value> {
+pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> ApiResult<Value> {
+    let store = &*state.store;
     let credentials = store.list_credentials_for_service(&service.id).await?;
+    let has_oauth_client = credentials
+        .iter()
+        .any(|c| c.credential_kind == CredentialKind::Oauth21Client);
     let has_credential = match service.auth_mode {
         AuthMode::Oauth21 => credentials
             .iter()
             .any(|c| c.credential_kind == CredentialKind::Oauth21Tokens),
         AuthMode::None => true,
         _ => !credentials.is_empty(),
+    };
+    let oauth_client_meta = if has_oauth_client && state.is_vault_unlocked(vault) {
+        state
+            .oauth
+            .read_oauth_client(service)
+            .await
+            .ok()
+            .flatten()
+            .map(|c| {
+                // Safe non-secret metadata only; NEVER include client_secret.
+                json!({
+                    "client_id": c.client_id,
+                    "has_client_secret": c.client_secret.as_deref().is_some_and(|s| !s.is_empty()),
+                    "scopes": c.scopes,
+                    "authorize_url": c.authorization_endpoint,
+                    "token_url": c.token_endpoint,
+                    "issuer": c.issuer,
+                    "token_auth_method": if c.basic_auth { "basic" } else { "post" },
+                })
+            })
+    } else {
+        None
     };
     let credential_expires_at = credentials
         .iter()
@@ -129,7 +151,7 @@ pub async fn service_dto<S: Store + ?Sized>(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    Ok(json!({
+    let mut out = json!({
         "id": service.id,
         "vault_id": service.vault_id,
         "vault_slug": vault.slug,
@@ -141,6 +163,7 @@ pub async fn service_dto<S: Store + ?Sized>(
         "auth_mode": service.auth_mode.as_str(),
         "audit_redaction_mode": service.audit_redaction_mode.as_str(),
         "has_credential": has_credential,
+        "has_oauth_client": has_oauth_client,
         "credential_expires_at": credential_expires_at,
         "allow_break_glass_checkout": allow_break_glass_checkout,
         "static_header_name": static_header_name,
@@ -151,7 +174,11 @@ pub async fn service_dto<S: Store + ?Sized>(
         "tools_synced_at": service.tools_synced_at,
         "enabled": service.enabled,
         "created_at": service.created_at,
-    }))
+    });
+    if let Some(meta) = oauth_client_meta {
+        out["oauth_client"] = meta;
+    }
+    Ok(out)
 }
 
 pub fn token_dto(token: &AgentToken) -> Value {

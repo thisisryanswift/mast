@@ -491,6 +491,7 @@ async fn user(store: &SqliteStore, name: &str) -> User {
         email: None,
         password_hash: None,
         role: UserRole::Admin,
+        require_strong_auth: false,
         disabled_at: None,
         created_at: now,
         updated_at: now,

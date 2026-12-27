@@ -6,7 +6,9 @@ use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{CredentialRepo, OAuthFlowRepo, ServiceRepo};
+use crate::traits::{
+    CredentialInvalidation, CredentialRepo, OAuthFlowRepo, ServicePatch, ServiceRepo,
+};
 
 #[async_trait]
 impl ServiceRepo for SqliteStore {
@@ -114,6 +116,164 @@ impl ServiceRepo for SqliteStore {
         )?;
         if moved {
             // Approvers decided on calls to the previous endpoint.
+            sqlx::query(
+                "UPDATE approval_requests SET status = 'expired' \
+                 WHERE service_id = ? AND status = 'pending'",
+            )
+            .bind(s.id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            sqlx::query(
+                "UPDATE ephemeral_leases SET revoked_at = ? WHERE revoked_at IS NULL \
+                 AND grant_id IN (SELECT id FROM grants WHERE service_id = ?)",
+            )
+            .bind(s.updated_at)
+            .bind(s.id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn apply_service_patch(&self, patch: ServicePatch) -> MastResult<()> {
+        let ServicePatch {
+            service: s,
+            invalidation,
+            clear_oauth_flows,
+            expire_approvals_and_leases,
+            clear_discovered_tools,
+            replacement_credential,
+        } = patch;
+        let mut tx = self.begin_immediate().await?;
+        let existing_meta: Option<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT v.id, v.kek_version, s.upstream_url FROM services s \
+             JOIN vaults v ON v.id = s.vault_id WHERE s.id = ?",
+        )
+        .bind(s.id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some((vault_id, kek_version, prev_url)) = existing_meta else {
+            return Err(MastError::NotFound("service".into()));
+        };
+        if let Some(c) = &replacement_credential {
+            if c.vault_id.as_str() != vault_id {
+                return Err(MastError::Validation(
+                    "credential vault does not match service vault".to_string(),
+                ));
+            }
+            if c.key_version != kek_version {
+                return Err(MastError::Conflict(
+                    "vault key was rotated concurrently; retry".to_string(),
+                ));
+            }
+        }
+        let moved = prev_url != s.upstream_url;
+        match invalidation {
+            CredentialInvalidation::None => {}
+            CredentialInvalidation::TokensOnly => {
+                exec_done(
+                    sqlx::query(
+                        "DELETE FROM credentials WHERE service_id = ? AND credential_kind <> ?",
+                    )
+                    .bind(s.id.as_str())
+                    .bind(CredentialKind::Oauth21Client.as_str())
+                    .execute(&mut *tx)
+                    .await,
+                )?;
+            }
+            CredentialInvalidation::All => {
+                exec_done(
+                    sqlx::query("DELETE FROM credentials WHERE service_id = ?")
+                        .bind(s.id.as_str())
+                        .execute(&mut *tx)
+                        .await,
+                )?;
+            }
+        }
+        if clear_oauth_flows {
+            exec_done(
+                sqlx::query("DELETE FROM oauth_pending_flows WHERE service_id = ?")
+                    .bind(s.id.as_str())
+                    .execute(&mut *tx)
+                    .await,
+            )?;
+        }
+        if let Some(c) = &replacement_credential {
+            exec_done(
+                sqlx::query(
+                    "INSERT INTO credentials (id, vault_id, service_id, credential_kind, suite_id, \
+                     key_version, wrapped_dek, ciphertext, expires_at, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT (service_id, credential_kind) DO UPDATE SET \
+                     suite_id = excluded.suite_id, key_version = excluded.key_version, \
+                     wrapped_dek = excluded.wrapped_dek, ciphertext = excluded.ciphertext, \
+                     expires_at = excluded.expires_at, updated_at = excluded.updated_at",
+                )
+                .bind(c.id.as_str())
+                .bind(c.vault_id.as_str())
+                .bind(c.service_id.as_str())
+                .bind(c.credential_kind.as_str())
+                .bind(c.suite_id.as_str())
+                .bind(c.key_version)
+                .bind(&c.wrapped_dek)
+                .bind(&c.ciphertext)
+                .bind(c.expires_at)
+                .bind(c.created_at)
+                .bind(c.updated_at)
+                .execute(&mut *tx)
+                .await,
+            )?;
+        }
+        if clear_discovered_tools {
+            require_one(
+                sqlx::query(
+                    "UPDATE services SET slug = ?, display_name = ?, service_kind = ?, \
+                     upstream_url = ?, mcp_transport = ?, auth_mode = ?, config_json = ?, \
+                     audit_redaction_mode = ?, discovered_tools_json = NULL, tools_synced_at = NULL, \
+                     enabled = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(&s.slug)
+                .bind(&s.display_name)
+                .bind(s.service_kind.as_str())
+                .bind(&s.upstream_url)
+                .bind(s.mcp_transport.map(|t| t.as_str()))
+                .bind(s.auth_mode.as_str())
+                .bind(&s.config_json)
+                .bind(s.audit_redaction_mode.as_str())
+                .bind(i64::from(s.enabled))
+                .bind(s.updated_at)
+                .bind(s.id.as_str())
+                .execute(&mut *tx)
+                .await,
+                "service",
+            )?;
+        } else {
+            require_one(
+                sqlx::query(
+                    "UPDATE services SET slug = ?, display_name = ?, service_kind = ?, \
+                     upstream_url = ?, mcp_transport = ?, auth_mode = ?, config_json = ?, \
+                     audit_redaction_mode = ?, enabled = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(&s.slug)
+                .bind(&s.display_name)
+                .bind(s.service_kind.as_str())
+                .bind(&s.upstream_url)
+                .bind(s.mcp_transport.map(|t| t.as_str()))
+                .bind(s.auth_mode.as_str())
+                .bind(&s.config_json)
+                .bind(s.audit_redaction_mode.as_str())
+                .bind(i64::from(s.enabled))
+                .bind(s.updated_at)
+                .bind(s.id.as_str())
+                .execute(&mut *tx)
+                .await,
+                "service",
+            )?;
+        }
+        if moved || expire_approvals_and_leases {
             sqlx::query(
                 "UPDATE approval_requests SET status = 'expired' \
                  WHERE service_id = ? AND status = 'pending'",
@@ -329,6 +489,15 @@ impl OAuthFlowRepo for SqliteStore {
         let flow = row.as_ref().map(rows::oauth_flow).transpose()?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(flow.filter(|f| f.expires_at > now_ms()))
+    }
+
+    async fn delete_oauth_flows_for_service(&self, service_id: &ServiceId) -> MastResult<u64> {
+        affected(
+            sqlx::query("DELETE FROM oauth_pending_flows WHERE service_id = ?")
+                .bind(service_id.as_str())
+                .execute(self.pool())
+                .await,
+        )
     }
 
     async fn purge_expired_oauth_flows(&self, now_ms: i64) -> MastResult<u64> {

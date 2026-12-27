@@ -88,6 +88,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   const fail = (path: string, err: ApiError): never => {
     const isAccountMutation =
       path === "/auth/change-password" ||
+      path === "/auth/mfa/policy" ||
       path.startsWith("/auth/mfa/totp/") ||
       path.startsWith("/auth/mfa/recovery-codes/");
     const isAuthAttempt = path.startsWith("/auth/") && !isAccountMutation;
@@ -148,7 +149,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     totpSetup: () => post<T.TotpSetupResponse>("/auth/mfa/totp/setup"),
     totpConfirm: (code: string) => post<T.TotpConfirmResponse>("/auth/mfa/totp/confirm", { code }),
     totpDisable: (code: string) => post<T.TotpDisableResponse>("/auth/mfa/totp/disable", { code }),
-    regenerateRecoveryCodes: () => post<T.RecoveryCodesResponse>("/auth/mfa/recovery-codes/regenerate"),
+    regenerateRecoveryCodes: (code: string) =>
+      post<T.RecoveryCodesResponse>("/auth/mfa/recovery-codes/regenerate", { code }),
+    updateMfaPolicy: (require_strong_auth: boolean) =>
+      post<T.MfaPolicyResponse>("/auth/mfa/policy", { require_strong_auth }),
     logout: () => post<void>("/auth/logout"),
     me: () => get<T.MeResponse>("/auth/me"),
     stepUpPassword: (password: string) => post<T.StepUpResponse>("/auth/step-up/password", { password }),

@@ -159,6 +159,20 @@ function penalty(grid: boolean[][]): number {
       }
     }
   }
+  // Rule 3 (N3): finder-like 1:1:3:1:1 patterns (10111010000 or 00001011101)
+  const isN3 = (get: (i: number) => boolean, s: number): boolean =>
+    (get(s) && !get(s + 1) && get(s + 2) && get(s + 3) && get(s + 4) && !get(s + 5) && get(s + 6) && !get(s + 7) && !get(s + 8) && !get(s + 9) && !get(s + 10)) ||
+    (!get(s) && !get(s + 1) && !get(s + 2) && !get(s + 3) && get(s + 4) && !get(s + 5) && get(s + 6) && get(s + 7) && get(s + 8) && !get(s + 9) && get(s + 10));
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c <= n - 11; c++) {
+      if (isN3((i) => cell(grid, r, i), c)) score += 40;
+    }
+  }
+  for (let c = 0; c < n; c++) {
+    for (let r = 0; r <= n - 11; r++) {
+      if (isN3((i) => cell(grid, i, c), r)) score += 40;
+    }
+  }
   let dark = 0;
   for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (cell(grid, r, c)) dark++;
   const pct = (dark * 100) / (n * n);
@@ -275,11 +289,19 @@ export function encodeQrMatrix(text: string): boolean[][] {
     setFunc(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
+  // Alignment patterns: skip ONLY the three finder corners (intermediate patterns on row/col 6
+  // intentionally overwrite timing marks per ISO/IEC 18004 §6.3.6).
   const pos = ALIGNMENT_POSITIONS[version] ?? [];
+  const finderCorner = size - 7;
   for (const ar of pos) {
     for (const ac of pos) {
-      if (cell(isFunc, ar, ac)) continue;
+      if (
+        (ar === 6 && ac === 6) ||
+        (ar === 6 && ac === finderCorner) ||
+        (ar === finderCorner && ac === 6)
+      ) {
+        continue;
+      }
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dist = Math.max(Math.abs(dr), Math.abs(dc));

@@ -85,7 +85,14 @@ export function LoginPage() {
       await api.verifyMfaLogin({ challenge_id: mfaChallenge.id, code: mfaCode.trim() });
       await done();
     } catch (err) {
-      setError(errorMessage(err));
+      const msg = errorMessage(err);
+      setError(msg);
+      // If the challenge expired, was burned after 5 failed attempts, or credentials changed,
+      // return to the password form so the User is not stuck on a dead challenge.
+      if (/sign in again|expired/i.test(msg)) {
+        setMfaChallenge(null);
+        setMfaCode("");
+      }
     } finally {
       setBusy(null);
     }

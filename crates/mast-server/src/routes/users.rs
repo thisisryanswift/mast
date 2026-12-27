@@ -66,7 +66,10 @@ pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Js
         .map(|u| {
             let mut dto = user_dto(u);
             if let Some(obj) = dto.as_object_mut() {
-                obj.insert("mfa_enabled".into(), json!(mfa_enabled.contains(&u.id)));
+                let totp = mfa_enabled.contains(&u.id);
+                obj.insert("mfa_enabled".into(), json!(totp || u.require_strong_auth));
+                obj.insert("totp_enabled".into(), json!(totp));
+                obj.insert("require_strong_auth".into(), json!(u.require_strong_auth));
             }
             dto
         })
@@ -315,6 +318,7 @@ pub async fn register(
         password_hash: Some(password_hash),
         // The stored role always comes from the invite.
         role: UserRole::Member,
+        require_strong_auth: false,
         disabled_at: None,
         created_at: now,
         updated_at: now,

@@ -49,6 +49,7 @@ pub fn user(username: &str) -> User {
         email: None,
         password_hash: Some("$argon2id$v=19$placeholder".to_string()),
         role: UserRole::Member,
+        require_strong_auth: false,
         disabled_at: None,
         created_at: T0,
         updated_at: T0,

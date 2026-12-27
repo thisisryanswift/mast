@@ -20,11 +20,26 @@ function PanicButton() {
 
 describe("StepUpProvider", () => {
   it("opens the inline step-up modal on step_up_required, verifies by password, and retries", async () => {
-    const fetch = vi
-      .fn()
-      .mockResolvedValueOnce(json(403, { error: { code: "step_up_required", message: "Step-up required" } }))
-      .mockResolvedValueOnce(json(200, { step_up_valid_until: 123 }))
-      .mockResolvedValueOnce(json(200, { locked_vault_ids: ["a", "b"] }));
+    const fetch = vi.fn(async (url: string) => {
+      if (url === "/api/v1/auth/me") {
+        return json(200, {
+          user: { id: "u1", username: "alice", display_name: "Alice", email: null, role: "admin", created_at: 1 },
+          passkeys: [],
+          mfa: { totp_enabled: false, recovery_codes_remaining: 0, require_strong_auth: false },
+          step_up_valid_until: null,
+        });
+      }
+      if (url === "/api/v1/auth/step-up/password") {
+        return json(200, { step_up_valid_until: 123 });
+      }
+      if (url === "/api/v1/vaults/panic-lock") {
+        const calls = fetch.mock.calls.filter((c) => c[0] === "/api/v1/vaults/panic-lock").length;
+        return calls === 1
+          ? json(403, { error: { code: "step_up_required", message: "Step-up required" } })
+          : json(200, { locked_vault_ids: ["a", "b"] });
+      }
+      return json(404, {});
+    });
     const client: ApiClient = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
     const onStepUp = vi.fn();
 
@@ -44,10 +59,54 @@ describe("StepUpProvider", () => {
     expect(await screen.findByRole("button", { name: "panic 2" })).toBeInTheDocument();
     expect(fetch.mock.calls.map((c) => c[0])).toEqual([
       "/api/v1/vaults/panic-lock",
+      "/api/v1/auth/me",
       "/api/v1/auth/step-up/password",
       "/api/v1/vaults/panic-lock",
     ]);
     expect(onStepUp).toHaveBeenCalledWith(123);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("defaults to TOTP and hides password step-up when 2FA is enabled", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url === "/api/v1/auth/me") {
+        return json(200, {
+          user: { id: "u1", username: "alice", display_name: "Alice", email: null, role: "admin", created_at: 1 },
+          passkeys: [],
+          mfa: { totp_enabled: true, recovery_codes_remaining: 10, require_strong_auth: false },
+          step_up_valid_until: null,
+        });
+      }
+      if (url === "/api/v1/auth/step-up/totp") {
+        return json(200, { step_up_valid_until: 456 });
+      }
+      if (url === "/api/v1/vaults/panic-lock") {
+        const calls = fetch.mock.calls.filter((c) => c[0] === "/api/v1/vaults/panic-lock").length;
+        return calls === 1
+          ? json(403, { error: { code: "step_up_required", message: "Step-up required" } })
+          : json(200, { locked_vault_ids: ["a"] });
+      }
+      return json(404, {});
+    });
+    const client: ApiClient = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
+    const onStepUp = vi.fn();
+
+    render(
+      <ApiProvider client={client}>
+        <StepUpProvider onStepUp={onStepUp}>
+          <PanicButton />
+        </StepUpProvider>
+      </ApiProvider>,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: /panic/i }));
+    const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
+    const codeInput = await within(dialog).findByLabelText(/authenticator code/i);
+    expect(within(dialog).queryByLabelText(/account password/i)).not.toBeInTheDocument();
+    await userEvent.type(codeInput, "123456");
+    await userEvent.click(within(dialog).getByRole("button", { name: /^verify$/i }));
+
+    expect(await screen.findByRole("button", { name: "panic 1" })).toBeInTheDocument();
+    expect(onStepUp).toHaveBeenCalledWith(456);
   });
 });

@@ -11,7 +11,7 @@ use mast_core::*;
 use mast_mcp::{
     OAuth21ClientSecretPayload, OAuthCallbackMode, ServiceCredentialGuard, StaticSecretPayload,
 };
-use mast_store::{CredentialRepo, OAuthFlowRepo, ServiceRepo, UserRepo};
+use mast_store::{CredentialInvalidation, OAuthFlowRepo, ServicePatch, ServiceRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -33,7 +33,7 @@ pub async fn list(
     let (vault, _) = require_vault_member(&state, &auth, &vault_id).await?;
     let mut services = Vec::new();
     for service in state.store.list_services_for_vault(&vault.id).await? {
-        services.push(service_dto(&*state.store, &vault, &service).await?);
+        services.push(service_dto(&state, &vault, &service).await?);
     }
     Ok(Json(json!({ "services": services })))
 }
@@ -51,6 +51,10 @@ pub struct StaticSecretBody {
 pub struct OAuthClientBody {
     client_id: String,
     client_secret: Option<String>,
+    /// On PATCH, when `client_secret` is omitted and `preserve_client_secret` is true,
+    /// carry forward the currently stored `Oauth21Client` secret instead of clearing it.
+    #[serde(default)]
+    preserve_client_secret: bool,
     #[serde(default)]
     scopes: Vec<String>,
     authorize_url: Option<String>,
@@ -556,7 +560,7 @@ pub async fn create(
         }),
     )
     .await?;
-    let dto = service_dto(&*state.store, &vault, &service).await?;
+    let dto = service_dto(&state, &vault, &service).await?;
     let mut out = json!({ "service": dto });
     if let Some(key) = ssh_ca_public_key {
         out["ssh_ca_public_key"] = Value::String(key);
@@ -681,6 +685,7 @@ async fn prepare_oauth_client(
     state: &AppState,
     service: &Service,
     client: OAuthClientBody,
+    existing_secret: Option<String>,
 ) -> ApiResult<OAuth21ClientSecretPayload> {
     if service.auth_mode != AuthMode::Oauth21 {
         return Err(ApiError::validation(
@@ -692,7 +697,11 @@ async fn prepare_oauth_client(
         return Err(ApiError::validation("oauth_client.client_id is required"));
     }
     let basic_auth = parse_oauth_token_auth_method(client.token_auth_method.as_deref())?;
-    let client_secret = client.client_secret.filter(|s| !s.is_empty());
+    let client_secret = match client.client_secret.filter(|s| !s.is_empty()) {
+        Some(secret) => Some(secret),
+        None if client.preserve_client_secret => existing_secret,
+        None => None,
+    };
     if basic_auth && client_secret.is_none() {
         return Err(ApiError::validation(
             "oauth_client.token_auth_method 'basic' requires client_secret",
@@ -745,7 +754,7 @@ async fn store_oauth_client(
     client: OAuthClientBody,
     now: i64,
 ) -> ApiResult<()> {
-    let payload = prepare_oauth_client(state, service, client).await?;
+    let payload = prepare_oauth_client(state, service, client, None).await?;
     state
         .oauth
         .store_credential_locked(
@@ -874,7 +883,7 @@ pub async fn get(
 ) -> ApiResult<Json<Value>> {
     let (vault, service) = member_service(&state, &auth, &id).await?;
     Ok(Json(
-        json!({ "service": service_dto(&*state.store, &vault, &service).await? }),
+        json!({ "service": service_dto(&state, &vault, &service).await? }),
     ))
 }
 
@@ -906,7 +915,7 @@ pub async fn patch(
         }
         service.display_name = name.trim().to_owned();
     }
-    let mut endpoint_changed = false;
+    let mut url_changed = false;
     if let Some(url) = body.upstream_url {
         let parsed = parse_upstream_url(&url)?;
         if upstream_is_loopback(Some(&parsed)) && auth.user.role != UserRole::Admin {
@@ -915,7 +924,7 @@ pub async fn patch(
             ));
         }
         if service.upstream_url.as_deref() != Some(parsed.as_str()) {
-            endpoint_changed = true;
+            url_changed = true;
             service.upstream_url = Some(parsed);
         }
     }
@@ -933,6 +942,7 @@ pub async fn patch(
         service.enabled = enabled;
     }
     let proxy_config_updated = body.proxy_config.is_some();
+    let mut hosts_widened = false;
     if let Some(proxy_patch) = body.proxy_config {
         if service.service_kind != ServiceKind::HttpUpstream {
             return Err(ApiError::validation(
@@ -964,67 +974,89 @@ pub async fn patch(
                 "Private or loopback egress overrides require an administrator",
             ));
         }
+        let next_hosts: Vec<String> = if merged.allowed_hosts.is_empty() {
+            service
+                .upstream_url
+                .as_deref()
+                .and_then(|u| Url::parse(u).ok())
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .into_iter()
+                .collect()
+        } else {
+            merged
+                .allowed_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect()
+        };
         // Expanding allowed_hosts adds new egress targets; invalidate pre-existing
-        // bound credentials just like an upstream_url change so stored secrets cannot
-        // be redirected to newly added hosts.
-        if merged
-            .allowed_hosts
-            .iter()
-            .any(|h| !prev_hosts.contains(&h.trim().to_ascii_lowercase()))
-        {
-            endpoint_changed = true;
+        // access/refresh tokens or static secrets so they cannot be redirected to newly
+        // added hosts (while preserving any static OAuth client registration unless the
+        // upstream URL itself changed).
+        if next_hosts.iter().any(|h| !prev_hosts.contains(h)) {
+            hosts_widened = true;
         }
         service.config_json = serde_json::to_string(&merged).map_err(|_| ApiError::internal())?;
     }
-    let prepared_oauth_client = match body.oauth_client {
+    let now = now_ms();
+    let replacement_credential = match body.oauth_client {
         Some(client) => {
             state.keyring.get(&vault.id)?;
-            // Replacing the OAuth client (e.g. token_endpoint) must invalidate any
-            // existing OAuth tokens so a stored refresh_token can never be sent to
-            // a newly configured token endpoint.
-            endpoint_changed = true;
-            Some(prepare_oauth_client(&state, &service, client).await?)
-        }
-        None => None,
-    };
-    let oauth_client_updated = prepared_oauth_client.is_some();
-    let now = now_ms();
-    service.updated_at = now;
-    if endpoint_changed {
-        // Delete bound credentials BEFORE persisting the new upstream_url so a
-        // concurrent broker request can never send old tokens to the redirected host.
-        state
-            .store
-            .delete_credentials_for_service(&service.id)
-            .await?;
-        state
-            .store
-            .update_service_discovered_tools(&service.id, None, now)
-            .await?;
-        service.discovered_tools_json = None;
-        service.tools_synced_at = None;
-    }
-    if let Some(payload) = prepared_oauth_client {
-        state
-            .oauth
-            .store_credential_locked(
+            let existing_secret = if client.preserve_client_secret
+                && client.client_secret.as_deref().is_none_or(str::is_empty)
+            {
+                state
+                    .oauth
+                    .read_oauth_client_locked(&guard, &service)
+                    .await?
+                    .and_then(|c| c.client_secret.clone())
+            } else {
+                None
+            };
+            let payload = prepare_oauth_client(&state, &service, client, existing_secret).await?;
+            Some(state.oauth.seal_credential_locked(
                 &guard,
                 &service,
                 CredentialKind::Oauth21Client,
                 &payload,
                 None,
                 now,
-            )
-            .await?;
+            )?)
+        }
+        None => None,
+    };
+    let oauth_client_updated = replacement_credential.is_some();
+    let invalidation = if url_changed {
+        CredentialInvalidation::All
+    } else if hosts_widened || oauth_client_updated {
+        CredentialInvalidation::TokensOnly
+    } else {
+        CredentialInvalidation::None
+    };
+    let endpoint_changed = invalidation != CredentialInvalidation::None;
+    service.updated_at = now;
+    if endpoint_changed {
+        service.discovered_tools_json = None;
+        service.tools_synced_at = None;
     }
-    state.store.update_service(&service).await?;
+    state
+        .store
+        .apply_service_patch(ServicePatch {
+            service: service.clone(),
+            invalidation,
+            clear_oauth_flows: endpoint_changed,
+            expire_approvals_and_leases: url_changed || hosts_widened,
+            clear_discovered_tools: endpoint_changed,
+            replacement_credential,
+        })
+        .await?;
     audit_user(
         &*state.store,
         &auth.user.id,
         "service.updated",
         AuditDecision::Info,
         if endpoint_changed {
-            "service endpoint changed; bound credentials invalidated"
+            "service endpoint or OAuth client changed; bound credentials invalidated"
         } else {
             "service updated"
         },
@@ -1039,7 +1071,7 @@ pub async fn patch(
     )
     .await?;
     Ok(Json(
-        json!({ "service": service_dto(&*state.store, &vault, &service).await? }),
+        json!({ "service": service_dto(&state, &vault, &service).await? }),
     ))
 }
 
@@ -1188,7 +1220,7 @@ pub async fn oauth_paste_redirect(
         .await?
         .ok_or_else(|| ApiError::not_found("Service not found"))?;
     Ok(Json(json!({
-        "service": service_dto(&*state.store, &vault, &service).await?,
+        "service": service_dto(&state, &vault, &service).await?,
         "oauth_connected": true,
         "tools_discovered": tools,
     })))
@@ -1316,7 +1348,7 @@ pub async fn tools_sync(
         .await?
         .ok_or_else(|| ApiError::not_found("Service not found"))?;
     Ok(Json(json!({
-        "service": service_dto(&*state.store, &vault, &service).await?,
+        "service": service_dto(&state, &vault, &service).await?,
         "tools": tools.iter().map(tool_dto).collect::<Vec<_>>(),
     })))
 }
@@ -1443,7 +1475,7 @@ pub async fn rotate_credential(
         json!({ "rotated": rotated }),
     )
     .await?;
-    let mut out = json!({ "service": service_dto(&*state.store, &vault, &service).await? });
+    let mut out = json!({ "service": service_dto(&state, &vault, &service).await? });
     if let Some(key) = ssh_ca_public_key {
         out["ssh_ca_public_key"] = Value::String(key);
     }

@@ -135,6 +135,7 @@ fn session(user: &User, hash: u8) -> UserSession {
         user_id: user.id.clone(),
         token_hash: vec![hash; 64],
         step_up_at: None,
+        step_up_method: None,
         expires_at: FAR_FUTURE,
         created_at: T0,
     }

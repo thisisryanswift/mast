@@ -162,9 +162,33 @@ CREATE TABLE user_sessions (
     id              TEXT PRIMARY KEY,
     user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     token_hash      BLOB NOT NULL UNIQUE,          -- SHA-512 of session cookie
-    step_up_at      INTEGER,                       -- last WebAuthn/password re-verification
+    step_up_at      INTEGER,                       -- last WebAuthn/TOTP/password re-verification
+    step_up_method  TEXT,                          -- 'password' | 'totp' | 'recovery_code' | 'passkey' | 'oidc'
     expires_at      INTEGER NOT NULL,
     created_at      INTEGER NOT NULL
+) STRICT;
+
+-- 1b. User 2FA / MFA (migration 0005_user_mfa.sql)
+CREATE TABLE user_totp (
+    user_id          TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    suite_id         TEXT NOT NULL,                -- XChaCha20-Poly1305 suite ID
+    secret_enc       BLOB NOT NULL,                -- host-key encrypted 160-bit TOTP seed (User-bound AAD)
+    enabled          INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    last_used_step   INTEGER,                      -- monotonic 30s counter (replay guard)
+    setup_session_id TEXT,                         -- binds pending setup to initiating session
+    failed_attempts  INTEGER NOT NULL DEFAULT 0,   -- progressive lockout counter (reset on success)
+    locked_until     INTEGER,                      -- temporary TOTP/recovery lockout timestamp (ms)
+    created_at       INTEGER NOT NULL,
+    enabled_at       INTEGER
+) STRICT;
+
+CREATE TABLE user_mfa_recovery_codes (
+    id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash       BLOB NOT NULL,                 -- domain-separated SHA-512 hash
+    used_at         INTEGER,                       -- single-use consumption timestamp
+    created_at      INTEGER NOT NULL,
+    UNIQUE (user_id, code_hash)
 ) STRICT;
 
 -- 2. Vaults & Envelope Key Wrappers
@@ -364,7 +388,7 @@ CREATE TABLE audit_events (
 ) STRICT;
 ```
 
-*Repository Trait Boundary:* All SQLite access is encapsulated in `crates/mast-store` behind async domain traits (`UserRepo`, `VaultRepo`, `ServiceRepo`, `GrantRepo`, `ApprovalRepo`, `AuditRepo`). No SQL leaks into HTTP, MCP, or crypto crates.
+*Repository Trait Boundary:* All SQLite access is encapsulated in `crates/mast-store` behind async domain traits (`UserRepo`, `MfaRepo`, `VaultRepo`, `ServiceRepo`, `GrantRepo`, `ApprovalRepo`, `AuditRepo`, etc.). No SQL leaks into HTTP, MCP, or crypto crates.
 
 ---
 
@@ -375,7 +399,7 @@ See [ADR 0003](./adr/0003-auth-plane-and-fail-closed-policy.md).
 ### 4.1 Human Auth & Step-Up
 - **Bootstrap:** First-run CLI (`mast init`) or setup flow creates the initial admin `User` with an Argon2id password and guides Passkey registration + offline hybrid PQ Recovery Kit generation.
 - **Sessions:** `HttpOnly`, `Secure`, `SameSite=Lax` session cookies hashed with `SHA-512` in `user_sessions`. CSRF protection via origin/fetch-metadata verification plus double-submit/custom header checks on state-mutating API calls.
-- **Step-Up Authentication:** Sensitive operations—approving a JIT Approval Request, unlocking a RAM-Locked Vault, editing/rotating Credentials, modifying Grants, or exporting Recovery Kits—require a recent WebAuthn Passkey assertion (biometric tap on mobile/desktop) or master-password verification within a short step-up window (e.g., 60s for JIT approvals).
+- **Step-Up Authentication:** Sensitive operations—approving a JIT Approval Request, unlocking a RAM-Locked Vault, editing/rotating Credentials, modifying Grants, or exporting Recovery Kits—require a recent WebAuthn Passkey assertion (biometric tap on mobile/desktop), 6-digit TOTP code, or master-password verification within a short step-up window (e.g., 60s for JIT approvals). Once TOTP 2FA or `require_strong_auth` is enabled, password-only step-up is disabled and mutating local auth factors requires strong local-factor proof. Offline break-glass recovery is available via `mast mfa disable --db <path> <username>`.
 
 ### 4.2 Agent Auth
 - Each Agent receives one or more revocable opaque tokens (`mast_ag_<12-char-prefix>_<43-char-random>`).

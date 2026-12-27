@@ -79,10 +79,11 @@ pub async fn authenticate(headers: &HeaderMap, state: &AppState) -> ApiResult<Op
     Ok(Some(AuthUser { user, session }))
 }
 
-/// Creates a session (with fresh step-up) and returns its `Set-Cookie` value.
-pub async fn create_session(
+/// Creates a session (with fresh step-up tagged by `method`) and returns its `Set-Cookie` value.
+pub async fn create_session_with_method(
     state: &AppState,
     user: &User,
+    method: &str,
 ) -> ApiResult<(UserSession, HeaderValue)> {
     let (token, token_hash) = generate_session_token();
     let now = now_ms();
@@ -91,6 +92,7 @@ pub async fn create_session(
         user_id: user.id.clone(),
         token_hash,
         step_up_at: Some(now),
+        step_up_method: Some(method.to_owned()),
         expires_at: now + state.session_ttl_ms,
         created_at: now,
     };
@@ -98,9 +100,16 @@ pub async fn create_session(
     session_cookie_header(state, token, session)
 }
 
-/// Creates a password-login session only if the User is still enabled and holds
-/// `expected_password_hash`, preventing an old-password login from surviving a concurrent
-/// password change.
+/// Creates a session with default `password` step-up assurance (used by bootstrap/invite register).
+pub async fn create_session(
+    state: &AppState,
+    user: &User,
+) -> ApiResult<(UserSession, HeaderValue)> {
+    create_session_with_method(state, user, "password").await
+}
+
+/// Creates a password-only session if the User is enabled, holds `expected_password_hash`,
+/// does not require strong auth, and does not have TOTP enabled.
 pub async fn create_session_for_password(
     state: &AppState,
     user: &User,
@@ -113,12 +122,42 @@ pub async fn create_session_for_password(
         user_id: user.id.clone(),
         token_hash,
         step_up_at: Some(now),
+        step_up_method: Some("password".to_owned()),
         expires_at: now + state.session_ttl_ms,
         created_at: now,
     };
     if !state
         .store
         .create_session_if_password_matches(&session, expected_password_hash)
+        .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(session_cookie_header(state, token, session)?))
+}
+
+/// Creates a session after verifying a second factor (TOTP or recovery code), re-checking
+/// that the User is enabled and still holds `expected_password_hash`.
+pub async fn create_session_after_mfa(
+    state: &AppState,
+    user: &User,
+    expected_password_hash: &str,
+    method: &str,
+) -> ApiResult<Option<(UserSession, HeaderValue)>> {
+    let (token, token_hash) = generate_session_token();
+    let now = now_ms();
+    let session = UserSession {
+        id: SessionId::new(),
+        user_id: user.id.clone(),
+        token_hash,
+        step_up_at: Some(now),
+        step_up_method: Some(method.to_owned()),
+        expires_at: now + state.session_ttl_ms,
+        created_at: now,
+    };
+    if !state
+        .store
+        .create_session_after_mfa(&session, expected_password_hash)
         .await?
     {
         return Ok(None);
@@ -158,6 +197,21 @@ pub fn require_step_up(auth: &AuthUser, window_ms: i64) -> ApiResult<()> {
     match auth.session.step_up_at {
         Some(at) if now_ms() - at <= window_ms => Ok(()),
         _ => Err(ApiError::step_up_required(window_ms)),
+    }
+}
+
+/// Fails with `403 step_up_required` unless the session has a fresh step-up backed by a
+/// strong local factor (`totp`, `recovery_code`, or `passkey`), preventing password-only or
+/// single-factor OIDC sessions from mutating local authentication factors.
+pub fn require_strong_local_step_up(auth: &AuthUser, window_ms: i64) -> ApiResult<()> {
+    require_step_up(auth, window_ms)?;
+    if matches!(
+        auth.session.step_up_method.as_deref(),
+        Some("totp" | "recovery_code" | "passkey")
+    ) {
+        Ok(())
+    } else {
+        Err(ApiError::step_up_required(window_ms))
     }
 }
 

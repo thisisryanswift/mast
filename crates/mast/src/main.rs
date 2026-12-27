@@ -44,6 +44,11 @@ struct RemoteArgs {
     /// Name of the environment variable holding the account password.
     #[arg(long, default_value = "MAST_PASSWORD")]
     password_env: String,
+    /// Optional env var holding a single-use 6-digit TOTP or recovery code for non-interactive
+    /// 2FA logins (defaults to `MAST_TOTP_CODE`; covers one command since codes are single-use).
+    /// When unset on a terminal, `mast` prompts interactively without echo.
+    #[arg(long, default_value = "MAST_TOTP_CODE")]
+    totp_code_env: String,
     /// Emit machine-readable JSON on stdout.
     #[arg(long)]
     json: bool,
@@ -55,6 +60,7 @@ impl From<&RemoteArgs> for remote::RemoteConfig {
             url: args.url.clone(),
             username: args.username.clone(),
             password_env: args.password_env.clone(),
+            totp_code_env: args.totp_code_env.clone(),
             json: args.json,
         }
     }
@@ -163,6 +169,11 @@ enum Command {
     Recovery {
         #[command(subcommand)]
         command: RecoveryCommand,
+    },
+    /// Offline break-glass MFA recovery commands operating on the SQLite database.
+    Mfa {
+        #[command(subcommand)]
+        command: MfaCommand,
     },
     /// Run the live-demo OAuth 2.1 MCP upstream and ntfy receiver.
     DemoUpstream {
@@ -493,6 +504,19 @@ enum RecoveryCommand {
         /// Env var with a new master password (required for ram_locked Vaults).
         #[arg(long)]
         new_master_password_env: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MfaCommand {
+    /// Offline break-glass: disable TOTP 2FA, remove recovery codes, and clear the
+    /// strong-auth login policy for a User (writes a tamper-evident audit event).
+    Disable {
+        /// Username of the locked-out User.
+        username: String,
+        /// SQLite database path.
+        #[arg(long, default_value = "./mast.db", env = "MAST_DB")]
+        db: PathBuf,
     },
 }
 
@@ -1013,6 +1037,9 @@ async fn main() -> ExitCode {
                 .await
             }
         },
+        Command::Mfa {
+            command: MfaCommand::Disable { username, db },
+        } => offline::mfa_disable(&db, &username).await,
         Command::DemoUpstream { bind, ntfy_bind } => demo_upstream(bind, ntfy_bind).await,
     };
     match result {

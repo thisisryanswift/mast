@@ -23,10 +23,12 @@ export function Dialog({ open, onClose, title, description, children, footer, si
   const descId = useId();
   const panel = useRef<HTMLDivElement>(null);
   const restore = useRef<Element | null>(null);
-  // Latest onClose without re-running the focus effect (callers often pass inline closures,
-  // and re-running would yank focus back to the first field on every re-render).
+  // Keep latest callbacks/flags in refs so toggling `dismissible` (e.g. while saving or
+  // ticking recovery-code acknowledgement) never re-runs the open focus effect.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const dismissibleRef = useRef(dismissible);
+  dismissibleRef.current = dismissible;
 
   useEffect(() => {
     if (!open) return;
@@ -37,7 +39,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
     );
     (first ?? el)?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && dismissible) {
+      if (e.key === "Escape" && dismissibleRef.current) {
         e.stopPropagation();
         onCloseRef.current();
       }
@@ -47,7 +49,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       document.removeEventListener("keydown", onKey);
       if (restore.current instanceof HTMLElement) restore.current.focus();
     };
-  }, [open, dismissible]);
+  }, [open]);
 
   if (!open) return null;
 

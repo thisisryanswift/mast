@@ -72,6 +72,22 @@ struct PendingClient {
     include_resource: bool,
     resource: String,
     redirect_uri: String,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+}
+
+fn normalized_service_allowed_hosts(service: &Service) -> Vec<String> {
+    let mut hosts: Vec<String> = serde_json::from_str::<serde_json::Value>(&service.config_json)
+        .ok()
+        .and_then(|v| v["allowed_hosts"].as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
 }
 
 fn default_true() -> bool {
@@ -455,6 +471,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             include_resource,
             resource: resource.to_string(),
             redirect_uri: redirect_uri.clone(),
+            allowed_hosts: normalized_service_allowed_hosts(service),
         };
         let client = &pending.registration.client;
         require_secure_discovery(&resource, &endpoint_url(&client.authorization_endpoint)?)?;
@@ -615,18 +632,35 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             ));
         }
         let resource = service_endpoint(&service)?;
-        if pending.resource != resource.as_str() || flow.redirect_uri != pending.redirect_uri {
+        if pending.resource != resource.as_str()
+            || flow.redirect_uri != pending.redirect_uri
+            || pending.allowed_hosts != normalized_service_allowed_hosts(&service)
+        {
             return Err(MastError::Conflict(
-                "OAuth endpoints changed during enrollment; restart OAuth".into(),
+                "OAuth endpoints or allowed hosts changed during enrollment; restart OAuth".into(),
             ));
         }
-        if !pending.dynamic {
+        if pending.dynamic {
+            if self
+                .store
+                .get_credential_for_service(&service, CredentialKind::Oauth21Client)
+                .await?
+                .is_some()
+            {
+                return Err(MastError::Conflict(
+                    "Static OAuth client was configured during enrollment; restart OAuth".into(),
+                ));
+            }
+        } else {
             let (_, configured): (_, OAuth21ClientSecretPayload) = self
                 .required_payload(&service, CredentialKind::Oauth21Client)
                 .await?;
             if configured.client_id != client.client_id
                 || configured.client_secret != client.client_secret
+                || configured.authorization_endpoint != client.authorization_endpoint
                 || configured.token_endpoint != client.token_endpoint
+                || configured.issuer != client.issuer
+                || configured.scopes != client.scopes
                 || configured.basic_auth != client.basic_auth
             {
                 return Err(MastError::Conflict(
@@ -1090,6 +1124,69 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         }
         self.write_payload(service, kind, payload, expires_at, now_ms)
             .await
+    }
+
+    /// Reads the decrypted static `Oauth21Client` payload under the Service's credential lock.
+    pub async fn read_oauth_client_locked(
+        &self,
+        guard: &ServiceCredentialGuard,
+        service: &Service,
+    ) -> MastResult<Option<OAuth21ClientSecretPayload>> {
+        if guard.service_id != service.id {
+            return Err(MastError::Internal("Wrong Service lock".into()));
+        }
+        self.read_oauth_client(service).await
+    }
+
+    /// Reads the decrypted static `Oauth21Client` payload if the Vault is unlocked and a
+    /// static client is configured. Never expose `client_secret` in DTOs or logs.
+    pub async fn read_oauth_client(
+        &self,
+        service: &Service,
+    ) -> MastResult<Option<OAuth21ClientSecretPayload>> {
+        Ok(self
+            .read_payload::<OAuth21ClientSecretPayload>(service, CredentialKind::Oauth21Client)
+            .await?
+            .map(|(_, payload)| payload))
+    }
+
+    /// Seals a Credential under the current Vault Key without committing to SQLite, so the
+    /// caller can apply Credential and Service updates inside one atomic transaction.
+    pub fn seal_credential_locked<T: Serialize>(
+        &self,
+        guard: &ServiceCredentialGuard,
+        service: &Service,
+        kind: CredentialKind,
+        payload: &T,
+        expires_at: Option<i64>,
+        now_ms: i64,
+    ) -> MastResult<Credential> {
+        if guard.service_id != service.id {
+            return Err(MastError::Internal("Wrong Service lock".into()));
+        }
+        let plaintext = encode_secret(payload)?;
+        let key = self.keyring.get(&service.vault_id)?;
+        let mut credential = Credential {
+            id: CredentialId::new(),
+            vault_id: service.vault_id.clone(),
+            service_id: service.id.clone(),
+            credential_kind: kind,
+            suite_id: SUITE,
+            key_version: key.kek_version,
+            wrapped_dek: Vec::new(),
+            ciphertext: Vec::new(),
+            expires_at,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        let sealed = encrypt_record(
+            &key,
+            &credential_envelope_aad(&credential)?,
+            plaintext.expose_secret(),
+        )?;
+        credential.wrapped_dek = sealed.wrapped_dek;
+        credential.ciphertext = sealed.ciphertext;
+        Ok(credential)
     }
 
     async fn write_payload<T: Serialize>(

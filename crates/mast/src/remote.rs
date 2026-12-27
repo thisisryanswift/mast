@@ -10,6 +10,7 @@ use reqwest::Method;
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use zeroize::Zeroizing;
 
 use crate::read_secret_env;
 
@@ -18,6 +19,7 @@ pub struct RemoteConfig {
     pub url: String,
     pub username: String,
     pub password_env: String,
+    pub totp_code_env: String,
     pub json: bool,
 }
 
@@ -40,13 +42,42 @@ fn extract_session_cookie(response: &reqwest::Response) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn read_mfa_code() -> Result<SecretString, String> {
-    if let Ok(value) = std::env::var("MAST_TOTP_CODE") {
-        let trimmed = value.trim().to_owned();
-        if !trimmed.is_empty() {
-            return Ok(SecretString::new(trimmed));
+#[cfg(unix)]
+struct EchoGuard {
+    fd: std::os::unix::io::RawFd,
+    orig: libc::termios,
+}
+
+#[cfg(unix)]
+impl EchoGuard {
+    fn disable(fd: std::os::unix::io::RawFd) -> Option<Self> {
+        // SAFETY: `tcgetattr`/`tcsetattr` operate on a valid open tty file descriptor.
+        unsafe {
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut orig) != 0 {
+                return None;
+            }
+            let mut noecho = orig;
+            noecho.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &noecho) != 0 {
+                return None;
+            }
+            Some(Self { fd, orig })
         }
     }
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the saved termios attributes on the open tty fd.
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
+fn read_mfa_code_tty(prompt: &str) -> Result<SecretString, String> {
     use std::io::{BufRead, Write};
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
@@ -55,18 +86,53 @@ fn read_mfa_code() -> Result<SecretString, String> {
         .map_err(|_| {
             "2FA is required; set MAST_TOTP_CODE or run interactively on a terminal".to_owned()
         })?;
-    write!(tty, "MAST 2FA code (6-digit TOTP or recovery code): ")
+    write!(tty, "{prompt}")
         .and_then(|_| tty.flush())
         .map_err(|e| format!("failed to prompt for 2FA code: {e}"))?;
-    let mut line = String::new();
-    std::io::BufReader::new(tty)
-        .read_line(&mut line)
-        .map_err(|e| format!("failed to read 2FA code: {e}"))?;
+    #[cfg(unix)]
+    let _echo_guard = {
+        use std::os::unix::io::AsRawFd;
+        EchoGuard::disable(tty.as_raw_fd())
+    };
+    let mut line = Zeroizing::new(String::new());
+    let read_res = std::io::BufReader::new(&tty).read_line(&mut line);
+    drop(_echo_guard);
+    let _ = writeln!(tty);
+    read_res.map_err(|e| format!("failed to read 2FA code: {e}"))?;
     let trimmed = line.trim().to_owned();
     if trimmed.is_empty() {
         return Err("2FA code cannot be empty".into());
     }
     Ok(SecretString::new(trimmed))
+}
+
+fn read_mfa_code(env_name: &str) -> Result<(SecretString, bool), String> {
+    if let Ok(raw) = std::env::var(env_name) {
+        let value = Zeroizing::new(raw);
+        let trimmed = value.trim().to_owned();
+        if !trimmed.is_empty() {
+            return Ok((SecretString::new(trimmed), true));
+        }
+    }
+    Ok((
+        read_mfa_code_tty("MAST 2FA code (6-digit TOTP or recovery code): ")?,
+        false,
+    ))
+}
+
+fn mfa_verify_error(status: u16, code: Option<&str>) -> String {
+    match (status, code) {
+        (429, _) | (_, Some("rate_limited")) => {
+            "2FA verification rate-limited or temporarily locked; wait and try again".to_owned()
+        }
+        (409, _) | (_, Some("conflict")) => {
+            "2FA verification conflict; retry the command".to_owned()
+        }
+        (401, _) | (403, _) => {
+            "2FA verification failed: invalid, replayed, or expired code".to_owned()
+        }
+        _ => format!("2FA verification failed (HTTP {status})"),
+    }
 }
 
 impl Session {
@@ -105,34 +171,45 @@ impl Session {
             else {
                 return Err("login response did not set a session cookie".into());
             };
-            let code = read_mfa_code()?;
-            let mfa_resp = client
-                .post(format!("{base}/api/v1/auth/mfa/verify"))
-                .header("X-MAST-CSRF", "1")
-                .json(&json!({
-                    "challenge_id": challenge_id,
-                    "code": code.expose_secret(),
-                }))
-                .send()
-                .await
-                .map_err(|e| format!("could not reach {base}: {}", e.without_url()))?;
-            if !mfa_resp.status().is_success() {
+            let (mut code, mut from_env) = read_mfa_code(&cfg.totp_code_env)?;
+            loop {
+                let mfa_resp = client
+                    .post(format!("{base}/api/v1/auth/mfa/verify"))
+                    .header("X-MAST-CSRF", "1")
+                    .json(&json!({
+                        "challenge_id": challenge_id,
+                        "code": code.expose_secret(),
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("could not reach {base}: {}", e.without_url()))?;
+                if mfa_resp.status().is_success() {
+                    break extract_session_cookie(&mfa_resp)
+                        .ok_or("2FA verify response did not set a session cookie")?;
+                }
                 let status = mfa_resp.status().as_u16();
                 let parsed: Value = mfa_resp.json().await.unwrap_or(Value::Null);
-                let msg = parsed["error"]["message"].as_str().unwrap_or("");
-                return Err(format!("2FA verification failed: HTTP {status} {msg}")
-                    .trim()
-                    .to_owned());
+                let err_code = parsed["error"]["code"].as_str();
+                if from_env
+                    && status == 401
+                    && let Ok(fresh) = read_mfa_code_tty(
+                        "2FA code from env was rejected; enter a fresh 6-digit TOTP or recovery code: ",
+                    )
+                {
+                    code = fresh;
+                    from_env = false;
+                    continue;
+                }
+                return Err(mfa_verify_error(status, err_code));
             }
-            extract_session_cookie(&mfa_resp)
-                .ok_or("2FA verify response did not set a session cookie")?
         };
         Ok(Self {
             client,
             base,
             cookie,
             password,
-            stepped_up: false,
+            // Both password and password+MFA logins return a freshly stepped-up session.
+            stepped_up: true,
         })
     }
 

@@ -203,7 +203,81 @@ pub struct PendingMfaChallenge {
     pub user_id: UserId,
     pub expected_password_hash: String,
     pub attempts: u8,
+    pub in_flight: bool,
     pub expires_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MfaChallengeBeginError {
+    NotFound,
+    Busy,
+}
+
+/// Exclusive in-flight lease on a pending MFA challenge. Serializes concurrent verification
+/// requests for the same challenge and automatically releases `in_flight` on drop/error
+/// without burning an attempt.
+pub struct MfaChallengeLease {
+    state: AppState,
+    id: String,
+    user_id: UserId,
+    expected_password_hash: String,
+    settled: bool,
+}
+
+impl MfaChallengeLease {
+    pub fn user_id(&self) -> &UserId {
+        &self.user_id
+    }
+
+    pub fn expected_password_hash(&self) -> &str {
+        &self.expected_password_hash
+    }
+
+    /// Records a failed verification attempt and returns remaining attempts (0 means burned).
+    pub fn fail(mut self) -> u8 {
+        self.settled = true;
+        let now = Instant::now();
+        let mut challenges = self.state.mfa_challenges_write();
+        if let Some(challenge) = challenges.get_mut(&self.id) {
+            challenge.in_flight = false;
+            challenge.attempts = challenge.attempts.saturating_add(1);
+            if challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS || challenge.expires_at <= now {
+                challenges.remove(&self.id);
+                return 0;
+            }
+            return MAX_MFA_CHALLENGE_ATTEMPTS.saturating_sub(challenge.attempts);
+        }
+        0
+    }
+
+    /// Atomically removes the challenge if it has not expired.
+    pub fn consume(mut self) -> Option<(UserId, String)> {
+        self.settled = true;
+        let now = Instant::now();
+        self.state
+            .mfa_challenges_write()
+            .remove(&self.id)
+            .filter(|c| c.expires_at > now && c.attempts < MAX_MFA_CHALLENGE_ATTEMPTS)
+            .map(|c| (c.user_id, c.expected_password_hash))
+    }
+}
+
+impl Drop for MfaChallengeLease {
+    fn drop(&mut self) {
+        if !self.settled
+            && let Some(challenge) = self.state.mfa_challenges_write().get_mut(&self.id)
+        {
+            challenge.in_flight = false;
+        }
+    }
+}
+
+/// Validates that a challenge ID matches the 43-char base64url shape of `generate_session_token()`.
+pub fn is_valid_challenge_id_shape(id: &str) -> bool {
+    id.len() == 43
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Bridges the gateway's `ask` hook to the Slice 2 JIT coordinator.
@@ -596,44 +670,45 @@ impl AppState {
                 user_id,
                 expected_password_hash,
                 attempts: 0,
+                in_flight: false,
                 expires_at: now + CHALLENGE_TTL,
             },
         );
         id
     }
 
-    pub fn peek_mfa_challenge(&self, id: &str) -> Option<(UserId, String)> {
+    /// Acquires an exclusive in-flight lease on `id`. Rejects malformed, unknown, expired,
+    /// burned, or concurrently in-flight challenges without allocating limiter state.
+    pub fn begin_mfa_challenge(
+        &self,
+        id: &str,
+    ) -> Result<MfaChallengeLease, MfaChallengeBeginError> {
+        if !is_valid_challenge_id_shape(id) {
+            return Err(MfaChallengeBeginError::NotFound);
+        }
         let now = Instant::now();
         let mut challenges = self.mfa_challenges_write();
-        let valid = challenges
-            .get(id)
-            .is_some_and(|c| c.expires_at > now && c.attempts < MAX_MFA_CHALLENGE_ATTEMPTS);
-        if !valid {
+        let Some(challenge) = challenges.get_mut(id) else {
+            return Err(MfaChallengeBeginError::NotFound);
+        };
+        if challenge.expires_at <= now || challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS {
             challenges.remove(id);
-            return None;
+            return Err(MfaChallengeBeginError::NotFound);
         }
-        challenges
-            .get(id)
-            .map(|c| (c.user_id.clone(), c.expected_password_hash.clone()))
-    }
-
-    pub fn record_mfa_challenge_failure(&self, id: &str) {
-        let now = Instant::now();
-        let mut challenges = self.mfa_challenges_write();
-        if let Some(challenge) = challenges.get_mut(id) {
-            challenge.attempts = challenge.attempts.saturating_add(1);
-            if challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS || challenge.expires_at <= now {
-                challenges.remove(id);
-            }
+        if challenge.in_flight {
+            return Err(MfaChallengeBeginError::Busy);
         }
-    }
-
-    pub fn consume_mfa_challenge(&self, id: &str) -> Option<(UserId, String)> {
-        let now = Instant::now();
-        self.mfa_challenges_write()
-            .remove(id)
-            .filter(|c| c.expires_at > now && c.attempts < MAX_MFA_CHALLENGE_ATTEMPTS)
-            .map(|c| (c.user_id, c.expected_password_hash))
+        challenge.in_flight = true;
+        let user_id = challenge.user_id.clone();
+        let expected_password_hash = challenge.expected_password_hash.clone();
+        drop(challenges);
+        Ok(MfaChallengeLease {
+            state: self.clone(),
+            id: id.to_owned(),
+            user_id,
+            expected_password_hash,
+            settled: false,
+        })
     }
 
     fn mfa_challenges_write(

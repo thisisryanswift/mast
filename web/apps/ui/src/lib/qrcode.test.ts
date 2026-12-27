@@ -36,20 +36,42 @@ function verifyAndDecodeLevelM(grid: boolean[][]): string {
     1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
     7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
   };
+  const lastCorner = size - 7;
   for (const ar of alignPos[version]!) {
     for (const ac of alignPos[version]!) {
-      if (isFunc[ar]![ac]) continue;
-      for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) mark(ar + dr, ac + dc);
+      if (
+        (ar === 6 && ac === 6) ||
+        (ar === 6 && ac === lastCorner) ||
+        (ar === lastCorner && ac === 6)
+      ) {
+        continue;
+      }
+      // Verify the 5x5 alignment pattern actually exists in the rendered grid (catches dropped
+      // row/col 6 intermediate patterns in Versions 7–10).
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          const dist = Math.max(Math.abs(dr), Math.abs(dc));
+          expect(grid[ar + dr]![ac + dc]).toBe(dist !== 1);
+          mark(ar + dr, ac + dc);
+        }
+      }
     }
   }
   for (let i = 0; i < 9; i++) { mark(8, i); mark(i, 8); }
   for (let i = 0; i < 8; i++) { mark(8, size - 1 - i); mark(size - 1 - i, 8); }
   if (version >= 7) {
-    for (let i = 0; i < 18; i++) {
+    // Verify 18-bit BCH(18,6) version information in both top-right and bottom-left blocks.
+    let vTopRight = 0;
+    let vBottomLeft = 0;
+    for (let i = 17; i >= 0; i--) {
       const a = Math.floor(i / 3);
       const b = size - 11 + (i % 3);
+      vTopRight = (vTopRight << 1) | (grid[a]![b] ? 1 : 0);
+      vBottomLeft = (vBottomLeft << 1) | (grid[b]![a] ? 1 : 0);
       mark(a, b); mark(b, a);
     }
+    expect(vTopRight).toBe(vBottomLeft);
+    expect(vTopRight >> 12).toBe(version);
   }
 
   const maskFn = (r: number, c: number) => {
@@ -89,13 +111,16 @@ function verifyAndDecodeLevelM(grid: boolean[][]): string {
     cw.push(b);
   }
 
-  const specs: Record<number, [number, number, number, number, number]> = {
-    1: [10, 1, 16, 0, 0], 2: [16, 1, 28, 0, 0], 3: [26, 1, 44, 0, 0],
-    4: [18, 2, 32, 0, 0], 5: [24, 2, 43, 0, 0], 6: [16, 4, 27, 0, 0],
-    7: [18, 4, 31, 0, 0], 8: [22, 2, 38, 2, 39], 9: [22, 3, 36, 2, 37],
-    10: [26, 4, 43, 1, 44],
+  const specs: Record<number, [number, number, number, number, number, number]> = {
+    // [ecLen, g1b, g1d, g2b, g2d, remainderBits] per ISO/IEC 18004 Table 1 & Table 9
+    1: [10, 1, 16, 0, 0, 0], 2: [16, 1, 28, 0, 0, 7], 3: [26, 1, 44, 0, 0, 7],
+    4: [18, 2, 32, 0, 0, 7], 5: [24, 2, 43, 0, 0, 7], 6: [16, 4, 27, 0, 0, 7],
+    7: [18, 4, 31, 0, 0, 0], 8: [22, 2, 38, 2, 39, 0], 9: [22, 3, 36, 2, 37, 0],
+    10: [26, 4, 43, 1, 44, 0],
   };
-  const [ecLen, g1b, g1d, g2b, g2d] = specs[version]!;
+  const [ecLen, g1b, g1d, g2b, g2d, remainderBits] = specs[version]!;
+  const expectedTotalCodewords = (g1b * g1d + g2b * g2d) + (g1b + g2b) * ecLen;
+  expect(bits.length).toBe(expectedTotalCodewords * 8 + remainderBits);
   const blockLens = [...Array<number>(g1b).fill(g1d), ...Array<number>(g2b).fill(g2d)];
   const dataBlocks: number[][] = blockLens.map(() => []);
   let idx = 0;
@@ -145,14 +170,25 @@ function verifyAndDecodeLevelM(grid: boolean[][]): string {
 }
 
 describe("encodeQrMatrix", () => {
-  it("round-trip decodes otpauth TOTP URIs across Versions 1-8 with zero RS syndrome errors", () => {
-    const cases = [
-      "hello",
-      "otpauth://totp/MAST:alice?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=MAST&algorithm=SHA1&digits=6&period=30",
-      "otpauth://totp/MAST:very-long-account-name-for-version-7-and-8-test@example.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=MAST&algorithm=SHA1&digits=6&period=30",
+  it("round-trip decodes payloads across every supported Version 1–10 with exact module counts, alignment stamps, and zero RS syndrome errors", () => {
+    // Byte-mode Level M payload lengths hitting every single version from 1 through 10,
+    // including realistic MAST otpauth://totp/ URIs (107+ bytes => Versions 7–10).
+    const cases: [number, string][] = [
+      [1, "hello"],
+      [2, "x".repeat(20)],
+      [3, "x".repeat(35)],
+      [4, "x".repeat(55)],
+      [5, "x".repeat(75)],
+      [6, "x".repeat(106)],
+      [7, "otpauth://totp/MAST:a?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=MAST&algorithm=SHA1&digits=6&period=30"],
+      [7, "otpauth://totp/MAST:alice?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=MAST&algorithm=SHA1&digits=6&period=30"],
+      [8, `otpauth://totp/MAST:${"a".repeat(30)}?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=MAST&algorithm=SHA1&digits=6&period=30`],
+      [9, `otpauth://totp/MAST:${"b".repeat(60)}?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=MAST&algorithm=SHA1&digits=6&period=30`],
+      [10, `otpauth://totp/MAST:${"c".repeat(90)}?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=MAST&algorithm=SHA1&digits=6&period=30`],
     ];
-    for (const uri of cases) {
+    for (const [expectedVersion, uri] of cases) {
       const m = encodeQrMatrix(uri);
+      expect((m.length - 17) / 4).toBe(expectedVersion);
       expect(verifyAndDecodeLevelM(m)).toBe(uri);
     }
   });

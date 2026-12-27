@@ -31,6 +31,16 @@ export function rotationKind(s: ServiceDto): RotationKind {
 
 const splitList = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 
+function upstreamHostOf(url: string | null | undefined): string[] {
+  if (!url) return [];
+  try {
+    const h = new URL(url).hostname.trim().toLowerCase();
+    return h ? [h] : [];
+  } catch {
+    return [];
+  }
+}
+
 export function EditServiceDialog({
   service,
   onClose,
@@ -40,52 +50,50 @@ export function EditServiceDialog({
   onClose: () => void;
   onSaved: (s: ServiceDto) => void;
 }) {
+  // Unmount inner panel when closed so typed secrets never persist in React state across closes.
+  if (!service) return null;
+  return <EditServicePanel key={service.id} service={service} onClose={onClose} onSaved={onSaved} />;
+}
+
+function EditServicePanel({
+  service,
+  onClose,
+  onSaved,
+}: {
+  service: ServiceDto;
+  onClose: () => void;
+  onSaved: (s: ServiceDto) => void;
+}) {
   const api = useApi();
+  const initialOAuth = service.oauth_client;
   const [f, setF] = useState({
-    display_name: "",
-    upstream_url: "",
-    mcp_transport: "auto" as McpTransport,
-    audit_redaction_mode: "truncated_scrubbed" as AuditRedactionMode,
-    enabled: true,
+    display_name: service.display_name,
+    upstream_url: service.upstream_url ?? "",
+    mcp_transport: service.mcp_transport ?? ("auto" as McpTransport),
+    audit_redaction_mode: service.audit_redaction_mode,
+    enabled: service.enabled,
     // http_upstream proxy_config
-    allowed_hosts: "",
-    path_prefix: "",
+    allowed_hosts: (service.allowed_hosts ?? []).join(", "),
+    path_prefix: service.path_prefix ?? "",
     // oauth21 optional static OAuth client override
-    edit_oauth: false,
-    client_id: "",
+    edit_oauth: service.auth_mode === "oauth21" && !service.has_credential,
+    client_id: initialOAuth?.client_id ?? "",
     client_secret: "",
-    scopes: "",
-    token_auth_method: "post" as "post" | "basic",
-    authorize_url: "",
-    token_url: "",
-    issuer: "",
+    clear_client_secret: false,
+    scopes: (initialOAuth?.scopes ?? []).join(" "),
+    token_auth_method: (initialOAuth?.token_auth_method ?? "post") as "post" | "basic",
+    authorize_url: initialOAuth?.authorize_url ?? "",
+    token_url: initialOAuth?.token_url ?? "",
+    issuer: initialOAuth?.issuer ?? "",
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!service) return;
-    setF({
-      display_name: service.display_name,
-      upstream_url: service.upstream_url ?? "",
-      mcp_transport: service.mcp_transport ?? "auto",
-      audit_redaction_mode: service.audit_redaction_mode,
-      enabled: service.enabled,
-      allowed_hosts: (service.allowed_hosts ?? []).join(", "),
-      path_prefix: service.path_prefix ?? "",
-      edit_oauth: service.auth_mode === "oauth21" && !service.has_credential,
-      client_id: "",
-      client_secret: "",
-      scopes: "",
-      token_auth_method: "post",
-      authorize_url: "",
-      token_url: "",
-      issuer: "",
-    });
-    setError(null);
-  }, [service]);
+  const close = () => {
+    setF((s) => ({ ...s, client_secret: "" }));
+    onClose();
+  };
 
-  if (!service) return null;
   const urlChanged = (service.upstream_url ?? "") !== f.upstream_url.trim();
   const hasUrl = service.service_kind === "mcp_remote" || service.service_kind === "http_upstream";
   const isHttp = service.service_kind === "http_upstream";
@@ -96,14 +104,44 @@ export function EditServiceDialog({
   const hostsChanged =
     isHttp &&
     (initialHosts.length !== nextHosts.length || initialHosts.some((h, idx) => h !== nextHosts[idx]));
-  const hostsWidened = hostsChanged && nextHosts.some((h) => !initialHosts.includes(h));
+  // Compare effective allowed host sets (empty falls back to the upstream host).
+  const prevEffectiveHosts = initialHosts.length > 0 ? initialHosts : upstreamHostOf(service.upstream_url);
+  const nextEffectiveHosts = nextHosts.length > 0 ? nextHosts : upstreamHostOf(f.upstream_url.trim() || service.upstream_url);
+  const hostsWidened = hostsChanged && nextEffectiveHosts.some((h) => !prevEffectiveHosts.includes(h));
   const pathPrefixChanged = isHttp && (service.path_prefix ?? "") !== f.path_prefix.trim();
-  const oauthReplacing = isOAuth && f.edit_oauth && f.client_id.trim().length > 0;
-  const invalidatesCredential =
-    service.has_credential && ((hasUrl && urlChanged) || hostsWidened || oauthReplacing);
+
+  const nextScopes = splitList(f.scopes);
+  const initialScopes = initialOAuth?.scopes ?? [];
+  const oauthFieldsChanged =
+    !initialOAuth
+      ? Boolean(
+          f.client_id.trim() ||
+            f.client_secret ||
+            nextScopes.length > 0 ||
+            f.token_auth_method !== "post" ||
+            f.authorize_url.trim() ||
+            f.token_url.trim() ||
+            f.issuer.trim(),
+        )
+      : f.client_id.trim() !== initialOAuth.client_id ||
+        Boolean(f.client_secret) ||
+        f.clear_client_secret ||
+        nextScopes.length !== initialScopes.length ||
+        nextScopes.some((s, i) => s !== initialScopes[i]) ||
+        f.token_auth_method !== initialOAuth.token_auth_method ||
+        f.authorize_url.trim() !== (initialOAuth.authorize_url ?? "") ||
+        f.token_url.trim() !== (initialOAuth.token_url ?? "") ||
+        f.issuer.trim() !== (initialOAuth.issuer ?? "");
+  const oauthReplacing = isOAuth && f.edit_oauth && oauthFieldsChanged;
+  const hasStoredClient = Boolean(service.has_oauth_client || initialOAuth);
+  const willKeepExistingSecret =
+    Boolean(initialOAuth?.has_client_secret) && !f.client_secret && !f.clear_client_secret && !(hasUrl && urlChanged);
+  const invalidatesTokens = service.has_credential && ((hasUrl && urlChanged) || hostsWidened || oauthReplacing);
+  const invalidatesStaticClient = isOAuth && hasStoredClient && hasUrl && urlChanged && !oauthReplacing;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    setError(null);
     const b: PatchServiceRequest = {};
     if (f.display_name.trim() !== service.display_name) b.display_name = f.display_name.trim();
     if (hasUrl && urlChanged) b.upstream_url = f.upstream_url.trim();
@@ -119,11 +157,19 @@ export function EditServiceDialog({
     }
 
     if (oauthReplacing) {
-      const scopes = splitList(f.scopes);
+      if (!f.client_id.trim()) {
+        setError("Client ID is required when configuring or updating static OAuth client credentials.");
+        return;
+      }
+      if (f.token_auth_method === "basic" && !f.client_secret && !willKeepExistingSecret) {
+        setError("HTTP Basic token authentication requires a Client secret.");
+        return;
+      }
       const client: OAuthClientInput = {
         client_id: f.client_id.trim(),
         ...(f.client_secret ? { client_secret: f.client_secret } : {}),
-        ...(scopes.length ? { scopes } : {}),
+        ...(willKeepExistingSecret ? { preserve_client_secret: true } : {}),
+        ...(nextScopes.length ? { scopes: nextScopes } : {}),
         ...(f.authorize_url.trim() ? { authorize_url: f.authorize_url.trim() } : {}),
         ...(f.token_url.trim() ? { token_url: f.token_url.trim() } : {}),
         ...(f.issuer.trim() ? { issuer: f.issuer.trim() } : {}),
@@ -132,12 +178,11 @@ export function EditServiceDialog({
       b.oauth_client = client;
     }
 
-    if (Object.keys(b).length === 0) return onClose();
+    if (Object.keys(b).length === 0) return close();
     setBusy(true);
-    setError(null);
     try {
       onSaved((await api.patchService(service.id, b)).service);
-      onClose();
+      close();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -146,7 +191,7 @@ export function EditServiceDialog({
   };
 
   return (
-    <Dialog open onClose={onClose} size={isOAuth || isHttp ? "lg" : "md"} title={`Edit ${service.display_name}`} description={<code className="font-mono">{service.vault_slug}/{service.slug}</code>}>
+    <Dialog open onClose={close} size={isOAuth || isHttp ? "lg" : "md"} title={`Edit ${service.display_name}`} description={<code className="font-mono">{service.vault_slug}/{service.slug}</code>}>
       <form onSubmit={submit} className="flex flex-col gap-4">
         {error && <Alert tone="danger">{error}</Alert>}
         <Field label="Display name">
@@ -200,18 +245,55 @@ export function EditServiceDialog({
               <input
                 type="checkbox"
                 checked={f.edit_oauth}
-                onChange={(e) => setF((s) => ({ ...s, edit_oauth: e.target.checked }))}
+                onChange={(e) =>
+                  setF((s) => ({
+                    ...s,
+                    edit_oauth: e.target.checked,
+                    // Clear any typed secret when collapsing the OAuth section.
+                    client_secret: e.target.checked ? s.client_secret : "",
+                  }))
+                }
               />
-              {service.has_credential ? "Replace static OAuth client credentials" : "Configure static OAuth client (optional)"}
+              {hasStoredClient
+                ? "Edit or replace static OAuth client credentials"
+                : "Configure static OAuth client (optional)"}
             </label>
             {f.edit_oauth && (
               <div className="grid gap-3 sm:grid-cols-2">
+                {hasStoredClient && !initialOAuth && (
+                  <p className="text-xs text-muted sm:col-span-2">
+                    A static OAuth client is stored in this Vault. Unlock the Vault to prefill non-secret fields, or
+                    enter all fields below (blank optional fields reset to defaults).
+                  </p>
+                )}
                 <Field label="Client ID">
                   {(id) => <Input id={id} value={f.client_id} onChange={(e) => setF((s) => ({ ...s, client_id: e.target.value }))} />}
                 </Field>
-                <Field label="Client secret (optional)">
-                  {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => setF((s) => ({ ...s, client_secret: e.target.value }))} />}
+                <Field
+                  label="Client secret (optional)"
+                  hint={initialOAuth?.has_client_secret ? "Leave blank to keep the existing stored secret" : undefined}
+                >
+                  {(id) => (
+                    <Input
+                      id={id}
+                      type="password"
+                      autoComplete="off"
+                      placeholder={initialOAuth?.has_client_secret ? "•••••••• (unchanged)" : ""}
+                      value={f.client_secret}
+                      onChange={(e) => setF((s) => ({ ...s, client_secret: e.target.value, clear_client_secret: false }))}
+                    />
+                  )}
                 </Field>
+                {initialOAuth?.has_client_secret && !f.client_secret && (
+                  <label className="flex items-center gap-2 text-xs text-muted sm:col-span-2">
+                    <input
+                      type="checkbox"
+                      checked={f.clear_client_secret}
+                      onChange={(e) => setF((s) => ({ ...s, clear_client_secret: e.target.checked }))}
+                    />
+                    Clear stored client secret (switch to public PKCE client)
+                  </label>
+                )}
                 <Field label="Scopes" hint="Space or comma separated">
                   {(id) => <Input id={id} value={f.scopes} onChange={(e) => setF((s) => ({ ...s, scopes: e.target.value }))} />}
                 </Field>
@@ -236,10 +318,20 @@ export function EditServiceDialog({
             )}
           </div>
         )}
-        {invalidatesCredential && (
-          <Alert tone="warning" title="This change invalidates the stored Credential">
-            Changing the upstream URL, widening allowed hosts, or replacing the OAuth client revokes the current token. You’ll need to{" "}
-            {isOAuth ? "reconnect OAuth 2.1" : "rotate the Credential"} after saving.
+        {(invalidatesTokens || invalidatesStaticClient) && (
+          <Alert tone="warning" title="This change invalidates stored Credentials">
+            {invalidatesStaticClient ? (
+              <>
+                Changing the upstream URL deletes the stored static OAuth client
+                {service.has_credential ? " and current token" : ""}. Re-enter your OAuth client credentials before
+                reconnecting.
+              </>
+            ) : (
+              <>
+                Changing the upstream URL, widening allowed hosts, or updating the OAuth client revokes the current
+                token. You’ll need to {isOAuth ? "reconnect OAuth 2.1" : "rotate the Credential"} after saving.
+              </>
+            )}
           </Alert>
         )}
         <Field label="Audit redaction">
@@ -255,7 +347,7 @@ export function EditServiceDialog({
           Enabled (disabled Services refuse all Agent calls)
         </label>
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button variant="ghost" onClick={close}>Cancel</Button>
           <Button type="submit" variant="primary" loading={busy}>Save changes</Button>
         </div>
       </form>

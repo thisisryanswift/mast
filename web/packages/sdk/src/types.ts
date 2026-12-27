@@ -49,8 +49,32 @@ export type UserDto = {
   display_name: string;
   email: string | null;
   role: "admin" | "member";
+  mfa_enabled?: boolean;
+  totp_enabled?: boolean;
+  require_strong_auth?: boolean;
   created_at: number;
 };
+
+export type MfaMethod = "totp" | "recovery_code" | "passkey";
+export type MfaStatusDto = {
+  totp_enabled: boolean;
+  recovery_codes_remaining: number;
+  require_strong_auth?: boolean;
+};
+export type LoginSuccessResponse = {
+  mfa_required?: false;
+  user: UserDto;
+  step_up_valid_until: number;
+  recovery_codes_remaining?: number;
+};
+export type LoginMfaRequiredResponse = {
+  mfa_required: true;
+  mfa_challenge_id: string;
+  methods: MfaMethod[];
+};
+export type LoginResponse = LoginSuccessResponse | LoginMfaRequiredResponse;
+export type MfaVerifyRequest = { challenge_id: string; code: string };
+export type MfaPolicyResponse = { require_strong_auth: boolean };
 
 export type VaultMemberRole = "owner" | "editor" | "member";
 export type UnmatchedHostPolicy = "deny" | "passthrough";
@@ -88,6 +112,16 @@ export type RotateVaultKeyResponse = { vault: VaultDto; kek_version: number; ree
 export type ServiceKind = "mcp_remote" | "http_upstream" | "ssh_target" | "generic_secret";
 export type AuthMode = "oauth21" | "static_bearer" | "static_header" | "http_basic" | "ssh_ca" | "none";
 
+export type OAuthClientSummaryDto = {
+  client_id: string;
+  has_client_secret: boolean;
+  scopes: string[];
+  authorize_url: string;
+  token_url: string;
+  issuer: string | null;
+  token_auth_method: "post" | "basic";
+};
+
 export type ServiceDto = {
   id: string;
   vault_id: string;
@@ -100,6 +134,8 @@ export type ServiceDto = {
   auth_mode: AuthMode;
   audit_redaction_mode: "keys_only" | "truncated_scrubbed";
   has_credential: boolean;
+  has_oauth_client?: boolean;
+  oauth_client?: OAuthClientSummaryDto;
   credential_expires_at: number | null;
   allow_break_glass_checkout?: boolean;
   static_header_name?: string | null;

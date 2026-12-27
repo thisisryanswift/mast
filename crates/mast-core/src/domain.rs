@@ -35,6 +35,10 @@ pub struct User {
     pub email: Option<String>,
     pub password_hash: Option<String>,
     pub role: UserRole,
+    /// When true, password-only login and password-only step-up are rejected; the User
+    /// must authenticate with a Passkey or enabled 2FA.
+    #[serde(default)]
+    pub require_strong_auth: bool,
     pub disabled_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -58,6 +62,10 @@ pub struct UserSession {
     pub user_id: UserId,
     pub token_hash: Vec<u8>,
     pub step_up_at: Option<i64>,
+    /// Authentication method that established the current step-up (`password`, `totp`,
+    /// `recovery_code`, `passkey`, `oidc`).
+    #[serde(default)]
+    pub step_up_method: Option<String>,
     pub expires_at: i64,
     pub created_at: i64,
 }
@@ -724,6 +732,12 @@ pub struct UserTotp {
     pub enabled: bool,
     /// Monotonic 30-second TOTP counter last accepted for this User (replay guard).
     pub last_used_step: Option<i64>,
+    /// Session that initiated pending enrollment; cleared on confirmation.
+    pub setup_session_id: Option<SessionId>,
+    /// Consecutive failed TOTP/recovery verifications (reset on success).
+    pub failed_attempts: i64,
+    /// Unix ms until which TOTP/recovery verification is temporarily locked out.
+    pub locked_until: Option<i64>,
     pub created_at: i64,
     pub enabled_at: Option<i64>,
 }
@@ -736,6 +750,9 @@ impl std::fmt::Debug for UserTotp {
             .field("secret_enc", &"[REDACTED]")
             .field("enabled", &self.enabled)
             .field("last_used_step", &self.last_used_step)
+            .field("setup_session_id", &self.setup_session_id)
+            .field("failed_attempts", &self.failed_attempts)
+            .field("locked_until", &self.locked_until)
             .field("created_at", &self.created_at)
             .field("enabled_at", &self.enabled_at)
             .finish()

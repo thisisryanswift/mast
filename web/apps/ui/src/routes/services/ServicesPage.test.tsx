@@ -108,7 +108,7 @@ describe("ServicesPage — management", () => {
     const url = within(dialog).getByLabelText("Upstream URL");
     await userEvent.clear(url);
     await userEvent.type(url, "https://api.other.test");
-    expect(within(dialog).getByText(/invalidates the stored credential/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/invalidates stored credentials/i)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
     expect(api.patchService).toHaveBeenCalledWith("http1", { upstream_url: "https://api.other.test" });
@@ -175,9 +175,89 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Edit Google" }));
     const dialog = await screen.findByRole("dialog", { name: "Edit Google" });
 
-    expect(within(dialog).queryByText(/invalidates the stored credential/i)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/invalidates stored credentials/i)).not.toBeInTheDocument();
     await userEvent.type(within(dialog).getByLabelText(/allowed hosts/i), ", gmail.googleapis.com");
-    expect(within(dialog).getByText(/invalidates the stored credential/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/invalidates stored credentials/i)).toBeInTheDocument();
+  });
+
+  it("blocks submit when OAuth fields are filled with blank Client ID or Basic auth lacks secret", async () => {
+    const oauthSvc = service({
+      id: "td2",
+      slug: "todoist2",
+      display_name: "Todoist 2",
+      service_kind: "http_upstream",
+      upstream_url: "https://api.todoist.com/",
+      mcp_transport: null,
+      auth_mode: "oauth21",
+      has_credential: false,
+      discovered_tools: [],
+    });
+    const api = renderPage([oauthSvc], {
+      patchService: async () => ({ service: oauthSvc }),
+    });
+    const card = await screen.findByRole("generic", { name: "Service Todoist 2" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 2" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 2" });
+
+    // Fill only client secret with blank Client ID -> must NOT silently close or drop
+    await userEvent.type(within(dialog).getByLabelText(/client secret/i), "sec-only");
+    await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
+    expect(await within(dialog).findByText(/client id is required/i)).toBeInTheDocument();
+    expect(api.patchService).not.toHaveBeenCalled();
+
+    // Clear secret, fill Client ID, pick HTTP Basic -> must block without secret
+    await userEvent.clear(within(dialog).getByLabelText(/client secret/i));
+    await userEvent.type(within(dialog).getByLabelText("Client ID"), "cid-1");
+    await userEvent.selectOptions(within(dialog).getByLabelText(/token auth method/i), "basic");
+    await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
+    expect(await within(dialog).findByText(/http basic.*requires a client secret/i)).toBeInTheDocument();
+    expect(api.patchService).not.toHaveBeenCalled();
+  });
+
+  it("prefills non-secret OAuth metadata and sends preserve_client_secret when updating scopes", async () => {
+    const prefilled = service({
+      id: "td3",
+      slug: "todoist3",
+      display_name: "Todoist 3",
+      service_kind: "http_upstream",
+      upstream_url: "https://api.todoist.com/",
+      mcp_transport: null,
+      auth_mode: "oauth21",
+      has_credential: true,
+      has_oauth_client: true,
+      oauth_client: {
+        client_id: "cid-existing",
+        has_client_secret: true,
+        scopes: ["data:read"],
+        authorize_url: "https://app.todoist.com/oauth/authorize",
+        token_url: "https://api.todoist.com/oauth/access_token",
+        issuer: null,
+        token_auth_method: "post",
+      },
+      discovered_tools: [],
+    });
+    const api = renderPage([prefilled], {
+      patchService: async () => ({ service: prefilled }),
+    });
+    const card = await screen.findByRole("generic", { name: "Service Todoist 3" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 3" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 3" });
+
+    await userEvent.click(within(dialog).getByRole("checkbox", { name: /edit or replace static oauth client/i }));
+    expect(within(dialog).getByLabelText("Client ID")).toHaveValue("cid-existing");
+    expect(within(dialog).getByLabelText("Scopes")).toHaveValue("data:read");
+
+    await userEvent.type(within(dialog).getByLabelText("Scopes"), " task:add");
+    await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
+    expect(api.patchService).toHaveBeenCalledWith("td3", {
+      oauth_client: {
+        client_id: "cid-existing",
+        preserve_client_secret: true,
+        scopes: ["data:read", "task:add"],
+        authorize_url: "https://app.todoist.com/oauth/authorize",
+        token_url: "https://api.todoist.com/oauth/access_token",
+      },
+    });
   });
 
   it("deletes a Service after typing its slug", async () => {

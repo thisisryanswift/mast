@@ -137,7 +137,7 @@ impl Harness {
             .unwrap();
         self.state
             .store
-            .update_session_step_up(&session.id, now_ms() - 3_600_000)
+            .update_session_step_up(&session.id, now_ms() - 3_600_000, "password")
             .await
             .unwrap();
     }

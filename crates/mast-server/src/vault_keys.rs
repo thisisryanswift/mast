@@ -377,6 +377,7 @@ pub async fn bootstrap_admin<S: Store + ?Sized>(
             .map(str::to_owned),
         password_hash: Some(hash_password(input.password)?),
         role: UserRole::Admin,
+        require_strong_auth: false,
         disabled_at: None,
         created_at: now,
         updated_at: now,

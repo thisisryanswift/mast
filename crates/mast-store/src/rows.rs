@@ -48,6 +48,7 @@ pub(crate) fn user(row: &SqliteRow) -> MastResult<User> {
         email: get(row, "email")?,
         password_hash: get(row, "password_hash")?,
         role: parse_enum(row, "role", UserRole::parse)?,
+        require_strong_auth: flag(row, "require_strong_auth")?,
         disabled_at: get(row, "disabled_at")?,
         created_at: get(row, "created_at")?,
         updated_at: get(row, "updated_at")?,
@@ -73,6 +74,7 @@ pub(crate) fn session(row: &SqliteRow) -> MastResult<UserSession> {
         user_id: id(row, "user_id")?,
         token_hash: get(row, "token_hash")?,
         step_up_at: get(row, "step_up_at")?,
+        step_up_method: get(row, "step_up_method")?,
         expires_at: get(row, "expires_at")?,
         created_at: get(row, "created_at")?,
     })
@@ -403,6 +405,9 @@ pub(crate) fn user_totp(row: &SqliteRow) -> MastResult<UserTotp> {
         secret_enc: get(row, "secret_enc")?,
         enabled: flag(row, "enabled")?,
         last_used_step: get(row, "last_used_step")?,
+        setup_session_id: opt_id(row, "setup_session_id")?,
+        failed_attempts: get(row, "failed_attempts")?,
+        locked_until: get(row, "locked_until")?,
         created_at: get(row, "created_at")?,
         enabled_at: get(row, "enabled_at")?,
     })

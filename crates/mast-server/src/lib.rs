@@ -36,6 +36,7 @@ pub fn build_router(state: AppState) -> Router {
             "/auth/mfa/recovery-codes/regenerate",
             post(mfa::regenerate_recovery_codes),
         )
+        .route("/auth/mfa/policy", post(mfa::update_mfa_policy))
         .route("/auth/logout", post(auth_routes::logout))
         .route("/auth/me", get(auth_routes::me))
         .route("/auth/change-password", post(auth_routes::change_password))

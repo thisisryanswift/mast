@@ -25,6 +25,8 @@ export type UserDto = {
   email: string | null;
   role: "admin" | "member";
   mfa_enabled?: boolean;
+  totp_enabled?: boolean;
+  require_strong_auth?: boolean;
   created_at: number;
 };
 
@@ -65,7 +67,12 @@ export type LoginMfaRequiredResponse = {
 };
 export type LoginResponse = LoginSuccessResponse | LoginMfaRequiredResponse;
 export type MfaVerifyRequest = { challenge_id: string; code: string };
-export type MfaStatusDto = { totp_enabled: boolean; recovery_codes_remaining: number };
+export type MfaStatusDto = {
+  totp_enabled: boolean;
+  recovery_codes_remaining: number;
+  require_strong_auth?: boolean;
+};
+export type MfaPolicyResponse = { require_strong_auth: boolean };
 export type TotpSetupResponse = {
   secret_base32: string;
   otpauth_uri: string;
@@ -166,6 +173,16 @@ export type DiscoveredToolDto = {
   input_schema?: Record<string, unknown>;
 };
 
+export type OAuthClientSummaryDto = {
+  client_id: string;
+  has_client_secret: boolean;
+  scopes: string[];
+  authorize_url: string;
+  token_url: string;
+  issuer: string | null;
+  token_auth_method: "post" | "basic";
+};
+
 export type ServiceDto = {
   id: string;
   vault_id: string;
@@ -178,6 +195,8 @@ export type ServiceDto = {
   auth_mode: AuthMode;
   audit_redaction_mode: AuditRedactionMode;
   has_credential: boolean;
+  has_oauth_client?: boolean;
+  oauth_client?: OAuthClientSummaryDto;
   credential_expires_at: number | null;
   allow_break_glass_checkout?: boolean;
   static_header_name?: string | null;
@@ -224,6 +243,7 @@ export type ProxyConfigInput = {
 export type OAuthClientInput = {
   client_id: string;
   client_secret?: string;
+  preserve_client_secret?: boolean;
   scopes?: string[];
   authorize_url?: string;
   token_url?: string;

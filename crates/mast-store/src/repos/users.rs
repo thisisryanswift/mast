@@ -228,26 +228,66 @@ impl UserRepo for SqliteStore {
     }
 
     async fn delete_passkey(&self, user_id: &UserId, id: &PasskeyId) -> MastResult<bool> {
-        affected(
+        let mut tx = self.begin_immediate().await?;
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM user_passkeys WHERE id = ? AND user_id = ?")
+                .bind(id.as_str())
+                .bind(user_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        let require_strong: i64 =
+            sqlx::query_scalar("SELECT require_strong_auth FROM users WHERE id = ?")
+                .bind(user_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        if require_strong != 0 {
+            let passkey_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM user_passkeys WHERE user_id = ?")
+                    .bind(user_id.as_str())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+            let totp_enabled: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM user_totp WHERE user_id = ? AND enabled = 1",
+            )
+            .bind(user_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            if passkey_count <= 1 && totp_enabled == 0 {
+                return Err(MastError::Conflict(
+                    "Disable 'Require Passkey or 2FA' or enable an authenticator app before removing your last Passkey"
+                        .to_string(),
+                ));
+            }
+        }
+        let removed = affected(
             sqlx::query("DELETE FROM user_passkeys WHERE id = ? AND user_id = ?")
                 .bind(id.as_str())
                 .bind(user_id.as_str())
-                .execute(self.pool())
+                .execute(&mut *tx)
                 .await,
-        )
-        .map(|n| n > 0)
+        )?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(removed > 0)
     }
 
     async fn create_session(&self, s: &UserSession) -> MastResult<()> {
         exec_done(
             sqlx::query(
-                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, expires_at, \
-                 created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
+                 expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(s.id.as_str())
             .bind(s.user_id.as_str())
             .bind(&s.token_hash)
             .bind(s.step_up_at)
+            .bind(&s.step_up_method)
             .bind(s.expires_at)
             .bind(s.created_at)
             .execute(self.pool())
@@ -262,9 +302,39 @@ impl UserRepo for SqliteStore {
     ) -> MastResult<bool> {
         affected(
             sqlx::query(
-                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, expires_at, \
-                 created_at) \
-                 SELECT ?, ?, ?, ?, ?, ? \
+                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
+                 expires_at, created_at) \
+                 SELECT ?, ?, ?, ?, ?, ?, ? \
+                 FROM users u \
+                 WHERE u.id = ? AND u.disabled_at IS NULL AND u.password_hash = ? \
+                   AND u.require_strong_auth = 0 \
+                   AND NOT EXISTS (SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.enabled = 1)",
+            )
+            .bind(s.id.as_str())
+            .bind(s.user_id.as_str())
+            .bind(&s.token_hash)
+            .bind(s.step_up_at)
+            .bind(&s.step_up_method)
+            .bind(s.expires_at)
+            .bind(s.created_at)
+            .bind(s.user_id.as_str())
+            .bind(expected_password_hash)
+            .execute(self.pool())
+            .await,
+        )
+        .map(|n| n > 0)
+    }
+
+    async fn create_session_after_mfa(
+        &self,
+        s: &UserSession,
+        expected_password_hash: &str,
+    ) -> MastResult<bool> {
+        affected(
+            sqlx::query(
+                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
+                 expires_at, created_at) \
+                 SELECT ?, ?, ?, ?, ?, ?, ? \
                  FROM users \
                  WHERE id = ? AND disabled_at IS NULL AND password_hash = ?",
             )
@@ -272,6 +342,7 @@ impl UserRepo for SqliteStore {
             .bind(s.user_id.as_str())
             .bind(&s.token_hash)
             .bind(s.step_up_at)
+            .bind(&s.step_up_method)
             .bind(s.expires_at)
             .bind(s.created_at)
             .bind(s.user_id.as_str())
@@ -297,15 +368,65 @@ impl UserRepo for SqliteStore {
         )
     }
 
-    async fn update_session_step_up(&self, id: &SessionId, step_up_at: i64) -> MastResult<()> {
+    async fn update_session_step_up(
+        &self,
+        id: &SessionId,
+        step_up_at: i64,
+        method: &str,
+    ) -> MastResult<()> {
         require_one(
-            sqlx::query("UPDATE user_sessions SET step_up_at = ? WHERE id = ?")
+            sqlx::query("UPDATE user_sessions SET step_up_at = ?, step_up_method = ? WHERE id = ?")
                 .bind(step_up_at)
+                .bind(method)
                 .bind(id.as_str())
                 .execute(self.pool())
                 .await,
             "session",
         )
+    }
+
+    async fn set_user_require_strong_auth(
+        &self,
+        user_id: &UserId,
+        require: bool,
+        keep_session: Option<&SessionId>,
+        now_ms: i64,
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        if require {
+            let passkey_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM user_passkeys WHERE user_id = ?")
+                    .bind(user_id.as_str())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+            let totp_enabled: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM user_totp WHERE user_id = ? AND enabled = 1",
+            )
+            .bind(user_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            if passkey_count == 0 && totp_enabled == 0 {
+                return Err(MastError::Validation(
+                    "Register a Passkey or enable 2FA before disabling password-only login"
+                        .to_string(),
+                ));
+            }
+        }
+        require_one(
+            sqlx::query("UPDATE users SET require_strong_auth = ?, updated_at = ? WHERE id = ?")
+                .bind(i64::from(require))
+                .bind(now_ms)
+                .bind(user_id.as_str())
+                .execute(&mut *tx)
+                .await,
+            "user",
+        )?;
+        if require && let Some(keep) = keep_session {
+            delete_other_sessions(&mut tx, user_id, keep).await?;
+        }
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn delete_session_by_hash(&self, token_hash: &[u8]) -> MastResult<bool> {

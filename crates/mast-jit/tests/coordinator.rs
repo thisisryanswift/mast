@@ -541,6 +541,7 @@ async fn another_user_cannot_decide() {
         email: None,
         password_hash: None,
         role: UserRole::Admin,
+        require_strong_auth: false,
         disabled_at: None,
         created_at: now_ms(),
         updated_at: now_ms(),

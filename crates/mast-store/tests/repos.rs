@@ -105,6 +105,7 @@ async fn sessions_round_trip_and_expire() {
         user_id: alice.id.clone(),
         token_hash: vec![7; 64],
         step_up_at: None,
+        step_up_method: None,
         expires_at: T0 + 1000,
         created_at: T0,
     };
@@ -118,7 +119,9 @@ async fn sessions_round_trip_and_expire() {
     s.create_session(&stale).await.unwrap();
 
     assert!(s.get_session_by_hash(&[8; 64], T0).await.unwrap().is_none());
-    s.update_session_step_up(&live.id, T0 + 5).await.unwrap();
+    s.update_session_step_up(&live.id, T0 + 5, "password")
+        .await
+        .unwrap();
     let got = s.get_session_by_hash(&[7; 64], T0).await.unwrap().unwrap();
     assert_eq!(got.step_up_at, Some(T0 + 5));
     assert!(

@@ -68,6 +68,8 @@ function StepUpDialog({
   onVerified: (validUntil: number) => void;
 }) {
   const api = useApi();
+  const [totpEnabled, setTotpEnabled] = useState(false);
+  const [requireStrongAuth, setRequireStrongAuth] = useState(false);
   const [mode, setMode] = useState<"password" | "totp">("password");
   const [password, setPassword] = useState("");
   const [totpCode, setTotpCode] = useState("");
@@ -77,13 +79,35 @@ function StepUpDialog({
 
   useEffect(() => {
     if (!open) {
+      setTotpEnabled(false);
+      setRequireStrongAuth(false);
       setMode("password");
       setPassword("");
       setTotpCode("");
       setError(null);
       setBusy(null);
+      return;
     }
-  }, [open]);
+    let cancelled = false;
+    // Best-effort probe so we hide TOTP for unenrolled Users, default to TOTP when enabled,
+    // and hide password-only step-up when strong auth is enforced.
+    api
+      .me()
+      .then((res) => {
+        if (cancelled) return;
+        const hasTotp = res.mfa?.totp_enabled ?? false;
+        const strong = res.mfa?.require_strong_auth ?? false;
+        setTotpEnabled(hasTotp);
+        setRequireStrongAuth(strong);
+        setMode(hasTotp ? "totp" : "password");
+      })
+      .catch(() => {
+        /* fallback to default password form if me() is unavailable */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, api]);
 
   const viaPasskey = async () => {
     setBusy("passkey");
@@ -130,6 +154,9 @@ function StepUpDialog({
     }
   };
 
+  const passwordAllowed = !totpEnabled && !requireStrongAuth;
+  const showForm = totpEnabled || passwordAllowed;
+
   return (
     <Dialog
       open={open}
@@ -149,53 +176,56 @@ function StepUpDialog({
             <Fingerprint className="h-4 w-4" /> Verify with Passkey
           </Button>
         )}
-        <form onSubmit={mode === "password" ? viaPassword : viaTotp} className="flex flex-col gap-3">
-          {webauthn && (
-            <div className="flex items-center gap-3 text-xs text-muted">
-              <span className="h-px flex-1 bg-border" /> or verify with <span className="h-px flex-1 bg-border" />
+        {!showForm && (
+          <div className="flex flex-col gap-3">
+            <Alert tone="info">
+              Password-only step-up is disabled for this account. Verify with a registered Passkey.
+            </Alert>
+            <div className="flex justify-end">
+              <Button variant="ghost" onClick={onCancel} disabled={!!busy}>
+                Cancel
+              </Button>
             </div>
-          )}
-          {mode === "password" ? (
-            <Field label="Account password">
-              {(id) => (
-                <Input
-                  id={id}
-                  type="password"
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                />
-              )}
-            </Field>
-          ) : (
-            <Field label="Authenticator code (6 digits)">
-              {(id) => (
-                <Input
-                  id={id}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  placeholder="123456"
-                  className="font-mono tracking-widest"
-                  value={totpCode}
-                  onChange={(e) => setTotpCode(e.target.value)}
-                  required
-                />
-              )}
-            </Field>
-          )}
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              className="text-xs text-accent hover:underline"
-              onClick={() => {
-                setMode((m) => (m === "password" ? "totp" : "password"));
-                setError(null);
-              }}
-            >
-              {mode === "password" ? "Use authenticator code" : "Use password"}
-            </button>
-            <div className="flex gap-2">
+          </div>
+        )}
+        {showForm && (
+          <form onSubmit={mode === "password" ? viaPassword : viaTotp} className="flex flex-col gap-3">
+            {webauthn && (
+              <div className="flex items-center gap-3 text-xs text-muted">
+                <span className="h-px flex-1 bg-border" /> or verify with <span className="h-px flex-1 bg-border" />
+              </div>
+            )}
+            {mode === "password" ? (
+              <Field label="Account password">
+                {(id) => (
+                  <Input
+                    id={id}
+                    type="password"
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    required
+                  />
+                )}
+              </Field>
+            ) : (
+              <Field label="Authenticator code (6 digits)">
+                {(id) => (
+                  <Input
+                    id={id}
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    placeholder="123456"
+                    className="font-mono tracking-widest"
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value)}
+                    autoFocus
+                    required
+                  />
+                )}
+              </Field>
+            )}
+            <div className="flex items-center justify-end gap-2">
               <Button variant="ghost" onClick={onCancel} disabled={!!busy}>
                 Cancel
               </Button>
@@ -208,8 +238,8 @@ function StepUpDialog({
                 <KeyRound className="h-4 w-4" /> Verify
               </Button>
             </div>
-          </div>
-        </form>
+          </form>
+        )}
       </div>
     </Dialog>
   );

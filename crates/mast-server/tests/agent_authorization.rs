@@ -69,6 +69,7 @@ fn user(name: &str, now: i64) -> User {
         email: None,
         password_hash: None,
         role: UserRole::Member,
+        require_strong_auth: false,
         disabled_at: None,
         created_at: now,
         updated_at: now,

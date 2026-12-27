@@ -123,6 +123,7 @@ impl Fixture {
             email: None,
             password_hash: None,
             role: UserRole::Member,
+            require_strong_auth: false,
             disabled_at: None,
             created_at: NOW,
             updated_at: NOW,

@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::auth::create_session;
+use crate::auth::create_session_with_method;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, OidcProviderConfig};
 use crate::vault_keys::audit_user;
@@ -421,7 +421,9 @@ async fn complete(
         }
         Err(_) => return Err("error"),
     };
-    let (_, cookie) = create_session(state, &user).await.map_err(|_| "error")?;
+    let (_, cookie) = create_session_with_method(state, &user, "oidc")
+        .await
+        .map_err(|_| "error")?;
     audit_user(
         &*state.store,
         &user.id,

@@ -20,7 +20,13 @@ function QrSvg({ value }: { value: string }) {
       return null;
     }
   }, [value]);
-  if (!matrix) return null;
+  if (!matrix) {
+    return (
+      <Alert tone="warning" className="w-full sm:w-44">
+        QR code could not be generated. Enter the manual secret key instead.
+      </Alert>
+    );
+  }
   const n = matrix.length;
   const pad = 4;
   const dim = n + pad * 2;
@@ -42,7 +48,7 @@ function QrSvg({ value }: { value: string }) {
   );
 }
 
-/** Manages RFC 6238 TOTP 2FA and single-use recovery codes for the signed-in User. */
+/** Manages RFC 6238 TOTP 2FA, single-use recovery codes, and strong-auth login policy. */
 export function TwoFactorDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   if (!open) return null;
   return <TwoFactorPanel onClose={onClose} />;
@@ -55,6 +61,8 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
   const [code, setCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [ackCodes, setAckCodes] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+  const [regenerateCode, setRegenerateCode] = useState("");
   const [disabling, setDisabling] = useState(false);
   const [disableCode, setDisableCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -64,14 +72,21 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
   const mfa = me.data?.mfa;
   const enabled = mfa?.totp_enabled ?? false;
   const remaining = mfa?.recovery_codes_remaining ?? 0;
+  const requireStrongAuth = mfa?.require_strong_auth ?? false;
+  const passkeyCount = me.data?.passkeys.length ?? 0;
+  const hasAnyStrongFactor = enabled || passkeyCount > 0;
 
   const close = () => {
+    if (busy) return;
     setSetup(null);
     setCode("");
     setRecoveryCodes(null);
     setAckCodes(false);
+    setRegenerating(false);
+    setRegenerateCode("");
     setDisabling(false);
     setDisableCode("");
+    setError(null);
     onClose();
   };
 
@@ -100,7 +115,16 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
       setRecoveryCodes(r.recovery_codes);
       setAckCodes(false);
       me.setData((d) =>
-        d ? { ...d, mfa: { totp_enabled: true, recovery_codes_remaining: r.recovery_codes.length } } : d,
+        d
+          ? {
+              ...d,
+              mfa: {
+                totp_enabled: true,
+                recovery_codes_remaining: r.recovery_codes.length,
+                require_strong_auth: d.mfa?.require_strong_auth ?? false,
+              },
+            }
+          : d,
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -109,16 +133,28 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
     }
   };
 
-  const regenerate = async () => {
+  const regenerate = async (e: FormEvent) => {
+    e.preventDefault();
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const r = await api.regenerateRecoveryCodes();
+      const r = await api.regenerateRecoveryCodes(regenerateCode.trim());
+      setRegenerating(false);
+      setRegenerateCode("");
       setRecoveryCodes(r.recovery_codes);
       setAckCodes(false);
       me.setData((d) =>
-        d ? { ...d, mfa: { totp_enabled: true, recovery_codes_remaining: r.recovery_codes.length } } : d,
+        d
+          ? {
+              ...d,
+              mfa: {
+                totp_enabled: true,
+                recovery_codes_remaining: r.recovery_codes.length,
+                require_strong_auth: d.mfa?.require_strong_auth ?? false,
+              },
+            }
+          : d,
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -137,7 +173,48 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
       setDisabling(false);
       setDisableCode("");
       setNotice("Two-factor authentication has been disabled.");
-      me.setData((d) => (d ? { ...d, mfa: { totp_enabled: false, recovery_codes_remaining: 0 } } : d));
+      me.setData((d) =>
+        d
+          ? {
+              ...d,
+              mfa: {
+                totp_enabled: false,
+                recovery_codes_remaining: 0,
+                require_strong_auth: d.mfa?.require_strong_auth ?? false,
+              },
+            }
+          : d,
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleStrongAuth = async (next: boolean) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.updateMfaPolicy(next);
+      me.setData((d) =>
+        d
+          ? {
+              ...d,
+              mfa: {
+                totp_enabled: d.mfa?.totp_enabled ?? false,
+                recovery_codes_remaining: d.mfa?.recovery_codes_remaining ?? 0,
+                require_strong_auth: res.require_strong_auth,
+              },
+            }
+          : d,
+      );
+      setNotice(
+        res.require_strong_auth
+          ? "Password-only login is now disabled for your account."
+          : "Password-only login policy has been turned off.",
+      );
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -190,15 +267,27 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
     <Dialog
       open
       onClose={close}
+      dismissible={!busy}
       title="Two-Factor Authentication (2FA)"
       description="Require a 6-digit authenticator app code after password sign-in."
     >
       <div className="flex flex-col gap-4">
-        {(error || me.error) && <Alert tone="danger">{error ?? me.error}</Alert>}
+        {error && <Alert tone="danger">{error}</Alert>}
         {notice && <Alert tone="success">{notice}</Alert>}
 
         {me.loading && !me.data ? (
           <p className="text-sm text-muted">Loading 2FA status…</p>
+        ) : me.error && !me.data ? (
+          <div className="flex flex-col gap-3">
+            <Alert tone="danger" title="Could not load 2FA status">
+              {me.error}
+            </Alert>
+            <div className="flex justify-end">
+              <Button variant="secondary" onClick={me.reload}>
+                Retry
+              </Button>
+            </div>
+          </div>
         ) : setup ? (
           <form onSubmit={confirmSetup} className="flex flex-col gap-4">
             <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
@@ -207,9 +296,8 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
                 <p className="text-fg">Scan this QR code with Bitwarden, 1Password, Apple Passwords, or any TOTP app.</p>
                 <p className="text-xs text-muted">Or enter the manual secret key:</p>
                 <div className="flex items-center gap-2 rounded-sm border border-border bg-bg px-2.5 py-1.5">
-                  <code aria-label="TOTP secret key" className="min-w-0 flex-1 break-all font-mono text-xs">
-                    {setup.secret_base32}
-                  </code>
+                  <span className="sr-only">TOTP secret key</span>
+                  <code className="min-w-0 flex-1 break-all font-mono text-xs">{setup.secret_base32}</code>
                   <CopyButton value={setup.secret_base32} label="Copy" />
                 </div>
               </div>
@@ -224,12 +312,21 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
                   className="font-mono tracking-widest"
                   value={code}
                   onChange={(e) => setCode(e.target.value)}
+                  autoFocus
                   required
                 />
               )}
             </Field>
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => setSetup(null)} disabled={busy}>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setSetup(null);
+                  setCode("");
+                  setError(null);
+                }}
+                disabled={busy}
+              >
                 Cancel
               </Button>
               <Button type="submit" variant="primary" loading={busy} disabled={!code.trim()}>
@@ -243,7 +340,9 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
               <ShieldCheck className="h-4 w-4 text-allow-ink" aria-hidden />
               <span className="font-medium text-fg">Authenticator app (TOTP)</span>
               <Badge tone="allow">Enabled</Badge>
-              <span className="ml-auto text-xs text-muted">{remaining} recovery {remaining === 1 ? "code" : "codes"} left</span>
+              <span className="ml-auto text-xs text-muted">
+                {remaining} recovery {remaining === 1 ? "code" : "codes"} left
+              </span>
             </div>
             {remaining <= 2 && (
               <Alert tone="warning" title="Running low on recovery codes">
@@ -251,19 +350,79 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
               </Alert>
             )}
             <div className="flex flex-wrap gap-2">
-              <Button variant="secondary" loading={busy && !disabling} onClick={regenerate}>
-                <RefreshCw className="h-4 w-4" /> Regenerate recovery codes
-              </Button>
+              {!regenerating && (
+                <Button
+                  variant="secondary"
+                  disabled={busy || disabling}
+                  onClick={() => {
+                    setDisabling(false);
+                    setDisableCode("");
+                    setRegenerating(true);
+                    setError(null);
+                  }}
+                >
+                  <RefreshCw className="h-4 w-4" /> Regenerate recovery codes
+                </Button>
+              )}
               {!disabling && (
-                <Button variant="ghost" className="text-deny-ink hover:bg-deny-fill hover:text-on-deny-fill" onClick={() => setDisabling(true)}>
+                <Button
+                  variant="ghost"
+                  className="text-deny-ink hover:bg-deny-fill hover:text-on-deny-fill"
+                  disabled={busy || regenerating}
+                  onClick={() => {
+                    setRegenerating(false);
+                    setRegenerateCode("");
+                    setDisabling(true);
+                    setError(null);
+                  }}
+                >
                   <ShieldOff className="h-4 w-4" /> Disable 2FA
                 </Button>
               )}
             </div>
+            {regenerating && (
+              <form onSubmit={regenerate} className="flex flex-col gap-3 border-t border-border pt-4">
+                <Alert tone="warning">
+                  Generating new recovery codes immediately invalidates all existing recovery codes. Enter a current
+                  6-digit authenticator code (or recovery code) to confirm.
+                </Alert>
+                <Field label="Authenticator or recovery code">
+                  {(id) => (
+                    <Input
+                      id={id}
+                      autoComplete="one-time-code"
+                      placeholder="123456 or XXXX-XXXX-XXXX"
+                      className="font-mono"
+                      value={regenerateCode}
+                      onChange={(e) => setRegenerateCode(e.target.value)}
+                      autoFocus
+                      required
+                    />
+                  )}
+                </Field>
+                <div className="flex justify-end gap-2">
+                  <Button
+                    variant="ghost"
+                    onClick={() => {
+                      setRegenerating(false);
+                      setRegenerateCode("");
+                      setError(null);
+                    }}
+                    disabled={busy}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" variant="primary" loading={busy} disabled={!regenerateCode.trim()}>
+                    Confirm regenerate codes
+                  </Button>
+                </div>
+              </form>
+            )}
             {disabling && (
               <form onSubmit={disable} className="flex flex-col gap-3 border-t border-border pt-4">
                 <Alert tone="warning">
-                  Enter a current 6-digit authenticator code (or a recovery code) to disable 2FA and revoke all recovery codes.
+                  Enter a current 6-digit authenticator code (or a recovery code) to disable 2FA and revoke all recovery
+                  codes.
                 </Alert>
                 <Field label="Authenticator or recovery code">
                   {(id) => (
@@ -274,12 +433,21 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
                       className="font-mono"
                       value={disableCode}
                       onChange={(e) => setDisableCode(e.target.value)}
+                      autoFocus
                       required
                     />
                   )}
                 </Field>
                 <div className="flex justify-end gap-2">
-                  <Button variant="ghost" onClick={() => { setDisabling(false); setDisableCode(""); }} disabled={busy}>
+                  <Button
+                    variant="ghost"
+                    onClick={() => {
+                      setDisabling(false);
+                      setDisableCode("");
+                      setError(null);
+                    }}
+                    disabled={busy}
+                  >
                     Cancel
                   </Button>
                   <Button type="submit" variant="danger" loading={busy} disabled={!disableCode.trim()}>
@@ -292,7 +460,8 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
         ) : (
           <>
             <Alert tone="info" title="2FA is not enabled">
-              Enable an authenticator app to require a 6-digit code on every password sign-in and CLI login. Passkeys continue to work directly.
+              Enable an authenticator app to require a 6-digit code on every password sign-in and CLI login. Passkeys
+              and configured OIDC SSO continue to work directly.
             </Alert>
             <div className="flex justify-end">
               <Button variant="primary" loading={busy} onClick={startSetup}>
@@ -300,6 +469,29 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
               </Button>
             </div>
           </>
+        )}
+
+        {me.data && !setup && (
+          <div className="border-t border-border pt-4">
+            <label className="flex items-start gap-2.5 text-sm">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={requireStrongAuth}
+                disabled={busy || (!requireStrongAuth && !hasAnyStrongFactor)}
+                onChange={(e) => toggleStrongAuth(e.target.checked)}
+              />
+              <span className="flex flex-col gap-0.5">
+                <span className="font-medium text-fg">Disable password-only login</span>
+                <span className="text-xs text-muted">
+                  Require a Passkey or 2FA code for sign-in and step-up.{" "}
+                  {!hasAnyStrongFactor && !requireStrongAuth
+                    ? "Register a Passkey or enable 2FA first."
+                    : "Configured OIDC SSO, if any, remains available."}
+                </span>
+              </span>
+            </label>
+          </div>
         )}
       </div>
     </Dialog>

@@ -2267,7 +2267,11 @@ async fn set_step_up(h: &Harness, at: i64) {
     let hash = mast_server::auth::hash_token(cookie.trim_start_matches("mast_session="));
     let session = h.state.store.get_session_by_hash(&hash, now_ms()).await;
     let id = session.unwrap().unwrap().id;
-    h.state.store.update_session_step_up(&id, at).await.unwrap();
+    h.state
+        .store
+        .update_session_step_up(&id, at, "password")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

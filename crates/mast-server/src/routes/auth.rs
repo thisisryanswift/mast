@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::ApiJson;
 use crate::auth::{
     AuthUser, authenticate, clear_cookie, create_session, create_session_for_password, hash_token,
-    require_step_up, session_token_from_headers, set_cookie_headers,
+    require_step_up, require_strong_local_step_up, session_token_from_headers, set_cookie_headers,
 };
 use crate::dto::{passkey_dto, user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
@@ -193,6 +193,22 @@ pub async fn login(
         }))
         .into_response());
     }
+    if user.require_strong_auth {
+        vault_keys::audit_user(
+            &*state.store,
+            &user.id,
+            "auth.denied",
+            AuditDecision::Deny,
+            "password-only login disabled by account policy",
+            None,
+            None,
+            json!({ "method": "password", "reason": "require_strong_auth" }),
+        )
+        .await?;
+        return Err(ApiError::forbidden(
+            "Password-only login is disabled for this account; sign in with a Passkey",
+        ));
+    }
     let Some((session, cookie)) =
         create_session_for_password(&state, &user, &verified_hash).await?
     else {
@@ -285,6 +301,7 @@ pub async fn me(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json
         "mfa": {
             "totp_enabled": totp_enabled,
             "recovery_codes_remaining": recovery_codes_remaining,
+            "require_strong_auth": auth.user.require_strong_auth,
         },
         "step_up_valid_until": auth.step_up_valid_until(state.step_up_window_ms),
     })))
@@ -300,6 +317,16 @@ pub async fn step_up_password(
     auth: AuthUser,
     ApiJson(body): ApiJson<StepUpPasswordBody>,
 ) -> ApiResult<Json<Value>> {
+    let totp_enabled = state
+        .store
+        .get_user_totp(&auth.user.id)
+        .await?
+        .is_some_and(|totp| totp.enabled);
+    if totp_enabled || auth.user.require_strong_auth {
+        return Err(ApiError::forbidden(
+            "Password-only step-up is disabled when 2FA or strong authentication is enabled; use your authenticator app or Passkey",
+        ));
+    }
     state
         .auth_limiter
         .check_and_record(&format!("stepup:{}", auth.user.id), now_ms())?;
@@ -334,7 +361,7 @@ pub async fn step_up_password(
     let now = now_ms();
     state
         .store
-        .update_session_step_up(&auth.session.id, now)
+        .update_session_step_up(&auth.session.id, now, "password")
         .await?;
     Ok(Json(
         json!({ "step_up_valid_until": now + state.step_up_window_ms }),
@@ -356,7 +383,16 @@ pub async fn change_password(
 ) -> ApiResult<Json<Value>> {
     let current = SecretString::new(body.current_password);
     let new = SecretString::new(body.new_password);
-    require_step_up(&auth, state.step_up_window_ms)?;
+    let totp_enabled = state
+        .store
+        .get_user_totp(&auth.user.id)
+        .await?
+        .is_some_and(|totp| totp.enabled);
+    if totp_enabled || auth.user.require_strong_auth {
+        require_strong_local_step_up(&auth, state.step_up_window_ms)?;
+    } else {
+        require_step_up(&auth, state.step_up_window_ms)?;
+    }
     if current.is_empty() {
         return Err(ApiError::validation("current_password is required"));
     }

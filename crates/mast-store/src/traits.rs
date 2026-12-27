@@ -62,9 +62,17 @@ pub trait UserRepo: Send + Sync {
     async fn delete_passkey(&self, user_id: &UserId, id: &PasskeyId) -> MastResult<bool>;
 
     async fn create_session(&self, session: &UserSession) -> MastResult<()>;
-    /// Inserts `session` only if the User is enabled and still holds `expected_password_hash`.
-    /// Returns `false` if a concurrent password change or disablement intervened.
+    /// Inserts `session` only if the User is enabled, still holds `expected_password_hash`,
+    /// does not require strong auth, and does not have TOTP enabled.
+    /// Returns `false` if a concurrent password change, disablement, or MFA enrollment intervened.
     async fn create_session_if_password_matches(
+        &self,
+        session: &UserSession,
+        expected_password_hash: &str,
+    ) -> MastResult<bool>;
+    /// Inserts `session` after a second factor has been verified, checking that the User is
+    /// still enabled and still holds `expected_password_hash`.
+    async fn create_session_after_mfa(
         &self,
         session: &UserSession,
         expected_password_hash: &str,
@@ -75,7 +83,21 @@ pub trait UserRepo: Send + Sync {
         token_hash: &[u8],
         now_ms: i64,
     ) -> MastResult<Option<UserSession>>;
-    async fn update_session_step_up(&self, id: &SessionId, step_up_at: i64) -> MastResult<()>;
+    async fn update_session_step_up(
+        &self,
+        id: &SessionId,
+        step_up_at: i64,
+        method: &str,
+    ) -> MastResult<()>;
+    /// Updates `users.require_strong_auth`. Enabling requires at least one Passkey or
+    /// enabled TOTP and revokes all sessions other than `keep_session` inside `BEGIN IMMEDIATE`.
+    async fn set_user_require_strong_auth(
+        &self,
+        user_id: &UserId,
+        require: bool,
+        keep_session: Option<&SessionId>,
+        now_ms: i64,
+    ) -> MastResult<()>;
     async fn delete_session_by_hash(&self, token_hash: &[u8]) -> MastResult<bool>;
     /// Deletes every session of `user_id` except `keep`; returns how many were removed.
     async fn delete_other_sessions_for_user(
@@ -153,6 +175,29 @@ pub trait VaultRepo: Send + Sync {
     ) -> MastResult<()>;
 }
 
+/// How an atomic Service update treats existing Credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialInvalidation {
+    None,
+    /// Delete access/refresh tokens and static secrets, keeping any static `oauth21_client`.
+    TokensOnly,
+    /// Delete every Credential on the Service (including any `oauth21_client`).
+    All,
+}
+
+/// Input for [`ServiceRepo::apply_service_patch`]: updates the Service row and applies
+/// credential invalidation, optional OAuth client replacement, pending OAuth flow cleanup,
+/// and approval/lease expiry inside one `BEGIN IMMEDIATE` transaction.
+#[derive(Clone, Debug)]
+pub struct ServicePatch {
+    pub service: Service,
+    pub invalidation: CredentialInvalidation,
+    pub clear_oauth_flows: bool,
+    pub expire_approvals_and_leases: bool,
+    pub clear_discovered_tools: bool,
+    pub replacement_credential: Option<Credential>,
+}
+
 #[async_trait]
 pub trait ServiceRepo: Send + Sync {
     async fn create_service(&self, service: &Service) -> MastResult<()>;
@@ -169,6 +214,9 @@ pub trait ServiceRepo: Send + Sync {
     /// Replaces the Service row. Changing `upstream_url` also expires the Service's pending
     /// Approval Requests and revokes its Leases, in the same transaction.
     async fn update_service(&self, service: &Service) -> MastResult<()>;
+    /// Atomically applies a Service patch together with credential invalidation/replacement,
+    /// pending OAuth flow cleanup, discovered-tool reset, and approval/lease revocation.
+    async fn apply_service_patch(&self, patch: ServicePatch) -> MastResult<()>;
     async fn update_service_discovered_tools(
         &self,
         id: &ServiceId,
@@ -216,6 +264,7 @@ pub trait OAuthFlowRepo: Send + Sync {
     ///
     /// An expired flow is still deleted but yields `Ok(None)`.
     async fn consume_oauth_flow(&self, state: &str) -> MastResult<Option<OAuthPendingFlow>>;
+    async fn delete_oauth_flows_for_service(&self, service_id: &ServiceId) -> MastResult<u64>;
     async fn purge_expired_oauth_flows(&self, now_ms: i64) -> MastResult<u64>;
 }
 
@@ -559,36 +608,69 @@ pub trait MfaRepo: Send + Sync {
     async fn get_user_totp(&self, user_id: &UserId) -> MastResult<Option<UserTotp>>;
     /// Returns all User IDs that currently have TOTP MFA enabled (`enabled = 1`).
     async fn list_mfa_enabled_user_ids(&self) -> MastResult<Vec<UserId>>;
-    /// Atomically flips a pending TOTP setup (`enabled = 0`) to enabled, records the
-    /// confirming TOTP `step`, and replaces all recovery codes inside `BEGIN IMMEDIATE`.
-    /// Returns `false` if no pending setup existed.
+    /// Atomically flips the exact pending TOTP setup (`enabled = 0 AND secret_enc = ? AND
+    /// created_at >= min_created_at`) to enabled, records the confirming `step`, replaces
+    /// recovery codes, revokes all other sessions, and marks `keep_session` stepped up via
+    /// `totp` inside `BEGIN IMMEDIATE`. Returns `false` if the pending setup was missing,
+    /// expired, or replaced concurrently.
+    #[allow(clippy::too_many_arguments)]
     async fn enable_user_totp_and_replace_recovery_codes(
         &self,
         user_id: &UserId,
+        expected_secret_enc: &[u8],
         step: i64,
         codes: &[UserMfaRecoveryCode],
+        keep_session: &SessionId,
+        min_created_at: i64,
         now_ms: i64,
     ) -> MastResult<bool>;
-    /// Atomically advances `last_used_step` to `step` only if TOTP is enabled and
-    /// `last_used_step` is NULL or strictly less than `step` (replay guard).
-    async fn claim_totp_step(&self, user_id: &UserId, step: i64) -> MastResult<bool>;
-    /// Atomically consumes one unused recovery code matching `code_hash` for `user_id`.
+    /// Atomically advances `last_used_step` to `step` and resets lockout counters only if
+    /// TOTP is enabled with `expected_secret_enc` and `last_used_step < step` (replay guard).
+    async fn claim_totp_step(
+        &self,
+        user_id: &UserId,
+        expected_secret_enc: &[u8],
+        step: i64,
+    ) -> MastResult<bool>;
+    /// Atomically consumes one unused recovery code matching `code_hash` for `user_id`
+    /// while `user_totp` still has `enabled = 1 AND secret_enc = expected_secret_enc`, and
+    /// resets lockout counters.
     async fn consume_recovery_code(
         &self,
         user_id: &UserId,
+        expected_secret_enc: &[u8],
         code_hash: &[u8],
         now_ms: i64,
     ) -> MastResult<bool>;
+    /// Increments `failed_attempts` on the matching enabled `user_totp` row and sets
+    /// exponential `locked_until` backoff once the failure threshold is reached.
+    /// Returns `Some((failed_attempts, locked_until))` if the row matched.
+    async fn record_mfa_failure(
+        &self,
+        user_id: &UserId,
+        expected_secret_enc: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<(i64, Option<i64>)>>;
     async fn count_unused_recovery_codes(&self, user_id: &UserId) -> MastResult<i64>;
-    /// Atomically replaces all recovery codes for a User with TOTP enabled.
-    /// Fails with `Conflict` if TOTP is not currently enabled.
+    /// Atomically replaces all recovery codes for a User whose enabled TOTP row still
+    /// matches `expected_secret_enc`. Returns `false` if TOTP was disabled or rotated.
     async fn replace_recovery_codes(
         &self,
         user_id: &UserId,
+        expected_secret_enc: &[u8],
         codes: &[UserMfaRecoveryCode],
-    ) -> MastResult<()>;
+    ) -> MastResult<bool>;
     /// Atomically deletes the User's TOTP row and all recovery codes.
-    async fn disable_user_mfa(&self, user_id: &UserId) -> MastResult<bool>;
+    /// When `expected_secret_enc` is `Some`, checks the row still matches (returns `false` on
+    /// concurrent swap). When `enforce_strong_auth_policy` is `true`, refuses to remove TOTP
+    /// if `require_strong_auth` is enabled and no Passkeys exist. When `false` (offline
+    /// break-glass recovery), also clears `require_strong_auth`.
+    async fn disable_user_mfa(
+        &self,
+        user_id: &UserId,
+        expected_secret_enc: Option<&[u8]>,
+        enforce_strong_auth_policy: bool,
+    ) -> MastResult<bool>;
 }
 
 /// Every repository, for callers that want a single `Arc<dyn Store>`.
