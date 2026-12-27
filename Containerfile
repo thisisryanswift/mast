@@ -14,7 +14,8 @@ RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 COPY web/apps/ui/package.json apps/ui/package.json
 COPY web/packages/sdk/package.json packages/sdk/package.json
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=mast-pnpm-store,target=/pnpm/store,sharing=locked \
+    pnpm install --frozen-lockfile --store-dir=/pnpm/store
 # Copy sources explicitly so a host checkout's node_modules/ and dist/ never leak in.
 COPY web/packages/sdk/src packages/sdk/src
 COPY web/packages/sdk/tsconfig.json web/packages/sdk/tsconfig.build.json packages/sdk/
@@ -32,7 +33,11 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY --from=web /src/web/apps/ui/dist web/apps/ui/dist
-RUN cargo build --release --locked -p mast \
+RUN --mount=type=cache,id=mast-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=mast-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=mast-cargo-target,target=/src/target,sharing=locked \
+    cargo clean --release --workspace \
+    && cargo build --release --locked -p mast \
     && install -m 0755 target/release/mast /usr/local/bin/mast
 
 # --- 3. Runtime ------------------------------------------------------------------
