@@ -601,3 +601,43 @@ type VaultMemberDto = {
   - For `http_upstream` Services, OAuth 2.1 flows omit the MCP-specific RFC 8707 `resource` parameter, preserve non-reserved query parameters on `authorize_url` (e.g. `?access_type=offline&prompt=consent`), and accept unsolicited RFC 9207 `iss` callback parameters when `oauth_client.issuer` is omitted (strict equality still applies whenever `issuer` is set or discovered via DCR).
   - `PATCH /api/v1/services/:id` accepts optional `proxy_config` (partial merge for `http_upstream` Services; private CIDRs / loopback still require Admin) and `oauth_client` (for `auth_mode = oauth21`, requiring an unlocked Vault).
   - `mast apply` and `mast service add` support `allowed_hosts` (`--allowed-host`) and static OAuth client fields (`oauth_client_id_env`, `oauth_client_secret_env`, `oauth_scopes`, `oauth_authorize_url`, `oauth_token_url`, `oauth_issuer`, `oauth_token_auth_method`).
+
+---
+
+## 14. v0.4 — 2FA / MFA (TOTP + Single-Use Recovery Codes)
+
+- **Enforced second factor on password login (`POST /api/v1/auth/login`):**
+  - When a User has TOTP 2FA enabled, `POST /api/v1/auth/login` verifies the password, issues **no** `mast_session` cookie, and returns `200 OK`:
+    ```json
+    {
+      "mfa_required": true,
+      "mfa_challenge_id": "<opaque-token>",
+      "methods": ["totp", "recovery_code"]
+    }
+    ```
+    (`"passkey"` is also listed in `methods` when the User has Passkeys registered.)
+  - Challenges expire after 5 minutes, are single-use on success, burn after 5 failed attempts, and fail closed if the User's password changes or the account is disabled before completion.
+- `POST /api/v1/auth/mfa/verify` (CSRF required)
+  Body: `{ "challenge_id": string, "code": string }` (accepts a 6-digit RFC 6238 TOTP code or a `XXXX-XXXX-XXXX` single-use recovery code)
+  Response `200 OK` + `Set-Cookie: mast_session=...`: `{ "user": UserDto, "step_up_valid_until": number, "recovery_codes_remaining": number }`
+  - `401 unauthorized`: invalid/replayed TOTP code, invalid/reused recovery code, expired/burned challenge, or password changed concurrently.
+  - `429 rate_limited`: too many attempts.
+- `POST /api/v1/auth/mfa/totp/setup` (session + CSRF + step-up required)
+  Response `200 OK`: `{ "secret_base32": string, "otpauth_uri": string, "issuer": "MAST", "account": string, "digits": 6, "period": 30 }`
+  - Generates a 160-bit TOTP secret encrypted at rest under the host key (`XChaCha20-Poly1305` + User-bound AAD + `suite_id`). Returns `409 conflict` if TOTP is already enabled.
+- `POST /api/v1/auth/mfa/totp/confirm` (session + CSRF + step-up required)
+  Body: `{ "code": string }`
+  Response `200 OK`: `{ "totp_enabled": true, "recovery_codes": string[] }` (10 single-use codes shown once, stored only as domain-separated SHA-512 hashes; confirming TOTP step is recorded for replay protection).
+- `POST /api/v1/auth/mfa/totp/disable` (session + CSRF + step-up required)
+  Body: `{ "code": string }` (requires a valid current TOTP or recovery code)
+  Response `200 OK`: `{ "totp_enabled": false }` (deletes TOTP secret and all recovery codes).
+- `POST /api/v1/auth/mfa/recovery-codes/regenerate` (session + CSRF + step-up required)
+  Response `200 OK`: `{ "recovery_codes": string[] }` (replaces all existing recovery codes atomically).
+- `POST /api/v1/auth/step-up/totp` (session + CSRF required)
+  Body: `{ "code": string }` (6-digit TOTP code only; replay-protected)
+  Response `200 OK`: `{ "step_up_valid_until": number }`
+- **DTO & CLI updates:**
+  - `GET /api/v1/auth/me` includes `"mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number }`.
+  - `GET /api/v1/users` (admin) includes `"mfa_enabled": boolean` on each User.
+  - `mast` CLI automatically handles `mfa_required: true` by reading `MAST_TOTP_CODE` (when set) or prompting on `/dev/tty` for a 6-digit TOTP or recovery code.
+  - Audit events: `mfa.enrolled`, `mfa.verified`, `mfa.recovery_code_used`, `mfa.recovery_codes_regenerated`, `mfa.failed`, `mfa.disabled`, and `auth.step_up` (`method: "totp"`). Secrets and codes are never logged.

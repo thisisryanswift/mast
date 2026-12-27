@@ -8,6 +8,7 @@ pub mod auth;
 pub mod bundles;
 pub mod grants;
 pub mod mcp;
+pub mod mfa;
 pub mod notifications;
 pub mod oauth_as;
 pub mod oidc;

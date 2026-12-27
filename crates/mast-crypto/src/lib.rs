@@ -7,6 +7,7 @@ pub mod keyring;
 pub mod recovery;
 pub mod tls;
 pub mod tokens;
+pub mod totp;
 pub mod user_pq;
 
 pub use audit::*;
@@ -16,4 +17,5 @@ pub use keyring::*;
 pub use recovery::*;
 pub use tls::*;
 pub use tokens::*;
+pub use totp::*;
 pub use user_pq::*;

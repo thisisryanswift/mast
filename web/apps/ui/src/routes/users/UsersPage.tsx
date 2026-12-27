@@ -74,6 +74,7 @@ function UsersAdmin() {
                   <span className="font-medium text-fg">{u.display_name}</span>
                   <code className="font-mono text-[13px] text-muted">@{u.username}</code>
                   {u.email && <span className="text-[13px] text-muted">{u.email}</span>}
+                  {u.mfa_enabled && <Badge tone="allow">2FA</Badge>}
                   <Badge tone={u.role === "admin" ? "accent" : "neutral"} className="ml-auto">
                     {u.role === "admin" && <ShieldCheck className="h-3 w-3" />} {u.role}
                   </Badge>

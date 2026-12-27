@@ -24,6 +24,7 @@ export type UserDto = {
   display_name: string;
   email: string | null;
   role: "admin" | "member";
+  mfa_enabled?: boolean;
   created_at: number;
 };
 
@@ -50,8 +51,38 @@ export type SetupRequest = {
 };
 export type SetupResponse = { user: UserDto; default_vault: VaultDto };
 export type LoginRequest = { username: string; password: string };
-export type LoginResponse = { user: UserDto; step_up_valid_until: number };
-export type MeResponse = { user: UserDto; passkeys: PasskeyDto[]; step_up_valid_until: number | null };
+export type LoginSuccessResponse = {
+  mfa_required?: false;
+  user: UserDto;
+  step_up_valid_until: number;
+  recovery_codes_remaining?: number;
+};
+export type MfaMethod = "totp" | "recovery_code" | "passkey";
+export type LoginMfaRequiredResponse = {
+  mfa_required: true;
+  mfa_challenge_id: string;
+  methods: MfaMethod[];
+};
+export type LoginResponse = LoginSuccessResponse | LoginMfaRequiredResponse;
+export type MfaVerifyRequest = { challenge_id: string; code: string };
+export type MfaStatusDto = { totp_enabled: boolean; recovery_codes_remaining: number };
+export type TotpSetupResponse = {
+  secret_base32: string;
+  otpauth_uri: string;
+  issuer: string;
+  account: string;
+  digits: number;
+  period: number;
+};
+export type TotpConfirmResponse = { totp_enabled: true; recovery_codes: string[] };
+export type TotpDisableResponse = { totp_enabled: false };
+export type RecoveryCodesResponse = { recovery_codes: string[] };
+export type MeResponse = {
+  user: UserDto;
+  passkeys: PasskeyDto[];
+  mfa?: MfaStatusDto;
+  step_up_valid_until: number | null;
+};
 export type ChangePasswordRequest = { current_password: string; new_password: string };
 export type ChangePasswordResponse = { changed: true };
 export type StepUpResponse = { step_up_valid_until: number };

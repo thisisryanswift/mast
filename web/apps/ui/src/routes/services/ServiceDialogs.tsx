@@ -10,7 +10,9 @@ import { errorMessage } from "@/lib/api";
 import type {
   AuditRedactionMode,
   McpTransport,
+  OAuthClientInput,
   PatchServiceRequest,
+  ProxyConfigInput,
   RotateCredentialRequest,
   ServiceDto,
 } from "@/lib/types";
@@ -26,6 +28,8 @@ export function rotationKind(s: ServiceDto): RotationKind {
   if (s.auth_mode === "static_bearer" || s.auth_mode === "static_header") return "static_secret";
   return null; // oauth21 → Reconnect; none → nothing to rotate
 }
+
+const splitList = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 
 export function EditServiceDialog({
   service,
@@ -43,6 +47,18 @@ export function EditServiceDialog({
     mcp_transport: "auto" as McpTransport,
     audit_redaction_mode: "truncated_scrubbed" as AuditRedactionMode,
     enabled: true,
+    // http_upstream proxy_config
+    allowed_hosts: "",
+    path_prefix: "",
+    // oauth21 optional static OAuth client override
+    edit_oauth: false,
+    client_id: "",
+    client_secret: "",
+    scopes: "",
+    token_auth_method: "post" as "post" | "basic",
+    authorize_url: "",
+    token_url: "",
+    issuer: "",
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -55,6 +71,16 @@ export function EditServiceDialog({
       mcp_transport: service.mcp_transport ?? "auto",
       audit_redaction_mode: service.audit_redaction_mode,
       enabled: service.enabled,
+      allowed_hosts: (service.allowed_hosts ?? []).join(", "),
+      path_prefix: service.path_prefix ?? "",
+      edit_oauth: service.auth_mode === "oauth21" && !service.has_credential,
+      client_id: "",
+      client_secret: "",
+      scopes: "",
+      token_auth_method: "post",
+      authorize_url: "",
+      token_url: "",
+      issuer: "",
     });
     setError(null);
   }, [service]);
@@ -62,6 +88,19 @@ export function EditServiceDialog({
   if (!service) return null;
   const urlChanged = (service.upstream_url ?? "") !== f.upstream_url.trim();
   const hasUrl = service.service_kind === "mcp_remote" || service.service_kind === "http_upstream";
+  const isHttp = service.service_kind === "http_upstream";
+  const isOAuth = service.auth_mode === "oauth21";
+
+  const initialHosts = (service.allowed_hosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const nextHosts = splitList(f.allowed_hosts).map((h) => h.toLowerCase());
+  const hostsChanged =
+    isHttp &&
+    (initialHosts.length !== nextHosts.length || initialHosts.some((h, idx) => h !== nextHosts[idx]));
+  const hostsWidened = hostsChanged && nextHosts.some((h) => !initialHosts.includes(h));
+  const pathPrefixChanged = isHttp && (service.path_prefix ?? "") !== f.path_prefix.trim();
+  const oauthReplacing = isOAuth && f.edit_oauth && f.client_id.trim().length > 0;
+  const invalidatesCredential =
+    service.has_credential && ((hasUrl && urlChanged) || hostsWidened || oauthReplacing);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -71,6 +110,28 @@ export function EditServiceDialog({
     if (service.service_kind === "mcp_remote" && f.mcp_transport !== service.mcp_transport) b.mcp_transport = f.mcp_transport;
     if (f.audit_redaction_mode !== service.audit_redaction_mode) b.audit_redaction_mode = f.audit_redaction_mode;
     if (f.enabled !== service.enabled) b.enabled = f.enabled;
+
+    if (isHttp && (hostsChanged || pathPrefixChanged)) {
+      const proxyCfg: ProxyConfigInput = {};
+      if (hostsChanged) proxyCfg.allowed_hosts = nextHosts;
+      if (pathPrefixChanged) proxyCfg.path_prefix = f.path_prefix.trim();
+      b.proxy_config = proxyCfg;
+    }
+
+    if (oauthReplacing) {
+      const scopes = splitList(f.scopes);
+      const client: OAuthClientInput = {
+        client_id: f.client_id.trim(),
+        ...(f.client_secret ? { client_secret: f.client_secret } : {}),
+        ...(scopes.length ? { scopes } : {}),
+        ...(f.authorize_url.trim() ? { authorize_url: f.authorize_url.trim() } : {}),
+        ...(f.token_url.trim() ? { token_url: f.token_url.trim() } : {}),
+        ...(f.issuer.trim() ? { issuer: f.issuer.trim() } : {}),
+        ...(f.token_auth_method === "basic" ? { token_auth_method: "basic" } : {}),
+      };
+      b.oauth_client = client;
+    }
+
     if (Object.keys(b).length === 0) return onClose();
     setBusy(true);
     setError(null);
@@ -85,7 +146,7 @@ export function EditServiceDialog({
   };
 
   return (
-    <Dialog open onClose={onClose} title={`Edit ${service.display_name}`} description={<code className="font-mono">{service.vault_slug}/{service.slug}</code>}>
+    <Dialog open onClose={onClose} size={isOAuth || isHttp ? "lg" : "md"} title={`Edit ${service.display_name}`} description={<code className="font-mono">{service.vault_slug}/{service.slug}</code>}>
       <form onSubmit={submit} className="flex flex-col gap-4">
         {error && <Alert tone="danger">{error}</Alert>}
         <Field label="Display name">
@@ -95,11 +156,6 @@ export function EditServiceDialog({
           <Field label="Upstream URL">
             {(id) => <Input id={id} type="url" required value={f.upstream_url} onChange={(e) => setF((s) => ({ ...s, upstream_url: e.target.value }))} />}
           </Field>
-        )}
-        {hasUrl && urlChanged && service.has_credential && (
-          <Alert tone="warning" title="Changing the upstream URL invalidates the stored Credential">
-            Credentials are bound to their origin. You’ll need to {service.auth_mode === "oauth21" ? "reconnect OAuth 2.1" : "rotate the Credential"} after saving.
-          </Alert>
         )}
         {service.service_kind === "mcp_remote" && (
           <Field label="Transport">
@@ -111,6 +167,80 @@ export function EditServiceDialog({
               </Select>
             )}
           </Field>
+        )}
+        {isHttp && (
+          <div className="grid gap-3 rounded-sm border border-border/80 bg-bg/50 p-3 sm:grid-cols-2">
+            <Field label="Allowed hosts (optional)" hint="Comma or space separated (supports *.domain.tld)">
+              {(id) => (
+                <Input
+                  id={id}
+                  className="font-mono"
+                  placeholder="api.example.com, *.example.com"
+                  value={f.allowed_hosts}
+                  onChange={(e) => setF((s) => ({ ...s, allowed_hosts: e.target.value }))}
+                />
+              )}
+            </Field>
+            <Field label="Path prefix (optional)" hint="e.g. /api/v1 — longest prefix wins on shared hosts">
+              {(id) => (
+                <Input
+                  id={id}
+                  className="font-mono"
+                  placeholder="/api/v1"
+                  value={f.path_prefix}
+                  onChange={(e) => setF((s) => ({ ...s, path_prefix: e.target.value }))}
+                />
+              )}
+            </Field>
+          </div>
+        )}
+        {isOAuth && (
+          <div className="flex flex-col gap-3 rounded-sm border border-border/80 bg-bg/50 p-3">
+            <label className="flex items-center gap-2 text-sm font-medium text-fg">
+              <input
+                type="checkbox"
+                checked={f.edit_oauth}
+                onChange={(e) => setF((s) => ({ ...s, edit_oauth: e.target.checked }))}
+              />
+              {service.has_credential ? "Replace static OAuth client credentials" : "Configure static OAuth client (optional)"}
+            </label>
+            {f.edit_oauth && (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Client ID">
+                  {(id) => <Input id={id} value={f.client_id} onChange={(e) => setF((s) => ({ ...s, client_id: e.target.value }))} />}
+                </Field>
+                <Field label="Client secret (optional)">
+                  {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => setF((s) => ({ ...s, client_secret: e.target.value }))} />}
+                </Field>
+                <Field label="Scopes" hint="Space or comma separated">
+                  {(id) => <Input id={id} value={f.scopes} onChange={(e) => setF((s) => ({ ...s, scopes: e.target.value }))} />}
+                </Field>
+                <Field label="Token auth method">
+                  {(id) => (
+                    <Select id={id} value={f.token_auth_method} onChange={(e) => setF((s) => ({ ...s, token_auth_method: e.target.value as "post" | "basic" }))}>
+                      <option value="post">POST body (default)</option>
+                      <option value="basic">HTTP Basic</option>
+                    </Select>
+                  )}
+                </Field>
+                <Field label="Authorize URL (optional)">
+                  {(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => setF((s) => ({ ...s, authorize_url: e.target.value }))} />}
+                </Field>
+                <Field label="Token URL (optional)">
+                  {(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => setF((s) => ({ ...s, token_url: e.target.value }))} />}
+                </Field>
+                <Field label="Expected issuer (optional)" className="sm:col-span-2">
+                  {(id) => <Input id={id} type="url" placeholder="https://accounts.example.com" value={f.issuer} onChange={(e) => setF((s) => ({ ...s, issuer: e.target.value }))} />}
+                </Field>
+              </div>
+            )}
+          </div>
+        )}
+        {invalidatesCredential && (
+          <Alert tone="warning" title="This change invalidates the stored Credential">
+            Changing the upstream URL, widening allowed hosts, or replacing the OAuth client revokes the current token. You’ll need to{" "}
+            {isOAuth ? "reconnect OAuth 2.1" : "rotate the Credential"} after saving.
+          </Alert>
         )}
         <Field label="Audit redaction">
           {(id) => (

@@ -114,6 +114,72 @@ describe("ServicesPage — management", () => {
     expect(api.patchService).toHaveBeenCalledWith("http1", { upstream_url: "https://api.other.test" });
   });
 
+  it("edits HTTP proxy allowed_hosts/path_prefix and OAuth client credentials from Edit Service", async () => {
+    const todoistSvc = service({
+      id: "td1",
+      slug: "todoist",
+      display_name: "Todoist",
+      service_kind: "http_upstream",
+      upstream_url: "https://api.todoist.com",
+      mcp_transport: null,
+      auth_mode: "oauth21",
+      has_credential: false,
+      allowed_hosts: ["api.todoist.com"],
+      path_prefix: "/api/v1",
+      discovered_tools: [],
+    });
+    const api = renderPage([todoistSvc], {
+      patchService: async () => ({ service: { ...todoistSvc, allowed_hosts: ["api.todoist.com", "*.todoist.com"] } }),
+    });
+    const card = await screen.findByRole("generic", { name: "Service Todoist" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist" });
+
+    // OAuth client fields open automatically when not yet connected
+    await userEvent.clear(within(dialog).getByLabelText(/allowed hosts/i));
+    await userEvent.type(within(dialog).getByLabelText(/allowed hosts/i), "api.todoist.com, *.todoist.com");
+    await userEvent.type(within(dialog).getByLabelText("Client ID"), "cid-123");
+    await userEvent.type(within(dialog).getByLabelText(/client secret/i), "sec-456");
+    await userEvent.type(within(dialog).getByLabelText("Scopes"), "data:read");
+    await userEvent.type(within(dialog).getByLabelText(/authorize url/i), "https://app.todoist.com/oauth/authorize");
+    await userEvent.type(within(dialog).getByLabelText(/token url/i), "https://api.todoist.com/oauth/access_token");
+    await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
+
+    expect(api.patchService).toHaveBeenCalledWith("td1", {
+      proxy_config: { allowed_hosts: ["api.todoist.com", "*.todoist.com"] },
+      oauth_client: {
+        client_id: "cid-123",
+        client_secret: "sec-456",
+        scopes: ["data:read"],
+        authorize_url: "https://app.todoist.com/oauth/authorize",
+        token_url: "https://api.todoist.com/oauth/access_token",
+      },
+    });
+  });
+
+  it("warns when replacing OAuth client or widening allowed_hosts on a connected Service", async () => {
+    const connectedOAuth = service({
+      id: "go1",
+      slug: "google",
+      display_name: "Google",
+      service_kind: "http_upstream",
+      upstream_url: "https://www.googleapis.com",
+      mcp_transport: null,
+      auth_mode: "oauth21",
+      has_credential: true,
+      allowed_hosts: ["www.googleapis.com"],
+      discovered_tools: [],
+    });
+    renderPage([connectedOAuth]);
+    const card = await screen.findByRole("generic", { name: "Service Google" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Google" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Google" });
+
+    expect(within(dialog).queryByText(/invalidates the stored credential/i)).not.toBeInTheDocument();
+    await userEvent.type(within(dialog).getByLabelText(/allowed hosts/i), ", gmail.googleapis.com");
+    expect(within(dialog).getByText(/invalidates the stored credential/i)).toBeInTheDocument();
+  });
+
   it("deletes a Service after typing its slug", async () => {
     const api = renderPage([proxySvc], { deleteService: async () => undefined });
     const card = await screen.findByRole("generic", { name: "Service OpenAI" });

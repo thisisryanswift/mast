@@ -395,3 +395,15 @@ pub(crate) fn oidc_identity(row: &SqliteRow) -> MastResult<OidcIdentity> {
         created_at: get(row, "created_at")?,
     })
 }
+
+pub(crate) fn user_totp(row: &SqliteRow) -> MastResult<UserTotp> {
+    Ok(UserTotp {
+        user_id: id(row, "user_id")?,
+        suite_id: parse_enum(row, "suite_id", CryptoSuiteId::parse)?,
+        secret_enc: get(row, "secret_enc")?,
+        enabled: flag(row, "enabled")?,
+        last_used_step: get(row, "last_used_step")?,
+        created_at: get(row, "created_at")?,
+        enabled_at: get(row, "enabled_at")?,
+    })
+}

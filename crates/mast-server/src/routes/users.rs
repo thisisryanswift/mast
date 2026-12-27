@@ -9,7 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::StatusCode;
 use mast_core::*;
 use mast_crypto::{Key256, hash_password, wrap_vault_key_with_host_key};
-use mast_store::{AgentRepo, InviteRepo, UserRepo};
+use mast_store::{AgentRepo, InviteRepo, MfaRepo, UserRepo};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::Deserialize;
@@ -55,9 +55,23 @@ fn invite_token_hash(token: &str) -> Vec<u8> {
 pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     require_admin(&auth)?;
     let users = state.store.list_users().await?;
-    Ok(Json(
-        json!({ "users": users.iter().map(user_dto).collect::<Vec<_>>() }),
-    ))
+    let mfa_enabled: std::collections::HashSet<UserId> = state
+        .store
+        .list_mfa_enabled_user_ids()
+        .await?
+        .into_iter()
+        .collect();
+    let payload: Vec<Value> = users
+        .iter()
+        .map(|u| {
+            let mut dto = user_dto(u);
+            if let Some(obj) = dto.as_object_mut() {
+                obj.insert("mfa_enabled".into(), json!(mfa_enabled.contains(&u.id)));
+            }
+            dto
+        })
+        .collect();
+    Ok(Json(json!({ "users": payload })))
 }
 
 /// `GET /api/v1/users/directory` (any User): minimal identities for opt-in Grants.

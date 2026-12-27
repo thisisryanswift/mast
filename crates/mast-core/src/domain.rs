@@ -715,6 +715,55 @@ impl AuditDecision {
     }
 }
 
+/// Encrypted RFC 6238 TOTP configuration for a [`User`].
+#[derive(Clone)]
+pub struct UserTotp {
+    pub user_id: UserId,
+    pub suite_id: CryptoSuiteId,
+    pub secret_enc: Vec<u8>,
+    pub enabled: bool,
+    /// Monotonic 30-second TOTP counter last accepted for this User (replay guard).
+    pub last_used_step: Option<i64>,
+    pub created_at: i64,
+    pub enabled_at: Option<i64>,
+}
+
+impl std::fmt::Debug for UserTotp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserTotp")
+            .field("user_id", &self.user_id)
+            .field("suite_id", &self.suite_id)
+            .field("secret_enc", &"[REDACTED]")
+            .field("enabled", &self.enabled)
+            .field("last_used_step", &self.last_used_step)
+            .field("created_at", &self.created_at)
+            .field("enabled_at", &self.enabled_at)
+            .finish()
+    }
+}
+
+/// A hashed single-use MFA recovery code belonging to a [`User`].
+#[derive(Clone)]
+pub struct UserMfaRecoveryCode {
+    pub id: MfaRecoveryCodeId,
+    pub user_id: UserId,
+    pub code_hash: Vec<u8>,
+    pub used_at: Option<i64>,
+    pub created_at: i64,
+}
+
+impl std::fmt::Debug for UserMfaRecoveryCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserMfaRecoveryCode")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("code_hash", &"[REDACTED]")
+            .field("used_at", &self.used_at)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub seq: i64,

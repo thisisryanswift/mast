@@ -79,3 +79,4 @@ define_id!(BundleId);
 define_id!(BundleServiceId);
 define_id!(InboundOAuthClientId);
 define_id!(OidcIdentityId);
+define_id!(MfaRecoveryCodeId);

@@ -29,6 +29,46 @@ struct Session {
     stepped_up: bool,
 }
 
+fn extract_session_cookie(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("mast_session="))
+        .and_then(|v| v.split(';').next())
+        .map(str::to_owned)
+}
+
+fn read_mfa_code() -> Result<SecretString, String> {
+    if let Ok(value) = std::env::var("MAST_TOTP_CODE") {
+        let trimmed = value.trim().to_owned();
+        if !trimmed.is_empty() {
+            return Ok(SecretString::new(trimmed));
+        }
+    }
+    use std::io::{BufRead, Write};
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| {
+            "2FA is required; set MAST_TOTP_CODE or run interactively on a terminal".to_owned()
+        })?;
+    write!(tty, "MAST 2FA code (6-digit TOTP or recovery code): ")
+        .and_then(|_| tty.flush())
+        .map_err(|e| format!("failed to prompt for 2FA code: {e}"))?;
+    let mut line = String::new();
+    std::io::BufReader::new(tty)
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read 2FA code: {e}"))?;
+    let trimmed = line.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("2FA code cannot be empty".into());
+    }
+    Ok(SecretString::new(trimmed))
+}
+
 impl Session {
     async fn login(cfg: &RemoteConfig) -> Result<Self, String> {
         mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
@@ -52,15 +92,41 @@ impl Session {
         if !response.status().is_success() {
             return Err(format!("login failed: HTTP {}", response.status().as_u16()));
         }
-        let cookie = response
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .find(|v| v.starts_with("mast_session="))
-            .and_then(|v| v.split(';').next())
-            .ok_or("login response did not set a session cookie")?
-            .to_owned();
+        let cookie = extract_session_cookie(&response);
+        let cookie = if let Some(cookie) = cookie {
+            cookie
+        } else {
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            let Some(challenge_id) = body
+                .get("mfa_required")
+                .and_then(Value::as_bool)
+                .filter(|v| *v)
+                .and_then(|_| body.get("mfa_challenge_id").and_then(Value::as_str))
+            else {
+                return Err("login response did not set a session cookie".into());
+            };
+            let code = read_mfa_code()?;
+            let mfa_resp = client
+                .post(format!("{base}/api/v1/auth/mfa/verify"))
+                .header("X-MAST-CSRF", "1")
+                .json(&json!({
+                    "challenge_id": challenge_id,
+                    "code": code.expose_secret(),
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("could not reach {base}: {}", e.without_url()))?;
+            if !mfa_resp.status().is_success() {
+                let status = mfa_resp.status().as_u16();
+                let parsed: Value = mfa_resp.json().await.unwrap_or(Value::Null);
+                let msg = parsed["error"]["message"].as_str().unwrap_or("");
+                return Err(format!("2FA verification failed: HTTP {status} {msg}")
+                    .trim()
+                    .to_owned());
+            }
+            extract_session_cookie(&mfa_resp)
+                .ok_or("2FA verify response did not set a session cookie")?
+        };
         Ok(Self {
             client,
             base,

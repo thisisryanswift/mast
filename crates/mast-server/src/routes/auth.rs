@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
 use mast_crypto::verify_password;
-use mast_store::{AuditRepo, PasswordChange, UserPqKeyRepo, UserRepo};
+use mast_store::{AuditRepo, MfaRepo, PasswordChange, UserPqKeyRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -156,12 +156,6 @@ pub async fn login(
         return Err(ApiError::unauthorized("Invalid username or password"));
     };
     let user = user.expect("checked above");
-    let Some((session, cookie)) =
-        create_session_for_password(&state, &user, &verified_hash).await?
-    else {
-        audit_login_failure(&state, &username).await?;
-        return Err(ApiError::unauthorized("Invalid username or password"));
-    };
     // Lazy backfill for Users created before per-User PQ keypairs existed.
     if ensure_user_pq_key_blocking(&state, &user.id, &password).await? {
         vault_keys::audit_user(
@@ -176,6 +170,35 @@ pub async fn login(
         )
         .await?;
     }
+    let totp_enabled = state
+        .store
+        .get_user_totp(&user.id)
+        .await?
+        .is_some_and(|totp| totp.enabled);
+    if totp_enabled {
+        let challenge_id = state.insert_mfa_challenge(user.id.clone(), verified_hash);
+        let mut methods = vec!["totp", "recovery_code"];
+        if !state
+            .store
+            .list_passkeys_for_user(&user.id)
+            .await?
+            .is_empty()
+        {
+            methods.push("passkey");
+        }
+        return Ok(Json(json!({
+            "mfa_required": true,
+            "mfa_challenge_id": challenge_id,
+            "methods": methods,
+        }))
+        .into_response());
+    }
+    let Some((session, cookie)) =
+        create_session_for_password(&state, &user, &verified_hash).await?
+    else {
+        audit_login_failure(&state, &username).await?;
+        return Err(ApiError::unauthorized("Invalid username or password"));
+    };
     vault_keys::audit_user(
         &*state.store,
         &user.id,
@@ -243,9 +266,26 @@ pub async fn logout(
 
 pub async fn me(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     let passkeys = state.store.list_passkeys_for_user(&auth.user.id).await?;
+    let totp_enabled = state
+        .store
+        .get_user_totp(&auth.user.id)
+        .await?
+        .is_some_and(|totp| totp.enabled);
+    let recovery_codes_remaining = if totp_enabled {
+        state
+            .store
+            .count_unused_recovery_codes(&auth.user.id)
+            .await?
+    } else {
+        0
+    };
     Ok(Json(json!({
         "user": user_dto(&auth.user),
         "passkeys": passkeys.iter().map(passkey_dto).collect::<Vec<_>>(),
+        "mfa": {
+            "totp_enabled": totp_enabled,
+            "recovery_codes_remaining": recovery_codes_remaining,
+        },
         "step_up_valid_until": auth.step_up_valid_until(state.step_up_window_ms),
     })))
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
-import { Fingerprint, KeyRound, LogIn, UserPlus } from "lucide-react";
+import { ArrowLeft, Fingerprint, KeyRound, LogIn, ShieldCheck, UserPlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input, Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
@@ -10,6 +10,7 @@ import { errorMessage } from "@/lib/api";
 import { useResource } from "@/lib/hooks";
 import { consentReturnPath, leaveSpa, pendingConsent, rememberConsent } from "@/lib/navigation";
 import { getPasskeyAssertion, isWebAuthnAvailable } from "@/lib/webauthn";
+import type { MfaMethod } from "@/lib/types";
 import { AuthLayout } from "./AuthLayout";
 
 function LeaveSpa({ to }: { to: string }) {
@@ -37,8 +38,10 @@ export function LoginPage() {
         : null;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [mfaChallenge, setMfaChallenge] = useState<{ id: string; methods: MfaMethod[] } | null>(null);
+  const [mfaCode, setMfaCode] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"password" | "passkey" | null>(null);
+  const [busy, setBusy] = useState<"password" | "passkey" | "mfa" | null>(null);
   // Best-effort: OIDC SSO is optional, so any failure simply hides the buttons.
   const oidc = useResource(() => api.oidcProviders().then((r) => r.providers).catch(() => []), []);
 
@@ -47,6 +50,8 @@ export function LoginPage() {
 
   const done = async () => {
     setPassword("");
+    setMfaChallenge(null);
+    setMfaCode("");
     await auth.refresh();
     if (!consent) nav(from, { replace: true });
   };
@@ -56,7 +61,28 @@ export function LoginPage() {
     setBusy("password");
     setError(null);
     try {
-      await api.login({ username: username.trim(), password });
+      const res = await api.login({ username: username.trim(), password });
+      if (res.mfa_required) {
+        setPassword("");
+        setMfaChallenge({ id: res.mfa_challenge_id, methods: res.methods });
+        setMfaCode("");
+        return;
+      }
+      await done();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const submitMfa = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!mfaChallenge) return;
+    setBusy("mfa");
+    setError(null);
+    try {
+      await api.verifyMfaLogin({ challenge_id: mfaChallenge.id, code: mfaCode.trim() });
       await done();
     } catch (err) {
       setError(errorMessage(err));
@@ -80,6 +106,52 @@ export function LoginPage() {
       setBusy(null);
     }
   };
+
+  if (mfaChallenge) {
+    return (
+      <AuthLayout title="Two-Factor Verification" subtitle={`Enter a code for @${username.trim()}.`}>
+        <form onSubmit={submitMfa} className="flex flex-col gap-4">
+          {error && <Alert tone="danger">{error}</Alert>}
+          <Field
+            label="Authenticator or recovery code"
+            hint="Enter the 6-digit code from your authenticator app, or a single-use recovery code."
+          >
+            {(id) => (
+              <Input
+                id={id}
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value)}
+                autoComplete="one-time-code"
+                placeholder="123456 or XXXX-XXXX-XXXX"
+                className="font-mono"
+                autoFocus
+                required
+              />
+            )}
+          </Field>
+          <Button type="submit" variant="primary" size="lg" loading={busy === "mfa"} disabled={!!busy || !mfaCode.trim()}>
+            <ShieldCheck className="h-4 w-4" /> Verify &amp; Sign in
+          </Button>
+          {mfaChallenge.methods.includes("passkey") && isWebAuthnAvailable() && (
+            <Button size="lg" onClick={passkey} loading={busy === "passkey"} disabled={!!busy}>
+              <Fingerprint className="h-4 w-4" /> Use Passkey instead
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            disabled={!!busy}
+            onClick={() => {
+              setMfaChallenge(null);
+              setMfaCode("");
+              setError(null);
+            }}
+          >
+            <ArrowLeft className="h-4 w-4" /> Back to sign in
+          </Button>
+        </form>
+      </AuthLayout>
+    );
+  }
 
   return (
     <AuthLayout title="Sign in" subtitle="Unlock the MAST management console.">

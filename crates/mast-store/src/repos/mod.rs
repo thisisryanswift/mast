@@ -3,6 +3,7 @@ mod agents;
 mod approvals;
 mod audit;
 mod grants;
+mod mfa;
 mod notifications;
 mod services;
 mod shared_vaults;

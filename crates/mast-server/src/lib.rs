@@ -17,8 +17,8 @@ use axum::routing::{any, delete, get, patch, post, put};
 pub use state::{AppState, ServerConfig};
 
 use routes::{
-    agents, approvals, audit, auth as auth_routes, bundles, grants, mcp, notifications, oauth_as,
-    oidc, passkeys, proxy, services, ssh, users, vaults,
+    agents, approvals, audit, auth as auth_routes, bundles, grants, mcp, mfa, notifications,
+    oauth_as, oidc, passkeys, proxy, services, ssh, users, vaults,
 };
 
 /// Builds the complete Axum router for an [`AppState`].
@@ -28,6 +28,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/status", get(auth_routes::status))
         .route("/auth/setup", post(auth_routes::setup))
         .route("/auth/login", post(auth_routes::login))
+        .route("/auth/mfa/verify", post(mfa::verify_login))
+        .route("/auth/mfa/totp/setup", post(mfa::totp_setup))
+        .route("/auth/mfa/totp/confirm", post(mfa::totp_confirm))
+        .route("/auth/mfa/totp/disable", post(mfa::totp_disable))
+        .route(
+            "/auth/mfa/recovery-codes/regenerate",
+            post(mfa::regenerate_recovery_codes),
+        )
         .route("/auth/logout", post(auth_routes::logout))
         .route("/auth/me", get(auth_routes::me))
         .route("/auth/change-password", post(auth_routes::change_password))
@@ -35,6 +43,7 @@ pub fn build_router(state: AppState) -> Router {
             "/auth/step-up/password",
             post(auth_routes::step_up_password),
         )
+        .route("/auth/step-up/totp", post(mfa::step_up_totp))
         .route("/auth/step-up/passkey/start", post(passkeys::step_up_start))
         .route(
             "/auth/step-up/passkey/finish",

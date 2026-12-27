@@ -195,6 +195,17 @@ pub struct PendingWebAuthnChallenge {
     pub expires_at: Instant,
 }
 
+/// A short-lived MFA challenge issued after a valid password login for a User with 2FA enabled.
+/// Single-use on success, burned after `MAX_MFA_CHALLENGE_ATTEMPTS` failed attempts.
+pub const MAX_MFA_CHALLENGE_ATTEMPTS: u8 = 5;
+
+pub struct PendingMfaChallenge {
+    pub user_id: UserId,
+    pub expected_password_hash: String,
+    pub attempts: u8,
+    pub expires_at: Instant,
+}
+
 /// Bridges the gateway's `ask` hook to the Slice 2 JIT coordinator.
 pub struct JitCoordinatorHook {
     jit: Arc<JitCoordinator<SqliteStore>>,
@@ -328,6 +339,7 @@ pub struct AppInner {
     pub dispatcher: Arc<dyn NotificationDispatcher>,
     pub webauthn: Arc<Webauthn>,
     pub challenges: RwLock<HashMap<String, PendingWebAuthnChallenge>>,
+    pub mfa_challenges: RwLock<HashMap<String, PendingMfaChallenge>>,
     pub auth_limiter: AuthRateLimiter,
     /// Limits concurrent Argon2id derivations.
     pub kdf_semaphore: Arc<tokio::sync::Semaphore>,
@@ -422,6 +434,7 @@ impl AppState {
             dispatcher,
             webauthn: Arc::new(webauthn),
             challenges: RwLock::default(),
+            mfa_challenges: RwLock::default(),
             auth_limiter: AuthRateLimiter::new(60_000, 20),
             kdf_semaphore,
             vault_key_lock,
@@ -486,6 +499,8 @@ impl AppState {
         }
         let instant = Instant::now();
         self.challenges_write()
+            .retain(|_, challenge| challenge.expires_at > instant);
+        self.mfa_challenges_write()
             .retain(|_, challenge| challenge.expires_at > instant);
         self.oidc_states_write()
             .retain(|_, pending| pending.expires_at > instant);
@@ -563,6 +578,68 @@ impl AppState {
         &self,
     ) -> std::sync::RwLockWriteGuard<'_, HashMap<String, PendingWebAuthnChallenge>> {
         self.challenges.write().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            guard
+        })
+    }
+
+    pub fn insert_mfa_challenge(&self, user_id: UserId, expected_password_hash: String) -> String {
+        let (id, _) = mast_crypto::generate_session_token();
+        let id = id.expose_secret().to_owned();
+        let now = Instant::now();
+        let mut challenges = self.mfa_challenges_write();
+        challenges.retain(|_, c| c.expires_at > now);
+        challenges.insert(
+            id.clone(),
+            PendingMfaChallenge {
+                user_id,
+                expected_password_hash,
+                attempts: 0,
+                expires_at: now + CHALLENGE_TTL,
+            },
+        );
+        id
+    }
+
+    pub fn peek_mfa_challenge(&self, id: &str) -> Option<(UserId, String)> {
+        let now = Instant::now();
+        let mut challenges = self.mfa_challenges_write();
+        let valid = challenges
+            .get(id)
+            .is_some_and(|c| c.expires_at > now && c.attempts < MAX_MFA_CHALLENGE_ATTEMPTS);
+        if !valid {
+            challenges.remove(id);
+            return None;
+        }
+        challenges
+            .get(id)
+            .map(|c| (c.user_id.clone(), c.expected_password_hash.clone()))
+    }
+
+    pub fn record_mfa_challenge_failure(&self, id: &str) {
+        let now = Instant::now();
+        let mut challenges = self.mfa_challenges_write();
+        if let Some(challenge) = challenges.get_mut(id) {
+            challenge.attempts = challenge.attempts.saturating_add(1);
+            if challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS || challenge.expires_at <= now {
+                challenges.remove(id);
+            }
+        }
+    }
+
+    pub fn consume_mfa_challenge(&self, id: &str) -> Option<(UserId, String)> {
+        let now = Instant::now();
+        self.mfa_challenges_write()
+            .remove(id)
+            .filter(|c| c.expires_at > now && c.attempts < MAX_MFA_CHALLENGE_ATTEMPTS)
+            .map(|c| (c.user_id, c.expected_password_hash))
+    }
+
+    fn mfa_challenges_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<String, PendingMfaChallenge>> {
+        self.mfa_challenges.write().unwrap_or_else(|poisoned| {
             let mut guard = poisoned.into_inner();
             guard.clear();
             guard

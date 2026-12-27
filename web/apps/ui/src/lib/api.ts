@@ -84,9 +84,13 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   let stepUpHandler: StepUpHandler | undefined = opts.onStepUpRequired;
   let unauthorizedHandler: UnauthorizedHandler | undefined = opts.onUnauthorized;
 
-  /** Login/step-up/registration errors are expected 401s; change-password 401 means expired session. */
+  /** Login/step-up/registration errors are expected 401s; authenticated account mutations 401 means expired session. */
   const fail = (path: string, err: ApiError): never => {
-    const isAuthAttempt = path.startsWith("/auth/") && path !== "/auth/change-password";
+    const isAccountMutation =
+      path === "/auth/change-password" ||
+      path.startsWith("/auth/mfa/totp/") ||
+      path.startsWith("/auth/mfa/recovery-codes/");
+    const isAuthAttempt = path.startsWith("/auth/") && !isAccountMutation;
     if (err.status === 401 && !isAuthAttempt && unauthorizedHandler) unauthorizedHandler(err);
     throw err;
   };
@@ -140,9 +144,15 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     authStatus: () => get<T.AuthStatusDto>("/auth/status"),
     setup: (b: T.SetupRequest) => post<T.SetupResponse>("/auth/setup", b),
     login: (b: T.LoginRequest) => post<T.LoginResponse>("/auth/login", b),
+    verifyMfaLogin: (b: T.MfaVerifyRequest) => post<T.LoginSuccessResponse>("/auth/mfa/verify", b),
+    totpSetup: () => post<T.TotpSetupResponse>("/auth/mfa/totp/setup"),
+    totpConfirm: (code: string) => post<T.TotpConfirmResponse>("/auth/mfa/totp/confirm", { code }),
+    totpDisable: (code: string) => post<T.TotpDisableResponse>("/auth/mfa/totp/disable", { code }),
+    regenerateRecoveryCodes: () => post<T.RecoveryCodesResponse>("/auth/mfa/recovery-codes/regenerate"),
     logout: () => post<void>("/auth/logout"),
     me: () => get<T.MeResponse>("/auth/me"),
     stepUpPassword: (password: string) => post<T.StepUpResponse>("/auth/step-up/password", { password }),
+    stepUpTotp: (code: string) => post<T.StepUpResponse>("/auth/step-up/totp", { code }),
     changePassword: (b: T.ChangePasswordRequest) => post<T.ChangePasswordResponse>("/auth/change-password", b),
     passkeyRegisterStart: (label: string, authenticator_type?: T.PasskeyAuthenticatorType) =>
       post<T.PasskeyRegisterStart>(

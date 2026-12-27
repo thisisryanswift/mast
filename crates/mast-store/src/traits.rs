@@ -551,9 +551,50 @@ pub trait UserPqKeyRepo: Send + Sync {
     async fn get_user_pq_key(&self, user_id: &UserId) -> MastResult<Option<UserPqKey>>;
 }
 
+#[async_trait]
+pub trait MfaRepo: Send + Sync {
+    /// Stores a pending (`enabled = 0`) TOTP secret for `user_id`, replacing any prior
+    /// unconfirmed pending setup. Fails with `Conflict` if TOTP is already enabled.
+    async fn upsert_pending_totp(&self, totp: &UserTotp) -> MastResult<()>;
+    async fn get_user_totp(&self, user_id: &UserId) -> MastResult<Option<UserTotp>>;
+    /// Returns all User IDs that currently have TOTP MFA enabled (`enabled = 1`).
+    async fn list_mfa_enabled_user_ids(&self) -> MastResult<Vec<UserId>>;
+    /// Atomically flips a pending TOTP setup (`enabled = 0`) to enabled, records the
+    /// confirming TOTP `step`, and replaces all recovery codes inside `BEGIN IMMEDIATE`.
+    /// Returns `false` if no pending setup existed.
+    async fn enable_user_totp_and_replace_recovery_codes(
+        &self,
+        user_id: &UserId,
+        step: i64,
+        codes: &[UserMfaRecoveryCode],
+        now_ms: i64,
+    ) -> MastResult<bool>;
+    /// Atomically advances `last_used_step` to `step` only if TOTP is enabled and
+    /// `last_used_step` is NULL or strictly less than `step` (replay guard).
+    async fn claim_totp_step(&self, user_id: &UserId, step: i64) -> MastResult<bool>;
+    /// Atomically consumes one unused recovery code matching `code_hash` for `user_id`.
+    async fn consume_recovery_code(
+        &self,
+        user_id: &UserId,
+        code_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<bool>;
+    async fn count_unused_recovery_codes(&self, user_id: &UserId) -> MastResult<i64>;
+    /// Atomically replaces all recovery codes for a User with TOTP enabled.
+    /// Fails with `Conflict` if TOTP is not currently enabled.
+    async fn replace_recovery_codes(
+        &self,
+        user_id: &UserId,
+        codes: &[UserMfaRecoveryCode],
+    ) -> MastResult<()>;
+    /// Atomically deletes the User's TOTP row and all recovery codes.
+    async fn disable_user_mfa(&self, user_id: &UserId) -> MastResult<bool>;
+}
+
 /// Every repository, for callers that want a single `Arc<dyn Store>`.
 pub trait Store:
     UserRepo
+    + MfaRepo
     + VaultRepo
     + VaultMemberRepo
     + UserPqKeyRepo
@@ -575,6 +616,7 @@ pub trait Store:
 
 impl<T> Store for T where
     T: UserRepo
+        + MfaRepo
         + VaultRepo
         + VaultMemberRepo
         + UserPqKeyRepo

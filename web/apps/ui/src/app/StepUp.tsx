@@ -68,14 +68,18 @@ function StepUpDialog({
   onVerified: (validUntil: number) => void;
 }) {
   const api = useApi();
+  const [mode, setMode] = useState<"password" | "totp">("password");
   const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState<"passkey" | "password" | null>(null);
+  const [totpCode, setTotpCode] = useState("");
+  const [busy, setBusy] = useState<"passkey" | "password" | "totp" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const webauthn = isWebAuthnAvailable();
 
   useEffect(() => {
     if (!open) {
+      setMode("password");
       setPassword("");
+      setTotpCode("");
       setError(null);
       setBusy(null);
     }
@@ -111,6 +115,21 @@ function StepUpDialog({
     }
   };
 
+  const viaTotp = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy("totp");
+    setError(null);
+    try {
+      const r = await api.stepUpTotp(totpCode.trim());
+      setTotpCode("");
+      onVerified(r.step_up_valid_until);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <Dialog
       open={open}
@@ -130,31 +149,65 @@ function StepUpDialog({
             <Fingerprint className="h-4 w-4" /> Verify with Passkey
           </Button>
         )}
-        <form onSubmit={viaPassword} className="flex flex-col gap-3">
+        <form onSubmit={mode === "password" ? viaPassword : viaTotp} className="flex flex-col gap-3">
           {webauthn && (
             <div className="flex items-center gap-3 text-xs text-muted">
-              <span className="h-px flex-1 bg-border" /> or password <span className="h-px flex-1 bg-border" />
+              <span className="h-px flex-1 bg-border" /> or verify with <span className="h-px flex-1 bg-border" />
             </div>
           )}
-          <Field label="Account password">
-            {(id) => (
-              <Input
-                id={id}
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-              />
-            )}
-          </Field>
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" onClick={onCancel} disabled={!!busy}>
-              Cancel
-            </Button>
-            <Button type="submit" variant="secondary" loading={busy === "password"} disabled={!!busy || !password}>
-              <KeyRound className="h-4 w-4" /> Verify
-            </Button>
+          {mode === "password" ? (
+            <Field label="Account password">
+              {(id) => (
+                <Input
+                  id={id}
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                />
+              )}
+            </Field>
+          ) : (
+            <Field label="Authenticator code (6 digits)">
+              {(id) => (
+                <Input
+                  id={id}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder="123456"
+                  className="font-mono tracking-widest"
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value)}
+                  required
+                />
+              )}
+            </Field>
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              className="text-xs text-accent hover:underline"
+              onClick={() => {
+                setMode((m) => (m === "password" ? "totp" : "password"));
+                setError(null);
+              }}
+            >
+              {mode === "password" ? "Use authenticator code" : "Use password"}
+            </button>
+            <div className="flex gap-2">
+              <Button variant="ghost" onClick={onCancel} disabled={!!busy}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="secondary"
+                loading={busy === mode}
+                disabled={!!busy || (mode === "password" ? !password : !totpCode.trim())}
+              >
+                <KeyRound className="h-4 w-4" /> Verify
+              </Button>
+            </div>
           </div>
         </form>
       </div>
