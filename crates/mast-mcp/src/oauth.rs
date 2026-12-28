@@ -173,13 +173,19 @@ pub fn service_egress_policy(service: &Service) -> MastResult<EgressPolicy> {
 }
 
 /// Whether an authorization server takes a metadata document URL from a client without a
-/// secret, which is all MAST's document offers.
+/// secret, which is all MAST's document offers. A missing list of methods means
+/// `client_secret_basic` (RFC 8414 section 2).
+///
+/// Every server sees the same `client_id` and redirect URI, so only `iss` tells their
+/// responses apart (RFC 9700 section 4.4). Without it, each server gets its own client.
 fn accepts_metadata_document(metadata: &DiscoveredOAuthMetadata) -> bool {
     metadata.client_id_metadata_document_supported
+        && metadata.authorization_response_iss_parameter_supported
         && metadata
             .token_endpoint_auth_methods_supported
-            .as_ref()
-            .is_none_or(|methods| methods.iter().any(|method| method == "none"))
+            .iter()
+            .flatten()
+            .any(|method| method == "none")
 }
 
 fn document_client(
@@ -386,7 +392,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let client = self.client(policy)?;
         let response = checked_send(client.get(well_known)?.timeout(OAUTH_TIMEOUT)).await;
         let metadata: ResourceMetadata = match response {
-            Ok(response) if response.status().is_success() => read_json(response).await?,
+            Ok(response) if response.status() == StatusCode::OK => read_metadata(response).await?,
             // Refused by policy, not missing: do not try the same host another way.
             Err(error @ MastError::Forbidden(_)) => return Err(error),
             _ => {
@@ -412,8 +418,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                     return Err(upstream("Protected resource metadata was not advertised"));
                 };
                 require_secure_discovery(&resource, &metadata_url)?;
-                read_json(checked_send(client.get(metadata_url)?.timeout(OAUTH_TIMEOUT)).await?)
-                    .await?
+                let request = client.get(metadata_url)?.timeout(OAUTH_TIMEOUT);
+                read_metadata(checked_send(request).await?).await?
             }
         };
         if endpoint_url(&metadata.resource)? != resource {
@@ -449,7 +455,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             // A failed request ends discovery, above all one refused by the egress policy.
             // Only an answer that is not metadata moves on to the next location.
             let response = checked_send(client.get(candidate)?.timeout(OAUTH_TIMEOUT)).await?;
-            found = read_json::<DiscoveredOAuthMetadata>(response).await;
+            found = read_metadata::<DiscoveredOAuthMetadata>(response).await;
             if found.is_ok() {
                 break;
             }
@@ -816,9 +822,12 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         {
             return Err(MastError::Crypto("Pending OAuth client mismatch".into()));
         }
-        if pending.issuer_required && iss.is_none() {
+        let shared_client = pending.registration.registration_kind == RegistrationKind::Cimd;
+        if (pending.issuer_required || shared_client)
+            && (iss.is_none() || iss != flow.issuer.as_deref())
+        {
             return Err(MastError::Unauthorized(
-                "Required OAuth issuer is missing".into(),
+                "Required OAuth issuer is missing or wrong".into(),
             ));
         }
         let resource = service_endpoint(&service)?;
@@ -1704,6 +1713,20 @@ async fn read_json<T: DeserializeOwned>(response: Response) -> MastResult<T> {
     let bytes = crate::sse::bounded_bytes(response).await?;
     decode_secret(SecretBytes::new(bytes))
         .map_err(|_| upstream("OAuth endpoint returned invalid JSON"))
+}
+
+/// Reads a discovery document: a JSON object with status 200 exactly (RFC 8414 section 3.2,
+/// RFC 9728 section 3.2).
+async fn read_metadata<T: DeserializeOwned>(response: Response) -> MastResult<T> {
+    if response.status() != StatusCode::OK {
+        return Err(upstream("OAuth metadata was not found"));
+    }
+    let bytes = crate::sse::bounded_bytes(response).await?;
+    // The derived parsers would also take an array of the members' values.
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(upstream("OAuth metadata is not a JSON object"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| upstream("OAuth metadata is invalid"))
 }
 
 pub(crate) fn upstream(reason: &str) -> MastError {

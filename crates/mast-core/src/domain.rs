@@ -975,6 +975,9 @@ pub struct InboundOAuthClient {
 pub struct InboundOAuthCode {
     pub code_hash: Vec<u8>,
     pub client_id: String,
+    /// The name the User approved, whatever the client is called later.
+    #[serde(default)]
+    pub client_name: String,
     pub agent_id: AgentId,
     pub user_id: UserId,
     pub redirect_uri: String,

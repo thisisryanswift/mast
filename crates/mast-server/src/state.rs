@@ -26,7 +26,7 @@ use url::Url;
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration};
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
-use crate::cimd::CimdFetcher;
+use crate::cimd::{CONSENT_GRACE_MS, CimdFetcher};
 use crate::vault_keys;
 
 /// Management-plane step-up window (vault/grant/credential changes).
@@ -603,6 +603,15 @@ impl AppState {
         }
         if let Err(error) = self.store.purge_expired_inbound_oauth_codes(now).await {
             tracing::warn!(%error, "inbound oauth code sweep failed");
+        }
+        // After the codes, which keep their client.
+        let expired_before = now - CONSENT_GRACE_MS;
+        if let Err(error) = self
+            .store
+            .purge_expired_inbound_oauth_clients(expired_before)
+            .await
+        {
+            tracing::warn!(%error, "inbound oauth client sweep failed");
         }
         if let Err(error) = self.store.purge_expired_approval_action_tokens(now).await {
             tracing::warn!(%error, "approval action token sweep failed");

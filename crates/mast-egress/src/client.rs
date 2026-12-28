@@ -270,8 +270,9 @@ impl EgressClientPool {
         }
     }
 
-    /// Trusts `roots` instead of the public web PKI, for example a test server's own
-    /// certificate. The egress policy applies all the same.
+    /// Trusts `roots`, such as a test server's own certificate, instead of the public web
+    /// PKI. The egress policy applies all the same.
+    #[cfg(feature = "test-support")]
     pub fn with_roots(mut self, roots: RootCertStore) -> Self {
         self.roots = roots;
         self.clients = Mutex::default();

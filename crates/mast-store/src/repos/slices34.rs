@@ -419,15 +419,29 @@ impl InboundOAuthRepo for SqliteStore {
         )
     }
 
+    async fn purge_expired_inbound_oauth_clients(&self, expired_before: i64) -> MastResult<u64> {
+        affected(
+            sqlx::query(
+                "DELETE FROM inbound_oauth_clients \
+                 WHERE client_kind = 'cimd' AND cached_until <= ? \
+                 AND client_id NOT IN (SELECT client_id FROM inbound_oauth_codes)",
+            )
+            .bind(expired_before)
+            .execute(self.pool())
+            .await,
+        )
+    }
+
     async fn create_inbound_oauth_code(&self, c: &InboundOAuthCode) -> MastResult<()> {
         exec_done(
             sqlx::query(
-                "INSERT INTO inbound_oauth_codes (code_hash, client_id, agent_id, user_id, \
-                 redirect_uri, code_challenge, expires_at, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO inbound_oauth_codes (code_hash, client_id, client_name, agent_id, \
+                 user_id, redirect_uri, code_challenge, expires_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&c.code_hash)
             .bind(&c.client_id)
+            .bind(&c.client_name)
             .bind(c.agent_id.as_str())
             .bind(c.user_id.as_str())
             .bind(&c.redirect_uri)

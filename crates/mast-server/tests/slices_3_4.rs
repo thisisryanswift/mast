@@ -11,7 +11,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mast_broker::{MitmCa, MitmProxyServer};
-use mast_core::SecretString;
+use mast_core::{InboundOAuthClient, InboundOAuthClientId, InboundOAuthClientKind, SecretString};
 use mast_crypto::Key256;
 use mast_egress::{EgressClientPool, EgressPolicy};
 use mast_server::cimd::CimdFetcher;
@@ -1165,6 +1165,7 @@ async fn inbound_oauth_authorization_server_with_pkce() {
     let redirect_to = approved.body["redirect_to"].as_str().unwrap().to_owned();
     assert!(redirect_to.starts_with(redirect_uri));
     assert_eq!(query_param(&redirect_to, "state").as_deref(), Some("xyz"));
+    assert_eq!(query_param(&redirect_to, "iss"), Some(h.base.clone()));
     let code = query_param(&redirect_to, "code").unwrap();
 
     let token_client = h.client.clone();
@@ -1428,7 +1429,12 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     h.grant(&agent_id, &dns_id, rules).await;
 
     let metadata = h.get("/.well-known/oauth-authorization-server").await;
-    assert_eq!(metadata.body["client_id_metadata_document_supported"], true);
+    for member in [
+        "client_id_metadata_document_supported",
+        "authorization_response_iss_parameter_supported",
+    ] {
+        assert_eq!(metadata.body[member], true, "{member}");
+    }
 
     let client_id = site.client_id();
     let redirect_uri = "http://127.0.0.1:51004/callback";
@@ -1506,6 +1512,7 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     );
     let location = approved.headers[LOCATION].to_str().unwrap();
     assert!(location.starts_with(redirect_uri));
+    assert_eq!(query_param(location, "iss"), Some(h.base.clone()));
     let code = query_param(location, "code").unwrap();
     let exchange = async |code: &str, client_id: &str| {
         let form = [
@@ -1572,6 +1579,7 @@ async fn unacceptable_metadata_documents_are_refused_and_never_cached() {
         format!("{origin}/a/../client.json"),
         format!("{origin}/a/%2e%2e/client.json"),
         format!("{origin}/client.json#x"),
+        site.client_id().replace(CLIENT_HOST, "CLIENT.example.test"),
         format!("{origin}/"),
         site.client_id().replace("https://", "https://user@"),
     ] {
@@ -1596,6 +1604,11 @@ async fn unacceptable_metadata_documents_are_refused_and_never_cached() {
             "200 OK",
             with("token_endpoint_auth_method", "client_secret_basic".into()),
         ),
+        (
+            "200 OK",
+            with("token_endpoint_auth_methods", json!(["private_key_jwt"])),
+        ),
+        ("200 OK", with("client_name", Value::Null)),
         ("200 OK", with("redirect_uris", json!([]))),
         ("200 OK", with("padding", "x".repeat(5 * 1024).into())),
         ("200 OK", format!("[{good}]")),
@@ -1645,7 +1658,7 @@ async fn metadata_documents_on_private_addresses_are_never_requested() {
     for client_id in [
         site.client_id(),
         format!("https://127.0.0.1:{}/client.json", site.port),
-        format!("https://[::ffff:127.0.0.1]:{}/client.json", site.port),
+        format!("https://[::ffff:7f00:1]:{}/client.json", site.port),
         format!("https://localhost:{}/client.json", site.port),
     ] {
         let path = authorize_path(&client_id, "http://127.0.0.1:1/callback", &challenge);
@@ -1671,7 +1684,7 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
     let mut h = site.harness().await;
     h.setup().await;
     let (agent_id, _) = h.agent_with_token("desktop").await;
-    let (_, challenge) = pkce_pair();
+    let (verifier, challenge) = pkce_pair();
     let path = authorize_path(
         &site.client_id(),
         "http://127.0.0.1:51004/callback",
@@ -1690,6 +1703,8 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
         approved.body
     );
     assert_eq!(site.fetches(), 1);
+    let location = approved.headers[LOCATION].to_str().unwrap();
+    let code = query_param(location, "code").unwrap();
 
     // The token belongs to the redirect URI and challenge it was issued for.
     let (_, other_challenge) = pkce_pair();
@@ -1712,11 +1727,110 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
     // Another authorization has since stored the new name: the old page is void.
     let swapped = h.get(&path).await;
     assert!(swapped.body.as_str().unwrap().contains("Swapped App"));
+    // The code issued before still carries the approved name.
+    let site_id = site.client_id();
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("client_id", site_id.as_str()),
+        ("redirect_uri", "http://127.0.0.1:51004/callback"),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let token_url = format!("{}/oauth2/token", h.base);
+    let issued = h.client.post(token_url).form(&form).send().await.unwrap();
+    assert_eq!(issued.status(), StatusCode::OK);
+    let agents = h.get("/api/v1/agents").await.body.to_string();
+    assert!(agents.contains("oauth:Honest App"));
+    assert!(!agents.contains("Swapped App"));
     let refused = submit_consent(&h, &shown, &agent_id).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     let current = consent_fields(swapped.body.as_str().unwrap());
     let approved = submit_consent(&h, &current, &agent_id).await;
     assert_eq!(approved.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn the_token_endpoint_refuses_client_authentication() {
+    let mut h = Harness::start().await;
+    h.setup().await;
+    let (agent_id, _) = h.agent_with_token("desktop").await;
+    let redirect_uri = "http://127.0.0.1:9876/callback";
+    let client = json!({"client_name": "App", "redirect_uris": [redirect_uri]});
+    let registered = h.post("/oauth2/register", client).await;
+    let client_id = registered.body["client_id"].as_str().unwrap().to_owned();
+    let (verifier, challenge) = pkce_pair();
+    let page = h
+        .get(&authorize_path(&client_id, redirect_uri, &challenge))
+        .await;
+    let fields = consent_fields(page.body.as_str().unwrap());
+    let approved = submit_consent(&h, &fields, &agent_id).await;
+    let code = query_param(approved.headers[LOCATION].to_str().unwrap(), "code").unwrap();
+    let request = |extra: &[(&str, &str)]| {
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", verifier.as_str()),
+        ];
+        form.extend_from_slice(extra);
+        h.client
+            .post(format!("{}/oauth2/token", h.base))
+            .form(&form)
+    };
+    for name in ["client_secret", "client_assertion", "client_assertion_type"] {
+        let refused = to_reply(request(&[(name, "x")]).send().await.unwrap()).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(refused.body["error"], "invalid_client", "{name}");
+    }
+    for request in [
+        request(&[]).basic_auth(&client_id, Some("x")),
+        request(&[]).bearer_auth("x"),
+    ] {
+        let refused = to_reply(request.send().await.unwrap()).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.body["error"], "invalid_client");
+        assert!(refused.headers.contains_key("www-authenticate"));
+    }
+    // None of them used up the code, and an empty parameter counts as omitted.
+    let issued = request(&[("client_secret", "")]).send().await.unwrap();
+    assert_eq!(issued.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_sweep_removes_stale_metadata_document_clients() {
+    let site = DocumentSite::start().await;
+    site.serve("\r\ncache-control: no-store", &site.document("App"));
+    let mut h = site.harness().await;
+    h.setup().await;
+    let stale = InboundOAuthClient {
+        id: InboundOAuthClientId::new(),
+        client_id: "https://old.example.test/client.json".into(),
+        client_name: "Old".into(),
+        redirect_uris_json: "[]".into(),
+        client_kind: InboundOAuthClientKind::Cimd,
+        cached_until: Some(mast_core::now_ms() - 2 * 3_600_000),
+        created_at: 1,
+    };
+    let store = h.state.store.clone();
+    store.upsert_inbound_oauth_client(&stale).await.unwrap();
+    let (_, challenge) = pkce_pair();
+    let path = authorize_path(&site.client_id(), "http://127.0.0.1:1/callback", &challenge);
+    let page = h.get(&path).await;
+    h.state.sweep().await;
+    let left = store.get_inbound_oauth_client(&stale.client_id).await;
+    assert!(left.unwrap().is_none());
+
+    // A page the User is still reading can be approved, even if its document is never cached.
+    let (agent_id, _) = h.agent_with_token("desktop").await;
+    let fields = consent_fields(page.body.as_str().unwrap());
+    let approved = submit_consent(&h, &fields, &agent_id).await;
+    assert_eq!(
+        approved.status,
+        StatusCode::SEE_OTHER,
+        "{:?}",
+        approved.body
+    );
 }
 
 #[tokio::test]
@@ -1768,6 +1882,7 @@ async fn oauth_start_reports_how_mast_identified_itself() {
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["none"],
                 "client_id_metadata_document_supported": true,
+                "authorization_response_iss_parameter_supported": true,
             }),
         })
     });

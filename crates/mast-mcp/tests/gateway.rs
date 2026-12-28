@@ -452,7 +452,7 @@ async fn register_client(
     State(state): State<Arc<MockUpstream>>,
     Json(body): Json<Value>,
 ) -> Response {
-    assert_eq!(body["token_endpoint_auth_method"], "none");
+    let method = &body["token_endpoint_auth_method"];
     assert_eq!(
         body["grant_types"],
         json!(["authorization_code", "refresh_token"])
@@ -465,7 +465,11 @@ async fn register_client(
     );
     (
         StatusCode::CREATED,
-        Json(json!({"client_id":client,"token_endpoint_auth_method":"none"})),
+        Json(json!({
+            "client_id": client,
+            "token_endpoint_auth_method": method,
+            "client_secret": (method != "none").then_some("registered-secret"),
+        })),
     )
         .into_response()
 }
@@ -2309,10 +2313,49 @@ fn the_client_metadata_document_needs_a_public_https_base() {
     }
 }
 
+/// What an authorization server must advertise for MAST to use its metadata document.
+fn cimd_metadata() -> Value {
+    json!({
+        "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
+    })
+}
+
+/// Every authorization server knows MAST by the same `client_id` and redirect URI, so a
+/// response that does not name its server could come from another one.
+#[tokio::test]
+async fn a_metadata_document_client_accepts_no_callback_without_the_exact_issuer() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.metadata.lock().unwrap() = cimd_metadata();
+    let issuer = format!("{}/issuer", fixture.mock.base);
+    let slash = format!("{issuer}/");
+    for iss in [None, Some(""), Some("https://other.example"), Some(&slash)] {
+        let start = fixture
+            .oauth
+            .start_oauth_flow(
+                &fixture.service,
+                &fixture.user.id,
+                server_callback("https://mast.example"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.registration_method, RegistrationKind::Cimd);
+        // The mock would answer an exchange of this unknown code with UpstreamAuth.
+        let result = fixture
+            .oauth
+            .complete_oauth_callback(&start.state, "code", iss, now_ms())
+            .await;
+        assert!(
+            matches!(result, Err(MastError::Unauthorized(_))),
+            "{iss:?}: {result:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_metadata_document_client_enrolls_and_refreshes_without_registration() {
     let fixture = Fixture::new().await;
-    *fixture.mock.metadata.lock().unwrap() = json!({"client_id_metadata_document_supported": true});
+    *fixture.mock.metadata.lock().unwrap() = cimd_metadata();
     let start = fixture
         .oauth
         .start_oauth_flow(
@@ -2354,13 +2397,12 @@ async fn a_metadata_document_client_enrolls_and_refreshes_without_registration()
 
 #[tokio::test]
 async fn registration_is_the_fallback_and_a_static_client_comes_first() {
-    let supported = json!({"client_id_metadata_document_supported": true});
-    let secret_only = json!({
-        "client_id_metadata_document_supported": true,
-        "token_endpoint_auth_methods_supported": ["client_secret_post"],
-        // Shows which path ran: registration is then impossible.
-        "registration_endpoint": null,
-    });
+    let supported = cimd_metadata();
+    let with = |name: &str, value: Value| {
+        let mut metadata = cimd_metadata();
+        metadata[name] = value;
+        metadata
+    };
     let public = server_callback("https://mast.example");
     let fixture = Fixture::new().await;
     let start = async |metadata: &Value, options: OAuthFlowOptions<'_>| {
@@ -2378,6 +2420,28 @@ async fn registration_is_the_fallback_and_a_static_client_comes_first() {
     };
     let cases = [
         ("unsupported", json!({}), public),
+        (
+            "no iss",
+            with(
+                "authorization_response_iss_parameter_supported",
+                Value::Null,
+            ),
+            public,
+        ),
+        (
+            "secret only",
+            with(
+                "token_endpoint_auth_methods_supported",
+                json!(["client_secret_post"]),
+            ),
+            public,
+        ),
+        // Means client_secret_basic, not "none".
+        (
+            "unlisted methods",
+            with("token_endpoint_auth_methods_supported", Value::Null),
+            public,
+        ),
         (
             "preferred",
             supported.clone(),
@@ -2416,11 +2480,7 @@ async fn registration_is_the_fallback_and_a_static_client_comes_first() {
         assert_eq!(kind, RegistrationKind::Dcr, "{name}");
     }
     assert_eq!(fixture.mock.registrations.lock().await.len(), expected);
-    assert!(start(&secret_only, public).await.is_err());
-
-    let mut unspecified = supported.clone();
-    unspecified["token_endpoint_auth_methods_supported"] = Value::Null;
-    let kind = start(&unspecified, public).await.unwrap();
+    let kind = start(&supported, public).await.unwrap();
     assert_eq!(kind, RegistrationKind::Cimd);
 
     let expires = now_ms() + 3_600_000;
@@ -2504,5 +2564,83 @@ async fn discovery_tries_the_well_known_locations_in_order() {
             .unwrap();
         assert!(!metadata.client_id_metadata_document_supported);
         assert_eq!(*seen.lock().unwrap(), LOCATIONS[..=serving]);
+    }
+}
+
+#[tokio::test]
+async fn discovery_accepts_only_json_objects_with_status_200() {
+    use mast_egress::EgressPolicy;
+
+    // The document under test is served first; the others are always valid.
+    for (resource_path, status, as_array, accepted) in [
+        (true, StatusCode::OK, false, true),
+        (true, StatusCode::OK, true, false),
+        (true, StatusCode::CREATED, false, false),
+        (
+            true,
+            StatusCode::NON_AUTHORITATIVE_INFORMATION,
+            false,
+            false,
+        ),
+        (false, StatusCode::OK, false, true),
+        (false, StatusCode::OK, true, false),
+        (false, StatusCode::CREATED, false, false),
+        (false, StatusCode::NO_CONTENT, false, false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let resource = format!("{base}/mcp");
+        let app = Router::new().fallback(move |uri: http::Uri| async move {
+            let is_resource = uri.path() == "/.well-known/oauth-protected-resource/mcp";
+            let (object, array) = if is_resource {
+                let (resource, servers) = (format!("{base}/mcp"), json!([base]));
+                (
+                    json!({"resource": resource, "authorization_servers": servers}),
+                    json!([resource, servers]),
+                )
+            } else if uri.path().starts_with("/.well-known/oauth-authorization") {
+                let (authorize, token) = (format!("{base}/authorize"), format!("{base}/token"));
+                (
+                    json!({
+                        "issuer": base,
+                        "authorization_endpoint": authorize,
+                        "token_endpoint": token,
+                        "code_challenge_methods_supported": ["S256"],
+                    }),
+                    // The same values in the order of the struct's fields.
+                    json!([
+                        base,
+                        authorize,
+                        token,
+                        null,
+                        [],
+                        ["S256"],
+                        null,
+                        false,
+                        false
+                    ]),
+                )
+            } else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if is_resource != resource_path {
+                return Json(object).into_response();
+            }
+            let body = if as_array { array } else { object };
+            (status, Json(body)).into_response()
+        });
+        let _server = Server(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let fixture = Fixture::new().await;
+        let result = fixture
+            .oauth
+            .discover_metadata(&resource, &EgressPolicy::new(Vec::new(), true))
+            .await;
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "{resource_path} {status} {as_array}: {result:?}"
+        );
     }
 }

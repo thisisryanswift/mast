@@ -366,6 +366,7 @@ pub(crate) fn inbound_oauth_code(row: &SqliteRow) -> MastResult<InboundOAuthCode
     Ok(InboundOAuthCode {
         code_hash: get(row, "code_hash")?,
         client_id: get(row, "client_id")?,
+        client_name: get(row, "client_name")?,
         agent_id: id(row, "agent_id")?,
         user_id: id(row, "user_id")?,
         redirect_uri: get(row, "redirect_uri")?,

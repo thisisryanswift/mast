@@ -124,3 +124,30 @@ async fn restrict_prevents_deleting_vault_owner_and_cascades_vault_children() {
     assert!(s.get_service_by_id(&f.service.id).await.unwrap().is_none());
     assert!(s.get_grant_by_id(&f.grant.id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn the_cimd_migration_keeps_registered_clients_and_names_their_codes() {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    for sql in [
+        include_str!("../migrations/0001_initial.sql"),
+        include_str!("../migrations/0002_slices_3_and_4.sql"),
+        "INSERT INTO users (id, username, display_name, role, created_at, updated_at)
+         VALUES ('u', 'alice', 'Alice', 'member', 0, 0);
+         INSERT INTO agents (id, owner_user_id, slug, display_name, created_at, updated_at)
+         VALUES ('a', 'u', 'agent', 'Agent', 0, 0);
+         INSERT INTO inbound_oauth_clients VALUES ('c', 'mast_oc_1', 'App', '[]', 0);
+         INSERT INTO inbound_oauth_codes
+         VALUES (x'01', 'mast_oc_1', 'a', 'u', 'https://app.example.test/cb', 'c', 1, 0);",
+        include_str!("../migrations/0006_inbound_oauth_cimd.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
+    }
+    let row: (String, Option<i64>, String) = sqlx::query_as(
+        "SELECT client_kind, cached_until, codes.client_name FROM inbound_oauth_codes codes
+         JOIN inbound_oauth_clients USING (client_id)",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(row, ("dcr".into(), None, "App".into()));
+}

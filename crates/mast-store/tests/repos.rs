@@ -1715,6 +1715,7 @@ async fn refreshing_a_metadata_document_client_keeps_its_codes_and_registered_cl
     s.create_inbound_oauth_code(&InboundOAuthCode {
         code_hash: vec![1; 32],
         client_id: url.into(),
+        client_name: "First".into(),
         agent_id: f.agent.id.clone(),
         user_id: f.user.id.clone(),
         redirect_uri: "https://app.example.test/cb".into(),
@@ -1731,8 +1732,11 @@ async fn refreshing_a_metadata_document_client_keeps_its_codes_and_registered_cl
     assert_eq!(stored.id, first.id);
     assert_eq!(stored.client_name, "Second");
     assert_eq!((stored.client_kind, stored.cached_until), (Cimd, Some(20)));
+    // An expired client stays for as long as a code refers to it.
+    assert_eq!(s.purge_expired_inbound_oauth_clients(20).await.unwrap(), 0);
     let code = s.consume_inbound_oauth_code(&[1; 32], 50).await.unwrap();
-    assert!(code.is_some(), "the refresh must not delete codes");
+    let code = code.expect("the refresh must not delete codes");
+    assert_eq!(code.client_name, "First", "the approved name");
 
     let registered = client("mast_oc_1", "Registered", Dcr, None);
     s.create_inbound_oauth_client(&registered).await.unwrap();
@@ -1744,4 +1748,11 @@ async fn refreshing_a_metadata_document_client_keeps_its_codes_and_registered_cl
     assert!(s.upsert_inbound_oauth_client(&registered).await.is_err());
     let stored = s.get_inbound_oauth_client("mast_oc_1").await.unwrap();
     assert_eq!(stored.unwrap().client_name, "Registered");
+
+    assert_eq!(s.purge_expired_inbound_oauth_clients(19).await.unwrap(), 0);
+    assert_eq!(s.purge_expired_inbound_oauth_clients(20).await.unwrap(), 1);
+    assert!(s.get_inbound_oauth_client(url).await.unwrap().is_none());
+    // Registered clients never expire.
+    let stored = s.get_inbound_oauth_client("mast_oc_1").await.unwrap();
+    assert!(stored.is_some());
 }

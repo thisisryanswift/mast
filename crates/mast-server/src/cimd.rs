@@ -9,21 +9,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::HeaderMap;
-use http::header::{ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING};
+use http::header::{ACCEPT, ACCEPT_ENCODING, AGE, CACHE_CONTROL, CONTENT_ENCODING};
 use mast_core::{InboundOAuthClient, InboundOAuthClientId, InboundOAuthClientKind, now_ms};
 use mast_egress::{EgressClientPool, EgressPolicy, EgressTimeouts};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use url::Url;
 
-use crate::routes::oauth_as::{MAX_CLIENT_NAME, valid_client_name, valid_redirect_uris};
+use crate::routes::oauth_as::{valid_client_name, valid_redirect_uris};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DOCUMENT: usize = 5 * 1024;
 pub(crate) const MAX_CLIENT_ID: usize = 2048;
 const DEFAULT_CACHE_SECS: i64 = 300;
-const MIN_CACHE_SECS: i64 = 60;
 const MAX_CACHE_SECS: i64 = 3600;
+/// How long an expired document is kept, so that a consent page can still be answered. The
+/// fetch limit per User bounds how many accumulate in that time.
+pub(crate) const CONSENT_GRACE_MS: i64 = 60 * 60 * 1000;
 
 /// One message for every failed request, so that a User cannot use MAST to tell blocked,
 /// closed and unknown hosts apart.
@@ -43,36 +45,24 @@ impl ClientIdUrl {
         let Ok(url) = Url::parse(raw) else {
             return Ok(None);
         };
-        // Checked on the raw text: the URL parser drops tabs, turns `\` into `/`, and
-        // resolves the dot segments that must be refused.
-        let rest = raw
-            .strip_prefix("https://")
-            .ok_or("client_id URL must use https://")?;
-        if raw.len() > MAX_CLIENT_ID
-            || !raw.bytes().all(|b| b.is_ascii_graphic())
-            || raw.contains(['\\', '#'])
-        {
-            return Err("client_id URL is malformed");
+        if url.scheme() != "https" {
+            return Err("client_id URL must use https://");
         }
-        let (authority, path) = match rest.find(['/', '?']) {
-            Some(end) => rest.split_at(end),
-            None => (rest, ""),
-        };
-        if authority.is_empty() || authority.contains('@') || url.host_str().is_none() {
-            return Err("client_id URL must have a host and no user information");
+        // The URL parser lowercases hosts, drops tabs and default ports, turns `\` into `/`
+        // and resolves dot segments. Refusing whatever it would change leaves one spelling,
+        // so the ID that is compared is also exactly what is fetched.
+        if raw.len() > MAX_CLIENT_ID || url.as_str() != raw {
+            return Err("client_id URL is not in canonical form");
         }
-        let path = path
-            .split('?')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if path.is_empty() || path == "/" {
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+            return Err("client_id URL must have no user information or fragment");
+        }
+        let path = url.path().to_ascii_lowercase();
+        if path == "/" {
             return Err("client_id URL must have a path");
         }
-        if ["%2e", "%2f", "%5c"].iter().any(|code| path.contains(code))
-            || path.split('/').any(|part| matches!(part, "." | ".."))
-        {
-            return Err("client_id URL must not have dot segments or encoded separators");
+        if ["%2e", "%2f", "%5c"].iter().any(|code| path.contains(code)) {
+            return Err("client_id URL must not have encoded dots or separators");
         }
         Ok(Some(Self {
             raw: raw.to_owned(),
@@ -95,8 +85,8 @@ pub struct CimdFetcher {
 }
 
 impl CimdFetcher {
-    /// Loosens the network guard so that a test can serve documents from loopback. MAST
-    /// itself has no setting for this.
+    /// Loosens the network guard so that a test can serve documents from loopback.
+    #[cfg(feature = "test-support")]
     pub fn for_tests(policy: EgressPolicy, clients: EgressClientPool) -> Self {
         Self {
             policy,
@@ -169,9 +159,13 @@ fn validate(id: &ClientIdUrl, body: &[u8]) -> Result<(String, Vec<String>), &'st
     #[derive(Deserialize)]
     struct Document {
         client_id: String,
-        client_name: Option<String>,
+        client_name: String,
         redirect_uris: Vec<String>,
         token_endpoint_auth_method: Option<String>,
+        // Newer drafts let a client list several methods.
+        token_endpoint_auth_methods: Option<Vec<String>>,
+        grant_types: Option<Vec<String>>,
+        response_types: Option<Vec<String>>,
         client_secret: Option<IgnoredAny>,
         client_secret_expires_at: Option<IgnoredAny>,
     }
@@ -188,18 +182,23 @@ fn validate(id: &ClientIdUrl, body: &[u8]) -> Result<(String, Vec<String>), &'st
     if document
         .token_endpoint_auth_method
         .is_some_and(|method| method != "none")
+        || document
+            .token_endpoint_auth_methods
+            .is_some_and(|methods| methods.is_empty() || methods.iter().any(|m| m != "none"))
         || document.client_secret.is_some()
         || document.client_secret_expires_at.is_some()
     {
         return Err("client_id metadata document must describe a public client");
     }
+    let lacks =
+        |list: Option<Vec<String>>, value| list.is_some_and(|l| !l.iter().any(|v| v == value));
+    if lacks(document.grant_types, "authorization_code") || lacks(document.response_types, "code") {
+        return Err("client_id metadata document must allow the authorization code flow");
+    }
     if !valid_redirect_uris(&document.redirect_uris) {
         return Err("client_id metadata document has invalid redirect_uris");
     }
-    let client_name = match document.client_name {
-        Some(name) => name.trim().to_owned(),
-        None => id.host().chars().take(MAX_CLIENT_NAME).collect(),
-    };
+    let client_name = document.client_name.trim().to_owned();
     if !valid_client_name(&client_name) {
         return Err("client_id metadata document has an invalid client_name");
     }
@@ -207,21 +206,43 @@ fn validate(id: &ClientIdUrl, body: &[u8]) -> Result<(String, Vec<String>), &'st
 }
 
 /// How long a document may be reused. Zero means that the next authorization fetches again.
+/// One copy serves every User, so this follows the rules for shared caches (RFC 9111). What
+/// is unclear counts as stale.
 fn cache_secs(headers: &HeaderMap) -> i64 {
-    let mut max_age = None;
+    let mut lifetime: Option<i64> = None;
     for value in headers.get_all(CACHE_CONTROL) {
-        for directive in value.to_str().unwrap_or_default().split(',') {
+        let Ok(value) = value.to_str() else {
+            return 0;
+        };
+        for directive in value.split(',') {
             let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
             match name.trim().to_ascii_lowercase().as_str() {
-                "no-store" | "no-cache" => return 0,
-                "max-age" => max_age = value.trim().trim_matches('"').parse::<i64>().ok(),
+                "no-store" | "no-cache" | "private" => return 0,
+                "max-age" | "s-maxage" => {
+                    let secs = delta_secs(value.trim().trim_matches('"')).unwrap_or(0);
+                    lifetime = Some(lifetime.map_or(secs, |other| other.min(secs)));
+                }
                 _ => {}
             }
         }
     }
-    max_age.map_or(DEFAULT_CACHE_SECS, |secs| {
-        secs.clamp(MIN_CACHE_SECS, MAX_CACHE_SECS)
-    })
+    // Time the document already spent in caches on the way here.
+    let age = headers
+        .get_all(AGE)
+        .iter()
+        .filter_map(|value| delta_secs(value.to_str().ok()?.trim()))
+        .max()
+        .unwrap_or(0);
+    lifetime
+        .unwrap_or(DEFAULT_CACHE_SECS)
+        .saturating_sub(age)
+        .clamp(0, MAX_CACHE_SECS)
+}
+
+fn delta_secs(raw: &str) -> Option<i64> {
+    raw.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| raw.parse().ok())?
 }
 
 #[cfg(test)]
@@ -243,6 +264,12 @@ mod tests {
         for url in [
             "http://app.example.test/client.json",
             "HTTPS://app.example.test/client.json",
+            "https://App.example.test/client.json",
+            "https://app.example.test:443/client.json",
+            "https://app.example.test:08443/client.json",
+            "https://app.example.test/a client.json",
+            "https://bücher.example.test/client.json",
+            "https://0x7f.1/client.json",
             " https://app.example.test/client.json",
             "https:/app.example.test/client.json",
             "https:///app.example.test/client.json",
@@ -279,29 +306,45 @@ mod tests {
         let check = |body: &str| validate(&id, body.as_bytes());
         let with = |extra: &str| {
             format!(
-                r#"{{"client_id":"https://app.example.test/client.json","redirect_uris":["https://app.example.test/cb"]{extra}}}"#
+                r#"{{"client_id":"https://app.example.test/client.json","client_name":" App ","redirect_uris":["https://app.example.test/cb"]{extra}}}"#
             )
         };
-        assert_eq!(check(&with("")).unwrap().0, "app.example.test");
+        assert_eq!(check(&with("")).unwrap().0, "App");
         let named = with(
-            r#","client_name":" App ","token_endpoint_auth_method":"none","logo_uri":"https://x.test/l""#,
+            r#","token_endpoint_auth_methods":["none"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","logo_uri":"https://x.test/l""#,
         );
         assert_eq!(check(&named).unwrap().0, "App");
         for extra in [
             r#","token_endpoint_auth_method":"client_secret_post""#,
             r#","token_endpoint_auth_method":"private_key_jwt""#,
             r#","client_secret":"x""#,
-            r#","client_name":"""#,
-            r#","client_name":"a\nb""#,
+            r#","token_endpoint_auth_methods":["private_key_jwt"]"#,
+            r#","token_endpoint_auth_methods":["none","client_secret_basic"]"#,
+            r#","token_endpoint_auth_methods":[]"#,
+            r#","token_endpoint_auth_methods":"none""#,
+            r#","token_endpoint_auth_method":"none","token_endpoint_auth_methods":["private_key_jwt"]"#,
+            r#","grant_types":["client_credentials"]"#,
+            r#","grant_types":[]"#,
+            r#","response_types":["token"]"#,
             r#","client_id":"https://app.example.test/client.json""#,
         ] {
             assert!(check(&with(extra)).is_err(), "{extra}");
         }
-        let long_name = format!(r#","client_name":"{}""#, "n".repeat(129));
-        assert!(check(&with(&long_name)).is_err());
+        let named = |member: &str| with("").replace(r#""client_name":" App ","#, member);
+        assert!(check(&named(r#""client_name":"App","#)).is_ok());
+        let long_name = format!(r#""client_name":"{}","#, "n".repeat(129));
+        for member in [
+            "",
+            r#""client_name":null,"#,
+            r#""client_name":" ","#,
+            r#""client_name":"a\nb","#,
+            &long_name,
+        ] {
+            assert!(check(&named(member)).is_err(), "{member}");
+        }
         let uris = |uris: &str| {
             format!(
-                r#"{{"client_id":"https://app.example.test/client.json","redirect_uris":{uris}}}"#
+                r#"{{"client_id":"https://app.example.test/client.json","client_name":"App","redirect_uris":{uris}}}"#
             )
         };
         let eleven = serde_json::json!(vec!["https://app.example.test/cb"; 11]).to_string();
@@ -311,9 +354,9 @@ mod tests {
         for body in [
             "",
             "null",
-            r#"["https://app.example.test/client.json",null,["https://app.example.test/cb"],null,null,null]"#,
-            r#"{"client_id":"https://app.example.test/client.json"}"#,
-            r#"{"client_id":"https://app.example.test:443/client.json","redirect_uris":["https://app.example.test/cb"]}"#,
+            r#"["https://app.example.test/client.json","App",["https://app.example.test/cb"],null,null,null,null,null,null]"#,
+            r#"{"client_id":"https://app.example.test/client.json","client_name":"App"}"#,
+            r#"{"client_id":"https://app.example.test:443/client.json","client_name":"App","redirect_uris":["https://app.example.test/cb"]}"#,
         ] {
             assert!(check(body).is_err(), "{body}");
         }
@@ -321,21 +364,47 @@ mod tests {
 
     #[test]
     fn cache_lifetime_is_bounded() {
-        for (value, expected) in [
-            (None, 300),
-            (Some("public"), 300),
-            (Some("max-age=junk"), 300),
-            (Some("max-age=0"), 60),
-            (Some("public, Max-Age=600"), 600),
-            (Some("max-age=999999"), 3600),
-            (Some("max-age=600, no-cache"), 0),
-            (Some("no-store"), 0),
+        for (lines, expected) in [
+            (&[][..], 300),
+            (&["cache-control: public"], 300),
+            (&["cache-control: max-age=5"], 5),
+            (&["cache-control: public, Max-Age=600"], 600),
+            (&["cache-control: max-age=\"600\""], 600),
+            (&["cache-control: max-age=999999"], 3600),
+            (&["cache-control: max-age=0"], 0),
+            (&["cache-control: max-age=junk"], 0),
+            (&["cache-control: max-age"], 0),
+            (&["cache-control: max-age=-1"], 0),
+            (&["cache-control: max-age=+600"], 0),
+            (&["cache-control: max-age=600, no-cache"], 0),
+            (
+                &["cache-control: max-age=600", "cache-control: No-Store"],
+                0,
+            ),
+            (&["cache-control: private, max-age=600"], 0),
+            (&["cache-control: private=\"x-user\", max-age=600"], 0),
+            // Conflicts take the shortest.
+            (&["cache-control: max-age=600, max-age=90"], 90),
+            (
+                &["cache-control: max-age=90", "cache-control: max-age=600"],
+                90,
+            ),
+            (&["cache-control: max-age=600, max-age=junk"], 0),
+            (&["cache-control: max-age=600, s-maxage=30"], 30),
+            (&["cache-control: max-age=600", "age: 550"], 50),
+            (&["cache-control: max-age=600", "age: 600"], 0),
+            (&["cache-control: max-age=600", "age: 9000"], 0),
+            (&["cache-control: max-age=600", "age: junk"], 600),
+            (&["cache-control: max-age=9000", "age: 1000"], 3600),
+            (&["age: 200"], 100),
         ] {
             let mut headers = HeaderMap::new();
-            if let Some(value) = value {
-                headers.insert(CACHE_CONTROL, value.parse().unwrap());
+            for line in lines {
+                let (name, value) = line.split_once(": ").unwrap();
+                let name: http::HeaderName = name.parse().unwrap();
+                headers.append(name, value.parse().unwrap());
             }
-            assert_eq!(cache_secs(&headers), expected, "{value:?}");
+            assert_eq!(cache_secs(&headers), expected, "{lines:?}");
         }
     }
 }

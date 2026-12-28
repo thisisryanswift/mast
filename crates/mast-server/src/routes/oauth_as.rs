@@ -14,7 +14,9 @@ use axum::extract::{Query, State};
 use axum::response::{Html, IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, LOCATION, ORIGIN, PRAGMA};
+use http::header::{
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, ORIGIN, PRAGMA, WWW_AUTHENTICATE,
+};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use mast_core::*;
 use mast_crypto::generate_agent_token;
@@ -51,6 +53,7 @@ pub async fn as_metadata(State(state): State<AppState>) -> Json<Value> {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
     }))
 }
 
@@ -652,6 +655,7 @@ pub async fn authorize_decision(
     let record = InboundOAuthCode {
         code_hash: Sha256::digest(code.expose_secret().as_bytes()).to_vec(),
         client_id: client.client_id.clone(),
+        client_name: client.client_name.clone(),
         agent_id: agent.id.clone(),
         user_id: auth.user.id.clone(),
         redirect_uri: request.redirect_uri.clone(),
@@ -690,6 +694,10 @@ pub async fn authorize_decision(
     if let Some(state_param) = request.state.as_deref().filter(|s| !s.is_empty()) {
         redirect.query_pairs_mut().append_pair("state", state_param);
     }
+    // RFC 9207: lets a client of several authorization servers tell their responses apart.
+    redirect
+        .query_pairs_mut()
+        .append_pair("iss", &state.public_base_url);
     let wants_json = is_json(&headers)
         || headers
             .get(ACCEPT)
@@ -708,6 +716,41 @@ pub async fn authorize_decision(
     response
 }
 
+/// Refuses a client that authenticates. Every client here is public, so ignoring its
+/// credentials would let it believe that they were checked.
+fn refuse_client_authentication(
+    headers: &HeaderMap,
+    params: &HashMap<String, Value>,
+) -> Result<(), Response> {
+    let refuse = |status| {
+        oauth_error(
+            status,
+            "invalid_client",
+            "Clients are public; send client_id without client authentication",
+        )
+    };
+    if headers.contains_key(AUTHORIZATION) {
+        // RFC 6749 section 5.2 wants a 401, which needs a challenge.
+        let mut response = refuse(StatusCode::UNAUTHORIZED);
+        response.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"mast-oauth2\""),
+        );
+        return Err(response);
+    }
+    // An empty parameter counts as omitted (RFC 6749 section 3.2).
+    let sent = |name: &&str| {
+        params
+            .get(*name)
+            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+    };
+    let names = ["client_secret", "client_assertion", "client_assertion_type"];
+    if names.iter().any(sent) {
+        return Err(refuse(StatusCode::BAD_REQUEST));
+    }
+    Ok(())
+}
+
 /// `POST /oauth2/token` (`authorization_code` + PKCE `S256`).
 pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let invalid_grant =
@@ -715,6 +758,9 @@ pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Byte
     let Some(params) = parse_body(&headers, &body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "Invalid body");
     };
+    if let Err(response) = refuse_client_authentication(&headers, &params) {
+        return response;
+    }
     if field(&params, "grant_type") != Some("authorization_code") {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -763,17 +809,11 @@ pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Byte
         Ok(_) => return invalid_grant("Agent is no longer available"),
         Err(error) => return ApiError::from(error).into_response(),
     };
-    let client_name = match state
-        .store
-        .get_inbound_oauth_client(&record.client_id)
-        .await
-    {
-        Ok(Some(client)) => client.client_name,
-        Ok(None) => return invalid_grant("Unknown client"),
-        Err(error) => return ApiError::from(error).into_response(),
-    };
     let generated = generate_agent_token();
-    let label: String = format!("oauth:{client_name}").chars().take(64).collect();
+    let label: String = format!("oauth:{}", record.client_name)
+        .chars()
+        .take(64)
+        .collect();
     let token = AgentToken {
         id: AgentTokenId::new(),
         agent_id: agent.id.clone(),
