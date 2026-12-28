@@ -103,7 +103,7 @@ function ShellLayout() {
   };
 
   return (
-    <div className="flex min-h-dvh">
+    <div data-mast-shell className="flex min-h-dvh">
       {/* Desktop sidebar */}
       <aside className="sticky top-0 hidden h-dvh w-56 shrink-0 flex-col border-r border-border/70 bg-surface px-3 py-5 md:flex">
         <div className="px-2.5 pb-6">

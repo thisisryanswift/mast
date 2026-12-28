@@ -17,7 +17,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
-import { LockBadge, LockPolicyBadge } from "@/components/badges";
+import { LockBadge, LockPolicyBadge, UnmatchedHostPolicyBadge } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -141,7 +141,9 @@ export function ServicesPage() {
         description={
           vault ? (
             <span className="inline-flex flex-wrap items-center gap-1.5">
-              <LockBadge unlocked={vault.unlocked} /> <LockPolicyBadge policy={vault.lock_policy} />
+              <LockBadge unlocked={vault.unlocked} />
+              <LockPolicyBadge policy={vault.lock_policy} />
+              <UnmatchedHostPolicyBadge policy={vault.unmatched_host_policy ?? "deny"} />
             </span>
           ) : undefined
         }

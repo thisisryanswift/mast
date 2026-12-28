@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ChevronRight, FileKey2, Lock, LockOpen, Pencil, Plus, Trash2, Users } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
-import { LockBadge } from "@/components/badges";
+import { LockBadge, LockPolicyBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Field } from "@/components/ui/input";
@@ -198,6 +198,11 @@ export function VaultCard({
           </span>
           <span aria-hidden>·</span>
           <span>{v.lock_policy === "ram_locked" ? "RAM-Locked" : "Auto-Unlock"}</span>
+          <span aria-hidden>·</span>
+          <span>
+            Unmatched:{" "}
+            {v.unmatched_host_policy === "passthrough" ? "Passthrough" : "Deny"}
+          </span>
           {v.my_role && (
             <span
               aria-label={`Role ${role}`}
@@ -517,6 +522,17 @@ export function EditVaultDialog({
         <Field label="Display name">
           {(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}
         </Field>
+        <div className="flex flex-col gap-1 rounded-sm border border-border bg-bg/60 px-3 py-2.5 text-sm">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-muted">Vault Lock Policy</span>
+            <LockPolicyBadge policy={vault.lock_policy} />
+          </div>
+          <p className="text-xs text-muted">
+            {vault.lock_policy === "auto_unlock"
+              ? "Set at Vault creation — unseals on boot via the host sealed key."
+              : "Set at Vault creation — requires unlock after every restart."}
+          </p>
+        </div>
         <Field label="Idle auto-lock (minutes)" hint="Leave empty to disable idle auto-lock.">
           {(id) => (
             <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />

@@ -118,6 +118,12 @@
   input[type="radio"] {
     accent-color: var(--color-accent);
   }
+  @media (min-width: 768px) {
+    body:has([data-mast-shell]) {
+      --mast-sidebar-w: 14rem;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *,
     ::before,
