@@ -55,16 +55,40 @@ impl EgressPolicy {
         if !is_blocked_ip(ip) || (self.allow_loopback && ip.is_loopback()) {
             return false;
         }
-        if !self.allow_cidrs.iter().any(|network| network.contains(&ip)) {
+        !self
+            .allow_cidrs
+            .iter()
+            .any(|network| network.contains(&ip) && self.allows_embedded(network, ip))
+    }
+
+    /// Whether `network`, which contains `ip`, also allows the address `ip` stands for.
+    /// Allowing a translation prefix must not allow every IPv4 address behind it.
+    fn allows_embedded(&self, network: &IpNet, ip: IpAddr) -> bool {
+        let IpAddr::V6(ip) = ip else {
             return true;
+        };
+        // A range such as `::/96` is about IPv4-compatible addresses, not loopback.
+        if ip.is_loopback() {
+            return network.prefix_len() == 128;
         }
-        // Allowing a translation prefix must not allow every IPv4 address behind it.
-        match ip {
-            IpAddr::V4(_) => false,
-            IpAddr::V6(ip) => embedded_ipv4(ip)
-                .into_iter()
-                .any(|ip| self.is_blocked_ip(ip.into())),
-        }
+        let allowed = |ip: &Ipv4Addr| !self.is_blocked_ip((*ip).into());
+        let embedded = embedded_ipv4(ip);
+        let [in_48, in_56, in_64, in_96] = embedded[..] else {
+            return embedded.iter().all(allowed);
+        };
+        // The address does not say which RFC 6052 layout its network uses, but the prefix
+        // length the Admin allowed does. That layout must hold an allowed address.
+        let declared = match network.prefix_len() {
+            48 => in_48,
+            56 => in_56,
+            64 => in_64,
+            // Every other layout lies in the bits the Admin wrote out.
+            96.. => return allowed(&in_96),
+            _ => return embedded.iter().all(allowed),
+        };
+        // The other layouts are checked too, in case the Admin allowed a wider range than
+        // the translator's. In those, 0.x.x.x is only the padding of the declared layout.
+        allowed(&declared) && embedded.iter().all(|ip| ip.octets()[0] == 0 || allowed(ip))
     }
 }
 
@@ -94,7 +118,7 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    let [first, second, third, ..] = ip.segments();
+    let [first, second, ..] = ip.segments();
     // Only 2000::/3 is global unicast. Everything outside it is refused, which covers
     // loopback, unspecified, unique local, link-local, multicast, IPv4-mapped,
     // IPv4-translated, IPv4-compatible, and both NAT64 prefixes.
@@ -102,21 +126,21 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         || first == 0x2002 // 6to4
         || matches!(
             (first, second),
-            (0x2001, 0) // Teredo
+            // IETF protocol assignments (2001::/23): Teredo, benchmarking, ORCHID,
+            // ORCHIDv2, drone remote ID, and others. None of them host web services.
+            (0x2001, 0..=0x01ff)
                 | (0x2001, 0x0db8) // documentation
-                | (0x2001, 0x0010..=0x001f) // ORCHID
-                | (0x2001, 0x0020..=0x002f) // ORCHIDv2
                 | (0x3fff, 0..=0x0fff) // documentation
         )
-        || (first, second, third) == (0x2001, 2, 0) // benchmarking
 }
 
-/// IPv4 addresses that `ip` stands for under the IPv4-mapped (`::ffff:0:0/96`),
-/// IPv4-translated (`::ffff:0:0:0/96`), IPv4-compatible (`::/96`), and NAT64
-/// (`64:ff9b::/96`, `64:ff9b:1::/48`) formats. Empty for every other address.
+/// IPv4 addresses that `ip` stands for or is routed by, under the IPv4-mapped
+/// (`::ffff:0:0/96`), IPv4-translated (`::ffff:0:0:0/96`), IPv4-compatible (`::/96`), NAT64
+/// (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4, and Teredo formats. Empty for every other
+/// address. An operator's own NAT64 prefix cannot be recognized.
 ///
-/// `64:ff9b:1::/48` does not say where a network put the IPv4 address, so each RFC 6052
-/// layout that fits is returned and callers must accept all of them.
+/// `64:ff9b:1::/48` does not say where a network put the IPv4 address. All four RFC 6052
+/// readings are returned, for prefix lengths 48, 56, 64 and 96 in that order.
 pub fn embedded_ipv4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
     let octets = ip.octets();
     let pick = |[a, b, c, d]: [usize; 4]| Ipv4Addr::new(octets[a], octets[b], octets[c], octets[d]);
@@ -127,24 +151,16 @@ pub fn embedded_ipv4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
         [0, 0, 0, 0, 0, 0 | 0xffff, _, _]
         | [0, 0, 0, 0, 0xffff, 0, _, _]
         | [0x64, 0xff9b, 0, 0, 0, 0, _, _] => vec![last],
-        [0x64, 0xff9b, 1, ..] => {
-            // Octet 8 is reserved in the /48, /56 and /64 layouts.
-            let layouts = [
-                pick([6, 7, 9, 10]),
-                pick([7, 9, 10, 11]),
-                pick([9, 10, 11, 12]),
-                last,
-            ];
-            // A layout the network does not use usually reads as 0.x.x.x padding.
-            let mut found: Vec<_> = layouts
-                .into_iter()
-                .filter(|ip| ip.octets()[0] != 0)
-                .collect();
-            if found.is_empty() {
-                found.push(last);
-            }
-            found
-        }
+        // The rest of 64:ff9b::/32 is unassigned; read it like the local-use prefix.
+        [0x64, 0xff9b, ..] => vec![
+            pick([6, 7, 9, 10]),
+            pick([7, 9, 10, 11]),
+            pick([9, 10, 11, 12]),
+            last,
+        ],
+        [0x2002, ..] => vec![pick([2, 3, 4, 5])],
+        // Teredo: the server, then the client with its bits inverted.
+        [0x2001, 0, ..] => vec![pick([4, 5, 6, 7]), Ipv4Addr::from_bits(!last.to_bits())],
         _ => Vec::new(),
     }
 }
@@ -166,12 +182,15 @@ pub(crate) fn check_addresses(addresses: &[SocketAddr], policy: &EgressPolicy) -
     Ok(())
 }
 
-/// Checks what can be known without DNS: an HTTP(S) scheme, a host, and, when the host is
+/// Checks what can be known without DNS: an HTTP(S) scheme, a port, a host, and, when the host is
 /// an IP literal, that `policy` allows it. HTTP clients never pass literals to a DNS
 /// resolver, so this must run before every request. [`crate::EgressClient`] does so.
 pub fn check_url_literal(url: &Url, policy: &EgressPolicy) -> MastResult<()> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(MastError::Validation("invalid HTTP upstream URL".into()));
+    }
+    if url.port_or_known_default().is_none_or(|port| port == 0) {
+        return Err(MastError::Validation("invalid upstream port".into()));
     }
     let ip: IpAddr = match url.host() {
         Some(Host::Ipv4(ip)) => ip.into(),
@@ -207,7 +226,6 @@ pub async fn validate_outbound_url(
     check_url_literal(url, policy)?;
     let port = url
         .port_or_known_default()
-        .filter(|port| *port != 0)
         .ok_or_else(|| MastError::Validation("invalid upstream port".into()))?;
     let addresses = match url.host() {
         Some(Host::Ipv4(ip)) => vec![SocketAddr::new(ip.into(), port)],

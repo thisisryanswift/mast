@@ -9,7 +9,8 @@ mod client;
 mod policy;
 
 pub use client::{
-    EgressClient, EgressClientPool, EgressTimeouts, GuardedResolver, SystemResolver, blocked_error,
+    EgressClient, EgressClientPool, EgressTimeouts, GuardedRequest, GuardedResolver,
+    SystemResolver, blocked_error,
 };
 pub use policy::{
     EgressPolicy, check_url_literal, embedded_ipv4, is_blocked_ip, validate_outbound_url,

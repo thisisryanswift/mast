@@ -9,7 +9,7 @@ use mast_crypto::{
     EnvelopeAad, SealedRecord, VaultKeyRing, decrypt_blob, decrypt_record, encrypt_blob,
     encrypt_record, generate_session_token,
 };
-use mast_egress::{EgressClient, EgressClientPool, EgressPolicy, EgressTimeouts};
+use mast_egress::{EgressClient, EgressClientPool, EgressPolicy, EgressTimeouts, GuardedRequest};
 use mast_store::Store;
 use reqwest::Response;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -195,6 +195,13 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         })
     }
 
+    /// Replaces the outbound client pool, for example to use another DNS source. The
+    /// pool applies each Service's egress policy whatever it is built from.
+    pub fn with_egress_pool(mut self, egress: EgressClientPool) -> Self {
+        self.egress = Arc::new(egress);
+        self
+    }
+
     /// The client for one egress policy. MCP and OAuth requests of a Service share it.
     pub(crate) fn client(&self, policy: &EgressPolicy) -> MastResult<EgressClient> {
         self.egress.client(policy, EgressTimeouts::default())
@@ -221,6 +228,30 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         }
     }
 
+    /// Reloads a Service whose lock the caller holds. An Admin may have narrowed its egress
+    /// policy since `seen` was read. Fails if it is gone, disabled, or another endpoint.
+    async fn reload_locked(
+        &self,
+        guard: &ServiceCredentialGuard,
+        seen: &Service,
+    ) -> MastResult<Service> {
+        let current = self
+            .store
+            .get_service_by_id(&guard.service_id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("Service".into()))?;
+        require_oauth(&current)?;
+        if current.vault_id != seen.vault_id
+            || current.service_kind != seen.service_kind
+            || current.upstream_url != seen.upstream_url
+        {
+            return Err(MastError::Conflict(
+                "Service endpoint changed; retry".into(),
+            ));
+        }
+        Ok(current)
+    }
+
     /// Takes the policy explicitly because the Service may not have been saved yet.
     pub async fn discover_metadata(
         &self,
@@ -237,9 +268,11 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         require_secure_discovery(&resource, &resource)?;
         let well_known = metadata_url(&resource, "oauth-protected-resource", true);
         let client = self.client(policy)?;
-        let response = client.get(well_known)?.timeout(OAUTH_TIMEOUT).send().await;
+        let response = checked_send(client.get(well_known)?.timeout(OAUTH_TIMEOUT)).await;
         let metadata: ResourceMetadata = match response {
             Ok(response) if response.status().is_success() => read_json(response).await?,
+            // Refused by policy, not missing: do not try the same host another way.
+            Err(error @ MastError::Forbidden(_)) => return Err(error),
             _ => {
                 let response =
                     checked_send(client.get(resource.clone())?.timeout(OAUTH_TIMEOUT)).await?;
@@ -453,7 +486,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 url.into()
             }
         };
-        let _lock = self.lock_service_credentials(&service.id).await;
+        let guard = self.lock_service_credentials(&service.id).await;
+        let service = &self.reload_locked(&guard, service).await?;
         self.keyring.get(&service.vault_id)?;
         let resource = service_endpoint(service)?;
         let (registration, dynamic, issuer_required) = match self
@@ -927,7 +961,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         observed: Option<[u8; 32]>,
         forced: bool,
     ) -> MastResult<UpstreamAuthHeader> {
-        let _lock = self.lock_service_credentials(&service.id).await;
+        let guard = self.lock_service_credentials(&service.id).await;
+        let service = &self.reload_locked(&guard, service).await?;
         let (credential, record) = self.tokens(service).await?;
         let StoredTokens {
             tokens,
@@ -1456,7 +1491,7 @@ fn resource_metadata_challenge(value: &str) -> Option<&str> {
     })
 }
 
-async fn checked_send(request: reqwest::RequestBuilder) -> MastResult<Response> {
+async fn checked_send(request: GuardedRequest) -> MastResult<Response> {
     request
         .send()
         .await

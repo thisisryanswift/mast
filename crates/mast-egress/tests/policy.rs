@@ -97,7 +97,12 @@ fn only_ordinary_global_unicast_ipv6_is_public() {
         "2001::1",
         "2001:0:ffff::1",
         "2001:2::1",
+        "2001:1::1",
         "2001:2:0:ffff::1",
+        "2001:2:1::1",
+        "2001:30::1",
+        "2001:3f:ffff::1",
+        "2001:1ff:ffff::1",
         "2001:10::1",
         "2001:1f:ffff::1",
         "2001:20::1",
@@ -117,9 +122,7 @@ fn only_ordinary_global_unicast_ipv6_is_public() {
         assert!(is_blocked_ip(ip.parse().unwrap()), "{ip}");
     }
     for ip in [
-        "2001:1::1",
-        "2001:2:1::1",
-        "2001:30::1",
+        "2001:200::1",
         "2001:db7::1",
         "2001:db9::1",
         "2001:4860:4860::8888",
@@ -138,7 +141,8 @@ fn allowing_a_translation_prefix_still_checks_the_embedded_ipv4() {
         ("::ffff:0:0:0/96", "::ffff:0:"),
         ("::/96", "::"),
         ("64:ff9b::/96", "64:ff9b::"),
-        ("64:ff9b:1::/48", "64:ff9b:1::"),
+        ("64:ff9b:1::/96", "64:ff9b:1::"),
+        ("64:ff9b:1:a00::/96", "64:ff9b:1:a00::"),
     ] {
         let allowed = policy(&[prefix], false);
         assert!(!blocked(&allowed, &format!("{format}8.8.8.8")), "{prefix}");
@@ -158,18 +162,72 @@ fn allowing_a_translation_prefix_still_checks_the_embedded_ipv4() {
 
 /// RFC 6052 section 2.2 places the IPv4 address differently per prefix length.
 #[test]
-fn every_layout_of_the_local_nat64_prefix_is_decoded() {
+fn local_nat64_is_read_with_the_layout_of_the_allowed_prefix() {
+    // 8.8.8.8, then 169.254.169.254, in each layout.
+    for (prefix, public, metadata) in [
+        (
+            "64:ff9b:1::/48",
+            "64:ff9b:1:808:8:800::",
+            "64:ff9b:1:a9fe:a9:fe00::",
+        ),
+        (
+            "64:ff9b:1::/56",
+            "64:ff9b:1:8:8:808::",
+            "64:ff9b:1:a9:fe:a9fe::",
+        ),
+        (
+            "64:ff9b:1::/64",
+            "64:ff9b:1:0:8:808:800:0",
+            "64:ff9b:1:0:a9:fea9:fe00:0",
+        ),
+        (
+            "64:ff9b:1::/96",
+            "64:ff9b:1::808:808",
+            "64:ff9b:1::a9fe:a9fe",
+        ),
+    ] {
+        let allowed = policy(&[prefix], false);
+        assert!(!blocked(&allowed, public), "{prefix}");
+        assert!(blocked(&allowed, metadata), "{prefix}");
+        // Allowing a wider range must not open what a longer translator prefix reaches.
+        assert!(blocked(&policy(&["64:ff9b:1::/48"], true), metadata));
+        assert!(blocked(&policy(&["::/0"], true), metadata), "{prefix}");
+    }
     let allowed = policy(&["64:ff9b:1::/48"], false);
     for ip in [
-        "64:ff9b:1:a9fe:a9:fe00::",      // /48 layout of 169.254.169.254
-        "64:ff9b:1:12a9:fe:a9fe::",      // /56
-        "64:ff9b:1:1234:a9:fea9:fe00:0", // /64
-        "64:ff9b:1:1234::a9fe:a9fe",     // /96
-        "64:ff9b:1::",                   // 0.0.0.0 in every layout
+        // 0.0.0.0 or 0.0.0.1 to a /48 translator, with a public address in ignored bits.
+        "64:ff9b:1::8.8.8.8",
+        "64:ff9b:1:0:0:100:808:808",
+        // Metadata to a /48 translator, with a public address in ignored bits.
+        "64:ff9b:1:a9fe:a9:fe00:808:808",
+        // Public to a /48 translator, metadata to a /96 one.
+        "64:ff9b:1:808:8:800:a9fe:a9fe",
+        "64:ff9b:1::",
     ] {
         assert!(blocked(&allowed, ip), "{ip}");
     }
-    assert!(!blocked(&allowed, "64:ff9b:1:808:8:800::"));
+    // A length no layout uses declares none, so every reading has to be allowed.
+    for prefix in ["64:ff9b::/32", "64:ff9b:1::/52", "64:ff9b:1::/80"] {
+        assert!(blocked(&policy(&[prefix], false), "64:ff9b:1::8.8.8.8"));
+    }
+    // Unassigned space next to the known prefixes gets no benefit of the doubt.
+    assert!(blocked(
+        &policy(&["64:ff9b::/32"], false),
+        "64:ff9b:2::169.254.169.254"
+    ));
+}
+
+#[test]
+fn allowing_a_tunnel_prefix_still_checks_its_ipv4_endpoints() {
+    let sixto4 = policy(&["2002::/16"], false);
+    assert!(!blocked(&sixto4, "2002:808:808::1"));
+    assert!(blocked(&sixto4, "2002:7f00:1::1"));
+    assert!(blocked(&sixto4, "2002:a9fe:a9fe::1"));
+    let teredo = policy(&["2001::/32"], false);
+    // Server 8.8.8.8, client 8.8.4.4 and then 10.0.0.1, inverted.
+    assert!(!blocked(&teredo, "2001:0:808:808::f7f7:fbfb"));
+    assert!(blocked(&teredo, "2001:0:808:808::f5ff:fffe"));
+    assert!(blocked(&teredo, "2001:0:a00:1::f7f7:fbfb"));
 }
 
 #[test]
@@ -182,6 +240,8 @@ fn embedded_ipv4_ignores_native_addresses() {
     }
     assert!(!blocked(&policy(&["::1/128"], false), "::1"));
     assert!(blocked(&policy(&["::/96"], false), "::"));
+    // Loopback has to be named, not merely covered.
+    assert!(blocked(&policy(&["::/96"], false), "::1"));
 }
 
 #[test]

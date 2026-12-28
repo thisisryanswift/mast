@@ -65,6 +65,22 @@ pub struct OAuthClientBody {
     token_auth_method: Option<String>,
 }
 
+impl OAuthClientBody {
+    /// Whether this names exactly the saved endpoints, so that using it neither runs
+    /// discovery nor contacts anything new.
+    fn keeps_endpoints(&self, saved: &OAuth21ClientSecretPayload) -> bool {
+        let same = |raw: &Option<String>, saved: Option<&str>| {
+            let raw = raw.as_deref().map(str::trim).filter(|raw| !raw.is_empty());
+            let normalized = raw.and_then(|raw| Url::parse(raw).ok()).map(String::from);
+            raw.is_some() == normalized.is_some()
+                && (normalized.as_deref() == saved || raw == saved)
+        };
+        same(&self.authorize_url, Some(&saved.authorization_endpoint))
+            && same(&self.token_url, Some(&saved.token_endpoint))
+            && same(&self.issuer, saved.issuer.as_deref())
+    }
+}
+
 fn parse_oauth_token_auth_method(raw: Option<&str>) -> ApiResult<bool> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("post") | Some("client_secret_post") => Ok(false),
@@ -972,6 +988,20 @@ pub async fn patch(
     let (_, service) = editable_service(&state, &auth, &id).await?;
     let guard = state.oauth.lock_service_credentials(&service.id).await;
     let (vault, mut service) = editable_service(&state, &auth, &id).await?;
+    // The Admin opened private addresses for these endpoints, not for any an editor picks.
+    // Judged by the saved settings, before this request changes or contacts anything.
+    let endpoints_locked = auth.user.role != UserRole::Admin
+        && service_egress_policy(&service).map_or(true, |policy| policy.has_overrides());
+    if endpoints_locked && let Some(client) = &body.oauth_client {
+        let saved = state
+            .oauth
+            .read_oauth_client_locked(&guard, &service)
+            .await?;
+        require_egress_admin(
+            &auth,
+            !saved.is_some_and(|saved| client.keeps_endpoints(&saved)),
+        )?;
+    }
     if let Some(name) = body.display_name {
         if name.trim().is_empty() {
             return Err(ApiError::validation("display_name cannot be empty"));
@@ -983,13 +1013,7 @@ pub async fn patch(
         let parsed = parse_upstream_url(&url)?;
         require_loopback_admin(&auth, Some(&parsed))?;
         if service.upstream_url.as_deref() != Some(parsed.as_str()) {
-            if service.service_kind == ServiceKind::McpRemote {
-                // The Admin opened private addresses for the old endpoint, not for any other.
-                require_egress_admin(
-                    &auth,
-                    McpEgressConfig::from_service(&service)?.has_overrides(),
-                )?;
-            }
+            require_egress_admin(&auth, endpoints_locked)?;
             url_changed = true;
             service.upstream_url = Some(parsed);
         }

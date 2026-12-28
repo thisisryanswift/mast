@@ -706,3 +706,27 @@ fn channel_egress_defaults_to_strict_and_round_trips() {
         assert!(matches!(parse(bad), Err(MastError::Validation(_))));
     }
 }
+
+#[test]
+fn short_ntfy_topics_are_hidden_completely() {
+    for (topic, shown) in [
+        ("a", ""),
+        ("abc", ""),
+        ("abcd", ""),
+        ("elevenchars", ""),
+        ("twelve-chars", "twe"),
+    ] {
+        let config = ChannelConfig::Ntfy {
+            base_url: "https://ntfy.example.test".into(),
+            topic: topic.into(),
+            bearer_token: None,
+            priority: None,
+            tags: vec![],
+            allow_quick_actions: false,
+            egress: ChannelEgress::default(),
+        };
+        let preview = format!("ntfy https://ntfy.example.test/{shown}…");
+        assert_eq!(config.redacted_target_preview(), preview);
+        assert_eq!(format!("{config:?}"), format!("ChannelConfig({preview})"));
+    }
+}

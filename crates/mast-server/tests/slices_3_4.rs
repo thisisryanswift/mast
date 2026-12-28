@@ -2120,3 +2120,147 @@ async fn oidc_exchange_never_connects_to_a_private_provider_without_opt_in() {
         "a blocked provider received a connection"
     );
 }
+
+#[tokio::test]
+async fn only_an_admin_moves_endpoints_under_egress_overrides() {
+    use mast_core::ServiceId;
+    use mast_store::{AuditRepo, CredentialRepo};
+
+    let mut h = Harness::start().await;
+    // Any request MAST sends would arrive here.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let vault = h.setup().await;
+    let services = format!("/api/v1/vaults/{vault}/services");
+    let client = json!({"client_id": "saved", "client_secret": "s1",
+                        "authorize_url": format!("{base}/authorize"),
+                        "token_url": format!("{base}/token"), "issuer": base});
+    let mut ids = Vec::new();
+    for (slug, body) in [
+        (
+            "http-oauth",
+            json!({"service_kind": "http_upstream", "auth_mode": "oauth21", "oauth_client": client}),
+        ),
+        (
+            "mcp-oauth",
+            json!({"service_kind": "mcp_remote", "auth_mode": "oauth21", "oauth_client": client}),
+        ),
+        (
+            "http-cidr",
+            json!({"service_kind": "http_upstream", "auth_mode": "static_bearer",
+                   "static_secret": {"value": "v"},
+                   "proxy_config": {"allow_loopback": false, "allowed_cidrs": ["10.0.0.0/8"]}}),
+        ),
+        (
+            "generic",
+            json!({"service_kind": "generic_secret", "auth_mode": "http_basic",
+                   "generic_login": {"username": "u", "password": "p"}}),
+        ),
+        // No overrides, so an editor may move it.
+        (
+            "public",
+            json!({"service_kind": "http_upstream", "auth_mode": "none",
+                   "upstream_url": "https://api.example.test/"}),
+        ),
+    ] {
+        let mut request =
+            json!({"slug": slug, "display_name": slug, "upstream_url": format!("{base}/api")});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        let created = h.post(&services, request).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+        ids.push(created.body["service"]["id"].as_str().unwrap().to_owned());
+    }
+    let admin = h.cookie.clone();
+    let (bob_id, _) = sign_in_member(&mut h).await;
+    let bob = h.cookie.clone();
+    h.cookie = admin.clone();
+    let added = h
+        .post(
+            &format!("/api/v1/vaults/{vault}/members"),
+            json!({"user_id": bob_id, "role": "editor"}),
+        )
+        .await;
+    assert!(added.status.is_success(), "{:?}", added.body);
+    h.cookie = bob;
+
+    let edited = |changes: Value| {
+        let mut client = client.clone();
+        client
+            .as_object_mut()
+            .unwrap()
+            .extend(changes.as_object().unwrap().clone());
+        json!({"display_name": "Changed", "oauth_client": client})
+    };
+    let move_url = json!({"display_name": "Changed", "upstream_url": format!("{base}/other")});
+    let withdraw = json!({"upstream_url": "https://other.example.test/",
+                          "proxy_config": {"allow_loopback": false, "allowed_cidrs": []}});
+    let mut refused: Vec<(&String, Value)> = Vec::new();
+    for id in &ids[..2] {
+        refused.extend([
+            (id, edited(json!({"token_url": format!("{base}/other")}))),
+            (
+                id,
+                edited(json!({"authorize_url": format!("{base}/other")})),
+            ),
+            (id, edited(json!({"issuer": format!("{base}/other")}))),
+            (id, edited(json!({"issuer": null}))),
+            // Leaving one out would run discovery.
+            (id, edited(json!({"token_url": null}))),
+            (id, json!({"oauth_client": {"client_id": "x"}})),
+            (id, withdraw.clone()),
+        ]);
+    }
+    refused.extend(ids[..4].iter().map(|id| (id, move_url.clone())));
+    for (id, body) in refused {
+        let service_id = ServiceId::from(id.as_str());
+        let path = format!("/api/v1/services/{id}");
+        let store = h.state.store.clone();
+        let snapshot = async || {
+            (
+                format!("{:?}", store.get_service_by_id(&service_id).await.unwrap()),
+                format!(
+                    "{:?}",
+                    store
+                        .list_credentials_for_service(&service_id)
+                        .await
+                        .unwrap()
+                ),
+                store.list_all_audit_events_ordered().await.unwrap().len(),
+            )
+        };
+        let before = snapshot().await;
+        let reply = h.send(Method::PATCH, &path, Some(body.clone()), true).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{body} {:?}",
+            reply.body
+        );
+        assert_eq!(snapshot().await, before, "{body}");
+    }
+    let connection = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+    assert!(connection.is_err(), "a refused edit contacted the network");
+
+    // Rotating the client secret at the saved endpoints is still an editor's job.
+    for id in &ids[..2] {
+        let path = format!("/api/v1/services/{id}");
+        let body = edited(json!({"client_secret": "s2"}));
+        let reply = h.send(Method::PATCH, &path, Some(body), true).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    }
+    let public = format!("/api/v1/services/{}", ids[4]);
+    let body = json!({"upstream_url": "https://other.example.test/"});
+    let reply = h.send(Method::PATCH, &public, Some(body), true).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    h.cookie = admin;
+    for id in &ids[..4] {
+        let path = format!("/api/v1/services/{id}");
+        let reply = h
+            .send(Method::PATCH, &path, Some(move_url.clone()), true)
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    }
+}

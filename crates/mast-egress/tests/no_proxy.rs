@@ -27,6 +27,10 @@ fn proxy_environment_variables_are_ignored() {
         let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
         let url = Url::parse(&format!("http://{}/", direct.local_addr().unwrap())).unwrap();
+        for name in ["NO_PROXY", "no_proxy"] {
+            // SAFETY: as below. An inherited exemption would bypass the proxy by itself.
+            unsafe { std::env::remove_var(name) };
+        }
         for name in [
             "http_proxy",
             "HTTP_PROXY",

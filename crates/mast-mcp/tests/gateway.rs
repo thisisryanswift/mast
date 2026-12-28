@@ -2127,3 +2127,111 @@ async fn a_held_call_is_refused_if_egress_was_narrowed_meanwhile() {
     );
     assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
 }
+
+/// The caller read the Service before an Admin changed it.
+#[tokio::test]
+async fn oauth_uses_the_saved_service_not_the_callers_snapshot() {
+    type Change = fn(&mut Service);
+    type Expected = fn(&MastError) -> bool;
+    let changes: [(&str, Change, Expected); 3] = [
+        (
+            "narrowed",
+            |service| service.config_json = "{}".into(),
+            |error| matches!(error, MastError::Forbidden(m) if m.contains("egress policy")),
+        ),
+        (
+            "disabled",
+            |service| service.enabled = false,
+            |error| matches!(error, MastError::Forbidden(m) if m.contains("does not accept")),
+        ),
+        (
+            "moved",
+            |service| service.upstream_url = Some("https://moved.example.test/".into()),
+            |error| matches!(error, MastError::Conflict(_)),
+        ),
+    ];
+    let start = async |fixture: &Fixture| {
+        fixture
+            .oauth
+            .start_oauth_flow(
+                &fixture.service,
+                &fixture.user.id,
+                OAuthCallbackMode::PasteRedirect,
+                "https://mast.example.test",
+                None,
+                &[],
+            )
+            .await
+            .err()
+            .expect("stale Service must be refused")
+    };
+    for (name, change, expected) in changes {
+        let fixture = Fixture::new().await;
+        let mut saved = fixture.service.clone();
+        change(&mut saved);
+        fixture.store.update_service(&saved).await.unwrap();
+        let error = start(&fixture).await;
+        assert!(expected(&error), "{name}: {error:?}");
+        assert!(fixture.mock.registrations.lock().await.is_empty());
+
+        let fixture = Fixture::new().await;
+        let expired = now_ms() - 1_000;
+        fixture
+            .seed_tokens(&fixture.service, "old", Some("initial-refresh"), expired)
+            .await;
+        let mut saved = fixture.service.clone();
+        change(&mut saved);
+        fixture.store.update_service(&saved).await.unwrap();
+        let error = fixture
+            .oauth
+            .get_valid_access_token(&fixture.service, now_ms())
+            .await
+            .unwrap_err();
+        assert!(expected(&error), "{name}: {error:?}");
+        assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 0);
+    }
+    let fixture = Fixture::new().await;
+    fixture
+        .store
+        .delete_service(&fixture.service.id)
+        .await
+        .unwrap();
+    assert!(matches!(start(&fixture).await, MastError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn discovery_stops_at_the_first_egress_refusal() {
+    use mast_egress::{EgressClientPool, EgressPolicy};
+    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+    /// Answers with a blocked address once, then with an allowed one.
+    struct Rebinding(AtomicUsize);
+    impl Resolve for Rebinding {
+        fn resolve(&self, _: Name) -> Resolving {
+            let ip = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => [10, 0, 0, 1],
+                _ => [127, 0, 0, 1],
+            };
+            let address = std::net::SocketAddr::from((ip, 0));
+            Box::pin(async move { Ok(Box::new(std::iter::once(address)) as Addrs) })
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let resolver = Arc::new(Rebinding(AtomicUsize::new(0)));
+    let fixture = Fixture::new().await;
+    let oauth = OAuthManager::new(fixture.store.clone(), fixture.keyring.clone())
+        .unwrap()
+        .with_egress_pool(EgressClientPool::with_resolver(resolver.clone()));
+    let result = oauth
+        .discover_metadata(
+            &format!("https://mcp.example.test:{port}/mcp"),
+            &EgressPolicy::new(Vec::new(), true),
+        )
+        .await;
+    assert!(matches!(result, Err(MastError::Forbidden(_))), "{result:?}");
+    assert_eq!(resolver.0.load(Ordering::SeqCst), 1, "no second attempt");
+    let connection = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+    assert!(connection.is_err());
+}

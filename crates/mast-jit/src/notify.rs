@@ -14,7 +14,9 @@ use mast_core::{
     SecretString, UserId,
 };
 use mast_crypto::Key256;
-use mast_egress::{EgressClientPool, EgressPolicy, EgressTimeouts, check_url_literal};
+use mast_egress::{
+    EgressClientPool, EgressPolicy, EgressTimeouts, GuardedRequest, check_url_literal,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha512};
@@ -29,6 +31,8 @@ const DEFAULT_NTFY_PRIORITY: u8 = 4;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("mast/", env!("CARGO_PKG_VERSION"));
 const MAX_ALLOW_CIDRS: usize = 64;
+/// Shorter ntfy topics are hidden completely: a prefix would give away too much of them.
+const MIN_PREVIEWED_TOPIC: usize = 12;
 
 /// Sanitized summary of a pending Approval Request. Never carries Credential material
 /// or raw tool arguments — only scrubbed previews and identifiers.
@@ -238,13 +242,17 @@ impl ChannelConfig {
     }
 
     /// Redacted target for UI DTOs: scheme + host only (no path, query, userinfo,
-    /// or tokens); ntfy topics are truncated because they act as shared secrets.
+    /// or tokens); ntfy topics act as shared secrets, so only the start of a
+    /// long one is shown.
     pub fn redacted_target_preview(&self) -> String {
         match self {
             Self::Ntfy {
                 base_url, topic, ..
             } => {
-                let shown: String = topic.chars().take(3).collect();
+                let shown = topic
+                    .get(..3)
+                    .filter(|_| topic.len() >= MIN_PREVIEWED_TOPIC)
+                    .unwrap_or_default();
                 format!("ntfy {}/{shown}…", origin_preview(base_url))
             }
             Self::Matrix { webhook_url, .. } => format!("matrix {}/…", origin_preview(webhook_url)),
@@ -427,7 +435,7 @@ impl HttpNotificationDispatcher {
         })
     }
 
-    async fn deliver(&self, request: reqwest::RequestBuilder) -> MastResult<DeliveryResult> {
+    async fn deliver(&self, request: GuardedRequest) -> MastResult<DeliveryResult> {
         match request.send().await {
             Ok(response) => {
                 let status = response.status();

@@ -7,13 +7,18 @@ use std::time::Duration;
 
 use mast_core::{MastError, MastResult};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{Method, RequestBuilder};
+use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::{Body, Method, RequestBuilder, Response};
+use serde::Serialize;
 use url::Url;
 
 use crate::policy::{EgressPolicy, check_addresses, check_url_literal, lookup};
 
 /// Policies come from stored configuration, so only a runaway caller reaches this.
 const MAX_CLIENTS: usize = 256;
+/// Idle connections kept per upstream and client, and for how long.
+const MAX_IDLE_PER_HOST: usize = 8;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Resolves through the operating system.
 #[derive(Clone, Copy, Debug, Default)]
@@ -112,7 +117,9 @@ impl EgressClient {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(GuardedResolver::new(policy.clone(), resolver)))
-            .connect_timeout(timeouts.connect);
+            .connect_timeout(timeouts.connect)
+            .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
+            .pool_idle_timeout(IDLE_TIMEOUT);
         if let Some(read) = timeouts.read {
             builder = builder.read_timeout(read);
         }
@@ -132,17 +139,65 @@ impl EgressClient {
     }
 
     /// Starts a request, refusing a prohibited IP literal before anything is sent.
-    pub fn request(&self, method: Method, url: Url) -> MastResult<RequestBuilder> {
+    pub fn request(&self, method: Method, url: Url) -> MastResult<GuardedRequest> {
         check_url_literal(&url, &self.policy)?;
-        Ok(self.client.request(method, url))
+        Ok(GuardedRequest(self.client.request(method, url)))
     }
 
-    pub fn get(&self, url: Url) -> MastResult<RequestBuilder> {
+    pub fn get(&self, url: Url) -> MastResult<GuardedRequest> {
         self.request(Method::GET, url)
     }
 
-    pub fn post(&self, url: Url) -> MastResult<RequestBuilder> {
+    pub fn post(&self, url: Url) -> MastResult<GuardedRequest> {
         self.request(Method::POST, url)
+    }
+}
+
+/// A request whose URL has passed [`check_url_literal`] and can no longer change. Wraps
+/// [`RequestBuilder`] because that type gives out its unguarded client (`build_split`).
+#[derive(Debug)]
+#[must_use = "a request does nothing until it is sent"]
+pub struct GuardedRequest(RequestBuilder);
+
+impl GuardedRequest {
+    pub fn header<K, V>(self, name: K, value: V) -> Self
+    where
+        HeaderName: TryFrom<K>,
+        <HeaderName as TryFrom<K>>::Error: Into<http::Error>,
+        HeaderValue: TryFrom<V>,
+        <HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
+    {
+        Self(self.0.header(name, value))
+    }
+
+    pub fn basic_auth(self, username: &str, password: Option<&str>) -> Self {
+        Self(self.0.basic_auth(username, password))
+    }
+
+    pub fn bearer_auth(self, token: &str) -> Self {
+        Self(self.0.bearer_auth(token))
+    }
+
+    pub fn body(self, body: impl Into<Body>) -> Self {
+        Self(self.0.body(body))
+    }
+
+    pub fn json<T: Serialize + ?Sized>(self, json: &T) -> Self {
+        Self(self.0.json(json))
+    }
+
+    pub fn form<T: Serialize + ?Sized>(self, form: &T) -> Self {
+        Self(self.0.form(form))
+    }
+
+    /// Whole-request timeout, overriding [`EgressTimeouts::total`].
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Self(self.0.timeout(timeout))
+    }
+
+    /// Names are resolved and checked here. See [`blocked_error`] for refusals.
+    pub async fn send(self) -> Result<Response, reqwest::Error> {
+        self.0.send().await
     }
 }
 

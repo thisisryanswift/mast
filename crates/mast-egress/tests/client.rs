@@ -229,3 +229,44 @@ async fn tls_offers_the_post_quantum_hybrid_group() {
     let share = [0x11, 0xec, 0x04, 0xc0];
     assert!(hello.await.unwrap().windows(4).any(|w| w == share));
 }
+
+#[tokio::test]
+async fn idle_connections_are_bounded() {
+    const REQUESTS: usize = 20;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let open = Arc::new(AtomicUsize::new(0));
+    let count = open.clone();
+    // Answers only once every connection is open, so none can be reused early.
+    let all_open = Arc::new(tokio::sync::Barrier::new(REQUESTS));
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (count, all_open) = (count.clone(), all_open.clone());
+            tokio::spawn(async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0; 4096];
+                let _ = stream.read(&mut buffer).await;
+                all_open.wait().await;
+                stream.write_all(OK.as_bytes()).await.unwrap();
+                while stream.read(&mut buffer).await.is_ok_and(|n| n > 0) {}
+                count.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let pool = EgressClientPool::new();
+    let client = client(&pool, &loopback());
+    let requests: Vec<_> = (0..REQUESTS)
+        .map(|_| tokio::spawn(client.get(url.clone()).unwrap().send()))
+        .collect();
+    for request in requests {
+        request.await.unwrap().unwrap().bytes().await.unwrap();
+    }
+    for _ in 0..200 {
+        if open.load(Ordering::SeqCst) <= 8 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} idle connections", open.load(Ordering::SeqCst));
+}

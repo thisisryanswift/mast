@@ -1719,11 +1719,13 @@ dependencies = [
 name = "mast-egress"
 version = "0.1.0"
 dependencies = [
+ "http",
  "ipnet",
  "mast-core",
  "mast-crypto",
  "reqwest",
  "rustls",
+ "serde",
  "tokio",
  "url",
  "webpki-roots",
