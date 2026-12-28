@@ -92,18 +92,19 @@ impl CallAccess {
         now_ms: i64,
     ) -> MastResult<(Service, Grant)> {
         store
-            .list_tokens_for_agent(&self.agent.id)
+            .get_agent_token_by_id(&self.token_id)
             .await?
-            .iter()
-            .find(|token| token.id == self.token_id)
             .filter(|token| {
-                token.revoked_at.is_none() && token.expires_at.is_none_or(|expiry| expiry > now_ms)
+                token.agent_id == self.agent.id
+                    && token.revoked_at.is_none()
+                    && token.expires_at.is_none_or(|expiry| expiry > now_ms)
             })
             .ok_or_else(unauthorized)?;
-        let (service, grant) = current_grant(store, &self.agent.id, &self.service.id, now_ms)
-            .await?
-            .filter(|(_, grant)| grant.id == self.grant.id)
-            .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
+        let (service, grant) =
+            current_grant_inner(store, &self.agent.id, &self.service.id, now_ms, false)
+                .await?
+                .filter(|(_, grant)| grant.id == self.grant.id)
+                .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
         require_unchanged(&service, &self.service)?;
         if !keyring.is_unlocked(&service.vault_id) {
             return Err(MastError::VaultLocked(service.vault_id.to_string()));
@@ -141,14 +142,25 @@ pub(super) async fn current_grant<S: Store + ?Sized>(
     service_id: &ServiceId,
     now_ms: i64,
 ) -> MastResult<Option<(Service, Grant)>> {
+    current_grant_inner(store, agent_id, service_id, now_ms, true).await
+}
+
+async fn current_grant_inner<S: Store + ?Sized>(
+    store: &S,
+    agent_id: &AgentId,
+    service_id: &ServiceId,
+    now_ms: i64,
+    include_catalog: bool,
+) -> MastResult<Option<(Service, Grant)>> {
     let Some(agent) = store.get_agent_by_id(agent_id).await? else {
         return Ok(None);
     };
-    let Some(service) = store
-        .get_service_by_id(service_id)
-        .await?
-        .filter(|service| require_service(service).is_ok())
-    else {
+    let service = if include_catalog {
+        store.get_service_by_id(service_id).await?
+    } else {
+        store.get_service_by_id_without_catalog(service_id).await?
+    };
+    let Some(service) = service.filter(|service| require_service(service).is_ok()) else {
         return Ok(None);
     };
     let Some(vault) = store.get_vault_by_id(&service.vault_id).await? else {

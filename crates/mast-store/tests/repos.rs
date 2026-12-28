@@ -1805,3 +1805,67 @@ async fn a_client_row_made_for_a_code_does_not_outlive_it() {
     assert_eq!(used.unwrap().client_name, "App");
     assert_eq!(row().await.unwrap().client_name, "Cached");
 }
+
+#[tokio::test]
+async fn lightweight_token_and_service_lookups_skip_catalog_and_sibling_tokens() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    s.update_service_discovered_tools(&f.service, Some(r#"[{"name":"read"}]"#), T0 + 10)
+        .await
+        .unwrap();
+
+    let full = s.get_service_by_id(&f.service.id).await.unwrap().unwrap();
+    assert_eq!(
+        full.discovered_tools_json.as_deref(),
+        Some(r#"[{"name":"read"}]"#)
+    );
+    let slim = s
+        .get_service_by_id_without_catalog(&f.service.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(slim.discovered_tools_json.is_none());
+    assert_eq!(slim.id, full.id);
+    assert_eq!(slim.vault_id, full.vault_id);
+    assert_eq!(slim.upstream_url, full.upstream_url);
+    assert_eq!(slim.config_json, full.config_json);
+    assert_eq!(slim.auth_mode, full.auth_mode);
+    assert_eq!(slim.enabled, full.enabled);
+    assert_eq!(slim.tools_synced_at, full.tools_synced_at);
+
+    let tok_a = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: f.agent.id.clone(),
+        label: "a".into(),
+        token_prefix: "mast_ag_aaaa".into(),
+        token_hash: vec![1; 64],
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+        created_at: T0,
+    };
+    let tok_b = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: f.agent.id.clone(),
+        label: "b".into(),
+        token_prefix: "mast_ag_bbbb".into(),
+        token_hash: vec![2; 64],
+        expires_at: Some(T0 + 500),
+        revoked_at: None,
+        last_used_at: None,
+        created_at: T0 + 1,
+    };
+    s.create_agent_token(&tok_a).await.unwrap();
+    s.create_agent_token(&tok_b).await.unwrap();
+
+    let got = s.get_agent_token_by_id(&tok_b.id).await.unwrap().unwrap();
+    assert_eq!(got.id, tok_b.id);
+    assert_eq!(got.agent_id, f.agent.id);
+    assert_eq!(got.expires_at, Some(T0 + 500));
+    assert!(
+        s.get_agent_token_by_id(&AgentTokenId::new())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

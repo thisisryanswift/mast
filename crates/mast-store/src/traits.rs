@@ -215,6 +215,12 @@ pub struct ServicePatch {
 pub trait ServiceRepo: Send + Sync {
     async fn create_service(&self, service: &Service) -> MastResult<()>;
     async fn get_service_by_id(&self, id: &ServiceId) -> MastResult<Option<Service>>;
+    /// Same as [`Self::get_service_by_id`], omitting `discovered_tools_json` for hot paths
+    /// (such as per-message SSE access checks) that do not inspect the cached tool catalog.
+    async fn get_service_by_id_without_catalog(
+        &self,
+        id: &ServiceId,
+    ) -> MastResult<Option<Service>>;
     async fn get_service_by_vault_slug(
         &self,
         vault_id: &VaultId,
@@ -298,6 +304,7 @@ pub trait AgentRepo: Send + Sync {
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool>;
 
     async fn create_agent_token(&self, token: &AgentToken) -> MastResult<()>;
+    async fn get_agent_token_by_id(&self, id: &AgentTokenId) -> MastResult<Option<AgentToken>>;
     /// Returns the token row for `token_prefix` as stored (including revoked/expired);
     /// the caller must constant-time compare `token_hash` and check revocation/expiry.
     async fn get_agent_token_by_prefix(&self, token_prefix: &str)

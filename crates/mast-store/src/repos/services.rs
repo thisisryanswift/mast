@@ -50,6 +50,24 @@ impl ServiceRepo for SqliteStore {
         )
     }
 
+    async fn get_service_by_id_without_catalog(
+        &self,
+        id: &ServiceId,
+    ) -> MastResult<Option<Service>> {
+        map_opt(
+            sqlx::query(
+                "SELECT id, vault_id, slug, display_name, service_kind, upstream_url, \
+                 mcp_transport, auth_mode, config_json, audit_redaction_mode, \
+                 NULL AS discovered_tools_json, tools_synced_at, enabled, created_at, updated_at \
+                 FROM services WHERE id = ?",
+            )
+            .bind(id.as_str())
+            .fetch_optional(self.pool())
+            .await,
+            rows::service,
+        )
+    }
+
     async fn get_service_by_vault_slug(
         &self,
         vault_id: &VaultId,

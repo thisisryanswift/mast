@@ -102,6 +102,16 @@ impl AgentRepo for SqliteStore {
         )
     }
 
+    async fn get_agent_token_by_id(&self, id: &AgentTokenId) -> MastResult<Option<AgentToken>> {
+        map_opt(
+            sqlx::query("SELECT * FROM agent_tokens WHERE id = ?")
+                .bind(id.as_str())
+                .fetch_optional(self.pool())
+                .await,
+            rows::agent_token,
+        )
+    }
+
     async fn get_agent_token_by_prefix(
         &self,
         token_prefix: &str,
