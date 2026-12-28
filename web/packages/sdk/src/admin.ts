@@ -151,6 +151,9 @@ export class MastAdminClient {
   createGrant(b: T.CreateGrantRequest) {
     return this.#post<{ grant: T.GrantDto }>("/grants", b);
   }
+  putGrantRules(id: string, b: T.PutGrantRulesRequest) {
+    return this.#put<{ grant: T.GrantDto }>(`/grants/${enc(id)}/rules`, b);
+  }
 
   // Approvals
   listApprovals(status?: T.ApprovalStatus) {

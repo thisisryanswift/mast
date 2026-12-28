@@ -180,6 +180,29 @@ pub fn constraints_match(constraints_json: &str, args: &Value) -> bool {
     Constraints::parse(constraints_json).is_ok_and(|constraints| constraints.matches(args))
 }
 
+/// Checks that a Policy Rule's constraints are ones the evaluator understands. Anything else
+/// would make an Allow or Ask rule never match and a Deny rule block unconditionally.
+/// The error names the problem without echoing constraint values.
+pub fn validate_constraints_json(constraints_json: &str) -> Result<(), String> {
+    Constraints::parse(constraints_json)
+        .map(drop)
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.starts_with("unknown field") {
+                // Names only the offending key and the supported ones.
+                message
+                    .split(" at line")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                "expected an object with arg_equals, arg_prefix (string values), \
+             arg_allowed_values (array values) and/or forbidden_keys (string array)"
+                    .to_owned()
+            }
+        })
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Constraints {

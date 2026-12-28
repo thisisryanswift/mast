@@ -313,9 +313,32 @@ pub struct GrantListFilter {
     pub vault_id: Option<VaultId>,
 }
 
+/// Input for [`GrantRepo::save_grant_policy`]. `None` settings keep their current value.
+#[derive(Clone, Debug)]
+pub struct GrantPolicyUpdate {
+    pub grant_id: GrantId,
+    pub unknown_tool_action: Option<UnknownToolAction>,
+    pub max_pending_approvals: Option<i64>,
+    pub deny_cooldown_seconds: Option<i64>,
+    /// The complete replacement rule set.
+    pub rules: Vec<PolicyRule>,
+    /// The rule IDs the caller based its edit on, in any order. A mismatch is a `Conflict`.
+    pub expected_rule_ids: Option<Vec<PolicyRuleId>>,
+    /// Appended in the same transaction, only if something changed.
+    pub audit_event: NewAuditEvent,
+    pub now_ms: i64,
+}
+
 #[async_trait]
 pub trait GrantRepo: Send + Sync {
     async fn create_grant(&self, grant: &Grant) -> MastResult<()>;
+    /// Atomically creates a Grant, its Policy Rules and the Audit Event recording them.
+    async fn create_grant_with_rules(
+        &self,
+        grant: &Grant,
+        rules: &[PolicyRule],
+        audit_event: NewAuditEvent,
+    ) -> MastResult<()>;
     async fn get_grant_by_id(&self, id: &GrantId) -> MastResult<Option<Grant>>;
     async fn get_grant_by_agent_and_service(
         &self,
@@ -340,6 +363,11 @@ pub trait GrantRepo: Send + Sync {
         grant_id: &GrantId,
         rules: &[PolicyRule],
     ) -> MastResult<()>;
+    /// Atomically updates settings, replaces every Policy Rule, revokes active Leases and
+    /// appends the Audit Event, returning the saved Grant. Saving an identical policy writes
+    /// nothing, so rule IDs and Leases survive. `Conflict` if the current rule IDs differ
+    /// from `expected_rule_ids`; nothing changes on error.
+    async fn save_grant_policy(&self, update: GrantPolicyUpdate) -> MastResult<Grant>;
     /// Atomically appends a single Policy Rule to its Grant inside `BEGIN IMMEDIATE` without
     /// overwriting concurrent rule edits.
     async fn append_policy_rule(&self, rule: &PolicyRule) -> MastResult<()>;

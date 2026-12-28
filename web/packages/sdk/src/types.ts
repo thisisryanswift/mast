@@ -131,6 +131,14 @@ export type OAuthClientSummaryDto = {
   token_auth_method: "post" | "basic";
 };
 
+export type DiscoveredToolDto = {
+  name: string;
+  /** Policy Rule capability matching exactly this tool (glob characters escaped). */
+  capability: string;
+  description: string | null;
+  input_schema?: Record<string, unknown>;
+};
+
 export type ServiceDto = {
   id: string;
   vault_id: string;
@@ -152,7 +160,7 @@ export type ServiceDto = {
   allowed_hosts?: string[];
   path_prefix?: string | null;
   mcp_endpoint_path: string;
-  discovered_tools: { name: string; description: string | null }[];
+  discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
   enabled: boolean;
   created_at: number;
@@ -198,7 +206,17 @@ export type PolicyRuleInput = {
   capability: string;
   effect: PolicyEffect;
   constraints?: Record<string, unknown>;
+  /** Keeps the stored constraints of this current rule verbatim. Not with `constraints`. */
+  constraints_from?: string;
   priority?: number;
+};
+
+export type PolicyRuleDto = {
+  id: string;
+  capability: string;
+  effect: PolicyEffect;
+  constraints: Record<string, unknown>;
+  priority: number;
 };
 
 export type GrantDto = {
@@ -212,7 +230,7 @@ export type GrantDto = {
   max_pending_approvals: number;
   deny_cooldown_seconds: number;
   revoked_at: number | null;
-  rules: (PolicyRuleInput & { id: string; constraints: Record<string, unknown>; priority: number })[];
+  rules: PolicyRuleDto[];
   owner_username?: string;
   direction?: "outgoing" | "inbound" | "self";
   mcp_endpoint_path?: string;
@@ -226,6 +244,16 @@ export type CreateGrantRequest = {
   max_pending_approvals?: number;
   deny_cooldown_seconds?: number;
   rules?: PolicyRuleInput[];
+};
+
+/** Saves settings and the complete rule set together. Omitted settings keep their value. */
+export type PutGrantRulesRequest = {
+  rules: PolicyRuleInput[];
+  unknown_tool_action?: "deny" | "ask";
+  max_pending_approvals?: number;
+  deny_cooldown_seconds?: number;
+  /** Rule IDs the edit is based on; `409 conflict` if the Grant's rules changed since. */
+  expected_rule_ids?: string[];
 };
 
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";

@@ -171,6 +171,8 @@ export type AuditRedactionMode = "keys_only" | "truncated_scrubbed";
 
 export type DiscoveredToolDto = {
   name: string;
+  /** Policy Rule capability matching exactly this tool (glob characters escaped). */
+  capability: string;
   description: string | null;
   input_schema?: Record<string, unknown>;
 };
@@ -339,6 +341,8 @@ export type PolicyRuleInput = {
   capability: string;
   effect: PolicyEffect;
   constraints?: Record<string, unknown>;
+  /** Keeps the stored constraints of this current rule verbatim. Not with `constraints`. */
+  constraints_from?: string;
   priority?: number;
 };
 
@@ -377,6 +381,15 @@ export type CreateGrantRequest = {
   max_pending_approvals?: number;
   deny_cooldown_seconds?: number;
   rules?: PolicyRuleInput[];
+};
+/** Saves settings and the complete rule set together. Omitted settings keep their value. */
+export type PutGrantRulesRequest = {
+  rules: PolicyRuleInput[];
+  unknown_tool_action?: UnknownToolAction;
+  max_pending_approvals?: number;
+  deny_cooldown_seconds?: number;
+  /** Rule IDs the edit is based on; `409 conflict` if the Grant's rules changed since. */
+  expected_rule_ids?: string[];
 };
 export type PatchGrantRequest = {
   unknown_tool_action?: UnknownToolAction;

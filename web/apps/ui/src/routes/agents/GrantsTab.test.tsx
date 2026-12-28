@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithApi, service, stubApi, vault } from "@/test/utils";
-import type { AgentDto, CreateGrantRequest, GrantDto } from "@/lib/types";
+import { ApiError } from "@/lib/api";
+import type { AgentDto, CreateGrantRequest, GrantDto, PutGrantRulesRequest } from "@/lib/types";
 import { AgentsPage } from "./AgentsPage";
 
 const mine: AgentDto = {
@@ -138,5 +139,68 @@ describe("Grants — Shared With My Agents (inbound cross-User Grants)", () => {
     const ownList = screen.getByText("My Services’ Grants").closest("div")!.parentElement!;
     expect(within(ownList).queryByText(/bob-bot/)).not.toBeInTheDocument();
     expect(within(ownList).getByText("claude-laptop")).toBeInTheDocument();
+  });
+});
+
+describe("Grants — saving an existing policy", () => {
+  const rule = (id: string, capability: string, effect: "allow" | "ask" | "deny") => ({
+    id,
+    capability,
+    effect,
+    constraints: {},
+    priority: 100,
+  });
+  const existing: GrantDto = {
+    ...grantFor({ agent_id: "01MINE", service_id: "01SVC" }),
+    id: "g1",
+    agent_slug: "claude-laptop",
+    direction: "self",
+    rules: [rule("r1", "create_issue", "ask")],
+  };
+  const effect = (tool: string, name: string) =>
+    within(screen.getByRole("group", { name: `Effect for ${tool}` })).getByRole("button", { name });
+
+  it("saves settings and rules in one request, and keeps the draft on 409 until reloaded", async () => {
+    let current = existing;
+    const api = stubApi({
+      listAgents: async () => ({ agents: [mine] }),
+      listVaults: async () => ({ vaults: [vault()] }),
+      listServices: async () => ({ services: [service()] }),
+      listGrants: async () => ({ grants: [current] }),
+      directory: async () => ({ users: [], agents: [] }),
+      putGrantRules: async (_id: string, b: PutGrantRulesRequest) => {
+        if (b.expected_rule_ids?.join() !== current.rules.map((r) => r.id).join()) {
+          throw new ApiError(409, "conflict", "changed");
+        }
+        current = { ...current, rules: b.rules.map((r, i) => rule(`new${i}`, r.capability, r.effect)) };
+        return { grant: current };
+      },
+    });
+    renderWithApi(<AgentsPage initialTab="grants" />, api);
+    await userEvent.click(await screen.findByRole("button", { name: /claude-laptop.*personal\/github/ }));
+    await userEvent.click(effect("list_repos", "allow"));
+
+    // Meanwhile an approval is promoted to Allow.
+    current = { ...existing, rules: [...existing.rules, rule("r2", "create_issue", "allow")] };
+    await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
+    expect(await screen.findByText(/changed while you were editing/i)).toBeInTheDocument();
+    expect(effect("list_repos", "allow")).toHaveAttribute("aria-pressed", "true");
+
+    await userEvent.click(screen.getByRole("button", { name: /discard draft and reload/i }));
+    expect(await screen.findByRole("group", { name: "Effect for create_issue (rule 2 of 2)" })).toBeInTheDocument();
+    expect(screen.queryByText(/changed while you were editing/i)).not.toBeInTheDocument();
+    expect(effect("list_repos", "allow")).toHaveAttribute("aria-pressed", "false");
+
+    await userEvent.click(effect("list_repos", "allow"));
+    await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
+    expect(await screen.findByText("Policy saved.")).toBeInTheDocument();
+    expect(api.putGrantRules).toHaveBeenLastCalledWith("g1", {
+      rules: [
+        { capability: "list_repos", effect: "allow" },
+        { capability: "create_issue", effect: "ask", priority: 100 },
+        { capability: "create_issue", effect: "allow", priority: 100 },
+      ],
+      expected_rule_ids: ["r1", "r2"],
+    });
   });
 });

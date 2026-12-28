@@ -38,7 +38,15 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
     async fn from_request(req: Request, state: &S) -> ApiResult<Self> {
         let bytes = axum::body::Bytes::from_request(req, state)
             .await
-            .map_err(|_| ApiError::validation("Could not read request body"))?;
+            .map_err(|rejection| {
+                ApiError::validation(
+                    if rejection.status() == http::StatusCode::PAYLOAD_TOO_LARGE {
+                        "Request body is too large (2 MiB limit)"
+                    } else {
+                        "Could not read request body"
+                    },
+                )
+            })?;
         let bytes: &[u8] = if bytes.iter().all(u8::is_ascii_whitespace) {
             b"{}"
         } else {

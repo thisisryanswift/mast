@@ -431,7 +431,8 @@ enum GrantCommand {
         /// Fallback for unmatched capabilities: deny or ask.
         #[arg(long, default_value = "deny")]
         unknown: String,
-        /// Repeatable rule in the form `<capability>=allow|ask|deny` (e.g. `list_*=allow`, `GET /v1/*=allow`).
+        /// Repeatable rule in the form `<capability>=allow|ask|deny` (e.g. `list_*=allow`, `GET /v1/**=allow`).
+        /// `*` stops at `/`; use `**` to match nested paths.
         #[arg(long = "rule")]
         rules: Vec<String>,
         #[command(flatten)]

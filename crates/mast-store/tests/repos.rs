@@ -1188,3 +1188,146 @@ async fn approvals_and_leases_for_a_replaced_endpoint_are_rejected() {
     assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
     s.create_lease(&lease, url).await.unwrap();
 }
+
+#[tokio::test]
+async fn saving_a_grant_policy_is_atomic_conditional_and_skips_no_ops() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let id = &f.grant.id;
+    let request = approval(&f.grant, &f.user.id, vec![1; 64]);
+    s.create_approval_request(&request, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+    let lease = |s: &SqliteStore| {
+        let (s, request, url) = (s.clone(), request.clone(), f.service.upstream_url.clone());
+        async move {
+            s.create_lease(&ttl_lease(&request), url.as_deref())
+                .await
+                .unwrap();
+        }
+    };
+    let leases = async |s: &SqliteStore| {
+        s.list_active_leases(&request.grant_id, &request.capability, T0)
+            .await
+            .unwrap()
+            .len()
+    };
+    let ids = async |s: &SqliteStore| -> Vec<PolicyRuleId> {
+        s.list_policy_rules(&f.grant.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    };
+    let update = |rules: Vec<PolicyRule>, expected: Option<Vec<PolicyRuleId>>| GrantPolicyUpdate {
+        grant_id: id.clone(),
+        unknown_tool_action: None,
+        max_pending_approvals: None,
+        deny_cooldown_seconds: None,
+        rules,
+        expected_rule_ids: expected,
+        audit_event: audit_event("grant.rules_replaced"),
+        now_ms: T0 + 5,
+    };
+    let audited = async |s: &SqliteStore| s.list_all_audit_events_ordered().await.unwrap().len();
+    // Two rules for one capability, one of them with priority 0, are distinct.
+    let policy = || {
+        vec![
+            rule(id, "send", PolicyEffect::Deny, 0),
+            rule(id, "send", PolicyEffect::Allow, 100),
+        ]
+    };
+
+    lease(&s).await;
+    let saved = s
+        .save_grant_policy(GrantPolicyUpdate {
+            unknown_tool_action: Some(UnknownToolAction::Ask),
+            ..update(policy(), Some(vec![]))
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.unknown_tool_action, UnknownToolAction::Ask);
+    assert_eq!(saved.max_pending_approvals, f.grant.max_pending_approvals);
+    assert_eq!(
+        format!("{:?}", s.get_grant_by_id(id).await.unwrap().unwrap()),
+        format!("{saved:?}")
+    );
+    assert_eq!((leases(&s).await, audited(&s).await), (0, 1));
+
+    // The same policy in another order, with new IDs, changes nothing.
+    lease(&s).await;
+    let before = ids(&s).await;
+    let mut reversed = policy();
+    reversed.reverse();
+    s.save_grant_policy(update(reversed, None)).await.unwrap();
+    assert_eq!(ids(&s).await, before);
+    assert_eq!((leases(&s).await, audited(&s).await), (1, 1));
+
+    // A rule promoted meanwhile makes the draft stale. Settings are not half-applied.
+    s.append_policy_rule(&rule(id, "other", PolicyEffect::Allow, 0))
+        .await
+        .unwrap();
+    let stale = s
+        .save_grant_policy(GrantPolicyUpdate {
+            unknown_tool_action: Some(UnknownToolAction::Deny),
+            ..update(vec![], Some(before))
+        })
+        .await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+    assert_eq!(ids(&s).await.len(), 3);
+    assert_eq!(
+        format!("{:?}", s.get_grant_by_id(id).await.unwrap().unwrap()),
+        format!("{saved:?}")
+    );
+    assert_eq!((leases(&s).await, audited(&s).await), (1, 1));
+
+    // Expected IDs are compared as a set, and saving never restores a revoked Grant.
+    s.update_grant(&Grant {
+        revoked_at: Some(T0 + 1),
+        ..saved
+    })
+    .await
+    .unwrap();
+    let mut current = ids(&s).await;
+    current.reverse();
+    let saved = s
+        .save_grant_policy(update(vec![], Some(current)))
+        .await
+        .unwrap();
+    assert_eq!(saved.revoked_at, Some(T0 + 1));
+    assert_eq!((ids(&s).await.len(), audited(&s).await), (0, 2));
+    assert!(matches!(
+        s.save_grant_policy(GrantPolicyUpdate {
+            grant_id: GrantId::new(),
+            ..update(vec![], None)
+        })
+        .await,
+        Err(MastError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn creating_a_grant_with_rules_is_all_or_nothing() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    s.delete_grant(&f.grant.id).await.unwrap();
+    let g = grant(&f.agent.id, &f.service.id, &f.user.id);
+    let duplicate = rule(&g.id, "x", PolicyEffect::Deny, 1);
+    let failed = s
+        .create_grant_with_rules(
+            &g,
+            &[duplicate.clone(), duplicate.clone()],
+            audit_event("grant.created"),
+        )
+        .await;
+    assert!(matches!(failed, Err(MastError::Conflict(_))), "{failed:?}");
+    assert!(s.get_grant_by_id(&g.id).await.unwrap().is_none());
+    assert!(s.list_all_audit_events_ordered().await.unwrap().is_empty());
+
+    s.create_grant_with_rules(&g, &[duplicate], audit_event("grant.created"))
+        .await
+        .unwrap();
+    assert_eq!(s.list_policy_rules(&g.id).await.unwrap().len(), 1);
+    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 1);
+}

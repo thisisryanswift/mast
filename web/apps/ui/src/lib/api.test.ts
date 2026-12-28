@@ -20,7 +20,7 @@ describe("api client", () => {
     await api.listVaults();
     await api.lockVault("v1");
     await api.patchVault("v1", { display_name: "x" });
-    await api.putGrantRules("g1", []);
+    await api.putGrantRules("g1", { rules: [] });
     fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
     await api.deleteAgent("a1");
 

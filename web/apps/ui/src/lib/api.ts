@@ -250,8 +250,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       get<{ grants: T.GrantDto[] }>(`/grants${qs(q)}`),
     createGrant: (b: T.CreateGrantRequest) => post<{ grant: T.GrantDto }>("/grants", b),
     patchGrant: (id: string, b: T.PatchGrantRequest) => patch<{ grant: T.GrantDto }>(`/grants/${enc(id)}`, b),
-    putGrantRules: (id: string, rules: T.PolicyRuleInput[]) =>
-      put<{ grant: T.GrantDto }>(`/grants/${enc(id)}/rules`, { rules }),
+    putGrantRules: (id: string, b: T.PutGrantRulesRequest) =>
+      put<{ grant: T.GrantDto }>(`/grants/${enc(id)}/rules`, b),
     deleteGrant: (id: string) => del(`/grants/${enc(id)}`),
 
     // §5 Approvals & Notifications

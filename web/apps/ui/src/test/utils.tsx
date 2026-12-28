@@ -112,9 +112,9 @@ export function service(over: Partial<ServiceDto> = {}): ServiceDto {
     credential_expires_at: null,
     mcp_endpoint_path: "/mcp/personal/github",
     discovered_tools: [
-      { name: "list_repos", description: "List repositories" },
-      { name: "create_issue", description: "Open an issue" },
-      { name: "delete_repo", description: "Delete a repository" },
+      { name: "list_repos", capability: "list_repos", description: "List repositories" },
+      { name: "create_issue", capability: "create_issue", description: "Open an issue" },
+      { name: "delete_repo", capability: "delete_repo", description: "Delete a repository" },
     ],
     tools_synced_at: null,
     enabled: true,

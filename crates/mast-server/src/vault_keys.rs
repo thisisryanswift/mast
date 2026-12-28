@@ -311,6 +311,34 @@ pub async fn unwrap_with_password<S: Store + ?Sized>(
         .ok_or_else(|| MastError::Unauthorized("invalid master password".into()))
 }
 
+/// Builds a User-attributed Audit Event, for Store writes that append it in their own
+/// transaction.
+pub fn user_audit_event(
+    user_id: &UserId,
+    event_type: &str,
+    decision: AuditDecision,
+    reason: &str,
+    vault_id: Option<&VaultId>,
+    service_id: Option<&ServiceId>,
+    meta: Value,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: AuditEventId::new(),
+        occurred_at: now_ms(),
+        event_type: event_type.into(),
+        actor_kind: ActorKind::User,
+        actor_id: Some(user_id.to_string()),
+        owner_user_id: Some(user_id.clone()),
+        vault_id: vault_id.cloned(),
+        service_id: service_id.cloned(),
+        credential_id: None,
+        capability: None,
+        decision,
+        reason: reason.into(),
+        sanitized_meta_json: meta.to_string(),
+    }
+}
+
 /// Appends a User-attributed Audit Event.
 #[allow(clippy::too_many_arguments)]
 pub async fn audit_user<S: Store + ?Sized>(
@@ -324,21 +352,9 @@ pub async fn audit_user<S: Store + ?Sized>(
     meta: Value,
 ) -> MastResult<AuditEvent> {
     store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now_ms(),
-            event_type: event_type.into(),
-            actor_kind: ActorKind::User,
-            actor_id: Some(user_id.to_string()),
-            owner_user_id: Some(user_id.clone()),
-            vault_id: vault_id.cloned(),
-            service_id: service_id.cloned(),
-            credential_id: None,
-            capability: None,
-            decision,
-            reason: reason.into(),
-            sanitized_meta_json: meta.to_string(),
-        })
+        .append_audit_event(user_audit_event(
+            user_id, event_type, decision, reason, vault_id, service_id, meta,
+        ))
         .await
 }
 

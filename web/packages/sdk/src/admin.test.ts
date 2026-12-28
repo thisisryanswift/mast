@@ -106,6 +106,20 @@ describe("MastAdminClient", () => {
     });
   });
 
+  it("saves a Grant's settings and rules in one conditional request", async () => {
+    const fetch = vi.fn<FetchLike>(async () => json(200, { grant: { id: "g1" } }));
+    const c = new MastAdminClient({ baseUrl: BASE, fetch });
+    const body = {
+      rules: [{ capability: "\\*", effect: "allow" as const, priority: 0 }],
+      unknown_tool_action: "deny" as const,
+      expected_rule_ids: ["r1"],
+    };
+    await c.putGrantRules("g1", body);
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(`${init!.method} ${url}`).toBe(`PUT ${BASE}/api/v1/grants/g1/rules`);
+    expect(JSON.parse(init!.body as string)).toEqual(body);
+  });
+
   it("surfaces step_up_required as a typed error", async () => {
     const fetch = vi.fn<FetchLike>(async () =>
       json(403, { error: { code: "step_up_required", message: "Step-up required" } }),

@@ -77,6 +77,24 @@ async fn run_mast(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (Str
     (stdout, stderr)
 }
 
+/// Runs `mast` expecting it to fail, and returns stderr.
+async fn run_mast_err(base: &str, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_mast"))
+        .args(args)
+        .env("MAST_URL", base)
+        .env("MAST_USERNAME", ADMIN_USER)
+        .env("MAST_PASSWORD", ADMIN_PASS)
+        .output()
+        .await
+        .expect("spawn mast binary");
+    assert!(
+        !out.status.success(),
+        "mast {args:?} unexpectedly succeeded:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
 async fn run_mast_json(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Value {
     let mut full = args.to_vec();
     full.push("--json");
@@ -432,4 +450,66 @@ async fn cli_imperative_and_declarative_apply_lifecycle() {
     );
 
     let _ = std::fs::remove_file(&manifest_path);
+}
+
+/// `grant <command>` arguments for the `bot` Agent on `personal/api`, plus `extra`.
+fn grant_args<'a>(command: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "grant",
+        command,
+        "--agent",
+        "bot",
+        "--vault",
+        "personal",
+        "--service",
+        "api",
+    ];
+    args.extend(extra);
+    args
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_grant_set_never_revives_a_revoked_grant() {
+    let (base, _server) = start_server().await;
+    for args in [
+        &["agent", "create", "--slug", "bot", "--name", "Bot"][..],
+        &[
+            "service",
+            "add",
+            "--vault",
+            "personal",
+            "--slug",
+            "api",
+            "--name",
+            "API",
+            "--kind",
+            "http_upstream",
+            "--auth-mode",
+            "none",
+            "--upstream-url",
+            "https://api.example.test",
+        ],
+        &grant_args("set", &["--rule", "GET /**=allow"]),
+        &grant_args("revoke", &[]),
+    ] {
+        run_mast(&base, args, &[]).await;
+    }
+
+    let too_long = format!("{}=allow", "x".repeat(257));
+    let error = run_mast_err(&base, &grant_args("set", &["--rule", &too_long])).await;
+    assert!(error.contains("HTTP 422"), "{error}");
+    let listed = run_mast_json(&base, &["grant", "list"], &[]).await;
+    let grant = &listed["grants"][0];
+    assert!(!grant["revoked_at"].is_null(), "{grant}");
+    assert_eq!(grant["rules"][0]["capability"], "GET /**");
+
+    // Once the new policy is saved, `grant set` restores the Grant as before.
+    let set = run_mast_json(
+        &base,
+        &grant_args("set", &["--rule", "GET /v1/**=allow"]),
+        &[],
+    )
+    .await;
+    assert!(set["grant"]["revoked_at"].is_null(), "{set}");
+    assert_eq!(set["grant"]["rules"][0]["capability"], "GET /v1/**");
 }

@@ -167,6 +167,9 @@ type VaultDto = {
 ```ts
 type DiscoveredToolDto = {
   name: string;
+  /** Policy Rule capability matching exactly this tool: `name` with glob characters
+      escaped, so a tool named `*` is `\*`. Send it verbatim; never escape it again. */
+  capability: string;
   description: string | null;
   input_schema?: Record<string, unknown>;
 };
@@ -223,7 +226,11 @@ type ServiceDto = {
 - `PATCH /api/v1/grants/:id` (step-up required)
   Body: `{ "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "revoked"?: boolean }` → `{ "grant": GrantDto }`
 - `PUT /api/v1/grants/:id/rules` (step-up required)
-  Body: `{ "rules": PolicyRuleInput[] }` → `{ "grant": GrantDto }`
+  Body: `{ "rules": PolicyRuleInput[], "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "expected_rule_ids"?: string[] }` → `{ "grant": GrantDto }`
+  - Replaces the complete rule set and any supplied settings in one transaction, and revokes every active Lease on the Grant. Omitted settings keep their value. Saving an identical policy changes nothing: rule IDs and Leases survive and no Audit Event is written.
+  - `expected_rule_ids`: the rule IDs the edit started from, in any order. `409 conflict` if the Grant's rules have changed since (another editor, or an approval promoted to Allow). Clients that read, edit and write back SHOULD send it, and reload on `409`.
+  - Never restores a revoked Grant; `PATCH` with `"revoked": false` does that explicitly.
+- Rule limits for `POST /grants` and `PUT /grants/:id/rules` (`422 validation_error`, naming the rule and setting `details.rule_index`): at most 2000 rules; `capability` 1-256 bytes with no surrounding whitespace; `constraints` may only use `arg_equals`, `arg_prefix`, `arg_allowed_values` and `forbidden_keys`. `max_pending_approvals` is 1-100 (default 3) and `deny_cooldown_seconds` 0-86400 (default 300).
 - `DELETE /api/v1/grants/:id` (step-up required) → `204 No Content`
 
 ```ts
@@ -252,7 +259,11 @@ type PolicyRuleInput = {
   capability: string;
   effect: "allow" | "ask" | "deny";
   constraints?: Record<string, unknown>;
-  priority?: number;
+  /** ID of a rule currently on this Grant whose stored constraints are kept verbatim.
+      Use it for constraints the User did not edit: JSON round trips can round large
+      integers. `PUT` only; mutually exclusive with `constraints`. */
+  constraints_from?: string;
+  priority?: number; // default 100
 };
 
 type PolicyRuleDto = {

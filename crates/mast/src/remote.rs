@@ -1006,6 +1006,74 @@ pub async fn grant_list(cfg: &RemoteConfig) -> Result<(), String> {
     res
 }
 
+async fn find_grant(session: &Session, aid: &str, sid: &str) -> Result<Option<Value>, String> {
+    let listed = session
+        .call_json(
+            Method::GET,
+            &format!("/grants?agent_id={aid}&service_id={sid}"),
+            None,
+        )
+        .await?;
+    Ok(listed["grants"]
+        .as_array()
+        .and_then(|grants| grants.first())
+        .cloned())
+}
+
+/// Creates the Grant, or replaces the settings and Policy Rules of `existing` in one request
+/// that fails with `409` if its rules changed since they were read. A revoked Grant is
+/// restored only after its new policy is saved, so a failure never revives the old one.
+async fn save_grant(
+    session: &Session,
+    existing: Option<&Value>,
+    (aid, sid): (&str, &str),
+    unknown_tool_action: &str,
+    rules: &[Value],
+) -> Result<Value, String> {
+    let Some(grant) = existing else {
+        return session
+            .call_json(
+                Method::POST,
+                "/grants",
+                Some(&json!({
+                    "agent_id": aid,
+                    "service_id": sid,
+                    "unknown_tool_action": unknown_tool_action,
+                    "rules": rules,
+                })),
+            )
+            .await;
+    };
+    let gid = grant["id"].as_str().ok_or("missing grant id")?;
+    let expected: Vec<&Value> = grant["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|rule| &rule["id"])
+        .collect();
+    let saved = session
+        .call_json(
+            Method::PUT,
+            &format!("/grants/{gid}/rules"),
+            Some(&json!({
+                "unknown_tool_action": unknown_tool_action,
+                "rules": rules,
+                "expected_rule_ids": expected,
+            })),
+        )
+        .await?;
+    if saved["grant"]["revoked_at"].is_null() {
+        return Ok(saved);
+    }
+    session
+        .call_json(
+            Method::PATCH,
+            &format!("/grants/{gid}"),
+            Some(&json!({ "revoked": false })),
+        )
+        .await
+}
+
 pub async fn grant_set(
     cfg: &RemoteConfig,
     agent: &str,
@@ -1028,51 +1096,15 @@ pub async fn grant_set(
         let s = session.resolve_service(vid, service).await?;
         let sid = s["id"].as_str().ok_or("missing service id")?;
 
-        let existing = session
-            .call_json(
-                Method::GET,
-                &format!("/grants?agent_id={aid}&service_id={sid}"),
-                None,
-            )
-            .await?;
-        let existing_id = existing["grants"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|g| g["id"].as_str())
-            .map(str::to_owned);
-
-        let body = if let Some(gid) = existing_id {
-            session
-                .call_json(
-                    Method::PATCH,
-                    &format!("/grants/{gid}"),
-                    Some(&json!({
-                        "unknown_tool_action": unknown_tool_action,
-                        "revoked": false,
-                    })),
-                )
-                .await?;
-            session
-                .call_json(
-                    Method::PUT,
-                    &format!("/grants/{gid}/rules"),
-                    Some(&json!({ "rules": rules })),
-                )
-                .await?
-        } else {
-            session
-                .call_json(
-                    Method::POST,
-                    "/grants",
-                    Some(&json!({
-                        "agent_id": aid,
-                        "service_id": sid,
-                        "unknown_tool_action": unknown_tool_action,
-                        "rules": rules,
-                    })),
-                )
-                .await?
-        };
+        let existing = find_grant(&session, aid, sid).await?;
+        let body = save_grant(
+            &session,
+            existing.as_ref(),
+            (aid, sid),
+            unknown_tool_action,
+            &rules,
+        )
+        .await?;
         if cfg.json {
             return emit_json(&body);
         }
@@ -1107,16 +1139,9 @@ pub async fn grant_revoke(
         let vid = v["id"].as_str().ok_or("missing vault id")?;
         let s = session.resolve_service(vid, service).await?;
         let sid = s["id"].as_str().ok_or("missing service id")?;
-        let existing = session
-            .call_json(
-                Method::GET,
-                &format!("/grants?agent_id={aid}&service_id={sid}"),
-                None,
-            )
-            .await?;
-        let gid = existing["grants"]
-            .as_array()
-            .and_then(|arr| arr.first())
+        let existing = find_grant(&session, aid, sid).await?;
+        let gid = existing
+            .as_ref()
             .and_then(|g| g["id"].as_str())
             .ok_or("grant not found")?;
         let body = session
@@ -1613,49 +1638,15 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path) -> Result<(), String> {
                     obj
                 })
                 .collect();
-            let existing = session
-                .call_json(
-                    Method::GET,
-                    &format!("/grants?agent_id={aid}&service_id={sid}"),
-                    None,
-                )
-                .await?;
-            if let Some(gid) = existing["grants"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|g| g["id"].as_str())
-            {
-                session
-                    .call_json(
-                        Method::PATCH,
-                        &format!("/grants/{gid}"),
-                        Some(&json!({
-                            "unknown_tool_action": mg.unknown_tool_action,
-                            "revoked": false,
-                        })),
-                    )
-                    .await?;
-                session
-                    .call_json(
-                        Method::PUT,
-                        &format!("/grants/{gid}/rules"),
-                        Some(&json!({ "rules": rules })),
-                    )
-                    .await?;
-            } else {
-                session
-                    .call_json(
-                        Method::POST,
-                        "/grants",
-                        Some(&json!({
-                            "agent_id": aid,
-                            "service_id": sid,
-                            "unknown_tool_action": mg.unknown_tool_action,
-                            "rules": rules,
-                        })),
-                    )
-                    .await?;
-            }
+            let existing = find_grant(&session, aid, sid).await?;
+            save_grant(
+                &session,
+                existing.as_ref(),
+                (aid, sid),
+                &mg.unknown_tool_action,
+                &rules,
+            )
+            .await?;
             summary["grants_upserted"] =
                 json!(summary["grants_upserted"].as_i64().unwrap_or(0) + 1);
         }

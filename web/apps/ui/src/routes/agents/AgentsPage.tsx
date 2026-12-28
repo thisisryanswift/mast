@@ -13,11 +13,11 @@ import { Alert } from "@/components/ui/alert";
 import { Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
-import { errorMessage } from "@/lib/api";
+import { ApiError, errorMessage } from "@/lib/api";
 import { relativeTime, slugify } from "@/lib/format";
 import { groupByVault, listAllServices } from "@/lib/services";
-import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto, PolicyRuleInput } from "@/lib/types";
-import { PolicyEditor, type GrantSettings } from "./PolicyEditor";
+import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto } from "@/lib/types";
+import { PolicyEditor, type PolicyDraft } from "./PolicyEditor";
 
 export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | "grants" }) {
   const [tab, setTab] = useState<"agents" | "grants">(initialTab);
@@ -299,6 +299,17 @@ function GrantsTab() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [conflict, setConflict] = useState(false);
+  // Bumped to restart the editor from the latest Grant, discarding its draft.
+  const [revision, setRevision] = useState(0);
+
+  const select = (agent: string, svc: string) => {
+    setAgentId(agent);
+    setServiceId(svc);
+    setSaved(false);
+    setError(null);
+    setConflict(false);
+  };
 
   const service = useMemo(() => data.data?.services.find((s) => s.id === serviceId) ?? null, [data.data, serviceId]);
   const crossById = useMemo(() => new Map((data.data?.crossAgents ?? []).map((a) => [a.id, a])), [data.data]);
@@ -311,22 +322,40 @@ function GrantsTab() {
   const upsert = (g: GrantDto) =>
     data.setData((d) => (d ? { ...d, grants: [...d.grants.filter((x) => x.id !== g.id), g] } : d));
 
-  const onSave = async (settings: GrantSettings, rules: PolicyRuleInput[]) => {
+  const onSave = async ({ settings, rules, expected_rule_ids }: PolicyDraft) => {
     setSaving(true);
     setError(null);
     setSaved(false);
+    setConflict(false);
     try {
-      if (grant) {
-        await api.patchGrant(grant.id, settings);
-        upsert((await api.putGrantRules(grant.id, rules)).grant);
-      } else {
-        upsert((await api.createGrant({ agent_id: agentId, service_id: serviceId, ...settings, rules })).grant);
-      }
+      const r = grant
+        ? await api.putGrantRules(grant.id, { ...settings, rules, expected_rule_ids })
+        : await api.createGrant({ agent_id: agentId, service_id: serviceId, ...settings, rules });
+      upsert(r.grant);
+      setRevision((n) => n + 1);
       setSaved(true);
     } catch (e) {
-      setError(errorMessage(e));
+      if (e instanceof ApiError && e.status === 409) setConflict(true);
+      else setError(errorMessage(e));
     } finally {
       setSaving(false);
+    }
+  };
+
+  /** Replaces the draft with the server's current policy. A failed load keeps the draft. */
+  const reloadGrant = async () => {
+    setError(null);
+    try {
+      const { grants } = await api.listGrants({ agent_id: agentId, service_id: serviceId });
+      data.setData((d) =>
+        d
+          ? { ...d, grants: [...d.grants.filter((g) => g.agent_id !== agentId || g.service_id !== serviceId), ...grants] }
+          : d,
+      );
+      setConflict(false);
+      setRevision((n) => n + 1);
+    } catch (e) {
+      setError(errorMessage(e));
     }
   };
 
@@ -366,7 +395,7 @@ function GrantsTab() {
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Agent">
           {(id) => (
-            <Select id={id} value={agentId} onChange={(e) => { setAgentId(e.target.value); setSaved(false); }}>
+            <Select id={id} value={agentId} onChange={(e) => select(e.target.value, serviceId)}>
               <option value="">Select an Agent…</option>
               <optgroup label="My Agents">
                 {data.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.display_name} ({a.slug})</option>)}
@@ -383,7 +412,7 @@ function GrantsTab() {
         </Field>
         <Field label="Service">
           {(id) => (
-            <Select id={id} value={serviceId} onChange={(e) => { setServiceId(e.target.value); setSaved(false); }}>
+            <Select id={id} value={serviceId} onChange={(e) => select(agentId, e.target.value)}>
               <option value="">Select a Service…</option>
               {servicesByVault.map(([vault, list]) => (
                 <optgroup key={vault} label={vault}>
@@ -436,8 +465,25 @@ function GrantsTab() {
               </Alert>
             )}
             {error && <Alert tone="danger" className="mb-3">{error}</Alert>}
+            {conflict && (
+              <Alert tone="danger" title="This Grant changed while you were editing" className="mb-3">
+                <p>
+                  Nothing was saved. Another User edited it, or an approval was promoted to Allow. Your draft is still
+                  below; reloading replaces it with the current policy.
+                </p>
+                <Button size="sm" className="mt-2" onClick={reloadGrant}>
+                  Discard draft and reload
+                </Button>
+              </Alert>
+            )}
             {saved && <Alert tone="success" className="mb-3">Policy saved.</Alert>}
-            <PolicyEditor service={service} grant={grant} onSave={onSave} saving={saving} />
+            <PolicyEditor
+              key={`${agentId}/${serviceId}/${revision}`}
+              service={service}
+              grant={grant}
+              onSave={onSave}
+              saving={saving}
+            />
           </CardContent>
         </Card>
       ) : (
@@ -463,7 +509,7 @@ function GrantsTab() {
                   <button
                     type="button"
                     className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left hover:bg-surface-2"
-                    onClick={() => { setAgentId(g.agent_id); setServiceId(g.service_id); setSaved(false); }}
+                    onClick={() => select(g.agent_id, g.service_id)}
                   >
                     <code className="font-mono text-xs">{cross ? `@${cross.owner_username} / ${g.agent_slug}` : g.agent_slug}</code>
                     <span className="text-muted">→</span>

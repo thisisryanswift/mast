@@ -85,8 +85,14 @@ pub fn discovered_tools(service: &Service) -> Vec<DiscoveredTool> {
         .unwrap_or_default()
 }
 
+/// `capability` is the Policy Rule pattern matching only this tool. Clients send it verbatim:
+/// a tool literally named `*` must never be saved as a wildcard rule.
 pub fn tool_dto(tool: &DiscoveredTool) -> Value {
-    let mut value = json!({ "name": tool.name, "description": tool.description });
+    let mut value = json!({
+        "name": tool.name,
+        "capability": mast_policy::escape_capability(&tool.name),
+        "description": tool.description,
+    });
     if let Some(schema) = &tool.input_schema {
         value["input_schema"] = schema.clone();
     }
@@ -224,11 +230,17 @@ pub async fn agent_dto<S: Store + ?Sized>(store: &S, agent: &Agent) -> ApiResult
 }
 
 pub fn rule_dto(rule: &PolicyRule) -> Value {
+    // Unreadable constraints never match an Allow, so do not report them as unconstrained:
+    // saving `{}` back would widen the rule. This placeholder is refused on save.
+    let constraints = serde_json::from_str::<Value>(&rule.constraints_json)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({ "unreadable_constraints": true }));
     json!({
         "id": rule.id,
         "capability": rule.capability,
         "effect": rule.effect.as_str(),
-        "constraints": serde_json::from_str::<Value>(&rule.constraints_json).unwrap_or_else(|_| json!({})),
+        "constraints": constraints,
         "priority": rule.priority,
     })
 }

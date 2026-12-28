@@ -532,3 +532,31 @@ fn deny_rules_still_match_their_own_spelling() {
         );
     }
 }
+
+#[test]
+fn constraint_validation_accepts_exactly_what_the_evaluator_understands() {
+    for valid in [
+        "{}",
+        r#"{"arg_prefix":{"path":"/repos/acme/"}}"#,
+        r#"{"arg_equals":{"n":1},"arg_allowed_values":{"k":[1,"a"]},"forbidden_keys":["x"]}"#,
+    ] {
+        assert_eq!(validate_constraints_json(valid), Ok(()), "{valid}");
+    }
+    let typo = validate_constraints_json(r#"{"path":{"prefix":"hunter2"}}"#).unwrap_err();
+    assert!(
+        typo.contains("`path`") && typo.contains("arg_prefix"),
+        "{typo}"
+    );
+    for invalid in [
+        "",
+        "[]",
+        "null",
+        r#"{"arg_prefix":{"path":["hunter2"]}}"#,
+        r#"{"arg_equals":"hunter2"}"#,
+        r#"{"forbidden_keys":"hunter2"}"#,
+    ] {
+        let error = validate_constraints_json(invalid).unwrap_err();
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+    assert!(!typo.contains("hunter2"));
+}
