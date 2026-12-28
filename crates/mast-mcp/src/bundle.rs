@@ -219,6 +219,11 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                 if let Some(description) = tool.description {
                     tool_json["description"] = Value::String(description);
                 }
+                // Untrusted upstream hints, passed through for client display only.
+                // MAST policy enforcement never trusts them.
+                if let Some(annotations) = tool.annotations {
+                    tool_json["annotations"] = json!(annotations);
+                }
                 visible.push(tool_json);
             }
         }
