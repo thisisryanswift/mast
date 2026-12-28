@@ -513,6 +513,25 @@ describe("PolicyEditor — Grant Presets and review", () => {
     });
   });
 
+  it.each([
+    ["idempotentHint", "idempotent", "Claimed by the upstream (informational only)"],
+    ["openWorldHint", "open-world", "Claimed by the upstream: interacts with external systems (informational only)"],
+  ] as const)("shows %s as a badge only when the upstream sets it to true", (hint, label, title) => {
+    setup({
+      presets: presetsFor(
+        presetTool("list_repos", "read", { annotations: { [hint]: true } }),
+        presetTool("create_issue", "write", { annotations: { [hint]: false } }),
+        presetTool("delete_repo", "destructive", { annotations: { destructiveHint: true } }),
+      ),
+    });
+    const row = (tool: string) => within(screen.getByRole("group", { name: `Effect for ${tool}` }).closest("li")!);
+    expect(row("list_repos").getByText(label)).toHaveAttribute("title", title);
+    expect(row("create_issue").queryByText(label)).not.toBeInTheDocument();
+    expect(row("delete_repo").queryByText(label)).not.toBeInTheDocument();
+    // Neither hint implies the other.
+    expect(screen.queryAllByText(/^(idempotent|open-world)$/)).toHaveLength(1);
+  });
+
   it("does not let an unsupported tool name get a rule, or pass for another name", async () => {
     const name = "list_\u202erepos";
     const bad = presetTool(name, "read", { supported: false, flags: ["unsupported_name"] });
