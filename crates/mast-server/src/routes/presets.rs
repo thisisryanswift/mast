@@ -1,5 +1,6 @@
 //! Reviewing a policy before it is saved: Grant Preset suggestions, and what a draft changes.
 
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use http::header::CONTENT_TYPE;
 use mast_core::*;
 use mast_policy::{
     GrantPreset, HTTP_READ_ONLY_RULES, Limits, PolicyAccess, PolicyView, TooExpensive, assess_tool,
-    compare_policies, json_text_len,
+    compare_policies, escape_capability, json_text_len,
 };
 use mast_store::{GrantRepo, MAX_POLICY_BYTES, resolve_rules};
 use serde::Deserialize;
@@ -27,11 +28,53 @@ use crate::state::AppState;
 /// How long a request waits for one of the evaluation slots.
 const EVALUATION_WAIT: Duration = Duration::from_secs(5);
 
+/// Writer that stops serialization as soon as the compact JSON would exceed `limit` bytes.
+struct CappedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl CappedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl io::Write for CappedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(io::Error::other(TooExpensive));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_capped(value: &Value, limit: usize) -> ApiResult<Vec<u8>> {
+    let mut writer = CappedWriter::new(limit);
+    serde_json::to_writer(&mut writer, value).map_err(|error| {
+        if error.is_io() {
+            too_expensive(TooExpensive)
+        } else {
+            ApiError::internal()
+        }
+    })?;
+    Ok(writer.buf)
+}
+
 /// Runs `evaluate` off the async workers, a few at a time, and returns its result as JSON that
 /// is also written there: a large result takes a while to build and to serialize.
 async fn evaluated(
     slots: &Arc<Semaphore>,
     wait: Duration,
+    response_limit: usize,
     evaluate: impl FnOnce() -> ApiResult<Value> + Send + 'static,
 ) -> ApiResult<Response> {
     let busy = || {
@@ -47,7 +90,7 @@ async fn evaluated(
         .map_err(|_| ApiError::internal())?;
     let body = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        serde_json::to_vec(&evaluate()?).map_err(|_| ApiError::internal())
+        serialize_capped(&evaluate()?, response_limit)
     })
     .await
     .map_err(|_| ApiError::internal())??;
@@ -100,9 +143,13 @@ pub async fn get(
             .require_supported_by(service.service_kind)?;
     }
     let saved = grant_on(&state, &auth, &service, query.grant_id.as_deref()).await?;
-    evaluated(&state.evaluation_slots, EVALUATION_WAIT, move || {
-        describe_presets(&service, supported, saved, Limits::default())
-    })
+    let limits = Limits::default();
+    evaluated(
+        &state.evaluation_slots,
+        EVALUATION_WAIT,
+        limits.response_bytes,
+        move || describe_presets(&service, supported, saved, limits),
+    )
     .await
 }
 
@@ -112,6 +159,7 @@ fn describe_presets(
     saved: Option<(Grant, Vec<PolicyRule>)>,
     mut limits: Limits,
 ) -> ApiResult<Value> {
+    limits.reserve(512).map_err(too_expensive)?;
     let mut out = json!({
         "service_kind": service.service_kind.as_str(),
         "service_revision": service_revision(service),
@@ -142,9 +190,11 @@ fn describe_presets(
         None => Vec::new(),
     };
     for tool in &tools {
-        // The name appears once by itself and once escaped.
-        let text =
-            3 * json_text_len(&tool.name) + tool.description.as_deref().map_or(0, json_text_len);
+        // The name appears once by itself and once escaped as a capability.
+        let escaped = escape_capability(&tool.name);
+        let text = json_text_len(&tool.name)
+            + json_text_len(&escaped)
+            + tool.description.as_deref().map_or(0, json_text_len);
         limits.reserve(640 + text).map_err(too_expensive)?;
     }
     let mut access = Vec::new().into_iter();
@@ -204,9 +254,13 @@ pub async fn preview(
 ) -> ApiResult<Response> {
     let (_, service) = member_service(&state, &auth, &id).await?;
     let saved = grant_on(&state, &auth, &service, body.grant_id.as_deref()).await?;
-    evaluated(&state.evaluation_slots, EVALUATION_WAIT, move || {
-        preview_draft(&service, saved, body, Limits::default())
-    })
+    let limits = Limits::default();
+    evaluated(
+        &state.evaluation_slots,
+        EVALUATION_WAIT,
+        limits.response_bytes,
+        move || preview_draft(&service, saved, body, limits),
+    )
     .await
 }
 
@@ -343,6 +397,43 @@ mod tests {
             describe(written / 2).unwrap_err().status,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+
+        // Escaped metacharacters expand 2x-3x in JSON; both estimation and capped serialization
+        // must respect the exact byte limit.
+        let mut starred = service(1);
+        starred.discovered_tools_json =
+            Some(json!([{"name": "*".repeat(5_000), "description": ""}]).to_string());
+        let ok = describe_presets(&starred, &GrantPreset::ALL, None, Limits::default()).unwrap();
+        let actual = serialize_capped(&ok, 8 << 20).unwrap().len();
+        assert_eq!(
+            describe_presets(
+                &starred,
+                &GrantPreset::ALL,
+                None,
+                Limits {
+                    response_bytes: actual,
+                    ..Limits::default()
+                },
+            )
+            .unwrap_err()
+            .status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            preview_draft(
+                &starred,
+                None,
+                serde_json::from_value(json!({"rules": [{"capability": "*", "effect": "allow"}]}))
+                    .unwrap(),
+                Limits {
+                    response_bytes: 17_000,
+                    ..Limits::default()
+                },
+            )
+            .unwrap_err()
+            .status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 
     #[tokio::test]
@@ -350,7 +441,7 @@ mod tests {
         let slots = Arc::new(Semaphore::new(1));
         let held = slots.clone().acquire_owned().await.unwrap();
         let run = || {
-            evaluated(&slots, Duration::from_millis(20), || {
+            evaluated(&slots, Duration::from_millis(20), 8 << 20, || {
                 Ok(json!({"ok": true}))
             })
         };
@@ -361,10 +452,19 @@ mod tests {
         assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
         assert_eq!(slots.available_permits(), 1);
         // A failed evaluation gives its slot back too.
-        let failed = evaluated(&slots, Duration::from_millis(20), || {
+        let failed = evaluated(&slots, Duration::from_millis(20), 8 << 20, || {
             Err(ApiError::validation("no"))
         });
         assert!(failed.await.is_err());
+        assert_eq!(slots.available_permits(), 1);
+        // Final serialization also enforces the byte cap and returns 422.
+        let capped = evaluated(&slots, Duration::from_millis(20), 8, || {
+            Ok(json!({"too_big": "0123456789"}))
+        });
+        assert_eq!(
+            capped.await.unwrap_err().status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         assert_eq!(slots.available_permits(), 1);
     }
 }

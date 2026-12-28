@@ -24,6 +24,31 @@ fn json_prefix(prefix: &str) -> String {
     text
 }
 
+/// Canonicalizes a JSON value to match [`serde_json::Value`] equality: floating `-0.0` equals
+/// `0.0`, while integers and floats stay distinct (`0 != 0.0`).
+fn canonical_json_value(value: &Value) -> Value {
+    match value {
+        Value::Number(number)
+            if number.as_i64().is_none()
+                && number.as_u64().is_none()
+                && number.as_f64() == Some(0.0) =>
+        {
+            Value::from(0.0_f64)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), canonical_json_value(v)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+fn canonical_json_text(value: &Value) -> String {
+    canonical_json_value(value).to_string()
+}
+
 impl Predicate {
     /// `None` if no arguments can satisfy the constraints.
     pub(crate) fn new(constraints: &Constraints) -> Option<Self> {
@@ -34,11 +59,16 @@ impl Predicate {
         let equal = constraints
             .arg_equals
             .iter()
-            .map(|(key, value)| (key, BTreeSet::from([value.to_string()])));
-        let allowed = constraints
-            .arg_allowed_values
-            .iter()
-            .map(|(key, values)| (key, values.iter().map(Value::to_string).collect()));
+            .map(|(key, value)| (key, BTreeSet::from([canonical_json_text(value)])));
+        let allowed = constraints.arg_allowed_values.iter().map(|(key, values)| {
+            (
+                key,
+                values
+                    .iter()
+                    .map(canonical_json_text)
+                    .collect::<BTreeSet<_>>(),
+            )
+        });
         for (key, values) in equal.chain(allowed) {
             out.require_values(key, values);
         }

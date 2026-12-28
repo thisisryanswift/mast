@@ -489,6 +489,7 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
         "9007199254740993e0",
         "9007199254740993.0",
         "18446744073709551617e0",
+        "-0",
     ] {
         let constraints = format!(r#"{{"arg_equals":{{"id":{number}}}}}"#);
         // As an object exactly as written, and as text.
@@ -516,6 +517,77 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
         }
     }
     assert_eq!(h.listed_grant(&id_of(&grant)).await, grant);
+
+    // Exact decimals below 2^53 and plain 64-bit integers round-trip bit-for-bit without
+    // drifting to neighbouring values (F2).
+    for (input, expected_stored) in [
+        ("9007199254740991.0", "9007199254740991.0"),
+        ("8000000000000001.0", "8000000000000001.0"),
+        ("9007199254740991e0", "9007199254740991.0"),
+        ("9007199254740991", "9007199254740991"),
+    ] {
+        let current = h.listed_grant(&id_of(&grant)).await;
+        let constraints = format!(r#"{{"arg_equals":{{"id":{input}}}}}"#);
+        let (status, updated) = h
+            .put_rules(
+                &current,
+                json!({
+                    "expected_grant_revision": current["grant_revision"],
+                    "rules": [
+                        {"capability": "send", "effect": "allow"},
+                        {"capability": "send", "effect": "deny", "constraints_json": constraints},
+                    ],
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{input}: {updated}");
+        let deny_constraints = |g: &Value| {
+            g["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["effect"] == "deny")
+                .unwrap()["constraints_json"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let stored = deny_constraints(&updated["grant"]);
+        let reloaded = deny_constraints(&h.listed_grant(&id_of(&grant)).await);
+        let expected_json = format!(r#"{{"arg_equals":{{"id":{expected_stored}}}}}"#);
+        assert_eq!(stored, expected_json, "input={input}");
+        assert_eq!(reloaded, expected_json, "reloaded input={input}");
+    }
+
+    // Signed-zero Deny removal beside a 0.0 Allow reports loosening over the preview API (F1).
+    let zero_service = h
+        .mcp_service(&vault, "zero-tools", json!([{"name": "get_a"}]))
+        .await;
+    let zero_grant = h
+        .grant(
+            &agent,
+            &zero_service,
+            json!([
+                {"capability": "get_a", "effect": "allow", "constraints_json": r#"{"arg_equals":{"id":0.0}}"#},
+                {"capability": "get_a", "effect": "deny", "constraints_json": r#"{"arg_equals":{"id":-0.0}}"#},
+            ]),
+        )
+        .await;
+    let (status, preview) = h
+        .post(
+            &format!("/services/{zero_service}/policy-preview"),
+            json!({
+                "grant_id": id_of(&zero_grant),
+                "rules": [
+                    {"capability": "get_a", "effect": "allow", "constraints_json": r#"{"arg_equals":{"id":0.0}}"#},
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["loosens"], true, "{preview}");
+    assert_eq!(preview["tools"][0]["change"], "looser", "{preview}");
+    assert_eq!(preview["newly_allowed"], json!(["get_a"]), "{preview}");
 }
 
 #[tokio::test]

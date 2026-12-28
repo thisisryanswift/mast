@@ -265,9 +265,13 @@ fn number_tokens(json: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Integers are compared as 64-bit integers. Anything with a fraction or exponent becomes a
-/// double, and from 2^53 on neighbouring integers share one.
+/// double, and from 2^53 on neighbouring integers share one. Integer `-0` is also rejected
+/// because `serde_json` decodes it as float `-0.0`, silently changing its type.
 fn is_exact(number: &str) -> bool {
     const FIRST_SHARED: f64 = 9_007_199_254_740_992.0;
+    if number == "-0" {
+        return false;
+    }
     if number.contains(['.', 'e', 'E']) {
         number
             .parse::<f64>()

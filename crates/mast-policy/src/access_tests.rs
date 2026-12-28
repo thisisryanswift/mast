@@ -667,4 +667,111 @@ fn evaluation_stops_at_its_limits_instead_of_growing() {
         .map(|i| rule(&format!("tool_{i:04}"), Ask))
         .collect();
     assert!(compare(&exact, Limits::default()).is_ok());
+
+    // Escaped literal Denies are indexed under both spellings so 2,000 of them stay well
+    // within the default work budget (F4) and still block both decoded and literal names.
+    let escaped_names: Vec<_> = (0..2000).map(|i| format!("delete_{i}[*]")).collect();
+    let escaped_rules: Vec<_> = escaped_names
+        .iter()
+        .map(|name| rule(&crate::escape_capability(name), Deny))
+        .collect();
+    let escaped_diff = compare_policies(
+        ServiceKind::McpRemote,
+        None,
+        PolicyView {
+            unknown: UnknownToolAction::Deny,
+            rules: &escaped_rules,
+        },
+        escaped_names.iter().map(String::as_str),
+        Limits::default(),
+    )
+    .expect("2,000 escaped literal Denies should stay within default work budget");
+    assert_eq!(escaped_diff.tools.len(), 2000);
+    assert!(
+        escaped_diff
+            .tools
+            .iter()
+            .all(|t| t.after.covered && t.after.effect == Deny)
+    );
+    let literal_view = PolicyView {
+        unknown: UnknownToolAction::Deny,
+        rules: &escaped_rules[..1],
+    };
+    let mut lim = Limits::default();
+    let both =
+        PolicyAccess::describe(literal_view, ["delete_0[*]", r"delete_0\[\*\]"], &mut lim).unwrap();
+    assert!(both.tools.iter().all(|t| t.covered && t.effect == Deny));
+}
+
+#[test]
+fn signed_zero_predicates_match_evaluator_equality() {
+    use PolicyEffect::*;
+
+    let check = |before: &[PolicyRule], after: &[PolicyRule]| {
+        let d = compare_policies(
+            ServiceKind::McpRemote,
+            Some(PolicyView {
+                unknown: UnknownToolAction::Deny,
+                rules: before,
+            }),
+            PolicyView {
+                unknown: UnknownToolAction::Deny,
+                rules: after,
+            },
+            ["get_a"],
+            Limits::default(),
+        )
+        .unwrap();
+        (d.tools[0].change, d.loosens, d.newly_allowed)
+    };
+
+    // Removing Deny(-0.0) beside Allow(0.0) opens {"id": 0.0} (and -0.0) -> Looser + newly_allowed.
+    let allow_pos = when(r#"{"arg_equals":{"id":0.0}}"#, rule("get_a", Allow));
+    let deny_neg = when(r#"{"arg_equals":{"id":-0.0}}"#, rule("get_a", Deny));
+    assert_eq!(
+        check(
+            &[allow_pos.clone(), deny_neg.clone()],
+            std::slice::from_ref(&allow_pos),
+        ),
+        (Change::Looser, true, vec!["get_a".to_owned()])
+    );
+    // Reverse direction tightens.
+    assert_eq!(
+        check(
+            std::slice::from_ref(&allow_pos),
+            &[allow_pos.clone(), deny_neg.clone()],
+        ),
+        (Change::Tighter, false, vec![])
+    );
+
+    // Nested array, nested object, and arg_allowed_values all canonicalize -0.0 == 0.0.
+    for (allow_c, deny_c) in [
+        (
+            r#"{"arg_equals":{"id":[0.0]}}"#,
+            r#"{"arg_equals":{"id":[-0.0]}}"#,
+        ),
+        (
+            r#"{"arg_equals":{"id":{"x":0.0}}}"#,
+            r#"{"arg_equals":{"id":{"x":-0.0}}}"#,
+        ),
+        (
+            r#"{"arg_allowed_values":{"id":[0.0]}}"#,
+            r#"{"arg_allowed_values":{"id":[-0.0,1.0]}}"#,
+        ),
+    ] {
+        let a = when(allow_c, rule("get_a", Allow));
+        let d = when(deny_c, rule("get_a", Deny));
+        assert_eq!(
+            check(&[a.clone(), d], &[a]),
+            (Change::Looser, true, vec!["get_a".to_owned()]),
+            "{allow_c} vs {deny_c}"
+        );
+    }
+
+    // Integer 0 and float 0.0 stay distinct (matching serde_json::Value equality).
+    let deny_int = when(r#"{"arg_equals":{"id":0}}"#, rule("get_a", Deny));
+    assert_eq!(
+        check(&[allow_pos.clone(), deny_int], &[allow_pos]),
+        (Change::Same, false, vec![])
+    );
 }

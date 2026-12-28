@@ -10,9 +10,7 @@ use std::collections::HashMap;
 use mast_core::{Grant, GrantStatus, PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction};
 use serde::Serialize;
 
-use crate::evaluator::{
-    Constraints, escape_capability, escaped_literal, is_glob, precedence, rule_covers,
-};
+use crate::evaluator::{Constraints, escape_capability, escaped_literal, is_glob, precedence};
 use crate::predicate::Predicate;
 use crate::presets::is_reserved_tool_name;
 
@@ -135,13 +133,11 @@ impl ToolAccess {
 }
 
 /// Finds the rules covering a capability. Presets write one literal rule per tool, so those
-/// are indexed and only patterns are scanned.
+/// (including both spellings of an escaped Deny) are indexed and only patterns are scanned.
 pub struct RuleIndex<'a> {
     rules: &'a [PolicyRule],
     literals: HashMap<String, Vec<usize>>,
     globs: Vec<usize>,
-    /// Escaped Denies, which also cover their own spelling.
-    escaped_denies: Vec<usize>,
 }
 
 impl<'a> RuleIndex<'a> {
@@ -150,16 +146,14 @@ impl<'a> RuleIndex<'a> {
             rules,
             literals: HashMap::new(),
             globs: Vec::new(),
-            escaped_denies: Vec::new(),
         };
         for (i, rule) in rules.iter().enumerate() {
-            match escaped_literal(&rule.capability) {
-                Some(literal)
-                    if literal == rule.capability || rule.effect != PolicyEffect::Deny =>
-                {
-                    index.literals.entry(literal).or_default().push(i);
+            match exact_capabilities(rule) {
+                Some(capabilities) => {
+                    for capability in capabilities {
+                        index.literals.entry(capability).or_default().push(i);
+                    }
                 }
-                Some(_) => index.escaped_denies.push(i),
                 None => index.globs.push(i),
             }
         }
@@ -172,10 +166,7 @@ impl<'a> RuleIndex<'a> {
             let pattern = &self.rules[*i].capability;
             pattern == capability || glob_match::glob_match(pattern, capability)
         });
-        let denies = self.escaped_denies.iter().copied();
-        literals
-            .chain(globs)
-            .chain(denies.filter(move |i| rule_covers(&self.rules[*i], capability)))
+        literals.chain(globs)
     }
 
     /// Whether any rule addresses `capability`, whatever its constraints.
@@ -185,7 +176,7 @@ impl<'a> RuleIndex<'a> {
 
     /// Work of one lookup.
     fn cost(&self) -> usize {
-        1 + self.globs.len() + self.escaped_denies.len()
+        1 + self.globs.len()
     }
 }
 
@@ -616,6 +607,7 @@ pub fn compare_policies<'a>(
     limits: Limits,
 ) -> Result<PolicyDiff, TooExpensive> {
     let mut conditions = Conditions::new(limits);
+    conditions.limits.reserve(512)?;
     let old_rules = before.map_or(&[][..], |view| view.rules);
 
     // Pair up rules both policies contain, then lay out one table: new rules, removed rules.
@@ -698,10 +690,11 @@ pub fn compare_policies<'a>(
     let (mut newly_allowed, mut possibly_newly_allowed) = (Vec::new(), Vec::new());
     let mut changes = Vec::new();
     for name in tools {
-        // The name appears once by itself, once escaped, and once if newly allowed.
-        conditions
-            .limits
-            .reserve(80 + 2 * ToolAccess::JSON_LEN + 4 * json_text_len(name))?;
+        let capability = escape_capability(name);
+        // The name appears once by itself, once escaped, and up to once in newly/possibly allowed.
+        conditions.limits.reserve(
+            120 + 2 * ToolAccess::JSON_LEN + 2 * json_text_len(name) + json_text_len(&capability),
+        )?;
         let (was, before) = match &old {
             Some(old) => {
                 let (outcome, access) = old.evaluate_tool(name, &mut conditions)?;
@@ -727,7 +720,7 @@ pub fn compare_policies<'a>(
         }
         changes.push(ToolChange {
             name: name.to_owned(),
-            capability: escape_capability(name),
+            capability,
             before,
             after,
             change,
