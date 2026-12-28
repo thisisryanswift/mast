@@ -23,9 +23,6 @@ const MAX_DOCUMENT: usize = 5 * 1024;
 pub(crate) const MAX_CLIENT_ID: usize = 2048;
 const DEFAULT_CACHE_SECS: i64 = 300;
 const MAX_CACHE_SECS: i64 = 3600;
-/// How long an expired document is kept, so that a consent page can still be answered. The
-/// fetch limit per User bounds how many accumulate in that time.
-pub(crate) const CONSENT_GRACE_MS: i64 = 60 * 60 * 1000;
 
 /// One message for every failed request, so that a User cannot use MAST to tell blocked,
 /// closed and unknown hosts apart.
@@ -64,6 +61,14 @@ impl ClientIdUrl {
         if ["%2e", "%2f", "%5c"].iter().any(|code| path.contains(code)) {
             return Err("client_id URL must not have encoded dots or separators");
         }
+        // The URL parser lets these through unchanged.
+        let escaped = |rest: &str| {
+            let digits = rest.as_bytes().get(..2);
+            digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        };
+        if !raw.split('%').skip(1).all(escaped) {
+            return Err("client_id URL has a malformed percent-escape");
+        }
         Ok(Some(Self {
             raw: raw.to_owned(),
             url,
@@ -95,6 +100,7 @@ impl CimdFetcher {
     }
 
     /// Fetches and validates the document at `id`. Nothing it links to is ever fetched.
+    /// `cached_until` is `None` if the response may not be reused, and so not stored either.
     pub(crate) async fn fetch(&self, id: &ClientIdUrl) -> Result<InboundOAuthClient, &'static str> {
         let timeouts = EgressTimeouts {
             total: Some(FETCH_TIMEOUT),
@@ -147,7 +153,7 @@ impl CimdFetcher {
             client_name,
             redirect_uris_json: serde_json::json!(redirect_uris).to_string(),
             client_kind: InboundOAuthClientKind::Cimd,
-            cached_until: Some(now + cache_secs * 1000),
+            cached_until: (cache_secs > 0).then_some(now + cache_secs * 1000),
             created_at: now,
         })
     }
@@ -162,7 +168,9 @@ fn validate(id: &ClientIdUrl, body: &[u8]) -> Result<(String, Vec<String>), &'st
         client_name: String,
         redirect_uris: Vec<String>,
         token_endpoint_auth_method: Option<String>,
-        // Newer drafts let a client list several methods.
+        // Since draft-03 a client can list several methods.
+        token_endpoint_auth_methods_supported: Option<Vec<String>>,
+        // Not in any draft, but a client that writes it is no less confidential.
         token_endpoint_auth_methods: Option<Vec<String>>,
         grant_types: Option<Vec<String>>,
         response_types: Option<Vec<String>>,
@@ -179,12 +187,14 @@ fn validate(id: &ClientIdUrl, body: &[u8]) -> Result<(String, Vec<String>), &'st
     if document.client_id != id.raw {
         return Err("client_id metadata document names another client_id");
     }
+    let confidential = |methods: Option<Vec<String>>| {
+        methods.is_some_and(|methods| methods.is_empty() || methods.iter().any(|m| m != "none"))
+    };
     if document
         .token_endpoint_auth_method
         .is_some_and(|method| method != "none")
-        || document
-            .token_endpoint_auth_methods
-            .is_some_and(|methods| methods.is_empty() || methods.iter().any(|m| m != "none"))
+        || confidential(document.token_endpoint_auth_methods_supported)
+        || confidential(document.token_endpoint_auth_methods)
         || document.client_secret.is_some()
         || document.client_secret_expires_at.is_some()
     {
@@ -255,6 +265,7 @@ mod tests {
             "https://app.example.test/client.json",
             "https://app.example.test:8443/.well-known/client?v=1",
             "https://app.example.test/a..b/",
+            "https://app.example.test/a%20b?c=%C3%a9",
         ] {
             let parsed = ClientIdUrl::parse(url).unwrap().unwrap();
             assert_eq!(parsed.host(), "app.example.test");
@@ -288,6 +299,12 @@ mod tests {
             "https://app.example.test/a/..",
             "https://app.example.test/a/%2E%2e/client.json",
             "https://app.example.test/a%2Fclient.json",
+            "https://app.example.test/client%2",
+            "https://app.example.test/client%",
+            "https://app.example.test/%ZZ/client.json",
+            "https://app.example.test/%2/client.json",
+            "https://app.example.test/%%41",
+            "https://app.example.test/client.json?a=%4",
             "https://app.example.test/a%5cclient.json",
             "https://app.example.test\\client.json",
             "https://app.example.test/cli\tent.json",
@@ -311,7 +328,7 @@ mod tests {
         };
         assert_eq!(check(&with("")).unwrap().0, "App");
         let named = with(
-            r#","token_endpoint_auth_methods":["none"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","logo_uri":"https://x.test/l""#,
+            r#","token_endpoint_auth_methods_supported":["none"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","logo_uri":"https://x.test/l""#,
         );
         assert_eq!(check(&named).unwrap().0, "App");
         for extra in [
@@ -319,10 +336,11 @@ mod tests {
             r#","token_endpoint_auth_method":"private_key_jwt""#,
             r#","client_secret":"x""#,
             r#","token_endpoint_auth_methods":["private_key_jwt"]"#,
-            r#","token_endpoint_auth_methods":["none","client_secret_basic"]"#,
-            r#","token_endpoint_auth_methods":[]"#,
-            r#","token_endpoint_auth_methods":"none""#,
-            r#","token_endpoint_auth_method":"none","token_endpoint_auth_methods":["private_key_jwt"]"#,
+            r#","token_endpoint_auth_methods_supported":["private_key_jwt"]"#,
+            r#","token_endpoint_auth_methods_supported":["none","client_secret_basic"]"#,
+            r#","token_endpoint_auth_methods_supported":[]"#,
+            r#","token_endpoint_auth_methods_supported":"none""#,
+            r#","token_endpoint_auth_method":"none","token_endpoint_auth_methods_supported":["private_key_jwt"]"#,
             r#","grant_types":["client_credentials"]"#,
             r#","grant_types":[]"#,
             r#","response_types":["token"]"#,
@@ -354,7 +372,7 @@ mod tests {
         for body in [
             "",
             "null",
-            r#"["https://app.example.test/client.json","App",["https://app.example.test/cb"],null,null,null,null,null,null]"#,
+            r#"["https://app.example.test/client.json","App",["https://app.example.test/cb"],null,null,null,null,null,null,null]"#,
             r#"{"client_id":"https://app.example.test/client.json","client_name":"App"}"#,
             r#"{"client_id":"https://app.example.test:443/client.json","client_name":"App","redirect_uris":["https://app.example.test/cb"]}"#,
         ] {

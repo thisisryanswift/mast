@@ -37,6 +37,8 @@ use crate::vault_keys::audit_user;
 
 const CODE_TTL_MS: i64 = 5 * 60 * 1000;
 const TOKEN_TTL_MS: i64 = 86_400_000;
+/// How long a consent page can be answered.
+const CONSENT_TTL_MS: i64 = 60 * 60 * 1000;
 const MAX_REDIRECT_URIS: usize = 10;
 pub(crate) const MAX_CLIENT_NAME: usize = 128;
 
@@ -327,7 +329,7 @@ impl AuthorizeParams {
         })
     }
 
-    /// The client as MAST last saw it, without fetching anything.
+    /// The client if it is in the store, without fetching anything.
     async fn stored_client(&self, state: &AppState) -> MastResult<Option<InboundOAuthClient>> {
         let kind = match self.client_url {
             Some(_) => InboundOAuthClientKind::Cimd,
@@ -378,11 +380,13 @@ impl AuthorizeParams {
         let client = state.cimd.fetch(url).await.map_err(|description| {
             oauth_error(StatusCode::BAD_REQUEST, "invalid_client", description)
         })?;
-        state
-            .store
-            .upsert_inbound_oauth_client(&client)
-            .await
-            .map_err(|error| ApiError::from(error).into_response())?;
+        if client.cached_until.is_some() {
+            state
+                .store
+                .upsert_inbound_oauth_client(&client)
+                .await
+                .map_err(|error| ApiError::from(error).into_response())?;
+        }
         Ok(client)
     }
 
@@ -396,27 +400,35 @@ impl AuthorizeParams {
 
 const REDIRECT_MISMATCH: &str = "redirect_uri does not match a registered URI";
 
-/// Anti-CSRF token for the consent form (never derivable without the cookie). It also binds
-/// the approval to what the page showed: a client whose metadata changed since then has
-/// another token.
-fn consent_token(
-    auth: &AuthUser,
-    client: &InboundOAuthClient,
-    request: &AuthorizeParams,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"mast-oauth-consent-v2\0");
-    for part in [
-        auth.session.token_hash.as_slice(),
-        client.client_id.as_bytes(),
-        client.client_name.as_bytes(),
-        request.redirect_uri.as_bytes(),
-        request.code_challenge.as_bytes(),
-    ] {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part);
+/// Everything the consent page showed that the User's approval stands for, signed into the
+/// form's `csrf_token`. For a metadata document client the form is the only record of it.
+struct Consent<'a> {
+    session_hash: &'a [u8],
+    client_name: &'a str,
+    request: &'a AuthorizeParams,
+    expires_at: i64,
+}
+
+impl Consent<'_> {
+    fn sign(&self, key: &[u8]) -> String {
+        let mut message = b"mast-oauth-consent-v3\0".to_vec();
+        for part in [
+            self.session_hash,
+            self.request.client_id.as_bytes(),
+            self.client_name.as_bytes(),
+            self.request.redirect_uri.as_bytes(),
+            self.request.code_challenge.as_bytes(),
+            &self.expires_at.to_be_bytes(),
+        ] {
+            message.extend((part.len() as u64).to_be_bytes());
+            message.extend(part);
+        }
+        URL_SAFE_NO_PAD.encode(mast_jit::hmac_sha512(key, &message))
     }
-    URL_SAFE_NO_PAD.encode(hasher.finalize())
+
+    fn verify(&self, key: &[u8], token: &str, now: i64) -> bool {
+        constant_time_eq(token.as_bytes(), self.sign(key).as_bytes()) && self.expires_at > now
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -545,6 +557,12 @@ pub async fn authorize_page(
     if redirect_url.as_ref().is_some_and(is_loopback_host) {
         notes += "<p><strong>Redirects to this computer.</strong> MAST cannot verify which local app receives the token. Approve only if you just started this from an app you trust.</p>";
     }
+    let consent = Consent {
+        session_hash: &auth.session.token_hash,
+        client_name: &client.client_name,
+        request: &request,
+        expires_at: now_ms() + CONSENT_TTL_MS,
+    };
     let page = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Authorize {client} · MAST</title>
 <style>body{{font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#111}}.card{{border:1px solid #ddd;border-radius:.75rem;padding:1.5rem}}button{{padding:.5rem 1rem;border-radius:.5rem;border:1px solid #333;background:#111;color:#fff;cursor:pointer}}code{{font-size:.85em}}</style></head>
@@ -565,7 +583,9 @@ pub async fn authorize_page(
             hidden("response_type", "code"),
             hidden("state", request.state.as_deref().unwrap_or("")),
             hidden("scope", request.scope.as_deref().unwrap_or("")),
-            hidden("csrf_token", &consent_token(&auth, &client, &request)),
+            hidden("client_name", &client.client_name),
+            hidden("consent_expires_at", &consent.expires_at.to_string()),
+            hidden("csrf_token", &consent.sign(state.host_key.as_bytes())),
         ]
         .concat(),
         options = options,
@@ -617,27 +637,38 @@ pub async fn authorize_decision(
         Ok(request) => request,
         Err(description) => return ApiError::validation(description).into_response(),
     };
-    // Never fetched again here: the document may have changed since the User read the page.
-    let client = match request.stored_client(&state).await {
-        Ok(Some(client)) => client,
-        Ok(None) => return ApiError::validation("unknown client_id").into_response(),
-        Err(error) => return ApiError::from(error).into_response(),
+    let registered = match request.client_url {
+        // Neither fetched nor looked up: the form carries what the User saw, and the page
+        // was only shown for a redirect URI that the document allowed.
+        Some(_) => None,
+        None => match request.stored_client(&state).await {
+            Ok(Some(client)) if request.redirect_allowed(&client) => Some(client),
+            Ok(Some(_)) => return ApiError::validation(REDIRECT_MISMATCH).into_response(),
+            Ok(None) => return ApiError::validation("unknown client_id").into_response(),
+            Err(error) => return ApiError::from(error).into_response(),
+        },
     };
+    let client_name = match &registered {
+        Some(client) => &client.client_name,
+        None => field(&params, "client_name").unwrap_or_default(),
+    };
+    let consent = Consent {
+        session_hash: &auth.session.token_hash,
+        client_name,
+        request: &request,
+        expires_at: field(&params, "consent_expires_at")
+            .and_then(|at| at.parse().ok())
+            .unwrap_or_default(),
+    };
+    let token = field(&params, "csrf_token").unwrap_or_default();
     // A registered client cannot change, so its JSON callers need no consent token.
-    let token_ok = field(&params, "csrf_token").is_some_and(|token| {
-        constant_time_eq(
-            token.as_bytes(),
-            consent_token(&auth, &client, &request).as_bytes(),
-        )
-    });
-    if !token_ok && !(has_csrf_header && client.client_kind == InboundOAuthClientKind::Dcr) {
+    if !(consent.verify(state.host_key.as_bytes(), token, now_ms())
+        || (has_csrf_header && registered.is_some()))
+    {
         return ApiError::forbidden(
-            "Consent does not match this request; restart the authorization",
+            "Consent has expired or does not match this request; restart the authorization",
         )
         .into_response();
-    }
-    if !request.redirect_allowed(&client) {
-        return ApiError::validation(REDIRECT_MISMATCH).into_response();
     }
     let agent_id = field(&params, "agent_id").unwrap_or_default();
     let agent = match state.store.get_agent_by_id(&AgentId::from(agent_id)).await {
@@ -654,8 +685,8 @@ pub async fn authorize_decision(
     let now = now_ms();
     let record = InboundOAuthCode {
         code_hash: Sha256::digest(code.expose_secret().as_bytes()).to_vec(),
-        client_id: client.client_id.clone(),
-        client_name: client.client_name.clone(),
+        client_id: request.client_id.clone(),
+        client_name: client_name.to_owned(),
         agent_id: agent.id.clone(),
         user_id: auth.user.id.clone(),
         redirect_uri: request.redirect_uri.clone(),
@@ -663,7 +694,20 @@ pub async fn authorize_decision(
         expires_at: now + CODE_TTL_MS,
         created_at: now,
     };
-    if let Err(error) = state.store.create_inbound_oauth_code(&record).await {
+    let (client_kind, created) = match &registered {
+        Some(_) => (
+            InboundOAuthClientKind::Dcr,
+            state.store.create_inbound_oauth_code(&record).await,
+        ),
+        None => (
+            InboundOAuthClientKind::Cimd,
+            state
+                .store
+                .create_inbound_oauth_document_code(&record)
+                .await,
+        ),
+    };
+    if let Err(error) = created {
         return ApiError::from(error).into_response();
     }
     if let Err(error) = audit_user(
@@ -675,9 +719,9 @@ pub async fn authorize_decision(
         None,
         None,
         json!({
-            "client_id": client.client_id,
-            "client_name": client.client_name,
-            "client_kind": client.client_kind,
+            "client_id": record.client_id,
+            "client_name": record.client_name,
+            "client_kind": client_kind,
             "agent_id": agent.id,
         }),
     )
@@ -860,6 +904,55 @@ pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Byte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_consent_stands_only_for_what_was_shown_and_expires() {
+        let request = |client_id: &str, redirect_uri: &str, challenge: &str| {
+            let params = [
+                ("client_id", client_id),
+                ("redirect_uri", redirect_uri),
+                ("code_challenge", challenge),
+                ("code_challenge_method", "S256"),
+            ];
+            let params = params.map(|(name, value)| (name.to_owned(), json!(value)));
+            AuthorizeParams::parse(&params.into()).unwrap()
+        };
+        let (id, uri) = ("https://app.test/client.json", "https://app.test/cb");
+        let (a, b) = ("a".repeat(43), "b".repeat(43));
+        let shown = request(id, uri, &a);
+        let consent = |request, client_name, session_hash, expires_at| Consent {
+            session_hash,
+            client_name,
+            request,
+            expires_at,
+        };
+        let token = consent(&shown, "App", b"session", 100).sign(b"key");
+        let valid = consent(&shown, "App", b"session", 100);
+        assert!(valid.verify(b"key", &token, 99));
+        assert!(!valid.verify(b"key", &token, 100), "expired");
+        assert!(!valid.verify(b"other key", &token, 99));
+        assert!(!valid.verify(b"key", "", 99));
+        for other in [
+            consent(
+                &request("https://b.test/client.json", uri, &a),
+                "App",
+                b"session",
+                100,
+            ),
+            consent(
+                &request(id, "https://app.test/b", &a),
+                "App",
+                b"session",
+                100,
+            ),
+            consent(&request(id, uri, &b), "App", b"session", 100),
+            consent(&shown, "Apq", b"session", 100),
+            consent(&shown, "App", b"sessiom", 100),
+            consent(&shown, "App", b"session", 101),
+        ] {
+            assert!(!other.verify(b"key", &token, 99));
+        }
+    }
 
     #[test]
     fn only_loopback_ip_redirects_may_change_port() {

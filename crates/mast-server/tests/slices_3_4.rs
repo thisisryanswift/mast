@@ -1352,6 +1352,7 @@ impl DocumentSite {
                 "https://client.example.test/callback",
             ],
             "token_endpoint_auth_method": "none",
+            "token_endpoint_auth_methods_supported": ["none"],
             "logo_uri": format!("https://{CLIENT_HOST}:{}/logo.png", self.port),
         })
     }
@@ -1396,7 +1397,9 @@ fn consent_fields(html: &str) -> Value {
         .map(|field| {
             let (name, rest) = field.split_once('"').unwrap();
             let value = rest.strip_prefix(r#" value=""#).unwrap();
-            (name.to_owned(), value.split('"').next().unwrap().into())
+            let value = value.split('"').next().unwrap();
+            let value = value.replace("&lt;", "<").replace("&gt;", ">");
+            (name.to_owned(), value.into())
         })
         .collect::<serde_json::Map<_, _>>()
         .into()
@@ -1606,7 +1609,10 @@ async fn unacceptable_metadata_documents_are_refused_and_never_cached() {
         ),
         (
             "200 OK",
-            with("token_endpoint_auth_methods", json!(["private_key_jwt"])),
+            with(
+                "token_endpoint_auth_methods_supported",
+                json!(["private_key_jwt"]),
+            ),
         ),
         ("200 OK", with("client_name", Value::Null)),
         ("200 OK", with("redirect_uris", json!([]))),
@@ -1711,6 +1717,8 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
     for (name, value) in [
         ("redirect_uri", "http://127.0.0.1:51005/callback"),
         ("code_challenge", other_challenge.as_str()),
+        ("client_name", "Swapped App"),
+        ("consent_expires_at", "99999999999999"),
     ] {
         let mut altered = shown.clone();
         altered[name] = value.into();
@@ -1724,7 +1732,7 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
     let refused = h.post("/oauth2/authorize", scripted).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
 
-    // Another authorization has since stored the new name: the old page is void.
+    // A later page shows the new name.
     let swapped = h.get(&path).await;
     assert!(swapped.body.as_str().unwrap().contains("Swapped App"));
     // The code issued before still carries the approved name.
@@ -1742,8 +1750,6 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
     let agents = h.get("/api/v1/agents").await.body.to_string();
     assert!(agents.contains("oauth:Honest App"));
     assert!(!agents.contains("Swapped App"));
-    let refused = submit_consent(&h, &shown, &agent_id).await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
     let current = consent_fields(swapped.body.as_str().unwrap());
     let approved = submit_consent(&h, &current, &agent_id).await;
     assert_eq!(approved.status, StatusCode::SEE_OTHER);
@@ -1798,6 +1804,65 @@ async fn the_token_endpoint_refuses_client_authentication() {
 }
 
 #[tokio::test]
+async fn documents_that_may_not_be_stored_leave_nothing_behind() {
+    for cache_control in ["no-store", "private, max-age=600"] {
+        let site = DocumentSite::start().await;
+        let header = format!("\r\ncache-control: {cache_control}");
+        site.serve(&header, &site.document("App"));
+        let mut h = site.harness().await;
+        h.setup().await;
+        let (agent_id, _) = h.agent_with_token("desktop").await;
+        let (verifier, challenge) = pkce_pair();
+        let (client_id, redirect_uri) = (site.client_id(), "http://127.0.0.1:1/callback");
+        let path = authorize_path(&client_id, redirect_uri, &challenge);
+        let store = h.state.store.clone();
+        let stored = async || store.get_inbound_oauth_client(&client_id).await.unwrap();
+
+        let page = h.get(&path).await;
+        assert_eq!(page.status, StatusCode::OK, "{:?}", page.body);
+        assert!(stored().await.is_none(), "{cache_control}");
+        assert_eq!(h.get(&path).await.status, StatusCode::OK);
+        assert_eq!(site.fetches(), 2, "{cache_control}");
+        assert!(stored().await.is_none(), "{cache_control}");
+
+        let fields = consent_fields(page.body.as_str().unwrap());
+        let mut codes = Vec::new();
+        for _ in 0..2 {
+            let approved = submit_consent(&h, &fields, &agent_id).await;
+            assert_eq!(approved.status, StatusCode::SEE_OTHER);
+            let location = approved.headers[LOCATION].to_str().unwrap();
+            codes.push(query_param(location, "code").unwrap());
+        }
+        // Only what the codes' foreign key needs, which no page can be shown from.
+        let row = stored().await.unwrap();
+        assert_eq!(row.cached_until, Some(0));
+        assert_eq!(row.redirect_uris_json, "[]");
+        assert_eq!(row.client_name, "");
+        assert_eq!(h.get(&path).await.status, StatusCode::OK);
+        assert_eq!(site.fetches(), 3, "{cache_control}");
+
+        // The sweep must not take codes that can still be used.
+        h.state.sweep().await;
+        for (n, code) in codes.iter().enumerate() {
+            assert!(stored().await.is_some(), "code {n} still needs it");
+            let form = [
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", redirect_uri),
+                ("code_verifier", verifier.as_str()),
+            ];
+            let url = format!("{}/oauth2/token", h.base);
+            let issued = h.client.post(url).form(&form).send().await.unwrap();
+            assert_eq!(issued.status(), StatusCode::OK);
+        }
+        assert!(stored().await.is_none(), "{cache_control}");
+        let agents = h.get("/api/v1/agents").await.body.to_string();
+        assert!(agents.contains("oauth:App"));
+    }
+}
+
+#[tokio::test]
 async fn the_sweep_removes_stale_metadata_document_clients() {
     let site = DocumentSite::start().await;
     site.serve("\r\ncache-control: no-store", &site.document("App"));
@@ -1809,7 +1874,7 @@ async fn the_sweep_removes_stale_metadata_document_clients() {
         client_name: "Old".into(),
         redirect_uris_json: "[]".into(),
         client_kind: InboundOAuthClientKind::Cimd,
-        cached_until: Some(mast_core::now_ms() - 2 * 3_600_000),
+        cached_until: Some(mast_core::now_ms() - 1),
         created_at: 1,
     };
     let store = h.state.store.clone();

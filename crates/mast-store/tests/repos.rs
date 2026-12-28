@@ -1756,3 +1756,52 @@ async fn refreshing_a_metadata_document_client_keeps_its_codes_and_registered_cl
     let stored = s.get_inbound_oauth_client("mast_oc_1").await.unwrap();
     assert!(stored.is_some());
 }
+
+#[tokio::test]
+async fn a_client_row_made_for_a_code_does_not_outlive_it() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let url = "https://app.example.test/client.json";
+    let code = |hash: u8, client_id: &str| InboundOAuthCode {
+        code_hash: vec![hash; 32],
+        client_id: client_id.into(),
+        client_name: "App".into(),
+        agent_id: f.agent.id.clone(),
+        user_id: f.user.id.clone(),
+        redirect_uri: "https://app.example.test/cb".into(),
+        code_challenge: "c".into(),
+        expires_at: 100,
+        created_at: 1,
+    };
+    let row = async || s.get_inbound_oauth_client(url).await.unwrap();
+
+    // Expired: removed by the next sweep.
+    let first = code(1, url);
+    s.create_inbound_oauth_document_code(&first).await.unwrap();
+    assert_eq!(row().await.unwrap().cached_until, Some(0));
+    assert_eq!(s.purge_expired_inbound_oauth_codes(100).await.unwrap(), 1);
+    let purged = s.purge_expired_inbound_oauth_clients(100).await.unwrap();
+    assert_eq!(purged, 1);
+
+    // Used too late: removed all the same.
+    s.create_inbound_oauth_document_code(&first).await.unwrap();
+    let late = s.consume_inbound_oauth_code(&[1; 32], 100).await.unwrap();
+    assert!(late.is_none());
+    assert!(row().await.is_none());
+
+    // A document cached in its own right is neither replaced nor removed.
+    let cached = InboundOAuthClient {
+        id: InboundOAuthClientId::new(),
+        client_id: url.into(),
+        client_name: "Cached".into(),
+        redirect_uris_json: "[]".into(),
+        client_kind: InboundOAuthClientKind::Cimd,
+        cached_until: Some(500),
+        created_at: 1,
+    };
+    s.upsert_inbound_oauth_client(&cached).await.unwrap();
+    s.create_inbound_oauth_document_code(&first).await.unwrap();
+    let used = s.consume_inbound_oauth_code(&[1; 32], 50).await.unwrap();
+    assert_eq!(used.unwrap().client_name, "App");
+    assert_eq!(row().await.unwrap().client_name, "Cached");
+}
