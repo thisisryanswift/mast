@@ -250,7 +250,7 @@ export function LoginPage() {
             <a
               key={p.id}
               href={api.oidcLoginUrl(p.id)}
-              onClick={() => rememberConsent(consent)}
+              onClick={() => rememberConsent(consent ?? (from.startsWith("/cli-login?") ? from : null))}
               className="inline-flex h-11 items-center justify-center gap-2 rounded-sm border border-control px-5 text-[15px] text-fg hover:bg-surface-2"
             >
               <KeyRound className="h-4 w-4" aria-hidden /> Sign in with {p.display_name}

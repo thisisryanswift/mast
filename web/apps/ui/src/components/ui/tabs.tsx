@@ -49,7 +49,7 @@ export function Tabs<K extends string>({
             onClick={() => onChange(t.key)}
             onKeyDown={(e) => onKey(e, i)}
             className={cn(
-              "inline-flex items-center gap-1.5 -mb-px border-b-2 px-0.5 py-2.5 text-[15px] transition-colors",
+              "inline-flex items-center gap-1.5 -mb-px border-b-2 px-0.5 py-2.5 text-[15px] transition-colors disabled:pointer-events-none disabled:opacity-50",
               selected ? "border-accent text-fg font-medium" : "border-transparent text-muted hover:text-fg",
             )}
           >

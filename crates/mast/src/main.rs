@@ -1,8 +1,12 @@
 //! `mast` — single binary for the MAST capability broker, vault, and MCP gateway.
 
 mod grant_plan;
+mod login;
 mod offline;
 mod remote;
+mod server_url;
+mod session_store;
+mod terminal;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,6 +22,7 @@ use mast_server::state::{
 };
 use mast_server::{AppState, ServerConfig};
 use mast_store::SqliteStore;
+use server_url::ServerUrl;
 
 #[derive(Parser)]
 #[command(name = "mast", version, about = "MAST — MCP, Access & Secrets Trust")]
@@ -29,20 +34,37 @@ struct Cli {
 #[derive(Args, Clone)]
 struct StorageArgs {
     /// SQLite database path.
-    #[arg(long, default_value = "./mast.db", env = "MAST_DB")]
+    #[arg(
+        long,
+        default_value = "./mast.db",
+        env = "MAST_DB",
+        hide_env_values = true
+    )]
     db: PathBuf,
     /// Host-sealed key file used to auto-unlock `auto_unlock` Vaults (created 0600 if missing).
-    #[arg(long, default_value = "./mast-host.key", env = "MAST_HOST_KEY")]
+    #[arg(
+        long,
+        default_value = "./mast-host.key",
+        env = "MAST_HOST_KEY",
+        hide_env_values = true
+    )]
     host_key: PathBuf,
 }
 
 #[derive(Args, Clone)]
 struct RemoteArgs {
     /// Base URL of the running MAST instance.
-    #[arg(long, default_value = "http://127.0.0.1:8443", env = "MAST_URL")]
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8443",
+        env = "MAST_URL",
+        hide_env_values = true
+    )]
     url: String,
-    #[arg(long, env = "MAST_USERNAME")]
-    username: String,
+    /// Sign in as this User for one command if there is no session from `mast login`, and
+    /// never use another User's session.
+    #[arg(long, env = "MAST_USERNAME", hide_env_values = true)]
+    username: Option<String>,
     /// Name of the environment variable holding the account password.
     #[arg(long, default_value = "MAST_PASSWORD")]
     password_env: String,
@@ -51,36 +73,152 @@ struct RemoteArgs {
     /// When unset on a terminal, `mast` prompts interactively without echo.
     #[arg(long, default_value = "MAST_TOTP_CODE")]
     totp_code_env: String,
+    /// Ignore the session from `mast login` and sign in with a username and password for this
+    /// command only.
+    #[arg(long)]
+    fresh_login: bool,
     /// Emit machine-readable JSON on stdout.
     #[arg(long)]
     json: bool,
 }
 
-impl From<&RemoteArgs> for remote::RemoteConfig {
-    fn from(args: &RemoteArgs) -> Self {
-        Self {
-            url: args.url.clone(),
-            username: args.username.clone(),
-            password_env: args.password_env.clone(),
-            totp_code_env: args.totp_code_env.clone(),
-            json: args.json,
-        }
+impl RemoteArgs {
+    fn config(&self) -> Result<remote::RemoteConfig, String> {
+        Ok(remote::RemoteConfig {
+            url: ServerUrl::parse(&self.url)?,
+            username: requested_username(self.username.as_deref())?,
+            password_env: self.password_env.clone(),
+            totp_code_env: self.totp_code_env.clone(),
+            fresh_login: self.fresh_login,
+            json: self.json,
+        })
+    }
+}
+
+/// `--username` or `MAST_USERNAME`. A blank one is an error: a script that meant to name a User
+/// must not end up as whoever is logged in.
+fn requested_username(given: Option<&str>) -> Result<Option<String>, String> {
+    match given.map(str::trim) {
+        Some("") => {}
+        None if std::env::var_os("MAST_USERNAME").is_some() => {}
+        given => return Ok(given.map(str::to_owned)),
+    }
+    Err("the username (--username or MAST_USERNAME) is blank; name a User or leave it out".into())
+}
+
+#[derive(Args)]
+struct LoginArgs {
+    /// Base URL of the running MAST instance.
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8443",
+        env = "MAST_URL",
+        hide_env_values = true
+    )]
+    url: String,
+    /// Approve the login in a browser, with a Passkey, password or single sign-on. This is the
+    /// default without a username.
+    #[arg(long)]
+    browser: bool,
+    /// Sign in with this User's password, and 2FA code if enabled, instead of a browser.
+    #[arg(long, env = "MAST_USERNAME", hide_env_values = true)]
+    username: Option<String>,
+    /// Name of the environment variable holding the account password. When it is unset on a
+    /// terminal, `mast` asks for the password without echo.
+    #[arg(long, value_name = "VAR", default_value = "MAST_PASSWORD")]
+    password_env: String,
+    /// Name of the environment variable holding a 6-digit TOTP or recovery code. When it is
+    /// unset on a terminal, `mast` asks for the code without echo.
+    #[arg(long, value_name = "VAR", default_value = "MAST_TOTP_CODE")]
+    totp_code_env: String,
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SessionArgs {
+    /// Base URL of the running MAST instance.
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8443",
+        env = "MAST_URL",
+        hide_env_values = true
+    )]
+    url: String,
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct WhoamiArgs {
+    /// Fail if the session belongs to another User than this one.
+    #[arg(long, env = "MAST_USERNAME", hide_env_values = true)]
+    username: Option<String>,
+    #[command(flatten)]
+    session: SessionArgs,
+}
+
+impl LoginArgs {
+    fn config(&self) -> Result<remote::RemoteConfig, String> {
+        Ok(remote::RemoteConfig {
+            url: ServerUrl::parse(&self.url)?,
+            username: requested_username(self.username.as_deref())?,
+            password_env: self.password_env.clone(),
+            totp_code_env: self.totp_code_env.clone(),
+            fresh_login: false,
+            json: self.json,
+        })
+    }
+}
+
+impl SessionArgs {
+    fn config(&self, username: Option<String>) -> Result<remote::RemoteConfig, String> {
+        Ok(remote::RemoteConfig {
+            url: ServerUrl::parse(&self.url)?,
+            username,
+            password_env: "MAST_PASSWORD".into(),
+            totp_code_env: "MAST_TOTP_CODE".into(),
+            fresh_login: false,
+            json: self.json,
+        })
     }
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Sign in to a running MAST instance and reuse the session for later commands.
+    ///
+    /// The session is kept in $XDG_STATE_HOME/mast/sessions.json (default ~/.local/state, or
+    /// the file MAST_SESSION_FILE names), readable only by you. MAST_SESSION_COOKIE, for the
+    /// server MAST_SESSION_URL names, overrides it.
+    Login(LoginArgs),
+    /// End the session from `mast login`, on the server and on this machine.
+    Logout(SessionArgs),
+    /// Show whose session later commands use, and whether its step-up is active.
+    Whoami(WhoamiArgs),
     /// Run the HTTP API, MCP gateway, and embedded Web UI.
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8443", env = "MAST_BIND")]
+        #[arg(
+            long,
+            default_value = "127.0.0.1:8443",
+            env = "MAST_BIND",
+            hide_env_values = true
+        )]
         bind: SocketAddr,
         #[command(flatten)]
         storage: StorageArgs,
         /// Externally visible origin (defaults to http://<bind>).
-        #[arg(long, env = "MAST_PUBLIC_URL")]
+        #[arg(long, env = "MAST_PUBLIC_URL", hide_env_values = true)]
         public_url: Option<String>,
         /// Seconds an `ask` tool call is held open waiting for an inline approval.
-        #[arg(long, default_value_t = 60, env = "MAST_JIT_HOLD_SECS")]
+        #[arg(
+            long,
+            default_value_t = 60,
+            env = "MAST_JIT_HOLD_SECS",
+            hide_env_values = true
+        )]
         jit_hold_secs: u64,
         /// Hours a browser session stays signed in (1 hour to 30 days). Step-up windows
         /// are separate and stay short.
@@ -88,7 +226,7 @@ enum Command {
             long,
             default_value_t = DEFAULT_SESSION_TTL_HOURS,
             value_parser = clap::value_parser!(i64).range(1..=720),
-            env = "MAST_SESSION_TTL_HOURS"
+            env = "MAST_SESSION_TTL_HOURS", hide_env_values = true
         )]
         session_ttl_hours: i64,
         /// Idle-read timeout in seconds for proxied upstream HTTP requests and streams
@@ -97,19 +235,19 @@ enum Command {
             long,
             default_value_t = DEFAULT_PROXY_TIMEOUT_SECS,
             value_parser = clap::value_parser!(u64).range(5..=3600),
-            env = "MAST_PROXY_TIMEOUT_SECS"
+            env = "MAST_PROXY_TIMEOUT_SECS", hide_env_values = true
         )]
         proxy_timeout_secs: u64,
         /// Optional explicit HTTPS CONNECT (MITM) proxy listener for `http_upstream`
         /// Services. Its Root CA (see `--ca-dir`) is served at `GET /api/v1/ca/cert`.
-        #[arg(long, env = "MAST_PROXY_BIND")]
+        #[arg(long, env = "MAST_PROXY_BIND", hide_env_values = true)]
         proxy_bind: Option<SocketAddr>,
         /// Directory holding the persistent MITM Root CA (`mast-proxy-ca.crt` +
         /// `mast-proxy-ca.key`, created on first run). Defaults to `<db dir>/ca`.
-        #[arg(long, env = "MAST_CA_DIR")]
+        #[arg(long, env = "MAST_CA_DIR", hide_env_values = true)]
         ca_dir: Option<PathBuf>,
         /// Optional JSON file with an array of OIDC SSO provider configs.
-        #[arg(long, env = "MAST_OIDC_CONFIG")]
+        #[arg(long, env = "MAST_OIDC_CONFIG", hide_env_values = true)]
         oidc_config: Option<PathBuf>,
     },
     /// Bootstrap the admin User, default `personal` Vault, host key, and a PQ Recovery Kit.
@@ -194,7 +332,12 @@ enum Command {
 enum AuditCommand {
     /// Replay the SHA-512 audit hash chain; exits non-zero if it was tampered with.
     Verify {
-        #[arg(long, default_value = "./mast.db", env = "MAST_DB")]
+        #[arg(
+            long,
+            default_value = "./mast.db",
+            env = "MAST_DB",
+            hide_env_values = true
+        )]
         db: PathBuf,
     },
 }
@@ -361,6 +504,8 @@ enum ServiceCommand {
         callback_mode: String,
         #[arg(long)]
         custom_redirect_uri: Option<String>,
+        /// Scope to request instead of the default. Repeat it for more. A space-separated
+        /// group in one flag also works.
         #[arg(long = "scope")]
         scopes: Vec<String>,
         #[command(flatten)]
@@ -548,7 +693,12 @@ enum MfaCommand {
         /// Username of the locked-out User.
         username: String,
         /// SQLite database path.
-        #[arg(long, default_value = "./mast.db", env = "MAST_DB")]
+        #[arg(
+            long,
+            default_value = "./mast.db",
+            env = "MAST_DB",
+            hide_env_values = true
+        )]
         db: PathBuf,
     },
 }
@@ -689,7 +839,8 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         );
     }
     if oidc_count > 0 {
-        tracing::info!(providers = oidc_count, "OIDC SSO enabled");
+        let callback = mast_server::routes::oidc::callback_url(&state);
+        tracing::info!(providers = oidc_count, %callback, "OIDC SSO enabled; register this callback with the provider");
     }
     let unlocked = state
         .bootstrap_auto_unlock_vaults()
@@ -777,7 +928,17 @@ async fn demo_upstream(bind: SocketAddr, ntfy_bind: SocketAddr) -> Result<(), St
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing();
-    let result = match cli.command {
+    match run(cli.command).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {}", terminal::printable(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(command: Command) -> Result<ExitCode, String> {
+    let result = match command {
         Command::Serve {
             bind,
             storage,
@@ -821,15 +982,21 @@ async fn main() -> ExitCode {
             })
             .await
         }
+        Command::Login(args) => login::login(&args.config()?, args.browser).await,
+        Command::Logout(args) => login::logout(&args.config(None)?).await,
+        Command::Whoami(args) => {
+            let username = requested_username(args.username.as_deref())?;
+            login::whoami(&args.session.config(username)?).await
+        }
         Command::Audit {
             command: AuditCommand::Verify { db },
         } => match offline::audit_verify(&db).await {
             Ok(true) => Ok(()),
-            Ok(false) => return ExitCode::from(2),
+            Ok(false) => return Ok(ExitCode::from(2)),
             Err(error) => Err(error),
         },
         Command::Vault { command } => match command {
-            VaultCommand::List { remote } => remote::vault_list(&(&remote).into()).await,
+            VaultCommand::List { remote } => remote::vault_list(&remote.config()?).await,
             VaultCommand::Create {
                 slug,
                 name,
@@ -840,7 +1007,7 @@ async fn main() -> ExitCode {
                 remote,
             } => {
                 remote::vault_create(
-                    &(&remote).into(),
+                    &remote.config()?,
                     remote::VaultCreateArgs {
                         slug,
                         display_name: name,
@@ -857,17 +1024,17 @@ async fn main() -> ExitCode {
                 master_password_env,
                 remote,
             } => {
-                remote::vault_unlock(&(&remote).into(), &vault, master_password_env.as_deref())
+                remote::vault_unlock(&remote.config()?, &vault, master_password_env.as_deref())
                     .await
             }
             VaultCommand::Lock { vault, remote } => {
-                remote::lock(&(&remote).into(), Some(&vault)).await
+                remote::lock(&remote.config()?, Some(&vault)).await
             }
-            VaultCommand::PanicLock { remote } => remote::lock(&(&remote).into(), None).await,
+            VaultCommand::PanicLock { remote } => remote::lock(&remote.config()?, None).await,
         },
         Command::Service { command } => match command {
             ServiceCommand::List { vault, remote } => {
-                remote::service_list(&(&remote).into(), &vault).await
+                remote::service_list(&remote.config()?, &vault).await
             }
             ServiceCommand::Add(args) => {
                 let ServiceAddCliArgs {
@@ -902,7 +1069,7 @@ async fn main() -> ExitCode {
                     remote,
                 } = *args;
                 remote::service_add(
-                    &(&remote).into(),
+                    &remote.config()?,
                     remote::ServiceAddArgs {
                         vault,
                         slug,
@@ -940,7 +1107,7 @@ async fn main() -> ExitCode {
                 vault,
                 service,
                 remote,
-            } => remote::service_delete(&(&remote).into(), &vault, &service).await,
+            } => remote::service_delete(&remote.config()?, &vault, &service).await,
             ServiceCommand::OauthStart {
                 vault,
                 service,
@@ -950,7 +1117,7 @@ async fn main() -> ExitCode {
                 remote,
             } => {
                 remote::service_oauth_start(
-                    &(&remote).into(),
+                    &remote.config()?,
                     &vault,
                     &service,
                     &callback_mode,
@@ -967,7 +1134,7 @@ async fn main() -> ExitCode {
                 remote,
             } => {
                 remote::service_oauth_paste(
-                    &(&remote).into(),
+                    &remote.config()?,
                     &vault,
                     &service,
                     &state,
@@ -979,25 +1146,25 @@ async fn main() -> ExitCode {
                 vault,
                 service,
                 remote,
-            } => remote::service_sync_tools(&(&remote).into(), &vault, &service).await,
+            } => remote::service_sync_tools(&remote.config()?, &vault, &service).await,
         },
         Command::Agent { command } => match command {
-            AgentCommand::List { remote } => remote::agent_list(&(&remote).into()).await,
+            AgentCommand::List { remote } => remote::agent_list(&remote.config()?).await,
             AgentCommand::Create {
                 slug,
                 name,
                 description,
                 remote,
-            } => remote::agent_create(&(&remote).into(), &slug, &name, &description).await,
+            } => remote::agent_create(&remote.config()?, &slug, &name, &description).await,
             AgentCommand::MintToken {
                 agent,
                 label,
                 expires_days,
                 remote,
-            } => remote::agent_mint_token(&(&remote).into(), &agent, &label, expires_days).await,
+            } => remote::agent_mint_token(&remote.config()?, &agent, &label, expires_days).await,
         },
         Command::Grant { command } => match command {
-            GrantCommand::List { remote } => remote::grant_list(&(&remote).into()).await,
+            GrantCommand::List { remote } => remote::grant_list(&remote.config()?).await,
             GrantCommand::Set {
                 agent,
                 vault,
@@ -1012,7 +1179,7 @@ async fn main() -> ExitCode {
                 remote,
             } => {
                 remote::grant_set(
-                    &(&remote).into(),
+                    &remote.config()?,
                     &remote::GrantSetArgs {
                         agent,
                         vault,
@@ -1033,10 +1200,10 @@ async fn main() -> ExitCode {
                 vault,
                 service,
                 remote,
-            } => remote::grant_revoke(&(&remote).into(), &agent, &vault, &service).await,
+            } => remote::grant_revoke(&remote.config()?, &agent, &vault, &service).await,
         },
         Command::Bundle { command } => match command {
-            BundleCommand::List { remote } => remote::bundle_list(&(&remote).into()).await,
+            BundleCommand::List { remote } => remote::bundle_list(&remote.config()?).await,
             BundleCommand::Create {
                 slug,
                 name,
@@ -1044,14 +1211,14 @@ async fn main() -> ExitCode {
                 entries,
                 remote,
             } => {
-                remote::bundle_create(&(&remote).into(), &slug, &name, &description, &entries).await
+                remote::bundle_create(&remote.config()?, &slug, &name, &description, &entries).await
             }
         },
         Command::Apply {
             file,
             restore_revoked,
             remote,
-        } => remote::apply(&(&remote).into(), &file, restore_revoked).await,
+        } => remote::apply(&remote.config()?, &file, restore_revoked).await,
         Command::Recovery { command } => match command {
             RecoveryCommand::Export {
                 vault,
@@ -1091,11 +1258,5 @@ async fn main() -> ExitCode {
         } => offline::mfa_disable(&db, &username).await,
         Command::DemoUpstream { bind, ntfy_bind } => demo_upstream(bind, ntfy_bind).await,
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    result.map(|()| ExitCode::SUCCESS)
 }

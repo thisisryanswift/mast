@@ -42,6 +42,8 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
 
 - `POST /api/v1/auth/logout` → `204 No Content` (clears session cookie & deletes DB session)
 
+- `POST /api/v1/auth/cli/start` | `/inspect` | `/approve` | `/deny` | `/poll` — browser-approved CLI login (see §15)
+
 - `GET /api/v1/auth/me` → `200 OK` `{ "user": UserDto, "passkeys": PasskeyDto[], "mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }, "step_up_valid_until": number | null }`
 
 - `POST /api/v1/auth/step-up/password`
@@ -157,13 +159,32 @@ type VaultDto = {
   - **Endpoints under egress exceptions:** while a Service of any kind has `allowed_cidrs` or `allow_loopback`, only an Admin may change its `upstream_url` or the `authorize_url`, `token_url` or `issuer` of its `oauth_client` (`403`, before any request is sent). An editor may still replace the client's ID, secret or scopes by repeating the saved endpoints; omitting them would run discovery and is refused.
   - An `allowed_cidrs` entry that covers an IPv4-in-IPv6 range (such as NAT64 `64:ff9b::/96`) does not allow private IPv4 addresses inside it; list those too. For local NAT64 (`64:ff9b:1::/48`), list the translator's own prefix, because its length (48, 56, 64 or 96) says where the IPv4 address is.
   - `generic_login` is accepted for `generic_secret` and `http_upstream`; `generate_ssh_ca: true` only for `ssh_target` (the Ed25519 CA private key never leaves the Vault; only `ssh_ca_public_key` is returned).
+  - `oauth_client.scopes`, on create and `PATCH`, is stored as one scope per entry, without duplicates. An entry may be a space-separated group. Blank or invalid scopes, or more than `oauth/start` accepts, get `422`.
   - Storing any initial Credential (`static_secret`, `oauth_client`, `generic_login`, `generate_ssh_ca`) requires an unlocked Vault (`423 vault_locked`).
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
 - `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean`, `has_refresh_token?: boolean` (for unlocked OAuth 2.1 Services with stored tokens), and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
+- `GET /api/v1/services/:id/oauth/metadata` → `OAuthMetadataResponse`
+  ```ts
+  {
+    scopes_supported: string[];   // what the provider advertises
+    configured_scopes: string[];  // scopes of the static OAuth client, if any
+    configured_scopes_truncated: boolean; // configured_scopes is incomplete
+    sensitive_scopes: string[];   // subset of scopes_supported
+    discovery_error?: string;     // why scopes_supported is unknown
+  }
+  ```
+  - The scopes a User can choose from before `oauth/start`. Vault `owner` or `editor` only (`403` for a plain `member`, `404` for others), without step-up. Saves nothing. `422` unless `auth_mode` is `oauth21`, `403` for a disabled Service, `409` if its endpoint or static OAuth client changes meanwhile (the answer would not describe what `oauth/start` does; load the Service and this again), `423` while the Vault is locked.
+  - `scopes_supported` comes from the Protected Resource Metadata (RFC 9728) if it lists any scope, else from the Authorization Server Metadata (RFC 8414). Order is kept; duplicates and invalid scopes are dropped; the list ends at the limits given for `oauth/start`.
+  - `configured_scopes_truncated` is `true` if a client stored before `oauth_client.scopes` was validated has scopes that are invalid, blank or beyond the limits. They are left out of `configured_scopes`, but omitting `scopes` still requests them. Clients must not present the list or its length as complete.
+  - Discovery follows the Service's egress policy, read again before each of its requests, so an Admin's change applies to the rest of a discovery already under way. If discovery fails, is blocked or takes over 20 seconds, the answer is still `200`, with empty `scopes_supported` and a `discovery_error` that never quotes the upstream. Scopes can then be requested by name. A provider that lists no scopes is not an error.
+  - `sensitive_scopes` is **guidance for the UI, never an enforcement boundary**. It matches whole words in the scope's name, their plurals and numbered variants, across punctuation and case: every `sensitive_name` word of `GET /services/:id/presets`, plus agent, ask, pay, payment, payout, purchase, billing, wallet, transfer, delete, destroy, remove, admin, administrator, impersonate, sudo, write, readwrite, manage and management. An unflagged scope is not known to be safe. `offline_access` is deliberately not flagged, so the UI selects it when a provider advertises it: MAST is a long-running broker that relies on refresh tokens, and without one the Service's Credential expires, often within the hour, until a User enrolls again. Grants and Policy Rules decide what an Agent may do.
 - `POST /api/v1/services/:id/oauth/start` (step-up required)
   Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[], "prefer_dcr"?: boolean }`
   Response `200 OK`: `{ "state": string, "authorize_url": string, "redirect_uri": string, "callback_mode": "server_callback" | "paste_redirect", "registration_method": "static" | "cimd" | "dcr", "expires_at": number }`
+  - `scopes` is requested exactly as given, in dynamic client registration and in the authorization request. Omit it for the static OAuth client's configured scopes or, without any, the provider's default (no `scope` parameter). Older static clients whose entries are all blank get `422`.
+  - `422` if `scopes` is `null` or empty, because the default may be everything, or if any entry is invalid. An entry is trimmed and must then be a single RFC 6749 scope: 1 to 256 visible ASCII characters without spaces, `"` or `\`. At most 256 entries, and 8192 bytes for the distinct scopes with one space between each two. Duplicates are sent once.
+  - The CLI sends one entry per `--scope`. It also splits a space-separated group in one flag, and refuses a blank flag.
   - The client is, in order: the Service's `oauth_client` (`static`); MAST's Client ID Metadata Document (`cimd`), if the authorization server advertises `client_id_metadata_document_supported` and `authorization_response_iss_parameter_supported` and lists `none` in `token_endpoint_auth_methods_supported`, the mode is `server_callback`, and MAST's public URL is HTTPS and not loopback; else Dynamic Client Registration (`dcr`).
   - `prefer_dcr: true` skips `cimd`. Use it when the authorization server cannot reach MAST (a Tailnet or LAN address): MAST cannot detect this, and the failure appears only on the authorization server's page.
   - A `cimd` callback must carry the exact `iss` of the authorization server (RFC 9700 §4.4), because every server knows MAST by the same `client_id`.
@@ -607,6 +628,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - **OIDC SSO (Human Plane):**
   - `GET /api/v1/auth/oidc/providers` → `{ "providers": [{ "id": string, "display_name": string }] }`
   - `GET /api/v1/auth/oidc/login?provider=<id>` → `302` redirect to external OIDC IdP with PKCE + state + nonce
+    - The `redirect_uri` to register is `<public_base_url>/api/v1/auth/oidc/callback`. If the public URL is a loopback address such as `http://127.0.0.1:8443`, its host is `localhost` instead, like that of every page opened in a browser, because cookies do not carry over between the two. A login started on the numeric address is redirected to `localhost` first. An OAuth consent page opened on the numeric address is not resumed after such a login, so set `--public-url http://localhost:<port>` to combine the two. `mast serve` logs the callback URL at startup.
   - `GET /api/v1/auth/oidc/callback?code=...&state=...` → verifies state/PKCE/ID-token or userinfo, links existing User by subject (or by verified email when the provider sets `allow_email_linking: true`), sets `mast_session` cookie, redirects to `/vaults`
 
 - **Inbound OAuth 2.1 AS (Agent Plane for OAuth-only MCP clients):**
@@ -869,6 +891,48 @@ type VaultMemberDto = {
 - **DTO, CLI & offline recovery updates:**
   - `GET /api/v1/auth/me` includes `"mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }`.
   - `GET /api/v1/users` (admin) includes `"mfa_enabled": boolean`, `"totp_enabled": boolean`, and `"require_strong_auth": boolean` on each User.
-  - `mast` CLI automatically handles `mfa_required: true` via `MAST_TOTP_CODE` (single command; configurable via `--totp-code-env`) or a no-echo `/dev/tty` prompt, and skips redundant password step-up after fresh login.
+  - `mast` CLI automatically handles `mfa_required: true` via `MAST_TOTP_CODE` (single command; configurable via `--totp-code-env`) or a no-echo `/dev/tty` prompt, and skips redundant password step-up after fresh login. Accounts whose only second factor is a Passkey use `mast login --browser` (see §15).
   - Offline break-glass recovery: `mast mfa disable --db <path> <username>` disables TOTP, removes recovery codes, clears `require_strong_auth`, and appends a tamper-evident `mfa.disabled_offline` audit event.
   - Audit events: `mfa.enrolled`, `mfa.verified`, `mfa.recovery_code_used`, `mfa.recovery_codes_regenerated`, `mfa.failed`, `mfa.lockout`, `mfa.policy_updated`, `mfa.disabled`, `mfa.disabled_offline`, and `auth.step_up` (`method: "totp"`). Secrets and codes are never logged.
+
+---
+
+## 15. CLI Login (`mast login`, `mast logout`, `mast whoami`)
+
+`mast login --browser` gets a session by having a signed-in User approve it in the Web UI, so it works with Passkeys and OIDC SSO, and from a machine without a browser. The CLI keeps a random 256-bit PKCE `code_verifier` and sends only its SHA-256. Pending logins live in memory (at most 256) and a restart cancels them. Each ends 5 minutes after `start`; approving and collecting both have to happen by then, and nothing extends it. All five endpoints need `X-MAST-CSRF: 1` and accept bodies of at most 4 KiB (`422` otherwise).
+
+- `POST /api/v1/auth/cli/start` (unauthenticated)
+  Body: `{ "code_challenge": string, "label"?: string }` (unpadded base64url SHA-256 of the `code_verifier`; `label` names the computer, at most 64 printable characters)
+  Response `200 OK` (`Cache-Control: no-store`): `{ "login_id": string, "user_code": "XXXX-XXXX", "authorize_url": string, "expires_in": 300, "poll_interval": 2 }`
+  - `authorize_url` is `<public_base_url>/cli-login?id=<login_id>&code=<user_code>` and nothing more. If the public URL is a loopback address such as `http://127.0.0.1:8443`, the page is on `localhost` instead, because Passkeys do not work on numeric addresses. OIDC SSO uses `localhost` in that case too (§9).
+  - Errors: `422 validation_error` (malformed challenge or label), `429 rate_limited` (20 per minute and client address, or 256 logins pending).
+- `POST /api/v1/auth/cli/inspect` (session required)
+  Body: `{ "login_id": string, "user_code": string }`
+  Response `200 OK` (`Cache-Control: no-store`): `{ "status": "pending", "label": string | null, "expires_in": number, "user": { "id": string, "username": string, "role": "admin" | "member" }, "consent_token": string }`
+  - Everything the approval page shows comes from here, never from its URL. `label` is whatever the CLI claimed; the page says so. `user` is the User who would approve.
+  - `consent_token` ties a decision to this login, this User and this browser session. It survives a step-up, but not signing in again.
+  - Errors: `404 not_found` (unknown or used login, or the code belongs to another one), `409 conflict` (already approved or denied), `410` with code `not_found` (expired), `429 rate_limited` (20 per minute and User).
+- `POST /api/v1/auth/cli/approve` (session + step-up required)
+  Body: `{ "login_id": string, "user_code": string, "consent_token": string }`
+  Response `200 OK`: `{ "status": "approved" }`
+  - If the User or session is not the one `consent_token` was issued to: `409 conflict` with `details.consent_changed: true`, before any step-up is asked for. Clients MUST then inspect again, show the result, and wait for a new confirmation.
+  - Creates a new session for the approving User. It inherits the approving session's step-up time and method: approving neither extends a step-up nor makes it stronger. For the CLI to get a useful one, the step-up must be from the JIT approval window (60 seconds by default); otherwise `403 step_up_required`.
+  - The session and its `cli_login_approved` Audit Event (label, session ID, step-up method) are written in one transaction, which reads the clock once it holds the write lock and then checks that the login has not expired, the User is enabled, the approving session is live, and its step-up is unchanged, fresh and of a kind the account still accepts. Enrolling TOTP meanwhile, for instance, yields `403 step_up_required`.
+  - Other errors as for `inspect`.
+- `POST /api/v1/auth/cli/deny` (session required)
+  Body and errors as for `approve`, but no step-up is needed.
+  Response `200 OK`: `{ "status": "denied" }`. Emits `cli_login_denied`. If that event cannot be written the answer is `500`; the login stays denied, and the request can be repeated, which records the original event and its actor whoever repeats it.
+- `POST /api/v1/auth/cli/poll` (unauthenticated)
+  Body: `{ "login_id": string, "code_verifier": string }` (32 bytes in unpadded base64url, 43 characters)
+  Response `200 OK` (`Cache-Control: no-store`): `{ "status": "pending" }`, or once approved `{ "status": "approved", "user": { "id": string, "username": string, "role": "admin" | "member" }, "expires_at": number }` with `Set-Cookie: mast_session=...`, whose `Max-Age` ends at `expires_at`
+  - The session is handed out once; the login is then forgotten. It lasts the normal session lifetime counted from the approval. Until it is collected it lasts only as long as the login, so one that nobody collects ends by itself.
+  - One transaction checks that the session is live and its User enabled, and gives it its full lifetime. That uses the login up, even if the response is then lost. After a `5xx`, the session is still available to the next poll.
+  - Errors: `422 validation_error` (malformed `code_verifier`), `401 unauthorized` (wrong `code_verifier`; the login is unaffected), `403 forbidden` (denied), `404 not_found` (unknown or already collected), `410` with code `not_found` (expired, or the session was revoked before pickup), `429 rate_limited` (240 per minute and client address; poll more slowly).
+- Client addresses are those of the TCP connection, by /64 for IPv6. Forwarding headers are not trusted, so clients behind one reverse proxy share these limits. At most 4096 addresses are tracked at once; further ones get `429` until an older one expires.
+
+**CLI behavior**
+- `mast login` signs in with a password (and 2FA code) if `--username` or `MAST_USERNAME` is set, and otherwise, or with `--browser`, in a browser. If a username is given and another User approves, the new session is ended and the cached one stays. `mast whoami` shows the User, role, server and step-up. `mast logout` ends the session on the server and forgets it, even if the server does not answer.
+- **Addresses.** The server URL must be `https://`. `http://` is accepted only for `localhost` and loopback addresses, and never carries a session whose cookie the server marked `Secure`: if the server's public URL is `https://`, use that. The approval page is opened automatically only if it is on the server that was named (`localhost` and loopback addresses count as the same host); an address that is not the approval page of this login is refused.
+- **Session file.** Sessions are kept per server URL in `$XDG_STATE_HOME/mast/sessions.json` (default `~/.local/state/mast/sessions.json`; `MAST_SESSION_FILE` overrides the path), with mode `0600` in a `0700` directory. For reading and for writing, `mast` refuses a file or directory that is a symbolic link, belongs to someone else, or that others can access. No earlier part of the path may be a symbolic link either, except those root placed directly in `/`, or a directory in which anyone can replace entries.
+- **Which session.** Remote commands use, in this order: the session in `MAST_SESSION_COOKIE`; the cached session for the URL; a login with `MAST_USERNAME` and `MAST_PASSWORD` that lasts for one command. `--fresh-login` goes straight to the last. `MAST_SESSION_COOKIE` needs `MAST_SESSION_URL`, the server it is for, and is an error for any other (a trailing slash makes no difference). If a username is given, a session of another User is never used. A selection that is set but blank or malformed is an error, never treated as absent.
+- **Renewal.** A reused session is not logged out. If its step-up has expired, `mast` asks for the TOTP code or password (or takes it from the environment), or says which `mast login` to run. If the server no longer accepts it at the start of a command, `mast` forgets it and falls back to the username and password, if given. If it ends during a command, `mast` forgets it and stops without repeating anything.

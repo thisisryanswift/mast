@@ -40,7 +40,15 @@ cargo run -p mast -- serve --bind 127.0.0.1:8443 --public-url http://localhost:8
 
 # Verify the entire SQLite SHA-512 audit hash chain offline
 cargo run -p mast -- audit verify --db ./mast.db
+
+# Sign in once, then manage the running instance without repeating the password or 2FA code
+export MAST_URL=http://localhost:8443
+cargo run -p mast -- login --browser   # approve with a Passkey, password or SSO, on any device
+cargo run -p mast -- whoami
+cargo run -p mast -- vault list
+cargo run -p mast -- logout
 ```
+`mast login --username <name>` signs in on the terminal instead. The session is kept in `~/.local/state/mast/sessions.json`, readable only by you. Scripts can skip it and set `MAST_USERNAME` and `MAST_PASSWORD`, or pass a session in `MAST_SESSION_COOKIE` along with its server in `MAST_SESSION_URL`. Servers on other machines must be reached over `https://`.
 
 ### Shared / Team Vaults
 Vaults can be shared with other Users as `owner`, `editor`, or `member` (ADR-0006). Every User gets a hybrid `ML-KEM-768 + X25519` keypair sealed under their account password, so a `ram_locked` Team Vault is wrapped once per member: each member unlocks (or **Unlock & Approve**s) with **their own password**, and no vault password is ever shared. Owners manage members under **Vault → Members**; after removing someone, `POST /api/v1/vaults/:id/rotate-key` re-encrypts every Credential under a fresh Vault Key and re-wraps it for the remaining members.

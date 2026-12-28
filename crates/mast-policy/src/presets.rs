@@ -353,13 +353,13 @@ const SENSITIVE_WORDS: &[&str] = &[
     "agentic",
 ];
 
-/// A tool name as lowercase words, grouped by `:` `.` `/` namespace segments.
-struct Name {
+/// A tool or scope name as lowercase words, grouped by `:` `.` `/` namespace segments.
+pub(crate) struct Name {
     segments: Vec<Vec<String>>,
 }
 
 impl Name {
-    fn parse(name: &str) -> Self {
+    pub(crate) fn parse(name: &str) -> Self {
         Self {
             segments: name
                 .split([':', '.', '/'])
@@ -457,9 +457,17 @@ impl Name {
         }
     }
 
-    fn is_sensitive(&self) -> bool {
+    /// Whether one of `list` is a whole word of the name, plural or numbered included.
+    pub(crate) fn has_word_of(&self, list: &[&str]) -> bool {
+        self.words().any(|word| {
+            let singular = word.strip_suffix('s').unwrap_or(word);
+            list.contains(&singular) || list.contains(&base_word(singular))
+        })
+    }
+
+    pub(crate) fn is_sensitive(&self) -> bool {
         let words: Vec<_> = self.words().collect();
-        words.iter().any(|word| is_sensitive_word(word))
+        self.has_word_of(SENSITIVE_WORDS)
             // Split by punctuation or case: `x_402`, `OAuth`.
             || words
                 .windows(2)
@@ -476,11 +484,6 @@ fn is_noun_first(words: &[String]) -> bool {
 
 fn is_conjunction(word: &str) -> bool {
     matches!(word, "and" | "or" | "then")
-}
-
-fn is_sensitive_word(word: &str) -> bool {
-    let word = word.strip_suffix('s').unwrap_or(word);
-    SENSITIVE_WORDS.contains(&word) || SENSITIVE_WORDS.contains(&base_word(word))
 }
 
 /// Drops a plural and a version number: `keys`, `cvv2`, `oauth2`.

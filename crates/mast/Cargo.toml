@@ -27,4 +27,5 @@ libc.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+futures.workspace = true
 http.workspace = true

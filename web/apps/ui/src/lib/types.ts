@@ -95,6 +95,18 @@ export type MeResponse = {
 };
 export type ChangePasswordRequest = { current_password: string; new_password: string };
 export type ChangePasswordResponse = { changed: true };
+export type CliLoginRef = { login_id: string; user_code: string };
+export type CliLoginDto = {
+  status: "pending";
+  /** What the CLI calls its computer. Validated as plain text, but only a claim. */
+  label: string | null;
+  expires_in: number;
+  /** Who would approve it: the User this answer was given to. */
+  user: Pick<UserDto, "id" | "username" | "role">;
+  /** Send it with the decision. It counts only for this User in this session. */
+  consent_token: string;
+};
+export type CliLoginDecision = CliLoginRef & { consent_token: string };
 export type StepUpResponse = { step_up_valid_until: number };
 
 /** JSON form of WebAuthn options as served by the server (binary fields are base64url). */
@@ -442,7 +454,20 @@ export type OAuthCallbackMode = "server_callback" | "paste_redirect";
 export type OAuthStartRequest = {
   callback_mode: OAuthCallbackMode;
   custom_redirect_uri?: string;
+  /** Omit for the default. The server refuses an empty list. */
   scopes?: string[];
+};
+/** Scopes to choose from before `oauth/start`. */
+export type OAuthMetadataResponse = {
+  scopes_supported: string[];
+  /** Scopes of the static OAuth client, requested when `scopes` is omitted. */
+  configured_scopes: string[];
+  /** `configured_scopes` is incomplete. The scopes left out are requested all the same. */
+  configured_scopes_truncated: boolean;
+  /** Subset of `scopes_supported` that sounds high-risk. Guidance only: nothing enforces it. */
+  sensitive_scopes: string[];
+  /** Why the provider's scopes are unknown. Scopes can still be requested by name. */
+  discovery_error?: string;
 };
 export type OAuthStartResponse = {
   state: string;

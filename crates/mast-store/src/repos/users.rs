@@ -8,7 +8,7 @@ use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{PasswordChange, UserRepo};
+use crate::traits::{CliSessionApproval, CliSessionOutcome, PasswordChange, UserRepo};
 
 async fn delete_other_sessions(
     conn: &mut SqliteConnection,
@@ -21,6 +21,24 @@ async fn delete_other_sessions(
             .bind(keep.as_str())
             .execute(conn)
             .await,
+    )
+}
+
+async fn insert_session(conn: &mut SqliteConnection, s: &UserSession) -> MastResult<()> {
+    exec_done(
+        sqlx::query(
+            "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
+             expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(s.id.as_str())
+        .bind(s.user_id.as_str())
+        .bind(&s.token_hash)
+        .bind(s.step_up_at)
+        .bind(&s.step_up_method)
+        .bind(s.expires_at)
+        .bind(s.created_at)
+        .execute(conn)
+        .await,
     )
 }
 
@@ -278,21 +296,8 @@ impl UserRepo for SqliteStore {
     }
 
     async fn create_session(&self, s: &UserSession) -> MastResult<()> {
-        exec_done(
-            sqlx::query(
-                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
-                 expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(s.id.as_str())
-            .bind(s.user_id.as_str())
-            .bind(&s.token_hash)
-            .bind(s.step_up_at)
-            .bind(&s.step_up_method)
-            .bind(s.expires_at)
-            .bind(s.created_at)
-            .execute(self.pool())
-            .await,
-        )
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        insert_session(&mut conn, s).await
     }
 
     async fn create_session_if_password_matches(
@@ -397,23 +402,117 @@ impl UserRepo for SqliteStore {
         if updated == 0 {
             return Ok(false);
         }
-        exec_done(
-            sqlx::query(
-                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
-                 expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(s.id.as_str())
-            .bind(s.user_id.as_str())
-            .bind(&s.token_hash)
-            .bind(s.step_up_at)
-            .bind(&s.step_up_method)
-            .bind(s.expires_at)
-            .bind(s.created_at)
-            .execute(&mut *tx)
-            .await,
-        )?;
+        insert_session(&mut tx, s).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(true)
+    }
+
+    async fn create_cli_session(
+        &self,
+        approval: CliSessionApproval,
+    ) -> MastResult<CliSessionOutcome> {
+        let mut tx = self.begin_immediate().await?;
+        // Not before: waiting for the lock may have outlasted a deadline.
+        let now = now_ms();
+        if now >= approval.deadline {
+            return Ok(CliSessionOutcome::TooLate);
+        }
+        // The second column holds only while the account would still accept the parent's proof:
+        // a password is not enough once 2FA or strong authentication is on, and a code or
+        // Passkey proves nothing once that factor was removed.
+        let live: Option<(Option<i64>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT s.step_up_at, s.step_up_method, \
+               CASE s.step_up_method \
+                 WHEN 'password' THEN u.require_strong_auth = 0 AND NOT EXISTS \
+                   (SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.enabled = 1) \
+                 WHEN 'totp' THEN EXISTS \
+                   (SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.enabled = 1) \
+                 WHEN 'recovery_code' THEN EXISTS \
+                   (SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.enabled = 1) \
+                 WHEN 'passkey' THEN EXISTS \
+                   (SELECT 1 FROM user_passkeys p WHERE p.user_id = u.id) \
+                 WHEN 'oidc' THEN 1 \
+                 ELSE 0 \
+               END \
+             FROM user_sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.id = ? AND s.user_id = ? AND s.expires_at > ? AND u.disabled_at IS NULL",
+        )
+        .bind(approval.parent.as_str())
+        .bind(approval.user.as_str())
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some((step_up_at, method, accepted)) = live else {
+            return Ok(CliSessionOutcome::ParentGone);
+        };
+        let fresh =
+            step_up_at.is_some_and(|at| (0..=approval.step_up_window_ms).contains(&(now - at)));
+        let unchanged = step_up_at == approval.step_up_at && method == approval.step_up_method;
+        if !(fresh && unchanged && accepted) {
+            return Ok(CliSessionOutcome::StepUpChanged);
+        }
+        let session = UserSession {
+            id: approval.session,
+            user_id: approval.user,
+            token_hash: approval.token_hash,
+            step_up_at,
+            step_up_method: method,
+            expires_at: approval.deadline,
+            created_at: now,
+        };
+        insert_session(&mut tx, &session).await?;
+        let audit_event = NewAuditEvent {
+            occurred_at: now,
+            ..approval.audit_event
+        };
+        append_event(&mut tx, audit_event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(CliSessionOutcome::Created)
+    }
+
+    async fn collect_cli_session(
+        &self,
+        token_hash: &[u8],
+        lifetime_ms: i64,
+        deadline: i64,
+    ) -> MastResult<Option<(UserSession, User)>> {
+        let mut tx = self.begin_immediate().await?;
+        let now = now_ms();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let Some(mut session) = map_opt(
+            sqlx::query("SELECT * FROM user_sessions WHERE token_hash = ? AND expires_at > ?")
+                .bind(token_hash)
+                .bind(now)
+                .fetch_optional(&mut *tx)
+                .await,
+            rows::session,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(user) = map_opt(
+            sqlx::query("SELECT * FROM users WHERE id = ? AND disabled_at IS NULL")
+                .bind(session.user_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await,
+            rows::user,
+        )?
+        else {
+            return Ok(None);
+        };
+        session.expires_at = session.created_at.saturating_add(lifetime_ms);
+        exec_done(
+            sqlx::query("UPDATE user_sessions SET expires_at = ? WHERE id = ?")
+                .bind(session.expires_at)
+                .bind(session.id.as_str())
+                .execute(&mut *tx)
+                .await,
+        )?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some((session, user)))
     }
 
     async fn get_session_by_hash(

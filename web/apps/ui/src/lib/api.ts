@@ -102,7 +102,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     throw err;
   };
 
-  async function send(method: Method, path: string, body?: unknown): Promise<Response> {
+  async function send(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (MUTATING.has(method)) headers["X-MAST-CSRF"] = "1";
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -111,17 +111,18 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       headers,
       credentials: "include",
       body: body === undefined ? undefined : JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     });
   }
 
-  async function request<R>(method: Method, path: string, body?: unknown): Promise<R> {
-    let res = await send(method, path, body);
+  async function request<R>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<R> {
+    let res = await send(method, path, body, signal);
     if (!res.ok) {
       const err = await toApiError(res);
       if (err.isStepUpRequired && stepUpHandler) {
         const ok = await stepUpHandler();
         if (!ok) throw err;
-        res = await send(method, path, body);
+        res = await send(method, path, body, signal);
         if (!res.ok) fail(path, await toApiError(res));
       } else {
         fail(path, err);
@@ -132,7 +133,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     return (text ? JSON.parse(text) : undefined) as R;
   }
 
-  const get = <R>(p: string) => request<R>("GET", p);
+  const get = <R>(p: string, signal?: AbortSignal) => request<R>("GET", p, undefined, signal);
   const post = <R>(p: string, b?: unknown) => request<R>("POST", p, b ?? {});
   const patch = <R>(p: string, b: unknown) => request<R>("PATCH", p, b);
   const put = <R>(p: string, b: unknown) => request<R>("PUT", p, b);
@@ -164,6 +165,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     updateMfaPolicy: (require_strong_auth: boolean) =>
       post<T.MfaPolicyResponse>("/auth/mfa/policy", { require_strong_auth }),
     logout: () => post<void>("/auth/logout"),
+    inspectCliLogin: (b: T.CliLoginRef) => post<T.CliLoginDto>("/auth/cli/inspect", b),
+    approveCliLogin: (b: T.CliLoginDecision) => post<{ status: "approved" }>("/auth/cli/approve", b),
+    denyCliLogin: (b: T.CliLoginDecision) => post<{ status: "denied" }>("/auth/cli/deny", b),
     me: () => get<T.MeResponse>("/auth/me"),
     stepUpPassword: (password: string) => post<T.StepUpResponse>("/auth/step-up/password", { password }),
     stepUpTotp: (code: string) => post<T.StepUpResponse>("/auth/step-up/totp", { code }),
@@ -218,6 +222,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     patchService: (id: string, b: T.PatchServiceRequest) =>
       patch<{ service: T.ServiceDto }>(`/services/${enc(id)}`, b),
     deleteService: (id: string) => del(`/services/${enc(id)}`),
+    /** Contacts the provider, so pass a `signal` to give up on it. */
+    oauthMetadata: (id: string, signal?: AbortSignal) =>
+      get<T.OAuthMetadataResponse>(`/services/${enc(id)}/oauth/metadata`, signal),
     oauthStart: (id: string, b: T.OAuthStartRequest) =>
       post<T.OAuthStartResponse>(`/services/${enc(id)}/oauth/start`, b),
     oauthPasteRedirect: (id: string, b: { state: string; pasted_redirect_url: string }) =>

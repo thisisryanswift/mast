@@ -137,6 +137,41 @@ describe("MastAdminClient", () => {
     ]);
   });
 
+  it("reads OAuth scope metadata and starts OAuth with the chosen scopes", async () => {
+    const metadata = {
+      scopes_supported: ["mail.read", "cards:read"],
+      configured_scopes: [],
+      configured_scopes_truncated: false,
+      sensitive_scopes: ["cards:read"],
+    };
+    const fetch = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(json(200, metadata))
+      .mockResolvedValue(json(200, { state: "st" }));
+    const c = new MastAdminClient({ baseUrl: BASE, fetch });
+
+    const found = await c.oauthMetadata("s/1");
+    expect(found).toEqual(metadata);
+    const scopes = found.scopes_supported.filter((s) => !found.sensitive_scopes.includes(s));
+    await c.oauthStart("s/1", { callback_mode: "paste_redirect", scopes });
+
+    const [get, post] = fetch.mock.calls;
+    expect(`${get![1]!.method} ${get![0]}`).toBe(`GET ${BASE}/api/v1/services/s%2F1/oauth/metadata`);
+    expect(new Headers(get![1]!.headers).get("x-mast-csrf")).toBeNull();
+    expect(`${post![1]!.method} ${post![0]}`).toBe(`POST ${BASE}/api/v1/services/s%2F1/oauth/start`);
+    expect(JSON.parse(post![1]!.body as string)).toEqual({ callback_mode: "paste_redirect", scopes: ["mail.read"] });
+  });
+
+  it("surfaces a refused OAuth metadata request", async () => {
+    const fetch = vi.fn<FetchLike>(async () =>
+      json(403, { error: { code: "forbidden", message: "Vault owner or editor role required" } }),
+    );
+    await expect(new MastAdminClient({ baseUrl: BASE, fetch }).oauthMetadata("s1")).rejects.toMatchObject({
+      status: 403,
+      code: "forbidden",
+    });
+  });
+
   it("surfaces step_up_required as a typed error", async () => {
     const fetch = vi.fn<FetchLike>(async () =>
       json(403, { error: { code: "step_up_required", message: "Step-up required" } }),

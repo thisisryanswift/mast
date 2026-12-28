@@ -53,11 +53,35 @@ async fn start_server_with_store() -> (String, tokio::task::JoinHandle<()>, Arc<
     (base, handle, store)
 }
 
-async fn run_mast(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (String, String) {
+/// `mast` without the environment, cached sessions or terminal of whoever runs the tests.
+fn mast_command(base: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mast"));
     cmd.args(args)
         .env("MAST_URL", base)
-        .env("MAST_USERNAME", ADMIN_USER)
+        .env("MAST_SESSION_FILE", "/nonexistent/mast-test/sessions.json");
+    for name in [
+        "MAST_USERNAME",
+        "MAST_PASSWORD",
+        "MAST_TOTP_CODE",
+        "MAST_SESSION_COOKIE",
+        "MAST_SESSION_URL",
+    ] {
+        cmd.env_remove(name);
+    }
+    // SAFETY: `setsid` is async-signal-safe. Without a terminal, prompts fail instead of waiting.
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd
+}
+
+async fn run_mast(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (String, String) {
+    let mut cmd = mast_command(base, args);
+    cmd.env("MAST_USERNAME", ADMIN_USER)
         .env("MAST_PASSWORD", ADMIN_PASS);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -84,9 +108,7 @@ async fn run_mast(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (Str
 
 /// Runs `mast` expecting it to fail, and returns stderr.
 async fn run_mast_err(base: &str, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_mast"))
-        .args(args)
-        .env("MAST_URL", base)
+    let out = mast_command(base, args)
         .env("MAST_USERNAME", ADMIN_USER)
         .env("MAST_PASSWORD", ADMIN_PASS)
         .output()
@@ -988,5 +1010,1055 @@ async fn a_dry_run_says_correctly_whether_leases_survive() {
         assert_eq!(plan["revokes_active_leases"], revokes, "{plan}");
         grant_set_reviewed(&base, &set).await;
         assert_eq!(active().await == 0, revokes, "priority {priority}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oauth_start_accepts_repeated_and_grouped_scopes() {
+    let (base, _server) = start_server().await;
+    let demo = DemoServers::start(
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let url = demo.upstream.mcp_url();
+    let mut add = vec!["service", "add", "--vault", "personal", "--slug", "dns"];
+    add.extend(["--name", "DNS", "--kind", "mcp_remote", "--auth-mode"]);
+    add.extend(["oauth21", "--upstream-url", &url]);
+    run_mast_json(&base, &add, &[]).await;
+
+    let start = ["service", "oauth-start", "--vault", "personal", "dns"];
+    let cases: [(&[&str], Option<&str>); 4] = [
+        (&[], None),
+        (&["--scope", "read", "--scope", "write"], Some("read write")),
+        (&["--scope", "read write"], Some("read write")),
+        (
+            &["--scope", " read  write ", "--scope", "admin"],
+            Some("read write admin"),
+        ),
+    ];
+    for (flags, expected) in cases {
+        let started = run_mast_json(&base, &[&start[..], flags].concat(), &[]).await;
+        let url = reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+        let scope = url.query_pairs().find(|(key, _)| key == "scope");
+        assert_eq!(scope.as_ref().map(|(_, v)| &**v), expected, "{flags:?}");
+    }
+    for (flag, reason) in [
+        ("", "blank"),
+        ("  ", "blank"),
+        ("read\twrite", "control characters"),
+        ("read\n", "control characters"),
+    ] {
+        // A valid flag does not make up for it.
+        let flags = ["--scope", "read", "--scope", flag];
+        let error = run_mast_err(&base, &[&start[..], &flags].concat()).await;
+        assert!(error.contains(reason), "{flag:?}: {error}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `mast login`, `mast logout`, `mast whoami` and session reuse
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod sessions {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Output, Stdio};
+
+    use mast_core::{UserSession, now_ms};
+    use mast_store::UserRepo;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    use super::*;
+
+    const PASSWORD_LOGIN: [(&str, &str); 2] =
+        [("MAST_USERNAME", ADMIN_USER), ("MAST_PASSWORD", ADMIN_PASS)];
+    /// Well-formed session tokens that no server issued.
+    const CACHED: &str = "cachedcachedcachedcachedcachedcachedcachedA";
+    const NEW: &str = "newnewnewnewnewnewnewnewnewnewnewnewnewnewA";
+    const OVERRIDE: &str = "overrideoverrideoverrideoverrideoverrideovA";
+    const CREATE_VAULT: [&str; 6] = ["vault", "create", "--slug", "extra", "--name", "Extra"];
+
+    /// A User's machine: a session file and commands that use it.
+    struct Machine {
+        base: String,
+        store: Arc<SqliteStore>,
+        dir: PathBuf,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Machine {
+        async fn new() -> Self {
+            let (base, server, store) = start_server_with_store().await;
+            Self::using(base, server, store)
+        }
+
+        /// A machine that talks to a [`mock`] and has a session for it cached.
+        async fn with_cached_session(base: &str) -> Self {
+            let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
+            let m = Self::using(base.to_owned(), tokio::spawn(async {}), store);
+            m.cache(CACHED);
+            m
+        }
+
+        fn using(
+            base: String,
+            _server: tokio::task::JoinHandle<()>,
+            store: Arc<SqliteStore>,
+        ) -> Self {
+            let dir = std::env::temp_dir().join(format!("mast-cli-{}", mast_core::VaultId::new()));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self {
+                base,
+                store,
+                dir,
+                _server,
+            }
+        }
+
+        fn file(&self) -> PathBuf {
+            self.dir.join("sessions.json")
+        }
+
+        fn cache(&self, token: &str) {
+            write_cache(&self.file(), &self.base, token);
+        }
+
+        async fn add_user(&self, username: &str) {
+            let admin = self.store.get_user_by_username(ADMIN_USER).await.unwrap();
+            let mut user = admin.unwrap();
+            user.id = mast_core::UserId::new();
+            user.username = username.into();
+            self.store.create_user(&user).await.unwrap();
+        }
+
+        fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
+            let mut cmd = mast_command(&self.base, args);
+            cmd.env("MAST_SESSION_FILE", self.file())
+                .envs(env.iter().copied());
+            cmd
+        }
+
+        async fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+            let token = self.token();
+            let output = self.command(args, env).output().await.unwrap();
+            let text = format!("{output:?}");
+            for secret in [Some(ADMIN_PASS.to_owned()), token, self.token()]
+                .into_iter()
+                .flatten()
+            {
+                assert!(!text.contains(&secret), "secret leaked by mast {args:?}");
+            }
+            output
+        }
+
+        async fn ok(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+            let output = self.run(args, env).await;
+            assert!(output.status.success(), "mast {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        async fn err(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+            let output = self.run(args, env).await;
+            assert!(!output.status.success(), "mast {args:?}: {output:?}");
+            String::from_utf8(output.stderr).unwrap()
+        }
+
+        /// The cached session token for this server.
+        fn token(&self) -> Option<String> {
+            let raw = std::fs::read(self.file()).ok()?;
+            let parsed: Value = serde_json::from_slice(&raw).ok()?;
+            let token = parsed["sessions"][&self.base]["token"].as_str()?;
+            Some(token.to_owned())
+        }
+
+        async fn server_session(&self, token: &str) -> Option<UserSession> {
+            let hash = mast_server::auth::hash_token(token);
+            self.store
+                .get_session_by_hash(&hash, now_ms())
+                .await
+                .unwrap()
+        }
+
+        async fn expire_step_up(&self) {
+            let session = self.server_session(&self.token().unwrap()).await.unwrap();
+            self.store
+                .update_session_step_up(&session.id, now_ms() - 3_600_000, "password")
+                .await
+                .unwrap();
+        }
+
+        async fn post(&self, path: &str, body: Value, cookie: &str) -> reqwest::Response {
+            reqwest::Client::new()
+                .post(format!("{}/api/v1{path}", self.base))
+                .header("X-MAST-CSRF", "1")
+                .header("Cookie", cookie)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        /// Signs in the way a browser does and returns its cookie.
+        async fn browser(&self) -> String {
+            let credentials = json!({ "username": ADMIN_USER, "password": ADMIN_PASS });
+            let response = self.post("/auth/login", credentials, "").await;
+            let cookie = response.headers()["set-cookie"].to_str().unwrap();
+            cookie.split(';').next().unwrap().to_owned()
+        }
+
+        /// Runs `mast login --browser` and has a browser `approve` or `deny` it.
+        async fn browser_login(
+            &self,
+            decision: &str,
+            env: &[(&str, &str)],
+        ) -> (std::process::ExitStatus, String) {
+            let mut child = self
+                .command(&["login", "--browser"], env)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+            let mut seen = String::new();
+            let url = loop {
+                let line = lines.next_line().await.unwrap().expect("authorize URL");
+                seen.push_str(&line);
+                if let Ok(url) = reqwest::Url::parse(line.trim()) {
+                    break url;
+                }
+            };
+            // Passkeys do not work on a numeric address.
+            let page = self.base.replace("127.0.0.1", "localhost");
+            assert!(url.as_str().starts_with(&format!("{page}/cli-login?")));
+            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            let body = json!({ "login_id": query["id"], "user_code": query["code"] });
+            let browser = self.browser().await;
+            let shown = self.post("/auth/cli/inspect", body.clone(), &browser).await;
+            let shown: Value = shown.json().await.unwrap();
+            let mut body = body;
+            body["consent_token"] = shown["consent_token"].clone();
+            let path = format!("/auth/cli/{decision}");
+            let decided = self.post(&path, body, &browser).await;
+            assert!(decided.status().is_success(), "{decided:?}");
+            while let Some(line) = lines.next_line().await.unwrap() {
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            assert!(seen.contains(&query["code"]), "{seen}");
+            let mut stdout = String::new();
+            let mut pipe = child.stdout.take().unwrap();
+            pipe.read_to_string(&mut stdout).await.unwrap();
+            seen.push_str(&stdout);
+            if let Some(token) = self.token() {
+                assert!(!seen.contains(&token));
+            }
+            (child.wait().await.unwrap(), seen)
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    fn base32_decode(input: &str) -> Vec<u8> {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let (mut buffer, mut bits, mut out) = (0u32, 0, Vec::new());
+        for byte in input.bytes() {
+            let value = ALPHABET.iter().position(|b| *b == byte).unwrap() as u32;
+            buffer = (buffer << 5) | value;
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn one_totp_code_signs_in_once_for_many_commands() {
+        let m = Machine::new().await;
+        let browser = m.browser().await;
+        let setup = m.post("/auth/mfa/totp/setup", json!({}), &browser).await;
+        let setup: Value = setup.json().await.unwrap();
+        let secret = base32_decode(setup["secret_base32"].as_str().unwrap());
+        let step = now_ms().div_euclid(30_000);
+        let code = |step| mast_crypto::totp_code_for_step(&secret, step);
+        let confirm = json!({ "code": code(step - 1) });
+        let confirmed = m.post("/auth/mfa/totp/confirm", confirm, &browser).await;
+        assert!(confirmed.status().is_success());
+
+        let used = code(step);
+        let env = [
+            PASSWORD_LOGIN[0],
+            PASSWORD_LOGIN[1],
+            ("MAST_TOTP_CODE", used.as_str()),
+        ];
+        m.ok(&["login"], &env).await;
+        assert_eq!(mode(&m.file()), 0o600);
+        // The code is spent, so these only work by reusing the session.
+        for _ in 0..2 {
+            m.ok(&["vault", "list"], &env).await;
+        }
+        m.ok(&CREATE_VAULT, &env).await;
+        let replayed = m.err(&["vault", "list", "--fresh-login"], &env).await;
+        assert!(replayed.contains("2FA verification failed"), "{replayed}");
+        // Without a new code or a terminal there is no way to step up again.
+        m.expire_step_up().await;
+        let expired = m.err(&CREATE_VAULT, &[]).await;
+        assert!(expired.contains("step-up") && expired.contains("mast login"));
+        m.ok(&["vault", "list"], &[]).await;
+    }
+
+    #[tokio::test]
+    async fn login_whoami_and_logout_share_one_session() {
+        let m = Machine::new().await;
+        let missing = m.err(&["whoami"], &[]).await;
+        assert!(missing.contains("run `mast login`"), "{missing}");
+        let missing = m.err(&["vault", "list"], &[]).await;
+        assert!(missing.contains("not logged in to"), "{missing}");
+
+        let login = m.ok(&["login"], &PASSWORD_LOGIN).await;
+        assert!(login.contains("as admin (admin)"), "{login}");
+        let token = m.token().unwrap();
+        let whoami: Value = serde_json::from_str(&m.ok(&["whoami", "--json"], &[]).await).unwrap();
+        assert_eq!(whoami["user"]["username"], ADMIN_USER);
+        assert_eq!(whoami["user"]["role"], "admin");
+        assert_eq!(whoami["url"], m.base.as_str());
+        assert_eq!(whoami["step_up_active"], true);
+        m.expire_step_up().await;
+        let whoami = m.ok(&["whoami"], &[]).await;
+        assert!(whoami.contains("step-up: not active"), "{whoami}");
+
+        // Signing in again ends the session it replaces.
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        assert!(m.server_session(&token).await.is_none());
+        let token = m.token().unwrap();
+        assert!(m.server_session(&token).await.is_some());
+
+        m.ok(&["logout"], &[]).await;
+        assert!(m.token().is_none());
+        assert!(m.server_session(&token).await.is_none());
+        let again = m.ok(&["logout"], &[]).await;
+        assert!(again.contains("not logged in"), "{again}");
+    }
+
+    #[tokio::test]
+    async fn an_expired_step_up_is_renewed_with_the_password_or_explained() {
+        let m = Machine::new().await;
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        m.expire_step_up().await;
+        let stale = m.err(&CREATE_VAULT, &[]).await;
+        assert!(stale.contains("recent step-up"), "{stale}");
+        assert!(stale.contains("run `mast login`"), "{stale}");
+        m.ok(&CREATE_VAULT, &PASSWORD_LOGIN).await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_is_forgotten_and_credentials_still_work() {
+        let m = Machine::new().await;
+        for env in [&[][..], &PASSWORD_LOGIN[..]] {
+            m.ok(&["login"], &PASSWORD_LOGIN).await;
+            let cookie = format!("mast_session={}", m.token().unwrap());
+            m.post("/auth/logout", json!({}), &cookie).await;
+            if env.is_empty() {
+                let error = m.err(&["vault", "list"], env).await;
+                assert!(error.contains("expired or was revoked"), "{error}");
+                assert!(error.contains("run `mast login`"), "{error}");
+            } else {
+                m.ok(&["vault", "list"], env).await;
+            }
+            assert!(m.token().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn another_users_session_is_never_used() {
+        let m = Machine::new().await;
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        let error = m.err(&["vault", "list", "--username", "bob"], &[]).await;
+        assert!(error.contains("belongs to another User"), "{error}");
+        let token = m.token().unwrap();
+        let env = [
+            ("MAST_SESSION_COOKIE", token.as_str()),
+            ("MAST_SESSION_URL", m.base.as_str()),
+        ];
+        let error = m.err(&["vault", "list", "--username", "bob"], &env).await;
+        assert!(error.contains("another User"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_session_cookie_variable_overrides_the_cache_and_stays_signed_in() {
+        let m = Machine::new().await;
+        let cookie = m.browser().await;
+        let token = cookie.strip_prefix("mast_session=").unwrap();
+        for value in [&cookie, token] {
+            let env = [
+                ("MAST_SESSION_COOKIE", value),
+                ("MAST_SESSION_URL", m.base.as_str()),
+            ];
+            m.ok(&["vault", "list"], &env).await;
+        }
+        assert!(m.server_session(token).await.is_some());
+        assert!(!m.file().exists());
+        for bad in [
+            "A".repeat(43),
+            "two words".into(),
+            String::new(),
+            " ".into(),
+        ] {
+            let env = [
+                ("MAST_SESSION_COOKIE", bad.as_str()),
+                ("MAST_SESSION_URL", m.base.as_str()),
+                PASSWORD_LOGIN[0],
+                PASSWORD_LOGIN[1],
+            ];
+            let error = m.err(&["vault", "list"], &env).await;
+            assert!(error.contains("MAST_SESSION_COOKIE"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_approves_the_login() {
+        let m = Machine::new().await;
+        let (status, output) = m.browser_login("approve", &[]).await;
+        assert!(status.success(), "{output}");
+        assert_eq!(mode(&m.file()), 0o600);
+        m.ok(&CREATE_VAULT, &[]).await;
+
+        m.expire_step_up().await;
+        let stale = m
+            .err(&["vault", "create", "--slug", "x", "--name", "X"], &[])
+            .await;
+        assert!(stale.contains("run `mast login --browser`"), "{stale}");
+    }
+
+    #[tokio::test]
+    async fn a_browser_denies_the_login() {
+        let m = Machine::new().await;
+        let (status, output) = m.browser_login("deny", &[]).await;
+        assert!(!status.success());
+        assert!(output.contains("denied"), "{output}");
+        assert!(m.token().is_none());
+    }
+
+    #[tokio::test]
+    async fn unsafe_session_files_are_refused_and_left_alone() {
+        let m = Machine::new().await;
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        let saved = std::fs::read(m.file()).unwrap();
+        let commands: [&[&str]; 4] = [&["vault", "list"], &["whoami"], &["login"], &["logout"]];
+
+        std::fs::set_permissions(m.file(), std::fs::Permissions::from_mode(0o640)).unwrap();
+        for args in commands {
+            let error = m.err(args, &PASSWORD_LOGIN).await;
+            assert!(error.contains("others can access"), "{args:?}: {error}");
+        }
+
+        let target = m.dir.join("target.json");
+        std::fs::rename(m.file(), &target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, m.file()).unwrap();
+        for args in commands {
+            let error = m.err(args, &PASSWORD_LOGIN).await;
+            assert!(error.contains("symbolic link"), "{args:?}: {error}");
+        }
+        assert!(m.file().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), saved);
+
+        std::fs::remove_file(m.file()).unwrap();
+        std::fs::set_permissions(&m.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = m.err(&["login"], &PASSWORD_LOGIN).await;
+        assert!(error.contains("must have mode 0700"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_default_location_is_private() {
+        let m = Machine::new().await;
+        let state = m.dir.join("state");
+        std::fs::create_dir_all(state.join("mast")).unwrap();
+        std::fs::set_permissions(state.join("mast"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let output = m
+            .command(&["login"], &PASSWORD_LOGIN)
+            .env_remove("MAST_SESSION_FILE")
+            .env("XDG_STATE_HOME", &state)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(mode(&state.join("mast")), 0o700);
+        assert_eq!(mode(&state.join("mast/sessions.json")), 0o600);
+    }
+
+    fn write_cache(file: &Path, base: &str, token: &str) {
+        let session = json!({
+            "token": token,
+            "username": ADMIN_USER,
+            "login_method": "browser",
+            "expires_at": now_ms() + 3_600_000,
+        });
+        let contents = json!({ "version": 1, "sessions": { base: session } });
+        std::fs::write(file, contents.to_string()).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    type Requests = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A server that answers with `reply(path, body)`, or never if that is `None`, and records
+    /// the paths it was asked for.
+    async fn mock<F>(reply: F) -> (String, Requests)
+    where
+        F: Fn(&str, &str) -> Option<axum::response::Response> + Clone + Send + Sync + 'static,
+    {
+        let requests = Requests::default();
+        let seen = requests.clone();
+        let app = axum::Router::new().fallback(move |uri: http::Uri, body: String| {
+            let path = uri.path().trim_start_matches("/api/v1").to_owned();
+            seen.lock().unwrap().push(path.clone());
+            let reply = reply(&path, &body);
+            async move {
+                match reply {
+                    Some(reply) => reply,
+                    None => std::future::pending().await,
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, requests)
+    }
+
+    fn reply(status: u16, body: impl Into<axum::body::Body>) -> axum::response::Response {
+        let response = http::Response::builder().status(status);
+        response.body(body.into()).unwrap()
+    }
+
+    fn with_cookie(
+        mut response: axum::response::Response,
+        cookie: &str,
+    ) -> axum::response::Response {
+        let value = cookie.parse().unwrap();
+        response.headers_mut().insert("set-cookie", value);
+        response
+    }
+
+    fn me() -> String {
+        json!({
+            "user": { "id": "01USER", "username": ADMIN_USER, "role": "admin" },
+            "mfa": { "totp_enabled": false, "require_strong_auth": false },
+            "step_up_valid_until": now_ms() + 60_000,
+        })
+        .to_string()
+    }
+
+    /// The reply to `/auth/cli/start` on `base`, for a login that expires in `expires_in`.
+    fn started(base: &str, expires_in: u64) -> String {
+        json!({
+            "login_id": "login",
+            "user_code": "ABCD-2345",
+            "authorize_url": format!("{base}/cli-login?id=login&code=ABCD-2345"),
+            "expires_in": expires_in,
+            "poll_interval": 1,
+        })
+        .to_string()
+    }
+
+    fn base_of(requests: &std::sync::OnceLock<String>) -> &str {
+        requests.get().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_blank_username_never_becomes_whoever_is_logged_in() {
+        let m = Machine::new().await;
+        m.add_user("bob").await;
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        let password = ("MAST_PASSWORD", ADMIN_PASS);
+
+        for blank in ["", "   ", "\t"] {
+            let error = m
+                .err(&["vault", "list", "--username", blank], &[password])
+                .await;
+            assert!(error.contains("blank"), "{error}");
+            for args in [&["vault", "list"][..], &["whoami"], &["login"]] {
+                let env = [password, ("MAST_USERNAME", blank)];
+                let error = m.err(args, &env).await;
+                assert!(error.contains("blank"), "{args:?}: {error}");
+            }
+        }
+
+        // Bob's own login, not the cached admin session.
+        let bob = [password, ("MAST_USERNAME", "bob")];
+        m.ok(&["agent", "create", "--slug", "bobs", "--name", "B"], &bob)
+            .await;
+        assert!(!m.ok(&["agent", "list"], &[]).await.contains("bobs"));
+        let error = m.err(&["agent", "list"], &bob[1..]).await;
+        assert!(error.contains("belongs to another User (admin)"), "{error}");
+        let error = m.err(&["whoami"], &bob).await;
+        assert!(error.contains("belongs to another User (admin)"), "{error}");
+        m.ok(&["whoami", "--username", "ADMIN"], &[]).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_selections_send_nothing() {
+        use std::os::unix::ffi::OsStrExt;
+        let (base, requests) = mock(|_, _| Some(reply(200, me()))).await;
+        let m = Machine::with_cached_session(&base).await;
+        let password = ("MAST_PASSWORD", ADMIN_PASS);
+        let cookie = ("MAST_SESSION_COOKIE", OVERRIDE);
+        let own = ("MAST_SESSION_URL", base.as_str());
+        let elsewhere = ("MAST_SESSION_URL", "https://other.example.test");
+        for env in [
+            &[password, ("MAST_USERNAME", "")][..],
+            // An override without, or for another, server.
+            &[cookie],
+            &[cookie, elsewhere],
+            &[cookie, ("MAST_SESSION_URL", "")],
+            // Not what a session token looks like: too short, too long, stray bits, padded.
+            &[("MAST_SESSION_COOKIE", "a"), own],
+            &[("MAST_SESSION_COOKIE", &format!("{OVERRIDE}A")), own],
+            &[
+                ("MAST_SESSION_COOKIE", &format!("{}B", &OVERRIDE[..42])),
+                own,
+            ],
+            &[("MAST_SESSION_COOKIE", &format!("{OVERRIDE}=")), own],
+            &[("MAST_SESSION_COOKIE", "")],
+            &[("MAST_SESSION_FILE", "")],
+        ] {
+            m.err(&["vault", "list"], env).await;
+        }
+        let mut command = m.command(&["vault", "list"], &PASSWORD_LOGIN);
+        let invalid = std::ffi::OsStr::from_bytes(b"token\xff");
+        let output = command.env("MAST_SESSION_COOKIE", invalid).output().await;
+        let output = output.unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not valid text"));
+        assert_eq!(*requests.lock().unwrap(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_refused_for_other_machines_by_every_command() {
+        let m = Machine::new().await;
+        let url = "http://mast.example.test";
+        let override_env = [
+            PASSWORD_LOGIN[0],
+            PASSWORD_LOGIN[1],
+            ("MAST_SESSION_COOKIE", OVERRIDE),
+            ("MAST_SESSION_URL", url),
+        ];
+        for args in [
+            &["login"][..],
+            &["login", "--browser"],
+            &["logout"],
+            &["whoami"],
+            &["vault", "list"],
+            &["vault", "list", "--fresh-login"],
+        ] {
+            let args = [args, &["--url", url]].concat();
+            for env in [&PASSWORD_LOGIN[..], &override_env] {
+                let error = m.err(&args, env).await;
+                assert!(error.contains("must use https://"), "{args:?}: {error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secure_cookie_is_not_accepted_over_http() {
+        let (base, requests) = mock(|path, _| {
+            let cookie = &format!("mast_session={NEW}; Path=/; Max-Age=60; secure");
+            Some(match path {
+                "/auth/login" => with_cookie(reply(200, "{}"), cookie),
+                _ => reply(200, me()),
+            })
+        })
+        .await;
+        let m = Machine::with_cached_session(&base).await;
+        for args in [&["login"][..], &["vault", "list", "--fresh-login"]] {
+            let error = m.err(args, &PASSWORD_LOGIN).await;
+            assert!(error.contains("https:// address"), "{error}");
+        }
+        assert_eq!(*requests.lock().unwrap(), ["/auth/login", "/auth/login"]);
+        assert_eq!(m.token().unwrap(), CACHED);
+    }
+
+    #[tokio::test]
+    async fn malformed_identities_are_not_users() {
+        let without = |field: &str| {
+            let mut value: Value = serde_json::from_str(&me()).unwrap();
+            value.as_object_mut().unwrap().remove(field);
+            value.to_string()
+        };
+        let user = |name: &str, role: &str| {
+            let mut value: Value = serde_json::from_str(&me()).unwrap();
+            value["user"] = json!({ "id": "01USER", "username": name, "role": role });
+            value.to_string()
+        };
+        for body in [
+            String::new(),
+            "{}".into(),
+            "<html>Sign in</html>".into(),
+            me()[..20].into(),
+            without("mfa"),
+            without("user"),
+            user("", "admin"),
+            user("a\u{1b}[2J", "admin"),
+            user(ADMIN_USER, "owner"),
+        ] {
+            let sent = body.clone();
+            let (base, requests) = mock(move |path, _| {
+                let cookie = &format!("mast_session={NEW}; Max-Age=60");
+                Some(match path {
+                    "/auth/login" => with_cookie(reply(200, "{}"), cookie),
+                    _ => reply(200, sent.clone()),
+                })
+            })
+            .await;
+            let m = Machine::with_cached_session(&base).await;
+            for args in [&["whoami", "--json"][..], &["vault", "list"]] {
+                m.err(args, &[]).await;
+            }
+            assert_eq!(*requests.lock().unwrap(), ["/auth/me"; 2], "{body}");
+            m.err(&["login"], &PASSWORD_LOGIN).await;
+            assert_eq!(m.token().unwrap(), CACHED);
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_repeat_neither_secrets_nor_control_characters() {
+        let (base, _) = mock(|path, body| {
+            let message = format!("{CACHED} {body} \u{1b}[2J");
+            let error = json!({ "error": { "code": message, "message": message } }).to_string();
+            Some(match path {
+                "/auth/me" => reply(200, me()),
+                _ => reply(500, error),
+            })
+        })
+        .await;
+        let m = Machine::with_cached_session(&base).await;
+        let secret = ("MASTER", "vault-master-secret");
+        let mut create = CREATE_VAULT.to_vec();
+        create.extend(["--master-password-env", "MASTER"]);
+        type Env<'a> = &'a [(&'a str, &'a str)];
+        let checks: [(&[&str], Env); 5] = [
+            (&["vault", "list"], &[]),
+            (&create, &[secret]),
+            (&["vault", "list", "--fresh-login"], &PASSWORD_LOGIN),
+            (&["login"], &PASSWORD_LOGIN),
+            (&["logout"], &[]),
+        ];
+        for (args, env) in checks {
+            let output = m.run(args, env).await;
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for leak in [CACHED, secret.1, ADMIN_PASS, "\u{1b}"] {
+                assert!(!text.contains(leak), "{args:?}: {text}");
+            }
+        }
+        for url in [
+            "https://user:url-secret@mast.example.test:bad",
+            "https://user:url-secret@mast.example.test",
+        ] {
+            let error = m.err(&["whoami", "--url", url], &[]).await;
+            assert!(!error.contains("url-secret"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_login_by_another_user_changes_nothing() {
+        let m = Machine::new().await;
+        m.add_user("bob").await;
+        let bob = [("MAST_USERNAME", "bob"), ("MAST_PASSWORD", ADMIN_PASS)];
+        m.ok(&["login"], &bob).await;
+        let kept = m.token().unwrap();
+        // `browser_login` approves as admin.
+        let (status, output) = m.browser_login("approve", &bob[..1]).await;
+        assert!(!status.success());
+        assert!(
+            output.contains("belongs to another User (admin)"),
+            "{output}"
+        );
+        assert_eq!(m.token().unwrap(), kept);
+        assert!(m.server_session(&kept).await.is_some());
+        m.ok(&["whoami", "--username", "bob"], &[]).await;
+
+        // The rejected session was ended: apart from setup's and the approving browser's,
+        // admin has none left.
+        let admin = m.store.get_user_by_username(ADMIN_USER).await.unwrap();
+        let none = mast_core::SessionId::new();
+        let ended = m
+            .store
+            .delete_other_sessions_for_user(&admin.unwrap().id, &none)
+            .await;
+        assert_eq!(ended.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_401_forgets_the_session_only_if_the_session_ended() {
+        for (ended, replaced) in [(true, false), (false, false), (true, true)] {
+            let identified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let file = Arc::new(std::sync::OnceLock::<(PathBuf, String)>::new());
+            let replace = file.clone();
+            let (base, _) = mock(move |path, _| {
+                use std::sync::atomic::Ordering::SeqCst;
+                if path != "/auth/me" {
+                    return Some(reply(401, "{}"));
+                }
+                if identified.fetch_add(1, SeqCst) == 0 || !ended {
+                    return Some(reply(200, me()));
+                }
+                if replaced {
+                    let (file, base) = replace.get().unwrap();
+                    write_cache(file, base, "newer-token");
+                }
+                Some(reply(401, "{}"))
+            })
+            .await;
+            let m = Machine::with_cached_session(&base).await;
+            file.set((m.file(), base.clone())).unwrap();
+            let error = m.err(&["vault", "list"], &[]).await;
+            assert_eq!(error.contains("session ended"), ended, "{error}");
+            let expected = match (ended, replaced) {
+                (false, _) => Some(CACHED),
+                (true, true) => Some("newer-token"),
+                (true, false) => None,
+            };
+            assert_eq!(m.token().as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_hangs_blocks_neither_logout_nor_the_end_of_a_login() {
+        let endless = || {
+            let chunk = Ok::<_, std::io::Error>("{");
+            let never = futures::StreamExt::chain(
+                futures::stream::iter([chunk]),
+                futures::stream::pending(),
+            );
+            reply(200, axum::body::Body::from_stream(never))
+        };
+        for in_body in [false, true] {
+            let address = Arc::new(std::sync::OnceLock::new());
+            let own = address.clone();
+            let (base, _) = mock(move |path, _| match path {
+                "/auth/cli/start" => Some(reply(200, started(base_of(&own), 3))),
+                _ => in_body.then(endless),
+            })
+            .await;
+            address.set(base.clone()).unwrap();
+            let m = Machine::with_cached_session(&base).await;
+            let started = std::time::Instant::now();
+            let (logout, login) = tokio::join!(m.command(&["logout"], &[]).output(), async {
+                // Its own cache, so that the two do not interfere.
+                let other = Machine::with_cached_session(&base).await;
+                other.command(&["login", "--browser"], &[]).output().await
+            });
+            let (logout, login) = (logout.unwrap(), login.unwrap());
+            assert!(started.elapsed() < Duration::from_secs(15));
+            assert!(logout.status.success(), "{logout:?}");
+            assert!(m.token().is_none());
+            let warning = String::from_utf8_lossy(&logout.stderr);
+            assert!(warning.contains("could not confirm"), "{warning}");
+            let error = String::from_utf8_lossy(&login.stderr);
+            assert!(error.contains("expired before it was approved"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_approval_ends_the_wait() {
+        let approved = |expires_at: i64, id: &str| {
+            json!({
+                "status": "approved",
+                "user": { "id": id, "username": ADMIN_USER, "role": "admin" },
+                "expires_at": expires_at,
+            })
+            .to_string()
+        };
+        let pending = r#"{"status":"pending"}"#.to_owned();
+        let expiry = now_ms() + 50_000;
+        let cases = [
+            (pending, "expired before it was approved"),
+            ("{}".into(), "invalid login response"),
+            (r#"{"status":"approved"}"#.into(), "invalid login response"),
+            (approved(now_ms() - 1, "01USER"), "invalid login response"),
+            (approved(expiry, "01OTHER"), "not the approving User's"),
+            (approved(expiry, "01USER"), ""),
+        ];
+        for (body, problem) in cases {
+            let address = Arc::new(std::sync::OnceLock::new());
+            let own = address.clone();
+            let (base, _) = mock(move |path, _| {
+                Some(match path {
+                    "/auth/cli/start" => reply(200, started(base_of(&own), 3)),
+                    "/auth/cli/poll" => {
+                        let cookie = &format!("mast_session={NEW}; Max-Age=9999");
+                        with_cookie(reply(200, body.clone()), cookie)
+                    }
+                    "/auth/logout" => reply(204, ""),
+                    _ => reply(200, me()),
+                })
+            })
+            .await;
+            address.set(base.clone()).unwrap();
+            let m = Machine::with_cached_session(&base).await;
+            let output = m.run(&["login", "--browser", "--json"], &[]).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if problem.is_empty() {
+                assert_eq!(m.token().unwrap(), NEW);
+                let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+                // The server's word, not the cookie's.
+                assert_eq!(printed["expires_at"], expiry);
+            } else {
+                assert!(stderr.contains(problem), "{problem}: {stderr}");
+                assert_eq!(m.token().unwrap(), CACHED);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_session_cookies_from_a_server_are_not_used() {
+        for token in ["a", "", &format!("{NEW}A")] {
+            let cookie = format!("mast_session={token}; Max-Age=60");
+            let (base, requests) =
+                mock(move |_, _| Some(with_cookie(reply(200, "{}"), &cookie))).await;
+            let m = Machine::with_cached_session(&base).await;
+            for args in [&["login"][..], &["vault", "list", "--fresh-login"]] {
+                let error = m.err(args, &PASSWORD_LOGIN).await;
+                assert!(error.contains("invalid session cookie"), "{error}");
+            }
+            assert_eq!(*requests.lock().unwrap(), ["/auth/login"; 2]);
+            assert_eq!(m.token().unwrap(), CACHED);
+        }
+    }
+
+    #[tokio::test]
+    async fn spellings_of_one_subpath_share_a_session_and_other_paths_do_not() {
+        let (base, requests) = mock(|path, _| {
+            Some(match path.ends_with("/auth/me") {
+                true => reply(200, me()),
+                false => reply(200, r#"{"vaults":[]}"#),
+            })
+        })
+        .await;
+        let m = Machine::with_cached_session(&base).await;
+        write_cache(&m.file(), &format!("{base}/sub"), CACHED);
+        for (url, owner, accepted) in [
+            ("/sub", "/sub/", true),
+            ("/sub/", "/sub", true),
+            ("/sub", "/other", false),
+            ("/sub", "", false),
+        ] {
+            let (url, owner) = (format!("{base}{url}"), format!("{base}{owner}"));
+            let env = [
+                ("MAST_SESSION_COOKIE", OVERRIDE),
+                ("MAST_SESSION_URL", owner.as_str()),
+            ];
+            let output = m.run(&["vault", "list", "--url", &url], &env).await;
+            assert_eq!(output.status.success(), accepted, "{output:?}");
+            // The cache, without the override.
+            m.ok(&["vault", "list", "--url", &url], &[]).await;
+        }
+        requests.lock().unwrap().clear();
+        let other = format!("{base}/other");
+        m.err(&["vault", "list", "--url", &other], &[]).await;
+        assert_eq!(*requests.lock().unwrap(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn help_never_prints_the_environment() {
+        let m = Machine::new().await;
+        let leak = "https://user:help-secret@mast.example.test";
+        let env = [
+            ("MAST_URL", leak),
+            ("MAST_PUBLIC_URL", leak),
+            ("MAST_USERNAME", leak),
+        ];
+        for args in [
+            &["login"][..],
+            &["logout"],
+            &["whoami"],
+            &["vault", "list"],
+            &["service", "add"],
+            &["grant", "set"],
+            &["apply"],
+            &["serve"],
+        ] {
+            for flag in ["--help", "-h"] {
+                let help = m.ok(&[args, &[flag]].concat(), &env).await;
+                assert!(help.contains("[env: MAST_"), "{args:?}: {help}");
+                assert!(!help.contains("help-secret"), "{args:?}: {help}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_state_directory_is_refused() {
+        let m = Machine::new().await;
+        let (real, link) = (m.dir.join("real"), m.dir.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for args in [&["login"][..], &["vault", "list"], &["logout"]] {
+            let mut command = m.command(args, &PASSWORD_LOGIN);
+            command
+                .env_remove("MAST_SESSION_FILE")
+                .env("XDG_STATE_HOME", &link);
+            let output = command.output().await.unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(error.contains("symbolic link"), "{args:?}: {error}");
+        }
+        assert_eq!(std::fs::read_dir(real).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_last_poll_comes_before_the_login_expires() {
+        let address = Arc::new(std::sync::OnceLock::new());
+        let own = address.clone();
+        let begun = std::time::Instant::now();
+        let (base, requests) = mock(move |path, _| {
+            Some(match path {
+                "/auth/cli/start" => {
+                    // Asks for a pause longer than the login lasts.
+                    let mut answer: Value =
+                        serde_json::from_str(&started(base_of(&own), 4)).unwrap();
+                    answer["poll_interval"] = json!(10);
+                    reply(200, answer.to_string())
+                }
+                "/auth/cli/poll" if begun.elapsed() < Duration::from_secs(4) => {
+                    let approved = json!({
+                        "status": "approved",
+                        "user": { "id": "01USER", "username": ADMIN_USER, "role": "admin" },
+                        "expires_at": now_ms() + 50_000,
+                    });
+                    let cookie = format!("mast_session={NEW}; Max-Age=50");
+                    with_cookie(reply(200, approved.to_string()), &cookie)
+                }
+                "/auth/me" => reply(200, me()),
+                _ => reply(410, "{}"),
+            })
+        })
+        .await;
+        address.set(base.clone()).unwrap();
+        let m = Machine::with_cached_session(&base).await;
+        m.ok(&["login", "--browser"], &[]).await;
+        let polls = requests.lock().unwrap();
+        assert_eq!(polls.iter().filter(|p| p.ends_with("/poll")).count(), 1);
     }
 }

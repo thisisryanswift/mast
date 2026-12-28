@@ -11,7 +11,7 @@ use mast_core::*;
 use mast_egress::{EgressPolicy, embedded_ipv4};
 use mast_mcp::{
     ClientMetadataDocument, OAuth21ClientSecretPayload, OAuthCallbackMode, OAuthFlowOptions,
-    ServiceCredentialGuard, StaticSecretPayload, service_egress_policy,
+    ServiceCredentialGuard, StaticSecretPayload, service_egress_policy, static_client_scopes,
 };
 use mast_store::{CredentialInvalidation, OAuthFlowRepo, ServicePatch, ServiceRepo, UserRepo};
 use serde::{Deserialize, Serialize};
@@ -772,6 +772,7 @@ async fn prepare_oauth_client(
     if client_id.is_empty() {
         return Err(ApiError::validation("oauth_client.client_id is required"));
     }
+    let scopes = static_client_scopes(&client.scopes)?;
     let basic_auth = parse_oauth_token_auth_method(client.token_auth_method.as_deref())?;
     let explicit_authorize = match client.authorize_url.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => {
@@ -833,7 +834,7 @@ async fn prepare_oauth_client(
         authorization_endpoint,
         token_endpoint,
         issuer,
-        scopes: client.scopes,
+        scopes,
         basic_auth,
     })
 }
@@ -1198,10 +1199,50 @@ pub async fn delete(
 pub struct OAuthStartBody {
     callback_mode: OAuthCallbackMode,
     custom_redirect_uri: Option<String>,
-    #[serde(default)]
-    scopes: Vec<String>,
+    #[serde(default, deserialize_with = "present_scopes")]
+    scopes: Option<Vec<String>>,
     #[serde(default)]
     prefer_dcr: bool,
+}
+
+/// Refuses an explicit `null`, which would otherwise look like an omitted field and select
+/// the default scopes.
+fn present_scopes<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::deserialize(deserializer).map(Some)
+}
+
+/// Scopes to offer in the scope picker. Saves nothing. `sensitive_scopes` is guidance for the
+/// User: neither this endpoint nor the picker limits what an Agent may do.
+pub async fn oauth_metadata(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let (_, service) = editable_service(&state, &auth, &id).await?;
+    if service.auth_mode != AuthMode::Oauth21 {
+        return Err(ApiError::validation(
+            "OAuth metadata is only available for auth_mode = oauth21",
+        ));
+    }
+    let options = state.oauth.scope_options(&service).await?;
+    let sensitive: Vec<&String> = options
+        .supported
+        .iter()
+        .filter(|scope| mast_policy::is_sensitive_scope(scope))
+        .collect();
+    let mut body = json!({
+        "scopes_supported": options.supported,
+        "configured_scopes": options.configured,
+        "configured_scopes_truncated": options.configured_truncated,
+        "sensitive_scopes": sensitive,
+    });
+    if let Some(reason) = options.discovery_error {
+        body["discovery_error"] = json!(reason);
+    }
+    Ok(Json(body))
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -1244,6 +1285,12 @@ pub async fn oauth_start(
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let (_, service) = editable_service(&state, &auth, &id).await?;
+    // Omitting `scopes` asks for the default, which can be everything. An empty choice must not.
+    if body.scopes.as_ref().is_some_and(Vec::is_empty) {
+        return Err(ApiError::validation(
+            "scopes must name at least one scope; omit it for the provider default",
+        ));
+    }
     let public = Url::parse(&state.public_base_url).map_err(|_| ApiError::internal())?;
     let callback = format!("{}/oauth/callback", state.public_base_url);
     // Plain-HTTP loopback deployments (local demos) cannot use the HTTPS callback
@@ -1275,7 +1322,7 @@ pub async fn oauth_start(
                 callback_mode: mode,
                 public_base_url: &state.public_base_url,
                 custom_redirect_uri: custom.as_deref(),
-                scopes: &body.scopes,
+                scopes: body.scopes.as_deref().unwrap_or_default(),
                 prefer_dcr: body.prefer_dcr,
             },
         )

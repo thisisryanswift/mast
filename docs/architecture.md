@@ -398,7 +398,7 @@ See [ADR 0003](./adr/0003-auth-plane-and-fail-closed-policy.md).
 
 ### 4.1 Human Auth & Step-Up
 - **Bootstrap:** First-run CLI (`mast init`) or setup flow creates the initial admin `User` with an Argon2id password and guides Passkey registration + offline hybrid PQ Recovery Kit generation.
-- **Sessions:** `HttpOnly`, `Secure`, `SameSite=Lax` session cookies hashed with `SHA-512` in `user_sessions`. CSRF protection via origin/fetch-metadata verification plus double-submit/custom header checks on state-mutating API calls.
+- **Sessions:** `HttpOnly`, `Secure`, `SameSite=Lax` session cookies hashed with `SHA-512` in `user_sessions`. CSRF protection via origin/fetch-metadata verification plus double-submit/custom header checks on state-mutating API calls. The CLI uses the same sessions: `mast login --browser` holds a PKCE verifier, and a User with a fresh step-up approves the login at `/cli-login`. The approval is bound to the User and browser session it was shown to, and the new session is created from that live session in one transaction with its Audit Event. The CLI sends credentials and sessions only over `https://`, or to loopback addresses (API contract §15).
 - **Step-Up Authentication:** Sensitive operations—approving a JIT Approval Request, unlocking a RAM-Locked Vault, editing/rotating Credentials, modifying Grants, or exporting Recovery Kits—require a recent WebAuthn Passkey assertion (biometric tap on mobile/desktop), 6-digit TOTP code, or master-password verification within a short step-up window (e.g., 60s for JIT approvals). Once TOTP 2FA or `require_strong_auth` is enabled, password-only step-up is disabled and mutating local auth factors requires strong local-factor proof. Offline break-glass recovery is available via `mast mfa disable --db <path> <username>`.
 
 ### 4.2 Agent Auth
@@ -549,6 +549,7 @@ mast/
 ### CLI Surface (`mast`)
 - `mast serve` — Run the HTTP/MCP gateway + embedded Web UI (plus optional Slice 3 CONNECT proxy listener).
 - `mast init` — Bootstrap initial admin User, host sealed keyfile, and offline hybrid PQ Recovery Kit.
+- `mast login` / `mast logout` / `mast whoami` — Keep a User session for later commands in a `0600` file. `--browser` has it approved in the Web UI over a PKCE-bound handoff, for Passkeys, SSO and headless machines.
 - `mast audit verify` — Verify the entire SQLite `SHA-512` audit hash chain offline.
 - `mast vault lock <slug>` / `mast vault panic-lock` — Lock RAM-Locked vaults locally or against a remote MAST instance.
 - `mast grant set` — Create or replace a Grant, optionally from a Grant Preset (`--preset`, `--new-only` for uncovered MCP tools). `--dry-run` prints the effective decision per tool, the changes and a plan digest. A plan that allows calls, drops rules or restores a revoked Grant is confirmed on the terminal, or applied unattended with `--plan-digest <digest>`, which aborts if planning again gives anything else.

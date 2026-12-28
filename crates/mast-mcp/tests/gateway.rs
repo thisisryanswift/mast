@@ -2644,3 +2644,61 @@ async fn discovery_accepts_only_json_objects_with_status_200() {
         );
     }
 }
+
+/// A discovery that timed out has not looked at the Service since it began.
+#[tokio::test]
+async fn scope_options_notice_a_replaced_client_even_after_a_timeout() {
+    for replaced in [false, true] {
+        let mut fixture = Fixture::new().await;
+        // Accepts connections and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap();
+        fixture.service.upstream_url = Some(format!("http://{address}/mcp"));
+        fixture
+            .store
+            .update_service(&fixture.service)
+            .await
+            .unwrap();
+        let client = |scopes: &[&str]| OAuth21ClientSecretPayload {
+            client_id: "static".into(),
+            client_secret: None,
+            authorization_endpoint: format!("http://{address}/authorize"),
+            token_endpoint: format!("http://{address}/token"),
+            issuer: None,
+            scopes: scopes.iter().map(|&scope| scope.into()).collect(),
+            basic_auth: false,
+        };
+        let store = async |scopes: &[&str]| {
+            let kind = CredentialKind::Oauth21Client;
+            fixture
+                .oauth
+                .store_credential(&fixture.service, kind, &client(scopes), None, now_ms())
+                .await
+                .unwrap();
+        };
+        store(&["read"]).await;
+
+        let (oauth, service) = (fixture.oauth.clone(), fixture.service.clone());
+        let pending = tokio::spawn(async move { oauth.scope_options(&service).await });
+        let _connection = silent.accept().await.unwrap();
+        store(if replaced {
+            &["read", "admin"]
+        } else {
+            &["read"]
+        })
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+
+        let result = pending.await.unwrap();
+        if replaced {
+            assert!(matches!(result, Err(MastError::Conflict(_))), "{result:?}");
+        } else {
+            let options = result.unwrap();
+            assert_eq!(options.configured, ["read"]);
+            let reason = options.discovery_error.unwrap();
+            assert!(reason.contains("timed out"), "{reason}");
+        }
+    }
+}

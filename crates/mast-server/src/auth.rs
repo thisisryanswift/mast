@@ -10,6 +10,7 @@ use mast_core::*;
 use mast_crypto::generate_session_token;
 use mast_store::UserRepo;
 use sha2::{Digest, Sha512};
+use zeroize::Zeroizing;
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -32,6 +33,11 @@ impl AuthUser {
 
 pub fn hash_token(token: &str) -> Vec<u8> {
     Sha512::digest(token.as_bytes()).to_vec()
+}
+
+/// Whether `token` has the form of every session token: 32 bytes in unpadded base64url.
+pub fn is_session_token(token: &str) -> bool {
+    crate::cli_login::decode_32(token).is_some()
 }
 
 pub fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -209,14 +215,28 @@ fn session_cookie_header(
     token: SecretString,
     session: UserSession,
 ) -> ApiResult<(UserSession, HeaderValue)> {
-    let cookie = format!(
+    let value = session_cookie_value(state, &token, session.expires_at)?;
+    Ok((session, value))
+}
+
+/// The `Set-Cookie` value that signs a client in with `token`.
+///
+/// It lasts as long as the session, and is marked sensitive so that nothing logs it.
+pub fn session_cookie_value(
+    state: &AppState,
+    token: &SecretString,
+    expires_at: i64,
+) -> ApiResult<HeaderValue> {
+    let cookie = Zeroizing::new(format!(
         "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
         token.expose_secret(),
-        state.session_ttl_ms / 1000,
+        // Rounded up: a session created a moment ago has its full lifetime.
+        (expires_at - now_ms()).max(0).saturating_add(999) / 1000,
         if state.cookie_secure { "; Secure" } else { "" }
-    );
-    let value = HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())?;
-    Ok((session, value))
+    ));
+    let mut value = HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 pub fn clear_cookie(state: &AppState) -> HeaderValue {

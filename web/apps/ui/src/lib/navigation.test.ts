@@ -15,7 +15,12 @@ describe("pendingConsent", () => {
     expect(pendingConsent()).toBeNull();
   });
 
-  it("rejects stored targets other than the consent page", () => {
+  it("also resumes approving a CLI login", () => {
+    rememberConsent("/cli-login?id=x&code=y");
+    expect(pendingConsent()).toBe("/cli-login?id=x&code=y");
+  });
+
+  it("rejects other stored targets", () => {
     rememberConsent("https://evil.example.test/oauth2/authorize?x");
     expect(pendingConsent()).toBeNull();
     sessionStorage.setItem("mast:pending-consent", "not json");

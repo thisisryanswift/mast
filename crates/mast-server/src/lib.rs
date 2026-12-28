@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod cimd;
+pub mod cli_login;
 pub mod demo;
 pub mod dto;
 pub mod error;
@@ -18,13 +19,25 @@ use axum::routing::{any, delete, get, patch, post, put};
 pub use state::{AppState, ServerConfig};
 
 use routes::{
-    agents, approvals, audit, auth as auth_routes, bundles, grants, mcp, mfa, notifications,
-    oauth_as, oidc, passkeys, presets, proxy, services, ssh, users, vaults,
+    agents, approvals, audit, auth as auth_routes, bundles, cli_login as cli_login_routes, grants,
+    mcp, mfa, notifications, oauth_as, oidc, passkeys, presets, proxy, services, ssh, users,
+    vaults,
 };
 
 /// Builds the complete Axum router for an [`AppState`].
 pub fn build_router(state: AppState) -> Router {
+    let cli_login = Router::new()
+        .route("/auth/cli/start", post(cli_login_routes::start))
+        .route("/auth/cli/inspect", post(cli_login_routes::inspect))
+        .route("/auth/cli/approve", post(cli_login_routes::approve))
+        .route("/auth/cli/deny", post(cli_login_routes::deny))
+        .route("/auth/cli/poll", post(cli_login_routes::poll))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            cli_login_routes::MAX_BODY,
+        ));
+
     let api = Router::new()
+        .merge(cli_login)
         .route("/health", get(auth_routes::health))
         .route("/auth/status", get(auth_routes::status))
         .route("/auth/setup", post(auth_routes::setup))
@@ -108,6 +121,10 @@ pub fn build_router(state: AppState) -> Router {
             get(services::get)
                 .patch(services::patch)
                 .delete(services::delete),
+        )
+        .route(
+            "/services/{id}/oauth/metadata",
+            get(services::oauth_metadata),
         )
         .route("/services/{id}/oauth/start", post(services::oauth_start))
         .route(
@@ -243,5 +260,9 @@ async fn add_security_headers(mut response: axum::response::Response) -> axum::r
 
 /// Serves the router until the listener fails. Long-lived MCP streams are never timed out.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
-    axum::serve(listener, build_router(state)).await
+    axum::serve(
+        listener,
+        build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
