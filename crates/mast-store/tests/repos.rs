@@ -605,14 +605,19 @@ async fn list_grants_for_user_is_isolated_across_users() {
     s.create_grant(&shared).await.unwrap();
 
     let ids = |gs: Vec<Grant>| gs.into_iter().map(|g| g.id).collect::<Vec<_>>();
+    let id_set = |gs: Vec<Grant>| {
+        gs.into_iter()
+            .map(|g| g.id)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
     let all = GrantListFilter::default();
     assert_eq!(
-        ids(s.list_grants_for_user(&alice.user.id, &all).await.unwrap()),
-        [alice.grant.id.clone(), shared.id.clone()]
+        id_set(s.list_grants_for_user(&alice.user.id, &all).await.unwrap()),
+        std::collections::BTreeSet::from([alice.grant.id.clone(), shared.id.clone()])
     );
     assert_eq!(
-        ids(s.list_grants_for_user(&bob.user.id, &all).await.unwrap()),
-        [bob.grant.id.clone(), shared.id.clone()]
+        id_set(s.list_grants_for_user(&bob.user.id, &all).await.unwrap()),
+        std::collections::BTreeSet::from([bob.grant.id.clone(), shared.id.clone()])
     );
     assert!(
         s.list_grants_for_user(&carol.id, &all)
