@@ -1,0 +1,21 @@
+[package]
+name = "mast-egress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Custom trust roots. Enable it in [dev-dependencies] only.
+test-support = []
+
+[dependencies]
+http.workspace = true
+ipnet.workspace = true
+mast-core.workspace = true
+mast-crypto.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+tokio.workspace = true
+url.workspace = true
+webpki-roots.workspace = true

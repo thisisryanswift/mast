@@ -2,6 +2,7 @@
 //! upstream OAuth callback, MCP gateway routes, and the embedded Web UI.
 
 pub mod auth;
+pub mod cimd;
 pub mod cli_login;
 pub mod demo;
 pub mod dto;
@@ -121,6 +122,10 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(services::patch)
                 .delete(services::delete),
         )
+        .route(
+            "/services/{id}/oauth/metadata",
+            get(services::oauth_metadata),
+        )
         .route("/services/{id}/oauth/start", post(services::oauth_start))
         .route(
             "/services/{id}/oauth/paste-redirect",
@@ -175,10 +180,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/services/{id}/ssh/sign", post(ssh::sign))
         .route("/services/{id}/secret/checkout", post(ssh::checkout))
         // Authenticated by a single-use `mast_act_...` token from a notification button.
-        .route("/approvals/quick-decide", post(approvals::quick_decide))
-        .layer(axum::middleware::map_response(|r| async {
-            mcp::with_bearer_challenge(r)
-        }));
+        .route("/approvals/quick-decide", post(approvals::quick_decide));
     let api = agent_api.merge(api);
 
     let mcp_routes = Router::new()
@@ -193,10 +195,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/bundles/{bundle}", any(mcp::bundle))
         .route("/u/{username}/bundles/{bundle}", any(mcp::bundle_user))
-        .fallback(spa::json_not_found)
-        .layer(axum::middleware::map_response(|r| async {
-            mcp::with_bearer_challenge(r)
-        }));
+        .fallback(spa::json_not_found);
 
     let proxy_routes = Router::new()
         .route("/{vault}/{service}", any(proxy::handle))
@@ -207,16 +206,17 @@ pub fn build_router(state: AppState) -> Router {
             any(proxy::handle),
         )
         .fallback(spa::json_not_found)
-        .layer(axum::extract::DefaultBodyLimit::max(proxy::MAX_PROXY_BODY))
-        .layer(axum::middleware::map_response(|r| async {
-            mcp::with_bearer_challenge(r)
-        }));
+        .layer(axum::extract::DefaultBodyLimit::max(proxy::MAX_PROXY_BODY));
 
     Router::new()
         .nest("/api/v1", api)
         .nest("/mcp", mcp_routes)
         .nest("/proxy", proxy_routes)
         .route("/oauth/callback", get(services::oauth_callback))
+        .route(
+            "/oauth/client-metadata.json",
+            get(services::oauth_client_metadata),
+        )
         .route(
             "/.well-known/oauth-authorization-server",
             get(oauth_as::as_metadata),

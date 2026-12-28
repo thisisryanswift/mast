@@ -643,6 +643,7 @@ async fn disabled_or_undecryptable_channels_are_skipped_and_audited() {
     let id = NotificationChannelId::new();
     let config = ChannelConfig::Slack {
         webhook_url: "https://hooks.example.test/x".into(),
+        egress: ChannelEgress::default(),
     };
     h.store
         .create_notification_channel(&NotificationChannel {

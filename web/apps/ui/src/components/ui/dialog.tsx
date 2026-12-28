@@ -75,7 +75,10 @@ export function Dialog({
   if (!open) return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center">
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center"
+      style={{ paddingLeft: "calc(1rem + var(--mast-sidebar-w, 0px))" }}
+    >
       <div
         className="absolute inset-0 bg-scrim"
         aria-hidden

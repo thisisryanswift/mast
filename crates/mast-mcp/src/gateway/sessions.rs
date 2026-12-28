@@ -10,7 +10,7 @@ use reqwest::Response;
 use url::Url;
 
 use super::access::CallAccess;
-use super::transport::{Handshake, PROTOCOL_HEADER, Transport};
+use super::transport::{Caller, Handshake, PROTOCOL_HEADER, Transport};
 use super::{McpGateway, McpHttpRequest};
 use crate::oauth::{UpstreamAuthHeader, service_endpoint, upstream};
 
@@ -119,7 +119,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         auth: &UpstreamAuthHeader,
     ) -> MastResult<Response> {
         if !transport.pooled {
-            return self.send(req, &access.service, transport, auth).await;
+            return self.send(req, Caller::Agent(access), transport, auth).await;
         }
         let key = (access.agent.id.clone(), access.service.id.clone());
         let cached = {
@@ -145,28 +145,39 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let response = self
             .send_in_session(req, access, transport, auth, &session)
             .await?;
-        if !reused
-            || !matches!(
-                response.status(),
-                StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST
-            )
-        {
+        self.evict_refused(&key, &session, &response).await;
+        // Only a 404 for a session the upstream issued says that the session is gone and the
+        // call did not run. Without a session, a 404 is an answer to the call. A 400 may
+        // follow a side effect, and a single-use Lease covers one execution.
+        if !reused || session.upstream_id.is_none() || response.status() != StatusCode::NOT_FOUND {
             return Ok(response);
         }
-        // The upstream forgot or rejected the session: re-initialize and retry once.
         drop(response);
-        {
-            let mut sessions = self.pooled_sessions.lock().await;
-            if sessions
-                .get(&key)
-                .is_some_and(|current| current.upstream_id == session.upstream_id)
-            {
-                sessions.remove(&key);
-            }
-        }
         let session = self.open_pooled(req, access, transport, auth, &key).await?;
-        self.send_in_session(req, access, transport, auth, &session)
-            .await
+        let response = self
+            .send_in_session(req, access, transport, auth, &session)
+            .await?;
+        self.evict_refused(&key, &session, &response).await;
+        Ok(response)
+    }
+
+    /// Forgets a pooled session after a 400 or 404, which some upstreams answer for a lost
+    /// session. The next call then starts a new one instead of failing the same way.
+    async fn evict_refused(&self, key: &PooledKey, session: &PooledSession, response: &Response) {
+        if !matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+        ) {
+            return;
+        }
+        let mut sessions = self.pooled_sessions.lock().await;
+        // Another call may have replaced it already.
+        if sessions
+            .get(key)
+            .is_some_and(|current| current.upstream_id == session.upstream_id)
+        {
+            sessions.remove(key);
+        }
     }
 
     pub(super) async fn open_pooled(
@@ -186,7 +197,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             upstream_id,
             protocol,
         } = self
-            .handshake(&access.service, &direct, auth, req.now_ms)
+            .handshake(Caller::Agent(access), &direct, auth, req.now_ms)
             .await?
         else {
             return Err(upstream("Upstream MCP initialization failed"));
@@ -228,8 +239,13 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             upstream_id: session.upstream_id.clone(),
             pooled: false,
         };
-        self.send(&session_req, &access.service, &session_transport, auth)
-            .await
+        self.send(
+            &session_req,
+            Caller::Agent(access),
+            &session_transport,
+            auth,
+        )
+        .await
     }
 }
 

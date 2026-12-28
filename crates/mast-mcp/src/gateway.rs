@@ -7,6 +7,7 @@ mod legacy;
 mod policy;
 mod rpc;
 mod sessions;
+mod stream;
 mod transport;
 
 use std::collections::HashMap;
@@ -20,19 +21,19 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use mast_core::*;
 use mast_crypto::VaultKeyRing;
 use mast_store::Store;
-use reqwest::Client;
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
 use crate::jit_hook::JitApprovalHook;
-use crate::oauth::{OAuthManager, service_endpoint};
+use crate::oauth::{OAuthManager, service_endpoint, upstream};
+use crate::sse;
 use legacy::LegacySession;
 use sessions::{
     HttpSession, PooledKey, PooledSession, SESSION_HEADER, SessionKey, session_header,
     set_session_header, unknown_session,
 };
-use transport::{PROTOCOL_HEADER, PostResult, Transport, proxy_response, response_headers};
+use transport::{Caller, PROTOCOL_HEADER, PostResult, Transport, proxy_response, response_headers};
 
 pub(crate) use rpc::{Rpc, parse_request};
 
@@ -83,7 +84,6 @@ pub struct McpGateway<S: Store + ?Sized> {
     keyring: Arc<VaultKeyRing>,
     oauth: Arc<OAuthManager<S>>,
     jit: Arc<dyn JitApprovalHook>,
-    http_client: Client,
     sessions: RwLock<HashMap<SessionKey, HttpSession>>,
     legacy_sessions: Mutex<HashMap<SessionKey, Weak<LegacySession>>>,
     pooled_sessions: Mutex<HashMap<PooledKey, PooledSession>>,
@@ -99,7 +99,6 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Self {
             store,
             keyring,
-            http_client: oauth.client(),
             oauth,
             jit,
             sessions: RwLock::default(),
@@ -181,7 +180,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .oauth
                 .get_valid_upstream_auth_header(&access.service, req.now_ms)
                 .await?;
-            let response = self.send(&req, &access.service, &transport, &auth).await?;
+            let response = self
+                .send(&req, Caller::Agent(&access), &transport, &auth)
+                .await?;
             if req.method == Method::DELETE
                 && (response.status().is_success() || response.status() == StatusCode::NOT_FOUND)
                 && let Some(key) = session_key
@@ -193,6 +194,17 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 && let Some(session) = downstream
             {
                 set_session_header(&mut headers, session)?;
+            }
+            if req.method == Method::GET && response.status().is_success() {
+                // Anything but an event stream cannot be filtered.
+                if !sse::is_sse(response.headers()) {
+                    return Err(upstream("Upstream MCP GET did not return an SSE stream"));
+                }
+                return Ok(McpHttpResponse {
+                    status: response.status(),
+                    headers,
+                    body: McpResponseBody::Stream(self.filtered_events(&access, response)),
+                });
             }
             return Ok(proxy_response(response, headers));
         }

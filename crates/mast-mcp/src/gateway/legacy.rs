@@ -6,15 +6,15 @@ use futures::StreamExt;
 use http::{Method, StatusCode};
 use mast_core::*;
 use mast_store::Store;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::RwLock;
 use url::Url;
 
-use super::catalog::{Catalog, filter_catalog};
+use super::catalog::Catalog;
 use super::rpc::{Rpc, parse_request};
 use super::sessions::{opaque_id, unknown_session};
 use super::transport::{
-    PostResult, Transport, initialize_request, initialized_notification, internal_request,
+    Caller, PostResult, Transport, initialize_request, initialized_notification, internal_request,
     proxy_response, response_headers,
 };
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
@@ -50,7 +50,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .oauth
             .get_valid_upstream_auth_header(&access.service, req.now_ms)
             .await?;
-        let response = self.send(&req, &access.service, &transport, &auth).await?;
+        let response = self
+            .send(&req, Caller::Agent(&access), &transport, &auth)
+            .await?;
         let headers = response_headers(&response);
         if !response.status().is_success() {
             return Ok(proxy_response(response, headers));
@@ -78,24 +80,19 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             sessions.insert(key, Arc::downgrade(&session));
         }
 
-        let store = self.store.clone();
-        let keyring = self.keyring.clone();
-        let grant_id = access.grant.id;
-        let vault_id = access.vault.id;
+        let filter = self.event_filter(&access);
         let body = sse::events(sse::response_stream(response)).then(move |event| {
-            let (session, endpoint, route, store, keyring, grant_id, vault_id) = (
+            let (session, endpoint, route, filter) = (
                 session.clone(),
                 endpoint.clone(),
                 route.clone(),
-                store.clone(),
-                keyring.clone(),
-                grant_id.clone(),
-                vault_id.clone(),
+                filter.clone(),
             );
             async move {
                 let event = event?;
                 match (event.event.as_deref(), event.data.as_deref()) {
                     (Some("endpoint"), Some(data)) => {
+                        filter.recheck(now_ms()).await?;
                         let url = sse::legacy_endpoint(&endpoint, data)?;
                         let mut stored = session.endpoint.write().await;
                         if stored.as_ref().is_some_and(|previous| previous != &url) {
@@ -105,26 +102,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         Ok(event.with_data(&route))
                     }
                     (Some("endpoint"), None) => Err(upstream("Legacy MCP endpoint missing")),
-                    (_, Some(data)) => {
-                        let mut value: Value = serde_json::from_str(data)
-                            .map_err(|_| upstream("Invalid legacy MCP SSE message"))?;
-                        if value.is_array() {
-                            return Err(upstream("Batched legacy MCP messages are unsupported"));
-                        }
-                        if value
-                            .get("result")
-                            .and_then(|result| result.get("tools"))
-                            .is_some()
-                        {
-                            let grant = store.get_grant_by_id(&grant_id).await?;
-                            let rules = store.list_policy_rules(&grant_id).await?;
-                            keyring.get(&vault_id)?;
-                            filter_catalog(&mut value, grant.as_ref(), &rules, now_ms())?;
-                            return Ok(event.with_data(&value.to_string()));
-                        }
-                        Ok(event.into_raw())
-                    }
-                    _ => Ok(event.into_raw()),
+                    _ => filter.apply(event).await,
                 }
             }
         });
@@ -205,7 +183,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .oauth
             .get_valid_upstream_auth_header(service, now)
             .await?;
-        let response = self.send(&req, service, &transport, &auth).await?;
+        let response = self
+            .send(&req, Caller::Sync(service), &transport, &auth)
+            .await?;
         if !response.status().is_success() || !sse::is_sse(response.headers()) {
             return Err(upstream("Legacy MCP catalog connection failed"));
         }
@@ -249,7 +229,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         auth: &UpstreamAuthHeader,
     ) -> MastResult<()> {
         if !self
-            .send(req, service, transport, auth)
+            .send(req, Caller::Sync(service), transport, auth)
             .await?
             .status()
             .is_success()

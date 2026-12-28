@@ -10,6 +10,7 @@ use mast_access::vault::VaultUnlocker;
 use mast_broker::{GenericSecretBroker, HttpBroker, HttpOAuthTokenProvider, MitmCa, SshCaBroker};
 use mast_core::*;
 use mast_crypto::{Key256, VaultKeyRing};
+use mast_egress::EgressClientPool;
 use mast_jit::{
     HttpNotificationDispatcher, JitConfig, JitCoordinator, JitOutcome, JitRequestInput,
     NotificationDispatcher,
@@ -25,6 +26,7 @@ use url::Url;
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration};
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
+use crate::cimd::CimdFetcher;
 use crate::cli_login::{CliLogins, DEFAULT_CLI_LOGIN_TTL};
 use crate::vault_keys;
 
@@ -124,6 +126,8 @@ pub struct ServerConfig {
     pub mitm_ca: Option<Arc<MitmCa>>,
     /// Optional OIDC SSO providers (`--oidc-config`).
     pub oidc_providers: Vec<OidcProviderConfig>,
+    /// Fetches the metadata documents of inbound OAuth clients. Only tests replace it.
+    pub cimd: CimdFetcher,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -154,6 +158,7 @@ impl ServerConfig {
             proxy_timeout: Duration::from_secs(DEFAULT_PROXY_TIMEOUT_SECS),
             mitm_ca: None,
             oidc_providers: Vec::new(),
+            cimd: CimdFetcher::default(),
         }
     }
 }
@@ -470,6 +475,8 @@ pub struct AppInner {
     pub bundle_gateway: Arc<BundleGateway<SqliteStore>>,
     pub mitm_ca: Option<Arc<MitmCa>>,
     pub oidc_providers: Vec<OidcProviderConfig>,
+    pub oidc_egress: EgressClientPool,
+    pub cimd: CimdFetcher,
     pub oidc_states: RwLock<HashMap<String, PendingOidcState>>,
     pub dispatcher: Arc<dyn NotificationDispatcher>,
     pub webauthn: Arc<Webauthn>,
@@ -576,6 +583,8 @@ impl AppState {
             bundle_gateway,
             mitm_ca: config.mitm_ca,
             oidc_providers: config.oidc_providers,
+            oidc_egress: EgressClientPool::default(),
+            cimd: config.cimd,
             oidc_states: RwLock::default(),
             dispatcher,
             webauthn: Arc::new(webauthn),
@@ -648,6 +657,10 @@ impl AppState {
         }
         if let Err(error) = self.store.purge_expired_inbound_oauth_codes(now).await {
             tracing::warn!(%error, "inbound oauth code sweep failed");
+        }
+        // After the codes, which keep their client.
+        if let Err(error) = self.store.purge_expired_inbound_oauth_clients(now).await {
+            tracing::warn!(%error, "inbound oauth client sweep failed");
         }
         if let Err(error) = self.store.purge_expired_approval_action_tokens(now).await {
             tracing::warn!(%error, "approval action token sweep failed");

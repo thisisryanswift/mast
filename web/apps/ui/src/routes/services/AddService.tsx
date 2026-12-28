@@ -250,7 +250,7 @@ export function AddServiceDialog({
 
         <fieldset className="sm:col-span-2">
           <legend className="mb-1.5 text-xs font-medium text-muted">Service kind</legend>
-          <div role="radiogroup" aria-label="Service kind" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div role="radiogroup" aria-label="Service kind" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {SERVICE_KINDS.map(({ value, label, hint, icon: Icon }) => (
               <button
                 key={value}
@@ -259,13 +259,13 @@ export function AddServiceDialog({
                 aria-checked={kind === value}
                 onClick={() => set("service_kind", value)}
                 className={cn(
-                  "flex flex-col items-start gap-1 rounded-sm border p-2.5 text-left text-sm transition-colors",
+                  "flex min-w-0 flex-col items-start gap-1 rounded-sm border p-2.5 text-left text-sm transition-colors",
                   kind === value ? "border-accent bg-accent/10 text-fg" : "border-border text-muted hover:border-border-strong",
                 )}
               >
-                <Icon className="h-4 w-4" aria-hidden />
+                <Icon className="h-4 w-4 shrink-0" aria-hidden />
                 <span className="font-medium">{label}</span>
-                <span className="font-mono text-[11px]">{hint}</span>
+                <span className="break-all font-mono text-[11px]">{hint}</span>
               </button>
             ))}
           </div>

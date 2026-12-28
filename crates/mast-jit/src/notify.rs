@@ -5,6 +5,7 @@
 //! authoritative Passkey step-up decision happens (ADR 0004).
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +14,9 @@ use mast_core::{
     SecretString, UserId,
 };
 use mast_crypto::Key256;
+use mast_egress::{
+    EgressClientPool, EgressPolicy, EgressTimeouts, GuardedRequest, check_url_literal,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha512};
@@ -25,6 +29,10 @@ const CONFIG_AAD_PREFIX: &[u8] = b"mast-notification-channel-v1\0";
 const CONFIG_KEK_VERSION: u32 = 1;
 const DEFAULT_NTFY_PRIORITY: u8 = 4;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const USER_AGENT: &str = concat!("mast/", env!("CARGO_PKG_VERSION"));
+const MAX_ALLOW_CIDRS: usize = 64;
+/// Shorter ntfy topics are hidden completely: a prefix would give away too much of them.
+const MIN_PREVIEWED_TOPIC: usize = 12;
 
 /// Sanitized summary of a pending Approval Request. Never carries Credential material
 /// or raw tool arguments — only scrubbed previews and identifiers.
@@ -64,6 +72,23 @@ pub struct DeliveryResult {
     pub detail: String,
 }
 
+/// Exceptions to the public-addresses-only egress rule for one channel, for example a
+/// self-hosted ntfy server on a LAN. Only an Admin may set any; the API enforces that.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelEgress {
+    #[serde(alias = "allowed_cidrs", skip_serializing_if = "Vec::is_empty")]
+    pub allow_cidrs: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_loopback: bool,
+}
+
+impl ChannelEgress {
+    pub fn policy(&self) -> MastResult<EgressPolicy> {
+        EgressPolicy::parse(&self.allow_cidrs, self.allow_loopback)
+    }
+}
+
 /// Typed, per-kind Notification Channel configuration. Serialized as JSON and
 /// encrypted into `notification_channels.config_enc` (see [`encrypt_channel_config`]).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,19 +107,27 @@ pub enum ChannelConfig {
         /// (including the ntfy server) can then decide Approval Requests.
         #[serde(default)]
         allow_quick_actions: bool,
+        #[serde(flatten)]
+        egress: ChannelEgress,
     },
     Matrix {
         webhook_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access_token: Option<String>,
+        #[serde(flatten)]
+        egress: ChannelEgress,
     },
     Slack {
         webhook_url: String,
+        #[serde(flatten)]
+        egress: ChannelEgress,
     },
     Webhook {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signing_secret: Option<String>,
+        #[serde(flatten)]
+        egress: ChannelEgress,
     },
 }
 
@@ -106,6 +139,26 @@ impl ChannelConfig {
             Self::Slack { .. } => NotificationChannelKind::Slack,
             Self::Webhook { .. } => NotificationChannelKind::Webhook,
         }
+    }
+
+    pub fn egress(&self) -> &ChannelEgress {
+        match self {
+            Self::Ntfy { egress, .. }
+            | Self::Matrix { egress, .. }
+            | Self::Slack { egress, .. }
+            | Self::Webhook { egress, .. } => egress,
+        }
+    }
+
+    /// Refuses a private or loopback IP literal this channel's egress policy does not
+    /// allow. Hostnames are only checked on delivery, when they are resolved.
+    pub fn check_target(&self) -> MastResult<()> {
+        let url = match self {
+            Self::Ntfy { base_url, .. } => base_url,
+            Self::Matrix { webhook_url, .. } | Self::Slack { webhook_url, .. } => webhook_url,
+            Self::Webhook { url, .. } => url,
+        };
+        check_url_literal(&parse_http_url(url)?, &self.egress().policy()?)
     }
 
     /// Whether alerts on this channel may carry one-tap decision tokens.
@@ -137,6 +190,11 @@ impl ChannelConfig {
 
     /// Rejects non-HTTP(S) URLs, unsafe ntfy topics, and out-of-range priorities.
     pub fn validate(&self) -> MastResult<()> {
+        let egress = self.egress();
+        if egress.allow_cidrs.len() > MAX_ALLOW_CIDRS {
+            return Err(MastError::Validation("too many egress CIDRs".into()));
+        }
+        egress.policy()?;
         match self {
             Self::Ntfy {
                 base_url,
@@ -176,7 +234,7 @@ impl ChannelConfig {
                 }
                 Ok(())
             }
-            Self::Matrix { webhook_url, .. } | Self::Slack { webhook_url } => {
+            Self::Matrix { webhook_url, .. } | Self::Slack { webhook_url, .. } => {
                 parse_http_url(webhook_url).map(|_| ())
             }
             Self::Webhook { url, .. } => parse_http_url(url).map(|_| ()),
@@ -184,20 +242,25 @@ impl ChannelConfig {
     }
 
     /// Redacted target for UI DTOs: scheme + host only (no path, query, userinfo,
-    /// or tokens); ntfy topics are truncated because they act as shared secrets.
+    /// or tokens); ntfy topics act as shared secrets, so only the start of a
+    /// long one is shown.
     pub fn redacted_target_preview(&self) -> String {
         match self {
             Self::Ntfy {
                 base_url, topic, ..
             } => {
-                let shown: String = topic.chars().take(3).collect();
+                let shown = topic
+                    .get(..3)
+                    .filter(|_| topic.len() >= MIN_PREVIEWED_TOPIC)
+                    .unwrap_or_default();
                 format!("ntfy {}/{shown}…", origin_preview(base_url))
             }
             Self::Matrix { webhook_url, .. } => format!("matrix {}/…", origin_preview(webhook_url)),
-            Self::Slack { webhook_url } => format!("slack {}/…", origin_preview(webhook_url)),
+            Self::Slack { webhook_url, .. } => format!("slack {}/…", origin_preview(webhook_url)),
             Self::Webhook {
                 url,
                 signing_secret,
+                ..
             } => format!(
                 "webhook {}/…{}",
                 origin_preview(url),
@@ -233,14 +296,16 @@ impl Drop for ChannelConfig {
             Self::Matrix {
                 webhook_url,
                 access_token,
+                ..
             } => {
                 webhook_url.zeroize();
                 access_token.zeroize();
             }
-            Self::Slack { webhook_url } => webhook_url.zeroize(),
+            Self::Slack { webhook_url, .. } => webhook_url.zeroize(),
             Self::Webhook {
                 url,
                 signing_secret,
+                ..
             } => {
                 url.zeroize();
                 signing_secret.zeroize();
@@ -355,31 +420,22 @@ pub trait NotificationDispatcher: Send + Sync {
 
 /// HTTP dispatcher for ntfy, Matrix, Slack, and signed generic webhooks.
 ///
-/// Uses a `reqwest` client with a preconfigured `rustls` + `aws-lc-rs` TLS config
-/// (hybrid `X25519MLKEM768` key exchange) and never follows redirects, so auth
-/// headers can't be forwarded to an unexpected host.
+/// Sends through [`mast_egress`]: PQ-hybrid TLS, no proxies, and only to addresses the
+/// channel's [`ChannelEgress`] allows. Redirects are never followed, so auth headers can't
+/// be forwarded to an unexpected host.
 #[derive(Clone, Debug)]
 pub struct HttpNotificationDispatcher {
-    client: reqwest::Client,
+    egress: Arc<EgressClientPool>,
 }
 
 impl HttpNotificationDispatcher {
-    /// Builds a client trusting the bundled WebPKI roots over PQ-hybrid TLS.
     pub fn new() -> MastResult<Self> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = mast_crypto::pq_tls_client_config_with_roots(roots)?;
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .user_agent(concat!("mast/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| MastError::Internal("failed to build HTTP client".into()))?;
-        Ok(Self { client })
+        Ok(Self {
+            egress: Arc::default(),
+        })
     }
 
-    async fn deliver(&self, request: reqwest::RequestBuilder) -> MastResult<DeliveryResult> {
+    async fn deliver(&self, request: GuardedRequest) -> MastResult<DeliveryResult> {
         match request.send().await {
             Ok(response) => {
                 let status = response.status();
@@ -393,10 +449,12 @@ impl HttpNotificationDispatcher {
                     },
                 })
             }
-            Err(error) => Err(MastError::Upstream(format!(
-                "notification delivery failed: {}",
-                error.without_url()
-            ))),
+            Err(error) => Err(mast_egress::blocked_error(&error).unwrap_or_else(|| {
+                MastError::Upstream(format!(
+                    "notification delivery failed: {}",
+                    error.without_url()
+                ))
+            })),
         }
     }
 }
@@ -409,6 +467,13 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
         alert: &ApprovalAlert,
     ) -> MastResult<DeliveryResult> {
         channel_config.validate()?;
+        let client = self.egress.client(
+            &channel_config.egress().policy()?,
+            EgressTimeouts {
+                total: Some(HTTP_TIMEOUT),
+                ..EgressTimeouts::default()
+            },
+        )?;
         let request = match channel_config {
             ChannelConfig::Ntfy {
                 base_url,
@@ -417,11 +482,11 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
                 priority,
                 tags,
                 allow_quick_actions,
+                ..
             } => {
                 let url = format!("{}/{topic}", base_url.trim_end_matches('/'));
-                let mut request = self
-                    .client
-                    .post(url)
+                let mut request = client
+                    .post(parse_http_url(&url)?)?
                     .header("Title", header_safe(&ntfy_title(alert)))
                     .header("Click", header_safe(&alert.review_url))
                     .header(
@@ -452,19 +517,22 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
                 }
                 request
             }
-            ChannelConfig::Slack { webhook_url } => self.client.post(webhook_url).json(&json!({
-                "text": format!(
-                    "{}\n<{}|Review in MAST>",
-                    slack_escape(&summary_text(alert)),
-                    alert.review_url
-                ),
-            })),
+            ChannelConfig::Slack { webhook_url, .. } => {
+                client.post(parse_http_url(webhook_url)?)?.json(&json!({
+                    "text": format!(
+                        "{}\n<{}|Review in MAST>",
+                        slack_escape(&summary_text(alert)),
+                        alert.review_url
+                    ),
+                }))
+            }
             ChannelConfig::Matrix {
                 webhook_url,
                 access_token,
+                ..
             } => {
                 let text = format!("{}\nReview: {}", summary_text(alert), alert.review_url);
-                let mut request = self.client.post(webhook_url).json(&json!({
+                let mut request = client.post(parse_http_url(webhook_url)?)?.json(&json!({
                     "msgtype": "m.text",
                     "text": text,
                     "body": text,
@@ -478,15 +546,15 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
             ChannelConfig::Webhook {
                 url,
                 signing_secret,
+                ..
             } => {
                 let body = serde_json::to_vec(&json!({
                     "type": "approval.requested",
                     "approval": alert,
                 }))
                 .map_err(|_| MastError::Internal("webhook payload serialization failed".into()))?;
-                let mut request = self
-                    .client
-                    .post(url)
+                let mut request = client
+                    .post(parse_http_url(url)?)?
                     .header("Content-Type", "application/json");
                 if let Some(secret) = signing_secret {
                     request = request.header(
@@ -497,7 +565,7 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
                 request.body(body)
             }
         };
-        self.deliver(request).await
+        self.deliver(request.header("User-Agent", USER_AGENT)).await
     }
 }
 

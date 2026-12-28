@@ -169,6 +169,43 @@ async fn bundle_lists_filtered_tools_and_dispatches_with_per_service_credentials
 }
 
 #[tokio::test]
+async fn bundle_tools_list_preserves_annotations_only_when_present() {
+    let fixture = Fixture::new().await;
+    grant_for(&fixture.store, &fixture.alice, &fixture.agent, &fixture.dns).await;
+    grant_for(
+        &fixture.store,
+        &fixture.bob,
+        &fixture.agent,
+        &fixture.billing,
+    )
+    .await;
+
+    let listed = json_body(fixture.send(rpc("tools/list", json!({}))).await.unwrap()).await;
+    let annotations: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| (tool["name"].as_str().unwrap(), tool.get("annotations")))
+        .collect();
+    // The dns catalog is cached; billing's is discovered live.
+    assert_eq!(
+        annotations,
+        [
+            (
+                "dns__read",
+                Some(&json!({
+                    "readOnlyHint":true, "destructiveHint":false,
+                    "idempotentHint":true, "openWorldHint":false
+                }))
+            ),
+            ("dns__review", None),
+            ("billing__read", Some(&json!({"openWorldHint":true}))),
+            ("billing__review", None),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn bundle_hides_ungranted_services_and_refuses_their_prefix_like_an_unknown_prefix() {
     let fixture = Fixture::new().await;
     grant_for(&fixture.store, &fixture.alice, &fixture.agent, &fixture.dns).await;
@@ -382,11 +419,13 @@ impl Fixture {
                 upstream_url: Some(format!("{base}/{slug}")),
                 mcp_transport: Some(McpTransport::StreamableHttp),
                 auth_mode: AuthMode::Oauth21,
-                config_json: "{}".into(),
+                config_json: r#"{"allow_loopback":true}"#.into(),
                 audit_redaction_mode: AuditRedactionMode::KeysOnly,
                 discovered_tools_json: cached.then(|| {
                     json!([
-                        {"name":"read","description":"Read","input_schema":{"type":"object"}},
+                        {"name":"read","description":"Read","input_schema":{"type":"object"},
+                         "annotations":{"readOnlyHint":true,"destructiveHint":false,
+                                        "idempotentHint":true,"openWorldHint":false}},
                         {"name":"review","description":"Review","input_schema":{"type":"object"}},
                         {"name":"write","description":"Write","input_schema":{"type":"object"}}
                     ])
@@ -518,7 +557,8 @@ async fn mock_upstream(
         "initialize" => json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}),
         "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
         "tools/list" => json!({"tools":[
-            {"name":"read","description":"Read","inputSchema":{"type":"object"}},
+            {"name":"read","description":"Read","inputSchema":{"type":"object"},
+             "annotations":{"openWorldHint":true}},
             {"name":"review","description":"Review","inputSchema":{"type":"object"}},
             {"name":"write","description":"Write","inputSchema":{"type":"object"}}
         ]}),

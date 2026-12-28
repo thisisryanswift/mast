@@ -669,12 +669,24 @@ pub trait BundleRepo: Send + Sync {
 #[async_trait]
 pub trait InboundOAuthRepo: Send + Sync {
     async fn create_inbound_oauth_client(&self, client: &InboundOAuthClient) -> MastResult<()>;
+    /// Stores or refreshes a `cimd` client, keeping the original ID, creation time and
+    /// outstanding authorization codes. Fails with `Conflict` rather than replace a
+    /// client of another kind.
+    async fn upsert_inbound_oauth_client(&self, client: &InboundOAuthClient) -> MastResult<()>;
     async fn get_inbound_oauth_client(
         &self,
         client_id: &str,
     ) -> MastResult<Option<InboundOAuthClient>>;
+    /// Deletes `cimd` clients whose cached document expired at or before `expired_before`,
+    /// unless an authorization code still refers to them.
+    async fn purge_expired_inbound_oauth_clients(&self, expired_before: i64) -> MastResult<u64>;
     async fn create_inbound_oauth_code(&self, code: &InboundOAuthCode) -> MastResult<()>;
-    /// Atomically deletes and returns the authorization code if unexpired.
+    /// Creates a code for a `cimd` client whether or not its document is cached. If it is
+    /// not, the client row the code needs holds nothing but the `client_id`, with
+    /// `cached_until = 0`.
+    async fn create_inbound_oauth_document_code(&self, code: &InboundOAuthCode) -> MastResult<()>;
+    /// Atomically deletes and returns the authorization code if unexpired. A client row
+    /// that existed only for this code goes with it.
     async fn consume_inbound_oauth_code(
         &self,
         code_hash: &[u8],

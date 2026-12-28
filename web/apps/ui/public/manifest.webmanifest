@@ -7,8 +7,8 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#101214",
-  "theme_color": "#101214",
+  "background_color": "#24425c",
+  "theme_color": "#24425c",
   "categories": ["security", "productivity", "developer"],
   "icons": [
     { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },

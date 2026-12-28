@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use axum::body::{Body, Bytes};
 use axum::extract::{OriginalUri, Path, State};
 use axum::response::{IntoResponse, Response};
+use http::header::WWW_AUTHENTICATE;
 use http::{HeaderMap, Method};
 use mast_broker::BrokerHttpRequest;
 use mast_core::*;
@@ -82,10 +83,14 @@ async fn dispatch(
             body,
             now_ms: now,
         })
-        .await?;
+        .await
+        .map_err(ApiError::from_agent_plane)?;
     let mut out = Response::new(Body::new(response.body));
     *out.status_mut() = response.status;
     *out.headers_mut() = response.headers;
+    // The Agent holds no upstream Credential, so it cannot answer an upstream's challenge. It
+    // would take one for MAST rejecting its own token.
+    out.headers_mut().remove(WWW_AUTHENTICATE);
     Ok(out)
 }
 

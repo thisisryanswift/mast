@@ -113,6 +113,13 @@ export class MastAdminClient {
   getService(id: string) {
     return this.#get<{ service: T.ServiceDto }>(`/services/${enc(id)}`);
   }
+  /** Scopes an OAuth 2.1 Service's provider offers. Needs the Vault `owner` or `editor` role. */
+  oauthMetadata(serviceId: string) {
+    return this.#get<T.OAuthMetadataResponse>(`/services/${enc(serviceId)}/oauth/metadata`);
+  }
+  oauthStart(serviceId: string, b: T.OAuthStartRequest) {
+    return this.#post<T.OAuthStartResponse>(`/services/${enc(serviceId)}/oauth/start`, b);
+  }
   /** Refreshes the cached tool catalog from the upstream. */
   syncTools(id: string) {
     return this.#post<T.ToolSyncResponse>(`/services/${enc(id)}/tools/sync`);

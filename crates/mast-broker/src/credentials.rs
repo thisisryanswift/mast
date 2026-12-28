@@ -65,7 +65,7 @@ pub(crate) async fn find(
                 && row.service_id == service.id
                 && row.credential_kind == kind
         })
-        .ok_or_else(|| MastError::Unauthorized("missing Credential".into()))
+        .ok_or_else(|| MastError::UpstreamAuth("missing Credential".into()))
 }
 
 pub(crate) fn read<T: DeserializeOwned>(
@@ -75,7 +75,7 @@ pub(crate) fn read<T: DeserializeOwned>(
 ) -> MastResult<T> {
     let key = keyring.get_version(&credential.vault_id, credential.key_version)?;
     if credential.expires_at.is_some_and(|expiry| expiry <= now_ms) {
-        return Err(MastError::Unauthorized("expired Credential".into()));
+        return Err(MastError::UpstreamAuth("expired Credential".into()));
     }
     let envelope = SealedRecord {
         wrapped_dek: std::mem::take(&mut credential.wrapped_dek),

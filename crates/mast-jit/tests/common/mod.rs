@@ -269,6 +269,7 @@ impl Harness {
             priority: None,
             tags: vec![],
             allow_quick_actions: false,
+            egress: ChannelEgress::default(),
         };
         let id = NotificationChannelId::new();
         let channel = NotificationChannel {
@@ -374,6 +375,7 @@ impl Harness {
             priority: None,
             tags: vec![],
             allow_quick_actions: false,
+            egress: ChannelEgress::default(),
         })
         .await;
     }

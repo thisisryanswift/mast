@@ -630,7 +630,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
     let channel = h
         .post(
             "/api/v1/notifications/channels",
-            json!({"kind": "ntfy", "display_name": "Phone", "config": {"server_url": demo.ntfy.base_url, "topic": "mast-demo", "access_token": ""}}),
+            json!({"kind": "ntfy", "display_name": "Phone", "config": {"server_url": demo.ntfy.base_url, "topic": "mast-demo", "access_token": "", "allow_loopback": true}}),
         )
         .await;
     assert_eq!(channel.status, StatusCode::CREATED, "{:?}", channel.body);

@@ -130,6 +130,13 @@ export const RuleRowItem = memo(function RuleRowItem({
               </Badge>
             )}
             {tool?.annotations?.readOnlyHint && <Badge title="Claimed by the upstream">readOnly</Badge>}
+            {/* MCP treats an absent openWorldHint as true, so only explicit claims are shown. */}
+            {tool?.annotations?.idempotentHint === true && (
+              <Badge title="Claimed by the upstream (informational only)">idempotent</Badge>
+            )}
+            {tool?.annotations?.openWorldHint === true && (
+              <Badge title="Claimed by the upstream: interacts with external systems (informational only)">open-world</Badge>
+            )}
             {tool?.category === "destructive" && <Badge tone="deny">destructive</Badge>}
             {tool?.source === "heuristic" && <Badge title="Classified by its name, not by an annotation">heuristic</Badge>}
             {tool?.flags.map((f) => (

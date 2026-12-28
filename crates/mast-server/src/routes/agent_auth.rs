@@ -78,7 +78,7 @@ pub async fn authenticate_agent(
             sanitized_meta_json: json!({ "path": path }).to_string(),
         })
         .await?;
-    Err(ApiError::unauthorized("Valid Agent token required"))
+    Err(ApiError::agent_unauthorized())
 }
 
 /// A `/mcp/...` or `/proxy/...` target: optional owner username, Vault slug, Service slug.

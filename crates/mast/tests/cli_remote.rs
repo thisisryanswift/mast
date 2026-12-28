@@ -1013,6 +1013,50 @@ async fn a_dry_run_says_correctly_whether_leases_survive() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oauth_start_accepts_repeated_and_grouped_scopes() {
+    let (base, _server) = start_server().await;
+    let demo = DemoServers::start(
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let url = demo.upstream.mcp_url();
+    let mut add = vec!["service", "add", "--vault", "personal", "--slug", "dns"];
+    add.extend(["--name", "DNS", "--kind", "mcp_remote", "--auth-mode"]);
+    add.extend(["oauth21", "--upstream-url", &url]);
+    run_mast_json(&base, &add, &[]).await;
+
+    let start = ["service", "oauth-start", "--vault", "personal", "dns"];
+    let cases: [(&[&str], Option<&str>); 4] = [
+        (&[], None),
+        (&["--scope", "read", "--scope", "write"], Some("read write")),
+        (&["--scope", "read write"], Some("read write")),
+        (
+            &["--scope", " read  write ", "--scope", "admin"],
+            Some("read write admin"),
+        ),
+    ];
+    for (flags, expected) in cases {
+        let started = run_mast_json(&base, &[&start[..], flags].concat(), &[]).await;
+        let url = reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+        let scope = url.query_pairs().find(|(key, _)| key == "scope");
+        assert_eq!(scope.as_ref().map(|(_, v)| &**v), expected, "{flags:?}");
+    }
+    for (flag, reason) in [
+        ("", "blank"),
+        ("  ", "blank"),
+        ("read\twrite", "control characters"),
+        ("read\n", "control characters"),
+    ] {
+        // A valid flag does not make up for it.
+        let flags = ["--scope", "read", "--scope", flag];
+        let error = run_mast_err(&base, &[&start[..], &flags].concat()).await;
+        assert!(error.contains(reason), "{flag:?}: {error}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `mast login`, `mast logout`, `mast whoami` and session reuse
 // ---------------------------------------------------------------------------

@@ -12,12 +12,15 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
   ```json
   {
     "error": {
-      "code": "unauthorized | forbidden | step_up_required | vault_locked | not_found | conflict | validation_error | rate_limited | internal_error",
+      "code": "unauthorized | forbidden | step_up_required | vault_locked | not_found | conflict | validation_error | rate_limited | upstream_auth_failed | internal_error",
       "message": "Human-readable message (never contains secret values)",
       "details": {}
     }
   }
   ```
+  - `502 upstream_auth_failed`: MAST could not authenticate to an upstream, because its Credential is missing, expired, unusable or was refused. It is never `401`: a `401` is always about the caller's own session or token, except on `/proxy/...`, which passes upstream statuses on.
+  - Other upstream failures are `502 internal_error`.
+  - `WWW-Authenticate: Bearer realm="mast"` is sent only when Agent authentication fails. An upstream's challenge is never passed on by `/mcp/...` or `/proxy/...`.
 
 ---
 
@@ -151,15 +154,42 @@ type VaultDto = {
   Slice 3 rules:
   - `upstream_url` is required for `mcp_remote` and `http_upstream` (HTTPS, or HTTP on a loopback host) and optional for `ssh_target` (`ssh://host[:port]`) and `generic_secret`.
   - Supported `auth_mode` per `service_kind`: `mcp_remote` → `oauth21` | `static_bearer` | `static_header` | `none`; `http_upstream` → `static_bearer` | `static_header` | `http_basic` | `oauth21` | `none`; `ssh_target` → `ssh_ca` | `none`; `generic_secret` → `http_basic` | `none`. `http_basic` requires `generic_login`.
-  - `proxy_config` (only `http_upstream` / `generic_secret`) is persisted as the Service's HTTP broker config: `header_prefix` → `inject_prefix`, `allowed_cidrs` → `allow_cidrs`, `static_secret.header_name` (or `proxy_config.inject_header`) → `inject_header`, `generic_login.allow_break_glass_checkout` → `allow_break_glass_checkout`. `allow_loopback` defaults to `true` only when `upstream_url` is an explicit loopback host (`127.0.0.1`, `::1`, `localhost`), else `false`. `allowed_hosts` defaults to the `upstream_url` host and is matched against CONNECT hosts on the MITM proxy.
+  - `proxy_config` for `http_upstream` / `generic_secret` is persisted as the Service's HTTP broker config: `header_prefix` → `inject_prefix`, `allowed_cidrs` → `allow_cidrs`, `static_secret.header_name` (or `proxy_config.inject_header`) → `inject_header`, `generic_login.allow_break_glass_checkout` → `allow_break_glass_checkout`. `allow_loopback` defaults to `true` only when `upstream_url` is an explicit loopback host (`127.0.0.1`, `::1`, `localhost`), else `false`. Private CIDRs and loopback require an Admin (`403`). `allowed_hosts` defaults to the `upstream_url` host and is matched against CONNECT hosts on the MITM proxy.
+  - **`mcp_remote` egress:** MCP requests and every OAuth 2.1 request made for a Service (discovery, client registration, token exchange, refresh) reach public addresses only, checked against the addresses actually connected to. `mcp_remote` accepts `proxy_config` with `allowed_cidrs` / `allow_loopback` only (`422` for any other member), on create and `PATCH`, with the same Admin requirement and `allow_loopback` default. The settings also cover the authorization server, which gets no other exception. A blocked request fails with `403 forbidden`.
+  - **Endpoints under egress exceptions:** while a Service of any kind has `allowed_cidrs` or `allow_loopback`, only an Admin may change its `upstream_url` or the `authorize_url`, `token_url` or `issuer` of its `oauth_client` (`403`, before any request is sent). An editor may still replace the client's ID, secret or scopes by repeating the saved endpoints; omitting them would run discovery and is refused.
+  - An `allowed_cidrs` entry that covers an IPv4-in-IPv6 range (such as NAT64 `64:ff9b::/96`) does not allow private IPv4 addresses inside it; list those too. For local NAT64 (`64:ff9b:1::/48`), list the translator's own prefix, because its length (48, 56, 64 or 96) says where the IPv4 address is.
   - `generic_login` is accepted for `generic_secret` and `http_upstream`; `generate_ssh_ca: true` only for `ssh_target` (the Ed25519 CA private key never leaves the Vault; only `ssh_ca_public_key` is returned).
+  - `oauth_client.scopes`, on create and `PATCH`, is stored as one scope per entry, without duplicates. An entry may be a space-separated group. Blank or invalid scopes, or more than `oauth/start` accepts, get `422`.
   - Storing any initial Credential (`static_secret`, `oauth_client`, `generic_login`, `generate_ssh_ca`) requires an unlocked Vault (`423 vault_locked`).
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
 - `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean`, `has_refresh_token?: boolean` (for unlocked OAuth 2.1 Services with stored tokens), and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
+- `GET /api/v1/services/:id/oauth/metadata` → `OAuthMetadataResponse`
+  ```ts
+  {
+    scopes_supported: string[];   // what the provider advertises
+    configured_scopes: string[];  // scopes of the static OAuth client, if any
+    configured_scopes_truncated: boolean; // configured_scopes is incomplete
+    sensitive_scopes: string[];   // subset of scopes_supported
+    discovery_error?: string;     // why scopes_supported is unknown
+  }
+  ```
+  - The scopes a User can choose from before `oauth/start`. Vault `owner` or `editor` only (`403` for a plain `member`, `404` for others), without step-up. Saves nothing. `422` unless `auth_mode` is `oauth21`, `403` for a disabled Service, `409` if its endpoint or static OAuth client changes meanwhile (the answer would not describe what `oauth/start` does; load the Service and this again), `423` while the Vault is locked.
+  - `scopes_supported` comes from the Protected Resource Metadata (RFC 9728) if it lists any scope, else from the Authorization Server Metadata (RFC 8414). Order is kept; duplicates and invalid scopes are dropped; the list ends at the limits given for `oauth/start`.
+  - `configured_scopes_truncated` is `true` if a client stored before `oauth_client.scopes` was validated has scopes that are invalid, blank or beyond the limits. They are left out of `configured_scopes`, but omitting `scopes` still requests them. Clients must not present the list or its length as complete.
+  - Discovery follows the Service's egress policy, read again before each of its requests, so an Admin's change applies to the rest of a discovery already under way. If discovery fails, is blocked or takes over 20 seconds, the answer is still `200`, with empty `scopes_supported` and a `discovery_error` that never quotes the upstream. Scopes can then be requested by name. A provider that lists no scopes is not an error.
+  - `sensitive_scopes` is **guidance for the UI, never an enforcement boundary**. It matches whole words in the scope's name, their plurals and numbered variants, across punctuation and case: every `sensitive_name` word of `GET /services/:id/presets`, plus agent, ask, pay, payment, payout, purchase, billing, wallet, transfer, delete, destroy, remove, admin, administrator, impersonate, sudo, write, readwrite, manage and management. An unflagged scope is not known to be safe. `offline_access` is deliberately not flagged, so the UI selects it when a provider advertises it: MAST is a long-running broker that relies on refresh tokens, and without one the Service's Credential expires, often within the hour, until a User enrolls again. Grants and Policy Rules decide what an Agent may do.
 - `POST /api/v1/services/:id/oauth/start` (step-up required)
-  Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[] }`
-  Response `200 OK`: `{ "state": string, "authorize_url": string, "redirect_uri": string, "callback_mode": "server_callback" | "paste_redirect", "expires_at": number }`
+  Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[], "prefer_dcr"?: boolean }`
+  Response `200 OK`: `{ "state": string, "authorize_url": string, "redirect_uri": string, "callback_mode": "server_callback" | "paste_redirect", "registration_method": "static" | "cimd" | "dcr", "expires_at": number }`
+  - `scopes` is requested exactly as given, in dynamic client registration and in the authorization request. Omit it for the static OAuth client's configured scopes or, without any, the provider's default (no `scope` parameter). Older static clients whose entries are all blank get `422`.
+  - `422` if `scopes` is `null` or empty, because the default may be everything, or if any entry is invalid. An entry is trimmed and must then be a single RFC 6749 scope: 1 to 256 visible ASCII characters without spaces, `"` or `\`. At most 256 entries, and 8192 bytes for the distinct scopes with one space between each two. Duplicates are sent once.
+  - The CLI sends one entry per `--scope`. It also splits a space-separated group in one flag, and refuses a blank flag.
+  - The client is, in order: the Service's `oauth_client` (`static`); MAST's Client ID Metadata Document (`cimd`), if the authorization server advertises `client_id_metadata_document_supported` and `authorization_response_iss_parameter_supported` and lists `none` in `token_endpoint_auth_methods_supported`, the mode is `server_callback`, and MAST's public URL is HTTPS and not loopback; else Dynamic Client Registration (`dcr`).
+  - `prefer_dcr: true` skips `cimd`. Use it when the authorization server cannot reach MAST (a Tailnet or LAN address): MAST cannot detect this, and the failure appears only on the authorization server's page.
+  - A `cimd` callback must carry the exact `iss` of the authorization server (RFC 9700 §4.4), because every server knows MAST by the same `client_id`.
+  - Metadata documents must be JSON objects served with `200`. Discovery fails with `502` unless the authorization server's metadata lists `S256` in `code_challenge_methods_supported`.
+- `GET /oauth/client-metadata.json` (public, no session) → MAST's Client ID Metadata Document: `client_id` (this URL), `client_name`, `client_uri`, `redirect_uris` (`/oauth/callback` only), `grant_types`, `response_types`, `token_endpoint_auth_method: "none"`. `404` unless MAST's public URL is HTTPS and not loopback.
 - `POST /api/v1/services/:id/oauth/paste-redirect` (step-up required)
   Body: `{ "state": string, "pasted_redirect_url": string }`
   Response `200 OK`: `{ "service": ServiceDto, "oauth_connected": true, "tools_discovered": number }`
@@ -167,6 +197,7 @@ type VaultDto = {
 - `POST /api/v1/services/:id/tools/sync` → `{ "service": ServiceDto, "tools": DiscoveredToolDto[], "changes": ToolCatalogChanges }`
   - `changes` compares the new catalog with the cached one and is recorded in the `service.tools_synced` Audit Event. A Policy Rule for a changed tool still applies.
   - `409 conflict` if, while the tools were being fetched, the Service's configuration changed (they may be another endpoint's) or another sync finished (they may be older). The cached catalog is left alone; sync again.
+  - `502 upstream_auth_failed` if the Service has no usable Credential or the upstream refuses it.
   - `502` if a tool name repeats on any page, or the catalog exceeds 2000 tools or 16 MiB. The cached catalog is then kept.
 - `GET /api/v1/services/:id/presets` (optional `?preset=...&grant_id=...`) → `ServicePresetsResponse`
   - What each Grant Preset suggests for this Service. Any Vault member may read it. It uses the cached tool catalog only: it works on a locked Vault, never contacts the upstream and saves nothing. Save the rules with `POST /grants` or `PUT /grants/:id/rules`.
@@ -329,6 +360,8 @@ type ServiceDto = {
   /** Present for unlocked OAuth 2.1 Services with stored tokens; true only when refresh token + client material are both stored. */
   has_refresh_token?: boolean;
   credential_expires_at: number | null;
+  allowed_cidrs: string[]; // Admin-set egress exceptions
+  allow_loopback: boolean;
   mcp_endpoint_path: string; // e.g. /mcp/<vault>/<service>
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
@@ -468,6 +501,7 @@ type GrantDto = {
 - `POST /api/v1/notifications/channels` (step-up required)
   Body: `{ "kind": "ntfy" | "matrix" | "slack" | "webhook", "display_name": string, "config": Record<string, unknown>, "enabled"?: boolean }`
   Response `201 Created`: `{ "channel": NotificationChannelDto }`
+  `config` also accepts `allowed_cidrs?: string[]` (alias `allow_cidrs`) and `allow_loopback?: boolean` for every kind. Channels reach public addresses only unless these allow more, and only an Admin may set them (`403`). A private or loopback IP literal they do not allow is refused with `403`; a hostname is checked on each delivery and `/test`, against the addresses it resolves to.
 - `DELETE /api/v1/notifications/channels/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/notifications/channels/:id/test` → `{ "delivered": boolean, "detail": string }`
 
@@ -499,6 +533,8 @@ type NotificationChannelDto = {
   target_preview: string; // redacted URL / topic without auth secrets
   enabled: boolean;
   allow_quick_actions: boolean; // ntfy only (§12); always false for other kinds
+  allowed_cidrs: string[]; // Admin-set egress exceptions
+  allow_loopback: boolean;
   created_at: number;
 };
 ```
@@ -540,6 +576,12 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - `GET /mcp/:vault/:service/sse` & `POST /mcp/:vault/:service/messages` (legacy SSE)
 - `POST | GET | DELETE /mcp/u/:username/:vault/:service` (explicit multi-user disambiguation)
 - **Capabilities:** a tool's capability is its name, a prompt's is `prompt:<name>` and a resource's is `resource:<uri>`. Tools whose own name starts with `prompt:` or `resource:` are left out of `tools/list` and refused by `tools/call`, so a rule for a prompt or resource can never authorize a tool.
+- **Upstream responses:** `2xx` bodies are passed on. For anything else the upstream's body is discarded, because error pages can repeat the injected Credential:
+  - `401`, `403` and `407` (after one refresh and retry for OAuth) → `502 upstream_auth_failed`; `3xx` → `502 internal_error`. Redirects are never followed.
+  - Other `4xx` and `5xx` keep their status with a generic JSON error, including `404` for a lost session and `405` for an unsupported `GET` or `DELETE`. A `Retry-After` in seconds is kept on `429` and `503`.
+  - MAST asks for `Accept-Encoding: identity` and refuses any other `Content-Encoding` with `502`.
+- **Event streams** (`GET`, Streamable HTTP and legacy SSE): tools, resources, resource templates and prompts the Agent may not use are removed from every message, using the Policy Rules in effect when it arrives. Before every message, MAST checks again that the token the stream was opened with is valid, that the Grant and Service are active and unchanged, and that the Vault is unlocked; otherwise the stream ends. Messages on a stream do not postpone the Vault's auto-lock. A batched or unreadable message ends the stream, and a `GET` answered with another content type is a `502`.
+- **Bundles** repeat a call in a new upstream session only after a `404` for a session the upstream issued, never after `400` or without a session, so a call cannot run twice.
 
 ---
 
@@ -589,11 +631,17 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   - `GET /api/v1/auth/oidc/callback?code=...&state=...` → verifies state/PKCE/ID-token or userinfo, links existing User by subject (or by verified email when the provider sets `allow_email_linking: true`), sets `mast_session` cookie, redirects to `/vaults`
 
 - **Inbound OAuth 2.1 AS (Agent Plane for OAuth-only MCP clients):**
-  - `GET /.well-known/oauth-authorization-server` → RFC 8414 metadata (`issuer`, `authorization_endpoint`, `token_endpoint`, `registration_endpoint`, `code_challenge_methods_supported: ["S256"]`)
+  - `GET /.well-known/oauth-authorization-server` → RFC 8414 metadata (`issuer`, `authorization_endpoint`, `token_endpoint`, `registration_endpoint`, `code_challenge_methods_supported: ["S256"]`, `client_id_metadata_document_supported: true`, `authorization_response_iss_parameter_supported: true`)
   - `GET /.well-known/oauth-protected-resource` → RFC 9728 metadata pointing at MAST's AS
   - `POST /oauth2/register` → RFC 7591 DCR returning `{ "client_id", "client_name", "redirect_uris", "token_endpoint_auth_method": "none" }`
   - `GET /oauth2/authorize` & `POST /oauth2/authorize` (human session + CSRF) → consent screen/approval binding the OAuth client to a chosen Agent and issuing a single-use PKCE `S256` authorization code
-  - `POST /oauth2/token` (`grant_type=authorization_code`) → verifies PKCE `code_verifier`, mints a real revocable opaque 256-bit `mast_ag_...` token stored hashed in `agent_tokens`, and returns `{ "access_token", "token_type": "Bearer", "expires_in": 86400 }`
+    - `client_id` is an ID from `/oauth2/register` or the `https://` URL of a Client ID Metadata Document. Such a URL must be in canonical form (lowercase host, no default port, no dot segments, well-formed percent-escapes), needs a path, and may not have user information, a fragment, or encoded dots or separators.
+    - Without a session, `GET` checks only the syntax of the request (`400`), then redirects to `/login`. It never looks up the client or sends an outbound request.
+    - The document is fetched from public addresses only: no redirects, `200` only, at most 5 KiB, 10 seconds, and 20 fetches per User and minute (`429`). It must repeat the exact `client_id`, have a `client_name` of 1-128 characters, list 1-10 valid `redirect_uris`, and have no secret. If present, `token_endpoint_auth_method` and every entry of `token_endpoint_auth_methods_supported` must be `none`, `grant_types` must include `authorization_code`, and `response_types` must include `code`. Anything else is `400 invalid_client`. Valid documents are reused for their `max-age` less `Age`, at most 60 minutes (5 minutes without a `max-age`; never with `no-store`, `no-cache`, `private` or an invalid `max-age`); failures are never cached. A document that may not be reused is not stored: approving it keeps only its `client_id`, until the authorization code is used or expires. Expired documents are deleted once no code refers to them.
+    - `redirect_uri` must match exactly, except that `http://127.0.0.1` and `http://[::1]` match on any port (RFC 8252 §7.3). `localhost` does not.
+    - The consent page shows the host of a metadata document `client_id`. Its `csrf_token` signs the session, `client_id`, `client_name`, `redirect_uri`, `code_challenge` and `consent_expires_at` (one hour), all of which the form carries. `POST` relies on them alone for a metadata document client, never fetches the document again, and returns `403` if they differ or have expired. JSON callers with `X-MAST-CSRF: 1` may omit the token for registered clients only.
+    - The redirect carries `code`, `state` and `iss` (MAST's issuer, RFC 9207).
+  - `POST /oauth2/token` (`grant_type=authorization_code`) → verifies PKCE `code_verifier`, mints a real revocable opaque 256-bit `mast_ag_...` token stored hashed in `agent_tokens` and labelled with the client name the User approved, and returns `{ "access_token", "token_type": "Bearer", "expires_in": 86400 }`. Clients are public: a request with an `Authorization` header (`401`), `client_secret`, `client_assertion` or `client_assertion_type` (`400`) fails with `invalid_client` and does not use up the code.
 
 ---
 
@@ -781,7 +829,7 @@ type VaultMemberDto = {
 - **Static OAuth 2.0 / 2.1 clients & `PATCH /api/v1/services/:id`:**
   - `oauth_client` (on `POST /api/v1/vaults/:id/services` and `PATCH /api/v1/services/:id`) adds optional `issuer?: string` and `token_auth_method?: "post" | "basic"` (default `"post"`; `"basic"` requires `client_secret` and authenticates to the token endpoint with HTTP Basic).
   - For `http_upstream` Services, OAuth 2.1 flows omit the MCP-specific RFC 8707 `resource` parameter, preserve non-reserved query parameters on `authorize_url` (e.g. `?access_type=offline&prompt=consent`), and accept unsolicited RFC 9207 `iss` callback parameters when `oauth_client.issuer` is omitted (strict equality still applies whenever `issuer` is set or discovered via DCR).
-  - `PATCH /api/v1/services/:id` accepts optional `proxy_config` (partial merge for `http_upstream` Services; private CIDRs / loopback still require Admin) and `oauth_client` (for `auth_mode = oauth21`, requiring an unlocked Vault).
+  - `PATCH /api/v1/services/:id` accepts optional `proxy_config` (partial merge for `http_upstream` Services, and the egress settings of `mcp_remote` Services; private CIDRs / loopback still require Admin) and `oauth_client` (for `auth_mode = oauth21`, requiring an unlocked Vault).
   - `mast apply` and `mast service add` support `allowed_hosts` (`--allowed-host`) and static OAuth client fields (`oauth_client_id_env`, `oauth_client_secret_env`, `oauth_scopes`, `oauth_authorize_url`, `oauth_token_url`, `oauth_issuer`, `oauth_token_auth_method`).
 
 ---

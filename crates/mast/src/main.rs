@@ -464,6 +464,8 @@ enum ServiceCommand {
         callback_mode: String,
         #[arg(long)]
         custom_redirect_uri: Option<String>,
+        /// Scope to request instead of the default. Repeat it for more. A space-separated
+        /// group in one flag also works.
         #[arg(long = "scope")]
         scopes: Vec<String>,
         #[command(flatten)]

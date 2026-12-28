@@ -1,6 +1,6 @@
 import { Lock, LockOpen, ShieldCheck, ShieldQuestion, ShieldX, Atom } from "lucide-react";
 import { Badge } from "./ui/badge";
-import type { LockPolicy, PolicyEffect } from "@/lib/types";
+import type { LockPolicy, PolicyEffect, UnmatchedHostPolicy } from "@/lib/types";
 
 export function LockBadge({ unlocked }: { unlocked: boolean }) {
   return unlocked ? (
@@ -16,6 +16,18 @@ export function LockBadge({ unlocked }: { unlocked: boolean }) {
 
 export function LockPolicyBadge({ policy }: { policy: LockPolicy }) {
   return <Badge tone="neutral">{policy === "auto_unlock" ? "Auto-Unlock" : "RAM-Locked"}</Badge>;
+}
+
+export function UnmatchedHostPolicyBadge({ policy }: { policy: UnmatchedHostPolicy }) {
+  return policy === "passthrough" ? (
+    <Badge tone="ask" title="Unmatched explicit proxy hosts pass through">
+      Passthrough
+    </Badge>
+  ) : (
+    <Badge tone="neutral" title="Unmatched explicit proxy hosts are denied (fail-closed)">
+      Unmatched: Deny
+    </Badge>
+  );
 }
 
 const effectIcon = { allow: ShieldCheck, ask: ShieldQuestion, deny: ShieldX } as const;

@@ -14,7 +14,7 @@ use super::access::{CallAccess, require_service};
 use super::audit::AuditOutcome;
 use super::rpc::Rpc;
 use super::transport::{
-    Handshake, PROTOCOL_HEADER, PostResult, RPC_TIMEOUT, Transport, internal_request,
+    Caller, Handshake, PROTOCOL_HEADER, PostResult, RPC_TIMEOUT, Transport, internal_request,
 };
 use super::{McpGateway, McpHttpRequest, McpHttpResponse};
 use crate::oauth::{service_endpoint, upstream};
@@ -27,8 +27,8 @@ pub(super) const METHOD_NOT_FOUND: i64 = -32601;
 const MAX_CATALOG_TOOLS: usize = 2000;
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 
-/// Catalog methods forwarded unfiltered. Upstreams that do not implement them
-/// answer with a clean empty catalog instead of an error.
+/// Catalog methods besides `tools/list`. Upstreams that do not implement them answer with a
+/// clean empty catalog instead of an error.
 #[derive(Clone, Copy)]
 pub(super) enum CatalogKind {
     Resources,
@@ -37,6 +37,8 @@ pub(super) enum CatalogKind {
 }
 
 impl CatalogKind {
+    const ALL: [Self; 3] = [Self::Resources, Self::ResourceTemplates, Self::Prompts];
+
     pub(super) fn from_method(method: &str) -> Option<Self> {
         match method {
             "resources/list" => Some(Self::Resources),
@@ -52,6 +54,16 @@ impl CatalogKind {
             Self::ResourceTemplates => "resourceTemplates",
             Self::Prompts => "prompts",
         }
+    }
+
+    /// The Policy Rule capability of one catalog entry.
+    fn capability(self, item: &Value) -> Option<String> {
+        let (field, namespace) = match self {
+            Self::Resources => ("uri", "resource"),
+            Self::ResourceTemplates => ("uriTemplate", "resource"),
+            Self::Prompts => ("name", "prompt"),
+        };
+        Some(format!("{namespace}:{}", item.get(field)?.as_str()?))
     }
 
     pub(super) fn outcome(
@@ -168,7 +180,10 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .oauth
             .get_valid_upstream_auth_header(service, now)
             .await?;
-        match self.handshake(service, &transport, &auth, now).await? {
+        match self
+            .handshake(Caller::Sync(service), &transport, &auth, now)
+            .await?
+        {
             Handshake::Ready {
                 upstream_id,
                 protocol,
@@ -186,7 +201,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let mut catalog = Catalog::default();
         loop {
             req.body = catalog.request().to_string().into();
-            let response = self.send(&req, service, &transport, &auth).await?;
+            let response = self
+                .send(&req, Caller::Sync(service), &transport, &auth)
+                .await?;
             if !response.status().is_success() {
                 return Err(upstream("Upstream tools/list failed"));
             }
@@ -194,7 +211,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             if catalog.append(value)? {
                 if transport.upstream_id.is_some() {
                     req.method = Method::DELETE;
-                    let _ = self.send(&req, service, &transport, &auth).await;
+                    let _ = self
+                        .send(&req, Caller::Sync(service), &transport, &auth)
+                        .await;
                 }
                 return Ok(catalog.tools);
             }
@@ -257,43 +276,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             value = json!({"jsonrpc": "2.0", "id": id, "result": {kind.result_key(): []}});
         } else if value.get("result").is_none() == value.get("error").is_none() {
             return Err(upstream("Invalid upstream catalog response"));
-        } else if let Some(items) = value
-            .get_mut("result")
-            .and_then(|r| r.get_mut(kind.result_key()))
-            .and_then(Value::as_array_mut)
-        {
+        } else {
             let rules = self.store.list_policy_rules(&access.grant.id).await?;
-            let empty_args = json!({});
-            items.retain(|item| {
-                let capability = match kind {
-                    CatalogKind::Resources => item
-                        .get("uri")
-                        .and_then(Value::as_str)
-                        .map(|u| format!("resource:{u}")),
-                    CatalogKind::ResourceTemplates => item
-                        .get("uriTemplate")
-                        .and_then(Value::as_str)
-                        .map(|u| format!("resource:{u}")),
-                    CatalogKind::Prompts => item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(|n| format!("prompt:{n}")),
-                };
-                let Some(capability) = capability else {
-                    return false;
-                };
-                !matches!(
-                    evaluate_policy(PolicyInput {
-                        grant: Some(&access.grant),
-                        rules: &rules,
-                        active_lease: None,
-                        capability: &capability,
-                        args: &empty_args,
-                        now_ms: req.now_ms,
-                    }),
-                    PolicyDecision::Deny { .. }
-                )
-            });
+            filter_catalogs(&mut value, Some(&access.grant), &rules, req.now_ms)?;
         }
         self.audit(
             access,
@@ -351,7 +336,59 @@ fn tool_annotations(raw: &Value) -> Option<ToolAnnotations> {
     (annotations != ToolAnnotations::default()).then_some(annotations)
 }
 
-pub(super) fn filter_catalog(
+/// Whether a JSON-RPC message is a response that lists tools, resources or prompts.
+pub(super) fn has_catalog(value: &Value) -> bool {
+    value.get("result").is_some_and(|result| {
+        result.get("tools").is_some()
+            || CatalogKind::ALL
+                .iter()
+                .any(|kind| result.get(kind.result_key()).is_some())
+    })
+}
+
+/// Removes what the Grant denies from every catalog in a JSON-RPC response, whichever one
+/// was asked for. Refuses a catalog it cannot read. Without a Grant, nothing remains.
+pub(super) fn filter_catalogs(
+    value: &mut Value,
+    grant: Option<&Grant>,
+    rules: &[PolicyRule],
+    now: i64,
+) -> MastResult<()> {
+    if !has_catalog(value) {
+        return Ok(());
+    }
+    if value["result"].get("tools").is_some() {
+        filter_tools(value, grant, rules, now)?;
+    }
+    let args = json!({});
+    for kind in CatalogKind::ALL {
+        let items = match value["result"].get_mut(kind.result_key()) {
+            // Some servers write an empty list as `null`.
+            None | Some(Value::Null) => continue,
+            Some(items) => items
+                .as_array_mut()
+                .ok_or_else(|| upstream("Invalid upstream catalog response"))?,
+        };
+        items.retain(|item| {
+            kind.capability(item).is_some_and(|capability| {
+                !matches!(
+                    evaluate_policy(PolicyInput {
+                        grant,
+                        rules,
+                        active_lease: None,
+                        capability: &capability,
+                        args: &args,
+                        now_ms: now,
+                    }),
+                    PolicyDecision::Deny { .. }
+                )
+            })
+        });
+    }
+    Ok(())
+}
+
+fn filter_tools(
     value: &mut Value,
     grant: Option<&Grant>,
     rules: &[PolicyRule],

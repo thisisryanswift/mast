@@ -166,7 +166,10 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         let mut refusal = "Grant is no longer active";
                         let fresh_grant = match self.authorize_at(req, recheck_now).await {
                             Ok(fresh)
-                                if fresh.service.upstream_url != access.service.upstream_url =>
+                                if fresh.service.upstream_url != access.service.upstream_url
+                                    // Holds the egress policy this call would be sent under.
+                                    || fresh.service.config_json
+                                        != access.service.config_json =>
                             {
                                 refusal = "Service endpoint changed";
                                 None

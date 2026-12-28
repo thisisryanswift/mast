@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 build = "build.rs"
 
+[features]
+# Metadata document fetchers with another egress policy. Enable it in [dev-dependencies] only.
+test-support = ["mast-egress/test-support"]
+
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
@@ -18,6 +22,7 @@ mast-access.workspace = true
 mast-broker.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
+mast-egress.workspace = true
 mast-jit.workspace = true
 mast-mcp.workspace = true
 mast-policy.workspace = true
@@ -40,6 +45,10 @@ zeroize.workspace = true
 
 [dev-dependencies]
 aws-lc-rs = "1"
+mast-server = { path = ".", features = ["test-support"] }
+rcgen.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true

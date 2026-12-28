@@ -1,9 +1,6 @@
-use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
-
-use ipnet::IpNet;
 use mast_core::{MastError, MastResult};
-use url::{Host, Url};
+
+pub use mast_egress::{EgressPolicy, is_blocked_ip, validate_outbound_url};
 
 /// Canonicalize an origin-form path. Reject encodings that can change path
 /// boundaries after a second decode, including encoded percent signs.
@@ -53,81 +50,4 @@ pub fn canonicalize_request_path(raw_path: &str) -> MastResult<String> {
         output.push('/');
     }
     Ok(output)
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct EgressPolicy {
-    pub allow_cidrs: Vec<IpNet>,
-    pub allow_loopback: bool,
-}
-
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [first, second, _, _] = ip.octets();
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || first == 0
-                || first >= 224
-                || (first == 100 && (64..128).contains(&second))
-                || (first == 198 && matches!(second, 18 | 19))
-        }
-        IpAddr::V6(ip) => {
-            let first = ip.segments()[0];
-            // Allow global unicast space, excluding tunnel ranges that can
-            // embed IPv4 destinations. Local/special-use ranges require opt-in.
-            first & 0xe000 != 0x2000
-                || first == 0x2002
-                || (first == 0x2001 && ip.segments()[1] == 0)
-        }
-    }
-}
-
-impl EgressPolicy {
-    pub fn is_blocked_ip(&self, ip: IpAddr) -> bool {
-        is_blocked_ip(ip)
-            && !(self.allow_loopback && ip.is_loopback())
-            && !self.allow_cidrs.iter().any(|network| network.contains(&ip))
-    }
-}
-
-pub async fn validate_outbound_url(
-    url: &Url,
-    policy: &EgressPolicy,
-) -> MastResult<Vec<SocketAddr>> {
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(MastError::Validation("invalid HTTP upstream URL".into()));
-    }
-    let port = url
-        .port_or_known_default()
-        .filter(|port| *port != 0)
-        .ok_or_else(|| MastError::Validation("invalid upstream port".into()))?;
-    let addresses = match url.host() {
-        Some(Host::Ipv4(ip)) => vec![SocketAddr::new(ip.into(), port)],
-        Some(Host::Ipv6(ip)) => vec![SocketAddr::new(ip.into(), port)],
-        Some(Host::Domain(host)) => tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        .map_err(|_| MastError::Upstream("upstream DNS lookup timed out".into()))?
-        .map_err(|_| MastError::Upstream("upstream DNS lookup failed".into()))?
-        .collect(),
-        None => return Err(MastError::Validation("missing upstream host".into())),
-    };
-    if addresses.is_empty()
-        || addresses
-            .iter()
-            .any(|address| policy.is_blocked_ip(address.ip()))
-    {
-        return Err(MastError::Forbidden(
-            "upstream address prohibited by egress policy".into(),
-        ));
-    }
-    Ok(addresses)
 }

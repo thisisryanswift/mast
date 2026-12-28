@@ -351,22 +351,78 @@ impl BundleRepo for SqliteStore {
     }
 }
 
+fn insert_code(
+    c: &InboundOAuthCode,
+) -> sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'_>> {
+    sqlx::query(
+        "INSERT INTO inbound_oauth_codes (code_hash, client_id, client_name, agent_id, \
+         user_id, redirect_uri, code_challenge, expires_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&c.code_hash)
+    .bind(&c.client_id)
+    .bind(&c.client_name)
+    .bind(c.agent_id.as_str())
+    .bind(c.user_id.as_str())
+    .bind(&c.redirect_uri)
+    .bind(&c.code_challenge)
+    .bind(c.expires_at)
+    .bind(c.created_at)
+}
+
 #[async_trait]
 impl InboundOAuthRepo for SqliteStore {
     async fn create_inbound_oauth_client(&self, c: &InboundOAuthClient) -> MastResult<()> {
         exec_done(
             sqlx::query(
                 "INSERT INTO inbound_oauth_clients (id, client_id, client_name, \
-                 redirect_uris_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                 redirect_uris_json, client_kind, cached_until, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(c.id.as_str())
             .bind(&c.client_id)
             .bind(&c.client_name)
             .bind(&c.redirect_uris_json)
+            .bind(c.client_kind.as_str())
+            .bind(c.cached_until)
             .bind(c.created_at)
             .execute(self.pool())
             .await,
         )
+    }
+
+    async fn upsert_inbound_oauth_client(&self, c: &InboundOAuthClient) -> MastResult<()> {
+        if c.client_kind != InboundOAuthClientKind::Cimd {
+            return Err(MastError::Validation(
+                "only metadata document clients can be refreshed".into(),
+            ));
+        }
+        // Not `INSERT OR REPLACE`: that deletes the row, and its codes with it.
+        let written = affected(
+            sqlx::query(
+                "INSERT INTO inbound_oauth_clients (id, client_id, client_name, \
+                 redirect_uris_json, client_kind, cached_until, created_at) \
+                 VALUES (?, ?, ?, ?, 'cimd', ?, ?) \
+                 ON CONFLICT(client_id) DO UPDATE SET client_name = excluded.client_name, \
+                 redirect_uris_json = excluded.redirect_uris_json, \
+                 cached_until = excluded.cached_until \
+                 WHERE inbound_oauth_clients.client_kind = 'cimd'",
+            )
+            .bind(c.id.as_str())
+            .bind(&c.client_id)
+            .bind(&c.client_name)
+            .bind(&c.redirect_uris_json)
+            .bind(c.cached_until)
+            .bind(c.created_at)
+            .execute(self.pool())
+            .await,
+        )?;
+        if written == 0 {
+            return Err(MastError::Conflict(
+                "client_id belongs to a registered client".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn get_inbound_oauth_client(
@@ -382,24 +438,38 @@ impl InboundOAuthRepo for SqliteStore {
         )
     }
 
-    async fn create_inbound_oauth_code(&self, c: &InboundOAuthCode) -> MastResult<()> {
-        exec_done(
+    async fn purge_expired_inbound_oauth_clients(&self, expired_before: i64) -> MastResult<u64> {
+        affected(
             sqlx::query(
-                "INSERT INTO inbound_oauth_codes (code_hash, client_id, agent_id, user_id, \
-                 redirect_uri, code_challenge, expires_at, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "DELETE FROM inbound_oauth_clients \
+                 WHERE client_kind = 'cimd' AND cached_until <= ? \
+                 AND client_id NOT IN (SELECT client_id FROM inbound_oauth_codes)",
             )
-            .bind(&c.code_hash)
-            .bind(&c.client_id)
-            .bind(c.agent_id.as_str())
-            .bind(c.user_id.as_str())
-            .bind(&c.redirect_uri)
-            .bind(&c.code_challenge)
-            .bind(c.expires_at)
-            .bind(c.created_at)
+            .bind(expired_before)
             .execute(self.pool())
             .await,
         )
+    }
+
+    async fn create_inbound_oauth_code(&self, c: &InboundOAuthCode) -> MastResult<()> {
+        exec_done(insert_code(c).execute(self.pool()).await)
+    }
+
+    async fn create_inbound_oauth_document_code(&self, c: &InboundOAuthCode) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        sqlx::query(
+            "INSERT INTO inbound_oauth_clients (id, client_id, client_name, \
+             redirect_uris_json, client_kind, cached_until, created_at) \
+             VALUES (?, ?, '', '[]', 'cimd', 0, ?) ON CONFLICT(client_id) DO NOTHING",
+        )
+        .bind(InboundOAuthClientId::new().as_str())
+        .bind(&c.client_id)
+        .bind(c.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        insert_code(c).execute(&mut *tx).await.map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn consume_inbound_oauth_code(
@@ -414,6 +484,17 @@ impl InboundOAuthRepo for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         let code = row.as_ref().map(rows::inbound_oauth_code).transpose()?;
+        if let Some(code) = &code {
+            sqlx::query(
+                "DELETE FROM inbound_oauth_clients \
+                 WHERE client_id = ? AND client_kind = 'cimd' AND cached_until = 0 \
+                 AND client_id NOT IN (SELECT client_id FROM inbound_oauth_codes)",
+            )
+            .bind(&code.client_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(code.filter(|c| c.expires_at > now_ms))
     }
