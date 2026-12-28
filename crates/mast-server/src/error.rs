@@ -38,6 +38,13 @@ impl ApiError {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
     }
 
+    /// `401 unauthorized` signalling that the active login MFA challenge is terminal
+    /// (expired, burned, unavailable, or invalidated by credential change) so clients can
+    /// return to the sign-in form deterministically without parsing prose.
+    pub fn mfa_challenge_expired(message: impl Into<String>) -> Self {
+        Self::unauthorized(message).with_details(json!({ "challenge_expired": true }))
+    }
+
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }

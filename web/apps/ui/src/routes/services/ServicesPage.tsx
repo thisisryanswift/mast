@@ -237,10 +237,17 @@ function CredentialStatus({ s }: { s: ServiceDto }) {
   if (s.auth_mode === "none") return <Badge>No credential needed</Badge>;
   if (!s.has_credential) return <Badge tone="deny">No credential</Badge>;
   if (s.credential_expires_at && s.credential_expires_at < Date.now()) {
-    if (s.auth_mode === "oauth21" && s.has_refresh_token) {
+    if (s.auth_mode === "oauth21" && s.has_refresh_token === true) {
       return (
         <Badge tone="allow" title="Access token expired; MAST refreshes it automatically on the next request">
-          <KeyRound className="h-3 w-3" /> Auto-refresh ready
+          <KeyRound className="h-3 w-3" /> Refresh token stored
+        </Badge>
+      );
+    }
+    if (s.auth_mode === "oauth21" && s.has_refresh_token === undefined) {
+      return (
+        <Badge title="Unlock the Vault to verify whether a refresh token is stored">
+          Expired · unlock to check
         </Badge>
       );
     }

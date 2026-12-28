@@ -353,6 +353,69 @@ impl UserRepo for SqliteStore {
         .map(|n| n > 0)
     }
 
+    async fn complete_passkey_login_session(
+        &self,
+        passkey_id: &PasskeyId,
+        expected_passkey_json: &str,
+        new_passkey_json: &str,
+        expected_password_hash: Option<&str>,
+        s: &UserSession,
+        now_ms: i64,
+    ) -> MastResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let user_ok: Option<i64> = match expected_password_hash {
+            Some(expected_hash) => sqlx::query_scalar(
+                "SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL AND password_hash = ?",
+            )
+            .bind(s.user_id.as_str())
+            .bind(expected_hash)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?,
+            None => sqlx::query_scalar("SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL")
+                .bind(s.user_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?,
+        };
+        if user_ok.is_none() {
+            return Ok(false);
+        }
+        let updated = affected(
+            sqlx::query(
+                "UPDATE user_passkeys SET passkey_json = ?, last_used_at = ? \
+                 WHERE id = ? AND user_id = ? AND passkey_json = ?",
+            )
+            .bind(new_passkey_json)
+            .bind(now_ms)
+            .bind(passkey_id.as_str())
+            .bind(s.user_id.as_str())
+            .bind(expected_passkey_json)
+            .execute(&mut *tx)
+            .await,
+        )?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        exec_done(
+            sqlx::query(
+                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
+                 expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(s.id.as_str())
+            .bind(s.user_id.as_str())
+            .bind(&s.token_hash)
+            .bind(s.step_up_at)
+            .bind(&s.step_up_method)
+            .bind(s.expires_at)
+            .bind(s.created_at)
+            .execute(&mut *tx)
+            .await,
+        )?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
+    }
+
     async fn get_session_by_hash(
         &self,
         token_hash: &[u8],

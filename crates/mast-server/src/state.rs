@@ -36,6 +36,10 @@ pub const DEFAULT_SESSION_TTL_HOURS: i64 = 168;
 /// Idle-read timeout for proxied upstream HTTP requests (`--proxy-timeout-secs`).
 pub const DEFAULT_PROXY_TIMEOUT_SECS: u64 = 120;
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
+/// Global cap on outstanding in-memory WebAuthn or MFA login challenges.
+const MAX_PENDING_CHALLENGES: usize = 1024;
+/// Per-User cap on outstanding in-memory WebAuthn or MFA login challenges.
+const MAX_CHALLENGES_PER_USER: usize = 16;
 /// Pending OIDC login (`state` → nonce + PKCE verifier) lifetime.
 pub const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
 const MAX_CONCURRENT_KDFS: usize = 4;
@@ -161,6 +165,17 @@ pub enum ChallengeKind {
         user_id: UserId,
         state: PasskeyAuthentication,
     },
+}
+
+impl ChallengeKind {
+    fn user_id(&self) -> &UserId {
+        match self {
+            Self::Registration { user_id, .. }
+            | Self::Login { user_id, .. }
+            | Self::StepUp { user_id, .. }
+            | Self::MfaPasskey { user_id, .. } => user_id,
+        }
+    }
 }
 
 /// WebAuthn needs a registrable domain as RP ID. Browsers (and webauthn-rs) reject IP
@@ -629,12 +644,31 @@ impl AppState {
         })
     }
 
-    pub fn insert_challenge(&self, kind: ChallengeKind) -> String {
+    pub fn insert_challenge(&self, kind: ChallengeKind) -> MastResult<String> {
+        let user_id = kind.user_id().clone();
         let (id, _) = mast_crypto::generate_session_token();
         let id = id.expose_secret().to_owned();
         let mut challenges = self.challenges_write();
         let now = Instant::now();
-        challenges.retain(|_, challenge| challenge.expires_at > now);
+        if challenges.len() >= MAX_PENDING_CHALLENGES / 2 {
+            challenges.retain(|_, challenge| challenge.expires_at > now);
+        }
+        let user_count = challenges
+            .values()
+            .filter(|c| c.expires_at > now && c.kind.user_id() == &user_id)
+            .count();
+        if user_count >= MAX_CHALLENGES_PER_USER || challenges.len() >= MAX_PENDING_CHALLENGES {
+            challenges.retain(|_, challenge| challenge.expires_at > now);
+            let user_count = challenges
+                .values()
+                .filter(|c| c.kind.user_id() == &user_id)
+                .count();
+            if user_count >= MAX_CHALLENGES_PER_USER || challenges.len() >= MAX_PENDING_CHALLENGES {
+                return Err(MastError::RateLimited(
+                    "Too many pending Passkey challenges; try again shortly".into(),
+                ));
+            }
+        }
         challenges.insert(
             id.clone(),
             PendingWebAuthnChallenge {
@@ -642,7 +676,7 @@ impl AppState {
                 expires_at: now + CHALLENGE_TTL,
             },
         );
-        id
+        Ok(id)
     }
 
     /// Single-use: removes the challenge regardless of whether it is still valid.
@@ -663,12 +697,31 @@ impl AppState {
         })
     }
 
-    pub fn insert_mfa_challenge(&self, user_id: UserId, expected_password_hash: String) -> String {
+    pub fn insert_mfa_challenge(
+        &self,
+        user_id: UserId,
+        expected_password_hash: String,
+    ) -> MastResult<String> {
         let (id, _) = mast_crypto::generate_session_token();
         let id = id.expose_secret().to_owned();
         let now = Instant::now();
         let mut challenges = self.mfa_challenges_write();
-        challenges.retain(|_, c| c.expires_at > now);
+        if challenges.len() >= MAX_PENDING_CHALLENGES / 2 {
+            challenges.retain(|_, c| c.expires_at > now);
+        }
+        let user_count = challenges
+            .values()
+            .filter(|c| c.expires_at > now && c.user_id == user_id)
+            .count();
+        if user_count >= MAX_CHALLENGES_PER_USER || challenges.len() >= MAX_PENDING_CHALLENGES {
+            challenges.retain(|_, c| c.expires_at > now);
+            let user_count = challenges.values().filter(|c| c.user_id == user_id).count();
+            if user_count >= MAX_CHALLENGES_PER_USER || challenges.len() >= MAX_PENDING_CHALLENGES {
+                return Err(MastError::RateLimited(
+                    "Too many pending login verification challenges; try again shortly".into(),
+                ));
+            }
+        }
         challenges.insert(
             id.clone(),
             PendingMfaChallenge {
@@ -679,7 +732,7 @@ impl AppState {
                 expires_at: now + CHALLENGE_TTL,
             },
         );
-        id
+        Ok(id)
     }
 
     /// Inspects an active MFA challenge without claiming or burning it (used by

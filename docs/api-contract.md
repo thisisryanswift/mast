@@ -183,6 +183,18 @@ type ServiceDto = {
   auth_mode: "oauth21" | "static_bearer" | "static_header" | "http_basic" | "ssh_ca" | "none";
   audit_redaction_mode: "keys_only" | "truncated_scrubbed";
   has_credential: boolean;
+  has_oauth_client?: boolean;
+  oauth_client?: {
+    client_id: string;
+    has_client_secret: boolean;
+    scopes: string[];
+    authorize_url: string;
+    token_url: string;
+    issuer: string | null;
+    token_auth_method: "post" | "basic";
+  };
+  /** Present for unlocked OAuth 2.1 Services with stored tokens; true only when refresh token + client material are both stored. */
+  has_refresh_token?: boolean;
   credential_expires_at: number | null;
   mcp_endpoint_path: string; // e.g. /mcp/<vault>/<service>
   discovered_tools: DiscoveredToolDto[];
@@ -630,11 +642,12 @@ type VaultMemberDto = {
 - `POST /api/v1/auth/mfa/passkey/start` (CSRF required)
   Body: `{ "challenge_id": string }` (`mfa_challenge_id` from `/auth/login`)
   Response `200 OK`: `{ "webauthn_challenge_id": string, "publicKey": PublicKeyCredentialRequestOptions }`
-  - Peeks the active MFA challenge without consuming attempts so cancelling a browser prompt allows retry.
+  - Peeks the active MFA challenge without consuming attempts so cancelling a browser prompt allows retry. Uses a separate start rate-limiter bucket (`429 rate_limited` if exceeded or pending challenge cap reached); returns `401 unauthorized` (`details.challenge_expired: true`) when the MFA challenge is invalid/expired/burned, credentials changed, or no usable Passkeys exist.
 - `POST /api/v1/auth/mfa/passkey/finish` (CSRF required)
   Body: `{ "challenge_id": string, "webauthn_challenge_id": string, "credential": PublicKeyCredential }`
   Response `200 OK` + `Set-Cookie: mast_session=...`: `{ "user": UserDto, "step_up_valid_until": number }`
-  - Atomically verifies the WebAuthn assertion bound to `challenge_id` + User, consumes both challenges single-use, records passkey usage, creates a `step_up_method = "passkey"` session, and emits `mfa.verified` (`factor: "passkey"`) + `auth.login` (`method: "password+passkey"`).
+  - Consumes `webauthn_challenge_id` single-use first, verifies the WebAuthn assertion bound to `challenge_id` + User, consumes `challenge_id` single-use, and then atomically commits the Passkey usage update (optimistically checked against the row's prior state) together with inserting the `step_up_method = "passkey"` session in a single `BEGIN IMMEDIATE` transaction. Emits `mfa.verified` (`factor: "passkey"`) + `auth.login` (`method: "password+passkey"`).
+  - Errors: `401 unauthorized` (invalid/mismatched/expired WebAuthn challenge, invalid signature, deleted Passkey, or terminal MFA challenge with `details.challenge_expired: true` after 5 failed attempts / expiry / credential change), `409 conflict` (concurrent verification in progress for the same MFA challenge), `429 rate_limited`.
 - `POST /api/v1/auth/mfa/totp/setup` (session + CSRF + step-up required; strong local step-up if `require_strong_auth`)
   Response `200 OK` (`Cache-Control: no-store`): `{ "secret_base32": string, "otpauth_uri": string, "issuer": "MAST", "account": string, "digits": 6, "period": 30 }`
   - Generates a 160-bit TOTP secret encrypted at rest under the host key (`XChaCha20-Poly1305` + User-bound AAD + `suite_id`), bound to the initiating session with a 15-minute TTL. Returns `409 conflict` if TOTP is already enabled.

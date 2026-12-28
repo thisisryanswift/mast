@@ -84,15 +84,21 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   let stepUpHandler: StepUpHandler | undefined = opts.onStepUpRequired;
   let unauthorizedHandler: UnauthorizedHandler | undefined = opts.onUnauthorized;
 
-  /** Login/step-up/registration errors are expected 401s; authenticated account mutations 401 means expired session. */
+  /** Unauthenticated login/setup/register/MFA/step-up attempts treat 401 as a form error; every other 401 means an expired session. */
   const fail = (path: string, err: ApiError): never => {
-    const isAccountMutation =
-      path === "/auth/change-password" ||
-      path === "/auth/mfa/policy" ||
-      path.startsWith("/auth/mfa/totp/") ||
-      path.startsWith("/auth/mfa/recovery-codes/");
-    const isAuthAttempt = path.startsWith("/auth/") && !isAccountMutation;
-    if (err.status === 401 && !isAuthAttempt && unauthorizedHandler) unauthorizedHandler(err);
+    const isUnauthAuthAttempt =
+      path === "/auth/status" ||
+      path === "/auth/setup" ||
+      path === "/auth/login" ||
+      path === "/auth/register" ||
+      path === "/auth/logout" ||
+      path === "/auth/mfa/verify" ||
+      path === "/auth/mfa/passkey/start" ||
+      path === "/auth/mfa/passkey/finish" ||
+      path.startsWith("/auth/passkeys/login/") ||
+      path.startsWith("/auth/step-up/") ||
+      path.startsWith("/auth/oidc/");
+    if (err.status === 401 && !isUnauthAuthAttempt && unauthorizedHandler) unauthorizedHandler(err);
     throw err;
   };
 

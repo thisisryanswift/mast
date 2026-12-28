@@ -685,7 +685,7 @@ async fn prepare_oauth_client(
     state: &AppState,
     service: &Service,
     client: OAuthClientBody,
-    existing_secret: Option<String>,
+    existing_client: Option<&OAuth21ClientSecretPayload>,
 ) -> ApiResult<OAuth21ClientSecretPayload> {
     if service.auth_mode != AuthMode::Oauth21 {
         return Err(ApiError::validation(
@@ -697,16 +697,6 @@ async fn prepare_oauth_client(
         return Err(ApiError::validation("oauth_client.client_id is required"));
     }
     let basic_auth = parse_oauth_token_auth_method(client.token_auth_method.as_deref())?;
-    let client_secret = match client.client_secret.filter(|s| !s.is_empty()) {
-        Some(secret) => Some(secret),
-        None if client.preserve_client_secret => existing_secret,
-        None => None,
-    };
-    if basic_auth && client_secret.is_none() {
-        return Err(ApiError::validation(
-            "oauth_client.token_auth_method 'basic' requires client_secret",
-        ));
-    }
     let explicit_authorize = match client.authorize_url.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => {
             Some(validate_oauth_url("oauth_client.authorize_url", raw)?)
@@ -736,6 +726,28 @@ async fn prepare_oauth_client(
                 )
             }
         };
+    let client_secret = match client.client_secret.filter(|s| !s.is_empty()) {
+        Some(secret) => Some(secret),
+        None if client.preserve_client_secret => {
+            let Some(prev) = existing_client else {
+                return Err(ApiError::validation(
+                    "Cannot preserve client_secret without an existing static OAuth client on the same upstream",
+                ));
+            };
+            if prev.client_id != client_id || prev.token_endpoint != token_endpoint {
+                return Err(ApiError::validation(
+                    "Cannot preserve existing client_secret when client_id or token_url changes; provide a new client_secret or omit preserve_client_secret",
+                ));
+            }
+            prev.client_secret.clone()
+        }
+        None => None,
+    };
+    if basic_auth && client_secret.is_none() {
+        return Err(ApiError::validation(
+            "oauth_client.token_auth_method 'basic' requires client_secret",
+        ));
+    }
     Ok(OAuth21ClientSecretPayload {
         client_id,
         client_secret,
@@ -1002,18 +1014,19 @@ pub async fn patch(
     let replacement_credential = match body.oauth_client {
         Some(client) => {
             state.keyring.get(&vault.id)?;
-            let existing_secret = if client.preserve_client_secret
+            let existing_client = if !url_changed
+                && client.preserve_client_secret
                 && client.client_secret.as_deref().is_none_or(str::is_empty)
             {
                 state
                     .oauth
                     .read_oauth_client_locked(&guard, &service)
                     .await?
-                    .and_then(|c| c.client_secret.clone())
             } else {
                 None
             };
-            let payload = prepare_oauth_client(&state, &service, client, existing_secret).await?;
+            let payload =
+                prepare_oauth_client(&state, &service, client, existing_client.as_ref()).await?;
             Some(state.oauth.seal_credential_locked(
                 &guard,
                 &service,

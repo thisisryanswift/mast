@@ -77,6 +77,19 @@ pub trait UserRepo: Send + Sync {
         session: &UserSession,
         expected_password_hash: &str,
     ) -> MastResult<bool>;
+    /// Atomically updates Passkey usage (optimistically locked on `expected_passkey_json` so
+    /// concurrent deletions or newer sign-counter writes are never overwritten) and inserts
+    /// `session` in a single `BEGIN IMMEDIATE` transaction, verifying the User is enabled and
+    /// (for two-step MFA login) still holds `expected_password_hash`.
+    async fn complete_passkey_login_session(
+        &self,
+        passkey_id: &PasskeyId,
+        expected_passkey_json: &str,
+        new_passkey_json: &str,
+        expected_password_hash: Option<&str>,
+        session: &UserSession,
+        now_ms: i64,
+    ) -> MastResult<bool>;
     /// Returns the session for `token_hash` only if it has not expired at `now_ms`.
     async fn get_session_by_hash(
         &self,

@@ -71,7 +71,7 @@ export function AccountPage() {
               </p>
             </div>
           </div>
-          <TwoFactorSection me={me} onDirtyChange={setTwoFactorDirty} />
+          <TwoFactorSection me={me} onDirtyChange={setTwoFactorDirty} recoveryOverlay />
         </section>
 
         <section

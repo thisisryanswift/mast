@@ -123,6 +123,35 @@ impl VaultKeyRing {
         Err(MastError::VaultLocked(vault_id.to_string()))
     }
 
+    /// Reads the unlocked Vault Key without extending its idle auto-lock timer
+    /// (for non-secret management metadata reads such as `ServiceDto`).
+    pub fn peek(&self, vault_id: &VaultId) -> MastResult<VersionedVaultKey> {
+        let mut keys = self.write();
+        let now = self.now_ms();
+        if let Some(entry) = keys.get(vault_id)
+            && !entry.expired(now)
+        {
+            return Ok(entry.key.clone());
+        }
+        keys.remove(vault_id);
+        Err(MastError::VaultLocked(vault_id.to_string()))
+    }
+
+    /// Version-checked [`Self::peek`] that does not reset the Vault idle timer.
+    pub fn peek_version(
+        &self,
+        vault_id: &VaultId,
+        kek_version: i64,
+    ) -> MastResult<VersionedVaultKey> {
+        let key = self.peek(vault_id)?;
+        if key.kek_version != kek_version {
+            return Err(MastError::Conflict(
+                "vault key was rotated concurrently; retry".into(),
+            ));
+        }
+        Ok(key)
+    }
+
     pub fn is_unlocked(&self, vault_id: &VaultId) -> bool {
         let mut keys = self.write();
         match keys.get(vault_id) {

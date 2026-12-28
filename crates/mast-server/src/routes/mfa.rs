@@ -228,8 +228,9 @@ pub async fn verify_login(
             ));
         }
         Err(MfaChallengeBeginError::NotFound) => {
-            state.auth_limiter.check_and_record("mfa_unknown", now)?;
-            return Err(ApiError::unauthorized(
+            // Return 401 with challenge_expired without allocating per-ID state or letting
+            // a global unknown-challenge bucket turn legitimate expired challenges into 429.
+            return Err(ApiError::mfa_challenge_expired(
                 "MFA challenge expired or invalid; please sign in again",
             ));
         }
@@ -250,11 +251,13 @@ pub async fn verify_login(
         .filter(|u| u.disabled_at.is_none())
     else {
         let _ = lease.consume();
-        return Err(ApiError::unauthorized("Invalid username or password"));
+        return Err(ApiError::mfa_challenge_expired(
+            "Invalid username or password",
+        ));
     };
     if user.password_hash.as_deref() != Some(expected_password_hash.as_str()) {
         let _ = lease.consume();
-        return Err(ApiError::unauthorized(
+        return Err(ApiError::mfa_challenge_expired(
             "Credentials changed; please sign in again",
         ));
     }
@@ -299,7 +302,7 @@ pub async fn verify_login(
             )
             .await?;
             if remaining == 0 {
-                return Err(ApiError::unauthorized(
+                return Err(ApiError::mfa_challenge_expired(
                     "Too many failed verification attempts; please sign in again",
                 ));
             }
@@ -309,12 +312,12 @@ pub async fn verify_login(
 
     // Single-use claim: reject expired challenges before issuing a session.
     let Some((claimed_user, claimed_hash)) = lease.consume() else {
-        return Err(ApiError::unauthorized(
+        return Err(ApiError::mfa_challenge_expired(
             "MFA challenge expired or already used; please sign in again",
         ));
     };
     if claimed_user != user.id || claimed_hash != expected_password_hash {
-        return Err(ApiError::unauthorized("Invalid MFA challenge"));
+        return Err(ApiError::mfa_challenge_expired("Invalid MFA challenge"));
     }
 
     let Some((session, cookie)) = create_session_after_mfa(
@@ -325,7 +328,7 @@ pub async fn verify_login(
     )
     .await?
     else {
-        return Err(ApiError::unauthorized(
+        return Err(ApiError::mfa_challenge_expired(
             "Credentials changed; please sign in again",
         ));
     };

@@ -87,4 +87,32 @@ describe("AccountPage & Dialog dismissal protection", () => {
     await userEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("covers /account navigation with a non-dismissible overlay while shown-once recovery codes are active", async () => {
+    const api = stubApi({
+      authStatus: async () => authStatus({ authenticated: true, user: user() }),
+      listApprovals: async () => ({ approvals: [] }),
+      approvalsStreamUrl: () => "/api/v1/approvals/stream",
+      me: async () => ({
+        user: user(),
+        passkeys: [],
+        mfa: { totp_enabled: true, recovery_codes_remaining: 5, require_strong_auth: false },
+        step_up_valid_until: Date.now() + 60_000,
+      }),
+      regenerateRecoveryCodes: async () => ({ recovery_codes: CODES }),
+    });
+    renderWithAuth(<AppRoutes />, api, "/account", "/*");
+    await userEvent.click(await screen.findByRole("button", { name: /regenerate recovery codes/i }));
+    await userEvent.type(screen.getByLabelText(/authenticator or recovery code/i), "123456");
+    await userEvent.click(screen.getByRole("button", { name: /confirm regenerate codes/i }));
+
+    const overlay = await screen.findByRole("dialog", { name: /save your recovery codes/i });
+    expect(within(overlay).getAllByRole("listitem")).toHaveLength(10);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("dialog", { name: /save your recovery codes/i })).toBeInTheDocument();
+    expect(within(overlay).getByRole("button", { name: "Done" })).toBeDisabled();
+    await userEvent.click(within(overlay).getByRole("checkbox"));
+    await userEvent.click(within(overlay).getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog", { name: /save your recovery codes/i })).not.toBeInTheDocument();
+  });
 });

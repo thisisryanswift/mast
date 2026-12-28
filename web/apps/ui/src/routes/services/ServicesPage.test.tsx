@@ -251,6 +251,9 @@ describe("ServicesPage — management", () => {
 
     await userEvent.type(within(dialog).getByLabelText("Scopes"), " task:add");
     expect(within(dialog).getByText(/invalidates stored credentials/i)).toBeInTheDocument();
+    // Collapsing after editing must keep unsaved changes visible and STILL submit them on Save
+    await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
+    expect(within(dialog).getByText("Unsaved changes")).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
     expect(api.patchService).toHaveBeenCalledWith("td3", {
       oauth_client: {
@@ -263,7 +266,52 @@ describe("ServicesPage — management", () => {
     });
   });
 
-  it("shows Auto-refresh ready instead of Credential expired when an OAuth service has a refresh token", async () => {
+  it("never sends preserve_client_secret when token_url changes on an existing static OAuth client", async () => {
+    const prefilled = service({
+      id: "td4",
+      slug: "todoist4",
+      display_name: "Todoist 4",
+      service_kind: "http_upstream",
+      upstream_url: "https://api.todoist.com/",
+      mcp_transport: null,
+      auth_mode: "oauth21",
+      has_credential: true,
+      has_oauth_client: true,
+      oauth_client: {
+        client_id: "cid-existing",
+        has_client_secret: true,
+        scopes: ["data:read"],
+        authorize_url: "https://app.todoist.com/oauth/authorize",
+        token_url: "https://api.todoist.com/oauth/access_token",
+        issuer: null,
+        token_auth_method: "post",
+      },
+      discovered_tools: [],
+    });
+    const api = renderPage([prefilled], {
+      patchService: async () => ({ service: prefilled }),
+    });
+    const card = await screen.findByRole("generic", { name: "Service Todoist 4" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 4" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 4" });
+
+    await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
+    const tokenInput = within(dialog).getByLabelText(/token url/i);
+    await userEvent.clear(tokenInput);
+    await userEvent.type(tokenInput, "https://other.example.com/oauth/token");
+    await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
+
+    expect(api.patchService).toHaveBeenCalledWith("td4", {
+      oauth_client: {
+        client_id: "cid-existing",
+        scopes: ["data:read"],
+        authorize_url: "https://app.todoist.com/oauth/authorize",
+        token_url: "https://other.example.com/oauth/token",
+      },
+    });
+  });
+
+  it("shows Refresh token stored, Unlock to check, and Credential expired appropriately for OAuth Services", async () => {
     const past = Date.now() - 60_000;
     const refreshable = service({
       id: "td-refresh",
@@ -272,6 +320,14 @@ describe("ServicesPage — management", () => {
       auth_mode: "oauth21",
       has_credential: true,
       has_refresh_token: true,
+      credential_expires_at: past,
+    });
+    const lockedUnknown = service({
+      id: "td-locked",
+      slug: "locked-oauth",
+      display_name: "Locked OAuth",
+      auth_mode: "oauth21",
+      has_credential: true,
       credential_expires_at: past,
     });
     const nonRefreshable = service({
@@ -283,11 +339,14 @@ describe("ServicesPage — management", () => {
       has_refresh_token: false,
       credential_expires_at: past,
     });
-    renderPage([refreshable, nonRefreshable]);
+    renderPage([refreshable, lockedUnknown, nonRefreshable]);
 
     const refreshCard = await screen.findByRole("generic", { name: "Service Todoist" });
-    expect(within(refreshCard).getByText("Auto-refresh ready")).toBeInTheDocument();
+    expect(within(refreshCard).getByText("Refresh token stored")).toBeInTheDocument();
     expect(within(refreshCard).queryByText("Credential expired")).not.toBeInTheDocument();
+
+    const lockedCard = screen.getByRole("generic", { name: "Service Locked OAuth" });
+    expect(within(lockedCard).getByText(/expired · unlock to check/i)).toBeInTheDocument();
 
     const expiredCard = screen.getByRole("generic", { name: "Service Legacy OAuth" });
     expect(within(expiredCard).getByText("Credential expired")).toBeInTheDocument();

@@ -134,10 +134,16 @@ function EditServicePanel({
         f.authorize_url.trim() !== (initialOAuth.authorize_url ?? "") ||
         f.token_url.trim() !== (initialOAuth.token_url ?? "") ||
         f.issuer.trim() !== (initialOAuth.issuer ?? "");
-  const oauthReplacing = isOAuth && f.oauth_open && oauthFieldsChanged;
+  const oauthReplacing = isOAuth && oauthFieldsChanged;
   const hasStoredClient = Boolean(service.has_oauth_client || initialOAuth);
-  const willKeepExistingSecret =
-    Boolean(initialOAuth?.has_client_secret) && !f.client_secret && !f.clear_client_secret && !(hasUrl && urlChanged);
+  const secretIdentityChanged = Boolean(
+    initialOAuth &&
+      (f.client_id.trim() !== initialOAuth.client_id ||
+        f.token_url.trim() !== (initialOAuth.token_url ?? "")),
+  );
+  const canPreserveExistingSecret =
+    Boolean(initialOAuth?.has_client_secret) && !(hasUrl && urlChanged) && !secretIdentityChanged;
+  const willKeepExistingSecret = canPreserveExistingSecret && !f.client_secret && !f.clear_client_secret;
   const invalidatesTokens = service.has_credential && ((hasUrl && urlChanged) || hostsWidened || oauthReplacing);
   const invalidatesStaticClient = isOAuth && hasStoredClient && hasUrl && urlChanged && !oauthReplacing;
 
@@ -246,14 +252,11 @@ function EditServicePanel({
             <button
               type="button"
               aria-expanded={f.oauth_open}
-              aria-controls={oauthPanelId}
+              aria-controls={f.oauth_open ? oauthPanelId : undefined}
               onClick={() =>
                 setF((s) => ({
                   ...s,
                   oauth_open: !s.oauth_open,
-                  // Clear any typed secret when collapsing the OAuth section.
-                  client_secret: s.oauth_open ? "" : s.client_secret,
-                  clear_client_secret: s.oauth_open ? false : s.clear_client_secret,
                 }))
               }
               className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium text-fg hover:bg-surface/60"
@@ -264,7 +267,8 @@ function EditServicePanel({
                 <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
               )}
               <span>Static OAuth client credentials</span>
-              <span className="ml-auto">
+              <span className="ml-auto flex items-center gap-1.5">
+                {!f.oauth_open && oauthFieldsChanged && <Badge tone="ask">Unsaved changes</Badge>}
                 {hasStoredClient ? <Badge>Configured</Badge> : <span className="text-xs font-normal text-muted">Optional</span>}
               </span>
             </button>
@@ -281,20 +285,26 @@ function EditServicePanel({
                 </Field>
                 <Field
                   label="Client secret (optional)"
-                  hint={initialOAuth?.has_client_secret ? "Leave blank to keep the existing stored secret" : undefined}
+                  hint={
+                    canPreserveExistingSecret
+                      ? "Leave blank to keep the existing stored secret"
+                      : initialOAuth?.has_client_secret && secretIdentityChanged
+                        ? "Re-enter the client secret when changing Client ID or Token URL (leave blank for a public PKCE client)"
+                        : undefined
+                  }
                 >
                   {(id) => (
                     <Input
                       id={id}
                       type="password"
                       autoComplete="off"
-                      placeholder={initialOAuth?.has_client_secret ? "•••••••• (unchanged)" : ""}
+                      placeholder={canPreserveExistingSecret ? "•••••••• (unchanged)" : ""}
                       value={f.client_secret}
                       onChange={(e) => setF((s) => ({ ...s, client_secret: e.target.value, clear_client_secret: false }))}
                     />
                   )}
                 </Field>
-                {initialOAuth?.has_client_secret && !f.client_secret && (
+                {canPreserveExistingSecret && !f.client_secret && (
                   <label className="flex items-center gap-2 text-xs text-muted sm:col-span-2">
                     <input
                       type="checkbox"

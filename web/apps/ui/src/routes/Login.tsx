@@ -6,7 +6,7 @@ import { Input, Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
-import { errorMessage } from "@/lib/api";
+import { ApiError, errorMessage } from "@/lib/api";
 import { useResource } from "@/lib/hooks";
 import { consentReturnPath, leaveSpa, pendingConsent, rememberConsent } from "@/lib/navigation";
 import { getPasskeyAssertion, isWebAuthnAvailable } from "@/lib/webauthn";
@@ -76,6 +76,9 @@ export function LoginPage() {
     }
   };
 
+  const isTerminalMfaError = (err: unknown, msg: string) =>
+    (err instanceof ApiError && err.details?.challenge_expired === true) || /sign in again|expired/i.test(msg);
+
   const submitMfa = async (e: FormEvent) => {
     e.preventDefault();
     if (!mfaChallenge) return;
@@ -89,7 +92,7 @@ export function LoginPage() {
       setError(msg);
       // If the challenge expired, was burned after 5 failed attempts, or credentials changed,
       // return to the password form so the User is not stuck on a dead challenge.
-      if (/sign in again|expired/i.test(msg)) {
+      if (isTerminalMfaError(err, msg)) {
         setMfaChallenge(null);
         setMfaCode("");
       }
@@ -130,7 +133,7 @@ export function LoginPage() {
     } catch (err) {
       const msg = errorMessage(err);
       setError(msg);
-      if (/sign in again|expired/i.test(msg)) {
+      if (isTerminalMfaError(err, msg)) {
         setMfaChallenge(null);
         setMfaCode("");
       }
@@ -163,7 +166,7 @@ export function LoginPage() {
           <div className="flex flex-col gap-4">
             {error && <Alert tone="danger">{error}</Alert>}
             {webauthn ? (
-              <Button variant="primary" size="lg" onClick={verifyMfaPasskey} loading={busy === "passkey"} disabled={!!busy}>
+              <Button variant="primary" size="lg" autoFocus onClick={verifyMfaPasskey} loading={busy === "passkey"} disabled={!!busy}>
                 <Fingerprint className="h-4 w-4" /> Verify with Passkey
               </Button>
             ) : (

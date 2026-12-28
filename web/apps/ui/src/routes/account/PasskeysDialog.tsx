@@ -82,11 +82,22 @@ export function PasskeysSection({
 
   return (
     <div className="flex flex-col gap-4">
-      {(error || me.error) && <Alert tone="danger">{error ?? me.error}</Alert>}
+      {error && <Alert tone="danger">{error}</Alert>}
       {notice && <Alert tone="success" title="Passkey registered">{notice}</Alert>}
 
       {me.loading && !me.data ? (
         <p className="text-sm text-muted">Loading Passkeys…</p>
+      ) : me.error && !me.data ? (
+        <div className="flex flex-col gap-3">
+          <Alert tone="danger" title="Could not load Passkeys">
+            {me.error}
+          </Alert>
+          <div className="flex justify-end">
+            <Button variant="secondary" onClick={me.reload}>
+              Retry
+            </Button>
+          </div>
+        </div>
       ) : passkeys.length === 0 ? (
         <Alert tone="warning" title="No Passkeys registered">
           Register one so step-up approvals don’t require your master password.
@@ -118,7 +129,13 @@ export function PasskeysSection({
         </ul>
       )}
       {deleting && passkeys.length === 1 && (
-        <Alert tone="warning">This is your last Passkey. You will need your master password for step-up.</Alert>
+        <Alert tone="warning">
+          {me.data?.mfa?.require_strong_auth && !me.data?.mfa?.totp_enabled
+            ? "This is your last Passkey. Turn off “Disable password-only login” or enable an authenticator app before removing it."
+            : me.data?.mfa?.totp_enabled
+              ? "This is your last Passkey. You will still use your authenticator app (2FA) for sign-in and step-up."
+              : "This is your last Passkey. You will need your master password for step-up."}
+        </Alert>
       )}
 
       <form onSubmit={register} className="flex flex-col gap-2 border-t border-border pt-4">

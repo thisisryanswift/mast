@@ -121,6 +121,12 @@ pub async fn login(
 ) -> ApiResult<Response> {
     let password = SecretString::new(body.password);
     let username = body.username.trim().to_ascii_lowercase();
+    if username.is_empty() || username.len() > 128 {
+        state
+            .auth_limiter
+            .check_and_record("login:invalid", now_ms())?;
+        return Err(ApiError::unauthorized("Invalid username or password"));
+    }
     state
         .auth_limiter
         .check_and_record(&format!("login:{username}"), now_ms())?;
@@ -175,13 +181,9 @@ pub async fn login(
         .get_user_totp(&user.id)
         .await?
         .is_some_and(|totp| totp.enabled);
-    let has_passkeys = !state
-        .store
-        .list_passkeys_for_user(&user.id)
-        .await?
-        .is_empty();
+    let has_passkeys = super::passkeys::has_usable_passkey(&state, &user.id).await?;
     if totp_enabled || (user.require_strong_auth && has_passkeys) {
-        let challenge_id = state.insert_mfa_challenge(user.id.clone(), verified_hash);
+        let challenge_id = state.insert_mfa_challenge(user.id.clone(), verified_hash)?;
         let mut methods = Vec::new();
         if totp_enabled {
             methods.push("totp");

@@ -134,7 +134,7 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
     {
         state
             .oauth
-            .has_oauth_refresh_token(service)
+            .has_oauth_refresh_token(service, has_oauth_client)
             .await
             .ok()
             .flatten()

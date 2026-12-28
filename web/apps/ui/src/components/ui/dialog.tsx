@@ -19,7 +19,10 @@ export type DialogProps = {
 
 const widths = { sm: "sm:max-w-sm", md: "sm:max-w-lg", lg: "sm:max-w-2xl" } as const;
 
-/** Accessible modal: role=dialog, aria-modal, labelled, Escape to close, focus moved inside. */
+/** Tracks open Dialog instances so Escape only ever targets the topmost modal. */
+const openDialogStack: symbol[] = [];
+
+/** Accessible modal: role=dialog, aria-modal, labelled, topmost-only Escape to close, focus moved inside. */
 export function Dialog({
   open,
   onClose,
@@ -44,6 +47,8 @@ export function Dialog({
 
   useEffect(() => {
     if (!open) return;
+    const token = Symbol("dialog");
+    openDialogStack.push(token);
     restore.current = document.activeElement;
     const el = panel.current;
     const first = el?.querySelector<HTMLElement>(
@@ -51,7 +56,9 @@ export function Dialog({
     );
     (first ?? el)?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && dismissibleRef.current) {
+      if (e.key !== "Escape") return;
+      if (openDialogStack[openDialogStack.length - 1] !== token) return;
+      if (dismissibleRef.current) {
         e.stopPropagation();
         onCloseRef.current();
       }
@@ -59,6 +66,8 @@ export function Dialog({
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
+      const idx = openDialogStack.lastIndexOf(token);
+      if (idx >= 0) openDialogStack.splice(idx, 1);
       if (restore.current instanceof HTMLElement) restore.current.focus();
     };
   }, [open]);

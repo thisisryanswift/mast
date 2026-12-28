@@ -165,6 +165,45 @@ pub async fn create_session_after_mfa(
     Ok(Some(session_cookie_header(state, token, session)?))
 }
 
+/// Atomically records Passkey assertion usage and creates a `step_up_method = "passkey"`
+/// session in a single database transaction so a concurrent Passkey deletion or password
+/// change cannot race session issuance.
+pub async fn create_session_for_passkey_login(
+    state: &AppState,
+    user: &User,
+    passkey_id: &PasskeyId,
+    expected_passkey_json: &str,
+    new_passkey_json: &str,
+    expected_password_hash: Option<&str>,
+) -> ApiResult<Option<(UserSession, HeaderValue)>> {
+    let (token, token_hash) = generate_session_token();
+    let now = now_ms();
+    let session = UserSession {
+        id: SessionId::new(),
+        user_id: user.id.clone(),
+        token_hash,
+        step_up_at: Some(now),
+        step_up_method: Some("passkey".to_owned()),
+        expires_at: now + state.session_ttl_ms,
+        created_at: now,
+    };
+    if !state
+        .store
+        .complete_passkey_login_session(
+            passkey_id,
+            expected_passkey_json,
+            new_passkey_json,
+            expected_password_hash,
+            &session,
+            now,
+        )
+        .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(session_cookie_header(state, token, session)?))
+}
+
 fn session_cookie_header(
     state: &AppState,
     token: SecretString,

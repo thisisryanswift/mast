@@ -1063,8 +1063,29 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         service: &Service,
         kind: CredentialKind,
     ) -> MastResult<Option<(Credential, T)>> {
+        self.read_payload_inner(service, kind, true).await
+    }
+
+    async fn peek_payload<T: DeserializeOwned>(
+        &self,
+        service: &Service,
+        kind: CredentialKind,
+    ) -> MastResult<Option<(Credential, T)>> {
+        self.read_payload_inner(service, kind, false).await
+    }
+
+    async fn read_payload_inner<T: DeserializeOwned>(
+        &self,
+        service: &Service,
+        kind: CredentialKind,
+        touch_idle: bool,
+    ) -> MastResult<Option<(Credential, T)>> {
         // Report a locked Vault before a missing Credential.
-        self.keyring.get(&service.vault_id)?;
+        if touch_idle {
+            self.keyring.get(&service.vault_id)?;
+        } else {
+            self.keyring.peek(&service.vault_id)?;
+        }
         let Some(mut credential) = self.store.get_credential_for_service(service, kind).await?
         else {
             return Ok(None);
@@ -1077,9 +1098,13 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 "Upstream Credential binding mismatch".into(),
             ));
         }
-        let key = self
-            .keyring
-            .get_version(&service.vault_id, credential.key_version)?;
+        let key = if touch_idle {
+            self.keyring
+                .get_version(&service.vault_id, credential.key_version)?
+        } else {
+            self.keyring
+                .peek_version(&service.vault_id, credential.key_version)?
+        };
         let sealed = SealedRecord {
             wrapped_dek: std::mem::take(&mut credential.wrapped_dek),
             ciphertext: std::mem::take(&mut credential.ciphertext),
@@ -1139,24 +1164,33 @@ impl<S: Store + ?Sized> OAuthManager<S> {
     }
 
     /// Reads the decrypted static `Oauth21Client` payload if the Vault is unlocked and a
-    /// static client is configured. Never expose `client_secret` in DTOs or logs.
+    /// static client is configured. Does not extend the Vault's idle auto-lock timer.
+    /// Never expose `client_secret` in DTOs or logs.
     pub async fn read_oauth_client(
         &self,
         service: &Service,
     ) -> MastResult<Option<OAuth21ClientSecretPayload>> {
         Ok(self
-            .read_payload::<OAuth21ClientSecretPayload>(service, CredentialKind::Oauth21Client)
+            .peek_payload::<OAuth21ClientSecretPayload>(service, CredentialKind::Oauth21Client)
             .await?
             .map(|(_, payload)| payload))
     }
 
-    /// Returns whether an OAuth 2.1 Service's stored token payload includes a refresh token
-    /// (`Ok(None)` when no token credential exists). Never exposes token material.
-    pub async fn has_oauth_refresh_token(&self, service: &Service) -> MastResult<Option<bool>> {
+    /// Returns whether an OAuth 2.1 Service can actually refresh its access token
+    /// (`refresh_token` present AND either a stored dynamic client or static `Oauth21Client`
+    /// is available). Does not extend the Vault's idle auto-lock timer. Never exposes tokens.
+    pub async fn has_oauth_refresh_token(
+        &self,
+        service: &Service,
+        has_static_client: bool,
+    ) -> MastResult<Option<bool>> {
         Ok(self
-            .read_payload::<StoredTokens>(service, CredentialKind::Oauth21Tokens)
+            .peek_payload::<StoredTokens>(service, CredentialKind::Oauth21Tokens)
             .await?
-            .map(|(_, record)| record.tokens.refresh_token.is_some()))
+            .map(|(_, record)| {
+                record.tokens.refresh_token.is_some()
+                    && (record.dynamic_client.is_some() || has_static_client)
+            }))
     }
 
     /// Seals a Credential under the current Vault Key without committing to SQLite, so the

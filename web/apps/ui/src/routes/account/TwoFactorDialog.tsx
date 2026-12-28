@@ -53,10 +53,13 @@ export function TwoFactorSection({
   me,
   onDoneRecovery,
   onDirtyChange,
+  recoveryOverlay = false,
 }: {
   me: Resource<MeResponse>;
   onDoneRecovery?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  /** When rendered inline on `/account`, display shown-once recovery codes in a non-dismissible overlay so in-app navigation and Back cannot silently discard them. */
+  recoveryOverlay?: boolean;
 }) {
   const api = useApi();
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
@@ -82,6 +85,18 @@ export function TwoFactorSection({
   useEffect(() => {
     onDirtyChange?.(activeFlow);
   }, [activeFlow, onDirtyChange]);
+
+  // Prevent accidental browser Back from unmounting shown-once recovery codes before acknowledgement.
+  useEffect(() => {
+    if (!recoveryOverlay || !recoveryCodes) return;
+    const url = window.location.href;
+    window.history.pushState({ mastRecoveryCodesLock: true }, "", url);
+    const onPopState = () => {
+      window.history.pushState({ mastRecoveryCodesLock: true }, "", url);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [recoveryOverlay, recoveryCodes]);
 
   const dismissRecoveryCodes = () => {
     if (!ackCodes) return;
@@ -225,7 +240,7 @@ export function TwoFactorSection({
 
   if (recoveryCodes) {
     const joined = recoveryCodes.join("\n");
-    return (
+    const content = (
       <div className="flex flex-col gap-4">
         <Alert tone="warning" title="Save your recovery codes (shown once only)">
           Each code works once if you lose access to your authenticator app. Store these codes in your password manager
@@ -248,13 +263,35 @@ export function TwoFactorSection({
           <input type="checkbox" checked={ackCodes} onChange={(e) => setAckCodes(e.target.checked)} />
           I have saved these recovery codes in a safe place.
         </label>
-        <div className="flex justify-end">
-          <Button variant="primary" disabled={!ackCodes} onClick={dismissRecoveryCodes}>
-            Done
-          </Button>
-        </div>
+        {!recoveryOverlay && (
+          <div className="flex justify-end">
+            <Button variant="primary" disabled={!ackCodes} onClick={dismissRecoveryCodes}>
+              Done
+            </Button>
+          </div>
+        )}
       </div>
     );
+    if (recoveryOverlay) {
+      return (
+        <Dialog
+          open
+          onClose={dismissRecoveryCodes}
+          dismissible={false}
+          closeOnBackdrop={false}
+          title="Save your recovery codes"
+          description="Acknowledge and save these codes before leaving — they will not be shown again."
+          footer={
+            <Button variant="primary" disabled={!ackCodes} onClick={dismissRecoveryCodes}>
+              Done
+            </Button>
+          }
+        >
+          {content}
+        </Dialog>
+      );
+    }
+    return content;
   }
 
   return (

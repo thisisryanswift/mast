@@ -10,9 +10,11 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use mast_core::{CredentialKind, OAuthPendingFlow, ServiceId, UserId, now_ms};
+use mast_core::{
+    CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserId, UserSession, now_ms,
+};
 use mast_crypto::{Key256, totp_code_for_step};
-use mast_mcp::OAuth21TokenPayload;
+use mast_mcp::{OAuth21ClientSecretPayload, OAuth21TokenPayload};
 use mast_server::{AppState, ServerConfig};
 use mast_store::{MfaRepo, OAuthFlowRepo, ServiceRepo, SqliteStore, UserRepo};
 use reqwest::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
@@ -884,6 +886,43 @@ async fn service_patch_exposes_safe_oauth_metadata_preserves_secret_and_clears_p
             .contains("super-secret-value-never-returned")
     );
 
+    // Reject preserve_client_secret when token_url OR client_id changes (never leak old secret to new endpoint)
+    let bad_token_url = h
+        .req(
+            Method::PATCH,
+            &format!("/services/{service_id}"),
+            Some(json!({
+                "oauth_client": {
+                    "client_id": "cid-todoist",
+                    "preserve_client_secret": true,
+                    "scopes": ["data:read"],
+                    "authorize_url": "https://app.todoist.com/oauth/authorize",
+                    "token_url": "https://evil.example.com/oauth/token",
+                    "token_auth_method": "post"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(bad_token_url.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_client_id = h
+        .req(
+            Method::PATCH,
+            &format!("/services/{service_id}"),
+            Some(json!({
+                "oauth_client": {
+                    "client_id": "cid-different",
+                    "preserve_client_secret": true,
+                    "scopes": ["data:read"],
+                    "authorize_url": "https://app.todoist.com/oauth/authorize",
+                    "token_url": "https://api.todoist.com/oauth/access_token",
+                    "token_auth_method": "post"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(bad_client_id.status, StatusCode::UNPROCESSABLE_ENTITY);
+
     // Changing upstream_url deletes the static OAuth client atomically
     let move_url = h
         .req(
@@ -1224,7 +1263,7 @@ async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
     assert_eq!(ok_finish.body["user"]["username"], "alice");
     assert!(h.cookie.is_some());
 
-    // Reusing the consumed MFA challenge MUST fail closed
+    // Reusing the consumed MFA challenge MUST fail closed with structured challenge_expired detail
     let reuse_start = h
         .req_with_cookie(
             Method::POST,
@@ -1234,8 +1273,27 @@ async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
         )
         .await;
     assert_eq!(reuse_start.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reuse_start.body["error"]["details"]["challenge_expired"],
+        true
+    );
 
-    // The session has strong local step-up (`passkey`) and can inspect audit events
+    // The session genuinely satisfies require_strong_local_step_up (Passkey registration start
+    // under require_strong_auth requires step_up_method in {totp, recovery_code, passkey}).
+    let strong_action = h
+        .req(
+            Method::POST,
+            "/auth/passkeys/register/start",
+            Some(json!({ "label": "Backup Key" })),
+        )
+        .await;
+    assert_eq!(
+        strong_action.status,
+        StatusCode::OK,
+        "{:?}",
+        strong_action.body
+    );
+
     let audit = h.req(Method::GET, "/audit", None).await;
     assert_eq!(audit.status, StatusCode::OK);
     let events = audit.body["events"].as_array().unwrap();
@@ -1246,6 +1304,73 @@ async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
         e["event_type"] == "auth.login" && e["sanitized_meta"]["method"] == "password+passkey"
     }));
 
+    // Verify atomic Passkey deletion guard at the store boundary: deleting a Passkey before
+    // commit prevents session creation even with valid user_id and password_hash.
+    let user = h
+        .state
+        .store
+        .get_user_by_username("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let passkeys = h
+        .state
+        .store
+        .list_passkeys_for_user(&user.id)
+        .await
+        .unwrap();
+    assert_eq!(passkeys.len(), 1);
+    let pk_row = &passkeys[0];
+    // Turn off require_strong_auth temporarily so we can delete the Passkey
+    let off = h
+        .req(
+            Method::POST,
+            "/auth/mfa/policy",
+            Some(json!({ "require_strong_auth": false })),
+        )
+        .await;
+    assert_eq!(off.status, StatusCode::OK);
+    let del = h
+        .req(
+            Method::DELETE,
+            &format!("/auth/passkeys/{}", pk_row.id),
+            None,
+        )
+        .await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT);
+
+    let race_session = UserSession {
+        id: SessionId::new(),
+        user_id: user.id.clone(),
+        token_hash: vec![7u8; 64],
+        step_up_at: Some(now_ms()),
+        step_up_method: Some("passkey".into()),
+        expires_at: now_ms() + 60_000,
+        created_at: now_ms(),
+    };
+    let committed = h
+        .state
+        .store
+        .complete_passkey_login_session(
+            &pk_row.id,
+            &pk_row.passkey_json,
+            &pk_row.passkey_json,
+            user.password_hash.as_deref(),
+            &race_session,
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    assert!(!committed, "deleted Passkey must not commit a session row");
+    assert!(
+        h.state
+            .store
+            .get_session_by_hash(&race_session.token_hash, now_ms())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     // Verify audit chain integrity
     let verify_audit = h.req(Method::POST, "/audit/verify", None).await;
     assert_eq!(verify_audit.status, StatusCode::OK);
@@ -1253,9 +1378,27 @@ async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
 }
 
 #[tokio::test]
-async fn service_dto_reports_has_refresh_token_without_exposing_tokens() {
+async fn service_dto_reports_has_refresh_token_without_exposing_tokens_or_extending_idle_lock() {
     let mut h = Harness::start().await;
-    let (_, vault_id) = h.setup_admin().await;
+    h.setup_admin().await;
+
+    // Create a ram_locked Vault with a 1-second idle auto-lock so we also verify that
+    // listing Services never extends the Vault's idle auto-lock timer.
+    let v_resp = h
+        .req(
+            Method::POST,
+            "/vaults",
+            Some(json!({
+                "slug": "oauth-idle-check",
+                "display_name": "OAuth Idle Check",
+                "lock_policy": "ram_locked",
+                "auto_lock_seconds": 1,
+                "master_password": PASSWORD
+            })),
+        )
+        .await;
+    assert_eq!(v_resp.status, StatusCode::CREATED);
+    let vault_id = v_resp.body["vault"]["id"].as_str().unwrap().to_owned();
 
     let created = h
         .req(
@@ -1281,7 +1424,7 @@ async fn service_dto_reports_has_refresh_token_without_exposing_tokens() {
         .unwrap()
         .unwrap();
 
-    // Store an expired access token WITH a refresh_token -> has_refresh_token = true
+    // 1. Expired access token WITH refresh_token but NO static/dynamic client -> has_refresh_token = false
     let expired_at = now_ms() - 60_000;
     h.state
         .oauth
@@ -1301,6 +1444,34 @@ async fn service_dto_reports_has_refresh_token_without_exposing_tokens() {
         .await
         .unwrap();
 
+    let got_no_client = h
+        .req(Method::GET, &format!("/services/{service_id}"), None)
+        .await;
+    assert_eq!(got_no_client.status, StatusCode::OK);
+    assert_eq!(got_no_client.body["service"]["has_credential"], true);
+    assert_eq!(got_no_client.body["service"]["has_refresh_token"], false);
+
+    // 2. Store static Oauth21Client alongside refresh_token -> has_refresh_token = true (never leaks tokens)
+    h.state
+        .oauth
+        .store_credential(
+            &svc,
+            CredentialKind::Oauth21Client,
+            &OAuth21ClientSecretPayload {
+                client_id: "cid-todoist".into(),
+                client_secret: Some("secret-client-secret".into()),
+                authorization_endpoint: "https://app.todoist.com/oauth/authorize".into(),
+                token_endpoint: "https://api.todoist.com/oauth/access_token".into(),
+                issuer: None,
+                scopes: vec!["data:read".into()],
+                basic_auth: false,
+            },
+            None,
+            now_ms(),
+        )
+        .await
+        .unwrap();
+
     let got = h
         .req(Method::GET, &format!("/services/{service_id}"), None)
         .await;
@@ -1309,28 +1480,24 @@ async fn service_dto_reports_has_refresh_token_without_exposing_tokens() {
     assert_eq!(got.body["service"]["has_refresh_token"], true);
     assert!(!got.body.to_string().contains("secret-access-token"));
     assert!(!got.body.to_string().contains("secret-refresh-token"));
+    assert!(!got.body.to_string().contains("secret-client-secret"));
 
-    // Replace with an expired access token WITHOUT a refresh_token -> has_refresh_token = false
-    h.state
-        .oauth
-        .store_credential(
-            &svc,
-            CredentialKind::Oauth21Tokens,
-            &OAuth21TokenPayload {
-                access_token: "secret-access-only".into(),
-                refresh_token: None,
-                token_type: "Bearer".into(),
-                scope: Some("data:read".into()),
-                expires_at_ms: Some(expired_at),
-            },
-            Some(expired_at),
-            now_ms(),
-        )
-        .await
-        .unwrap();
-    let got_no_refresh = h
+    // 3. Repeatedly listing Services across the 1s idle timeout MUST NOT keep the Vault unlocked
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let list = h
+            .req(Method::GET, &format!("/vaults/{vault_id}/services"), None)
+            .await;
+        assert_eq!(list.status, StatusCode::OK);
+    }
+    let after_idle = h
         .req(Method::GET, &format!("/services/{service_id}"), None)
         .await;
-    assert_eq!(got_no_refresh.status, StatusCode::OK);
-    assert_eq!(got_no_refresh.body["service"]["has_refresh_token"], false);
+    assert_eq!(after_idle.status, StatusCode::OK);
+    assert!(
+        after_idle.body["service"]
+            .get("has_refresh_token")
+            .is_none(),
+        "ram_locked Vault with 1s auto-lock must auto-lock despite Service metadata listings"
+    );
 }
