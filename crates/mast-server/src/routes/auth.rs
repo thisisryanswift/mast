@@ -175,15 +175,19 @@ pub async fn login(
         .get_user_totp(&user.id)
         .await?
         .is_some_and(|totp| totp.enabled);
-    if totp_enabled {
+    let has_passkeys = !state
+        .store
+        .list_passkeys_for_user(&user.id)
+        .await?
+        .is_empty();
+    if totp_enabled || (user.require_strong_auth && has_passkeys) {
         let challenge_id = state.insert_mfa_challenge(user.id.clone(), verified_hash);
-        let mut methods = vec!["totp", "recovery_code"];
-        if !state
-            .store
-            .list_passkeys_for_user(&user.id)
-            .await?
-            .is_empty()
-        {
+        let mut methods = Vec::new();
+        if totp_enabled {
+            methods.push("totp");
+            methods.push("recovery_code");
+        }
+        if has_passkeys {
             methods.push("passkey");
         }
         return Ok(Json(json!({
@@ -206,7 +210,7 @@ pub async fn login(
         )
         .await?;
         return Err(ApiError::forbidden(
-            "Password-only login is disabled for this account; sign in with a Passkey",
+            "Password-only login is disabled for this account, and no 2FA factor or Passkey is configured",
         ));
     }
     let Some((session, cookie)) =

@@ -1150,6 +1150,15 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             .map(|(_, payload)| payload))
     }
 
+    /// Returns whether an OAuth 2.1 Service's stored token payload includes a refresh token
+    /// (`Ok(None)` when no token credential exists). Never exposes token material.
+    pub async fn has_oauth_refresh_token(&self, service: &Service) -> MastResult<Option<bool>> {
+        Ok(self
+            .read_payload::<StoredTokens>(service, CredentialKind::Oauth21Tokens)
+            .await?
+            .map(|(_, record)| record.tokens.refresh_token.is_some()))
+    }
+
     /// Seals a Credential under the current Vault Key without committing to SQLite, so the
     /// caller can apply Credential and Service updates inside one atomic transaction.
     pub fn seal_credential_locked<T: Serialize>(

@@ -65,15 +65,14 @@ describe("ChangePasswordDialog", () => {
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
 
-  it("opens from the top bar, beside Passkeys", async () => {
+  it("navigates to the dedicated Account & Security page from the top bar", async () => {
     const api = stubApi({
       authStatus: async () => authStatus({ authenticated: true, user: user() }),
       listApprovals: async () => ({ approvals: [] }),
       approvalsStreamUrl: () => "/api/v1/approvals/stream",
     });
     renderWithAuth(<AppShell />, api, "/", "/");
-    expect(await screen.findByRole("button", { name: "Manage Passkeys" })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Change Password" }));
-    expect(screen.getByRole("dialog", { name: "Change Password" })).toBeInTheDocument();
+    const link = await screen.findByRole("link", { name: "Account & Security" });
+    expect(link).toHaveAttribute("href", "/account");
   });
 });

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { leaveSpa } from "@/lib/navigation";
+import { getPasskeyAssertion, isWebAuthnAvailable } from "@/lib/webauthn";
 import { authStatus, renderWithAuth, stubApi, user } from "@/test/utils";
 import { AppRoutes } from "@/App";
 import { LoginPage } from "./Login";
@@ -11,9 +12,17 @@ vi.mock("@/lib/navigation", async (original) => ({
   leaveSpa: vi.fn(),
 }));
 
+vi.mock("@/lib/webauthn", async (original) => ({
+  ...(await original<typeof import("@/lib/webauthn")>()),
+  isWebAuthnAvailable: vi.fn(() => true),
+  getPasskeyAssertion: vi.fn(),
+}));
+
 describe("LoginPage", () => {
   beforeEach(() => {
     vi.mocked(leaveSpa).mockClear();
+    vi.mocked(isWebAuthnAvailable).mockReturnValue(true);
+    vi.mocked(getPasskeyAssertion).mockReset();
     sessionStorage.clear();
   });
 
@@ -135,6 +144,51 @@ describe("LoginPage", () => {
     await userEvent.click(screen.getByRole("button", { name: /verify & sign in/i }));
 
     expect(api.verifyMfaLogin).toHaveBeenCalledWith({ challenge_id: "ch-123", code: "123456" });
+    expect(await screen.findByLabelText("location")).toHaveTextContent("/vaults");
+  });
+
+  it("completes a Passkey-only second factor after password login without showing a TOTP input", async () => {
+    let signedIn = false;
+    const assertion = {
+      id: "cred-1",
+      rawId: "cred-1",
+      type: "public-key" as const,
+      response: { authenticatorData: "ad", clientDataJSON: "cd", signature: "sig", userHandle: null },
+      clientExtensionResults: {},
+    };
+    vi.mocked(getPasskeyAssertion).mockResolvedValue(assertion);
+    const api = stubApi({
+      authStatus: async () => (signedIn ? authStatus({ authenticated: true, user: user() }) : authStatus()),
+      oidcProviders: async () => ({ providers: [] }),
+      login: async () => ({
+        mfa_required: true as const,
+        mfa_challenge_id: "ch-pk-only",
+        methods: ["passkey"],
+      }),
+      mfaPasskeyStart: async () => ({
+        webauthn_challenge_id: "wa-123",
+        publicKey: { challenge: "abc" },
+      }),
+      mfaPasskeyFinish: async () => {
+        signedIn = true;
+        return { user: user(), step_up_valid_until: Date.now() + 60_000 };
+      },
+    });
+    renderWithAuth(<LoginPage />, api, "/login", "/login");
+    await userEvent.type(await screen.findByLabelText("Username"), "admin");
+    await userEvent.type(screen.getByLabelText("Password"), "s3cret-pass");
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+    expect(await screen.findByRole("heading", { name: /two-factor verification/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/authenticator or recovery code/i)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /verify with passkey/i }));
+
+    expect(api.mfaPasskeyStart).toHaveBeenCalledWith("ch-pk-only");
+    expect(api.mfaPasskeyFinish).toHaveBeenCalledWith({
+      challenge_id: "ch-pk-only",
+      webauthn_challenge_id: "wa-123",
+      credential: assertion,
+    });
     expect(await screen.findByLabelText("location")).toHaveTextContent("/vaults");
   });
 });

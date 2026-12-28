@@ -146,6 +146,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     setup: (b: T.SetupRequest) => post<T.SetupResponse>("/auth/setup", b),
     login: (b: T.LoginRequest) => post<T.LoginResponse>("/auth/login", b),
     verifyMfaLogin: (b: T.MfaVerifyRequest) => post<T.LoginSuccessResponse>("/auth/mfa/verify", b),
+    mfaPasskeyStart: (challenge_id: string) =>
+      post<T.MfaPasskeyStartResponse>("/auth/mfa/passkey/start", { challenge_id }),
+    mfaPasskeyFinish: (b: T.MfaPasskeyFinishRequest) =>
+      post<T.LoginSuccessResponse>("/auth/mfa/passkey/finish", b),
     totpSetup: () => post<T.TotpSetupResponse>("/auth/mfa/totp/setup"),
     totpConfirm: (code: string) => post<T.TotpConfirmResponse>("/auth/mfa/totp/confirm", { code }),
     totpDisable: (code: string) => post<T.TotpDisableResponse>("/auth/mfa/totp/disable", { code }),

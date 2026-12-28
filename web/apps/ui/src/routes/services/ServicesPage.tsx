@@ -236,7 +236,16 @@ export function ServicesPage() {
 function CredentialStatus({ s }: { s: ServiceDto }) {
   if (s.auth_mode === "none") return <Badge>No credential needed</Badge>;
   if (!s.has_credential) return <Badge tone="deny">No credential</Badge>;
-  if (s.credential_expires_at && s.credential_expires_at < Date.now()) return <Badge tone="ask">Credential expired</Badge>;
+  if (s.credential_expires_at && s.credential_expires_at < Date.now()) {
+    if (s.auth_mode === "oauth21" && s.has_refresh_token) {
+      return (
+        <Badge tone="allow" title="Access token expired; MAST refreshes it automatically on the next request">
+          <KeyRound className="h-3 w-3" /> Auto-refresh ready
+        </Badge>
+      );
+    }
+    return <Badge tone="ask">Credential expired</Badge>;
+  }
   return (
     <Badge tone="allow" title={s.credential_expires_at ? `Expires ${relativeTime(s.credential_expires_at)}` : undefined}>
       <KeyRound className="h-3 w-3" /> Credential stored

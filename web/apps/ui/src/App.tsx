@@ -18,6 +18,7 @@ import { ApprovePage } from "@/routes/approvals/ApprovePage";
 import { AuditPage } from "@/routes/audit/AuditPage";
 import { BundlesPage } from "@/routes/bundles/BundlesPage";
 import { UsersPage } from "@/routes/users/UsersPage";
+import { AccountPage } from "@/routes/account/AccountPage";
 
 /** Fail-closed route guard: uninitialized → /setup, unauthenticated → /login. */
 function RequireAuth() {
@@ -72,6 +73,7 @@ export function AppRoutes() {
           <Route path="/audit" element={<AuditPage />} />
           <Route path="/bundles" element={<BundlesPage />} />
           <Route path="/users" element={<UsersPage />} />
+          <Route path="/account" element={<AccountPage />} />
         </Route>
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

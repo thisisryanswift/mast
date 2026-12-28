@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
-import { Bell, Bot, Boxes, Fingerprint, KeyRound, LogOut, ScrollText, ShieldAlert, ShieldCheck, Users, Vault as VaultIcon, Inbox } from "lucide-react";
+import { Bell, Bot, Boxes, LogOut, ScrollText, ShieldAlert, ShieldCheck, Users, Vault as VaultIcon, Inbox } from "lucide-react";
 import { Wordmark } from "@/components/Logo";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { Button } from "@/components/ui/button";
@@ -9,9 +9,6 @@ import { useAuth } from "@/app/AuthContext";
 import { ApprovalsProvider, useApprovals } from "@/app/ApprovalsContext";
 import { cn } from "@/lib/cn";
 import { PanicLockDialog } from "./vaults/PanicLock";
-import { ChangePasswordDialog } from "./account/ChangePasswordDialog";
-import { PasskeysDialog } from "./account/PasskeysDialog";
-import { TwoFactorDialog } from "./account/TwoFactorDialog";
 
 type NavItem = { to: string; label: string; icon: typeof VaultIcon; adminOnly?: boolean };
 
@@ -38,9 +35,6 @@ function ShellLayout() {
   const nav = useNavigate();
   const { pendingCount: count } = useApprovals();
   const [panicOpen, setPanicOpen] = useState(false);
-  const [passkeyOpen, setPasskeyOpen] = useState(false);
-  const [twoFactorOpen, setTwoFactorOpen] = useState(false);
-  const [passwordOpen, setPasswordOpen] = useState(false);
   const isAdmin = auth.status?.user?.role === "admin";
   const navItems = useMemo(() => NAV.filter((n) => !n.adminOnly || isAdmin), [isAdmin]);
 
@@ -91,7 +85,18 @@ function ShellLayout() {
           </Button>
           <div className="flex flex-col items-start gap-2 px-1 text-[13px] text-muted">
             <ThemeSwitcher className="-ml-1" />
-            <span className="max-w-full truncate">{auth.status?.user?.username}</span>
+            <NavLink
+              to="/account"
+              className={({ isActive }) =>
+                cn(
+                  "flex w-full items-center gap-2 rounded-sm px-1.5 py-1.5 text-[13px] transition-colors",
+                  isActive ? "bg-surface-2 font-medium text-fg" : "text-muted hover:bg-surface-2/60 hover:text-fg",
+                )
+              }
+            >
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span className="truncate">{auth.status?.user?.username}</span>
+            </NavLink>
           </div>
         </div>
       </aside>
@@ -126,15 +131,20 @@ function ShellLayout() {
               </span>
             )}
           </NavLink>
-          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Manage Passkeys" title="Passkeys" onClick={() => setPasskeyOpen(true)}>
-            <Fingerprint className="h-4 w-4" />
-          </Button>
-          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Two-Factor Authentication" title="Two-Factor Authentication (2FA)" onClick={() => setTwoFactorOpen(true)}>
-            <ShieldCheck className="h-4 w-4" />
-          </Button>
-          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Change Password" title="Change password" onClick={() => setPasswordOpen(true)}>
-            <KeyRound className="h-4 w-4" />
-          </Button>
+          <NavLink
+            to="/account"
+            className={({ isActive }) =>
+              cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-sm px-2 text-xs font-medium transition-colors",
+                isActive ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg",
+              )
+            }
+            aria-label="Account & Security"
+            title="Account & Security (2FA, Passkeys, Password)"
+          >
+            <ShieldCheck className="h-4 w-4" aria-hidden />
+            <span className="hidden sm:inline">Security</span>
+          </NavLink>
           <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Log out" title="Log out" onClick={logout}>
             <LogOut className="h-4 w-4" />
           </Button>
@@ -170,9 +180,6 @@ function ShellLayout() {
       </nav>
 
       <PanicLockDialog open={panicOpen} onClose={() => setPanicOpen(false)} />
-      <ChangePasswordDialog open={passwordOpen} onClose={() => setPasswordOpen(false)} />
-      <PasskeysDialog open={passkeyOpen} onClose={() => setPasskeyOpen(false)} />
-      <TwoFactorDialog open={twoFactorOpen} onClose={() => setTwoFactorOpen(false)} />
     </div>
   );
 }

@@ -35,7 +35,7 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
 
 - `POST /api/v1/auth/login`
   Body: `{ "username": string, "password": string }`
-  Response `200 OK`: either `{ "user": UserDto, "step_up_valid_until": number }` (sets `mast_session` cookie) or, when TOTP 2FA is enabled, `{ "mfa_required": true, "mfa_challenge_id": string, "methods": ("totp" | "recovery_code" | "passkey")[] }` with **no** session cookie (see §14). Returns `403 forbidden` when `require_strong_auth` is enabled without TOTP (Passkey-only account).
+  Response `200 OK`: either `{ "user": UserDto, "step_up_valid_until": number }` (sets `mast_session` cookie) or, when TOTP 2FA is enabled or `require_strong_auth` is enabled with registered Passkeys, `{ "mfa_required": true, "mfa_challenge_id": string, "methods": ("totp" | "recovery_code" | "passkey")[] }` with **no** session cookie (see §14). Returns `403 forbidden` only if `require_strong_auth` is enabled with no TOTP and no registered Passkeys.
 
 - `POST /api/v1/auth/logout` → `204 No Content` (clears session cookie & deletes DB session)
 
@@ -153,7 +153,7 @@ type VaultDto = {
   - `generic_login` is accepted for `generic_secret` and `http_upstream`; `generate_ssh_ca: true` only for `ssh_target` (the Ed25519 CA private key never leaves the Vault; only `ssh_ca_public_key` is returned).
   - Storing any initial Credential (`static_secret`, `oauth_client`, `generic_login`, `generate_ssh_ca`) requires an unlocked Vault (`423 vault_locked`).
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
-- `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean` and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
+- `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean`, `has_refresh_token?: boolean` (for unlocked OAuth 2.1 Services with stored tokens), and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/services/:id/oauth/start` (step-up required)
   Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[] }`
@@ -608,18 +608,18 @@ type VaultMemberDto = {
 ## 14. v0.4 — 2FA / MFA (TOTP, Recovery Codes & Strong-Auth Policy)
 
 - **Enforced second factor on password login (`POST /api/v1/auth/login`):**
-  - When a User has TOTP 2FA enabled, `POST /api/v1/auth/login` verifies the password, issues **no** `mast_session` cookie, and returns `200 OK`:
+  - When a User has TOTP 2FA enabled, or has `require_strong_auth` enabled with at least one registered Passkey, `POST /api/v1/auth/login` verifies the password, issues **no** `mast_session` cookie, and returns `200 OK`:
     ```json
     {
       "mfa_required": true,
       "mfa_challenge_id": "<opaque-token>",
-      "methods": ["totp", "recovery_code"]
+      "methods": ["totp", "recovery_code", "passkey"]
     }
     ```
-    (`"passkey"` is also listed in `methods` when the User has Passkeys registered; selecting Passkey runs the passwordless WebAuthn assertion flow.)
-  - When `require_strong_auth` is enabled without TOTP, `POST /api/v1/auth/login` rejects password-only login with `403 forbidden` after password verification.
+    (`methods` includes `"totp"` and `"recovery_code"` when TOTP is enabled, and `"passkey"` when the User has registered Passkeys; a Passkey-only `require_strong_auth` account returns `methods: ["passkey"]`.)
+  - When `require_strong_auth` is enabled with neither TOTP nor Passkeys, `POST /api/v1/auth/login` rejects with `403 forbidden`.
   - Challenges expire after 5 minutes, serialize concurrent verification (`409 conflict` if in-flight), are single-use on success, burn after 5 failed attempts, and fail closed if the User's password changes or the account is disabled before completion.
-  - Consecutive failed TOTP/recovery verifications trigger persistent progressive lockout on `user_totp` (5 failures → 30s, 6 → 60s, 7 → 5m, 8+ → 15m; returns `429 rate_limited` and emits `mfa.lockout`). Passkey login is unaffected by TOTP lockout.
+  - Consecutive failed TOTP/recovery verifications trigger persistent progressive lockout on `user_totp` (5 failures → 30s, 6 → 60s, 7 → 5m, 8+ → 15m; returns `429 rate_limited` and emits `mfa.lockout`). Passkey login and Passkey second-factor assertions are unaffected by TOTP lockout.
   - **OIDC SSO note:** Linked OIDC logins establish an `"oidc"` session directly; however, when TOTP or `require_strong_auth` is enabled, mutating local authentication factors (registering/deleting Passkeys, changing password, regenerating recovery codes, disabling 2FA, or turning off `require_strong_auth`) still requires local strong-factor proof (TOTP, recovery code, or Passkey).
 - `POST /api/v1/auth/mfa/verify` (CSRF required)
   Body: `{ "challenge_id": string, "code": string }` (accepts a 6-digit RFC 6238 TOTP code or a `XXXX-XXXX-XXXX` single-use recovery code)
@@ -627,6 +627,14 @@ type VaultMemberDto = {
   - `401 unauthorized`: invalid/replayed TOTP code, invalid/reused recovery code, expired/burned challenge, or password changed concurrently.
   - `409 conflict`: concurrent verification already in progress for the same challenge.
   - `429 rate_limited`: rate limit exceeded or progressive lockout active.
+- `POST /api/v1/auth/mfa/passkey/start` (CSRF required)
+  Body: `{ "challenge_id": string }` (`mfa_challenge_id` from `/auth/login`)
+  Response `200 OK`: `{ "webauthn_challenge_id": string, "publicKey": PublicKeyCredentialRequestOptions }`
+  - Peeks the active MFA challenge without consuming attempts so cancelling a browser prompt allows retry.
+- `POST /api/v1/auth/mfa/passkey/finish` (CSRF required)
+  Body: `{ "challenge_id": string, "webauthn_challenge_id": string, "credential": PublicKeyCredential }`
+  Response `200 OK` + `Set-Cookie: mast_session=...`: `{ "user": UserDto, "step_up_valid_until": number }`
+  - Atomically verifies the WebAuthn assertion bound to `challenge_id` + User, consumes both challenges single-use, records passkey usage, creates a `step_up_method = "passkey"` session, and emits `mfa.verified` (`factor: "passkey"`) + `auth.login` (`method: "password+passkey"`).
 - `POST /api/v1/auth/mfa/totp/setup` (session + CSRF + step-up required; strong local step-up if `require_strong_auth`)
   Response `200 OK` (`Cache-Control: no-store`): `{ "secret_base32": string, "otpauth_uri": string, "issuer": "MAST", "account": string, "digits": 6, "period": 30 }`
   - Generates a 160-bit TOTP secret encrypted at rest under the host key (`XChaCha20-Poly1305` + User-bound AAD + `suite_id`), bound to the initiating session with a 15-minute TTL. Returns `409 conflict` if TOTP is already enabled.

@@ -29,6 +29,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/setup", post(auth_routes::setup))
         .route("/auth/login", post(auth_routes::login))
         .route("/auth/mfa/verify", post(mfa::verify_login))
+        .route("/auth/mfa/passkey/start", post(passkeys::mfa_passkey_start))
+        .route(
+            "/auth/mfa/passkey/finish",
+            post(passkeys::mfa_passkey_finish),
+        )
         .route("/auth/mfa/totp/setup", post(mfa::totp_setup))
         .route("/auth/mfa/totp/confirm", post(mfa::totp_confirm))
         .route("/auth/mfa/totp/disable", post(mfa::totp_disable))

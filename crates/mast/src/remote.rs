@@ -171,6 +171,19 @@ impl Session {
             else {
                 return Err("login response did not set a session cookie".into());
             };
+            let methods = body.get("methods").and_then(Value::as_array);
+            let supports_code = methods.is_none_or(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|m| matches!(m, "totp" | "recovery_code"))
+            });
+            if !supports_code {
+                return Err(
+                    "this account requires a Passkey second factor after password login, which is only supported in a browser (enable TOTP 2FA if you also need CLI login)"
+                        .into(),
+                );
+            }
             let (mut code, mut from_env) = read_mfa_code(&cfg.totp_code_env)?;
             loop {
                 let mfa_resp = client

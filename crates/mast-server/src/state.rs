@@ -156,6 +156,11 @@ pub enum ChallengeKind {
         session_id: SessionId,
         state: PasskeyAuthentication,
     },
+    MfaPasskey {
+        mfa_challenge_id: String,
+        user_id: UserId,
+        state: PasskeyAuthentication,
+    },
 }
 
 /// WebAuthn needs a registrable domain as RP ID. Browsers (and webauthn-rs) reject IP
@@ -675,6 +680,26 @@ impl AppState {
             },
         );
         id
+    }
+
+    /// Inspects an active MFA challenge without claiming or burning it (used by
+    /// `POST /auth/mfa/passkey/start` so retrying a cancelled browser prompt does not
+    /// consume attempts).
+    pub fn peek_mfa_challenge(&self, id: &str) -> Option<(UserId, String)> {
+        if !is_valid_challenge_id_shape(id) {
+            return None;
+        }
+        let now = Instant::now();
+        let mut challenges = self.mfa_challenges_write();
+        let challenge = challenges.get(id)?;
+        if challenge.expires_at <= now || challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS {
+            challenges.remove(id);
+            return None;
+        }
+        Some((
+            challenge.user_id.clone(),
+            challenge.expected_password_hash.clone(),
+        ))
     }
 
     /// Acquires an exclusive in-flight lease on `id`. Rejects malformed, unknown, expired,

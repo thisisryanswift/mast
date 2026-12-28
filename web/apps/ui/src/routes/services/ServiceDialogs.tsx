@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { RotateCcw } from "lucide-react";
+import { useEffect, useId, useState, type FormEvent } from "react";
+import { ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
 import { Dialog } from "@/components/ui/dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 import { Field, Input, Textarea } from "@/components/ui/input";
@@ -65,6 +66,7 @@ function EditServicePanel({
   onSaved: (s: ServiceDto) => void;
 }) {
   const api = useApi();
+  const oauthPanelId = useId();
   const initialOAuth = service.oauth_client;
   const [f, setF] = useState({
     display_name: service.display_name,
@@ -76,7 +78,7 @@ function EditServicePanel({
     allowed_hosts: (service.allowed_hosts ?? []).join(", "),
     path_prefix: service.path_prefix ?? "",
     // oauth21 optional static OAuth client override
-    edit_oauth: service.auth_mode === "oauth21" && !service.has_credential,
+    oauth_open: service.auth_mode === "oauth21" && !service.has_credential,
     client_id: initialOAuth?.client_id ?? "",
     client_secret: "",
     clear_client_secret: false,
@@ -132,7 +134,7 @@ function EditServicePanel({
         f.authorize_url.trim() !== (initialOAuth.authorize_url ?? "") ||
         f.token_url.trim() !== (initialOAuth.token_url ?? "") ||
         f.issuer.trim() !== (initialOAuth.issuer ?? "");
-  const oauthReplacing = isOAuth && f.edit_oauth && oauthFieldsChanged;
+  const oauthReplacing = isOAuth && f.oauth_open && oauthFieldsChanged;
   const hasStoredClient = Boolean(service.has_oauth_client || initialOAuth);
   const willKeepExistingSecret =
     Boolean(initialOAuth?.has_client_secret) && !f.client_secret && !f.clear_client_secret && !(hasUrl && urlChanged);
@@ -240,26 +242,34 @@ function EditServicePanel({
           </div>
         )}
         {isOAuth && (
-          <div className="flex flex-col gap-3 rounded-sm border border-border/80 bg-bg/50 p-3">
-            <label className="flex items-center gap-2 text-sm font-medium text-fg">
-              <input
-                type="checkbox"
-                checked={f.edit_oauth}
-                onChange={(e) =>
-                  setF((s) => ({
-                    ...s,
-                    edit_oauth: e.target.checked,
-                    // Clear any typed secret when collapsing the OAuth section.
-                    client_secret: e.target.checked ? s.client_secret : "",
-                  }))
-                }
-              />
-              {hasStoredClient
-                ? "Edit or replace static OAuth client credentials"
-                : "Configure static OAuth client (optional)"}
-            </label>
-            {f.edit_oauth && (
-              <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-sm border border-border/80 bg-bg/50">
+            <button
+              type="button"
+              aria-expanded={f.oauth_open}
+              aria-controls={oauthPanelId}
+              onClick={() =>
+                setF((s) => ({
+                  ...s,
+                  oauth_open: !s.oauth_open,
+                  // Clear any typed secret when collapsing the OAuth section.
+                  client_secret: s.oauth_open ? "" : s.client_secret,
+                  clear_client_secret: s.oauth_open ? false : s.clear_client_secret,
+                }))
+              }
+              className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium text-fg hover:bg-surface/60"
+            >
+              {f.oauth_open ? (
+                <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+              ) : (
+                <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+              )}
+              <span>Static OAuth client credentials</span>
+              <span className="ml-auto">
+                {hasStoredClient ? <Badge>Configured</Badge> : <span className="text-xs font-normal text-muted">Optional</span>}
+              </span>
+            </button>
+            {f.oauth_open && (
+              <div id={oauthPanelId} className="grid gap-3 border-t border-border/80 p-3 sm:grid-cols-2">
                 {hasStoredClient && !initialOAuth && (
                   <p className="text-xs text-muted sm:col-span-2">
                     A static OAuth client is stored in this Vault. Unlock the Vault to prefill non-secret fields, or

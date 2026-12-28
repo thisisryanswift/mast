@@ -74,6 +74,12 @@ export class MastAdminClient {
   verifyMfaLogin(b: T.MfaVerifyRequest) {
     return this.#post<T.LoginSuccessResponse>("/auth/mfa/verify", b);
   }
+  mfaPasskeyStart(challenge_id: string) {
+    return this.#post<T.MfaPasskeyStartResponse>("/auth/mfa/passkey/start", { challenge_id });
+  }
+  mfaPasskeyFinish(b: T.MfaPasskeyFinishRequest) {
+    return this.#post<T.LoginSuccessResponse>("/auth/mfa/passkey/finish", b);
+  }
   logout() {
     return this.#post<void>("/auth/logout");
   }

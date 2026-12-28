@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { RefreshCw, ShieldCheck, ShieldOff } from "lucide-react";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -7,10 +7,10 @@ import { Alert } from "@/components/ui/alert";
 import { Field, Input } from "@/components/ui/input";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
-import { useResource } from "@/lib/hooks";
+import { useResource, type Resource } from "@/lib/hooks";
 import { errorMessage } from "@/lib/api";
 import { encodeQrMatrix } from "@/lib/qrcode";
-import type { TotpSetupResponse } from "@/lib/types";
+import type { MeResponse, TotpSetupResponse } from "@/lib/types";
 
 function QrSvg({ value }: { value: string }) {
   const matrix = useMemo(() => {
@@ -48,15 +48,17 @@ function QrSvg({ value }: { value: string }) {
   );
 }
 
-/** Manages RFC 6238 TOTP 2FA, single-use recovery codes, and strong-auth login policy. */
-export function TwoFactorDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  if (!open) return null;
-  return <TwoFactorPanel onClose={onClose} />;
-}
-
-function TwoFactorPanel({ onClose }: { onClose: () => void }) {
+/** Inline 2FA / MFA management section used on `/account` and inside `TwoFactorDialog`. */
+export function TwoFactorSection({
+  me,
+  onDoneRecovery,
+  onDirtyChange,
+}: {
+  me: Resource<MeResponse>;
+  onDoneRecovery?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const api = useApi();
-  const me = useResource(() => api.me(), []);
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
   const [code, setCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
@@ -76,18 +78,17 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
   const passkeyCount = me.data?.passkeys.length ?? 0;
   const hasAnyStrongFactor = enabled || passkeyCount > 0;
 
-  const close = () => {
-    if (busy) return;
-    setSetup(null);
-    setCode("");
+  const activeFlow = busy || Boolean(setup || recoveryCodes || regenerating || disabling);
+  useEffect(() => {
+    onDirtyChange?.(activeFlow);
+  }, [activeFlow, onDirtyChange]);
+
+  const dismissRecoveryCodes = () => {
+    if (!ackCodes) return;
     setRecoveryCodes(null);
     setAckCodes(false);
-    setRegenerating(false);
-    setRegenerateCode("");
-    setDisabling(false);
-    setDisableCode("");
-    setError(null);
-    onClose();
+    setNotice("Two-factor authentication is active and your recovery codes have been saved.");
+    onDoneRecovery?.();
   };
 
   const startSetup = async () => {
@@ -225,57 +226,43 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
   if (recoveryCodes) {
     const joined = recoveryCodes.join("\n");
     return (
-      <Dialog
-        open
-        onClose={close}
-        dismissible={ackCodes}
-        title="Save your recovery codes"
-        description="Each code works once if you lose access to your authenticator app. They will not be shown again."
-        footer={
-          <Button variant="primary" disabled={!ackCodes} onClick={close}>
+      <div className="flex flex-col gap-4">
+        <Alert tone="warning" title="Save your recovery codes (shown once only)">
+          Each code works once if you lose access to your authenticator app. Store these codes in your password manager
+          or offline vault before continuing — previous recovery codes are no longer valid.
+        </Alert>
+        <div className="rounded-sm border border-border bg-bg p-3">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-medium text-muted">10 single-use recovery codes</span>
+            <CopyButton value={joined} label="Copy all" />
+          </div>
+          <ul aria-label="Recovery codes" className="grid grid-cols-2 gap-1.5 font-mono text-xs text-fg">
+            {recoveryCodes.map((c) => (
+              <li key={c} className="rounded-sm bg-surface px-2 py-1 text-center">
+                {c}
+              </li>
+            ))}
+          </ul>
+        </div>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={ackCodes} onChange={(e) => setAckCodes(e.target.checked)} />
+          I have saved these recovery codes in a safe place.
+        </label>
+        <div className="flex justify-end">
+          <Button variant="primary" disabled={!ackCodes} onClick={dismissRecoveryCodes}>
             Done
           </Button>
-        }
-      >
-        <div className="flex flex-col gap-4">
-          <Alert tone="warning" title="Shown once only">
-            Store these codes in your password manager or offline vault. Previous recovery codes are no longer valid.
-          </Alert>
-          <div className="rounded-sm border border-border bg-bg p-3">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-medium text-muted">10 single-use recovery codes</span>
-              <CopyButton value={joined} label="Copy all" />
-            </div>
-            <ul aria-label="Recovery codes" className="grid grid-cols-2 gap-1.5 font-mono text-xs text-fg">
-              {recoveryCodes.map((c) => (
-                <li key={c} className="rounded-sm bg-surface px-2 py-1 text-center">
-                  {c}
-                </li>
-              ))}
-            </ul>
-          </div>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={ackCodes} onChange={(e) => setAckCodes(e.target.checked)} />
-            I have saved these recovery codes in a safe place.
-          </label>
         </div>
-      </Dialog>
+      </div>
     );
   }
 
   return (
-    <Dialog
-      open
-      onClose={close}
-      dismissible={!busy}
-      title="Two-Factor Authentication (2FA)"
-      description="Require a 6-digit authenticator app code after password sign-in."
-    >
-      <div className="flex flex-col gap-4">
-        {error && <Alert tone="danger">{error}</Alert>}
-        {notice && <Alert tone="success">{notice}</Alert>}
+    <div className="flex flex-col gap-4">
+      {error && <Alert tone="danger">{error}</Alert>}
+      {notice && <Alert tone="success">{notice}</Alert>}
 
-        {me.loading && !me.data ? (
+      {me.loading && !me.data ? (
           <p className="text-sm text-muted">Loading 2FA status…</p>
         ) : me.error && !me.data ? (
           <div className="flex flex-col gap-3">
@@ -484,16 +471,39 @@ function TwoFactorPanel({ onClose }: { onClose: () => void }) {
               <span className="flex flex-col gap-0.5">
                 <span className="font-medium text-fg">Disable password-only login</span>
                 <span className="text-xs text-muted">
-                  Require a Passkey or 2FA code for sign-in and step-up.{" "}
+                  Require an authenticator code or Passkey second factor after password sign-in (direct Passkey sign-in
+                  also stays available).{" "}
                   {!hasAnyStrongFactor && !requireStrongAuth
                     ? "Register a Passkey or enable 2FA first."
                     : "Configured OIDC SSO, if any, remains available."}
                 </span>
               </span>
-            </label>
-          </div>
-        )}
-      </div>
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Manages RFC 6238 TOTP 2FA, single-use recovery codes, and strong-auth login policy. */
+export function TwoFactorDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  if (!open) return null;
+  return <TwoFactorModal onClose={onClose} />;
+}
+
+function TwoFactorModal({ onClose }: { onClose: () => void }) {
+  const api = useApi();
+  const me = useResource(() => api.me(), []);
+  const [locked, setLocked] = useState(false);
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      dismissible={!locked}
+      title="Two-Factor Authentication (2FA)"
+      description="Require a 6-digit authenticator app code after password sign-in."
+    >
+      <TwoFactorSection me={me} onDoneRecovery={onClose} onDirtyChange={setLocked} />
     </Dialog>
   );
 }

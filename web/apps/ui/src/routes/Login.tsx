@@ -114,7 +114,69 @@ export function LoginPage() {
     }
   };
 
+  const verifyMfaPasskey = async () => {
+    if (!mfaChallenge) return;
+    setBusy("passkey");
+    setError(null);
+    try {
+      const start = await api.mfaPasskeyStart(mfaChallenge.id);
+      const credential = await getPasskeyAssertion(start.publicKey);
+      await api.mfaPasskeyFinish({
+        challenge_id: mfaChallenge.id,
+        webauthn_challenge_id: start.webauthn_challenge_id,
+        credential,
+      });
+      await done();
+    } catch (err) {
+      const msg = errorMessage(err);
+      setError(msg);
+      if (/sign in again|expired/i.test(msg)) {
+        setMfaChallenge(null);
+        setMfaCode("");
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
   if (mfaChallenge) {
+    const hasTotp = mfaChallenge.methods.includes("totp") || mfaChallenge.methods.includes("recovery_code");
+    const hasPasskey = mfaChallenge.methods.includes("passkey");
+    const webauthn = isWebAuthnAvailable();
+    const backButton = (
+      <Button
+        variant="ghost"
+        disabled={!!busy}
+        onClick={() => {
+          setMfaChallenge(null);
+          setMfaCode("");
+          setError(null);
+        }}
+      >
+        <ArrowLeft className="h-4 w-4" /> Back to sign in
+      </Button>
+    );
+
+    if (!hasTotp && hasPasskey) {
+      return (
+        <AuthLayout title="Two-Factor Verification" subtitle={`Confirm with your Passkey for @${username.trim()}.`}>
+          <div className="flex flex-col gap-4">
+            {error && <Alert tone="danger">{error}</Alert>}
+            {webauthn ? (
+              <Button variant="primary" size="lg" onClick={verifyMfaPasskey} loading={busy === "passkey"} disabled={!!busy}>
+                <Fingerprint className="h-4 w-4" /> Verify with Passkey
+              </Button>
+            ) : (
+              <Alert tone="warning" title="Passkey unavailable in this browser">
+                This account requires a Passkey second factor after password sign-in. Open MAST in a WebAuthn-capable browser.
+              </Alert>
+            )}
+            {backButton}
+          </div>
+        </AuthLayout>
+      );
+    }
+
     return (
       <AuthLayout title="Two-Factor Verification" subtitle={`Enter a code for @${username.trim()}.`}>
         <form onSubmit={submitMfa} className="flex flex-col gap-4">
@@ -139,22 +201,12 @@ export function LoginPage() {
           <Button type="submit" variant="primary" size="lg" loading={busy === "mfa"} disabled={!!busy || !mfaCode.trim()}>
             <ShieldCheck className="h-4 w-4" /> Verify &amp; Sign in
           </Button>
-          {mfaChallenge.methods.includes("passkey") && isWebAuthnAvailable() && (
-            <Button size="lg" onClick={passkey} loading={busy === "passkey"} disabled={!!busy}>
-              <Fingerprint className="h-4 w-4" /> Use Passkey instead
+          {hasPasskey && webauthn && (
+            <Button size="lg" onClick={verifyMfaPasskey} loading={busy === "passkey"} disabled={!!busy}>
+              <Fingerprint className="h-4 w-4" /> Verify with Passkey
             </Button>
           )}
-          <Button
-            variant="ghost"
-            disabled={!!busy}
-            onClick={() => {
-              setMfaChallenge(null);
-              setMfaCode("");
-              setError(null);
-            }}
-          >
-            <ArrowLeft className="h-4 w-4" /> Back to sign in
-          </Button>
+          {backButton}
         </form>
       </AuthLayout>
     );

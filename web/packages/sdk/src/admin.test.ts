@@ -115,4 +115,24 @@ describe("MastAdminClient", () => {
       code: "step_up_required",
     });
   });
+
+  it("calls the Passkey second-factor endpoints at contract paths", async () => {
+    const fetch = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(json(200, { webauthn_challenge_id: "wa-1", publicKey: { challenge: "c" } }))
+      .mockResolvedValueOnce(json(200, { user: { id: "u" }, step_up_valid_until: 1 }));
+    const c = new MastAdminClient({ baseUrl: BASE, fetch });
+
+    const start = await c.mfaPasskeyStart("mfa-1");
+    await c.mfaPasskeyFinish({
+      challenge_id: "mfa-1",
+      webauthn_challenge_id: start.webauthn_challenge_id,
+      credential: { id: "cred" },
+    });
+
+    expect(fetch.mock.calls.map(([u, i]) => `${i!.method} ${u}`)).toEqual([
+      `POST ${BASE}/api/v1/auth/mfa/passkey/start`,
+      `POST ${BASE}/api/v1/auth/mfa/passkey/finish`,
+    ]);
+  });
 });

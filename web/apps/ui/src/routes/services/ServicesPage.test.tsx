@@ -243,11 +243,14 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 3" }));
     const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 3" });
 
-    await userEvent.click(within(dialog).getByRole("checkbox", { name: /edit or replace static oauth client/i }));
+    await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
     expect(within(dialog).getByLabelText("Client ID")).toHaveValue("cid-existing");
     expect(within(dialog).getByLabelText("Scopes")).toHaveValue("data:read");
+    // Merely expanding the disclosure to inspect fields must NOT warn about invalidating tokens
+    expect(within(dialog).queryByText(/invalidates stored credentials/i)).not.toBeInTheDocument();
 
     await userEvent.type(within(dialog).getByLabelText("Scopes"), " task:add");
+    expect(within(dialog).getByText(/invalidates stored credentials/i)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
     expect(api.patchService).toHaveBeenCalledWith("td3", {
       oauth_client: {
@@ -258,6 +261,36 @@ describe("ServicesPage — management", () => {
         token_url: "https://api.todoist.com/oauth/access_token",
       },
     });
+  });
+
+  it("shows Auto-refresh ready instead of Credential expired when an OAuth service has a refresh token", async () => {
+    const past = Date.now() - 60_000;
+    const refreshable = service({
+      id: "td-refresh",
+      slug: "todoist",
+      display_name: "Todoist",
+      auth_mode: "oauth21",
+      has_credential: true,
+      has_refresh_token: true,
+      credential_expires_at: past,
+    });
+    const nonRefreshable = service({
+      id: "td-expired",
+      slug: "legacy",
+      display_name: "Legacy OAuth",
+      auth_mode: "oauth21",
+      has_credential: true,
+      has_refresh_token: false,
+      credential_expires_at: past,
+    });
+    renderPage([refreshable, nonRefreshable]);
+
+    const refreshCard = await screen.findByRole("generic", { name: "Service Todoist" });
+    expect(within(refreshCard).getByText("Auto-refresh ready")).toBeInTheDocument();
+    expect(within(refreshCard).queryByText("Credential expired")).not.toBeInTheDocument();
+
+    const expiredCard = screen.getByRole("generic", { name: "Service Legacy OAuth" });
+    expect(within(expiredCard).getByText("Credential expired")).toBeInTheDocument();
   });
 
   it("deletes a Service after typing its slug", async () => {

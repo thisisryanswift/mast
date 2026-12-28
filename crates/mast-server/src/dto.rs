@@ -128,6 +128,19 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
     } else {
         None
     };
+    let has_refresh_token = if service.auth_mode == AuthMode::Oauth21
+        && has_credential
+        && state.is_vault_unlocked(vault)
+    {
+        state
+            .oauth
+            .has_oauth_refresh_token(service)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let credential_expires_at = credentials
         .iter()
         .filter(|c| c.credential_kind != CredentialKind::Oauth21Client)
@@ -177,6 +190,9 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
     });
     if let Some(meta) = oauth_client_meta {
         out["oauth_client"] = meta;
+    }
+    if let Some(has_refresh) = has_refresh_token {
+        out["has_refresh_token"] = json!(has_refresh);
     }
     Ok(out)
 }

@@ -6,13 +6,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mast_core::{OAuthPendingFlow, ServiceId, UserId, now_ms};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use mast_core::{CredentialKind, OAuthPendingFlow, ServiceId, UserId, now_ms};
 use mast_crypto::{Key256, totp_code_for_step};
+use mast_mcp::OAuth21TokenPayload;
 use mast_server::{AppState, ServerConfig};
-use mast_store::{MfaRepo, OAuthFlowRepo, SqliteStore, UserRepo};
+use mast_store::{MfaRepo, OAuthFlowRepo, ServiceRepo, SqliteStore, UserRepo};
 use reqwest::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const PASSWORD: &str = "correct horse battery staple";
 const NEW_PASSWORD: &str = "another very strong passphrase 99";
@@ -889,4 +895,442 @@ async fn service_patch_exposes_safe_oauth_metadata_preserves_secret_and_clears_p
     assert_eq!(move_url.status, StatusCode::OK);
     assert_eq!(move_url.body["service"]["has_oauth_client"], false);
     assert!(move_url.body["service"].get("oauth_client").is_none());
+}
+
+/// Minimal real ES256 (P-256) software WebAuthn authenticator for end-to-end Passkey tests.
+struct SoftEs256Passkey {
+    key_pair: EcdsaKeyPair,
+    cred_id: Vec<u8>,
+    rp_id: String,
+    origin: String,
+    sign_count: u32,
+}
+
+impl SoftEs256Passkey {
+    fn new(rp_id: &str, origin: &str) -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+        Self {
+            key_pair,
+            cred_id: b"mast-soft-es256-cred-id-01".to_vec(),
+            rp_id: rp_id.to_owned(),
+            origin: origin.to_owned(),
+            sign_count: 1,
+        }
+    }
+
+    fn cose_es256_public_key(&self) -> Vec<u8> {
+        let pub_bytes = self.key_pair.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        assert_eq!(pub_bytes[0], 0x04);
+        let x = &pub_bytes[1..33];
+        let y = &pub_bytes[33..65];
+        // CBOR map(5): {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: bstr(32) x, -3: bstr(32) y}
+        let mut out = Vec::with_capacity(80);
+        out.push(0xa5);
+        out.extend_from_slice(&[0x01, 0x02]); // 1: 2
+        out.extend_from_slice(&[0x03, 0x26]); // 3: -7
+        out.extend_from_slice(&[0x20, 0x01]); // -1: 1
+        out.extend_from_slice(&[0x21, 0x58, 0x20]); // -2: bytes(32)
+        out.extend_from_slice(x);
+        out.extend_from_slice(&[0x22, 0x58, 0x20]); // -3: bytes(32)
+        out.extend_from_slice(y);
+        out
+    }
+
+    fn register_response(&self, challenge_b64: &str) -> Value {
+        let client_data = json!({
+            "type": "webauthn.create",
+            "challenge": challenge_b64,
+            "origin": self.origin,
+            "crossOrigin": false,
+        })
+        .to_string();
+        let rp_hash = Sha256::digest(self.rp_id.as_bytes());
+        let cose_key = self.cose_es256_public_key();
+        // authData: rpIdHash(32) || flags(UP|UV|AT = 0x45) || signCount(4) || aaguid(16) || credIdLen(2) || credId || coseKey
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&rp_hash);
+        auth_data.push(0x45);
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(&[0u8; 16]);
+        auth_data.extend_from_slice(&(self.cred_id.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(&self.cred_id);
+        auth_data.extend_from_slice(&cose_key);
+
+        // CBOR attestationObject: {"fmt": "none", "attStmt": {}, "authData": bstr(auth_data)}
+        let mut att = Vec::new();
+        att.push(0xa3);
+        att.extend_from_slice(&[0x63]);
+        att.extend_from_slice(b"fmt");
+        att.extend_from_slice(&[0x64]);
+        att.extend_from_slice(b"none");
+        att.extend_from_slice(&[0x67]);
+        att.extend_from_slice(b"attStmt");
+        att.push(0xa0);
+        att.extend_from_slice(&[0x68]);
+        att.extend_from_slice(b"authData");
+        assert!(auth_data.len() < 256);
+        att.extend_from_slice(&[0x58, auth_data.len() as u8]);
+        att.extend_from_slice(&auth_data);
+
+        let id_b64 = URL_SAFE_NO_PAD.encode(&self.cred_id);
+        json!({
+            "id": id_b64,
+            "rawId": id_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data.as_bytes()),
+                "attestationObject": URL_SAFE_NO_PAD.encode(&att),
+            }
+        })
+    }
+
+    fn assert_response(&mut self, challenge_b64: &str, corrupt_signature: bool) -> Value {
+        let client_data = json!({
+            "type": "webauthn.get",
+            "challenge": challenge_b64,
+            "origin": self.origin,
+            "crossOrigin": false,
+        })
+        .to_string();
+        let rp_hash = Sha256::digest(self.rp_id.as_bytes());
+        let client_hash = Sha256::digest(client_data.as_bytes());
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&rp_hash);
+        auth_data.push(0x05); // UP | UV
+        self.sign_count += 1;
+        auth_data.extend_from_slice(&self.sign_count.to_be_bytes());
+
+        let mut signed = Vec::with_capacity(auth_data.len() + client_hash.len());
+        signed.extend_from_slice(&auth_data);
+        signed.extend_from_slice(&client_hash);
+        let rng = SystemRandom::new();
+        let mut sig = self.key_pair.sign(&rng, &signed).unwrap().as_ref().to_vec();
+        if corrupt_signature {
+            let last = sig.len() - 1;
+            sig[last] ^= 0xff;
+        }
+        let id_b64 = URL_SAFE_NO_PAD.encode(&self.cred_id);
+        json!({
+            "id": id_b64,
+            "rawId": id_b64,
+            "type": "public-key",
+            "response": {
+                "authenticatorData": URL_SAFE_NO_PAD.encode(&auth_data),
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data.as_bytes()),
+                "signature": URL_SAFE_NO_PAD.encode(&sig),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
+    let mut h = Harness::start().await;
+    let (_, _) = h.setup_admin().await;
+    let port = h.base.rsplit(':').next().unwrap();
+    let mut soft = SoftEs256Passkey::new("localhost", &format!("http://localhost:{port}"));
+
+    // 1. Register a real ES256 Passkey (no TOTP enrolled)
+    let reg_start = h
+        .req(
+            Method::POST,
+            "/auth/passkeys/register/start",
+            Some(json!({ "label": "Security Key" })),
+        )
+        .await;
+    assert_eq!(reg_start.status, StatusCode::OK);
+    let reg_ch = reg_start.body["challenge_id"].as_str().unwrap().to_owned();
+    let webauthn_ch = reg_start.body["publicKey"]["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reg_finish = h
+        .req(
+            Method::POST,
+            "/auth/passkeys/register/finish",
+            Some(json!({
+                "challenge_id": reg_ch,
+                "label": "Security Key",
+                "credential": soft.register_response(&webauthn_ch),
+            })),
+        )
+        .await;
+    assert_eq!(
+        reg_finish.status,
+        StatusCode::CREATED,
+        "{:?}",
+        reg_finish.body
+    );
+
+    // 2. Enable require_strong_auth (with Passkey only, no TOTP)
+    let policy = h
+        .req(
+            Method::POST,
+            "/auth/mfa/policy",
+            Some(json!({ "require_strong_auth": true })),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK);
+    assert_eq!(policy.body["require_strong_auth"], true);
+
+    // 3. Logout and sign in with password -> MUST issue a passkey-only MFA challenge, no cookie
+    let _ = h.req(Method::POST, "/auth/logout", None).await;
+    h.cookie = None;
+    let login_a = h
+        .req(
+            Method::POST,
+            "/auth/login",
+            Some(json!({ "username": "alice", "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(login_a.status, StatusCode::OK);
+    assert_eq!(login_a.body["mfa_required"], true);
+    assert_eq!(login_a.body["methods"], json!(["passkey"]));
+    assert!(extract_session_cookie(&login_a.headers).is_none());
+    let mfa_ch_a = login_a.body["mfa_challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // TOTP verify MUST fail closed on a Passkey-only MFA challenge
+    let bad_totp = h
+        .req(
+            Method::POST,
+            "/auth/mfa/verify",
+            Some(json!({ "challenge_id": mfa_ch_a, "code": "123456" })),
+        )
+        .await;
+    assert_eq!(bad_totp.status, StatusCode::UNAUTHORIZED);
+
+    // Bogus / malformed challenge_id fails cleanly on passkey/start
+    let bogus_start = h
+        .req(
+            Method::POST,
+            "/auth/mfa/passkey/start",
+            Some(json!({ "challenge_id": "not-valid" })),
+        )
+        .await;
+    assert_eq!(bogus_start.status, StatusCode::UNAUTHORIZED);
+
+    // 4. Start Passkey second-factor assertion on challenge A, and cross-binding check against B
+    let login_b = h
+        .req(
+            Method::POST,
+            "/auth/login",
+            Some(json!({ "username": "alice", "password": PASSWORD })),
+        )
+        .await;
+    let mfa_ch_b = login_b.body["mfa_challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pk_start_a = h
+        .req(
+            Method::POST,
+            "/auth/mfa/passkey/start",
+            Some(json!({ "challenge_id": mfa_ch_a })),
+        )
+        .await;
+    assert_eq!(pk_start_a.status, StatusCode::OK);
+    let wa_id_a = pk_start_a.body["webauthn_challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wa_ch_a = pk_start_a.body["publicKey"]["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Using challenge A's WebAuthn assertion against MFA challenge B MUST fail closed
+    let cross_bind = h
+        .req(
+            Method::POST,
+            "/auth/mfa/passkey/finish",
+            Some(json!({
+                "challenge_id": mfa_ch_b,
+                "webauthn_challenge_id": wa_id_a,
+                "credential": soft.assert_response(&wa_ch_a, false),
+            })),
+        )
+        .await;
+    assert_eq!(cross_bind.status, StatusCode::UNAUTHORIZED);
+    assert!(h.cookie.is_none());
+
+    // 5. Corrupted Passkey signature fails closed without issuing a session
+    let pk_start_retry = h
+        .req(
+            Method::POST,
+            "/auth/mfa/passkey/start",
+            Some(json!({ "challenge_id": mfa_ch_a })),
+        )
+        .await;
+    assert_eq!(pk_start_retry.status, StatusCode::OK);
+    let bad_wa_id = pk_start_retry.body["webauthn_challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bad_wa_ch = pk_start_retry.body["publicKey"]["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bad_sig = h
+        .req(
+            Method::POST,
+            "/auth/mfa/passkey/finish",
+            Some(json!({
+                "challenge_id": mfa_ch_a,
+                "webauthn_challenge_id": bad_wa_id,
+                "credential": soft.assert_response(&bad_wa_ch, true),
+            })),
+        )
+        .await;
+    assert_eq!(bad_sig.status, StatusCode::UNAUTHORIZED);
+    assert!(h.cookie.is_none());
+
+    // 6. Valid Passkey assertion completes the two-step password + Passkey login
+    let pk_start_ok = h
+        .req(
+            Method::POST,
+            "/auth/mfa/passkey/start",
+            Some(json!({ "challenge_id": mfa_ch_a })),
+        )
+        .await;
+    assert_eq!(pk_start_ok.status, StatusCode::OK);
+    let ok_wa_id = pk_start_ok.body["webauthn_challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ok_wa_ch = pk_start_ok.body["publicKey"]["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ok_finish = h
+        .req(
+            Method::POST,
+            "/auth/mfa/passkey/finish",
+            Some(json!({
+                "challenge_id": mfa_ch_a,
+                "webauthn_challenge_id": ok_wa_id,
+                "credential": soft.assert_response(&ok_wa_ch, false),
+            })),
+        )
+        .await;
+    assert_eq!(ok_finish.status, StatusCode::OK, "{:?}", ok_finish.body);
+    assert_eq!(ok_finish.body["user"]["username"], "alice");
+    assert!(h.cookie.is_some());
+
+    // Reusing the consumed MFA challenge MUST fail closed
+    let reuse_start = h
+        .req_with_cookie(
+            Method::POST,
+            "/auth/mfa/passkey/start",
+            Some(json!({ "challenge_id": mfa_ch_a })),
+            None,
+        )
+        .await;
+    assert_eq!(reuse_start.status, StatusCode::UNAUTHORIZED);
+
+    // The session has strong local step-up (`passkey`) and can inspect audit events
+    let audit = h.req(Method::GET, "/audit", None).await;
+    assert_eq!(audit.status, StatusCode::OK);
+    let events = audit.body["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| {
+        e["event_type"] == "mfa.verified" && e["sanitized_meta"]["factor"] == "passkey"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event_type"] == "auth.login" && e["sanitized_meta"]["method"] == "password+passkey"
+    }));
+
+    // Verify audit chain integrity
+    let verify_audit = h.req(Method::POST, "/audit/verify", None).await;
+    assert_eq!(verify_audit.status, StatusCode::OK);
+    assert_eq!(verify_audit.body["valid"], true);
+}
+
+#[tokio::test]
+async fn service_dto_reports_has_refresh_token_without_exposing_tokens() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+
+    let created = h
+        .req(
+            Method::POST,
+            &format!("/vaults/{vault_id}/services"),
+            Some(json!({
+                "slug": "todoist-refresh",
+                "display_name": "Todoist",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://api.todoist.com/",
+                "auth_mode": "oauth21",
+                "audit_redaction_mode": "keys_only"
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let service_id = ServiceId::from(created.body["service"]["id"].as_str().unwrap());
+    let svc = h
+        .state
+        .store
+        .get_service_by_id(&service_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Store an expired access token WITH a refresh_token -> has_refresh_token = true
+    let expired_at = now_ms() - 60_000;
+    h.state
+        .oauth
+        .store_credential(
+            &svc,
+            CredentialKind::Oauth21Tokens,
+            &OAuth21TokenPayload {
+                access_token: "secret-access-token".into(),
+                refresh_token: Some("secret-refresh-token".into()),
+                token_type: "Bearer".into(),
+                scope: Some("data:read".into()),
+                expires_at_ms: Some(expired_at),
+            },
+            Some(expired_at),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+
+    let got = h
+        .req(Method::GET, &format!("/services/{service_id}"), None)
+        .await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.body["service"]["has_credential"], true);
+    assert_eq!(got.body["service"]["has_refresh_token"], true);
+    assert!(!got.body.to_string().contains("secret-access-token"));
+    assert!(!got.body.to_string().contains("secret-refresh-token"));
+
+    // Replace with an expired access token WITHOUT a refresh_token -> has_refresh_token = false
+    h.state
+        .oauth
+        .store_credential(
+            &svc,
+            CredentialKind::Oauth21Tokens,
+            &OAuth21TokenPayload {
+                access_token: "secret-access-only".into(),
+                refresh_token: None,
+                token_type: "Bearer".into(),
+                scope: Some("data:read".into()),
+                expires_at_ms: Some(expired_at),
+            },
+            Some(expired_at),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    let got_no_refresh = h
+        .req(Method::GET, &format!("/services/{service_id}"), None)
+        .await;
+    assert_eq!(got_no_refresh.status, StatusCode::OK);
+    assert_eq!(got_no_refresh.body["service"]["has_refresh_token"], false);
 }

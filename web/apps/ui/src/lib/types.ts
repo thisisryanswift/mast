@@ -67,6 +67,8 @@ export type LoginMfaRequiredResponse = {
 };
 export type LoginResponse = LoginSuccessResponse | LoginMfaRequiredResponse;
 export type MfaVerifyRequest = { challenge_id: string; code: string };
+export type MfaPasskeyStartResponse = { webauthn_challenge_id: string; publicKey: JsonRequestOptions };
+export type MfaPasskeyFinishRequest = { challenge_id: string; webauthn_challenge_id: string; credential: object };
 export type MfaStatusDto = {
   totp_enabled: boolean;
   recovery_codes_remaining: number;
@@ -197,6 +199,7 @@ export type ServiceDto = {
   has_credential: boolean;
   has_oauth_client?: boolean;
   oauth_client?: OAuthClientSummaryDto;
+  has_refresh_token?: boolean;
   credential_expires_at: number | null;
   allow_break_glass_checkout?: boolean;
   static_header_name?: string | null;

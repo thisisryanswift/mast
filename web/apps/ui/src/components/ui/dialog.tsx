@@ -11,14 +11,26 @@ export type DialogProps = {
   children?: ReactNode;
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
-  /** Prevent closing via Escape/backdrop (e.g. while a one-time secret is displayed). */
+  /** Prevent closing via Escape or close button (e.g. while a one-time secret is displayed). */
   dismissible?: boolean;
+  /** Allow clicking the dimmed backdrop to close the dialog (defaults to false to prevent accidental loss). */
+  closeOnBackdrop?: boolean;
 };
 
 const widths = { sm: "sm:max-w-sm", md: "sm:max-w-lg", lg: "sm:max-w-2xl" } as const;
 
 /** Accessible modal: role=dialog, aria-modal, labelled, Escape to close, focus moved inside. */
-export function Dialog({ open, onClose, title, description, children, footer, size = "md", dismissible = true }: DialogProps) {
+export function Dialog({
+  open,
+  onClose,
+  title,
+  description,
+  children,
+  footer,
+  size = "md",
+  dismissible = true,
+  closeOnBackdrop = false,
+}: DialogProps) {
   const titleId = useId();
   const descId = useId();
   const panel = useRef<HTMLDivElement>(null);
@@ -58,7 +70,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       <div
         className="absolute inset-0 bg-scrim"
         aria-hidden
-        onClick={() => dismissible && onClose()}
+        onClick={() => dismissible && closeOnBackdrop && onClose()}
       />
       <div
         ref={panel}
