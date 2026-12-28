@@ -324,12 +324,15 @@ export type OAuthStartRequest = {
    * any, the provider's default. The server refuses an empty list.
    */
   scopes?: string[];
+  /** Skips MAST's Client ID Metadata Document, for providers that cannot reach MAST. */
+  prefer_dcr?: boolean;
 };
 export type OAuthStartResponse = {
   state: string;
   authorize_url: string;
   redirect_uri: string;
   callback_mode: OAuthCallbackMode;
+  registration_method: "static" | "cimd" | "dcr";
   expires_at: number;
 };
 /** Scopes to choose from before `oauth/start`. */

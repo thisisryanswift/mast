@@ -30,6 +30,8 @@ const REFRESH_WINDOW_MS: i64 = 60_000;
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// For a whole discovery that a User waits for, which takes up to six requests.
 const SCOPE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+/// For the check afterwards, which may have to wait for an edit or a token refresh.
+const SCOPE_RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const ROTATION_RETRIES: u32 = 20;
 const ROTATION_RETRY_DELAY: Duration = Duration::from_millis(25);
 
@@ -45,6 +47,19 @@ pub struct OAuth21ClientSecretPayload {
     /// (`client_secret_basic`) instead of POST form parameters (`client_secret_post`).
     #[serde(default)]
     pub basic_auth: bool,
+}
+
+impl OAuth21ClientSecretPayload {
+    /// Whether nothing that matters to an enrollment differs.
+    fn is_same(&self, other: &Self) -> bool {
+        self.client_id == other.client_id
+            && self.client_secret == other.client_secret
+            && self.authorization_endpoint == other.authorization_endpoint
+            && self.token_endpoint == other.token_endpoint
+            && self.issuer == other.issuer
+            && self.scopes == other.scopes
+            && self.basic_auth == other.basic_auth
+    }
 }
 
 #[derive(Deserialize, Serialize, ZeroizeOnDrop)]
@@ -497,35 +512,44 @@ impl<S: Store + ?Sized> OAuthManager<S> {
     /// Vault or an unreadable Service configuration is an error, as it is for enrollment.
     pub async fn scope_options(&self, service: &Service) -> MastResult<ScopeOptions> {
         require_oauth(service)?;
-        let (configured, configured_truncated) = match self.read_oauth_client(service).await? {
-            Some(client) => presentable_scopes(&client.scopes),
-            None => (Vec::new(), false),
-        };
+        let client = self.read_oauth_client(service).await?;
         let resource = service_endpoint(service)?;
         // Refuse an unreadable policy instead of reporting it as failed discovery.
         service_egress_policy(service)?;
-        let discovery = async {
-            let found = self
-                .discover(resource.as_str(), &DiscoveryPolicy::Saved(service))
-                .await;
-            // Nor offer one endpoint's scopes for another.
+        let saved = DiscoveryPolicy::Saved(service);
+        let discovery = self.discover(resource.as_str(), &saved);
+        let found = tokio::time::timeout(SCOPE_DISCOVERY_TIMEOUT, discovery).await;
+        // Whatever came of it: never describe an endpoint or a client that was replaced
+        // meanwhile, because enrollment would use the new one.
+        tokio::time::timeout(SCOPE_RECHECK_TIMEOUT, async {
             let guard = self.lock_service_credentials(&service.id).await;
-            self.reload_locked(&guard, service).await?;
-            Ok::<_, MastError>(found)
-        };
-        let (supported, discovery_error) =
-            match tokio::time::timeout(SCOPE_DISCOVERY_TIMEOUT, discovery).await {
-                Ok(Ok(Ok(metadata))) => (metadata.scopes_supported, None),
-                Ok(Ok(Err(MastError::Upstream(reason) | MastError::Validation(reason)))) => {
-                    (Vec::new(), Some(reason))
-                }
-                Ok(Ok(Err(MastError::Forbidden(_)))) => {
-                    let reason = "OAuth discovery is blocked by the Service's egress policy";
-                    (Vec::new(), Some(reason.into()))
-                }
-                Ok(Ok(Err(error)) | Err(error)) => return Err(error),
-                Err(_) => (Vec::new(), Some("OAuth discovery timed out".into())),
+            let current = self.reload_locked(&guard, service).await?;
+            let current = self.read_oauth_client_locked(&guard, &current).await?;
+            let unchanged = match (&client, &current) {
+                (Some(before), Some(now)) => before.is_same(now),
+                (before, now) => before.is_none() && now.is_none(),
             };
+            unchanged.then_some(()).ok_or_else(|| {
+                MastError::Conflict("The Service's OAuth client changed; retry".into())
+            })
+        })
+        .await
+        .map_err(|_| MastError::Conflict("The Service is being changed; retry".into()))??;
+        let (supported, discovery_error) = match found {
+            Ok(Ok(metadata)) => (metadata.scopes_supported, None),
+            Ok(Err(MastError::Upstream(reason) | MastError::Validation(reason))) => {
+                (Vec::new(), Some(reason))
+            }
+            Ok(Err(MastError::Forbidden(_))) => {
+                let reason = "OAuth discovery is blocked by the Service's egress policy";
+                (Vec::new(), Some(reason.into()))
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => (Vec::new(), Some("OAuth discovery timed out".into())),
+        };
+        let (configured, configured_truncated) = client.map_or_else(Default::default, |client| {
+            presentable_scopes(&client.scopes)
+        });
         Ok(ScopeOptions {
             supported,
             configured,
@@ -776,12 +800,14 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let client = &pending.registration.client;
         require_secure_discovery(&resource, &endpoint_url(&client.authorization_endpoint)?)?;
         require_secure_discovery(&resource, &endpoint_url(&client.token_endpoint)?)?;
-        let configured = split_scopes(&client.scopes);
-        if scopes.is_empty() && configured.is_empty() && !client.scopes.is_empty() {
+        // Also entries of tabs or other whitespace, from before scopes were validated on save.
+        let blank = client.scopes.iter().all(|entry| entry.trim().is_empty());
+        if scopes.is_empty() && blank && !client.scopes.is_empty() {
             return Err(MastError::Validation(
                 "The OAuth client's configured scopes are blank; edit them first".into(),
             ));
         }
+        let configured = split_scopes(&client.scopes);
         let scopes = if scopes.is_empty() {
             &configured
         } else {
@@ -965,14 +991,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             let (_, configured): (_, OAuth21ClientSecretPayload) = self
                 .required_payload(&service, CredentialKind::Oauth21Client)
                 .await?;
-            if configured.client_id != client.client_id
-                || configured.client_secret != client.client_secret
-                || configured.authorization_endpoint != client.authorization_endpoint
-                || configured.token_endpoint != client.token_endpoint
-                || configured.issuer != client.issuer
-                || configured.scopes != client.scopes
-                || configured.basic_auth != client.basic_auth
-            {
+            if !configured.is_same(client) {
                 return Err(MastError::Conflict(
                     "OAuth client changed during enrollment; restart OAuth".into(),
                 ));

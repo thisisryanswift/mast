@@ -279,6 +279,44 @@ describe("ConnectOAuthDialog keeps to the choice on screen", () => {
     expect(box("agentic")).not.toBeChecked();
   });
 
+  it("drops an earlier sensitive choice when the provider's answer comes after choosing Custom again", async () => {
+    let answer!: (m: OAuthMetadataResponse) => void;
+    const { api } = setup({ oauthMetadata: () => new Promise((resolve) => (answer = resolve)) });
+    await custom();
+    const typeExtra = (text: string) => userEvent.type(screen.getByLabelText("Additional scopes"), text);
+    await typeExtra("agentic manual");
+    await userEvent.click(screen.getByRole("radio", { name: "Provider default" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Custom scopes" }));
+    // Chosen after entering Custom again, so it stays.
+    await typeExtra(" cards:read");
+    await act(async () => answer(META));
+    expect(box("agentic")).not.toBeChecked();
+    expect(box("cards:read")).toBeChecked();
+    expect(screen.getByLabelText("Additional scopes")).toHaveValue("manual cards:read");
+    expect((await start(api))[1].scopes).toEqual(["cards:read", "manual"]);
+  });
+
+  it("keeps a sensitive scope typed again after choosing Custom again, also across a failed load", async () => {
+    const { api } = setup();
+    vi.mocked(api.oauthMetadata).mockResolvedValueOnce({
+      ...META,
+      scopes_supported: [],
+      sensitive_scopes: [],
+      discovery_error: "OAuth discovery timed out",
+    });
+    await custom();
+    await screen.findByRole("alert");
+    const extra = () => screen.getByLabelText("Additional scopes");
+    await userEvent.type(extra(), "agentic cards:read");
+    await userEvent.click(screen.getByRole("radio", { name: "Provider default" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Custom scopes" }));
+    await userEvent.clear(extra());
+    await userEvent.type(extra(), "agentic");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByRole("list", { name: "Scopes" });
+    expect((await start(api))[1].scopes).toEqual(["agentic"]);
+  });
+
   it("warns instead of counting when configured scopes cannot all be shown", async () => {
     setup({ oauthMetadata: async () => ({ ...META, configured_scopes: ["mail.read"], configured_scopes_truncated: true }) });
     await toggleSection();
@@ -292,8 +330,45 @@ describe("ConnectOAuthDialog keeps to the choice on screen", () => {
     setup({ oauthMetadata: async () => ({ ...META, configured_scopes_truncated: true }) });
     await custom();
     await screen.findByRole("list", { name: "Scopes" });
+    expect(screen.getByRole("radio", { name: "Provider default" })).toHaveAccessibleDescription(
+      "Requests the scopes configured on this OAuth client, which cannot be shown.",
+    );
     for (const checkbox of screen.getAllByRole("checkbox")) expect(checkbox).not.toBeChecked();
     expect(startButton()).toBeDisabled();
+  });
+});
+
+describe("ConnectOAuthDialog when the Service changes meanwhile", () => {
+  const conflict = () => new ApiError(409, "conflict", "Service endpoint changed; retry");
+
+  it.each(["Provider default", "Custom scopes"])("blocks %s until the Service is reloaded", async (mode) => {
+    let fail!: (e: Error) => void;
+    const moved = service({ upstream_url: "https://moved.example.com/mcp" });
+    const { api } = setup({ getService: async () => ({ service: moved }) });
+    vi.mocked(api.oauthMetadata).mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)));
+    await custom();
+    await userEvent.type(screen.getByLabelText("Additional scopes"), "for.the.old.one");
+    await userEvent.click(screen.getByRole("radio", { name: mode }));
+
+    await act(async () => fail(conflict()));
+    expect(screen.getByRole("alert")).toHaveTextContent("Service endpoint changed; retry");
+    expect(startButton()).toBeDisabled();
+    expect(screen.getByRole("radio", { name: mode })).toBeDisabled();
+    await userEvent.click(startButton());
+
+    // A reload that fails for another reason does not lift it.
+    vi.mocked(api.oauthMetadata).mockRejectedValueOnce(new ApiError(423, "vault_locked", "Vault is locked"));
+    await userEvent.click(screen.getByRole("button", { name: "Reload Service" }));
+    expect(await screen.findByText(/Vault is locked/)).toBeInTheDocument();
+    expect(startButton()).toBeDisabled();
+    expect(api.oauthStart).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Reload Service" }));
+    expect(await screen.findByText("https://moved.example.com/mcp")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(startButton()).toBeEnabled();
+    const [, body] = await start(api);
+    expect(body.scopes).toEqual(mode === "Custom scopes" ? ["mail.read", "mail.search"] : undefined);
   });
 });
 

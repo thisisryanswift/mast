@@ -39,7 +39,9 @@ export function ConnectOAuthDialog({
 
 function ConnectOAuth({ service, onConnected }: { service: ServiceDto; onConnected: (s: ServiceDto) => void }) {
   const api = useApi();
-  const scopes = useScopeSelection(service);
+  // Set when the Service was changed by someone else and loaded again.
+  const [reloaded, setReloaded] = useState<ServiceDto | null>(null);
+  const scopes = useScopeSelection(reloaded ?? service, setReloaded);
   const summaryId = useId();
   const [mode, setMode] = useState<OAuthCallbackMode>("server_callback");
   const [flow, setFlow] = useState<OAuthStartResponse | null>(null);
@@ -106,8 +108,23 @@ function ConnectOAuth({ service, onConnected }: { service: ServiceDto; onConnect
         </Alert>
       ) : !flow ? (
         <>
+          {scopes.conflict ? (
+            <Alert tone="warning" title="This Service was changed">
+              <p>{scopes.loadError ?? scopes.conflict}. Reload it to see what would be requested now.</p>
+              <Button size="sm" className="mt-2" onClick={scopes.reload} loading={scopes.loading} disabled={busy}>
+                Reload Service
+              </Button>
+            </Alert>
+          ) : (
+            reloaded && (
+              <Alert tone="info" title="Service reloaded">
+                It connects to <code className="break-all font-mono">{reloaded.upstream_url}</code>. Check the scopes
+                again before starting.
+              </Alert>
+            )
+          )}
           {/* What is being started is fixed, so nothing on screen may change to something else. */}
-          <fieldset disabled={busy} className="flex min-w-0 flex-col gap-4">
+          <fieldset disabled={busy || !!scopes.conflict} className="flex min-w-0 flex-col gap-4">
             <Tabs
               items={[
                 { key: "server_callback", label: "Direct callback" },

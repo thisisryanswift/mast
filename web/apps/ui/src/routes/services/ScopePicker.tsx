@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
 import { useApi } from "@/app/ApiContext";
-import { errorMessage } from "@/lib/api";
+import { ApiError, errorMessage } from "@/lib/api";
 import type { OAuthMetadataResponse, ServiceDto } from "@/lib/types";
 
 /** RFC 6749 scope-token, as the server checks it. */
@@ -16,13 +16,18 @@ const MAX_BYTES = 8192;
 
 type Mode = "default" | "custom";
 
+const NONE: ReadonlySet<string> = new Set();
+
+const splitScopes = (text: string) => text.split(/[\s,]+/).filter(Boolean);
+
 const plural = (n: number) => `${n} scope${n === 1 ? "" : "s"}`;
 
 /**
  * Which scopes to request for one Service. Mount it per Service (`key={service.id}`): the choice
  * and the provider's scopes belong to that Service, and unmounting drops a pending request.
+ * `onReload` receives the Service again after someone else changed it.
  */
-export function useScopeSelection(service: ServiceDto) {
+export function useScopeSelection(service: ServiceDto, onReload: (service: ServiceDto) => void) {
   const api = useApi();
   const [mode, setMode] = useState<Mode>("default");
   // `null` until the User chooses anything: the starting choice then follows the metadata.
@@ -30,24 +35,41 @@ export function useScopeSelection(service: ServiceDto) {
   const [extra, setExtra] = useState("");
   const [metadata, setMetadata] = useState<OAuthMetadataResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  // 0 until the section is first opened, so that plain connections contact no provider early.
-  const [attempt, setAttempt] = useState(0);
+  // Set once the server says that the Service changed under this dialog, until all is reloaded.
+  const [conflict, setConflict] = useState<string | null>(null);
+  // Chosen before Custom was last entered, while it was unknown which scopes are sensitive.
+  const [unreviewed, setUnreviewed] = useState<ReadonlySet<string>>(NONE);
+  // `null` until the section is first opened, so that plain connections contact no provider early.
+  const [request, setRequest] = useState<{ reload: boolean } | null>(null);
 
   useEffect(() => {
-    if (!attempt) return;
-    const request = new AbortController();
+    if (!request) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     setMetadata(null);
     setLoadError(null);
-    api.oauthMetadata(service.id, request.signal).then(
-      (m) => {
-        if (!request.signal.aborted) setMetadata(m);
-      },
-      (e: unknown) => {
-        if (!request.signal.aborted) setLoadError(errorMessage(e));
-      },
-    );
-    return () => request.abort();
-  }, [api, service.id, attempt]);
+    const load = async () => {
+      const fresh = request.reload ? (await api.getService(service.id)).service : null;
+      if (signal.aborted) return;
+      const found = await api.oauthMetadata(service.id, signal);
+      if (signal.aborted) return;
+      if (fresh) onReload(fresh);
+      setConflict(null);
+      setMetadata(found);
+    };
+    load().catch((e: unknown) => {
+      if (signal.aborted) return;
+      setLoadError(errorMessage(e));
+      if (e instanceof ApiError && e.status === 409) {
+        // Whatever was chosen was meant for the Service as it was.
+        setConflict(errorMessage(e));
+        setPicked(null);
+        setExtra("");
+        setUnreviewed(NONE);
+      }
+    });
+    return () => controller.abort();
+  }, [api, service.id, request, onReload]);
 
   const truncated = metadata?.configured_scopes_truncated ?? false;
   const configured = useMemo(
@@ -69,7 +91,20 @@ export function useScopeSelection(service: ServiceDto) {
     return new Set([...supported].filter((s) => !sensitive.has(s) && (unconfigured || own.has(s))));
   }, [picked, metadata, truncated, supported, sensitive]);
 
-  const typed = useMemo(() => new Set(extra.split(/[\s,]+/).filter(Boolean)), [extra]);
+  const typed = useMemo(() => new Set(splitScopes(extra)), [extra]);
+  /** Unselects listed scopes, however they were selected. */
+  const remove = (gone: ReadonlySet<string>) => {
+    if ([...typed].some((s) => gone.has(s))) setExtra([...typed].filter((s) => !gone.has(s)).join(" "));
+    return new Set([...checked].filter((s) => !gone.has(s)));
+  };
+
+  // The answer that says which scopes are sensitive also applies to what was chosen before
+  // Custom was entered again. Done while rendering, so that they are never shown selected.
+  const classified = !!metadata && !metadata.discovery_error;
+  if (classified && unreviewed.size) {
+    setPicked(remove(new Set([...unreviewed].filter((s) => sensitive.has(s)))));
+    setUnreviewed(NONE);
+  }
   const invalid = [...typed].filter((s) => !SCOPE.test(s));
   // A listed scope counts as selected whether it was checked or typed, and every control below
   // changes both, so none of them can leave it behind.
@@ -77,10 +112,11 @@ export function useScopeSelection(service: ServiceDto) {
   const added = [...typed].filter((s) => !listed.includes(s));
   const chosen = [...selected, ...added];
   const bytes = chosen.join(" ").length;
-  const loading = attempt > 0 && !metadata && !loadError;
+  const loading = !!request && !metadata && !loadError;
 
   let problem: string | null = null;
-  if (mode === "custom") {
+  if (conflict) problem = loading ? "Reloading the Service…" : "Reload the Service before starting.";
+  else if (mode === "custom") {
     // The checklist is about to change, and with it what would be requested.
     if (loading) problem = "Loading the provider’s scopes…";
     else if (invalid.length) problem = `Not a valid scope: ${invalid[0]}`;
@@ -92,7 +128,9 @@ export function useScopeSelection(service: ServiceDto) {
   }
 
   let summary: string;
-  if (mode === "default") {
+  if (conflict) {
+    summary = "Nothing can be requested yet";
+  } else if (mode === "default") {
     summary = truncated
       ? "Requesting every scope configured on this OAuth client, including some that cannot be shown"
       : configured.length
@@ -109,24 +147,24 @@ export function useScopeSelection(service: ServiceDto) {
     ].join(" · ");
   }
 
-  /** Unselects listed scopes, however they were selected. */
-  const remove = (gone: ReadonlySet<string>) => {
-    if ([...typed].some((s) => gone.has(s))) setExtra([...typed].filter((s) => !gone.has(s)).join(" "));
-    return new Set([...checked].filter((s) => !gone.has(s)));
-  };
-
   return {
     mode,
     /** Custom always starts without sensitive scopes, also the second time. */
     setMode: (next: Mode) => {
-      if (next === "custom" && mode !== "custom" && picked) setPicked(remove(sensitive));
+      if (next === "custom" && mode !== "custom" && picked) {
+        if (classified) setPicked(remove(sensitive));
+        else setUnreviewed(new Set([...checked, ...typed]));
+      }
       setMode(next);
     },
     metadata,
     loading,
     loadError,
-    load: () => setAttempt((n) => n || 1),
-    retry: () => setAttempt((n) => n + 1),
+    conflict,
+    load: () => setRequest((r) => r ?? { reload: false }),
+    retry: () => setRequest({ reload: false }),
+    /** After a `conflict`: fetches the Service again too. */
+    reload: () => setRequest({ reload: true }),
     configured,
     truncated,
     listed,
@@ -138,12 +176,16 @@ export function useScopeSelection(service: ServiceDto) {
       const next = remove(new Set(scopes.filter((s) => !on(s))));
       for (const s of scopes) if (on(s)) next.add(s);
       setPicked(next);
+      setUnreviewed(new Set([...unreviewed].filter((s) => !scopes.includes(s))));
     },
     extra,
     /** Typing is a choice too: scopes that arrive later must not be added to it. */
     setExtra: (text: string) => {
       setPicked(checked);
       setExtra(text);
+      // A name that is removed and typed again was chosen just now.
+      const kept = new Set([...checked, ...splitScopes(text)]);
+      setUnreviewed(new Set([...unreviewed].filter((s) => kept.has(s))));
     },
     invalid,
     summary,
@@ -167,7 +209,9 @@ export function ScopePicker({ selection: s }: { selection: ScopeSelection }) {
   const hints: Record<Mode, string> = {
     default: s.configured.length
       ? `Requests the scopes configured on this OAuth client${s.truncated ? ", including some not shown" : ""}: ${s.configured.join(", ")}`
-      : "Names no scopes, so the provider decides what to offer or grant.",
+      : s.truncated
+        ? "Requests the scopes configured on this OAuth client, which cannot be shown."
+        : "Names no scopes, so the provider decides what to offer or grant.",
     custom: "Requests only the scopes you choose. Sensitive ones start unchecked.",
   };
 
@@ -233,7 +277,8 @@ function CustomScopes({ selection: s }: { selection: ScopeSelection }) {
   const term = search.trim().toLowerCase();
   const shown = term ? s.listed.filter((scope) => scope.toLowerCase().includes(term)) : s.listed;
   const safe = (scope: string) => s.supported.has(scope) && !s.sensitive.has(scope);
-  const failure = s.loadError ?? s.metadata?.discovery_error;
+  // The dialog itself reports a conflict, and scopes entered by hand do not get around it.
+  const failure = s.conflict ? null : (s.loadError ?? s.metadata?.discovery_error);
 
   return (
     <>

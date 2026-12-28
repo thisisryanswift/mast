@@ -3475,21 +3475,44 @@ async fn oauth_metadata_makes_no_request_under_a_withdrawn_policy() {
     let issuer = ScopeUpstream::start().await;
     resource.advertise(json!(["mail.read"]), Value::Null);
     *resource.issuer.lock().unwrap() = Some(issuer.base.clone());
-    for (slug, edit, expected) in [
-        ("same", json!({"display_name": "Renamed"}), StatusCode::OK),
+    let read = resource.static_client(json!(["read"]));
+    let wider = resource.static_client(json!(["read", "admin"]));
+    for (slug, client, edit, expected) in [
+        (
+            "same",
+            Value::Null,
+            json!({"display_name": "Renamed"}),
+            StatusCode::OK,
+        ),
+        (
+            "same-static",
+            read.clone(),
+            json!({"display_name": "Renamed"}),
+            StatusCode::OK,
+        ),
+        // Same endpoints, but the default would now request more than the answer shows.
+        ("rescoped", read, wider.clone(), StatusCode::CONFLICT),
+        ("static-added", Value::Null, wider, StatusCode::CONFLICT),
         (
             "narrowed",
+            Value::Null,
             json!({"proxy_config": {"allow_loopback": false}}),
             StatusCode::OK,
         ),
-        ("disabled", json!({"enabled": false}), StatusCode::FORBIDDEN),
+        (
+            "disabled",
+            Value::Null,
+            json!({"enabled": false}),
+            StatusCode::FORBIDDEN,
+        ),
         (
             "moved",
+            Value::Null,
             json!({"upstream_url": "https://moved.example.test/mcp"}),
             StatusCode::CONFLICT,
         ),
     ] {
-        let path = resource.service(&mut h, &vault, slug, Value::Null).await;
+        let path = resource.service(&mut h, &vault, slug, client).await;
         let release = Arc::new(tokio::sync::Notify::new());
         *resource.pause.lock().unwrap() = Some(release.clone());
         resource.hits.lock().unwrap().clear();
@@ -3511,7 +3534,8 @@ async fn oauth_metadata_makes_no_request_under_a_withdrawn_policy() {
         let reply = pending.await.unwrap();
         assert_eq!(reply.status, expected, "{slug}: {:?}", reply.body);
         let contacted = !issuer.hits.lock().unwrap().is_empty();
-        assert_eq!(contacted, slug == "same", "{slug}");
+        let same_endpoint = !matches!(slug, "narrowed" | "disabled" | "moved");
+        assert_eq!(contacted, same_endpoint, "{slug}");
         if slug == "narrowed" {
             assert_eq!(reply.body["scopes_supported"], json!([]));
             let reason = reply.body["discovery_error"].as_str().unwrap();
@@ -3578,6 +3602,14 @@ async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete()
             Some(many.join(" ")),
         ),
         (vec![" ".to_owned()], vec![], true, None),
+        (vec!["\t".to_owned()], vec![], true, None),
+        (vec!["\n".to_owned(), "".to_owned()], vec![], true, None),
+        (
+            vec!["\u{a0}".to_owned(), " \t ".to_owned()],
+            vec![],
+            true,
+            None,
+        ),
     ] {
         let payload = mast_mcp::OAuth21ClientSecretPayload {
             client_id: "static".into(),
@@ -3615,6 +3647,15 @@ async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete()
         } else {
             // Not turned into a request for the provider default.
             assert_eq!(start.status, StatusCode::UNPROCESSABLE_ENTITY);
+            // Naming the scopes still works.
+            let named = h
+                .post(
+                    &format!("{path}/oauth/start"),
+                    json!({"callback_mode": "paste_redirect", "scopes": ["read"]}),
+                )
+                .await;
+            let url = named.body["authorize_url"].as_str().unwrap();
+            assert_eq!(query_param(url, "scope").as_deref(), Some("read"));
         }
     }
 }
