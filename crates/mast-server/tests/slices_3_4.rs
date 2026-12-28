@@ -2102,7 +2102,8 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
 
     // Drives login → (mock IdP authorize) → callback; returns the callback response.
     let sso_client = h.client.clone();
-    let sso_base = h.base.clone();
+    // The server's public URL is `http://127.0.0.1:<port>`; browsers belong on `localhost`.
+    let sso_base = h.base.replace("127.0.0.1", "localhost");
     let sso = |subject: &'static str, email: &'static str, verified: bool| {
         let client = sso_client.clone();
         let base = sso_base.clone();
@@ -2164,6 +2165,16 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
         }
     };
 
+    // Someone who opened the numeric address is sent there first, before any cookie is set. The
+    // cookie, which is good for one host only, then comes back with the callback.
+    let numeric = h.get("/api/v1/auth/oidc/login?provider=mock").await;
+    assert_eq!(numeric.status, StatusCode::FOUND);
+    assert_eq!(
+        numeric.headers[LOCATION],
+        format!("{sso_base}/api/v1/auth/oidc/login?provider=mock")
+    );
+    assert!(!numeric.headers.contains_key(SET_COOKIE));
+
     // Unknown email: fail closed, no session, never auto-provisioned.
     let stranger = sso("sub-stranger", "stranger@example.test", true).await;
     assert_eq!(stranger.status(), StatusCode::FOUND);
@@ -2193,7 +2204,7 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
     // Missing browser binding cookie (Login CSRF attempt) is rejected.
     let csrf_login = h
         .client
-        .get(format!("{}/api/v1/auth/oidc/login?provider=mock", h.base))
+        .get(format!("{sso_base}/api/v1/auth/oidc/login?provider=mock"))
         .send()
         .await
         .unwrap();
@@ -2843,10 +2854,11 @@ async fn oidc_exchange_never_connects_to_a_private_provider_without_opt_in() {
     let ids = providers.clone().map(|p| p.id);
     let mut h = Harness::start_with(move |config| config.oidc_providers = providers.into()).await;
     h.setup().await;
+    let browser = h.base.replace("127.0.0.1", "localhost");
     for id in ids {
         let login = h
             .client
-            .get(format!("{}/api/v1/auth/oidc/login", h.base))
+            .get(format!("{browser}/api/v1/auth/oidc/login"))
             .query(&[("provider", &id)])
             .send()
             .await
@@ -2857,7 +2869,7 @@ async fn oidc_exchange_never_connects_to_a_private_provider_without_opt_in() {
         let state = query_param(login.headers()[LOCATION].to_str().unwrap(), "state").unwrap();
         let callback = h
             .client
-            .get(format!("{}/api/v1/auth/oidc/callback", h.base))
+            .get(format!("{browser}/api/v1/auth/oidc/callback"))
             .query(&[("code", "abc"), ("state", state.as_str())])
             .header(COOKIE, cookie)
             .send()

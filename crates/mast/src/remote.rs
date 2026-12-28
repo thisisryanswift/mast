@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use mast_core::{SecretString, now_ms};
 use mast_policy::GrantPreset;
+use mast_server::auth::is_session_token;
 use reqwest::Method;
 use reqwest::header::{COOKIE, HeaderValue, SET_COOKIE};
 use serde::{Deserialize, Serialize};
@@ -215,13 +216,6 @@ pub(crate) fn new_session(
         })),
         _ => Err("the server sent an invalid session cookie".into()),
     }
-}
-
-fn is_session_token(token: &str) -> bool {
-    !token.is_empty()
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// An environment variable that selects whom to act as. Present but unusable is an error, never

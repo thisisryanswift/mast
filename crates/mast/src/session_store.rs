@@ -2,8 +2,9 @@
 //!
 //! A cached session is as powerful as its User's password until it expires, so the file must be
 //! the User's own regular file with mode `0600`, in their own `0700` directory. Anything else is
-//! refused, never repaired. The directory is opened once, and everything in it is reached
-//! through that descriptor, so replacing a path meanwhile cannot redirect an operation.
+//! refused, never repaired. The directory is opened once, component by component without
+//! following symbolic links, and everything in it is reached through that descriptor, so
+//! replacing a part of the path cannot redirect an operation.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -99,7 +100,7 @@ impl SessionStore {
     }
 
     pub fn get(&self, url: &ServerUrl) -> Result<Option<CachedSession>, String> {
-        match Dir::open(self.dir()) {
+        match Dir::open(self.dir(), false) {
             Ok(dir) => {
                 dir.check_private()?;
                 Ok(self.read(&dir)?.sessions.remove(url.as_str()))
@@ -156,21 +157,12 @@ impl SessionStore {
     }
 
     fn dir_error(&self, error: &io::Error) -> String {
-        let dir = self.dir();
-        if dir.is_symlink() {
-            format!(
-                "session directory {}: refusing to follow a symbolic link",
-                dir.display()
-            )
-        } else {
-            format!("session directory {}: {error}", dir.display())
-        }
+        format!("session directory {}: {error}", self.dir().display())
     }
 
     /// Updates the file while holding a lock, so that concurrent commands lose nothing.
     fn locked<T>(&self, update: impl FnOnce(&mut Contents) -> T) -> Result<T, String> {
-        create_private_dir(self.dir()).map_err(|e| self.dir_error(&e))?;
-        let dir = Dir::open(self.dir()).map_err(|e| self.dir_error(&e))?;
+        let dir = Dir::open(self.dir(), true).map_err(|e| self.dir_error(&e))?;
         if self.owns_dir {
             dir.tighten()?;
         }
@@ -253,7 +245,9 @@ mod unix {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Component;
 
     use super::*;
 
@@ -273,15 +267,122 @@ mod unix {
         unsafe { libc::geteuid() }
     }
 
+    /// Only for going through a directory, which does not take permission to list it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const TRAVERSE: libc::c_int = libc::O_PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const TRAVERSE: libc::c_int = libc::O_RDONLY;
+    const MAX_ALIASES: usize = 8;
+
+    /// Opens `name` in `parent`, or fails if that is a symbolic link or not a directory.
+    fn open_child(parent: &File, name: &OsStr, access: libc::c_int) -> io::Result<File> {
+        let name = c_name(name)?;
+        let flags = access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `name` is a C string, and a returned descriptor belongs to nobody else.
+        unsafe {
+            match libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) {
+                -1 => Err(io::Error::last_os_error()),
+                fd => Ok(File::from_raw_fd(fd)),
+            }
+        }
+    }
+
+    fn make_child(parent: &File, name: &OsStr) -> io::Result<()> {
+        let name = c_name(name)?;
+        // SAFETY: `name` is a C string and `parent` is open.
+        match succeeded(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) }) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
+    }
+
+    /// The target and owner of `name` in `parent`, if it is a symbolic link.
+    fn read_link(parent: &File, name: &OsStr) -> Option<(PathBuf, u32)> {
+        let name = c_name(name).ok()?;
+        let mut target = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: `name` is a C string, and both calls write only to the buffers given to them,
+        // within their size. An all-zero `stat` is valid.
+        unsafe {
+            let mut meta: libc::stat = std::mem::zeroed();
+            let nofollow = libc::AT_SYMLINK_NOFOLLOW;
+            let dir = parent.as_raw_fd();
+            if libc::fstatat(dir, name.as_ptr(), &mut meta, nofollow) != 0
+                || meta.st_mode & libc::S_IFMT != libc::S_IFLNK
+            {
+                return None;
+            }
+            let buffer = target.as_mut_ptr().cast();
+            let length = libc::readlinkat(dir, name.as_ptr(), buffer, target.len());
+            target.truncate(usize::try_from(length).ok()?);
+            Some((OsString::from_vec(target).into(), meta.st_uid))
+        }
+    }
+
+    /// The names to go through, last one first.
+    fn steps(path: &Path) -> Vec<OsString> {
+        let named = path.components().rev().filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        });
+        named.collect()
+    }
+
+    /// Opens a directory from `/` (or the working directory) down, one component at a time, so
+    /// that no symbolic link on the way decides where it ends up. The only exceptions are
+    /// links that root placed directly in `/`, such as `/home` or `/tmp` on some systems.
+    /// With `create`, missing directories are made with mode `0700`.
+    fn walk(path: &Path, create: bool) -> io::Result<File> {
+        let start = |path| File::open(path);
+        let mut at_root = path.is_absolute();
+        let mut dir = start(if at_root { "/" } else { "." })?;
+        let mut walked = PathBuf::from(if at_root { "/" } else { "" });
+        let mut steps = steps(path);
+        let mut aliases = 0;
+        while let Some(name) = steps.pop() {
+            let mut child = open_child(&dir, &name, TRAVERSE);
+            if create && matches!(&child, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                make_child(&dir, &name)?;
+                child = open_child(&dir, &name, TRAVERSE);
+            }
+            match child {
+                Ok(child) => {
+                    walked.push(&name);
+                    let mode = child.metadata()?.mode();
+                    if mode & 0o1002 == 0o002 {
+                        return Err(io::Error::other(format!(
+                            "anyone can replace what is in {}",
+                            walked.display()
+                        )));
+                    }
+                    dir = child;
+                    at_root = false;
+                }
+                Err(error) => {
+                    let Some((target, owner)) = read_link(&dir, &name) else {
+                        return Err(error);
+                    };
+                    aliases += 1;
+                    if !(at_root && owner == 0 && aliases <= MAX_ALIASES) {
+                        return Err(io::Error::other(format!(
+                            "refusing to follow the symbolic link {}; name the real directory in \
+                             XDG_STATE_HOME or {FILE_ENV}",
+                            walked.join(&name).display()
+                        )));
+                    }
+                    // Relative or not, it starts in `/`, which is where this is.
+                    steps.extend(self::steps(&target));
+                }
+            }
+        }
+        open_child(&dir, OsStr::new("."), libc::O_RDONLY)
+    }
+
     impl Dir {
-        pub(super) fn open(path: &Path) -> io::Result<Self> {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(path)?;
+        pub(super) fn open(path: &Path, create: bool) -> io::Result<Self> {
             Ok(Self {
                 path: path.to_owned(),
-                file,
+                file: walk(path, create)?,
             })
         }
 
@@ -353,14 +454,6 @@ mod unix {
         }
     }
 
-    pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
-        // A symbolic link counts as existing here, and `Dir::open` then refuses it.
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-    }
-
     pub(super) fn check_private_file(file: &File) -> io::Result<()> {
         let meta = file.metadata()?;
         let problem = if !meta.is_file() {
@@ -381,7 +474,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-use unix::{check_private_file, create_private_dir};
+use unix::check_private_file;
 
 /// Without Unix permissions, the User's profile directory has to keep others out.
 #[cfg(not(unix))]
@@ -389,7 +482,10 @@ mod other {
     use super::*;
 
     impl Dir {
-        pub(super) fn open(path: &Path) -> io::Result<Self> {
+        pub(super) fn open(path: &Path, create: bool) -> io::Result<Self> {
+            if create {
+                fs::create_dir_all(path)?;
+            }
             fs::metadata(path)?;
             Ok(Self {
                 path: path.to_owned(),
@@ -431,10 +527,6 @@ mod other {
         }
     }
 
-    pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
-        fs::create_dir_all(path)
-    }
-
     pub(super) fn check_private_file(file: &File) -> io::Result<()> {
         if file.metadata()?.is_file() {
             Ok(())
@@ -445,7 +537,7 @@ mod other {
 }
 
 #[cfg(not(unix))]
-use other::{check_private_file, create_private_dir};
+use other::check_private_file;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -459,7 +551,7 @@ mod tests {
         fn new() -> Self {
             let name = format!("mast-store-{}", mast_core::VaultId::new());
             let path = std::env::temp_dir().join(name);
-            create_private_dir(&path).unwrap();
+            Dir::open(&path, true).unwrap();
             Self(path)
         }
 
@@ -567,15 +659,73 @@ mod tests {
     fn a_replaced_directory_does_not_redirect_an_open_one() {
         let dir = TempDir::new();
         let (original, moved) = (dir.0.join("a"), dir.0.join("b"));
-        create_private_dir(&original).unwrap();
-        let open = Dir::open(&original).unwrap();
+        let open = Dir::open(&original, true).unwrap();
         fs::rename(&original, &moved).unwrap();
-        create_private_dir(&original).unwrap();
+        Dir::open(&original, true).unwrap();
         open.create_new(OsStr::new("temporary")).unwrap();
         open.rename(OsStr::new("temporary"), OsStr::new("final"))
             .unwrap();
         assert!(moved.join("final").exists());
         assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn links_earlier_in_the_path_are_refused_and_nothing_is_created_behind_them() {
+        let dir = TempDir::new();
+        let real = dir.0.join("real");
+        let through = |path: &str| SessionStore {
+            path: dir.0.join(path).join("mast/sessions.json"),
+            owns_dir: true,
+        };
+        let direct = through("real");
+        direct.put(&url(1), session("token")).unwrap();
+        symlink(&real, dir.0.join("link")).unwrap();
+        symlink("real", dir.0.join("relative")).unwrap();
+        symlink(dir.0.join("missing"), dir.0.join("dangling")).unwrap();
+        for path in [
+            "link",
+            "relative",
+            "dangling",
+            "link/deeper",
+            "real/../link",
+        ] {
+            let store = through(path);
+            for error in [
+                store.get(&url(1)).err(),
+                store.put(&url(2), session("token")).err(),
+            ] {
+                let error = error.unwrap_or_else(|| panic!("followed {path}"));
+                assert!(error.contains("symbolic link"), "{path}: {error}");
+            }
+        }
+        assert!(!dir.0.join("missing").exists() && !real.join("deeper").exists());
+
+        // The same path, once one of its directories was swapped for a link.
+        fs::rename(&real, dir.0.join("moved")).unwrap();
+        symlink(dir.0.join("moved"), &real).unwrap();
+        assert!(direct.get(&url(1)).unwrap_err().contains("symbolic link"));
+    }
+
+    #[test]
+    fn a_directory_anyone_can_change_is_not_passed_through() {
+        let dir = TempDir::new();
+        let open = dir.0.join("open");
+        let store = SessionStore {
+            path: open.join("mast/sessions.json"),
+            owns_dir: true,
+        };
+        store.put(&url(1), session("token")).unwrap();
+        chmod(&open, 0o777);
+        let error = store.get(&url(1)).unwrap_err();
+        assert!(error.contains("anyone can replace"), "{error}");
+        // Sticky, like `/tmp`: only owners can replace their entries.
+        chmod(&open, 0o1777);
+        assert!(store.get(&url(1)).unwrap().is_some());
+        // Passing through takes no permission to list.
+        chmod(&open, 0o300);
+        #[cfg(target_os = "linux")]
+        assert!(store.get(&url(1)).unwrap().is_some());
+        chmod(&open, 0o700);
     }
 
     #[test]

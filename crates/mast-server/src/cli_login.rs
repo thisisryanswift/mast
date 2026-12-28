@@ -15,19 +15,18 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
-use mast_core::{SecretString, SessionId, UserId};
+use mast_core::{NewAuditEvent, SecretString, SessionId, UserId, now_ms};
 use rand::rngs::OsRng;
 use rand::{Rng, RngCore};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use crate::auth::hash_token;
 use crate::state::is_valid_challenge_id_shape;
 
-/// How long a CLI login may wait for approval and pickup.
+/// How long a CLI login may take from start to pickup. Nothing extends it.
 pub const DEFAULT_CLI_LOGIN_TTL: Duration = Duration::from_secs(300);
-/// Time to collect a session that was approved at the last moment.
-const PICKUP_GRACE: Duration = Duration::from_secs(10);
 /// Global cap on outstanding CLI logins.
 pub const MAX_PENDING_CLI_LOGINS: usize = 256;
 /// How often the CLI is told to poll.
@@ -67,27 +66,24 @@ pub struct PendingCliLogin {
 
 pub enum CliLoginPoll<'a> {
     Pending,
-    Approved(ApprovedSession, Claim<'a>),
-}
-
-#[derive(Clone)]
-pub struct ApprovedSession {
-    pub token: SecretString,
-    /// When the session ends once it was collected (Unix milliseconds).
-    pub expires_at: i64,
+    /// The session token.
+    Approved(SecretString, Claim<'a>),
 }
 
 enum Status {
     Pending,
     /// Claimed. Reverts to `Pending`.
     Approving,
-    Approved(ApprovedSession),
+    Approved(SecretString),
     /// Claimed. Reverts to `Approved`.
-    Collecting(ApprovedSession),
+    Collecting(SecretString),
+    /// Expired before anyone collected it. The session with this token hash is to be revoked.
+    Uncollected(Vec<u8>),
     /// Claimed. Reverts to `DenialUnrecorded`.
-    Denying,
-    /// Denied for good, but the Audit Event is still missing. Can be denied again.
-    DenialUnrecorded,
+    Denying(Box<NewAuditEvent>),
+    /// Denied for good, but this Audit Event is still missing. Denying again records it,
+    /// whoever does so: it names the User who made the decision.
+    DenialUnrecorded(Box<NewAuditEvent>),
     Denied,
 }
 
@@ -95,7 +91,9 @@ struct Entry {
     challenge: [u8; 32],
     user_code: String,
     label: Option<String>,
+    /// The same moment for the memory of this process and for the database.
     expires_at: Instant,
+    deadline: i64,
     status: Status,
 }
 
@@ -111,7 +109,7 @@ impl Entry {
     fn is_claimed(&self) -> bool {
         matches!(
             self.status,
-            Status::Approving | Status::Collecting(_) | Status::Denying
+            Status::Approving | Status::Collecting(_) | Status::Denying(_)
         )
     }
 }
@@ -122,7 +120,7 @@ pub fn code_challenge(verifier: &str) -> String {
 }
 
 /// Decodes the canonical unpadded base64url form of 32 bytes, and nothing else.
-fn decode_32(text: &str) -> Option<Zeroizing<[u8; 32]>> {
+pub(crate) fn decode_32(text: &str) -> Option<Zeroizing<[u8; 32]>> {
     let mut bytes = Zeroizing::new([0; 32]);
     let length = (text.len() == 43)
         .then(|| URL_SAFE_NO_PAD.decode_slice(text, &mut *bytes).ok())
@@ -161,11 +159,6 @@ impl CliLogins {
 
     pub fn ttl(&self) -> Duration {
         self.ttl
-    }
-
-    /// The longest a login can take from now until its session was collected.
-    pub fn max_pickup_delay(&self) -> Duration {
-        self.ttl + PICKUP_GRACE
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
@@ -225,6 +218,7 @@ impl CliLogins {
                 user_code: user_code.clone(),
                 label,
                 expires_at: Instant::now() + self.ttl,
+                deadline: now_ms().saturating_add(self.ttl.as_millis() as i64),
                 status: Status::Pending,
             },
         );
@@ -265,19 +259,24 @@ impl CliLogins {
         Ok(self.claim(login_id, entry))
     }
 
-    /// Denies a pending login at once. Follow up with [`Claim::record_denial`].
+    /// Denies a pending login at once. Follow up by saving the returned Audit Event and calling
+    /// [`Claim::record_denial`]. The event is made by `event` from the login's label, or if an
+    /// earlier denial could not be saved, it is that one's.
     pub fn begin_denial(
         &self,
         login_id: &str,
         user_code: &str,
-    ) -> Result<Claim<'_>, CliLoginError> {
+        event: impl FnOnce(Option<&str>) -> NewAuditEvent,
+    ) -> Result<(NewAuditEvent, Claim<'_>), CliLoginError> {
         let mut entries = self.lock();
         let entry = find_live(&mut entries, login_id, user_code)?;
-        match entry.status {
-            Status::Pending | Status::DenialUnrecorded => entry.status = Status::Denying,
+        let event = match &entry.status {
+            Status::Pending => Box::new(event(entry.label.as_deref())),
+            Status::DenialUnrecorded(event) => event.clone(),
             _ => return Err(CliLoginError::AlreadyDecided),
-        }
-        Ok(self.claim(login_id, entry))
+        };
+        entry.status = Status::Denying(event.clone());
+        Ok((*event, self.claim(login_id, entry)))
     }
 
     fn claim(&self, login_id: &str, entry: &Entry) -> Claim<'_> {
@@ -285,6 +284,7 @@ impl CliLogins {
             logins: self,
             login_id: login_id.to_owned(),
             label: entry.label.clone(),
+            deadline: entry.deadline,
         }
     }
 
@@ -309,40 +309,44 @@ impl CliLogins {
             Status::Pending | Status::Approving | Status::Collecting(_) => {
                 Ok(CliLoginPoll::Pending)
             }
-            Status::Denying | Status::DenialUnrecorded | Status::Denied => {
+            Status::Denying(_) | Status::DenialUnrecorded(_) | Status::Denied => {
                 Err(CliLoginError::Denied)
             }
-            Status::Approved(session) => {
-                let session = session.clone();
-                entry.status = Status::Collecting(session.clone());
-                Ok(CliLoginPoll::Approved(session, self.claim(login_id, entry)))
+            Status::Approved(token) => {
+                let token = token.clone();
+                entry.status = Status::Collecting(token.clone());
+                Ok(CliLoginPoll::Approved(token, self.claim(login_id, entry)))
             }
+            Status::Uncollected(_) => Err(CliLoginError::Expired),
         }
     }
 
     /// Forgets expired logins, except those whose session was approved but never collected.
-    /// Returns the latter; call [`Self::forget_uncollected`] once the session is revoked.
-    pub fn purge_expired(&self) -> Vec<(String, SecretString)> {
+    /// Of those it keeps and returns only the token's hash; call [`Self::forget_uncollected`]
+    /// once the session is revoked.
+    pub fn purge_expired(&self) -> Vec<(String, Vec<u8>)> {
         let now = Instant::now();
         let mut uncollected = Vec::new();
         self.lock().retain(|login_id, entry| {
             if entry.expires_at > now || entry.is_claimed() {
                 return true;
             }
-            if let Status::Approved(session) = &entry.status {
-                uncollected.push((login_id.clone(), session.token.clone()));
-                return true;
+            if let Status::Approved(token) = &entry.status {
+                entry.status = Status::Uncollected(hash_token(token.expose_secret()));
             }
-            false
+            let Status::Uncollected(hash) = &entry.status else {
+                return false;
+            };
+            uncollected.push((login_id.clone(), hash.clone()));
+            true
         });
         uncollected
     }
 
     pub fn forget_uncollected(&self, login_id: &str) {
         let mut entries = self.lock();
-        if entries.get(login_id).is_some_and(|entry| {
-            entry.check_live().is_err() && matches!(entry.status, Status::Approved(_))
-        }) {
+        let entry = entries.get(login_id);
+        if entry.is_some_and(|entry| matches!(entry.status, Status::Uncollected(_))) {
             entries.remove(login_id);
         }
     }
@@ -362,12 +366,13 @@ fn find_live<'a>(
     Ok(entry)
 }
 
-/// Exclusive hold on a login during one step. It cannot expire meanwhile. Dropping the claim
-/// without finishing lets the step be repeated.
+/// Exclusive hold on a login during one step. Its deadline stays the same, and the step has to
+/// respect it. Dropping the claim without finishing lets the step be repeated.
 pub struct Claim<'a> {
     logins: &'a CliLogins,
     login_id: String,
     label: Option<String>,
+    deadline: i64,
 }
 
 impl Claim<'_> {
@@ -375,12 +380,15 @@ impl Claim<'_> {
         self.label.as_deref()
     }
 
-    /// Makes `session` available to the CLI.
-    pub fn approve(self, session: ApprovedSession) {
-        let grace = PICKUP_GRACE.min(self.logins.ttl);
+    /// When the login ends (Unix milliseconds).
+    pub fn deadline(&self) -> i64 {
+        self.deadline
+    }
+
+    /// Lets the CLI collect the session with this token, for as long as the login lasts.
+    pub fn approve(self, token: SecretString) {
         if let Some(entry) = self.logins.lock().get_mut(&self.login_id) {
-            entry.expires_at = entry.expires_at.max(Instant::now() + grace);
-            entry.status = Status::Approved(session);
+            entry.status = Status::Approved(token);
         }
     }
 
@@ -400,8 +408,8 @@ impl Drop for Claim<'_> {
         if let Some(entry) = self.logins.lock().get_mut(&self.login_id) {
             let reverted = match &entry.status {
                 Status::Approving => Status::Pending,
-                Status::Denying => Status::DenialUnrecorded,
-                Status::Collecting(session) => Status::Approved(session.clone()),
+                Status::Denying(event) => Status::DenialUnrecorded(event.clone()),
+                Status::Collecting(token) => Status::Approved(token.clone()),
                 _ => return,
             };
             entry.status = reverted;
@@ -411,6 +419,8 @@ impl Drop for Claim<'_> {
 
 #[cfg(test)]
 mod tests {
+    use mast_core::{ActorKind, AuditDecision, AuditEventId};
+
     use super::*;
 
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -421,10 +431,21 @@ mod tests {
         (logins, started)
     }
 
-    fn session() -> ApprovedSession {
-        ApprovedSession {
-            token: "token".into(),
-            expires_at: 1,
+    fn denial(actor: &str) -> impl FnOnce(Option<&str>) -> NewAuditEvent {
+        move |label| NewAuditEvent {
+            id: AuditEventId::new(),
+            occurred_at: now_ms(),
+            event_type: "cli_login_denied".into(),
+            actor_kind: ActorKind::User,
+            actor_id: Some(actor.into()),
+            owner_user_id: None,
+            vault_id: None,
+            service_id: None,
+            credential_id: None,
+            capability: None,
+            decision: AuditDecision::Deny,
+            reason: label.unwrap_or_default().into(),
+            sanitized_meta_json: "{}".into(),
         }
     }
 
@@ -442,7 +463,9 @@ mod tests {
         let claim = logins.begin_approval(&s.login_id, &s.user_code).unwrap();
         for refused in [
             logins.begin_approval(&s.login_id, &s.user_code).err(),
-            logins.begin_denial(&s.login_id, &s.user_code).err(),
+            logins
+                .begin_denial(&s.login_id, &s.user_code, denial("a"))
+                .err(),
             logins.inspect(&s.login_id, &s.user_code).err(),
         ] {
             assert_eq!(refused, Some(CliLoginError::AlreadyDecided));
@@ -453,7 +476,7 @@ mod tests {
         ));
         drop(claim);
         let claim = logins.begin_approval(&s.login_id, &s.user_code).unwrap();
-        claim.approve(session());
+        claim.approve("token".into());
         assert!(logins.poll(&s.login_id, VERIFIER).is_ok());
     }
 
@@ -461,13 +484,13 @@ mod tests {
     fn a_failed_pickup_can_be_repeated_and_a_finished_one_cannot() {
         let (logins, s) = logins(DEFAULT_CLI_LOGIN_TTL);
         let claim = logins.begin_approval(&s.login_id, &s.user_code).unwrap();
-        claim.approve(session());
+        claim.approve("token".into());
         for finish in [false, true] {
             let Ok(CliLoginPoll::Approved(picked, claim)) = logins.poll(&s.login_id, VERIFIER)
             else {
                 panic!("not approved");
             };
-            assert_eq!(picked.token.expose_secret(), "token");
+            assert_eq!(picked.expose_secret(), "token");
             // A second poll meanwhile learns nothing.
             assert!(matches!(
                 logins.poll(&s.login_id, VERIFIER),
@@ -484,9 +507,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecorded_denial_still_denies_and_can_only_be_denied_again() {
+    fn an_unrecorded_denial_still_denies_and_keeps_its_event_for_any_retry() {
         let (logins, s) = logins(DEFAULT_CLI_LOGIN_TTL);
-        drop(logins.begin_denial(&s.login_id, &s.user_code).unwrap());
+        let deny = |actor| logins.begin_denial(&s.login_id, &s.user_code, denial(actor));
+        let (first, claim) = deny("alice").unwrap();
+        drop(claim);
         assert_eq!(
             logins.poll(&s.login_id, VERIFIER).err(),
             Some(CliLoginError::Denied)
@@ -495,12 +520,12 @@ mod tests {
             logins.begin_approval(&s.login_id, &s.user_code).err(),
             Some(CliLoginError::AlreadyDecided)
         );
-        let claim = logins.begin_denial(&s.login_id, &s.user_code).unwrap();
+        let (retried, claim) = deny("bob").unwrap();
+        assert_eq!(retried.actor_id.as_deref(), Some("alice"));
+        assert_eq!(retried.id, first.id);
+        assert_eq!(retried.occurred_at, first.occurred_at);
         claim.record_denial();
-        assert_eq!(
-            logins.begin_denial(&s.login_id, &s.user_code).err(),
-            Some(CliLoginError::AlreadyDecided)
-        );
+        assert_eq!(deny("bob").err(), Some(CliLoginError::AlreadyDecided));
     }
 
     #[test]
@@ -519,30 +544,43 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_cannot_expire_halfway_and_an_uncollected_session_is_kept_until_revoked() {
+    fn approving_does_not_move_the_deadline() {
         let ttl = Duration::from_millis(100);
         let (logins, s) = logins(ttl);
         let claim = logins.begin_approval(&s.login_id, &s.user_code).unwrap();
+        assert!(claim.deadline() <= now_ms() + 100);
         std::thread::sleep(ttl);
+        // Still claimed, so not forgotten, but too late to collect.
         assert!(logins.purge_expired().is_empty());
-        claim.approve(session());
-        // There is still time to collect it.
-        assert!(matches!(
-            logins.poll(&s.login_id, VERIFIER),
-            Ok(CliLoginPoll::Approved(..))
-        ));
-        std::thread::sleep(ttl);
+        claim.approve("token".into());
         assert_eq!(
             logins.poll(&s.login_id, VERIFIER).err(),
             Some(CliLoginError::Expired)
         );
+    }
+
+    #[test]
+    fn an_uncollected_session_is_remembered_by_its_hash_until_revoked() {
+        let ttl = Duration::from_millis(100);
+        let (logins, s) = logins(ttl);
+        let claim = logins.begin_approval(&s.login_id, &s.user_code).unwrap();
+        claim.approve("token".into());
+        logins.forget_uncollected(&s.login_id);
+        std::thread::sleep(ttl);
         for _ in 0..2 {
-            let uncollected = logins.purge_expired();
-            assert_eq!(uncollected.len(), 1);
-            assert_eq!(uncollected[0].1.expose_secret(), "token");
+            let expected = vec![(s.login_id.clone(), hash_token("token"))];
+            assert_eq!(logins.purge_expired(), expected);
+            let entries = logins.lock();
+            let status = &entries[&s.login_id].status;
+            assert!(matches!(status, Status::Uncollected(_)));
         }
+        assert_eq!(
+            logins.poll(&s.login_id, VERIFIER).err(),
+            Some(CliLoginError::Expired)
+        );
         logins.forget_uncollected(&s.login_id);
         assert!(logins.purge_expired().is_empty());
+        assert!(logins.lock().is_empty());
     }
 
     #[test]

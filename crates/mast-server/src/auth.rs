@@ -35,6 +35,11 @@ pub fn hash_token(token: &str) -> Vec<u8> {
     Sha512::digest(token.as_bytes()).to_vec()
 }
 
+/// Whether `token` has the form of every session token: 32 bytes in unpadded base64url.
+pub fn is_session_token(token: &str) -> bool {
+    crate::cli_login::decode_32(token).is_some()
+}
+
 pub fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get_all(COOKIE)

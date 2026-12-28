@@ -1075,6 +1075,10 @@ mod sessions {
 
     const PASSWORD_LOGIN: [(&str, &str); 2] =
         [("MAST_USERNAME", ADMIN_USER), ("MAST_PASSWORD", ADMIN_PASS)];
+    /// Well-formed session tokens that no server issued.
+    const CACHED: &str = "cachedcachedcachedcachedcachedcachedcachedA";
+    const NEW: &str = "newnewnewnewnewnewnewnewnewnewnewnewnewnewA";
+    const OVERRIDE: &str = "overrideoverrideoverrideoverrideoverrideovA";
     const CREATE_VAULT: [&str; 6] = ["vault", "create", "--slug", "extra", "--name", "Extra"];
 
     /// A User's machine: a session file and commands that use it.
@@ -1101,7 +1105,7 @@ mod sessions {
         async fn with_cached_session(base: &str) -> Self {
             let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
             let m = Self::using(base.to_owned(), tokio::spawn(async {}), store);
-            m.cache("cached-token");
+            m.cache(CACHED);
             m
         }
 
@@ -1616,7 +1620,8 @@ mod sessions {
         let (base, requests) = mock(|_, _| Some(reply(200, me()))).await;
         let m = Machine::with_cached_session(&base).await;
         let password = ("MAST_PASSWORD", ADMIN_PASS);
-        let cookie = ("MAST_SESSION_COOKIE", "override-token");
+        let cookie = ("MAST_SESSION_COOKIE", OVERRIDE);
+        let own = ("MAST_SESSION_URL", base.as_str());
         let elsewhere = ("MAST_SESSION_URL", "https://other.example.test");
         for env in [
             &[password, ("MAST_USERNAME", "")][..],
@@ -1624,6 +1629,14 @@ mod sessions {
             &[cookie],
             &[cookie, elsewhere],
             &[cookie, ("MAST_SESSION_URL", "")],
+            // Not what a session token looks like: too short, too long, stray bits, padded.
+            &[("MAST_SESSION_COOKIE", "a"), own],
+            &[("MAST_SESSION_COOKIE", &format!("{OVERRIDE}A")), own],
+            &[
+                ("MAST_SESSION_COOKIE", &format!("{}B", &OVERRIDE[..42])),
+                own,
+            ],
+            &[("MAST_SESSION_COOKIE", &format!("{OVERRIDE}=")), own],
             &[("MAST_SESSION_COOKIE", "")],
             &[("MAST_SESSION_FILE", "")],
         ] {
@@ -1645,7 +1658,7 @@ mod sessions {
         let override_env = [
             PASSWORD_LOGIN[0],
             PASSWORD_LOGIN[1],
-            ("MAST_SESSION_COOKIE", "token"),
+            ("MAST_SESSION_COOKIE", OVERRIDE),
             ("MAST_SESSION_URL", url),
         ];
         for args in [
@@ -1667,7 +1680,7 @@ mod sessions {
     #[tokio::test]
     async fn a_secure_cookie_is_not_accepted_over_http() {
         let (base, requests) = mock(|path, _| {
-            let cookie = "mast_session=token; Path=/; Max-Age=60; secure";
+            let cookie = &format!("mast_session={NEW}; Path=/; Max-Age=60; secure");
             Some(match path {
                 "/auth/login" => with_cookie(reply(200, "{}"), cookie),
                 _ => reply(200, me()),
@@ -1680,7 +1693,7 @@ mod sessions {
             assert!(error.contains("https:// address"), "{error}");
         }
         assert_eq!(*requests.lock().unwrap(), ["/auth/login", "/auth/login"]);
-        assert_eq!(m.token().unwrap(), "cached-token");
+        assert_eq!(m.token().unwrap(), CACHED);
     }
 
     #[tokio::test]
@@ -1708,7 +1721,7 @@ mod sessions {
         ] {
             let sent = body.clone();
             let (base, requests) = mock(move |path, _| {
-                let cookie = "mast_session=new-token; Max-Age=60";
+                let cookie = &format!("mast_session={NEW}; Max-Age=60");
                 Some(match path {
                     "/auth/login" => with_cookie(reply(200, "{}"), cookie),
                     _ => reply(200, sent.clone()),
@@ -1721,14 +1734,14 @@ mod sessions {
             }
             assert_eq!(*requests.lock().unwrap(), ["/auth/me"; 2], "{body}");
             m.err(&["login"], &PASSWORD_LOGIN).await;
-            assert_eq!(m.token().unwrap(), "cached-token");
+            assert_eq!(m.token().unwrap(), CACHED);
         }
     }
 
     #[tokio::test]
     async fn errors_repeat_neither_secrets_nor_control_characters() {
         let (base, _) = mock(|path, body| {
-            let message = format!("cached-token {body} \u{1b}[2J");
+            let message = format!("{CACHED} {body} \u{1b}[2J");
             let error = json!({ "error": { "code": message, "message": message } }).to_string();
             Some(match path {
                 "/auth/me" => reply(200, me()),
@@ -1755,7 +1768,7 @@ mod sessions {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            for leak in ["cached-token", secret.1, ADMIN_PASS, "\u{1b}"] {
+            for leak in [CACHED, secret.1, ADMIN_PASS, "\u{1b}"] {
                 assert!(!text.contains(leak), "{args:?}: {text}");
             }
         }
@@ -1823,7 +1836,7 @@ mod sessions {
             let error = m.err(&["vault", "list"], &[]).await;
             assert_eq!(error.contains("session ended"), ended, "{error}");
             let expected = match (ended, replaced) {
-                (false, _) => Some("cached-token"),
+                (false, _) => Some(CACHED),
                 (true, true) => Some("newer-token"),
                 (true, false) => None,
             };
@@ -1895,7 +1908,7 @@ mod sessions {
                 Some(match path {
                     "/auth/cli/start" => reply(200, started(base_of(&own), 3)),
                     "/auth/cli/poll" => {
-                        let cookie = "mast_session=new-token; Max-Age=9999";
+                        let cookie = &format!("mast_session={NEW}; Max-Age=9999");
                         with_cookie(reply(200, body.clone()), cookie)
                     }
                     "/auth/logout" => reply(204, ""),
@@ -1908,14 +1921,144 @@ mod sessions {
             let output = m.run(&["login", "--browser", "--json"], &[]).await;
             let stderr = String::from_utf8_lossy(&output.stderr);
             if problem.is_empty() {
-                assert_eq!(m.token().unwrap(), "new-token");
+                assert_eq!(m.token().unwrap(), NEW);
                 let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
                 // The server's word, not the cookie's.
                 assert_eq!(printed["expires_at"], expiry);
             } else {
                 assert!(stderr.contains(problem), "{problem}: {stderr}");
-                assert_eq!(m.token().unwrap(), "cached-token");
+                assert_eq!(m.token().unwrap(), CACHED);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_session_cookies_from_a_server_are_not_used() {
+        for token in ["a", "", &format!("{NEW}A")] {
+            let cookie = format!("mast_session={token}; Max-Age=60");
+            let (base, requests) =
+                mock(move |_, _| Some(with_cookie(reply(200, "{}"), &cookie))).await;
+            let m = Machine::with_cached_session(&base).await;
+            for args in [&["login"][..], &["vault", "list", "--fresh-login"]] {
+                let error = m.err(args, &PASSWORD_LOGIN).await;
+                assert!(error.contains("invalid session cookie"), "{error}");
+            }
+            assert_eq!(*requests.lock().unwrap(), ["/auth/login"; 2]);
+            assert_eq!(m.token().unwrap(), CACHED);
+        }
+    }
+
+    #[tokio::test]
+    async fn spellings_of_one_subpath_share_a_session_and_other_paths_do_not() {
+        let (base, requests) = mock(|path, _| {
+            Some(match path.ends_with("/auth/me") {
+                true => reply(200, me()),
+                false => reply(200, r#"{"vaults":[]}"#),
+            })
+        })
+        .await;
+        let m = Machine::with_cached_session(&base).await;
+        write_cache(&m.file(), &format!("{base}/sub"), CACHED);
+        for (url, owner, accepted) in [
+            ("/sub", "/sub/", true),
+            ("/sub/", "/sub", true),
+            ("/sub", "/other", false),
+            ("/sub", "", false),
+        ] {
+            let (url, owner) = (format!("{base}{url}"), format!("{base}{owner}"));
+            let env = [
+                ("MAST_SESSION_COOKIE", OVERRIDE),
+                ("MAST_SESSION_URL", owner.as_str()),
+            ];
+            let output = m.run(&["vault", "list", "--url", &url], &env).await;
+            assert_eq!(output.status.success(), accepted, "{output:?}");
+            // The cache, without the override.
+            m.ok(&["vault", "list", "--url", &url], &[]).await;
+        }
+        requests.lock().unwrap().clear();
+        let other = format!("{base}/other");
+        m.err(&["vault", "list", "--url", &other], &[]).await;
+        assert_eq!(*requests.lock().unwrap(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn help_never_prints_the_environment() {
+        let m = Machine::new().await;
+        let leak = "https://user:help-secret@mast.example.test";
+        let env = [
+            ("MAST_URL", leak),
+            ("MAST_PUBLIC_URL", leak),
+            ("MAST_USERNAME", leak),
+        ];
+        for args in [
+            &["login"][..],
+            &["logout"],
+            &["whoami"],
+            &["vault", "list"],
+            &["service", "add"],
+            &["grant", "set"],
+            &["apply"],
+            &["serve"],
+        ] {
+            for flag in ["--help", "-h"] {
+                let help = m.ok(&[args, &[flag]].concat(), &env).await;
+                assert!(help.contains("[env: MAST_"), "{args:?}: {help}");
+                assert!(!help.contains("help-secret"), "{args:?}: {help}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_state_directory_is_refused() {
+        let m = Machine::new().await;
+        let (real, link) = (m.dir.join("real"), m.dir.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for args in [&["login"][..], &["vault", "list"], &["logout"]] {
+            let mut command = m.command(args, &PASSWORD_LOGIN);
+            command
+                .env_remove("MAST_SESSION_FILE")
+                .env("XDG_STATE_HOME", &link);
+            let output = command.output().await.unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(error.contains("symbolic link"), "{args:?}: {error}");
+        }
+        assert_eq!(std::fs::read_dir(real).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_last_poll_comes_before_the_login_expires() {
+        let address = Arc::new(std::sync::OnceLock::new());
+        let own = address.clone();
+        let begun = std::time::Instant::now();
+        let (base, requests) = mock(move |path, _| {
+            Some(match path {
+                "/auth/cli/start" => {
+                    // Asks for a pause longer than the login lasts.
+                    let mut answer: Value =
+                        serde_json::from_str(&started(base_of(&own), 4)).unwrap();
+                    answer["poll_interval"] = json!(10);
+                    reply(200, answer.to_string())
+                }
+                "/auth/cli/poll" if begun.elapsed() < Duration::from_secs(4) => {
+                    let approved = json!({
+                        "status": "approved",
+                        "user": { "id": "01USER", "username": ADMIN_USER, "role": "admin" },
+                        "expires_at": now_ms() + 50_000,
+                    });
+                    let cookie = format!("mast_session={NEW}; Max-Age=50");
+                    with_cookie(reply(200, approved.to_string()), &cookie)
+                }
+                "/auth/me" => reply(200, me()),
+                _ => reply(410, "{}"),
+            })
+        })
+        .await;
+        address.set(base.clone()).unwrap();
+        let m = Machine::with_cached_session(&base).await;
+        m.ok(&["login", "--browser"], &[]).await;
+        let polls = requests.lock().unwrap();
+        assert_eq!(polls.iter().filter(|p| p.ends_with("/poll")).count(), 1);
     }
 }

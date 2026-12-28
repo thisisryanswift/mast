@@ -20,6 +20,8 @@ use crate::terminal::read_password;
 const MAX_LABEL_CHARS: usize = 64;
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// Kept for one last poll before a login expires, so that a late approval is not missed.
+const FINAL_POLL: Duration = Duration::from_secs(2);
 
 pub async fn login(cfg: &RemoteConfig, browser: bool) -> Result<(), String> {
     let base = &cfg.url;
@@ -237,6 +239,8 @@ async fn browser_login(
         code_challenge: code_challenge(verifier.expose_secret()),
         label: machine_label(),
     };
+    // The server starts counting after this.
+    let requested = Instant::now();
     let response = post_anonymous(client, base, "/auth/cli/start", &request, START_TIMEOUT).await?;
     match response.status().as_u16() {
         200 => {}
@@ -268,9 +272,9 @@ async fn browser_login(
         login_id: &started.login_id,
         code_verifier: verifier.expose_secret(),
     };
-    let lifetime = Duration::from_secs(started.expires_in.min(900));
+    let deadline = requested + Duration::from_secs(started.expires_in.min(900));
     let interval = Duration::from_secs(started.poll_interval.max(1));
-    wait_for_approval(client, base, &poll, lifetime, interval).await
+    wait_for_approval(client, base, &poll, deadline, interval).await
 }
 
 /// The address a server wants opened to approve one particular login.
@@ -328,17 +332,20 @@ async fn wait_for_approval(
     client: &reqwest::Client,
     base: &ServerUrl,
     poll: &PollRequest<'_>,
-    lifetime: Duration,
+    deadline: Instant,
     interval: Duration,
 ) -> Result<(NewSession, IdentifiedUser), String> {
     const EXPIRED: &str = "the login expired before it was approved; run `mast login` again";
-    let deadline = Instant::now() + lifetime;
+    let last_poll = deadline.checked_sub(FINAL_POLL).unwrap_or(deadline);
     let mut interval = interval.min(MAX_POLL_INTERVAL);
-    loop {
-        tokio::time::sleep(interval).await;
+    let mut last = false;
+    while !last {
+        let next = (Instant::now() + interval).min(last_poll);
+        last = next == last_poll;
+        tokio::time::sleep_until(next.into()).await;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(EXPIRED.into());
+            break;
         }
         // A dropped or stalled connection must not end a login that is being approved.
         let timeout = left.min(MAX_POLL_INTERVAL);
@@ -375,6 +382,7 @@ async fn wait_for_approval(
             status => return Err(format!("the login failed: HTTP {status}")),
         }
     }
+    Err(EXPIRED.into())
 }
 
 /// This machine's name, which the approval page shows.

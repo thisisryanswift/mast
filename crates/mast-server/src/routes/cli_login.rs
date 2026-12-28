@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::ApiJson;
 use crate::auth::{AuthUser, hash_token, require_step_up, session_cookie_value};
-use crate::cli_login::{ApprovedSession, CLI_LOGIN_POLL_SECS, CliLoginError, CliLoginPoll};
+use crate::cli_login::{CLI_LOGIN_POLL_SECS, CliLoginError, CliLoginPoll};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -235,51 +235,43 @@ pub async fn approve(
             .cli_logins
             .begin_approval(&body.login_id, &body.user_code)?;
         let (token, token_hash) = generate_session_token();
-        let now = now_ms();
-        let pickup_ms = state.cli_logins.max_pickup_delay().as_millis() as i64;
-        let session = UserSession {
-            id: SessionId::new(),
-            user_id: auth.user.id.clone(),
-            token_hash,
-            // Inherited, not renewed: otherwise approving logins in a chain would keep a step-up
-            // alive forever, or turn a password or SSO step-up into a stronger one.
-            step_up_at: auth.session.step_up_at,
-            step_up_method: auth.session.step_up_method.clone(),
-            // Only pickup gives it a full lifetime, so one that is never collected ends by
-            // itself, even across a restart.
-            expires_at: now + pickup_ms.min(state.session_ttl_ms),
-            created_at: now,
-        };
+        let session = SessionId::new();
         let audit_event = decision_event(
             &auth.user.id,
             "cli_login_approved",
             AuditDecision::Allow,
             "CLI login approved in the browser",
             json!({
-                "session_id": session.id,
+                "session_id": session,
                 "label": claim.label(),
-                "step_up_method": session.step_up_method,
+                "step_up_method": auth.session.step_up_method,
             }),
         );
         let outcome = state
             .store
             .create_cli_session(CliSessionApproval {
                 session,
+                user: auth.user.id,
+                token_hash,
                 parent: auth.session.id,
+                // Inherited, not renewed: otherwise approving logins in a chain would keep a
+                // step-up alive forever, or turn a password or SSO step-up into a stronger one.
+                step_up_at: auth.session.step_up_at,
+                step_up_method: auth.session.step_up_method,
                 step_up_window_ms: window_ms,
+                // Only pickup gives it a full lifetime, so one that is never collected ends by
+                // itself, even across a restart.
+                deadline: claim.deadline(),
                 audit_event,
-                now_ms: now,
             })
             .await?;
         match outcome {
-            CliSessionOutcome::Created => claim.approve(ApprovedSession {
-                token,
-                expires_at: now + state.session_ttl_ms,
-            }),
+            CliSessionOutcome::Created => claim.approve(token),
             CliSessionOutcome::ParentGone => {
                 return Err(ApiError::unauthorized("Authentication required"));
             }
             CliSessionOutcome::StepUpChanged => return Err(ApiError::step_up_required(window_ms)),
+            CliSessionOutcome::TooLate => return Err(CliLoginError::Expired.into()),
         }
         Ok(Json(json!({ "status": "approved" })))
     })
@@ -319,17 +311,25 @@ pub async fn deny(
 ) -> ApiResult<Json<Value>> {
     admit_decision(&state, &auth, &body)?;
     uninterrupted(async move {
-        let claim = state
-            .cli_logins
-            .begin_denial(&body.login_id, &body.user_code)?;
-        let event = decision_event(
-            &auth.user.id,
-            "cli_login_denied",
-            AuditDecision::Deny,
-            "CLI login denied in the browser",
-            json!({ "label": claim.label() }),
-        );
-        state.store.append_audit_event(event).await?;
+        let new_event = |label: Option<&str>| {
+            decision_event(
+                &auth.user.id,
+                "cli_login_denied",
+                AuditDecision::Deny,
+                "CLI login denied in the browser",
+                json!({ "label": label }),
+            )
+        };
+        let (event, claim) =
+            state
+                .cli_logins
+                .begin_denial(&body.login_id, &body.user_code, new_event)?;
+        match state.store.append_audit_event(event).await {
+            Ok(_) => {}
+            // Its ID is taken: an earlier attempt saved it after all.
+            Err(MastError::Conflict(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
         claim.record_denial();
         Ok(Json(json!({ "status": "denied" })))
     })
@@ -342,15 +342,15 @@ pub struct PollBody {
     code_verifier: String,
 }
 
-/// `POST /api/v1/auth/cli/poll`. If this fails or is cut off before it answers, the session
-/// stays available to the next poll.
+/// `POST /api/v1/auth/cli/poll`. The login is used up once the store has given the session its
+/// full lifetime. Until then, a failure leaves it available to the next poll.
 pub async fn poll(
     State(state): State<AppState>,
     _: PollQuota,
     ApiJson(body): ApiJson<PollBody>,
 ) -> ApiResult<Response> {
     let verifier = SecretString::new(body.code_verifier);
-    let (approved, claim) = match state
+    let (token, claim) = match state
         .cli_logins
         .poll(&body.login_id, verifier.expose_secret())?
     {
@@ -361,32 +361,17 @@ pub async fn poll(
             )
                 .into_response());
         }
-        CliLoginPoll::Approved(approved, claim) => (approved, claim),
+        CliLoginPoll::Approved(token, claim) => (token, claim),
     };
-    let token_hash = hash_token(approved.token.expose_secret());
-    // The session may have been revoked, or the User disabled, since the approval.
-    let live = state
+    let token_hash = hash_token(token.expose_secret());
+    let collected = state
         .store
-        .activate_cli_session(&token_hash, approved.expires_at, now_ms())
+        .collect_cli_session(&token_hash, state.session_ttl_ms, claim.deadline())
         .await?;
-    let session = match live {
-        true => {
-            state
-                .store
-                .get_session_by_hash(&token_hash, now_ms())
-                .await?
-        }
-        false => None,
-    };
-    let user = match &session {
-        Some(session) => state.store.get_user_by_id(&session.user_id).await?,
-        None => None,
-    };
-    let (Some(session), Some(user)) = (session, user) else {
-        claim.collected();
-        return Err(CliLoginError::Expired.into());
-    };
-    let cookie = session_cookie_value(&state, &approved.token, session.expires_at)?;
+    claim.collected();
+    // Revoked, or the User disabled, since the approval.
+    let (session, user) = collected.ok_or(CliLoginError::Expired)?;
+    let cookie = session_cookie_value(&state, &token, session.expires_at)?;
     let mut response = Json(json!({
         "status": "approved",
         "user": { "id": user.id, "username": user.username, "role": user.role },
@@ -396,7 +381,6 @@ pub async fn poll(
     let headers = response.headers_mut();
     headers.insert(SET_COOKIE, cookie);
     headers.insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
-    claim.collected();
     Ok(response)
 }
 

@@ -14,7 +14,7 @@ use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use http::header::{COOKIE, LOCATION, SET_COOKIE};
+use http::header::{COOKIE, HOST, LOCATION, SET_COOKIE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use mast_core::*;
 use mast_egress::{EgressPolicy, EgressTimeouts};
@@ -127,8 +127,25 @@ fn redirect(location: &str) -> Response {
     response
 }
 
-fn callback_url(state: &AppState) -> String {
-    format!("{}/api/v1/auth/oidc/callback", state.public_base_url)
+/// Where the IdP returns to. On a loopback address this is `localhost`, like every page opened
+/// in a browser, because the cookies of a login do not carry over between host names.
+pub fn callback_url(state: &AppState) -> String {
+    format!("{}/api/v1/auth/oidc/callback", state.browser_base_url)
+}
+
+/// Whether the browser came by a numeric loopback address, although `localhost` is the one to
+/// use.
+fn is_on_numeric_alias(state: &AppState, headers: &HeaderMap) -> bool {
+    let host = headers
+        .get(HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| Url::parse(&format!("http://{host}")).ok());
+    let numeric_loopback = match host.as_ref().and_then(Url::host) {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    numeric_loopback && state.browser_base_url != state.public_base_url
 }
 
 #[derive(Deserialize)]
@@ -136,9 +153,11 @@ pub struct LoginQuery {
     provider: Option<String>,
 }
 
-/// `GET /api/v1/auth/oidc/login?provider=<id>` → `302` to the IdP.
+/// `GET /api/v1/auth/oidc/login?provider=<id>` → `302` to the IdP, or first to itself on
+/// `localhost`.
 pub async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<LoginQuery>,
 ) -> ApiResult<Response> {
     let provider = query
@@ -146,6 +165,16 @@ pub async fn login(
         .as_deref()
         .and_then(|id| state.oidc_providers.iter().find(|p| p.id == id))
         .ok_or_else(|| ApiError::not_found("OIDC provider not found"))?;
+    if is_on_numeric_alias(&state, &headers) {
+        // Start over on the origin of the callback, so that it gets the cookie set below.
+        let mut url = Url::parse(&format!(
+            "{}/api/v1/auth/oidc/login",
+            state.browser_base_url
+        ))
+        .map_err(|_| ApiError::internal())?;
+        url.query_pairs_mut().append_pair("provider", &provider.id);
+        return Ok(redirect(url.as_str()));
+    }
     let mut url = provider_url(provider, &provider.authorization_endpoint)?;
     let nonce = random_b64(32);
     let verifier = SecretString::new(random_b64(32));

@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mast_core::{UserId, UserSession, now_ms};
+use mast_core::{
+    ActorKind, AuditDecision, AuditEventId, NewAuditEvent, UserId, UserSession, now_ms,
+};
 use mast_crypto::Key256;
 use mast_server::auth::AuthUser;
 use mast_server::cli_login::{CliLoginPoll, code_challenge};
@@ -692,4 +694,82 @@ async fn session_cookies_are_redacted_in_debug_output() {
     let cookie = cookie.unwrap();
     assert!(cookie.is_sensitive());
     assert!(!format!("{cookie:?}").contains("very-secret"));
+}
+
+#[tokio::test]
+async fn retrying_a_denial_records_who_made_it_not_who_retried() {
+    let server = Server::start().await;
+    let login = server.start_login().await;
+    let bob = server.sign_in_another_user("bob").await;
+    // Both have the page open.
+    for browser in [&server.browser, &bob] {
+        let shown = server.inspect(&login, Some(browser)).await;
+        assert_eq!(shown.status, StatusCode::OK);
+    }
+    // Alice denies, but her event cannot be saved.
+    let alice = server.session(&server.browser).await.user_id;
+    let logins = &server.state.cli_logins;
+    let event = |label: Option<&str>| NewAuditEvent {
+        id: AuditEventId::new(),
+        occurred_at: 1,
+        event_type: "cli_login_denied".into(),
+        actor_kind: ActorKind::User,
+        actor_id: Some(alice.to_string()),
+        owner_user_id: Some(alice.clone()),
+        vault_id: None,
+        service_id: None,
+        credential_id: None,
+        capability: None,
+        decision: AuditDecision::Deny,
+        reason: "test".into(),
+        sanitized_meta_json: json!({ "label": label }).to_string(),
+    };
+    drop(logins.begin_denial(&login.id, &login.code, event).unwrap());
+
+    let retried = server.decide_as("deny", &login, &bob, &bob).await;
+    assert_eq!(retried.status, StatusCode::OK, "{}", retried.body);
+    let events = server.audit_events("cli_login_denied").await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["actor_id"], alice.to_string());
+    assert_eq!(events[0]["occurred_at"], 1);
+    let again = server.decide_as("deny", &login, &bob, &bob).await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn approving_late_does_not_extend_the_login() {
+    let ttl = Duration::from_millis(900);
+    let server = Server::with_config(|c| c.cli_login_ttl = ttl).await;
+    let begun = std::time::Instant::now();
+    let login = server.start_login().await;
+    tokio::time::sleep(ttl / 2).await;
+    assert_eq!(
+        server.decide("approve", &login).await.status,
+        StatusCode::OK
+    );
+    tokio::time::sleep((ttl + Duration::from_millis(50)).saturating_sub(begun.elapsed())).await;
+    let poll = server.poll(&login, VERIFIER).await;
+    assert_eq!(poll.status, StatusCode::GONE);
+    assert!(poll.session_cookie().is_none());
+}
+
+#[tokio::test]
+async fn revoking_an_uncollected_session_is_retried_by_its_hash() {
+    let ttl = Duration::from_millis(500);
+    let server = Server::with_config(|c| c.cli_login_ttl = ttl).await;
+    let login = server.start_login().await;
+    assert_eq!(
+        server.decide("approve", &login).await.status,
+        StatusCode::OK
+    );
+    tokio::time::sleep(ttl).await;
+    server.state.store.close().await;
+    for _ in 0..2 {
+        server.state.sweep().await;
+        let remembered = server.state.cli_logins.purge_expired();
+        assert_eq!(remembered.len(), 1);
+        assert_eq!(remembered[0].0, login.id);
+        // A SHA-512 digest, not a bearer token.
+        assert_eq!(remembered[0].1.len(), 64);
+    }
 }

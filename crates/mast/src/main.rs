@@ -34,21 +34,36 @@ struct Cli {
 #[derive(Args, Clone)]
 struct StorageArgs {
     /// SQLite database path.
-    #[arg(long, default_value = "./mast.db", env = "MAST_DB")]
+    #[arg(
+        long,
+        default_value = "./mast.db",
+        env = "MAST_DB",
+        hide_env_values = true
+    )]
     db: PathBuf,
     /// Host-sealed key file used to auto-unlock `auto_unlock` Vaults (created 0600 if missing).
-    #[arg(long, default_value = "./mast-host.key", env = "MAST_HOST_KEY")]
+    #[arg(
+        long,
+        default_value = "./mast-host.key",
+        env = "MAST_HOST_KEY",
+        hide_env_values = true
+    )]
     host_key: PathBuf,
 }
 
 #[derive(Args, Clone)]
 struct RemoteArgs {
     /// Base URL of the running MAST instance.
-    #[arg(long, default_value = "http://127.0.0.1:8443", env = "MAST_URL")]
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8443",
+        env = "MAST_URL",
+        hide_env_values = true
+    )]
     url: String,
     /// Sign in as this User for one command if there is no session from `mast login`, and
     /// never use another User's session.
-    #[arg(long, env = "MAST_USERNAME")]
+    #[arg(long, env = "MAST_USERNAME", hide_env_values = true)]
     username: Option<String>,
     /// Name of the environment variable holding the account password.
     #[arg(long, default_value = "MAST_PASSWORD")]
@@ -94,14 +109,19 @@ fn requested_username(given: Option<&str>) -> Result<Option<String>, String> {
 #[derive(Args)]
 struct LoginArgs {
     /// Base URL of the running MAST instance.
-    #[arg(long, default_value = "http://127.0.0.1:8443", env = "MAST_URL")]
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8443",
+        env = "MAST_URL",
+        hide_env_values = true
+    )]
     url: String,
     /// Approve the login in a browser, with a Passkey, password or single sign-on. This is the
     /// default without a username.
     #[arg(long)]
     browser: bool,
     /// Sign in with this User's password, and 2FA code if enabled, instead of a browser.
-    #[arg(long, env = "MAST_USERNAME")]
+    #[arg(long, env = "MAST_USERNAME", hide_env_values = true)]
     username: Option<String>,
     /// Name of the environment variable holding the account password. When it is unset on a
     /// terminal, `mast` asks for the password without echo.
@@ -119,7 +139,12 @@ struct LoginArgs {
 #[derive(Args)]
 struct SessionArgs {
     /// Base URL of the running MAST instance.
-    #[arg(long, default_value = "http://127.0.0.1:8443", env = "MAST_URL")]
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8443",
+        env = "MAST_URL",
+        hide_env_values = true
+    )]
     url: String,
     /// Emit machine-readable JSON on stdout.
     #[arg(long)]
@@ -129,7 +154,7 @@ struct SessionArgs {
 #[derive(Args)]
 struct WhoamiArgs {
     /// Fail if the session belongs to another User than this one.
-    #[arg(long, env = "MAST_USERNAME")]
+    #[arg(long, env = "MAST_USERNAME", hide_env_values = true)]
     username: Option<String>,
     #[command(flatten)]
     session: SessionArgs,
@@ -175,15 +200,25 @@ enum Command {
     Whoami(WhoamiArgs),
     /// Run the HTTP API, MCP gateway, and embedded Web UI.
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8443", env = "MAST_BIND")]
+        #[arg(
+            long,
+            default_value = "127.0.0.1:8443",
+            env = "MAST_BIND",
+            hide_env_values = true
+        )]
         bind: SocketAddr,
         #[command(flatten)]
         storage: StorageArgs,
         /// Externally visible origin (defaults to http://<bind>).
-        #[arg(long, env = "MAST_PUBLIC_URL")]
+        #[arg(long, env = "MAST_PUBLIC_URL", hide_env_values = true)]
         public_url: Option<String>,
         /// Seconds an `ask` tool call is held open waiting for an inline approval.
-        #[arg(long, default_value_t = 60, env = "MAST_JIT_HOLD_SECS")]
+        #[arg(
+            long,
+            default_value_t = 60,
+            env = "MAST_JIT_HOLD_SECS",
+            hide_env_values = true
+        )]
         jit_hold_secs: u64,
         /// Hours a browser session stays signed in (1 hour to 30 days). Step-up windows
         /// are separate and stay short.
@@ -191,7 +226,7 @@ enum Command {
             long,
             default_value_t = DEFAULT_SESSION_TTL_HOURS,
             value_parser = clap::value_parser!(i64).range(1..=720),
-            env = "MAST_SESSION_TTL_HOURS"
+            env = "MAST_SESSION_TTL_HOURS", hide_env_values = true
         )]
         session_ttl_hours: i64,
         /// Idle-read timeout in seconds for proxied upstream HTTP requests and streams
@@ -200,19 +235,19 @@ enum Command {
             long,
             default_value_t = DEFAULT_PROXY_TIMEOUT_SECS,
             value_parser = clap::value_parser!(u64).range(5..=3600),
-            env = "MAST_PROXY_TIMEOUT_SECS"
+            env = "MAST_PROXY_TIMEOUT_SECS", hide_env_values = true
         )]
         proxy_timeout_secs: u64,
         /// Optional explicit HTTPS CONNECT (MITM) proxy listener for `http_upstream`
         /// Services. Its Root CA (see `--ca-dir`) is served at `GET /api/v1/ca/cert`.
-        #[arg(long, env = "MAST_PROXY_BIND")]
+        #[arg(long, env = "MAST_PROXY_BIND", hide_env_values = true)]
         proxy_bind: Option<SocketAddr>,
         /// Directory holding the persistent MITM Root CA (`mast-proxy-ca.crt` +
         /// `mast-proxy-ca.key`, created on first run). Defaults to `<db dir>/ca`.
-        #[arg(long, env = "MAST_CA_DIR")]
+        #[arg(long, env = "MAST_CA_DIR", hide_env_values = true)]
         ca_dir: Option<PathBuf>,
         /// Optional JSON file with an array of OIDC SSO provider configs.
-        #[arg(long, env = "MAST_OIDC_CONFIG")]
+        #[arg(long, env = "MAST_OIDC_CONFIG", hide_env_values = true)]
         oidc_config: Option<PathBuf>,
     },
     /// Bootstrap the admin User, default `personal` Vault, host key, and a PQ Recovery Kit.
@@ -297,7 +332,12 @@ enum Command {
 enum AuditCommand {
     /// Replay the SHA-512 audit hash chain; exits non-zero if it was tampered with.
     Verify {
-        #[arg(long, default_value = "./mast.db", env = "MAST_DB")]
+        #[arg(
+            long,
+            default_value = "./mast.db",
+            env = "MAST_DB",
+            hide_env_values = true
+        )]
         db: PathBuf,
     },
 }
@@ -653,7 +693,12 @@ enum MfaCommand {
         /// Username of the locked-out User.
         username: String,
         /// SQLite database path.
-        #[arg(long, default_value = "./mast.db", env = "MAST_DB")]
+        #[arg(
+            long,
+            default_value = "./mast.db",
+            env = "MAST_DB",
+            hide_env_values = true
+        )]
         db: PathBuf,
     },
 }
@@ -794,7 +839,8 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         );
     }
     if oidc_count > 0 {
-        tracing::info!(providers = oidc_count, "OIDC SSO enabled");
+        let callback = mast_server::routes::oidc::callback_url(&state);
+        tracing::info!(providers = oidc_count, %callback, "OIDC SSO enabled; register this callback with the provider");
     }
     let unlocked = state
         .bootstrap_auto_unlock_vaults()

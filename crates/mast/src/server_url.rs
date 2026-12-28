@@ -6,11 +6,20 @@ use url::{Host, Url};
 
 /// A validated base URL without a trailing slash. It holds no credentials, query or fragment,
 /// so it is safe to print, and equivalent spellings compare equal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ServerUrl {
     url: Url,
+    /// The canonical spelling, which alone decides equality and names the cached session.
     text: String,
 }
+
+impl PartialEq for ServerUrl {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for ServerUrl {}
 
 impl ServerUrl {
     /// Errors never repeat `raw`, which may contain a password.
@@ -77,7 +86,12 @@ mod tests {
         assert_eq!(key("HTTPS://MAST.example.test:443/"), plain);
         let sub = key("https://mast.example.test/sub/");
         assert_eq!(sub.as_str(), "https://mast.example.test/sub");
+        assert_eq!(key("https://mast.example.test/sub"), sub);
+        assert_eq!(key("https://mast.example.test/sub//"), sub);
         assert_ne!(sub, plain);
+        assert_ne!(sub, key("https://mast.example.test/SUB"));
+        assert_ne!(sub, key("https://mast.example.test/sub/sub"));
+        assert_ne!(sub, key("https://other.example.test/sub"));
         assert_ne!(key("https://mast.example.test:8443"), plain);
         assert_ne!(key("http://localhost"), key("https://localhost"));
     }

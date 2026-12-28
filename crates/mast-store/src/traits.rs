@@ -29,16 +29,23 @@ pub struct PasswordChange {
     pub now_ms: i64,
 }
 
-/// Input for [`UserRepo::create_cli_session`].
+/// Input for [`UserRepo::create_cli_session`]. Has no times to compare: the store reads the
+/// clock once it holds the write lock, however long that took.
 #[derive(Debug)]
 pub struct CliSessionApproval {
-    /// The new session. Its step-up is the one the caller saw on `parent`.
-    pub session: UserSession,
-    /// The browser session that approved it.
+    pub session: SessionId,
+    pub user: UserId,
+    pub token_hash: Vec<u8>,
+    /// The browser session that approves it, and its step-up as the caller saw it, which the
+    /// new session inherits.
     pub parent: SessionId,
+    pub step_up_at: Option<i64>,
+    pub step_up_method: Option<String>,
     pub step_up_window_ms: i64,
+    /// When the login ends (Unix milliseconds), and so the session unless it is collected.
+    pub deadline: i64,
+    /// `occurred_at` is set to the time of the approval.
     pub audit_event: NewAuditEvent,
-    pub now_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +55,8 @@ pub enum CliSessionOutcome {
     ParentGone,
     /// The step-up is too old, was replaced, or is of a kind the account no longer accepts.
     StepUpChanged,
+    /// The login's deadline passed.
+    TooLate,
 }
 
 #[async_trait]
@@ -117,14 +126,16 @@ pub trait UserRepo: Send + Sync {
         &self,
         approval: CliSessionApproval,
     ) -> MastResult<CliSessionOutcome>;
-    /// Sets the lifetime of a session its client is about to receive. Returns `false` if the
-    /// session is gone or expired, or its User was disabled. Safe to repeat.
-    async fn activate_cli_session(
+    /// Gives a session created by [`Self::create_cli_session`] its full lifetime, counted from
+    /// the approval, and returns it with its User. All of that happens in one transaction, so
+    /// the caller has nothing left to check. `None`, and no change, if the session is gone or
+    /// expired, its User was disabled, or `deadline` passed. Safe to repeat.
+    async fn collect_cli_session(
         &self,
         token_hash: &[u8],
-        expires_at: i64,
-        now_ms: i64,
-    ) -> MastResult<bool>;
+        lifetime_ms: i64,
+        deadline: i64,
+    ) -> MastResult<Option<(UserSession, User)>>;
     /// Returns the session for `token_hash` only if it has not expired at `now_ms`.
     async fn get_session_by_hash(
         &self,

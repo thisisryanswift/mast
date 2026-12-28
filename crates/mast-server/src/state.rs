@@ -676,8 +676,7 @@ impl AppState {
 
     /// Forgets expired CLI logins and revokes sessions that were approved but never collected.
     pub async fn purge_cli_logins(&self) {
-        for (login_id, token) in self.cli_logins.purge_expired() {
-            let hash = crate::auth::hash_token(token.expose_secret());
+        for (login_id, hash) in self.cli_logins.purge_expired() {
             match self.store.delete_session_by_hash(&hash).await {
                 Ok(_) => self.cli_logins.forget_uncollected(&login_id),
                 // Kept, so that the next sweep tries again.
