@@ -108,6 +108,10 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(services::patch)
                 .delete(services::delete),
         )
+        .route(
+            "/services/{id}/oauth/metadata",
+            get(services::oauth_metadata),
+        )
         .route("/services/{id}/oauth/start", post(services::oauth_start))
         .route(
             "/services/{id}/oauth/paste-redirect",

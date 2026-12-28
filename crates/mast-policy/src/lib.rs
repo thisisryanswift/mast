@@ -4,6 +4,7 @@ pub mod evaluator;
 pub mod mcp_filter;
 mod predicate;
 pub mod presets;
+pub mod scopes;
 pub mod scrubber;
 
 pub use access::{
@@ -22,6 +23,7 @@ pub use presets::{
     ToolAssessment, ToolCategory, assess_tool, is_reserved_tool_name, is_unprintable,
     printable_name,
 };
+pub use scopes::is_sensitive_scope;
 pub use scrubber::scrub_arguments;
 
 #[cfg(test)]

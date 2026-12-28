@@ -35,6 +35,16 @@ describe("api client", () => {
     for (const call of fetch.mock.calls) expect((call[1] as RequestInit).credentials).toBe("include");
   });
 
+  it("reads OAuth metadata at the contract path and can be aborted", async () => {
+    const fetch = vi.fn(async (..._args: unknown[]) => jsonResponse(200, { scopes_supported: [] }));
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
+    const { signal } = new AbortController();
+    await api.oauthMetadata("s/1", signal);
+    const [url, init] = fetch.mock.calls[0] as [string, RequestInit];
+    expect(`${init.method} ${url}`).toBe("GET /api/v1/services/s%2F1/oauth/metadata");
+    expect(init.signal).toBe(signal);
+  });
+
   it("Shared Vault members, Vault Key rotation and passkey key-type use contract paths and bodies", async () => {
     const fetch = vi.fn(async (..._args: unknown[]) => jsonResponse(200, {}));
     const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });

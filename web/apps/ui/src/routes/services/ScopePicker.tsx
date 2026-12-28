@@ -1,0 +1,296 @@
+import { useEffect, useId, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Loader2, ShieldAlert } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Field, Input } from "@/components/ui/input";
+import { useApi } from "@/app/ApiContext";
+import { errorMessage } from "@/lib/api";
+import type { OAuthMetadataResponse, ServiceDto } from "@/lib/types";
+
+/** RFC 6749 scope-token, as the server checks it. */
+const SCOPE = /^[\x21\x23-\x5B\x5D-\x7E]{1,256}$/;
+
+type Mode = "default" | "custom";
+
+const plural = (n: number) => `${n} scope${n === 1 ? "" : "s"}`;
+
+/**
+ * Which scopes to request for one Service. Mount it per Service (`key={service.id}`): the choice
+ * and the provider's scopes belong to that Service, and unmounting drops a pending request.
+ */
+export function useScopeSelection(service: ServiceDto) {
+  const api = useApi();
+  const [mode, setMode] = useState<Mode>("default");
+  // `null` until the User changes the checklist: the starting choice then follows the metadata.
+  const [picked, setPicked] = useState<ReadonlySet<string> | null>(null);
+  const [extra, setExtra] = useState("");
+  const [metadata, setMetadata] = useState<OAuthMetadataResponse | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // 0 until the section is first opened, so that plain connections contact no provider early.
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!attempt) return;
+    const request = new AbortController();
+    setMetadata(null);
+    setLoadError(null);
+    api.oauthMetadata(service.id, request.signal).then(
+      (m) => {
+        if (!request.signal.aborted) setMetadata(m);
+      },
+      (e: unknown) => {
+        if (!request.signal.aborted) setLoadError(errorMessage(e));
+      },
+    );
+    return () => request.abort();
+  }, [api, service.id, attempt]);
+
+  const configured = useMemo(
+    () => metadata?.configured_scopes ?? service.oauth_client?.scopes ?? [],
+    [metadata, service.oauth_client],
+  );
+  const sensitive = useMemo(() => new Set(metadata?.sensitive_scopes), [metadata]);
+  const supported = useMemo(() => new Set(metadata?.scopes_supported), [metadata]);
+  const listed = useMemo(
+    () => (metadata ? [...new Set([...metadata.scopes_supported, ...metadata.configured_scopes])] : []),
+    [metadata],
+  );
+  // Sensitive scopes, and scopes the server could not classify, start unchecked. A static client
+  // that already names its scopes starts from those, not from everything the provider has.
+  const checked = useMemo(() => {
+    if (picked) return picked;
+    const own = new Set(metadata?.configured_scopes);
+    return new Set(
+      [...supported].filter((s) => !sensitive.has(s) && (own.size === 0 || own.has(s))),
+    );
+  }, [picked, metadata, supported, sensitive]);
+
+  const typed = useMemo(() => new Set(extra.split(/[\s,]+/).filter(Boolean)), [extra]);
+  const invalid = [...typed].filter((s) => !SCOPE.test(s));
+  const chosenListed = listed.filter((s) => checked.has(s) || typed.has(s));
+  const added = [...typed].filter((s) => !listed.includes(s));
+  const chosen = [...chosenListed, ...added];
+  const loading = attempt > 0 && !metadata && !loadError;
+
+  let problem: string | null = null;
+  if (mode === "custom") {
+    // The checklist is about to change, and with it what would be requested.
+    if (loading) problem = "Loading the provider’s scopes…";
+    else if (invalid.length) problem = `Not a valid scope: ${invalid[0]}`;
+    else if (!chosen.length) problem = "Choose at least one scope, or use the provider default.";
+  }
+
+  let summary: string;
+  if (mode === "default") {
+    summary = configured.length
+      ? `Requesting the ${plural(configured.length)} configured on this OAuth client`
+      : "Requesting the provider’s default scopes";
+  } else {
+    const risky = chosen.filter((s) => sensitive.has(s)).length;
+    summary = [
+      listed.length
+        ? `Requesting ${chosenListed.length} of ${plural(listed.length)}${added.length ? ` + ${added.length} added` : ""}`
+        : `Requesting ${plural(chosen.length)}`,
+      ...(risky ? [`${risky} sensitive included`] : []),
+      ...(sensitive.size > risky ? [`${sensitive.size - risky} sensitive excluded`] : []),
+    ].join(" · ");
+  }
+
+  return {
+    mode,
+    setMode,
+    metadata,
+    loading,
+    loadError,
+    load: () => setAttempt((n) => n || 1),
+    retry: () => setAttempt((n) => n + 1),
+    configured,
+    listed,
+    supported,
+    sensitive,
+    checked,
+    typed,
+    /** Checks or unchecks some of the listed scopes and leaves the others alone. */
+    pick: (scopes: string[], on: (scope: string) => boolean) => {
+      const next = new Set(checked);
+      for (const s of scopes) {
+        if (on(s)) next.add(s);
+        else next.delete(s);
+      }
+      setPicked(next);
+    },
+    extra,
+    setExtra,
+    invalid,
+    summary,
+    problem,
+    /** `undefined` asks for the default. Never empty: `problem` is set instead. */
+    scopes: mode === "custom" ? chosen : undefined,
+  };
+}
+
+export type ScopeSelection = ReturnType<typeof useScopeSelection>;
+
+const MODES: { key: Mode; label: string }[] = [
+  { key: "default", label: "Provider default" },
+  { key: "custom", label: "Custom scopes" },
+];
+
+export function ScopePicker({ selection: s }: { selection: ScopeSelection }) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const Chevron = open ? ChevronDown : ChevronRight;
+  const hints: Record<Mode, string> = {
+    default: s.configured.length
+      ? `Requests the scopes configured on this OAuth client: ${s.configured.join(", ")}`
+      : "Names no scopes, so the provider decides what to offer or grant.",
+    custom: "Requests only the scopes you choose. Sensitive ones start unchecked.",
+  };
+
+  return (
+    <div className="rounded-sm border border-border/80 bg-bg/50">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        onClick={() => {
+          setOpen(!open);
+          s.load();
+        }}
+        className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium text-fg hover:bg-surface/60"
+      >
+        <Chevron className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+        <span>Scope selection</span>
+        <span className="ml-auto text-xs font-normal text-muted">
+          {s.mode === "custom" ? "Custom scopes" : "Optional"}
+        </span>
+      </button>
+      {open && (
+        <div id={panelId} className="flex flex-col gap-3 border-t border-border/80 p-3">
+          <fieldset className="flex flex-col gap-2">
+            <legend className="sr-only">Scopes to request</legend>
+            {MODES.map(({ key, label }) => (
+              <label key={key} className="flex items-start gap-2 text-sm">
+                <input
+                  type="radio"
+                  name={`${panelId}-mode`}
+                  className="mt-1"
+                  checked={s.mode === key}
+                  onChange={() => s.setMode(key)}
+                  aria-labelledby={`${panelId}-${key}-label`}
+                  aria-describedby={`${panelId}-${key}`}
+                />
+                <span className="flex min-w-0 flex-col">
+                  <span id={`${panelId}-${key}-label`} className="font-medium">
+                    {label}
+                  </span>
+                  <span id={`${panelId}-${key}`} className="break-words text-[13px] text-muted">
+                    {hints[key]}
+                  </span>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+          {s.mode === "custom" && <CustomScopes selection={s} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CustomScopes({ selection: s }: { selection: ScopeSelection }) {
+  const [search, setSearch] = useState("");
+  const term = search.trim().toLowerCase();
+  const shown = term ? s.listed.filter((scope) => scope.toLowerCase().includes(term)) : s.listed;
+  const safe = (scope: string) => s.supported.has(scope) && !s.sensitive.has(scope);
+  const failure = s.loadError ?? s.metadata?.discovery_error;
+
+  return (
+    <>
+      {s.loading && (
+        <p role="status" className="flex items-center gap-2 text-sm text-muted">
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Loading the provider’s scopes…
+        </p>
+      )}
+      {failure && (
+        <Alert tone="warning" title="The provider’s scopes could not be loaded">
+          <p>{failure}. You can still enter scopes below.</p>
+          <Button size="sm" variant="ghost" className="-ml-3" onClick={s.retry}>
+            Try again
+          </Button>
+        </Alert>
+      )}
+      {s.metadata && !failure && !s.metadata.scopes_supported.length && (
+        <p className="text-sm text-muted">This provider does not list its scopes. Enter the ones you need below.</p>
+      )}
+      {s.listed.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <Input
+            type="search"
+            aria-label="Search scopes"
+            placeholder="Search scopes"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          {/* Only the scopes in view change, so a search never checks something unseen. */}
+          <div className="flex flex-wrap gap-1.5">
+            {s.supported.size > 0 && (
+              <Button size="sm" onClick={() => s.pick(shown, safe)}>
+                Select non-sensitive
+              </Button>
+            )}
+            <Button size="sm" onClick={() => s.pick(shown, () => true)}>
+              Select all
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => s.pick(shown, () => false)}>
+              Clear
+            </Button>
+            {term && <span className="self-center text-xs text-muted">Applies to the scopes shown</span>}
+          </div>
+          <ul aria-label="Scopes" className="max-h-56 divide-y divide-border overflow-y-auto rounded-sm border border-border">
+            {shown.map((scope) => (
+              <li key={scope}>
+                <label className="flex items-center gap-2 px-3 py-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={s.checked.has(scope) || s.typed.has(scope)}
+                    disabled={s.typed.has(scope)}
+                    onChange={(e) => s.pick([scope], () => e.target.checked)}
+                  />
+                  <code className="min-w-0 flex-1 break-all font-mono text-[13px]">{scope}</code>{" "}
+                  {s.sensitive.has(scope) && (
+                    <Badge tone="ask">
+                      <ShieldAlert className="h-3 w-3" aria-hidden /> Sensitive
+                    </Badge>
+                  )}
+                  {!s.supported.has(scope) && <Badge>Configured, not listed</Badge>}
+                </label>
+              </li>
+            ))}
+            {!shown.length && <li className="px-3 py-2 text-sm text-muted">No scopes match.</li>}
+          </ul>
+          {s.sensitive.size > 0 && (
+            <p className="text-[13px] text-muted">
+              “Sensitive” is a hint based on the scope’s name. Check the provider’s documentation if unsure.
+            </p>
+          )}
+        </div>
+      )}
+      <Field label="Additional scopes" hint="Space or comma separated, for scopes the provider does not list">
+        {(id) => (
+          <Input
+            id={id}
+            className="font-mono"
+            placeholder="offline_access"
+            autoComplete="off"
+            spellCheck={false}
+            value={s.extra}
+            onChange={(e) => s.setExtra(e.target.value)}
+            aria-invalid={s.invalid.length > 0 || undefined}
+          />
+        )}
+      </Field>
+    </>
+  );
+}

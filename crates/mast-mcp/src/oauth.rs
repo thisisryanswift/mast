@@ -20,10 +20,14 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use url::Url;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+use crate::scopes::{advertised_scopes, bounded_scopes, requested_scopes};
+
 const SUITE: CryptoSuiteId = CryptoSuiteId::XChaCha20Poly1305V1;
 const FLOW_TTL_MS: i64 = 10 * 60 * 1000;
 const REFRESH_WINDOW_MS: i64 = 60_000;
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// For a whole discovery that a User waits for, which takes up to five requests.
+const SCOPE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const ROTATION_RETRIES: u32 = 20;
 const ROTATION_RETRY_DELAY: Duration = Duration::from_millis(25);
 
@@ -146,12 +150,24 @@ pub struct DiscoveredOAuthMetadata {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub registration_endpoint: Option<String>,
-    #[serde(default)]
+    /// Those of the protected resource if it lists any, else the authorization server's.
+    #[serde(default, deserialize_with = "advertised_scopes")]
     pub scopes_supported: Vec<String>,
     pub code_challenge_methods_supported: Option<Vec<String>>,
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
     #[serde(default)]
     pub authorization_response_iss_parameter_supported: bool,
+}
+
+/// What a User can choose from before enrollment. Guidance only: an authorization server may
+/// accept scopes it does not list, and may grant others than those requested.
+#[derive(Debug)]
+pub struct ScopeOptions {
+    pub supported: Vec<String>,
+    /// Scopes of the static OAuth client, requested when the User chooses none.
+    pub configured: Vec<String>,
+    /// Why `supported` is unknown. Never contains anything the upstream sent.
+    pub discovery_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -269,6 +285,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         struct ResourceMetadata {
             resource: String,
             authorization_servers: Vec<String>,
+            #[serde(default, deserialize_with = "advertised_scopes")]
+            scopes_supported: Vec<String>,
         }
 
         let resource = endpoint_url(upstream_url)?;
@@ -314,7 +332,44 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             .authorization_servers
             .first()
             .ok_or_else(|| upstream("No authorization server advertised"))?;
-        self.discover_issuer(issuer, &resource, &client).await
+        let mut discovered = self.discover_issuer(issuer, &resource, &client).await?;
+        if !metadata.scopes_supported.is_empty() {
+            discovered.scopes_supported = metadata.scopes_supported;
+        }
+        Ok(discovered)
+    }
+
+    /// Looks up the scopes to offer for a Service. Failed discovery is reported in the result,
+    /// because a static client does not need it and scopes can be entered by hand. A locked
+    /// Vault or an unreadable Service configuration is an error, as it is for enrollment.
+    pub async fn scope_options(&self, service: &Service) -> MastResult<ScopeOptions> {
+        require_oauth(service)?;
+        let configured = match self.read_oauth_client(service).await? {
+            // Older clients may hold several scopes in one entry.
+            Some(client) => bounded_scopes(client.scopes.iter().flat_map(|s| s.split_whitespace())),
+            None => Vec::new(),
+        };
+        let resource = service_endpoint(service)?;
+        let policy = service_egress_policy(service)?;
+        let discovery = self.discover_metadata(resource.as_str(), &policy);
+        let (supported, discovery_error) =
+            match tokio::time::timeout(SCOPE_DISCOVERY_TIMEOUT, discovery).await {
+                Ok(Ok(metadata)) => (metadata.scopes_supported, None),
+                Ok(Err(MastError::Upstream(reason) | MastError::Validation(reason))) => {
+                    (Vec::new(), Some(reason))
+                }
+                Ok(Err(MastError::Forbidden(_))) => {
+                    let reason = "OAuth discovery is blocked by the Service's egress policy";
+                    (Vec::new(), Some(reason.into()))
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => (Vec::new(), Some("OAuth discovery timed out".into())),
+            };
+        Ok(ScopeOptions {
+            supported,
+            configured,
+            discovery_error,
+        })
     }
 
     async fn discover_issuer(
@@ -453,6 +508,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         })
     }
 
+    /// `scopes` are requested exactly as given. Empty leaves the choice to the static client's
+    /// configuration or, without any, to the provider.
     pub async fn start_oauth_flow(
         &self,
         service: &Service,
@@ -463,6 +520,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         scopes: &[String],
     ) -> MastResult<StartedOAuthFlow> {
         require_oauth(service)?;
+        let scopes = &requested_scopes(scopes)?;
         let vault = self.vault(service).await?;
         if !self
             .store

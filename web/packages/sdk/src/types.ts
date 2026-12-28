@@ -315,6 +315,34 @@ export type ServiceDto = {
   created_at: number;
 };
 
+export type OAuthCallbackMode = "server_callback" | "paste_redirect";
+export type OAuthStartRequest = {
+  callback_mode: OAuthCallbackMode;
+  custom_redirect_uri?: string;
+  /**
+   * Requested exactly as given. Omit for the static client's configured scopes or, without
+   * any, the provider's default. The server refuses an empty list.
+   */
+  scopes?: string[];
+};
+export type OAuthStartResponse = {
+  state: string;
+  authorize_url: string;
+  redirect_uri: string;
+  callback_mode: OAuthCallbackMode;
+  expires_at: number;
+};
+/** Scopes to choose from before `oauth/start`. */
+export type OAuthMetadataResponse = {
+  scopes_supported: string[];
+  /** Scopes of the static OAuth client, requested when `scopes` is omitted. */
+  configured_scopes: string[];
+  /** Subset of `scopes_supported` that sounds high-risk. Guidance only: nothing enforces it. */
+  sensitive_scopes: string[];
+  /** Why the provider's scopes are unknown. Scopes can still be requested by name. */
+  discovery_error?: string;
+};
+
 export type RotateCredentialRequest = {
   static_secret?: { header_name?: string; value: string };
   generic_login?: {

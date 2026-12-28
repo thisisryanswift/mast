@@ -2386,3 +2386,317 @@ async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
     assert!(!signed_out.headers.contains_key("www-authenticate"));
     upstream.abort();
 }
+
+// ---------------------------------------------------------------------------
+// OAuth scope metadata and scope selection
+// ---------------------------------------------------------------------------
+
+/// An OAuth-protected MCP server whose metadata a test can change between requests.
+#[derive(Clone, Default)]
+struct ScopeUpstream {
+    base: String,
+    /// `scopes_supported` of the protected resource and of the authorization server.
+    scopes: Arc<Mutex<(Value, Value)>>,
+    /// Replaces the authorization server metadata.
+    broken: Arc<Mutex<Option<(u16, String)>>>,
+    hits: Arc<Mutex<Vec<String>>>,
+    registrations: Arc<Mutex<Vec<Value>>>,
+}
+
+impl ScopeUpstream {
+    async fn start() -> Self {
+        use axum::extract::{OriginalUri, State};
+        use axum::response::IntoResponse;
+
+        async fn answer(
+            State(up): State<ScopeUpstream>,
+            OriginalUri(uri): OriginalUri,
+            body: String,
+        ) -> axum::response::Response {
+            let base = &up.base;
+            up.hits.lock().unwrap().push(uri.path().to_owned());
+            let (resource, server) = up.scopes.lock().unwrap().clone();
+            let mut reply = match uri.path() {
+                "/.well-known/oauth-protected-resource/mcp" => {
+                    json!({"resource": format!("{base}/mcp"), "authorization_servers": [base],
+                           "scopes_supported": resource})
+                }
+                "/.well-known/oauth-authorization-server" => {
+                    if let Some((status, body)) = up.broken.lock().unwrap().clone() {
+                        return (StatusCode::from_u16(status).unwrap(), body).into_response();
+                    }
+                    json!({"issuer": base, "scopes_supported": server,
+                           "authorization_endpoint": format!("{base}/authorize"),
+                           "token_endpoint": format!("{base}/token"),
+                           "registration_endpoint": format!("{base}/register"),
+                           "token_endpoint_auth_methods_supported": ["none"]})
+                }
+                "/register" => {
+                    let request = serde_json::from_str(&body).unwrap();
+                    up.registrations.lock().unwrap().push(request);
+                    json!({"client_id": "dcr", "token_endpoint_auth_method": "none"})
+                }
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            };
+            if let Some(map) = reply.as_object_mut() {
+                map.retain(|_, value| !value.is_null());
+            }
+            axum::Json(reply).into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = Self {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            ..Self::default()
+        };
+        let app = axum::Router::new()
+            .fallback(answer)
+            .with_state(upstream.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        upstream
+    }
+
+    fn advertise(&self, resource: Value, server: Value) {
+        *self.scopes.lock().unwrap() = (resource, server);
+    }
+
+    /// Creates an OAuth 2.1 Service for this upstream and returns its API path.
+    async fn service(&self, h: &mut Harness, vault: &str, slug: &str, extra: Value) -> String {
+        let mut body = mcp_service(slug, &format!("{}/mcp", self.base), Value::Null);
+        body["auth_mode"] = json!("oauth21");
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            body[key] = value.clone();
+        }
+        let created = h
+            .post(&format!("/api/v1/vaults/{vault}/services"), body)
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+        let id = created.body["service"]["id"].as_str().unwrap();
+        format!("/api/v1/services/{id}")
+    }
+
+    fn static_client(&self, scopes: Value) -> Value {
+        json!({"oauth_client": {
+            "client_id": "static", "client_secret": "client-secret-value", "scopes": scopes,
+            "authorize_url": format!("{}/authorize", self.base),
+            "token_url": format!("{}/token", self.base),
+        }})
+    }
+}
+
+#[tokio::test]
+async fn oauth_metadata_reports_bounded_scopes_and_flags_sensitive_ones() {
+    let mut h = Harness::start().await;
+    let vault = h.setup().await;
+    let upstream = ScopeUpstream::start().await;
+    let path = upstream.service(&mut h, &vault, "dcr", Value::Null).await;
+    let metadata = format!("{path}/oauth/metadata");
+
+    // The protected resource knows its own scopes best.
+    upstream.advertise(
+        json!([
+            "mail.read",
+            "cards:read",
+            "mail.read",
+            "agentic",
+            "bad scope",
+            7
+        ]),
+        json!(["from-the-server"]),
+    );
+    let reply = h.get(&metadata).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(
+        reply.body,
+        json!({
+            "scopes_supported": ["mail.read", "cards:read", "agentic"],
+            "configured_scopes": [],
+            "sensitive_scopes": ["cards:read", "agentic"],
+        })
+    );
+
+    // Without any there, those of the authorization server count.
+    for resource in [Value::Null, json!([]), json!("mail.read"), json!([" "])] {
+        upstream.advertise(resource.clone(), json!(["openid", "admin"]));
+        let reply = h.get(&metadata).await;
+        assert_eq!(
+            reply.body["scopes_supported"],
+            json!(["openid", "admin"]),
+            "{resource}"
+        );
+        assert_eq!(reply.body["sensitive_scopes"], json!(["admin"]));
+    }
+
+    // A provider that lists nothing is not an error, and a huge list is cut.
+    upstream.advertise(Value::Null, Value::Null);
+    let reply = h.get(&metadata).await;
+    assert_eq!(reply.body["scopes_supported"], json!([]));
+    assert!(reply.body.get("discovery_error").is_none());
+    let many: Vec<String> = (0..5_000).map(|i| format!("scope-{i}")).collect();
+    upstream.advertise(json!(many), Value::Null);
+    let reply = h.get(&metadata).await;
+    assert_eq!(
+        reply.body["scopes_supported"],
+        json!(many[..mast_mcp::MAX_SCOPES])
+    );
+}
+
+#[tokio::test]
+async fn oauth_metadata_failures_are_reported_without_upstream_content() {
+    let mut h = Harness::start().await;
+    let vault = h.setup().await;
+    let upstream = ScopeUpstream::start().await;
+    upstream.advertise(json!(["mail.read"]), Value::Null);
+    let client = upstream.static_client(json!(["mail.read cards:read", "mail.read"]));
+    let path = upstream.service(&mut h, &vault, "static", client).await;
+    for (status, body) in [
+        (500, "upstream-private-detail"),
+        (200, "upstream-private-detail"),
+        (
+            200,
+            r#"{"issuer": "https://upstream-private-detail.example.test"}"#,
+        ),
+    ] {
+        *upstream.broken.lock().unwrap() = Some((status, body.into()));
+        let reply = h.get(&format!("{path}/oauth/metadata")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(reply.body["scopes_supported"], json!([]));
+        assert_eq!(reply.body["sensitive_scopes"], json!([]));
+        assert!(!reply.body["discovery_error"].as_str().unwrap().is_empty());
+        let server = "/.well-known/oauth-authorization-server".to_owned();
+        assert!(upstream.hits.lock().unwrap().contains(&server));
+        // The static client's scopes are still offered, one per entry.
+        assert_eq!(
+            reply.body["configured_scopes"],
+            json!(["mail.read", "cards:read"])
+        );
+        let text = reply.body.to_string();
+        assert!(!text.contains("upstream-private-detail"), "{text}");
+        assert!(!text.contains("client-secret-value"), "{text}");
+    }
+
+    // The Service's egress policy applies: nothing is sent to a blocked address.
+    let strict = json!({"proxy_config": {"allow_loopback": false}});
+    let blocked = upstream.service(&mut h, &vault, "blocked", strict).await;
+    upstream.hits.lock().unwrap().clear();
+    let reply = h.get(&format!("{blocked}/oauth/metadata")).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let reason = reply.body["discovery_error"].as_str().unwrap();
+    assert!(reason.contains("egress policy"), "{reason}");
+    assert!(upstream.hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn oauth_metadata_needs_an_editor_an_oauth_service_and_an_unlocked_vault() {
+    let mut h = Harness::start().await;
+    let vault = h.setup().await;
+    let upstream = ScopeUpstream::start().await;
+    upstream.advertise(json!(["mail.read"]), Value::Null);
+    let path = upstream.service(&mut h, &vault, "dcr", Value::Null).await;
+    let metadata = format!("{path}/oauth/metadata");
+    let none = json!({"auth_mode": "none"});
+    let none = upstream.service(&mut h, &vault, "none", none).await;
+    let reply = h.get(&format!("{none}/oauth/metadata")).await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let admin = h.cookie.take();
+    assert_eq!(h.get(&metadata).await.status, StatusCode::UNAUTHORIZED);
+    h.cookie = admin.clone();
+    let (bob_id, _) = sign_in_member(&mut h).await;
+    let bob = h.cookie.clone();
+    assert_eq!(h.get(&metadata).await.status, StatusCode::NOT_FOUND);
+    let members = format!("/api/v1/vaults/{vault}/members");
+    for (role, expected) in [
+        ("member", StatusCode::FORBIDDEN),
+        ("editor", StatusCode::OK),
+    ] {
+        h.cookie = admin.clone();
+        let changed = if role == "member" {
+            h.post(&members, json!({"user_id": bob_id, "role": role}))
+                .await
+        } else {
+            let member = format!("{members}/{bob_id}");
+            h.send(Method::PATCH, &member, Some(json!({"role": role})), true)
+                .await
+        };
+        assert!(changed.status.is_success(), "{:?}", changed.body);
+        h.cookie = bob.clone();
+        upstream.hits.lock().unwrap().clear();
+        let reply = h.get(&metadata).await;
+        assert_eq!(reply.status, expected, "{role}: {:?}", reply.body);
+        let contacted = !upstream.hits.lock().unwrap().is_empty();
+        assert_eq!(contacted, expected == StatusCode::OK, "{role}");
+    }
+
+    h.cookie = admin;
+    let locked = h
+        .post(&format!("/api/v1/vaults/{vault}/lock"), json!({}))
+        .await;
+    assert_eq!(locked.status, StatusCode::OK, "{:?}", locked.body);
+    assert_eq!(h.get(&metadata).await.status, StatusCode::LOCKED);
+}
+
+#[tokio::test]
+async fn oauth_start_requests_exactly_the_chosen_scopes() {
+    let mut h = Harness::start().await;
+    let vault = h.setup().await;
+    let upstream = ScopeUpstream::start().await;
+    upstream.advertise(json!(["mail.read", "cards:read"]), Value::Null);
+    let dcr = upstream.service(&mut h, &vault, "dcr", Value::Null).await;
+    let client = upstream.static_client(json!(["mail.read", "cards:read"]));
+    let fixed = upstream.service(&mut h, &vault, "static", client).await;
+    let start = |scopes: Option<Value>| {
+        let mut body = json!({"callback_mode": "paste_redirect"});
+        if let Some(scopes) = scopes {
+            body["scopes"] = scopes;
+        }
+        body
+    };
+
+    for (path, scopes, expected) in [
+        (&dcr, None, None),
+        (
+            &dcr,
+            Some(json!(["mail.read", " offline_access "])),
+            Some("mail.read offline_access"),
+        ),
+        (&fixed, None, Some("mail.read cards:read")),
+        (&fixed, Some(json!(["mail.read"])), Some("mail.read")),
+    ] {
+        upstream.registrations.lock().unwrap().clear();
+        let reply = h.post(&format!("{path}/oauth/start"), start(scopes)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        let url = reply.body["authorize_url"].as_str().unwrap();
+        assert_eq!(query_param(url, "scope").as_deref(), expected);
+        // Dynamic registration asks for the same scopes.
+        if let Some(registration) = upstream.registrations.lock().unwrap().first() {
+            assert_eq!(registration["scope"].as_str(), expected);
+        }
+    }
+
+    upstream.registrations.lock().unwrap().clear();
+    let too_many: Vec<String> = (0..=mast_mcp::MAX_SCOPES).map(|i| i.to_string()).collect();
+    let too_long: Vec<String> = (0..60)
+        .map(|i| format!("{i}-{}", "x".repeat(200)))
+        .collect();
+    for bad in [
+        // Never mistaken for the provider default, which may be everything.
+        json!([]),
+        json!([""]),
+        json!(["mail.read", "two words"]),
+        json!(["line\nbreak"]),
+        json!(["quo\"te"]),
+        json!(["x".repeat(mast_mcp::MAX_SCOPE_BYTES + 1)]),
+        json!(too_many),
+        json!(too_long),
+    ] {
+        for path in [&dcr, &fixed] {
+            let reply = h
+                .post(&format!("{path}/oauth/start"), start(Some(bad.clone())))
+                .await;
+            assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+            assert_eq!(reply.body["error"]["code"], "validation_error");
+        }
+    }
+    assert!(upstream.registrations.lock().unwrap().is_empty());
+}

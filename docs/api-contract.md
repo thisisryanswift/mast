@@ -161,9 +161,24 @@ type VaultDto = {
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
 - `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean`, `has_refresh_token?: boolean` (for unlocked OAuth 2.1 Services with stored tokens), and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
+- `GET /api/v1/services/:id/oauth/metadata` → `OAuthMetadataResponse`
+  ```ts
+  {
+    scopes_supported: string[];   // what the provider advertises
+    configured_scopes: string[];  // scopes of the static OAuth client, if any
+    sensitive_scopes: string[];   // subset of scopes_supported
+    discovery_error?: string;     // why scopes_supported is unknown
+  }
+  ```
+  - The scopes a User can choose from before `oauth/start`. Vault `owner` or `editor` only (`403` for a plain `member`, `404` for others), without step-up. Saves nothing. `422` unless `auth_mode` is `oauth21`, `403` for a disabled Service, `423` while the Vault is locked.
+  - `scopes_supported` comes from the Protected Resource Metadata (RFC 9728) if it lists any scope, else from the Authorization Server Metadata (RFC 8414). Order is kept; duplicates and invalid scopes are dropped; the list ends at the limits given for `oauth/start`.
+  - Discovery follows the Service's egress policy. If it fails, is blocked or takes over 20 seconds, the answer is still `200`, with empty `scopes_supported` and a `discovery_error` that never quotes the upstream. Scopes can then be requested by name. A provider that lists no scopes is not an error.
+  - `sensitive_scopes` is **guidance for the UI, never an enforcement boundary**. It matches whole words in the scope's name, their plurals and numbered variants, across punctuation and case: every `sensitive_name` word of `GET /services/:id/presets`, plus agent, ask, pay, payment, payout, purchase, billing, wallet, transfer, delete, destroy, remove, admin, administrator, impersonate, sudo, write, readwrite, manage and management. An unflagged scope is not known to be safe. Grants and Policy Rules decide what an Agent may do.
 - `POST /api/v1/services/:id/oauth/start` (step-up required)
   Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[] }`
   Response `200 OK`: `{ "state": string, "authorize_url": string, "redirect_uri": string, "callback_mode": "server_callback" | "paste_redirect", "expires_at": number }`
+  - `scopes` is requested exactly as given, in dynamic client registration and in the authorization request. Omit it for the static OAuth client's configured scopes or, without any, the provider's default (no `scope` parameter).
+  - `422` if `scopes` is empty, because the default may be everything, or if any entry is invalid. An entry is trimmed and must then be a single RFC 6749 scope: 1 to 256 visible ASCII characters without spaces, `"` or `\`. At most 256 entries and 8192 bytes in total. Duplicates are sent once.
 - `POST /api/v1/services/:id/oauth/paste-redirect` (step-up required)
   Body: `{ "state": string, "pasted_redirect_url": string }`
   Response `200 OK`: `{ "service": ServiceDto, "oauth_connected": true, "tools_discovered": number }`

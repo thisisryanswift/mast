@@ -1198,8 +1198,37 @@ pub async fn delete(
 pub struct OAuthStartBody {
     callback_mode: OAuthCallbackMode,
     custom_redirect_uri: Option<String>,
-    #[serde(default)]
-    scopes: Vec<String>,
+    scopes: Option<Vec<String>>,
+}
+
+/// Scopes to offer in the scope picker. Saves nothing. `sensitive_scopes` is guidance for the
+/// User: neither this endpoint nor the picker limits what an Agent may do.
+pub async fn oauth_metadata(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let (_, service) = editable_service(&state, &auth, &id).await?;
+    if service.auth_mode != AuthMode::Oauth21 {
+        return Err(ApiError::validation(
+            "OAuth metadata is only available for auth_mode = oauth21",
+        ));
+    }
+    let options = state.oauth.scope_options(&service).await?;
+    let sensitive: Vec<&String> = options
+        .supported
+        .iter()
+        .filter(|scope| mast_policy::is_sensitive_scope(scope))
+        .collect();
+    let mut body = json!({
+        "scopes_supported": options.supported,
+        "configured_scopes": options.configured,
+        "sensitive_scopes": sensitive,
+    });
+    if let Some(reason) = options.discovery_error {
+        body["discovery_error"] = json!(reason);
+    }
+    Ok(Json(body))
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -1242,6 +1271,12 @@ pub async fn oauth_start(
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let (_, service) = editable_service(&state, &auth, &id).await?;
+    // Omitting `scopes` asks for the default, which can be everything. An empty choice must not.
+    if body.scopes.as_ref().is_some_and(Vec::is_empty) {
+        return Err(ApiError::validation(
+            "scopes must name at least one scope; omit it for the provider default",
+        ));
+    }
     let public = Url::parse(&state.public_base_url).map_err(|_| ApiError::internal())?;
     let callback = format!("{}/oauth/callback", state.public_base_url);
     // Plain-HTTP loopback deployments (local demos) cannot use the HTTPS callback
@@ -1272,7 +1307,7 @@ pub async fn oauth_start(
             mode,
             &state.public_base_url,
             custom.as_deref(),
-            &body.scopes,
+            body.scopes.as_deref().unwrap_or_default(),
         )
         .await?;
     Ok(Json(json!({

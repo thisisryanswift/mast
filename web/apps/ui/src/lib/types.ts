@@ -442,7 +442,18 @@ export type OAuthCallbackMode = "server_callback" | "paste_redirect";
 export type OAuthStartRequest = {
   callback_mode: OAuthCallbackMode;
   custom_redirect_uri?: string;
+  /** Omit for the default. The server refuses an empty list. */
   scopes?: string[];
+};
+/** Scopes to choose from before `oauth/start`. */
+export type OAuthMetadataResponse = {
+  scopes_supported: string[];
+  /** Scopes of the static OAuth client, requested when `scopes` is omitted. */
+  configured_scopes: string[];
+  /** Subset of `scopes_supported` that sounds high-risk. Guidance only: nothing enforces it. */
+  sensitive_scopes: string[];
+  /** Why the provider's scopes are unknown. Scopes can still be requested by name. */
+  discovery_error?: string;
 };
 export type OAuthStartResponse = {
   state: string;
