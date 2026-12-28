@@ -1,10 +1,12 @@
 import type {
   DiscoveredToolDto,
   GrantPreset,
+  NewPolicyRuleInput,
   PolicyEffect,
   PolicyPreviewResponse,
   PolicyRuleDto,
   PolicyRuleInput,
+  RuleRef,
   ServicePresetsResponse,
   ToolAccess,
   ToolPresetDto,
@@ -206,6 +208,14 @@ export function rowsToRuleInputs(rows: RuleRow[]): PolicyRuleInput[] {
   return out;
 }
 
+/** Rules for a new Grant, which has none whose constraints could be kept. */
+export function asNewRules(rules: PolicyRuleInput[]): NewPolicyRuleInput[] {
+  return rules.map((r) => {
+    if (r.constraints_from !== undefined) throw new Error("A new Grant cannot keep constraints of a saved rule");
+    return r;
+  });
+}
+
 export function effectCounts(rows: RuleRow[]): Record<PolicyEffect | "inherit", number> {
   const c = { allow: 0, ask: 0, deny: 0, inherit: 0 };
   for (const r of rows) c[r.effect ?? "inherit"]++;
@@ -241,6 +251,24 @@ export function rowsSignature(rows: RuleRow[]): string {
   );
 }
 
+/** `ToolAccess` with its rules looked up. */
+export type ToolView = Omit<ToolAccess, "decided_by" | "conditional"> & {
+  decided_by: RuleRef | null;
+  conditional: RuleRef[];
+};
+
+function toolView(access: ToolAccess, rules: RuleRef[]): ToolView {
+  const rule = (i: number): RuleRef => {
+    const { capability, effect, priority, conditional, pattern } = rules[i]!;
+    return { capability, effect, priority, conditional, pattern };
+  };
+  return {
+    ...access,
+    decided_by: access.decided_by === null ? null : rule(access.decided_by),
+    conditional: access.conditional.map(rule),
+  };
+}
+
 /**
  * The server's evaluation of a draft. It holds for a tool as long as nothing that can affect
  * that tool has changed: its own rules, any custom rule, or the fallback.
@@ -250,7 +278,9 @@ export type Evaluation = {
   unknown: UnknownToolAction;
   custom: string;
   own: ReadonlyMap<string, string>;
-  access: ReadonlyMap<string, ToolAccess>;
+  access: ReadonlyMap<string, ToolView>;
+  /** Raw tool names by capability. */
+  names: ReadonlyMap<string, string>;
 };
 
 const customSignature = (rows: RuleRow[]) => rowsSignature(rows.filter((r) => r.kind === "custom"));
@@ -270,12 +300,14 @@ export function evaluationOf(
   result: PolicyPreviewResponse,
   previous?: Evaluation | null,
 ): Evaluation {
-  const access = new Map<string, ToolAccess>();
+  const access = new Map<string, ToolView>();
   for (const { capability, after } of result.tools) {
+    const view = toolView(after, result.rules);
     const old = previous?.access.get(capability);
-    access.set(capability, old && JSON.stringify(old) === JSON.stringify(after) ? old : after);
+    access.set(capability, old && JSON.stringify(old) === JSON.stringify(view) ? old : view);
   }
-  return { result, unknown, custom: customSignature(rows), own: ownSignatures(rows), access };
+  const names = new Map(result.tools.map((t) => [t.capability, t.name]));
+  return { result, unknown, custom: customSignature(rows), own: ownSignatures(rows), access, names };
 }
 
 /** What the draft does with each tool, leaving out tools `evaluation` no longer describes. */
@@ -283,13 +315,18 @@ export function currentAccess(
   rows: RuleRow[],
   unknown: UnknownToolAction,
   evaluation: Evaluation | null,
-): ReadonlyMap<string, ToolAccess> {
+): ReadonlyMap<string, ToolView> {
   if (!evaluation || evaluation.unknown !== unknown || evaluation.custom !== customSignature(rows)) return new Map();
   const own = ownSignatures(rows);
-  return new Map([...evaluation.access].filter(([c]) => own.get(c) === evaluation.own.get(c)));
+  const unchanged = (pattern: string) => own.get(pattern) === evaluation.own.get(pattern);
+  // An escaped Deny also blocks its own spelling: the rule `\*` for the tool `*` covers a tool
+  // literally named `\*` too.
+  return new Map(
+    [...evaluation.access].filter(([c]) => unchanged(c) && unchanged(evaluation.names.get(c) ?? c)),
+  );
 }
 
-export function isUncovered(access: ToolAccess | undefined): boolean {
+export function isUncovered(access: ToolView | undefined): boolean {
   return !!access && !access.covered && !access.refused;
 }
 
@@ -300,7 +337,7 @@ export function isUncovered(access: ToolAccess | undefined): boolean {
 export function fillUncovered(
   rows: RuleRow[],
   info: ToolInfo,
-  access: ReadonlyMap<string, ToolAccess>,
+  access: ReadonlyMap<string, ToolView>,
   preset: GrantPreset,
 ): RuleRow[] {
   return rows.map((r) => {
@@ -313,7 +350,7 @@ export function fillUncovered(
 export function denyRemaining(
   rows: RuleRow[],
   info: ToolInfo,
-  access: ReadonlyMap<string, ToolAccess>,
+  access: ReadonlyMap<string, ToolView>,
 ): RuleRow[] {
   return rows.map((r) =>
     infoOf(info, r)?.supported && !r.effect && isBulkEditable(r) && isUncovered(access.get(r.pattern))
@@ -406,7 +443,7 @@ export const NO_FILTER: RuleFilter = { text: "", show: "all", reason: "any", eff
 function matchesFilter(
   row: RuleRow,
   tool: ToolPresetDto | undefined,
-  access: ToolAccess | undefined,
+  access: ToolView | undefined,
   f: RuleFilter,
 ): boolean {
   const text = f.text.trim().toLowerCase();
@@ -422,7 +459,7 @@ function matchesFilter(
 export function filterRows(
   rows: RuleRow[],
   info: ToolInfo,
-  access: ReadonlyMap<string, ToolAccess>,
+  access: ReadonlyMap<string, ToolView>,
   f: RuleFilter,
 ): string[] | null {
   if (f.show === "all" && f.effect === "any" && !f.text.trim()) return null;

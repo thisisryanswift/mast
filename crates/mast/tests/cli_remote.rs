@@ -17,12 +17,17 @@ const SECRET_API_TOKEN: &str = "super-secret-api-token-never-print";
 const SECRET_COOKIE: &str = "super-secret-cookie-never-print";
 
 async fn start_server() -> (String, tokio::task::JoinHandle<()>) {
+    let (base, handle, _) = start_server_with_store().await;
+    (base, handle)
+}
+
+async fn start_server_with_store() -> (String, tokio::task::JoinHandle<()>, Arc<SqliteStore>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
     let mut config = ServerConfig::new(base.clone());
     config.jit_hold = Duration::from_secs(5);
-    let state = AppState::new(store, Key256::generate(), config).unwrap();
+    let state = AppState::new(store.clone(), Key256::generate(), config).unwrap();
     let handle = tokio::spawn(async move {
         mast_server::serve(listener, state).await.unwrap();
     });
@@ -45,7 +50,7 @@ async fn start_server() -> (String, tokio::task::JoinHandle<()>) {
         "setup failed: {}",
         resp.status()
     );
-    (base, handle)
+    (base, handle, store)
 }
 
 async fn run_mast(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (String, String) {
@@ -900,4 +905,88 @@ async fn new_only_is_refused_for_http_services() {
         stdout.contains("RULES REMOVED (1)\n  GET /**=ask"),
         "{stdout}"
     );
+}
+
+/// A standing Lease on the only Grant, and whether it is still active.
+async fn add_lease(store: &SqliteStore) -> mast_core::EphemeralLease {
+    use mast_core::*;
+    use mast_store::{ApprovalRepo, GrantListFilter, GrantRepo, ServiceRepo, UserRepo};
+    let admin = store
+        .get_user_by_username(ADMIN_USER)
+        .await
+        .unwrap()
+        .unwrap();
+    let filter = GrantListFilter::default();
+    let grants = store
+        .list_grants_for_user(&admin.id, &filter)
+        .await
+        .unwrap();
+    let service = store
+        .get_service_by_id(&grants[0].service_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let approval = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        grant_id: grants[0].id.clone(),
+        agent_id: grants[0].agent_id.clone(),
+        service_id: service.id.clone(),
+        approver_user_id: admin.id,
+        capability: "GET /".into(),
+        call_hash: vec![0; 64],
+        sanitized_args_json: "{}".into(),
+        status: ApprovalStatus::Pending,
+        decision_scope: None,
+        decided_by_user_id: None,
+        decided_at: None,
+        consumed_at: None,
+        expires_at: now_ms() + 600_000,
+        created_at: now_ms(),
+    };
+    let url = service.upstream_url.as_deref();
+    store.create_approval_request(&approval, url).await.unwrap();
+    let lease = EphemeralLease {
+        id: LeaseId::new(),
+        approval_request_id: approval.id,
+        grant_id: approval.grant_id,
+        capability: approval.capability,
+        call_hash: None,
+        remaining_uses: None,
+        expires_at: approval.expires_at,
+        revoked_at: None,
+        created_at: approval.created_at,
+    };
+    store.create_lease(&lease, url).await.unwrap();
+    lease
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dry_run_says_correctly_whether_leases_survive() {
+    use mast_store::{ApprovalRepo, GrantRepo};
+    let (base, _server, store) = start_server_with_store().await;
+    granted_http_service(&base).await;
+    let lease = add_lease(&store).await;
+    let mut rules = store.list_policy_rules(&lease.grant_id).await.unwrap();
+    let set = grant_args("set", &["--rule", "GET /**=allow"]);
+    let mut dry_run = set.clone();
+    dry_run.push("--dry-run");
+    let active = async || {
+        let leases =
+            store.list_active_leases(&lease.grant_id, &lease.capability, mast_core::now_ms());
+        leases.await.unwrap().len()
+    };
+    for (priority, revokes) in [(100, false), (0, true)] {
+        // The same rule as `--rule` writes, but for its priority.
+        rules[0].priority = priority;
+        store
+            .replace_policy_rules(&lease.grant_id, &rules)
+            .await
+            .unwrap();
+        add_lease(&store).await;
+        assert_eq!(active().await, 1);
+        let plan = run_mast_json(&base, &dry_run, &[]).await;
+        assert_eq!(plan["revokes_active_leases"], revokes, "{plan}");
+        grant_set_reviewed(&base, &set).await;
+        assert_eq!(active().await == 0, revokes, "priority {priority}");
+    }
 }

@@ -11,6 +11,7 @@ import {
   FLAG_ORDER,
   NO_FILTER,
   addCustomRow,
+  asNewRules,
   buildRuleRows,
   countTools,
   currentAccess,
@@ -33,15 +34,16 @@ import {
   type Evaluation,
   type RuleFilter,
   type RuleRow,
+  type ToolView,
 } from "@/lib/policy";
 import type {
   GrantDto,
+  NewPolicyRuleInput,
   PolicyEffect,
   PolicyPreviewResponse,
   PolicyRuleInput,
   ServiceDto,
   ServicePresetsResponse,
-  ToolAccess,
   UnknownToolAction,
 } from "@/lib/types";
 import { PolicyChanges } from "./PolicyChanges";
@@ -54,20 +56,32 @@ export type GrantSettings = {
   deny_cooldown_seconds: number;
 };
 
-/** Everything to save, relative to the Grant and Service the editor was opened on. */
+/**
+ * Everything to save. What it does, to which Grant, and what it was based on are fixed when
+ * the editor opens, so a Grant that appears or disappears meanwhile cannot redirect it.
+ */
 export type PolicyDraft = {
-  /** All settings for a new Grant, only the edited ones for an existing Grant. */
-  settings: Partial<GrantSettings>;
-  rules: PolicyRuleInput[];
-  /** Absent for a new Grant. */
-  expected_grant_revision?: string;
   expected_service_revision: string;
   /** Identifies the draft, to recognize it again when the save completes. */
   signature: string;
-};
+} & (
+  | { operation: "create"; settings: GrantSettings; rules: NewPolicyRuleInput[] }
+  | {
+      operation: "update";
+      grant_id: string;
+      expected_grant_revision: string;
+      /** Only the edited ones. */
+      settings: Partial<GrantSettings>;
+      rules: PolicyRuleInput[];
+    }
+);
 
-/** Evaluates a draft with the server's policy engine. */
-export type EvaluateDraft = (unknown: UnknownToolAction, rules: PolicyRuleInput[]) => Promise<PolicyPreviewResponse>;
+/** Evaluates a draft for a Grant, or for a new one, with the server's policy engine. */
+export type EvaluateDraft = (
+  grantId: string | null,
+  unknown: UnknownToolAction,
+  rules: PolicyRuleInput[],
+) => Promise<PolicyPreviewResponse>;
 
 function initialSettings(grant: GrantDto | null): GrantSettings {
   return {
@@ -87,7 +101,9 @@ const PILLS: { key: RuleFilter["show"]; label: string }[] = [
 /** A new Grant permits nothing yet, so only unattended access needs a second look there. */
 function needsConfirmation(preview: PolicyPreviewResponse, isNew: boolean): boolean {
   return isNew
-    ? preview.newly_allowed.length > 0 || preview.rules.some((r) => r.loosens && r.effect === "allow")
+    ? preview.newly_allowed.length > 0 ||
+        preview.possibly_newly_allowed.length > 0 ||
+        preview.rules.some((r) => r.loosens && r.effect === "allow")
     : preview.loosens;
 }
 
@@ -128,6 +144,9 @@ export function PolicyEditor({
   saving?: boolean;
 }) {
   const [base] = useState({ grant, serviceRevision: service.service_revision });
+  const baseId = base.grant?.id ?? null;
+  /** The Grant was created, deleted or replaced by another since the editor opened. */
+  const displaced = (grant?.id ?? null) !== baseId;
   const readOnly = base.grant?.manageable === false;
   const [savedRows] = useState<RuleRow[]>(() => buildRuleRows(service.discovered_tools, grant?.rules ?? []));
   const [rows, setRows] = useState(savedRows);
@@ -170,7 +189,7 @@ export function PolicyEditor({
     let current = true;
     const timer = setTimeout(async () => {
       try {
-        const result = await evaluate(unknown, rowsToRuleInputs(rows));
+        const result = await evaluate(baseId, unknown, rowsToRuleInputs(rows));
         if (!current) return;
         setEvaluation((old) => ({ ...evaluationOf(rows, unknown, result, old), signature: draftKey }));
         setEvaluationError(null);
@@ -184,7 +203,7 @@ export function PolicyEditor({
     };
     // `draftKey` stands for `rows` and `unknown`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey, evaluate, readOnly]);
+  }, [draftKey, evaluate, baseId, readOnly]);
   const evaluated = evaluation?.signature === draftKey;
   // Per tool, so an edit to one row does not blank what is still known about the others.
   const access = useMemo(() => currentAccess(rows, unknown, evaluation), [rows, unknown, evaluation]);
@@ -253,29 +272,36 @@ export function PolicyEditor({
     setRows((rs) => removeRow(rs, key));
   }, []);
 
+  /** The submission, exactly as it was drafted against `base`. */
+  const draftOf = (rules: PolicyRuleInput[]): PolicyDraft => {
+    const common = { expected_service_revision: base.serviceRevision, signature };
+    if (!base.grant) return { ...common, operation: "create", settings, rules: asNewRules(rules) };
+    // Sending only edited settings leaves a concurrent change to the others alone.
+    const before = initialSettings(base.grant);
+    const edited = Object.fromEntries(
+      Object.entries(settings).filter(([k, v]) => v !== before[k as keyof GrantSettings]),
+    ) as Partial<GrantSettings>;
+    return {
+      ...common,
+      operation: "update",
+      grant_id: base.grant.id,
+      expected_grant_revision: base.grant.grant_revision,
+      settings: edited,
+      rules,
+    };
+  };
+
   const save = async () => {
     setError(null);
+    // It would create a Grant that exists, or replace one the User has not seen.
+    if (displaced) return onStale?.();
     setChecking(true);
     try {
-      const rules = rowsToRuleInputs(rows);
-      // Sending only edited settings leaves a concurrent change to the others alone.
-      const before = initialSettings(base.grant);
-      const edited = Object.fromEntries(
-        Object.entries(settings).filter(([k, v]) => !base.grant || v !== before[k as keyof GrantSettings]),
-      ) as Partial<GrantSettings>;
-      const draft: PolicyDraft = {
-        settings: edited,
-        rules,
-        ...(base.grant ? { expected_grant_revision: base.grant.grant_revision } : {}),
-        expected_service_revision: base.serviceRevision,
-        signature,
-      };
-      const preview = await evaluate(unknown, rules);
-      if (
-        preview.service_revision !== base.serviceRevision ||
-        (base.grant && preview.grant_revision !== base.grant.grant_revision)
-      ) {
-        // It would describe a change to something the User has not seen.
+      const draft = draftOf(rowsToRuleInputs(rows));
+      const preview = await evaluate(baseId, unknown, draft.rules);
+      const sameGrant = preview.grant_revision === (base.grant?.grant_revision ?? null);
+      if (!sameGrant || preview.service_revision !== base.serviceRevision) {
+        // The preview compares with something other than what is on screen.
         onStale?.();
       } else if (needsConfirmation(preview, !base.grant)) {
         setConfirmSave({ draft, preview });
@@ -347,12 +373,13 @@ export function PolicyEditor({
         rows={rows}
         access={evaluated ? access : null}
         unknownAsks={unknown === "ask"}
-        evaluate={readOnly ? undefined : (next) => evaluate("deny", rowsToRuleInputs(next))}
+        draftSignature={signature}
+        evaluate={readOnly ? undefined : (next) => evaluate(baseId, "deny", rowsToRuleInputs(next))}
         onStage={(next, summary) => {
           change(next.rows, next.replaced ? { ...settings, unknown_tool_action: "deny" } : settings);
           setStaged(summary);
           // Replacing can merge several rows into one; filling keeps the rows on screen.
-          if (next.replaced) setShownKeys(filterRows(next.rows, info, new Map<string, ToolAccess>(), filter));
+          if (next.replaced) setShownKeys(filterRows(next.rows, info, new Map<string, ToolView>(), filter));
         }}
       />
       {staged && <Alert tone="info">{staged}</Alert>}
@@ -556,9 +583,9 @@ export function PolicyEditor({
       )}
       {error && <Alert tone="danger">{error}</Alert>}
       <div className="flex flex-wrap items-center justify-end gap-3">
-        {grant && <p className="text-xs text-muted">Saving changes revokes active Leases on this Grant.</p>}
+        {base.grant && <p className="text-xs text-muted">Saving changes revokes active Leases on this Grant.</p>}
         <Button variant="primary" onClick={save} loading={saving || checking}>
-          <Save className="h-4 w-4" /> {grant ? "Save policy" : "Create Grant"}
+          <Save className="h-4 w-4" /> {base.grant ? "Save policy" : "Create Grant"}
         </Button>
       </div>
 
@@ -581,7 +608,7 @@ export function PolicyEditor({
       <ConfirmDialog
         open={!!confirmSave}
         title="Permit more than now?"
-        confirmLabel={grant ? "Save policy" : "Create Grant"}
+        confirmLabel={base.grant ? "Save policy" : "Create Grant"}
         onClose={() => setConfirmSave(null)}
         onConfirm={async () => {
           await onSave(confirmSave!.draft);

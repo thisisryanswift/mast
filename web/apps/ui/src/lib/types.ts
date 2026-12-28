@@ -205,16 +205,21 @@ export type ToolReviewFlag =
   | "unsupported_name"
   | "reserved_namespace";
 
+/** A Policy Rule in the table that `ToolAccess` refers to. */
 export type RuleRef = {
   capability: string;
   effect: PolicyEffect;
+  priority: number;
   /** Whether the rule applies only to some arguments. */
   conditional: boolean;
+  /** Whether the capability can match more than one name. */
+  pattern: boolean;
 };
 
 /**
  * What a policy does with one tool on an active Grant. Being covered by a rule and having a
  * certain outcome are separate: a conditional rule covers a tool but may not match a call.
+ * Rules are given as positions in the `rules` of the same response.
  */
 export type ToolAccess = {
   /** Whether any rule addresses the tool, whatever its constraints. */
@@ -222,10 +227,12 @@ export type ToolAccess = {
   /** The outcome when no conditional rule matches. */
   effect: PolicyEffect;
   /** The unconditional rule behind `effect`; `null` if `unknown_tool_action` is. */
-  decided_by: RuleRef | null;
-  /** Rules that change the outcome for the arguments they match. */
-  conditional: RuleRef[];
-  /** Every outcome some call may get, least permissive first. */
+  decided_by: number | null;
+  /** The first few rules that change the outcome for the arguments they match. */
+  conditional: number[];
+  /** How many there are in all. */
+  conditional_count: number;
+  /** Every outcome some call may get, least permissive first. An upper bound. */
   possible: PolicyEffect[];
   /** The outcome of a call without arguments, as an example. */
   empty_args_effect: PolicyEffect;
@@ -264,6 +271,8 @@ export type McpServicePresets = ServicePresetsBase & {
   has_annotations: boolean;
   supported_presets: GrantPreset[];
   tools: ToolPresetDto[];
+  /** Only with `grant_id`: the saved rules that `access` refers to. */
+  rules?: RuleRef[];
 };
 
 /** HTTP Services have paths instead of tools, and one preset with fixed rules. */
@@ -277,12 +286,11 @@ export type HttpServicePresets = ServicePresetsBase & {
 
 export type ServicePresetsResponse = McpServicePresets | HttpServicePresets;
 
-export type PolicyPreviewRequest = {
-  /** The Grant the draft would replace. Omit it for a new Grant. */
-  grant_id?: string;
-  unknown_tool_action?: "deny" | "ask";
-  rules: PolicyRuleInput[];
-};
+/** A draft for an existing Grant may keep its rules' constraints. One for a new Grant cannot. */
+export type PolicyPreviewRequest = { unknown_tool_action?: "deny" | "ask" } & (
+  | { grant_id: string; rules: PolicyRuleInput[] }
+  | { grant_id?: undefined; rules: NewPolicyRuleInput[] }
+);
 
 /** What a whole draft would change compared to the saved policy. */
 export type PolicyPreviewResponse = {
@@ -298,16 +306,21 @@ export type PolicyPreviewResponse = {
     /** `null` without a saved Grant, when every call is refused. */
     before: ToolAccess | null;
     after: ToolAccess;
+    /** `changed`: conditions moved, and more access could not be ruled out. */
     change: "same" | "looser" | "tighter" | "changed";
   }[];
-  /** Conservative for patterns, which also reach prompts, resources, paths and future tools. */
-  rules: (RuleRef & { added: boolean; loosens: boolean })[];
-  retained_patterns: RuleRef[];
+  /**
+   * Every rule of either policy. `loosens` is conservative for patterns, which also reach
+   * prompts, resources, paths and future tools.
+   */
+  rules: (RuleRef & { change: "kept" | "added" | "removed"; loosens: boolean })[];
   fallback_before: "deny" | "ask" | null;
   fallback_after: "deny" | "ask";
   /** Tools some call of which would no longer need approval. */
   newly_allowed: string[];
-  /** Whether the draft permits anything the saved policy does not. */
+  /** Tools for which that could not be ruled out, because several conditions interact. */
+  possibly_newly_allowed: string[];
+  /** Whether the draft may permit anything the saved policy does not. */
   loosens: boolean;
 };
 
@@ -555,42 +568,57 @@ export type CreateGrantRequest = {
   /** `409 conflict` if the Service or its tools changed since this revision. */
   expected_service_revision?: string;
 };
-/** Saves settings and the complete rule set together. Omitted settings keep their value. */
-type PutGrantRulesFields = {
-  rules: PolicyRuleInput[];
+/** Settings to save with the rules. Omitted ones keep their value. */
+type GrantSettingsInput = {
   unknown_tool_action?: "deny" | "ask";
   max_pending_approvals?: number;
   deny_cooldown_seconds?: number;
-  /** `409 conflict` if the Service or its tools changed since this revision. */
-  expected_service_revision?: string;
-  /** `409 conflict` if the set of rule IDs changed. Misses changed settings. */
-  expected_rule_ids?: string[];
 };
-export type PutGrantRulesRequest = PutGrantRulesFields &
+
+/** What the edit was based on. Each is refused with `409 conflict` on mismatch. */
+type GrantExpectations = {
+  /** Anything about the Grant: settings, status or rules. */
+  expected_grant_revision?: string;
+  /** The set of rule IDs. Misses changed settings. */
+  expected_rule_ids?: string[];
+  /** The Service's endpoint, configuration and tools. */
+  expected_service_revision?: string;
+};
+
+/**
+ * The complete rule set. Rules that keep constraints by reference need to say which state of
+ * the Grant they refer to.
+ */
+type RulesAndSource =
+  | { rules: NewPolicyRuleInput[] }
+  | { rules: PolicyRuleInput[]; expected_grant_revision: string }
+  | { rules: PolicyRuleInput[]; expected_rule_ids: string[] };
+
+/** Saves settings and the complete rule set together. */
+export type PutGrantRulesRequest = GrantSettingsInput &
+  GrantExpectations &
+  RulesAndSource &
   (
     | {
-        /** `409 conflict` if anything about the Grant changed since this revision. */
-        expected_grant_revision?: string;
         /** `409 conflict` if the Grant is revoked or expired when it is saved. */
         require_active?: boolean;
         restore?: false;
       }
     | {
-        expected_grant_revision: string;
-        require_active?: false;
-        /** Also restore the revoked Grant that `expected_grant_revision` identifies. */
+        /** Also restore the revoked Grant, exactly as it and its Service were reviewed. */
         restore: true;
+        require_active?: false;
+        expected_grant_revision: string;
+        expected_service_revision: string;
       }
   );
-export type PatchGrantRequest = {
-  unknown_tool_action?: "deny" | "ask";
-  max_pending_approvals?: number;
-  deny_cooldown_seconds?: number;
-} & (
-  | { revoked?: true; expected_grant_revision?: string }
-  /** Restores exactly the revoked state that was reviewed. */
-  | { revoked: false; expected_grant_revision: string }
-);
+
+export type PatchGrantRequest = GrantSettingsInput &
+  (
+    | { revoked?: true; expected_grant_revision?: string; expected_service_revision?: string }
+    /** Restores exactly the revoked state, on exactly the Service, that was reviewed. */
+    | { revoked: false; expected_grant_revision: string; expected_service_revision: string }
+  );
 
 // §5 Approvals & Notifications
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";

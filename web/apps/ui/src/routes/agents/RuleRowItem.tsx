@@ -4,8 +4,8 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { cn } from "@/lib/cn";
-import { EFFECTS, isUncovered, printable, rowName, type RuleRow } from "@/lib/policy";
-import type { PolicyEffect, ToolAccess, ToolPresetDto, ToolReviewFlag } from "@/lib/types";
+import { EFFECTS, isUncovered, printable, rowName, type RuleRow, type ToolView } from "@/lib/policy";
+import type { PolicyEffect, ToolPresetDto, ToolReviewFlag } from "@/lib/types";
 
 const effectStyles: Record<PolicyEffect, string> = {
   allow: "aria-pressed:bg-allow/20 aria-pressed:text-allow-ink aria-pressed:border-allow/50",
@@ -100,7 +100,7 @@ export const RuleRowItem = memo(function RuleRowItem({
   row: RuleRow;
   tool: ToolPresetDto | undefined;
   /** What the draft does with the tool. Absent while that is being worked out. */
-  access: ToolAccess | undefined;
+  access: ToolView | undefined;
   expanded: boolean;
   onToggle: (key: string, effect: PolicyEffect) => void;
   onExpand: (key: string) => void;
@@ -111,6 +111,11 @@ export const RuleRowItem = memo(function RuleRowItem({
   const permits = permitted(r, tool);
   const elsewhere = access?.decided_by && access.decided_by.capability !== r.pattern ? access.decided_by : null;
   const overridden = elsewhere && access!.effect !== r.effect;
+  const more = access ? access.conditional_count - access.conditional.length : 0;
+  const conditions = [
+    ...(access?.conditional ?? []).map((c) => `${printable(c.capability)}=${c.effect}`),
+    ...(more > 0 ? [`${more} more`] : []),
+  ].join(", ");
   const others = access?.possible.filter((e) => e !== access.effect) ?? [];
   return (
     <li className="flex flex-col gap-2 px-3 py-2.5">
@@ -139,7 +144,7 @@ export const RuleRowItem = memo(function RuleRowItem({
               </Badge>
             )}
             {others.length > 0 && (
-              <Badge title={`Rules with constraints: ${access!.conditional.map((c) => `${c.capability}=${c.effect}`).join(", ")}`}>
+              <Badge title={`Rules with constraints: ${conditions}`}>
                 {access!.effect}, or {others.join(" or ")} for some arguments
               </Badge>
             )}

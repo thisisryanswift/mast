@@ -110,21 +110,9 @@ fn require_rules_of(grant_id: &GrantId, rules: &[PolicyRule]) -> MastResult<()> 
     Ok(())
 }
 
-/// What a rule set means, ignoring order, IDs and timestamps.
-fn rule_contents(rules: &[PolicyRule]) -> Vec<(&str, &str, i64, String)> {
-    let mut contents: Vec<_> = rules
-        .iter()
-        .map(|r| {
-            let constraints = serde_json::from_str::<serde_json::Value>(&r.constraints_json)
-                .map_or_else(|_| r.constraints_json.clone(), |value| value.to_string());
-            (
-                r.capability.as_str(),
-                r.effect.as_str(),
-                r.priority,
-                constraints,
-            )
-        })
-        .collect();
+/// What a rule set says, ignoring order.
+fn rule_contents(rules: &[PolicyRule]) -> Vec<(&str, &'static str, i64, String)> {
+    let mut contents: Vec<_> = rules.iter().map(PolicyRule::content).collect();
     contents.sort_unstable();
     contents
 }
@@ -493,9 +481,13 @@ impl GrantRepo for SqliteStore {
                     .to_string(),
             ));
         }
-        if revoked == Some(false) && expected.grant_revision.is_none() {
+        if revoked == Some(false)
+            && (expected.grant_revision.is_none() || expected.service_revision.is_none())
+        {
             return Err(MastError::Validation(
-                "restoring a Grant requires expected_grant_revision".to_string(),
+                "restoring a Grant requires expected_grant_revision and \
+                 expected_service_revision"
+                    .to_string(),
             ));
         }
         // Every early return below drops, and so rolls back, the transaction.

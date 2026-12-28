@@ -252,6 +252,25 @@ describe("Grant Presets on draft rows", () => {
     expect(currentAccess(rows, "deny", null).size).toBe(0);
   });
 
+  it("forgets a tool whose name is spelled like another tool's escaped Deny", () => {
+    // The Deny `\\*` for the tool `*` also blocks a tool literally named `\\*`.
+    const twins = [tool("*", "\\*"), tool("\\*", "\\\\\\*"), tool("get_a")];
+    const rows = buildRuleRows(twins, [rule("\\*", "deny")]);
+    const evaluation = evaluationOf(rows, "deny", fakePreview(twins, grantDto(), "deny", rowsToRuleInputs(rows)));
+    const cleared = toggleEffect(rows, "tool:*", "deny");
+    expect([...currentAccess(cleared, "deny", evaluation).keys()]).toEqual(["get_a"]);
+  });
+
+  it("looks rules up in the table of the evaluation they came from", () => {
+    const rows = buildRuleRows(catalog, [rule("*", "ask")]);
+    const first = evaluate(rows);
+    const more = addCustomRow(rows, "zzz_*", "deny");
+    const second = evaluationOf(more, "deny", fakePreview(catalog, grantDto(), "deny", rowsToRuleInputs(more)), first);
+    expect(second.access.get("get_a")!.decided_by).toMatchObject({ capability: "*", effect: "ask" });
+    // Nothing changed for the tool, so its row need not render again.
+    expect(second.access.get("get_a")).toBe(first.access.get("get_a"));
+  });
+
   it("replaces the rules of supported tools only, and lists what is lost", () => {
     const rows = buildRuleRows(catalog, [
       rule("send", "deny"),

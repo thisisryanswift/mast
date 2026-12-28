@@ -305,7 +305,8 @@ impl ServiceRepo for SqliteStore {
             sqlx::query(
                 "UPDATE services SET discovered_tools_json = ?, tools_synced_at = ? \
                  WHERE id = ? AND service_kind = ? AND upstream_url IS ? AND mcp_transport IS ? \
-                 AND auth_mode = ? AND config_json = ? AND enabled = ? AND updated_at = ?",
+                 AND auth_mode = ? AND config_json = ? AND enabled = ? AND updated_at = ? \
+                 AND tools_synced_at IS ? AND discovered_tools_json IS ?",
             )
             .bind(discovered_tools_json)
             .bind(synced_at)
@@ -318,6 +319,8 @@ impl ServiceRepo for SqliteStore {
             .bind(i64::from(synced.enabled))
             // Replacing the OAuth client changes nothing else, but may change the account.
             .bind(synced.updated_at)
+            .bind(synced.tools_synced_at)
+            .bind(&synced.discovered_tools_json)
             .execute(self.pool())
             .await,
         )?;
@@ -328,7 +331,9 @@ impl ServiceRepo for SqliteStore {
             return Err(MastError::NotFound("service".to_string()));
         }
         Err(MastError::Conflict(
-            "This Service changed while its tools were syncing; sync again".to_string(),
+            "This Service changed, or another sync finished, while its tools were syncing; sync \
+             again"
+                .to_string(),
         ))
     }
 

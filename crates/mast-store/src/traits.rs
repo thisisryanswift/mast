@@ -231,7 +231,8 @@ pub trait ServiceRepo: Send + Sync {
     /// pending OAuth flow cleanup, discovered-tool reset, and approval/lease revocation.
     async fn apply_service_patch(&self, patch: ServicePatch) -> MastResult<()>;
     /// Stores a catalog fetched from `synced`, the Service as it was when the sync began.
-    /// `Conflict` if its configuration changed meanwhile: the tools may be another endpoint's.
+    /// `Conflict` if its configuration changed meanwhile, when the tools may be another
+    /// endpoint's, or if another sync finished meanwhile, when they may be older.
     async fn update_service_discovered_tools(
         &self,
         synced: &Service,
@@ -359,7 +360,8 @@ pub struct GrantWrite {
     pub deny_cooldown_seconds: Option<i64>,
     /// The complete replacement rule set.
     pub rules: Option<Vec<RuleDraft>>,
-    /// `Some(false)` restores a revoked Grant and requires `expected.grant_revision`.
+    /// `Some(false)` restores a revoked Grant and requires both `expected` revisions: its rules
+    /// were written for a Service that may have moved while it was revoked.
     pub revoked: Option<bool>,
     pub expected: GrantExpectation,
     pub event_type: &'static str,

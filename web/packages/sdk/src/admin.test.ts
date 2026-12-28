@@ -127,7 +127,7 @@ describe("MastAdminClient", () => {
     await c.getServicePresets("s1", { grant_id: "g1", preset: "read_ask" });
     await c.syncTools("s1");
     await c.previewPolicy("s1", { grant_id: "g1", rules: [] });
-    await c.patchGrant("g1", { revoked: false, expected_grant_revision: "rev" });
+    await c.patchGrant("g1", { revoked: false, expected_grant_revision: "rev", expected_service_revision: "s" });
     expect(fetch.mock.calls.map(([url, init]) => `${init!.method} ${url}`)).toEqual([
       `GET ${BASE}/api/v1/services/s1/presets`,
       `GET ${BASE}/api/v1/services/s1/presets?grant_id=g1&preset=read_ask`,

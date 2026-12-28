@@ -453,6 +453,22 @@ pub struct Grant {
     pub updated_at: i64,
 }
 
+impl PolicyRule {
+    /// Everything that is saved about the rule except its identity and timestamps. Two rule
+    /// sets with the same contents are the same policy, so replacing one with the other writes
+    /// nothing. Formatting of the constraints does not matter.
+    pub fn content(&self) -> (&str, &'static str, i64, String) {
+        let constraints = serde_json::from_str::<Value>(&self.constraints_json)
+            .map_or_else(|_| self.constraints_json.clone(), |value| value.to_string());
+        (
+            &self.capability,
+            self.effect.as_str(),
+            self.priority,
+            constraints,
+        )
+    }
+}
+
 /// Whether a Grant currently permits anything at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

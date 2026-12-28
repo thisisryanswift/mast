@@ -325,8 +325,9 @@ const NOUN_LIKE: &[&str] = &[
     "reply", "grant", "start", "stop",
 ];
 
-/// What a namespace such as `issue:list` is usually named after. Other noun-like verbs lead a
-/// segment only when they are the action, as in `transfer:list`.
+/// What a namespace such as `issue:list` is usually named after. Only the bare noun counts:
+/// `issue_invoice:get` issues an invoice. Other noun-like verbs lead a segment only when they
+/// are the action, as in `transfer:list`.
 const RESOURCE_NOUNS: &[&str] = &["issue", "comment"];
 
 /// Reads mentioning these may return secrets, card data or payment capability. Matched as
@@ -385,8 +386,9 @@ impl Name {
     fn leads_with(&self, verbs: &[&str]) -> bool {
         let last = self.segments.len().saturating_sub(1);
         self.segments.iter().enumerate().any(|(index, words)| {
-            let noun = RESOURCE_NOUNS.contains(&words[0].as_str())
-                && (index < last || is_noun_first(words));
+            let bare_namespace =
+                index < last && words.len() == 1 && RESOURCE_NOUNS.contains(&words[0].as_str());
+            let noun = bare_namespace || is_noun_first(words);
             verbs.contains(&words[0].as_str()) && !noun
         })
     }
@@ -465,9 +467,10 @@ impl Name {
     }
 }
 
-/// `issue_read` names its resource first.
+/// `issue_read` names its resource first. Exactly two words: `issue_payment_read` may well
+/// issue a payment.
 fn is_noun_first(words: &[String]) -> bool {
-    matches!(words, [first, .., last] if RESOURCE_NOUNS.contains(&first.as_str())
+    matches!(words, [first, last] if RESOURCE_NOUNS.contains(&first.as_str())
         && matches!(last.as_str(), "read" | "get" | "list" | "search" | "find"))
 }
 

@@ -284,7 +284,8 @@ async fn services_round_trip() {
     svc.config_json = r#"{"timeout_ms":5000}"#.to_string();
     svc.discovered_tools_json = Some("ignored by update_service".to_string());
     s.update_service(&svc).await.unwrap();
-    s.update_service_discovered_tools(&svc, Some(r#"[{"name":"list_zones"}]"#), T0 + 9)
+    let stored = s.get_service_by_id(&svc.id).await.unwrap().unwrap();
+    s.update_service_discovered_tools(&stored, Some(r#"[{"name":"list_zones"}]"#), T0 + 9)
         .await
         .unwrap();
     let got = s.get_service_by_id(&svc.id).await.unwrap().unwrap();
@@ -1370,6 +1371,11 @@ async fn restoring_is_explicit_and_bound_to_the_revoked_state_that_was_seen() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
     let id = &f.grant.id;
+    // What a restore is planned against: the Grant and the Service it applies to.
+    let on_service = |grant_revision| GrantExpectation {
+        service_revision: Some(service_revision(&f.service)),
+        ..expecting(grant_revision)
+    };
     let set_revoked = |revoked, expected| GrantWrite {
         revoked: Some(revoked),
         expected,
@@ -1390,7 +1396,7 @@ async fn restoring_is_explicit_and_bound_to_the_revoked_state_that_was_seen() {
             revoked: None,
             ..replace(false, expecting(active.clone()))
         },
-        replace(false, expecting(active)),
+        replace(false, on_service(active)),
         GrantWrite {
             revoked: None,
             ..replace(
@@ -1428,13 +1434,39 @@ async fn restoring_is_explicit_and_bound_to_the_revoked_state_that_was_seen() {
     assert!(saved.revoked_at.is_some());
     // That was another editor's replacement, so the first restore plan is stale.
     let stale = s
-        .write_grant_policy(set_revoked(false, expecting(seen)))
+        .write_grant_policy(set_revoked(false, on_service(seen)))
         .await;
     assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
 
     let current = revision(&s, id).await;
+    // Knowing only one of the two is not a review.
+    let service_only = GrantExpectation {
+        grant_revision: None,
+        ..on_service(current.clone())
+    };
+    for partial in [expecting(current.clone()), service_only] {
+        let refused = s.write_grant_policy(set_revoked(false, partial)).await;
+        assert!(
+            matches!(refused, Err(MastError::Validation(_))),
+            "{refused:?}"
+        );
+    }
+    let mut moved = f.service.clone();
+    moved.upstream_url = Some("https://other.example.com/mcp".into());
+    s.update_service(&moved).await.unwrap();
+    for write in [
+        set_revoked(false, on_service(current.clone())),
+        replace(false, on_service(current.clone())),
+    ] {
+        let refused = s.write_grant_policy(write).await;
+        assert!(
+            matches!(refused, Err(MastError::Conflict(_))),
+            "{refused:?}"
+        );
+    }
+    s.update_service(&f.service).await.unwrap();
     let restored = s
-        .write_grant_policy(set_revoked(false, expecting(current)))
+        .write_grant_policy(set_revoked(false, on_service(current.clone())))
         .await
         .unwrap();
     assert_eq!(restored.revoked_at, None);
@@ -1532,9 +1564,18 @@ async fn writes_are_bound_to_the_service_that_was_reviewed() {
         .unwrap();
     let reviewed = service_revision(&current(&s).await);
     // Syncing the same tools again is not a change.
-    s.update_service_discovered_tools(&f.service, Some(r#"[{"name":"a"}]"#), T0 + 2)
+    let synced = current(&s).await;
+    s.update_service_discovered_tools(&synced, Some(r#"[{"name":"a"}]"#), T0 + 2)
         .await
         .unwrap();
+    // A sync that started before that one finished may carry older tools.
+    for started_from in [&f.service, &synced] {
+        let older = s
+            .update_service_discovered_tools(started_from, Some(r#"[{"name":"old"}]"#), T0 + 9)
+            .await;
+        assert!(matches!(older, Err(MastError::Conflict(_))), "{older:?}");
+    }
+    assert_eq!(current(&s).await.tools_synced_at, Some(T0 + 2));
     let write = |revision: &str| GrantWrite {
         rules: Some(vec![draft("a", PolicyEffect::Allow, 1)]),
         expected: GrantExpectation {

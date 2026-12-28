@@ -42,6 +42,10 @@ const MAX_PENDING_CHALLENGES: usize = 1024;
 const MAX_CHALLENGES_PER_USER: usize = 16;
 /// Pending OIDC login (`state` → nonce + PKCE verifier) lifetime.
 pub const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
+/// Evaluating a policy against a tool catalog is bounded, but any Vault member may ask for it,
+/// so only a few run at once and never on the async workers.
+pub const MAX_CONCURRENT_EVALUATIONS: usize = 4;
+
 const MAX_CONCURRENT_KDFS: usize = 4;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -437,6 +441,8 @@ pub struct AppInner {
     pub auth_limiter: AuthRateLimiter,
     /// Limits concurrent Argon2id derivations.
     pub kdf_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Policy evaluations running at once. See [`MAX_CONCURRENT_EVALUATIONS`].
+    pub evaluation_slots: Arc<tokio::sync::Semaphore>,
     /// Serializes Vault Key rotations against concurrent membership / wrapper writes.
     pub vault_key_lock: Arc<tokio::sync::Mutex<()>>,
     /// Password unlock shared with the JIT coordinator's Unlock & Approve.
@@ -531,6 +537,7 @@ impl AppState {
             mfa_challenges: RwLock::default(),
             auth_limiter: AuthRateLimiter::new(60_000, 20),
             kdf_semaphore,
+            evaluation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EVALUATIONS)),
             vault_key_lock,
             vault_unlocker,
             public_origin: public.origin().ascii_serialization(),

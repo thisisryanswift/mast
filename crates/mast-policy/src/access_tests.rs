@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
 use mast_core::{Grant, PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
-    Change, PolicyDecision, PolicyDiff, PolicyIndex, PolicyInput, PolicyView, ToolAccess,
-    compare_policies, evaluate_policy, uncovered_tools,
+    Change, Limits, PolicyAccess, PolicyDecision, PolicyDiff, PolicyInput, PolicyView, RuleChange,
+    TooExpensive, ToolAccess, compare_policies, evaluate_policy, uncovered_tools,
 };
 
 const NOW: i64 = 100;
@@ -47,7 +47,29 @@ fn when(constraints: &str, rule: PolicyRule) -> PolicyRule {
 }
 
 fn access_of(grant: &Grant, rules: &[PolicyRule], tool: &str) -> ToolAccess {
-    PolicyIndex::new(grant.unknown_tool_action, rules).access(tool)
+    let view = PolicyView {
+        unknown: grant.unknown_tool_action,
+        rules,
+    };
+    PolicyAccess::describe(view, [tool], &mut Limits::default())
+        .unwrap()
+        .tools
+        .remove(0)
+}
+
+fn decide(rules: &[PolicyRule], capability: &str, args: &Value) -> PolicyEffect {
+    match evaluate_policy(PolicyInput {
+        grant: Some(&grant()),
+        rules,
+        active_lease: None,
+        capability,
+        args,
+        now_ms: NOW,
+    }) {
+        PolicyDecision::Allow { .. } => PolicyEffect::Allow,
+        PolicyDecision::Ask { .. } => PolicyEffect::Ask,
+        PolicyDecision::Deny { .. } => PolicyEffect::Deny,
+    }
 }
 
 fn diff(kind: ServiceKind, before: &[PolicyRule], after: &[PolicyRule]) -> PolicyDiff {
@@ -59,7 +81,14 @@ fn diff(kind: ServiceKind, before: &[PolicyRule], after: &[PolicyRule]) -> Polic
     let tools = ["get_a", "get_b", "prompt:x"]
         .into_iter()
         .filter(|_| kind == ServiceKind::McpRemote);
-    compare_policies(kind, Some(view(before)), view(after), tools)
+    compare_policies(
+        kind,
+        Some(view(before)),
+        view(after),
+        tools,
+        Limits::default(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -209,18 +238,7 @@ fn access_separates_coverage_from_what_may_happen() {
             json!({"id": 3}),
             json!({"to": "ext", "force": true}),
         ] {
-            let decided = match evaluate_policy(PolicyInput {
-                grant: Some(&grant()),
-                rules: &rules,
-                active_lease: None,
-                capability: "get_x",
-                args: &args,
-                now_ms: NOW,
-            }) {
-                PolicyDecision::Allow { .. } => Allow,
-                PolicyDecision::Ask { .. } => Ask,
-                PolicyDecision::Deny { .. } => Deny,
-            };
+            let decided = decide(&rules, "get_x", &args);
             assert!(access.possible.contains(&decided), "{context} {args}");
             if args == json!({}) {
                 assert_eq!(decided, empty, "{context}");
@@ -228,7 +246,7 @@ fn access_separates_coverage_from_what_may_happen() {
         }
     }
     let refused = access_of(&grant(), &[rule("**", Allow)], "prompt:x");
-    assert!(refused.refused && !refused.may_allow());
+    assert!(refused.refused && refused.possible == [Deny]);
 }
 
 #[test]
@@ -246,7 +264,10 @@ fn comparing_policies_finds_every_loosening() {
     );
     assert!(bypass.loosens);
     assert_eq!(bypass.newly_allowed, ["get_a"]);
-    assert_eq!(bypass.retained_patterns[0].capability, "*");
+    assert_eq!(bypass.rules[0].change, RuleChange::Kept);
+    assert!(bypass.rules[0].rule.pattern && !bypass.rules[1].rule.pattern);
+    let decided_by = bypass.tools[0].after.decided_by.unwrap();
+    assert_eq!(bypass.rules[decided_by].rule.capability, "get_a");
     assert_eq!(change(&bypass, "get_a"), Change::Looser);
     assert_eq!(change(&bypass, "get_b"), Change::Same);
 
@@ -257,7 +278,10 @@ fn comparing_policies_finds_every_loosening() {
         &[rule("*", Allow)],
     );
     assert_eq!(uncovered.newly_allowed, ["get_b"]);
-    assert!(uncovered.rules[0].loosens && !uncovered.rules[0].added);
+    let removed = &uncovered.rules[1];
+    assert!(removed.loosens && removed.change == RuleChange::Removed);
+    let decided_by = uncovered.tools[1].before.as_ref().unwrap().decided_by;
+    assert_eq!(decided_by, Some(1), "both policies refer to one table");
 
     // So does dropping a prompt's Deny, though no tool changes.
     let prompt = diff(
@@ -313,6 +337,334 @@ fn comparing_policies_finds_every_loosening() {
         unknown: UnknownToolAction::Ask,
         rules: &[],
     };
-    let fallback = compare_policies(mcp, None, ask_view, ["get_a"]);
+    let fallback = compare_policies(mcp, None, ask_view, ["get_a"], Limits::default()).unwrap();
     assert!(fallback.loosens && fallback.newly_allowed.is_empty());
+}
+
+#[test]
+fn removing_an_escaped_deny_exposes_both_names_it_protects() {
+    use PolicyEffect::*;
+    let kept = [rule("prompt:*", Allow), rule("prompt:?", Deny)];
+    let escaped = rule("prompt:\\*", Deny);
+    let before = [kept.to_vec(), vec![escaped]].concat();
+    // The decoded name stays denied by `?`; the rule's own spelling does not.
+    let none = json!({});
+    assert_eq!(decide(&kept, "prompt:*", &none), Deny);
+    assert_eq!(decide(&before, "prompt:\\*", &none), Deny);
+    assert_eq!(decide(&kept, "prompt:\\*", &none), Allow);
+    let removed = diff(ServiceKind::McpRemote, &before, &kept);
+    assert!(removed.loosens && removed.rules[2].loosens);
+    // The mirror image: only the decoded name is exposed.
+    let other = [rule("prompt:*", Allow), rule("prompt:\\\\\\*", Deny)];
+    let before = [other.to_vec(), vec![rule("prompt:\\*", Deny)]].concat();
+    assert_eq!(decide(&other, "prompt:*", &none), Allow);
+    assert!(diff(ServiceKind::McpRemote, &before, &other).loosens);
+}
+
+#[test]
+fn conditional_changes_are_neither_hidden_nor_overstated() {
+    use PolicyEffect::*;
+    let id = |id: u8, effect| {
+        when(
+            &format!(r#"{{"arg_equals":{{"id":{id}}}}}"#),
+            rule("get_a", effect),
+        )
+    };
+    let ids = |effect| {
+        when(
+            r#"{"arg_allowed_values":{"id":[2,1]}}"#,
+            rule("get_a", effect),
+        )
+    };
+    let to = |effect| when(r#"{"arg_equals":{"to":"x"}}"#, rule("get_a", effect));
+    let change = |before: &[PolicyRule], after: &[PolicyRule]| {
+        let diff = diff(ServiceKind::McpRemote, before, after);
+        let sure = !diff.newly_allowed.is_empty();
+        let maybe = !diff.possibly_newly_allowed.is_empty();
+        assert!(!(sure && maybe));
+        (diff.tools[0].change, sure, maybe)
+    };
+    for (before, after, expected) in [
+        // Different arguments, same range of outcomes.
+        (
+            vec![id(1, Allow)],
+            vec![id(2, Allow)],
+            (Change::Looser, true, false),
+        ),
+        // An identical Deny made the Allow worthless, so removing it is the first Allow.
+        (
+            vec![id(1, Allow), id(1, Deny)],
+            vec![id(1, Allow)],
+            (Change::Looser, true, false),
+        ),
+        (
+            vec![id(1, Allow), ids(Deny)],
+            vec![id(1, Allow)],
+            (Change::Looser, true, false),
+        ),
+        // Narrowing. Splitting a condition in two is never reported as unchanged for certain.
+        (
+            vec![ids(Allow)],
+            vec![id(1, Allow)],
+            (Change::Tighter, false, false),
+        ),
+        (
+            vec![id(1, Allow), id(2, Allow)],
+            vec![ids(Allow)],
+            (Change::Changed, false, true),
+        ),
+        (
+            vec![ids(Allow)],
+            vec![id(1, Allow), id(2, Allow)],
+            (Change::Tighter, false, false),
+        ),
+        // A Deny that never mattered, and one that did for some calls.
+        (
+            vec![id(1, Allow), id(2, Deny)],
+            vec![id(1, Allow)],
+            (Change::Same, false, false),
+        ),
+        (
+            vec![id(1, Allow), to(Deny)],
+            vec![id(1, Allow)],
+            (Change::Looser, true, false),
+        ),
+        (
+            vec![rule("get_a", Allow), to(Deny)],
+            vec![rule("get_a", Allow)],
+            (Change::Looser, true, false),
+        ),
+        (
+            vec![rule("get_a", Allow)],
+            vec![rule("get_a", Allow), to(Deny)],
+            (Change::Tighter, false, false),
+        ),
+        (
+            vec![id(1, Ask)],
+            vec![id(1, Allow)],
+            (Change::Looser, true, false),
+        ),
+    ] {
+        let context = format!("{before:?} {after:?}");
+        assert_eq!(change(&before, &after), expected, "{context}");
+    }
+    // An Allow that a Deny always overrides is not a possible outcome.
+    let access = access_of(&grant(), &[id(1, Allow), id(1, Deny)], "get_a");
+    assert_eq!((access.possible, access.conditional_count), (vec![Deny], 0));
+    // Public results never carry the values themselves.
+    let secret = when(r#"{"arg_equals":{"id":"hunter2"}}"#, rule("get_a", Allow));
+    let public = serde_json::to_string(&diff(ServiceKind::McpRemote, &[], &[secret])).unwrap();
+    assert!(!public.contains("hunter2"), "{public}");
+}
+
+/// Every verdict, checked against the evaluator over all arguments that could matter.
+#[test]
+fn comparisons_agree_with_evaluating_every_call() {
+    use PolicyEffect::*;
+    // Keys and values the constraints mention, plus values nobody does.
+    let values = [
+        None,
+        Some(json!(1)),
+        Some(json!(2)),
+        Some(json!(3)),
+        Some(json!("x")),
+        Some(json!("xy")),
+        Some(json!("xz")),
+        Some(json!("xyz")),
+        Some(json!("q")),
+    ];
+    let mut calls = Vec::new();
+    for a in &values {
+        for b in &values {
+            let mut args = serde_json::Map::new();
+            for (key, value) in [("a", a), ("b", b)] {
+                if let Some(value) = value {
+                    args.insert(key.into(), value.clone());
+                }
+            }
+            calls.push(Value::Object(args));
+        }
+    }
+    // A fixed sequence, so a failure can be reproduced.
+    let mut state = 7_u64;
+    let mut pick = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % n
+    };
+    let atoms = [
+        r#""arg_equals":{"a":1}"#,
+        r#""arg_equals":{"b":"x"}"#,
+        r#""arg_equals":{"a":1,"b":2}"#,
+        r#""arg_allowed_values":{"a":[1,2]}"#,
+        r#""arg_allowed_values":{"a":[2,"xy"],"b":["x",1]}"#,
+        r#""arg_allowed_values":{"a":[]}"#,
+        r#""arg_prefix":{"a":"x"}"#,
+        r#""arg_prefix":{"a":"xy","b":""}"#,
+        r#""forbidden_keys":["a"]"#,
+        r#""forbidden_keys":["a","b"]"#,
+        "",
+    ];
+    let (mut sure, mut unsure) = (0, 0);
+    for _ in 0..1200 {
+        let mut policy = || -> Vec<PolicyRule> {
+            (0..pick(4))
+                .map(|i| {
+                    let mut parts = vec![atoms[pick(atoms.len())], atoms[pick(atoms.len())]];
+                    parts.retain(|part| !part.is_empty());
+                    let section = |part: &str| part.split(':').next().unwrap().to_owned();
+                    if parts.len() == 2 && section(parts[0]) == section(parts[1]) {
+                        parts.pop();
+                    }
+                    PolicyRule {
+                        id: i.to_string().into(),
+                        ..when(
+                            &format!("{{{}}}", parts.join(",")),
+                            rule("get_a", [Allow, Ask, Deny][pick(3)]),
+                        )
+                    }
+                })
+                .collect()
+        };
+        let (before, after) = (policy(), policy());
+        let result = diff(ServiceKind::McpRemote, &before, &after);
+        let context = format!("{before:?}\n{after:?}");
+        let outcomes: Vec<_> = calls
+            .iter()
+            .map(|args| {
+                (
+                    decide(&before, "get_a", args),
+                    decide(&after, "get_a", args),
+                )
+            })
+            .collect();
+        let gains = outcomes
+            .iter()
+            .any(|(b, a)| a.permissiveness() > b.permissiveness());
+        let loses = outcomes
+            .iter()
+            .any(|(b, a)| a.permissiveness() < b.permissiveness());
+        let newly = outcomes.iter().any(|(b, a)| *a == Allow && *b != Allow);
+        match result.tools[0].change {
+            Change::Same => assert!(!gains && !loses, "{context}"),
+            Change::Tighter => assert!(!gains, "{context}"),
+            Change::Looser => assert!(gains, "{context}"),
+            Change::Changed => unsure += 1,
+        }
+        match (
+            result.newly_allowed.len(),
+            result.possibly_newly_allowed.len(),
+        ) {
+            (0, 0) => assert!(!newly, "{context}"),
+            (1, 0) => {
+                assert!(newly, "{context}");
+                sure += 1;
+            }
+            _ => {}
+        }
+        if gains {
+            assert!(result.loosens, "{context}");
+        }
+        for (rules, access) in [
+            (&before, result.tools[0].before.as_ref()),
+            (&after, Some(&result.tools[0].after)),
+        ] {
+            let access = access.unwrap();
+            assert_eq!(
+                access.empty_args_effect,
+                decide(rules, "get_a", &json!({})),
+                "{context}"
+            );
+            for args in &calls {
+                assert!(
+                    access.possible.contains(&decide(rules, "get_a", args)),
+                    "{context}"
+                );
+            }
+        }
+    }
+    // The answer is almost always definite, or it would be no use.
+    assert!(sure > 150 && unsure < 120, "{sure} {unsure}");
+}
+
+#[test]
+fn evaluation_stops_at_its_limits_instead_of_growing() {
+    use PolicyEffect::*;
+    let conditional = |i: usize| {
+        let constraints = format!(r#"{{"arg_equals":{{"id":{i}}}}}"#);
+        when(
+            &constraints,
+            rule(&format!("tool_{}*", "?".repeat(i % 3)), Allow),
+        )
+    };
+    let names: Vec<_> = (0..160).map(|i| format!("tool_{i:04}")).collect();
+    let compare = |rules: &[PolicyRule], limits| {
+        let view = |rules| PolicyView {
+            unknown: UnknownToolAction::Deny,
+            rules,
+        };
+        let names = names.iter().map(String::as_str);
+        compare_policies(
+            ServiceKind::McpRemote,
+            Some(view(rules)),
+            view(rules),
+            names,
+            limits,
+        )
+    };
+
+    // Forty conditions on each of 160 tools: each tool names three, not forty.
+    let rules: Vec<_> = (0..40).map(conditional).collect();
+    let limits = Limits::default();
+    let diff = compare(&rules, limits).unwrap();
+    assert!(
+        diff.tools
+            .iter()
+            .all(|t| t.after.conditional.len() == 3 && t.after.conditional_count == 40)
+    );
+    let bytes = serde_json::to_vec(&diff).unwrap().len();
+    assert!(bytes < 160 * 700 + 40 * 300, "{bytes}");
+
+    // The estimate it is held to is never below the real size.
+    let exact = Limits {
+        response_bytes: bytes,
+        ..limits
+    };
+    assert_eq!(compare(&rules, exact), Err(TooExpensive));
+    let tight = Limits {
+        response_bytes: 20_000,
+        ..limits
+    };
+    assert_eq!(compare(&rules, tight), Err(TooExpensive));
+    let tight = Limits {
+        work: 1000,
+        ..limits
+    };
+    assert_eq!(compare(&rules, tight), Err(TooExpensive));
+    let view = PolicyView {
+        unknown: UnknownToolAction::Deny,
+        rules: &rules,
+    };
+    let names = || names.iter().map(String::as_str);
+    let mut limits = Limits {
+        work: 1000,
+        ..limits
+    };
+    assert_eq!(
+        PolicyAccess::describe(view, names(), &mut limits),
+        Err(TooExpensive)
+    );
+    let hostile = "\u{1b}\"\\é".repeat(50);
+    let written = serde_json::to_string(&hostile).unwrap().len();
+    assert!(crate::json_text_len(&hostile) >= written);
+
+    // The largest catalog and policy the API accepts, all patterns, are refused outright.
+    let many: Vec<_> = (0..2000).map(conditional).collect();
+    assert_eq!(compare(&many, Limits::default()), Err(TooExpensive));
+    // The same number of exact rules, which is what presets write, is fine.
+    let exact: Vec<_> = (0..2000)
+        .map(|i| rule(&format!("tool_{i:04}"), Ask))
+        .collect();
+    assert!(compare(&exact, Limits::default()).is_ok());
 }

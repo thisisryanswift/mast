@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -13,8 +13,9 @@ import {
   type RuleChange,
   type RuleRow,
   type ToolInfo,
+  type ToolView,
 } from "@/lib/policy";
-import type { GrantPreset, PolicyPreviewResponse, ServiceDto, ServicePresetsResponse, ToolAccess } from "@/lib/types";
+import type { GrantPreset, PolicyPreviewResponse, ServiceDto, ServicePresetsResponse } from "@/lib/types";
 import { PolicyChanges } from "./PolicyChanges";
 
 export const PRESETS: { key: GrantPreset; label: string; about: string }[] = [
@@ -23,8 +24,10 @@ export const PRESETS: { key: GrantPreset; label: string; about: string }[] = [
   { key: "ask_all", label: "Ask Everything", about: "Ask before every call." },
 ];
 
+type Preset = (typeof PRESETS)[number];
 type Staged = { rows: RuleRow[]; replaced: boolean };
-type Review = Staged & { lost: RuleChange[]; preview: PolicyPreviewResponse };
+/** Everything the confirmation shows and applies, fixed when the check was requested. */
+type Review = Staged & { preset: Preset; lost: RuleChange[]; preview: PolicyPreviewResponse };
 
 /** Stages a Grant Preset into the draft. Nothing is saved until the User saves the policy. */
 export function PresetBar({
@@ -35,6 +38,7 @@ export function PresetBar({
   rows,
   access,
   unknownAsks,
+  draftSignature,
   evaluate,
   onStage,
 }: {
@@ -45,8 +49,10 @@ export function PresetBar({
   info: ToolInfo;
   rows: RuleRow[];
   /** What the current draft does, or `null` until the server has evaluated it. */
-  access: ReadonlyMap<string, ToolAccess> | null;
+  access: ReadonlyMap<string, ToolView> | null;
   unknownAsks: boolean;
+  /** Identifies the draft that `rows` belongs to. */
+  draftSignature: string;
   /** Evaluates rows under the preset's `deny` fallback. */
   evaluate: ((rows: RuleRow[]) => Promise<PolicyPreviewResponse>) | undefined;
   onStage: (staged: Staged, summary: string) => void;
@@ -54,6 +60,10 @@ export function PresetBar({
   const [selected, setSelected] = useState<GrantPreset | null>(null);
   const [review, setReview] = useState<Review | null>(null);
   const [checking, setChecking] = useState(false);
+  // What a check depends on. If any of it changes meanwhile, the answer is about something else.
+  const context = `${selected} ${presets?.service_revision} ${draftSignature}`;
+  const currentContext = useRef(context);
+  currentContext.current = context;
   const [error, setError] = useState<string | null>(null);
   const isHttp = service.service_kind === "http_upstream";
   if (!isHttp && service.service_kind !== "mcp_remote") return null;
@@ -64,7 +74,7 @@ export function PresetBar({
   const filled = selected && access ? fillUncovered(rows, info, access, selected) : rows;
   const fillCount = filled.filter((r, i) => r !== rows[i]).length;
 
-  const stage = (staged: Staged) => {
+  const stage = (staged: Staged, by: Preset) => {
     const c = effectCounts(staged.rows.filter((r) => isHttp || r.kind === "tool"));
     const tools = staged.rows.map((r) => infoOf(info, r));
     const guessed = staged.rows.filter((r, i) => r.effect === "deny" && tools[i]?.source === "heuristic").length;
@@ -79,21 +89,26 @@ export function PresetBar({
     ].filter(Boolean);
     onStage(
       staged,
-      `${preset!.label} staged: ${c.allow} allow, ${c.ask} ask, ${c.deny} deny${notes.length ? ` (${notes.join(", ")})` : ""}. Review the rules below, then save.`,
+      `${by.label} staged: ${c.allow} allow, ${c.ask} ask, ${c.deny} deny${notes.length ? ` (${notes.join(", ")})` : ""}. Review the rules below, then save.`,
     );
     setReview(null);
   };
 
   const replace = async () => {
-    if (!usable || !selected) return;
-    const next = { rows: replaceWithPreset(rows, usable, selected), replaced: true };
+    if (!usable || !preset) return;
+    const next = { rows: replaceWithPreset(rows, usable, preset.key), replaced: true };
     // Nothing to lose or to clash with. Saving still asks before allowing anything.
-    if (!rows.some((r) => r.effect)) return stage(next);
+    if (!rows.some((r) => r.effect)) return stage(next, preset);
     if (!evaluate) return;
     setChecking(true);
     setError(null);
     try {
-      setReview({ ...next, lost: lostRules(rows, next.rows), preview: await evaluate(next.rows) });
+      const preview = await evaluate(next.rows);
+      if (currentContext.current !== context) {
+        setError(`The draft or preset changed while ${preset.label} was being checked. Nothing was replaced.`);
+        return;
+      }
+      setReview({ ...next, preset, lost: lostRules(rows, next.rows), preview });
     } catch (e) {
       setError(e instanceof Error ? e.message : "The preset could not be checked");
     } finally {
@@ -153,7 +168,7 @@ export function PresetBar({
               size="sm"
               disabled={!fillCount}
               title={access ? "Adds rules only for tools no rule matches" : "Checking which tools your rules cover"}
-              onClick={() => stage({ rows: filled, replaced: false })}
+              onClick={() => stage({ rows: filled, replaced: false }, preset)}
             >
               Apply preset to uncovered tools ({access ? fillCount : "…"})
             </Button>
@@ -171,10 +186,10 @@ export function PresetBar({
       {error && <Alert tone="danger">{error}</Alert>}
       <ConfirmDialog
         open={!!review}
-        title={`Replace rules with ${preset?.label ?? "preset"}?`}
+        title={`Replace rules with ${review?.preset.label}?`}
         confirmLabel="Replace in draft"
         onClose={() => setReview(null)}
-        onConfirm={async () => stage(review!)}
+        onConfirm={async () => stage(review!, review!.preset)}
       >
         {!!review?.lost.length && (
           <>

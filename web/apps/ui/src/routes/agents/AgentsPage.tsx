@@ -16,8 +16,10 @@ import { useResource } from "@/lib/hooks";
 import { ApiError, errorMessage } from "@/lib/api";
 import { relativeTime, slugify } from "@/lib/format";
 import { groupByVault, listAllServices } from "@/lib/services";
-import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto, NewPolicyRuleInput } from "@/lib/types";
+import { asNewRules } from "@/lib/policy";
+import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto, PatchGrantRequest, ServiceDto } from "@/lib/types";
 import { PolicyEditor, type EvaluateDraft, type PolicyDraft } from "./PolicyEditor";
+import { RestoreDialog } from "./RestoreDialog";
 
 export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | "grants" }) {
   const [tab, setTab] = useState<"agents" | "grants">(initialTab);
@@ -78,7 +80,7 @@ function useDraftGuard() {
     live.current = draft;
     setDirty(draft.dirty);
   }, []);
-  return { live, onDraftChange, mayDiscard };
+  return { live, dirty, onDraftChange, mayDiscard };
 }
 
 /** Shown with the Grant it is about, even if another one is selected by then. */
@@ -348,6 +350,8 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   /** Target whose save is under way. */
   const [saving, setSaving] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  /** The revoked Grant and the Service under review, as shown in the confirmation. */
+  const [restoring, setRestoring] = useState<{ grant: GrantDto; service: ServiceDto } | null>(null);
   // Bumped to restart the editor from the latest Grant, discarding its draft.
   const [revision, setRevision] = useState(0);
 
@@ -386,10 +390,15 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
       ? "this Service is disabled."
       : (loaded?.error ?? null);
 
-  const grantId = grant?.id;
   const evaluate = useCallback<EvaluateDraft>(
-    (unknown_tool_action, rules) => api.previewPolicy(serviceId, { grant_id: grantId, unknown_tool_action, rules }),
-    [api, serviceId, grantId],
+    (grant_id, unknown_tool_action, rules) =>
+      api.previewPolicy(
+        serviceId,
+        grant_id === null
+          ? { unknown_tool_action, rules: asNewRules(rules) }
+          : { grant_id, unknown_tool_action, rules },
+      ),
+    [api, serviceId],
   );
 
   const label = grant ? `${grant.agent_slug} → ${grant.vault_slug}/${grant.service_slug}` : "the new Grant";
@@ -408,25 +417,29 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   // `target`, `grant` and `label` below are those of the render that started the request. By
   // the time it completes, another Grant may be selected or the draft edited again.
   const onSave = async (submitted: PolicyDraft) => {
-    const { settings, rules, expected_grant_revision, expected_service_revision } = submitted;
+    // The draft says what it does. A Grant that has since appeared or gone does not change
+    // that: it makes the draft stale.
+    const updates = submitted.operation === "update" ? submitted.grant_id : null;
+    if ((grant?.id ?? null) !== updates) return setNotice({ kind: "conflict", target, label });
     setSaving(target);
     setNotice(null);
+    const { settings, expected_service_revision } = submitted;
     try {
-      const r = grant
-        ? await api.putGrantRules(grant.id, {
-            ...settings,
-            rules,
-            expected_grant_revision,
-            expected_service_revision,
-          })
-        : await api.createGrant({
-            agent_id: agentId,
-            service_id: serviceId,
-            ...settings,
-            // A new Grant has no saved rules whose constraints could be kept.
-            rules: rules as NewPolicyRuleInput[],
-            expected_service_revision,
-          });
+      const r =
+        submitted.operation === "update"
+          ? await api.putGrantRules(submitted.grant_id, {
+              ...settings,
+              rules: submitted.rules,
+              expected_grant_revision: submitted.expected_grant_revision,
+              expected_service_revision,
+            })
+          : await api.createGrant({
+              agent_id: agentId,
+              service_id: serviceId,
+              ...settings,
+              rules: submitted.rules,
+              expected_service_revision,
+            });
       upsert(r.grant);
       const { dirty, signature } = draft.live.current;
       if (targetRef.current !== target) return;
@@ -470,28 +483,22 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     }
   };
 
-  /** Revokes or restores. The draft is kept if it has edits, and must then be reloaded. */
-  const setRevoked = async (revoked: boolean) => {
-    if (!grant) return;
+  /** The draft is kept if it has edits, and must then be reloaded before saving. */
+  const setRevoked = async (id: string, request: PatchGrantRequest) => {
     try {
-      const r = await api.patchGrant(
-        grant.id,
-        revoked ? { revoked } : { revoked, expected_grant_revision: grant.grant_revision },
-      );
-      upsert(r.grant);
+      upsert((await api.patchGrant(id, request)).grant);
+      setNotice(null);
       if (!draft.live.current.dirty) restart();
     } catch (e) {
       setNotice(failed(e));
     }
   };
 
+  // Never conditional: revoking has to work however out of date this page is.
   const revokeGrant = () => {
-    if (confirm("Revoke this Grant? The Agent will lose all access to this Service.")) void setRevoked(true);
-  };
-
-  const restoreGrant = () => {
-    const rules = `${grant?.rules.length} ${grant?.rules.length === 1 ? "rule" : "rules"}`;
-    if (confirm(`Restore this Grant? Its ${rules} take effect again at once.`)) void setRevoked(false);
+    if (grant && confirm("Revoke this Grant? The Agent will lose all access to this Service.")) {
+      void setRevoked(grant.id, { revoked: true });
+    }
   };
 
   const deleteGrant = async () => {
@@ -565,7 +572,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               <div className="flex items-center gap-2">
                 {grant.revoked_at ? (
                   <>
-                    <Button size="sm" variant="primary" onClick={restoreGrant}>
+                    <Button size="sm" variant="primary" onClick={() => setRestoring({ grant, service })}>
                       Restore Grant
                     </Button>
                     <Button size="sm" variant="ghost" className="text-deny-ink" onClick={deleteGrant}>
@@ -592,11 +599,11 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               <Alert tone="danger" className="mb-3">{notice.message}</Alert>
             )}
             {notice?.target === target && notice.kind === "conflict" && (
-              <Alert tone="danger" title="This Grant changed while you were editing" className="mb-3">
+              <Alert tone="danger" title="This Grant or its Service changed" className="mb-3">
                 <p>
-                  Nothing on screen was saved. The Grant, its Service or its tools changed: another User edited them, or
-                  an approval was promoted to Allow. Your draft is still below; reloading replaces it with the current
-                  policy.
+                  Nothing was saved or restored. Another User changed the Grant, its Service or its tools, or an approval
+                  was promoted to Allow. What is below is out of date; reloading replaces it, and any draft, with the
+                  current policy.
                 </p>
                 <Button size="sm" className="mt-2" onClick={reloadGrant}>
                   Discard draft and reload
@@ -624,6 +631,18 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               onStale={() => setNotice({ kind: "conflict", target, label })}
               onDraftChange={draft.onDraftChange}
               saving={saving === target}
+            />
+            <RestoreDialog
+              reviewed={restoring}
+              unsavedEdits={draft.dirty}
+              onClose={() => setRestoring(null)}
+              onRestore={(reviewed) =>
+                setRevoked(reviewed.grant.id, {
+                  revoked: false,
+                  expected_grant_revision: reviewed.grant.grant_revision,
+                  expected_service_revision: reviewed.service.service_revision,
+                })
+              }
             />
           </CardContent>
         </Card>

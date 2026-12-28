@@ -227,13 +227,13 @@ describe("Grants — saving an existing policy", () => {
       }),
     );
     await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
-    expect(await screen.findByText(/changed while you were editing/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Grant or its Service changed/i)).toBeInTheDocument();
     expect(isPressed("list_repos", "allow")).toBe(true);
     expect(api.putGrantRules).not.toHaveBeenCalled();
 
     await userEvent.click(screen.getByRole("button", { name: /discard draft and reload/i }));
     expect(await screen.findByRole("group", { name: "Effect for create_issue (rule 2 of 2)" })).toBeInTheDocument();
-    expect(screen.queryByText(/changed while you were editing/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Grant or its Service changed/i)).not.toBeInTheDocument();
     expect(isPressed("list_repos", "allow")).toBe(false);
 
     await edit("list_repos", "allow");
@@ -272,7 +272,7 @@ describe("Grants — saving an existing policy", () => {
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC2");
     expect(isPressed("create_issue", "deny")).toBe(true);
     expect(screen.queryByText("Policy saved.")).not.toBeInTheDocument();
-    expect(screen.queryByText(/was not saved|changed while you were editing/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/was not saved|Grant or its Service changed/)).not.toBeInTheDocument();
   });
 
   it("reports a late conflict against the Grant it belongs to", async () => {
@@ -333,17 +333,178 @@ describe("Grants — saving an existing policy", () => {
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC2");
   });
 
-  it("restores only the revoked state on screen", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-    const revoked = grantDto({ revoked_at: 1, status: "revoked", grant_revision: "revoked1" });
+  describe("when the Grant itself appears or disappears", () => {
+    /** Opens the pair, edits, saves into a 409, then edits again while the reload is under way. */
+    const reloadRace = async (first: GrantDto[], then: GrantDto[]) => {
+      const pending = deferred<void>();
+      const conflict = async () => Promise.reject(new ApiError(409, "conflict", "exists"));
+      const { api, stored } = twoGrants({
+        services: [service()],
+        grants: first,
+        api: { createGrant: conflict, putGrantRules: conflict },
+      });
+      const agentSelect = await screen.findByLabelText("Agent");
+      await within(agentSelect).findByRole("option", { name: /Claude laptop/ });
+      await userEvent.selectOptions(agentSelect, "01MINE");
+      await userEvent.selectOptions(screen.getByLabelText("Service"), "01SVC");
+      await edit("list_repos", "deny");
+      await userEvent.click(screen.getByRole("button", { name: /save policy|create grant/i }));
+      const reload = await screen.findByRole("button", { name: /discard draft and reload/i });
+      stored.clear();
+      for (const g of then) stored.set(g.id, g);
+      const list = vi.mocked(api.listGrants).getMockImplementation()!;
+      vi.mocked(api.listGrants).mockImplementationOnce(async (q) => {
+        await pending.promise;
+        return list(q);
+      });
+      await userEvent.click(reload);
+      await edit("create_issue", "deny");
+      vi.mocked(api.createGrant).mockClear();
+      vi.mocked(api.putGrantRules).mockClear();
+      pending.resolve();
+      return { api, list };
+    };
+    const theirs = grantDto({ grant_revision: "theirs", rules: [ruleDto("r1", "delete_repo", "deny")] });
+
+    it("never turns a draft for a new Grant into a replacement", async () => {
+      const { api } = await reloadRace([], [theirs]);
+      // The list knows the new Grant, but the draft on screen was not made for it.
+      expect(await screen.findByRole("button", { name: /personal\/github.*1 rules/ })).toBeInTheDocument();
+      expect(isPressed("create_issue", "deny")).toBe(true);
+      await userEvent.click(screen.getByRole("button", { name: /create grant/i }));
+      expect(await screen.findByText(/This Grant or its Service changed/)).toBeInTheDocument();
+      expect(api.putGrantRules).not.toHaveBeenCalled();
+      expect(api.createGrant).not.toHaveBeenCalled();
+
+      // Reloading without further edits shows their policy, and then it can be replaced.
+      await userEvent.click(screen.getByRole("button", { name: /discard draft and reload/i }));
+      await waitFor(() => expect(isPressed("delete_repo", "deny")).toBe(true));
+      expect(isPressed("create_issue", "deny")).toBe(false);
+    });
+
+    it("never turns a draft for a deleted Grant into a new one", async () => {
+      const { api } = await reloadRace([grantDto()], []);
+      await waitFor(() => expect(screen.queryByRole("button", { name: /revoke grant/i })).not.toBeInTheDocument());
+      await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
+      expect(await screen.findByText(/This Grant or its Service changed/)).toBeInTheDocument();
+      expect(api.createGrant).not.toHaveBeenCalled();
+      expect(api.putGrantRules).not.toHaveBeenCalled();
+    });
+
+    it("does not replace a Grant whose creation finished late", async () => {
+      const pending = deferred<void>();
+      vi.spyOn(window, "confirm").mockReturnValue(true);
+      const created = grantDto({ grant_revision: "created", rules: [ruleDto("r1", "list_repos", "deny")] });
+      const server = twoGrants({
+        grants: [grantDto({ id: "g2", service_id: "01SVC2", service_slug: "linear" })],
+        api: {
+          createGrant: async () => {
+            await pending.promise;
+            server.stored.set("g1", created);
+            return { grant: created };
+          },
+        },
+      });
+      const { api } = server;
+      const agentSelect = await screen.findByLabelText("Agent");
+      await within(agentSelect).findByRole("option", { name: /Claude laptop/ });
+      await userEvent.selectOptions(agentSelect, "01MINE");
+      await userEvent.selectOptions(screen.getByLabelText("Service"), "01SVC");
+      await edit("list_repos", "deny");
+      await userEvent.click(screen.getByRole("button", { name: /create grant/i }));
+      await waitFor(() => expect(api.createGrant).toHaveBeenCalled());
+      // Away and back: a second draft for the pair, opened before the first one was created.
+      await openGrant("linear");
+      await userEvent.selectOptions(screen.getByLabelText("Service"), "01SVC");
+      await waitFor(() => expect(effect("list_repos", "deny")).toBeDisabled());
+      pending.resolve();
+      await waitFor(() => expect(isPressed("list_repos", "deny")).toBe(true));
+      await edit("create_issue", "deny");
+      await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
+      await waitFor(() =>
+        expect(api.putGrantRules).toHaveBeenCalledWith(
+          "g1",
+          expect.objectContaining({ expected_grant_revision: "created" }),
+        ),
+      );
+      expect(api.createGrant).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe("Grants — restoring", () => {
+  const revoked = grantDto({
+    revoked_at: 1,
+    status: "revoked",
+    grant_revision: "revoked1",
+    rules: [
+      ruleDto("r1", "list_repos", "allow"),
+      ruleDto("r2", "delete_*", "deny", { constraints_json: '{"forbidden_keys":["force"]}' }),
+    ],
+  });
+
+  it("shows the saved policy and target, and is bound to both", async () => {
     const { api } = twoGrants({
       grants: [revoked],
-      api: { patchGrant: async () => Promise.reject(new ApiError(409, "conflict", "changed")) },
+      api: { patchGrant: async () => ({ grant: { ...revoked, status: "active", revoked_at: null, grant_revision: "r2" } }) },
     });
     await openGrant("github");
     await userEvent.click(screen.getByRole("button", { name: "Restore Grant" }));
-    expect(api.patchGrant).toHaveBeenCalledWith("g1", { revoked: false, expected_grant_revision: "revoked1" });
-    expect(await screen.findByText(/changed while you were editing/i)).toBeInTheDocument();
+    const review = await screen.findByRole("dialog");
+    expect(review).toHaveTextContent("https://mcp.example.com/mcp");
+    const rules = within(review).getByRole("list", { name: "Saved rules" });
+    expect(rules).toHaveTextContent(/allow.*list_repos.*deny.*delete_\*.*for some arguments/i);
+    expect(within(review).queryByText(/unsaved edits/)).not.toBeInTheDocument();
+    await userEvent.click(within(review).getByRole("button", { name: "Restore Grant" }));
+    expect(api.patchGrant).toHaveBeenCalledWith("g1", {
+      revoked: false,
+      expected_grant_revision: "revoked1",
+      expected_service_revision: "s1",
+    });
+    expect(await screen.findByRole("button", { name: /revoke grant/i })).toBeInTheDocument();
+  });
+
+  it("does not pass unsaved edits off as part of it, and needs a new review after 409", async () => {
+    let moved = service();
+    const { api } = twoGrants({
+      services: [moved],
+      grants: [revoked],
+      api: {
+        getService: async () => ({ service: moved }),
+        getServicePresets: async () => ({ ...presetsFor(presetTool("list_repos", "read")), service_revision: moved.service_revision }),
+        patchGrant: async () => Promise.reject(new ApiError(409, "conflict", "changed")),
+      },
+    });
+    await openGrant("github");
+    await edit("list_repos", "deny");
+    await userEvent.click(screen.getByRole("button", { name: "Restore Grant" }));
+    const review = await screen.findByRole("dialog");
+    expect(review).toHaveTextContent(/unsaved edits are not included/);
+    expect(within(review).getByRole("list", { name: "Saved rules" })).toHaveTextContent(/allow.*list_repos/i);
+    moved = service({ upstream_url: "https://elsewhere.example.com/mcp", service_revision: "s2" });
+    await userEvent.click(within(review).getByRole("button", { name: "Restore Grant" }));
+    expect(await screen.findByText(/Nothing was saved or restored/)).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /discard draft and reload/i }));
+    await waitFor(() => expect(screen.queryByText(/Nothing was saved or restored/)).not.toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: "Restore Grant" }));
+    const again = await screen.findByRole("dialog");
+    expect(again).toHaveTextContent("https://elsewhere.example.com/mcp");
+    await userEvent.click(within(again).getByRole("button", { name: "Restore Grant" }));
+    expect(api.patchGrant).toHaveBeenLastCalledWith(
+      "g1",
+      expect.objectContaining({ expected_service_revision: "s2" }),
+    );
+  });
+
+  it("revokes without conditions", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { api } = twoGrants({ api: { patchGrant: async () => ({ grant: revoked }) } });
+    await openGrant("github");
+    await userEvent.click(screen.getByRole("button", { name: /revoke grant/i }));
+    expect(api.patchGrant).toHaveBeenCalledWith("g1", { revoked: true });
+    vi.restoreAllMocks();
   });
 });
 

@@ -563,19 +563,44 @@ fn constraint_validation_accepts_exactly_what_the_evaluator_understands() {
 }
 
 #[test]
-fn constraints_may_not_hold_integers_that_would_be_rounded() {
-    let valid = |text: &str| validate_constraints_json(text);
+fn constraints_may_not_hold_numbers_that_would_be_rounded() {
     for exact in [
         r#"{"arg_equals":{"id":9007199254740993}}"#,
         r#"{"arg_equals":{"id":18446744073709551615,"n":-9223372036854775808}}"#,
-        r#"{"arg_equals":{"id":"99999999999999999999","a\"b":1.5e300}}"#,
+        r#"{"arg_equals":{"id":"9007199254740993.0 \"99999999999999999999","a\"b":1.5}}"#,
+        r#"{"arg_equals":{"id":-0.1,"n":9007199254740991.0,"m":1e3}}"#,
+        r#"{"arg_prefix":{"id":"1e999"}}"#,
     ] {
-        assert_eq!(valid(exact), Ok(()), "{exact}");
+        assert_eq!(validate_constraints_json(exact), Ok(()), "{exact}");
     }
-    for inexact in [
-        r#"{"arg_equals":{"id":99999999999999999999}}"#,
-        r#"{"arg_allowed_values":{"id":["\\",-9223372036854775809]}}"#,
+    for number in [
+        "99999999999999999999",
+        "-9223372036854775809",
+        "9007199254740993e0",
+        "9007199254740993.0",
+        "-9007199254740993.0",
+        "9007199254740992.5",
+        "18446744073709551617e0",
+        "0.9007199254740993E16",
+        "1e400",
     ] {
-        assert!(valid(inexact).unwrap_err().contains("64 bits"), "{inexact}");
+        for (json, field) in [
+            (
+                format!(r#"{{"arg_equals":{{"ok":1,"id":{number}}}}}"#),
+                "arg_equals.id",
+            ),
+            (
+                format!(r#"{{"arg_equals":{{"id":{{"deep":["\\",{number}]}}}}}}"#),
+                "arg_equals.id",
+            ),
+            (
+                format!(r#"{{"arg_allowed_values":{{"n":[1,{number}]}}}}"#),
+                "arg_allowed_values.n",
+            ),
+        ] {
+            let error = validate_constraints_json(&json).unwrap_err();
+            assert!(error.starts_with(field), "{json}: {error}");
+            assert!(!error.contains(number), "{error}");
+        }
     }
 }

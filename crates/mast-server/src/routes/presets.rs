@@ -1,14 +1,21 @@
 //! Reviewing a policy before it is saved: Grant Preset suggestions, and what a draft changes.
 
-use axum::Json;
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use http::StatusCode;
+use http::header::CONTENT_TYPE;
 use mast_core::*;
 use mast_policy::{
-    GrantPreset, HTTP_READ_ONLY_RULES, PolicyIndex, PolicyView, assess_tool, compare_policies,
+    GrantPreset, HTTP_READ_ONLY_RULES, Limits, PolicyAccess, PolicyView, TooExpensive, assess_tool,
+    compare_policies, json_text_len,
 };
 use mast_store::{GrantRepo, MAX_POLICY_BYTES, resolve_rules};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
 
 use super::grants::{RuleInput, draft_rules, parse_unknown};
 use super::{ApiJson, manageable_grant, member_service};
@@ -16,6 +23,40 @@ use crate::auth::AuthUser;
 use crate::dto::tool_dto;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+
+/// How long a request waits for one of the evaluation slots.
+const EVALUATION_WAIT: Duration = Duration::from_secs(5);
+
+/// Runs `evaluate` off the async workers, a few at a time, and returns its result as JSON that
+/// is also written there: a large result takes a while to build and to serialize.
+async fn evaluated(
+    slots: &Arc<Semaphore>,
+    wait: Duration,
+    evaluate: impl FnOnce() -> ApiResult<Value> + Send + 'static,
+) -> ApiResult<Response> {
+    let busy = || {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many policies are being evaluated; try again shortly",
+        )
+    };
+    let slot = tokio::time::timeout(wait, slots.clone().acquire_owned())
+        .await
+        .map_err(|_| busy())?
+        .map_err(|_| ApiError::internal())?;
+    let body = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        serde_json::to_vec(&evaluate()?).map_err(|_| ApiError::internal())
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    Ok(([(CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+fn too_expensive(error: TooExpensive) -> ApiError {
+    ApiError::validation(error.to_string())
+}
 
 #[derive(Deserialize)]
 pub struct PresetsQuery {
@@ -50,7 +91,7 @@ pub async fn get(
     auth: AuthUser,
     Path(id): Path<String>,
     Query(query): Query<PresetsQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let (_, service) = member_service(&state, &auth, &id).await?;
     let supported = GrantPreset::supported_by(service.service_kind)?;
     if let Some(raw) = query.preset {
@@ -59,9 +100,21 @@ pub async fn get(
             .require_supported_by(service.service_kind)?;
     }
     let saved = grant_on(&state, &auth, &service, query.grant_id.as_deref()).await?;
+    evaluated(&state.evaluation_slots, EVALUATION_WAIT, move || {
+        describe_presets(&service, supported, saved, Limits::default())
+    })
+    .await
+}
+
+fn describe_presets(
+    service: &Service,
+    supported: &[GrantPreset],
+    saved: Option<(Grant, Vec<PolicyRule>)>,
+    mut limits: Limits,
+) -> ApiResult<Value> {
     let mut out = json!({
         "service_kind": service.service_kind.as_str(),
-        "service_revision": service_revision(&service),
+        "service_revision": service_revision(service),
         "tools_synced_at": service.tools_synced_at,
         "has_annotations": false,
         "supported_presets": supported,
@@ -78,12 +131,9 @@ pub async fn get(
                 json!({ "capability": capability, "effect": effect.as_str() })
             })
             .collect();
-        return Ok(Json(out));
+        return Ok(out);
     }
 
-    let index = saved
-        .as_ref()
-        .map(|(grant, rules)| PolicyIndex::new(grant.unknown_tool_action, rules));
     let tools: Vec<DiscoveredTool> = match service.discovered_tools_json.as_deref() {
         // Treating an unreadable catalog as empty would invite replacing rules with nothing.
         Some(raw) => serde_json::from_str(raw).map_err(|_| {
@@ -91,15 +141,30 @@ pub async fn get(
         })?,
         None => Vec::new(),
     };
+    for tool in &tools {
+        // The name appears once by itself and once escaped.
+        let text =
+            3 * json_text_len(&tool.name) + tool.description.as_deref().map_or(0, json_text_len);
+        limits.reserve(640 + text).map_err(too_expensive)?;
+    }
+    let mut access = Vec::new().into_iter();
+    if let Some((grant, rules)) = &saved {
+        let view = PolicyView {
+            unknown: grant.unknown_tool_action,
+            rules,
+        };
+        let names = tools.iter().map(|tool| tool.name.as_str());
+        let described = PolicyAccess::describe(view, names, &mut limits).map_err(too_expensive)?;
+        out["rules"] = json!(described.rules);
+        access = described.tools.into_iter();
+    }
     out["has_annotations"] = json!(tools.iter().any(|tool| tool.annotations.is_some()));
     out["tools"] = tools
-        .iter()
-        .map(|tool| {
-            let assessment = assess_tool(tool);
-            let mut value = tool_dto(tool);
-            if let Some(object) = value.as_object_mut() {
-                object.remove("input_schema");
-            }
+        .into_iter()
+        .map(|mut tool| {
+            let assessment = assess_tool(&tool);
+            tool.input_schema = None;
+            let mut value = tool_dto(&tool);
             value["category"] = json!(assessment.category);
             value["source"] = json!(assessment.source);
             value["flags"] = json!(assessment.flags);
@@ -112,13 +177,13 @@ pub async fn get(
                 })
                 .collect::<Map<_, _>>()
                 .into();
-            if let Some(index) = &index {
-                value["access"] = json!(index.access(&tool.name));
+            if let Some(access) = access.next() {
+                value["access"] = json!(access);
             }
             value
         })
         .collect();
-    Ok(Json(out))
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -136,17 +201,29 @@ pub async fn preview(
     auth: AuthUser,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<PreviewBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let (_, service) = member_service(&state, &auth, &id).await?;
     let saved = grant_on(&state, &auth, &service, body.grant_id.as_deref()).await?;
+    evaluated(&state.evaluation_slots, EVALUATION_WAIT, move || {
+        preview_draft(&service, saved, body, Limits::default())
+    })
+    .await
+}
+
+fn preview_draft(
+    service: &Service,
+    saved: Option<(Grant, Vec<PolicyRule>)>,
+    body: PreviewBody,
+    limits: Limits,
+) -> ApiResult<Value> {
     let current = saved.as_ref().map_or(&[][..], |(_, rules)| rules);
+    let before = saved.as_ref().map(|(grant, rules)| PolicyView {
+        unknown: grant.unknown_tool_action,
+        rules,
+    });
     let unknown = match body.unknown_tool_action.as_deref() {
         Some(raw) => parse_unknown(raw)?,
-        None => saved
-            .as_ref()
-            .map_or(UnknownToolAction::Deny, |(grant, _)| {
-                grant.unknown_tool_action
-            }),
+        None => before.map_or(UnknownToolAction::Deny, |view| view.unknown),
     };
     let grant_id = saved
         .as_ref()
@@ -158,7 +235,7 @@ pub async fn preview(
         .as_deref()
         .map(serde_json::from_str::<Vec<DiscoveredTool>>);
     let mut out = json!({
-        "service_revision": service_revision(&service),
+        "service_revision": service_revision(service),
         "grant_revision": saved.as_ref().map(|(grant, rules)| grant_revision(grant, rules)),
         "grant_status": saved.as_ref().map(|(grant, _)| grant.status(now_ms()).as_str()),
         // Rules are compared either way, but tools only if they are known.
@@ -169,23 +246,125 @@ pub async fn preview(
         },
     });
     let tools = catalog.and_then(Result::ok).unwrap_or_default();
-    let kind = service.service_kind;
-    // Up to 2000 tools against 2000 patterns, twice.
-    let diff = tokio::task::spawn_blocking(move || {
-        let before = saved.as_ref().map(|(grant, rules)| PolicyView {
-            unknown: grant.unknown_tool_action,
-            rules,
-        });
-        let after = PolicyView {
-            unknown,
-            rules: &draft,
-        };
-        compare_policies(kind, before, after, tools.iter().map(|t| t.name.as_str()))
-    })
-    .await
-    .map_err(|_| ApiError::internal())?;
+    let after = PolicyView {
+        unknown,
+        rules: &draft,
+    };
+    let names = tools.iter().map(|tool| tool.name.as_str());
+    let diff = compare_policies(service.service_kind, before, after, names, limits)
+        .map_err(too_expensive)?;
     if let (Some(out), Value::Object(diff)) = (out.as_object_mut(), json!(diff)) {
         out.extend(diff);
     }
-    Ok(Json(out))
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service(tools: usize) -> Service {
+        let tools: Vec<_> = (0..tools)
+            .map(|i| json!({"name": format!("tool_{i:03}"), "description": "Does things"}))
+            .collect();
+        Service {
+            id: ServiceId::new(),
+            vault_id: VaultId::new(),
+            slug: "tools".into(),
+            display_name: "Tools".into(),
+            service_kind: ServiceKind::McpRemote,
+            upstream_url: Some("https://mcp.example.test/mcp".into()),
+            mcp_transport: None,
+            auth_mode: AuthMode::None,
+            config_json: "{}".into(),
+            audit_redaction_mode: AuditRedactionMode::KeysOnly,
+            discovered_tools_json: Some(json!(tools).to_string()),
+            tools_synced_at: Some(1),
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// Conditional patterns that all cover every tool.
+    fn draft(rules: usize) -> PreviewBody {
+        let rules: Vec<_> = (0..rules)
+            .map(|i| {
+                json!({"capability": "tool_*", "effect": "allow",
+                       "constraints": {"arg_equals": {"id": i}}})
+            })
+            .collect();
+        serde_json::from_value(json!({ "rules": rules })).unwrap()
+    }
+
+    #[test]
+    fn a_realistic_preview_is_small_and_an_amplified_one_is_refused() {
+        let preview = |rules, limits| preview_draft(&service(160), None, draft(rules), limits);
+        let size = |value: &Value| serde_json::to_vec(value).unwrap().len();
+        let (few, many) = (
+            preview(3, Limits::default()).unwrap(),
+            preview(100, Limits::default()).unwrap(),
+        );
+        assert_eq!(many["tools"][159]["after"]["conditional_count"], 100);
+        // More rules add rows to one table, not descriptions to every tool.
+        assert!(size(&many) - size(&few) < 100 * 200, "{}", size(&many));
+
+        for limits in [
+            Limits {
+                response_bytes: 50_000,
+                ..Limits::default()
+            },
+            Limits {
+                work: 5_000,
+                ..Limits::default()
+            },
+        ] {
+            let error = preview(100, limits).unwrap_err();
+            assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(error.message.contains("too large to evaluate"));
+        }
+        let error = preview(2000, Limits::default()).unwrap_err();
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn presets_stay_within_their_response_limit() {
+        let describe = |response_bytes| {
+            let limits = Limits {
+                response_bytes,
+                ..Limits::default()
+            };
+            describe_presets(&service(160), &GrantPreset::ALL, None, limits)
+        };
+        let written = serde_json::to_vec(&describe(8 << 20).unwrap())
+            .unwrap()
+            .len();
+        assert_eq!(
+            describe(written / 2).unwrap_err().status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[tokio::test]
+    async fn only_so_many_evaluations_run_at_once() {
+        let slots = Arc::new(Semaphore::new(1));
+        let held = slots.clone().acquire_owned().await.unwrap();
+        let run = || {
+            evaluated(&slots, Duration::from_millis(20), || {
+                Ok(json!({"ok": true}))
+            })
+        };
+        let refused = run().await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        drop(held);
+        let response = run().await.unwrap();
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(slots.available_permits(), 1);
+        // A failed evaluation gives its slot back too.
+        let failed = evaluated(&slots, Duration::from_millis(20), || {
+            Err(ApiError::validation("no"))
+        });
+        assert!(failed.await.is_err());
+        assert_eq!(slots.available_permits(), 1);
+    }
 }

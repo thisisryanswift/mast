@@ -6,6 +6,7 @@ import type {
   CreateGrantRequest,
   DiscoveredToolDto,
   PatchGrantRequest,
+  PolicyPreviewRequest,
   PolicyRuleInput,
   PutGrantRulesRequest,
   ServicePresetsResponse,
@@ -28,21 +29,41 @@ export const rules: PolicyRuleInput[] = [
   { ...rule, constraints: {}, constraints_json: "{}" },
 ];
 
+const copy = { ...rule, constraints_from: "r1" } as const;
+const reviewed = { expected_grant_revision: "g", expected_service_revision: "s" };
+
 export const puts: PutGrantRulesRequest[] = [
-  { rules: [], restore: true, expected_grant_revision: "g" },
+  { rules: [rule] },
+  { rules: [copy], expected_grant_revision: "g" },
+  { rules: [copy], expected_rule_ids: ["r1"] },
   { rules: [], require_active: true },
-  // @ts-expect-error restoring is bound to the revoked state that was reviewed
+  { rules: [copy], restore: true, ...reviewed },
+  // @ts-expect-error a copy refers to one state of the Grant, so it has to say which
+  { rules: [copy] },
+  // @ts-expect-error the Service's revision does not say which either
+  { rules: [copy], expected_service_revision: "s" },
+  // @ts-expect-error restoring is bound to what was reviewed
   { rules: [], restore: true },
+  // @ts-expect-error including the Service the rules will apply to
+  { rules: [], restore: true, expected_grant_revision: "g" },
   // @ts-expect-error a Grant to restore is not active
-  { rules: [], restore: true, require_active: true, expected_grant_revision: "g" },
+  { rules: [], restore: true, require_active: true, ...reviewed },
 ];
 
 export const patches: PatchGrantRequest[] = [
   { revoked: true },
-  { revoked: false, expected_grant_revision: "g" },
-  // @ts-expect-error restoring is bound to the revoked state that was reviewed
+  { revoked: false, ...reviewed },
+  // @ts-expect-error restoring is bound to what was reviewed
   { revoked: false },
+  // @ts-expect-error including the Service the rules will apply to
+  { revoked: false, expected_grant_revision: "g" },
 ];
+
+// One by one: in a mixed array literal the compiler merges the element types first.
+export const newPreview: PolicyPreviewRequest = { rules: [rule] };
+export const grantPreview: PolicyPreviewRequest = { grant_id: "g1", rules: [copy] };
+// @ts-expect-error without a Grant there is nothing to copy from
+export const orphanPreview: PolicyPreviewRequest = { rules: [copy] };
 
 export function readPresets(presets: ServicePresetsResponse): string[] {
   if (presets.service_kind === "http_upstream") {

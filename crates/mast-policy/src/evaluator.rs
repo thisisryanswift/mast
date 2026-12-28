@@ -6,6 +6,7 @@ use mast_core::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PolicyDecision {
@@ -143,15 +144,6 @@ pub(crate) fn rule_covers(rule: &PolicyRule, capability: &str) -> bool {
         || (rule.effect == PolicyEffect::Deny && rule.capability == capability)
 }
 
-/// Whether `rule` applies to every call it covers.
-pub(crate) fn is_unconditional(rule: &PolicyRule) -> bool {
-    match Constraints::parse(&rule.constraints_json) {
-        Ok(constraints) => constraints.is_empty(),
-        // A malformed Deny always blocks; any other malformed rule never matches.
-        Err(_) => rule.effect == PolicyEffect::Deny,
-    }
-}
-
 /// Matches a Policy Rule capability: an exact name, an [`escape_capability`] literal, or
 /// a glob.
 pub fn capability_matches(pattern: &str, capability: &str) -> bool {
@@ -204,11 +196,7 @@ pub fn constraints_match(constraints_json: &str, args: &Value) -> bool {
 /// would make an Allow or Ask rule never match and a Deny rule block unconditionally.
 /// The error names the problem without echoing constraint values.
 pub fn validate_constraints_json(constraints_json: &str) -> Result<(), String> {
-    if has_inexact_integer(constraints_json) {
-        return Err(
-            "integers beyond 64 bits cannot be compared exactly; match a string instead".into(),
-        );
-    }
+    require_exact_numbers(constraints_json)?;
     Constraints::parse(constraints_json)
         .map(drop)
         .map_err(|error| {
@@ -221,51 +209,85 @@ pub fn validate_constraints_json(constraints_json: &str) -> Result<(), String> {
                     .unwrap_or_default()
                     .to_owned()
             } else {
-                "expected an object with arg_equals, arg_prefix (string values), \
-             arg_allowed_values (array values) and/or forbidden_keys (string array)"
-                    .to_owned()
+                UNREADABLE_CONSTRAINTS.to_owned()
             }
         })
 }
 
-/// Whether JSON text holds an integer that parses to a rounded float. A rule naming it would
-/// silently match its neighbours too.
-fn has_inexact_integer(json: &str) -> bool {
-    let mut in_string = false;
-    let mut escaped = false;
-    let outside_strings: String = json
-        .chars()
-        .map(|c| {
-            let skip = in_string || c == '"';
-            if in_string {
-                in_string = escaped || c != '"';
-                escaped = !escaped && c == '\\';
-            } else if c == '"' {
-                in_string = true;
+const UNREADABLE_CONSTRAINTS: &str = "expected an object with arg_equals, arg_prefix (string \
+     values), arg_allowed_values (array values) and/or forbidden_keys (string array)";
+
+/// Refuses numbers that parsing would round to a neighbour, which the rule would then match
+/// instead. Has to look at the text, because a parsed value is already rounded.
+fn require_exact_numbers(constraints_json: &str) -> Result<(), String> {
+    type Fields = BTreeMap<String, Box<RawValue>>;
+    let sections: Fields =
+        serde_json::from_str(constraints_json).map_err(|_| UNREADABLE_CONSTRAINTS.to_owned())?;
+    for (section, raw) in &sections {
+        let fields = serde_json::from_str::<Fields>(raw.get()).unwrap_or_default();
+        let inexact = |raw: &RawValue| number_tokens(raw.get()).any(|token| !is_exact(token));
+        if let Some((field, _)) = fields.iter().find(|(_, raw)| inexact(raw)) {
+            return Err(format!(
+                "{section}.{} has a number that cannot be compared exactly: use an integer \
+                 within 64 bits, or a decimal below 2^53, or match a string",
+                crate::printable_name(field)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The number literals of valid JSON text, skipping strings.
+fn number_tokens(json: &str) -> impl Iterator<Item = &str> {
+    let mut rest = json;
+    std::iter::from_fn(move || {
+        loop {
+            let start = rest.find(|c: char| c == '"' || c == '-' || c.is_ascii_digit())?;
+            rest = &rest[start..];
+            if let Some(string) = rest.strip_prefix('"') {
+                let mut escaped = false;
+                let end = string.find(|c: char| {
+                    let closes = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    closes
+                })?;
+                rest = &string[end + 1..];
+                continue;
             }
-            if skip { ' ' } else { c }
-        })
-        .collect();
-    outside_strings
-        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.')))
-        .filter(|token| {
-            let digits = token.strip_prefix('-').unwrap_or(token);
-            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-        })
-        .any(|token| token.parse::<i64>().is_err() && token.parse::<u64>().is_err())
+            let end = rest
+                .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+                .unwrap_or(rest.len());
+            let (token, tail) = rest.split_at(end);
+            rest = tail;
+            return Some(token);
+        }
+    })
+}
+
+/// Integers are compared as 64-bit integers. Anything with a fraction or exponent becomes a
+/// double, and from 2^53 on neighbouring integers share one.
+fn is_exact(number: &str) -> bool {
+    const FIRST_SHARED: f64 = 9_007_199_254_740_992.0;
+    if number.contains(['.', 'e', 'E']) {
+        number
+            .parse::<f64>()
+            .is_ok_and(|value| value.abs() < FIRST_SHARED)
+    } else {
+        number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok()
+    }
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Constraints {
-    arg_equals: BTreeMap<String, Value>,
-    arg_prefix: BTreeMap<String, String>,
-    arg_allowed_values: BTreeMap<String, Vec<Value>>,
-    forbidden_keys: Vec<String>,
+pub(crate) struct Constraints {
+    pub(crate) arg_equals: BTreeMap<String, Value>,
+    pub(crate) arg_prefix: BTreeMap<String, String>,
+    pub(crate) arg_allowed_values: BTreeMap<String, Vec<Value>>,
+    pub(crate) forbidden_keys: Vec<String>,
 }
 
 impl Constraints {
-    fn parse(json: &str) -> Result<Self, serde_json::Error> {
+    pub(crate) fn parse(json: &str) -> Result<Self, serde_json::Error> {
         // Struct deserialization also accepts positional arrays, so require an object.
         if !json.trim_start().starts_with('{') {
             return Err(<serde_json::Error as serde::de::Error>::custom(
@@ -275,14 +297,14 @@ impl Constraints {
         serde_json::from_str(json)
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.arg_equals.is_empty()
             && self.arg_prefix.is_empty()
             && self.arg_allowed_values.is_empty()
             && self.forbidden_keys.is_empty()
     }
 
-    fn matches(&self, args: &Value) -> bool {
+    pub(crate) fn matches(&self, args: &Value) -> bool {
         if self.is_empty() {
             return true;
         }

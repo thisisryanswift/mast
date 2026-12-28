@@ -206,18 +206,18 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         service: &Service,
         now_ms: i64,
     ) -> MastResult<Vec<DiscoveredTool>> {
-        let tools: Vec<DiscoveredTool> = service
-            .discovered_tools_json
-            .as_deref()
-            .filter(|catalog| !catalog.trim().is_empty())
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|_| MastError::Internal("Invalid cached tool catalog".into()))?
-            .unwrap_or_default();
+        let tools = cached_tools(service)?;
         if !tools.is_empty() || !self.keyring.is_unlocked(&service.vault_id) {
             return Ok(tools);
         }
         match self.sync_service_tools(service, now_ms).await {
+            // Another request filled the cache first. Its result is at least as recent.
+            Err(MastError::Conflict(_)) => match self.store.get_service_by_id(&service.id).await? {
+                Some(current) if current.upstream_url == service.upstream_url => {
+                    cached_tools(&current)
+                }
+                _ => Ok(Vec::new()),
+            },
             Err(MastError::VaultLocked(_)) => Ok(Vec::new()),
             result => result,
         }
@@ -303,6 +303,17 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         .await?;
         Ok(PostResult::Local(McpHttpResponse::json(&value)))
     }
+}
+
+fn cached_tools(service: &Service) -> MastResult<Vec<DiscoveredTool>> {
+    service
+        .discovered_tools_json
+        .as_deref()
+        .filter(|catalog| !catalog.trim().is_empty())
+        .map(serde_json::from_str)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| MastError::Internal("Invalid cached tool catalog".into()))
 }
 
 pub(super) fn tool_list(result: &Value) -> MastResult<Vec<DiscoveredTool>> {

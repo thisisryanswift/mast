@@ -253,9 +253,10 @@ pub struct PatchBody {
     unknown_tool_action: Option<String>,
     max_pending_approvals: Option<i64>,
     deny_cooldown_seconds: Option<i64>,
-    /// `false` restores the Grant and requires `expected_grant_revision`.
+    /// `false` restores the Grant and requires both expected revisions.
     revoked: Option<bool>,
     expected_grant_revision: Option<String>,
+    expected_service_revision: Option<String>,
 }
 
 /// Changes only the fields sent, leaving a concurrent change to the others alone.
@@ -274,6 +275,7 @@ pub async fn patch(
     };
     let expected = GrantExpectation {
         grant_revision: body.expected_grant_revision,
+        service_revision: body.expected_service_revision,
         ..GrantExpectation::default()
     };
     let write = settings.write(&auth, &grant, "grant.updated", None, body.revoked, expected)?;
@@ -340,7 +342,8 @@ pub struct RulesBody {
     /// Refuse with `409` if the Grant is revoked or expired when the write commits.
     #[serde(default)]
     require_active: bool,
-    /// Also restore the revoked Grant that `expected_grant_revision` identifies.
+    /// Also restore the revoked Grant that `expected_grant_revision` identifies, on the
+    /// Service that `expected_service_revision` identifies.
     #[serde(default)]
     restore: bool,
 }

@@ -229,11 +229,17 @@ export function grantDto(over: Partial<GrantDto> = {}): GrantDto {
 
 const rank = { deny: 0, ask: 1, allow: 2 };
 const strength = { deny: 0, allow: 1, ask: 2 };
-type SimpleRule = { capability: string; effect: PolicyEffect; conditional: boolean };
+type SimpleRule = RuleRef;
 
 function simpleRule(r: PolicyRuleInput | PolicyRuleDto): SimpleRule {
   const json = "id" in r ? r.constraints_json : r.constraints_json ?? (r.constraints_from ? "{…}" : "{}");
-  return { capability: r.capability, effect: r.effect, conditional: json.replace(/\s/g, "") !== "{}" };
+  return {
+    capability: r.capability,
+    effect: r.effect,
+    priority: r.priority ?? 100,
+    conditional: json.replace(/\s/g, "") !== "{}",
+    pattern: r.capability.includes("*") && !r.capability.includes("\\"),
+  };
 }
 
 const covers = ({ capability }: SimpleRule, name: string) =>
@@ -249,6 +255,21 @@ export function fakePreview(
   unknown: "deny" | "ask",
   draft: PolicyRuleInput[],
 ): PolicyPreviewResponse {
+  const after = draft.map(simpleRule);
+  const before = (saved?.rules ?? []).map(simpleRule);
+  const same = (a: SimpleRule) => (b: SimpleRule) => JSON.stringify(a) === JSON.stringify(b);
+  const table: PolicyPreviewResponse["rules"] = [
+    ...after.map((r) =>
+      before.some(same(r))
+        ? { ...r, change: "kept" as const, loosens: false }
+        : { ...r, change: "added" as const, loosens: r.effect === "allow" },
+    ),
+    ...before
+      .filter((r) => !after.some(same(r)))
+      .map((r) => ({ ...r, change: "removed" as const, loosens: r.effect === "deny" })),
+  ];
+  const position = (r: SimpleRule) =>
+    table.findIndex(({ change: _change, loosens: _loosens, ...entry }) => same(r)(entry));
   const accessWith = (rules: SimpleRule[], fallback: PolicyEffect) => (name: string): ToolAccess => {
     const matching = rules.filter((r) => covers(r, name)).sort((a, b) => strength[a.effect] - strength[b.effect]);
     const winner = matching.find((r) => !r.conditional);
@@ -260,16 +281,14 @@ export function fakePreview(
     return {
       covered: matching.length > 0,
       effect,
-      decided_by: winner ?? null,
-      conditional,
+      decided_by: winner ? position(winner) : null,
+      conditional: conditional.slice(0, 3).map(position),
+      conditional_count: conditional.length,
       possible,
       empty_args_effect: effect,
       refused: false,
     };
   };
-  const after = draft.map(simpleRule);
-  const before = (saved?.rules ?? []).map(simpleRule);
-  const has = (list: SimpleRule[], r: SimpleRule) => list.some((x) => JSON.stringify(x) === JSON.stringify(r));
   const newAccess = accessWith(after, unknown);
   const oldAccess = accessWith(before, saved?.unknown_tool_action ?? "deny");
   const highest = (a: ToolAccess | null) => (a ? rank[a.possible.at(-1)!] : 0);
@@ -280,23 +299,19 @@ export function fakePreview(
       const looser = highest(a) > highest(b) || rank[a.effect] > rank[b?.effect ?? "deny"];
       return { name: t.name, capability: t.capability, before: b, after: a, change: looser ? "looser" : "same" } as const;
     });
-  const changed: (RuleRef & { added: boolean; loosens: boolean })[] = [
-    ...before.filter((r) => !has(after, r)).map((r) => ({ ...r, added: false, loosens: r.effect === "deny" })),
-    ...after.filter((r) => !has(before, r)).map((r) => ({ ...r, added: true, loosens: r.effect === "allow" })),
-  ];
   return {
     service_revision: "s1",
     grant_revision: saved?.grant_revision ?? null,
     grant_status: saved?.status ?? null,
     catalog: tools.length ? "ready" : "missing",
     tools: compared,
-    rules: changed,
-    retained_patterns: after.filter((r) => r.capability.includes("*") && !r.capability.includes("\\") && has(before, r)),
+    rules: table,
     fallback_before: saved?.unknown_tool_action ?? null,
     fallback_after: unknown,
     newly_allowed: compared.filter((t) => highest(t.after) === 2 && highest(t.before) < 2).map((t) => t.name),
+    possibly_newly_allowed: [],
     loosens:
-      changed.some((r) => r.loosens) ||
+      table.some((r) => r.loosens) ||
       compared.some((t) => t.change === "looser") ||
       (unknown === "ask" && saved?.unknown_tool_action !== "ask"),
   };

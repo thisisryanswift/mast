@@ -30,7 +30,7 @@ type Props = Parameters<typeof PolicyEditor>[0];
 
 /** An `evaluate` answering like the server would for `saved` on `svc`. */
 const evaluator = (svc: ServiceDto, saved: GrantDto | null) =>
-  vi.fn<EvaluateDraft>(async (unknown, rules) => fakePreview(svc.discovered_tools, saved, unknown, rules));
+  vi.fn<EvaluateDraft>(async (_grantId, unknown, rules) => fakePreview(svc.discovered_tools, saved, unknown, rules));
 
 function setup(over: Partial<Props> = {}) {
   const svc = over.service ?? service();
@@ -47,6 +47,11 @@ function setup(over: Partial<Props> = {}) {
   const view = render(<PolicyEditor {...props} />);
   return { ...view, props, onSave: vi.mocked(props.onSave), onDraftChange: vi.mocked(props.onDraftChange!) };
 }
+/** Tool rows accept edits once their classification is known. */
+const editable = async (tool: string, name: string) => {
+  await waitFor(() => expect(effect(tool, name)).toBeEnabled());
+  return effect(tool, name);
+};
 /** Until the draft on screen has been evaluated. */
 const settled = () => waitFor(() => expect(screen.queryByText(/^Checking which rule/)).not.toBeInTheDocument());
 
@@ -78,6 +83,8 @@ describe("PolicyEditor", () => {
         { capability: "delete_repo", effect: "deny", priority: 0 },
         { capability: "admin_*", effect: "deny" },
       ],
+      operation: "update",
+      grant_id: "g1",
       expected_grant_revision: "rev1",
       expected_service_revision: "s1",
     });
@@ -97,6 +104,7 @@ describe("PolicyEditor", () => {
     const { onSave, props, rerender } = setup();
     await userEvent.click(effect("list_repos", "deny"));
     await userEvent.selectOptions(screen.getByLabelText("Unknown tool action"), "deny");
+    // The page learned something new, for example from this User's own revocation.
     rerender(<PolicyEditor {...props} grant={grant({ rules: [], grant_revision: "rev2" })} />);
     expect(effect("list_repos", "deny")).toHaveAttribute("aria-pressed", "true");
     expect(await save(onSave)).toMatchObject({
@@ -109,6 +117,7 @@ describe("PolicyEditor", () => {
     const { onSave } = setup({ grant: null });
     const draft = await save(onSave, /create grant/i);
     expect(draft).toMatchObject({
+      operation: "create",
       settings: { unknown_tool_action: "deny", max_pending_approvals: 3, deny_cooldown_seconds: 300 },
       rules: [],
       expected_service_revision: "s1",
@@ -231,13 +240,44 @@ describe("PolicyEditor — effective access", () => {
 
   it("refuses to describe or save a change to a Grant or Service that moved on", async () => {
     const onStale = vi.fn();
-    const evaluate: EvaluateDraft = async (unknown, rules) => ({
+    const evaluate: EvaluateDraft = async (_grantId, unknown, rules) => ({
       ...fakePreview(service().discovered_tools, grant(), unknown, rules),
       grant_revision: "rev2",
     });
     const { onSave } = setup({ evaluate, onStale });
     await click(/save policy/i);
     await waitFor(() => expect(onStale).toHaveBeenCalled());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a new Grant's draft when the Grant appears", null, grant()],
+    ["an existing Grant's draft when the Grant is gone", grant(), null],
+    ["a draft when another Grant took its place", grant(), grant({ id: "g9" })],
+  ])("does not redirect %s", async (_, opened, now) => {
+    const onStale = vi.fn();
+    const { onSave, props, rerender } = setup({ grant: opened, onStale });
+    await userEvent.click(await editable("list_repos", "deny"));
+    rerender(<PolicyEditor {...props} grant={now} />);
+    await click(opened ? /save policy/i : /create grant/i);
+    await waitFor(() => expect(onStale).toHaveBeenCalled());
+    expect(onSave).not.toHaveBeenCalled();
+    // The draft is still there, and is still evaluated for what it was opened on.
+    expect(effect("list_repos", "deny")).toHaveAttribute("aria-pressed", "true");
+    for (const [grantId] of vi.mocked(props.evaluate).mock.calls) expect(grantId).toBe(opened?.id ?? null);
+  });
+
+  it("treats access it cannot rule out as something to confirm", async () => {
+    const evaluate: EvaluateDraft = async (_grantId, unknown, rules) => ({
+      ...fakePreview(service().discovered_tools, grant(), unknown, rules),
+      possibly_newly_allowed: ["create_issue"],
+      loosens: true,
+    });
+    const { onSave } = setup({ evaluate });
+    await click(/save policy/i);
+    const confirm = await dialog();
+    expect(within(confirm).getByRole("list", { name: "Possibly newly allowed" })).toHaveTextContent("create_issue");
+    expect(confirm).toHaveTextContent(/cannot rule out/);
     expect(onSave).not.toHaveBeenCalled();
   });
 
@@ -251,6 +291,64 @@ describe("PolicyEditor — effective access", () => {
     await click(/save policy/i);
     expect(await screen.findByRole("alert")).toHaveTextContent("offline");
     expect(onSave).not.toHaveBeenCalled();
+  });
+});
+
+describe("PolicyEditor — a preset check that takes a while", () => {
+  /** Holds back the check for the first replacement and answers everything else. */
+  function slowly(saved: GrantDto) {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const normal = evaluator(service(), saved);
+    let waiting = false;
+    const evaluate = vi.fn<EvaluateDraft>(async (grantId, unknown, rules) => {
+      // Only Read-Only allows list_repos here.
+      if (!waiting && rules.some((r) => r.capability === "list_repos" && r.effect === "allow")) {
+        waiting = true;
+        await held;
+      }
+      return normal(grantId, unknown, rules);
+    });
+    return { evaluate, release: () => release() };
+  }
+  const saved = grant({ rules: [ruleDto("r1", "*", "ask")] });
+  const begin = async () => {
+    const { evaluate, release } = slowly(saved);
+    setup({ grant: saved, evaluate });
+    await settled();
+    await click("Read-Only");
+    await click("Replace discovered tool rules with preset");
+    return release;
+  };
+  const dropped = () => screen.findByText(/changed while Read-Only was being checked. Nothing was replaced/);
+
+  it("is dropped when another preset is chosen meanwhile", async () => {
+    const release = await begin();
+    await click("Ask Everything");
+    release();
+    expect(await dropped()).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(pressed().list_repos).toBeNull();
+    // Asking again is about the preset that is selected now.
+    await click("Replace discovered tool rules with preset");
+    expect(await dialog()).toHaveAccessibleName("Replace rules with Ask Everything?");
+  });
+
+  it("is dropped when the draft is edited meanwhile, keeping the edit", async () => {
+    const release = await begin();
+    await userEvent.click(effect("create_issue", "deny"));
+    release();
+    expect(await dropped()).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(pressed()).toMatchObject({ create_issue: "deny", list_repos: null });
+  });
+
+  it("is confirmed and summarized as the preset that was checked", async () => {
+    const release = await begin();
+    release();
+    expect(await dialog()).toHaveAccessibleName("Replace rules with Read-Only?");
+    await click("Replace in draft");
+    expect(await screen.findByText(/^Read-Only staged: 1 allow/)).toBeInTheDocument();
   });
 });
 

@@ -5,8 +5,8 @@ use std::io::{BufRead, Write};
 
 use mast_core::{PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction, grant_plan_digest};
 use mast_policy::{
-    PolicyDiff, PolicyIndex, PolicyView, RuleRef, ToolAccess, capability_matches, compare_policies,
-    is_glob, is_reserved_tool_name, printable_name,
+    Change, Limits, PolicyDiff, PolicyView, RuleChange, RuleIndex, RuleRef, ToolAccess,
+    capability_matches, compare_policies, is_reserved_tool_name, printable_name,
 };
 use serde_json::{Value, json};
 
@@ -55,18 +55,23 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value[key].as_array().map_or(&[], Vec::as_slice)
 }
 
+/// `priority` is left out at its default, which almost every rule has.
 fn describe(rule: &RuleRef) -> String {
-    format!(
-        "{}={}{}",
+    let mut out = format!(
+        "{}={}",
         printable_name(&rule.capability),
-        rule.effect.as_str(),
-        if rule.conditional {
-            " (with constraints)"
-        } else {
-            ""
-        }
-    )
+        rule.effect.as_str()
+    );
+    if rule.conditional {
+        out.push_str(" (with constraints)");
+    }
+    if rule.priority != DEFAULT_PRIORITY {
+        out.push_str(&format!(" (priority {})", rule.priority));
+    }
+    out
 }
+
+const DEFAULT_PRIORITY: i64 = 100;
 
 /// A rule as saved, from its DTO.
 fn saved_rule(rule: &Value) -> Result<PolicyRule, String> {
@@ -80,7 +85,7 @@ fn policy_rule(rule: &Value, constraints: &str) -> Result<PolicyRule, String> {
         capability: text(rule, "capability").to_owned(),
         effect: PolicyEffect::parse(text(rule, "effect")).ok_or("unknown Policy Rule effect")?,
         constraints_json: constraints.to_owned(),
-        priority: rule["priority"].as_i64().unwrap_or(100),
+        priority: rule["priority"].as_i64().unwrap_or(DEFAULT_PRIORITY),
         created_at: 0,
         updated_at: 0,
     })
@@ -110,7 +115,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, String> {
         .transpose()?;
     refuse_ambiguous_overrides(input.overrides, tools)?;
 
-    let rules = draft(input, kind, tools, &saved, saved_unknown)?;
+    let rules = draft(input, kind, tools, &saved)?;
     let unknown = match input.unknown {
         Some(chosen) => Some(chosen.to_owned()),
         None if input.new_only => None,
@@ -138,7 +143,12 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, String> {
         rules: &planned,
     };
     let names = tools.iter().map(|tool| text(tool, "name"));
-    let diff = compare_policies(kind, before, after, names);
+    // This runs on the User's own machine, so it may take longer than the server allows.
+    let limits = Limits {
+        work: 100_000_000,
+        response_bytes: 256 * 1024 * 1024,
+    };
+    let diff = compare_policies(kind, before, after, names, limits).map_err(|e| e.to_string())?;
 
     let mut warnings = Vec::new();
     for rule in input.overrides {
@@ -155,11 +165,12 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, String> {
                 .into()
         });
     }
-    for rule in planned.iter().filter(|r| r.effect == PolicyEffect::Allow) {
-        if kind == ServiceKind::McpRemote && is_glob(&rule.capability) {
+    for entry in &diff.rules {
+        let allows = entry.rule.effect == PolicyEffect::Allow && entry.rule.pattern;
+        if kind == ServiceKind::McpRemote && allows && entry.change != RuleChange::Removed {
             warnings.push(format!(
                 "{} also allows matching tools the upstream adds later",
-                describe(&RuleRef::from(rule))
+                describe(&entry.rule)
             ));
         }
     }
@@ -226,7 +237,6 @@ fn draft(
     kind: ServiceKind,
     tools: &[Value],
     saved: &[PolicyRule],
-    saved_unknown: Option<UnknownToolAction>,
 ) -> Result<Vec<Value>, String> {
     let mut rules: Vec<Value> = Vec::new();
     if input.new_only {
@@ -246,11 +256,11 @@ fn draft(
         }
     }
     if let Some(preset) = input.preset {
-        let index = PolicyIndex::new(saved_unknown.unwrap_or(UnknownToolAction::Deny), saved);
+        let index = RuleIndex::new(saved);
         let suggested = rules.len();
         for tool in tools {
             let effect = &tool["effects"][preset];
-            let covered = input.new_only && index.access(text(tool, "name")).covered;
+            let covered = input.new_only && index.covers(text(tool, "name"));
             if effect.is_string() && !covered {
                 rules.push(json!({ "capability": tool["capability"], "effect": effect }));
             }
@@ -322,14 +332,14 @@ fn warn_about_override(rule: &Value, diff: &PolicyDiff, warnings: &mut Vec<Strin
         .filter(|tool| tool.after.effect.as_str() != wanted)
         .collect();
     if let Some(first) = shadowed.first()
-        && let Some(winner) = &first.after.decided_by
+        && let Some(winner) = first.after.decided_by
     {
         warnings.push(format!(
             "--rule {shown} has no effect on {} tool(s), e.g. {}: {} wins (Deny beats Allow beats \
              Ask, however specific)",
             shadowed.len(),
             printable_name(&first.name),
-            describe(winner),
+            describe(&diff.rules[winner].rule),
         ));
     }
 }
@@ -337,16 +347,19 @@ fn warn_about_override(rule: &Value, diff: &PolicyDiff, warnings: &mut Vec<Strin
 impl Plan {
     /// Why a User has to accept this plan, empty if it only tightens or adds approvals.
     pub fn needs_acceptance(&self) -> Vec<&'static str> {
-        let changes = &self.diff.rules;
         let mut reasons = Vec::new();
-        if !self.diff.newly_allowed.is_empty()
-            || changes
-                .iter()
-                .any(|c| c.added && c.loosens && c.rule.effect == PolicyEffect::Allow)
+        let new_allow = self.diff.rules.iter().any(|entry| {
+            entry.change == RuleChange::Added
+                && entry.loosens
+                && entry.rule.effect == PolicyEffect::Allow
+        });
+        if new_allow
+            || !self.diff.newly_allowed.is_empty()
+            || !self.diff.possibly_newly_allowed.is_empty()
         {
             reasons.push("allows calls without approval that are not allowed now");
         }
-        if changes.iter().any(|c| !c.added) {
+        if self.with_change(RuleChange::Removed).next().is_some() {
             reasons.push("removes or changes existing rules");
         }
         if self.restore {
@@ -377,11 +390,18 @@ impl Plan {
         out
     }
 
-    /// Saving any change does, on a Grant that already exists.
+    fn with_change(&self, change: RuleChange) -> impl Iterator<Item = &RuleRef> {
+        let entries = self.diff.rules.iter();
+        entries.filter(move |e| e.change == change).map(|e| &e.rule)
+    }
+
+    /// Whether saving writes anything to a Grant that already exists. Rules count as changed
+    /// by the same measure the server uses, so even a new priority does.
     fn revokes_leases(&self) -> bool {
+        let rules_change = self.diff.rules.iter().any(|e| e.change != RuleChange::Kept);
         self.replaces
             && (self.restore
-                || !self.diff.rules.is_empty()
+                || rules_change
                 || self.diff.fallback_before != Some(self.diff.fallback_after))
     }
 
@@ -408,7 +428,7 @@ impl Plan {
             info["category"] == "destructive" && info["source"] == "heuristic"
         };
         let fixed = |access: &ToolAccess, effect| {
-            access.covered && access.conditional.is_empty() && access.effect == effect
+            access.covered && access.conditional_count == 0 && access.effect == effect
         };
         type Pick<'a> = &'a dyn Fn(&str, &ToolAccess) -> bool;
         let groups: [(&str, Pick<'_>); 7] = [
@@ -422,9 +442,7 @@ impl Plan {
                 "DENY, judged destructive by name only: please review",
                 &|name, a| fixed(a, PolicyEffect::Deny) && guessed(name),
             ),
-            ("DEPENDS ON THE ARGUMENTS", &|_, a| {
-                !a.conditional.is_empty()
-            }),
+            ("DEPENDS ON THE ARGUMENTS", &|_, a| a.conditional_count > 0),
             ("NO RULE, follows unknown_tool_action", &|_, a| {
                 !a.covered && !a.refused
             }),
@@ -441,30 +459,34 @@ impl Plan {
             section(title, lines);
         }
         if self.replaces {
-            let changed = self.diff.tools.iter().filter_map(|tool| {
-                let before = tool.before.as_ref()?;
-                (before.possible != tool.after.possible || before.effect != tool.after.effect).then(
-                    || {
-                        format!(
-                            "{}: {} -> {}",
-                            printable_name(&tool.name),
-                            outcomes(before),
-                            outcomes(&tool.after)
-                        )
-                    },
-                )
+            let changed = self.diff.tools.iter().filter(|t| t.change != Change::Same);
+            let changed = changed.filter_map(|tool| {
+                let (from, to) = (outcomes(tool.before.as_ref()?), outcomes(&tool.after));
+                let name = printable_name(&tool.name);
+                // Only the conditions moved, so the outcomes read the same.
+                let note = match tool.change {
+                    _ if from != to => "",
+                    Change::Tighter => ", for fewer calls",
+                    _ => ", for different arguments",
+                };
+                Some(format!("{name}: {from} -> {to}{note}"))
             });
             section("EFFECTIVE CHANGES", changed.collect());
         }
-        let changes = |added: bool| {
-            let rules = self.diff.rules.iter().filter(move |c| c.added == added);
-            rules.map(|change| describe(&change.rule)).collect()
-        };
-        section("RULES ADDED", changes(true));
-        section("RULES REMOVED", changes(false));
+        section(
+            "RULES ADDED",
+            self.with_change(RuleChange::Added).map(describe).collect(),
+        );
+        section(
+            "RULES REMOVED",
+            self.with_change(RuleChange::Removed)
+                .map(describe)
+                .collect(),
+        );
+        let kept = self.with_change(RuleChange::Kept);
         section(
             "PATTERNS KEPT",
-            self.diff.retained_patterns.iter().map(describe).collect(),
+            kept.filter(|rule| rule.pattern).map(describe).collect(),
         );
         section("WARNINGS", self.warnings.clone());
         if self.revokes_leases() {
@@ -482,7 +504,7 @@ impl Plan {
             .filter(|note| !note.is_empty())
             .map(str::to_owned)
             .collect();
-        if !access.conditional.is_empty() {
+        if access.conditional_count > 0 {
             notes.insert(0, outcomes(access));
         }
         let name = printable_name(name);
@@ -631,7 +653,7 @@ mod tests {
             "EFFECTIVE CHANGES",
             "get_a: ask -> allow",
             "RULES REMOVED (2)",
-            "pay=deny (with constraints)",
+            "pay=deny (with constraints) (priority 7)",
             "revokes every active Lease",
             "bad\\u{1b}[2K ",
             &plan.digest,
@@ -683,6 +705,48 @@ mod tests {
         assert!(run(false, None, &[rule("x", "allow"), rule("x", "deny")]).is_err());
         // Rewriting a constrained rule would silently drop its constraints.
         assert!(run(true, Some(&existing()), &[rule("pay", "allow")]).is_err());
+    }
+
+    #[test]
+    fn a_new_priority_alone_is_a_change_the_server_saves() {
+        // `saved` rules have priority 7; a `--rule` gets the default.
+        let same = grant(json!([saved("r1", "send", "allow", "{}")]));
+        let service = service("mcp_remote");
+        let manual = |existing: &Value| {
+            plan(&PlanInput {
+                agent_id: "agent",
+                service: &service,
+                preset: None,
+                new_only: false,
+                catalog: Some(&service),
+                existing: Some(existing),
+                overrides: &[rule("send", "allow")],
+                unknown: Some("ask"),
+            })
+            .unwrap()
+        };
+        let reprioritized = manual(&same);
+        assert!(!reprioritized.diff.loosens);
+        assert_eq!(reprioritized.to_json()["revokes_active_leases"], true);
+        assert_eq!(
+            reprioritized.needs_acceptance(),
+            ["removes or changes existing rules"]
+        );
+        let rendered = reprioritized.render("t");
+        assert!(
+            rendered.contains("RULES REMOVED (1)\n  send=allow (priority 7)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("revokes every active Lease"),
+            "{rendered}"
+        );
+
+        let mut unchanged = same;
+        unchanged["rules"][0]["priority"] = json!(100);
+        let plan = manual(&unchanged);
+        assert_eq!(plan.to_json()["revokes_active_leases"], false);
+        assert!(!plan.render("t").contains("Lease"));
     }
 
     #[test]

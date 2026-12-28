@@ -17,15 +17,26 @@ function NameList({ label, items }: { label: string; items: string[] }) {
   );
 }
 
-const describe = (r: RuleRef) => `${printable(r.capability)} = ${r.effect}${r.conditional ? " (for some arguments)" : ""}`;
+const describe = (r: RuleRef) =>
+  `${printable(r.capability)} = ${r.effect}${r.conditional ? " (for some arguments)" : ""}`;
+
+type Compared = PolicyPreviewResponse["tools"][number];
+
+function describeChange({ name, before, after }: Compared): string {
+  const from = before?.effect ?? "no Grant";
+  // Only the conditions moved, so there is no outcome to contrast.
+  return `${printable(name)}: ${from === after.effect ? "different arguments" : `${from} → ${after.effect}`}`;
+}
 
 /** What a draft would permit that the saved policy does not, as evaluated by the server. */
 export function PolicyChanges({ preview }: { preview: PolicyPreviewResponse }) {
   const names = preview.newly_allowed.map(printable);
-  const added = preview.rules.filter((r) => r.loosens && r.added);
-  const removed = preview.rules.filter((r) => r.loosens && !r.added);
-  const allowed = new Set(preview.newly_allowed);
-  const allLooser = preview.tools.filter((t) => t.change === "looser");
+  const possible = preview.possibly_newly_allowed.map(printable);
+  const added = preview.rules.filter((r) => r.loosens && r.change === "added");
+  const removed = preview.rules.filter((r) => r.loosens && r.change === "removed");
+  const kept = preview.rules.filter((r) => r.pattern && r.change === "kept");
+  const allowed = new Set([...preview.newly_allowed, ...preview.possibly_newly_allowed]);
+  const allLooser = preview.tools.filter((t) => t.change === "looser" || t.change === "changed");
   const looser = allLooser.filter((t) => !allowed.has(t.name));
   // The rules naming exactly those tools would only repeat them.
   const listed = new Set(allLooser.map((t) => t.capability));
@@ -41,12 +52,22 @@ export function PolicyChanges({ preview }: { preview: PolicyPreviewResponse }) {
           <NameList label="Newly allowed" items={names} />
         </>
       )}
+      {possible.length > 0 && (
+        <>
+          <p>
+            Several rules with constraints interact here, so MAST cannot rule out that the Agent could call{" "}
+            {possible.length === 1 ? "this tool" : `these ${possible.length} tools`} without approval in more cases than
+            now:
+          </p>
+          <NameList label="Possibly newly allowed" items={possible} />
+        </>
+      )}
       {looser.length > 0 && (
         <>
           <p>{looser.length === 1 ? "This tool gets" : `These ${looser.length} tools get`} more access than now:</p>
           <NameList
             label="Looser tools"
-            items={looser.map((t) => `${printable(t.name)}: ${t.before?.effect ?? "no Grant"} → ${t.after.effect}`)}
+            items={looser.map(describeChange)}
           />
         </>
       )}
@@ -65,10 +86,10 @@ export function PolicyChanges({ preview }: { preview: PolicyPreviewResponse }) {
       {preview.fallback_after === "ask" && preview.fallback_before !== "ask" && (
         <p>Tools without a rule could be requested instead of being denied.</p>
       )}
-      {preview.retained_patterns.length > 0 && (
+      {kept.length > 0 && (
         <Alert tone="warning" title="Patterns that stay in force">
           Allow beats Ask, however specific a rule is.
-          {preview.retained_patterns.map(describe).map((pattern) => (
+          {kept.map(describe).map((pattern) => (
             <code key={pattern} className="block break-words font-mono">
               {pattern}
             </code>

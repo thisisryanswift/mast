@@ -2,12 +2,14 @@
 pub mod access;
 pub mod evaluator;
 pub mod mcp_filter;
+mod predicate;
 pub mod presets;
 pub mod scrubber;
 
 pub use access::{
-    Change, PolicyDiff, PolicyIndex, PolicyView, RuleChange, RuleRef, ToolAccess, ToolChange,
-    compare_policies, uncovered_tools,
+    Change, Limits, PolicyAccess, PolicyDiff, PolicyView, RuleChange, RuleEntry, RuleIndex,
+    RuleRef, TooExpensive, ToolAccess, ToolChange, compare_policies, json_text_len,
+    uncovered_tools,
 };
 pub use evaluator::{
     PolicyDecision, PolicyInput, capability_matches, constraints_match, escape_capability,

@@ -164,19 +164,21 @@ type VaultDto = {
 - `GET /oauth/callback?code=...&state=...&iss=...` → Completes PKCE exchange, stores encrypted OAuth tokens, redirects browser to `/vaults/:vaultSlug/services?oauth=connected&service=:serviceSlug` (or `/vaults/:vaultSlug/services?oauth=error&reason=:code` / `/vaults?oauth=error&reason=:code` on failure).
 - `POST /api/v1/services/:id/tools/sync` → `{ "service": ServiceDto, "tools": DiscoveredToolDto[], "changes": ToolCatalogChanges }`
   - `changes` compares the new catalog with the cached one and is recorded in the `service.tools_synced` Audit Event. A Policy Rule for a changed tool still applies.
-  - `409 conflict` if the Service's configuration changed while the tools were being fetched, since they may be another endpoint's. The cached catalog is left alone; sync again.
+  - `409 conflict` if, while the tools were being fetched, the Service's configuration changed (they may be another endpoint's) or another sync finished (they may be older). The cached catalog is left alone; sync again.
   - `502` if a tool name repeats on any page, or the catalog exceeds 2000 tools or 16 MiB. The cached catalog is then kept.
 - `GET /api/v1/services/:id/presets` (optional `?preset=...&grant_id=...`) → `ServicePresetsResponse`
   - What each Grant Preset suggests for this Service. Any Vault member may read it. It uses the cached tool catalog only: it works on a locked Vault, never contacts the upstream and saves nothing. Save the rules with `POST /grants` or `PUT /grants/:id/rules`.
   - `preset` (`read_only`, `read_ask` or `ask_all`) refuses with `422` unless the Service supports it. `http_upstream` supports only `read_only`, because HTTP Services have no approvals yet and refuse every `ask`.
-  - `grant_id` adds the saved policy's `access` to every tool, and `grant_revision`. For either kind of Service, the caller must be able to manage that Grant (`403`), and it must be on this Service (`404`).
+  - `grant_id` adds the saved policy's `access` to every tool, its `rules`, and `grant_revision`. For either kind of Service, the caller must be able to manage that Grant (`403`), and it must be on this Service (`404`).
   - `422` for `ssh_target` and `generic_secret`, and when the cached catalog is unreadable. An empty `tools` means there is nothing to apply; sync tools first.
   - Send the returned `service_revision` as `expected_service_revision` when saving, so rules reviewed for one endpoint and catalog are never saved for another.
   - `sensitive_name` matches whole words, their plurals and numbered variants, across punctuation, case and acronyms: secret, token, credential, password, passphrase, key, OAuth, PAN, CVV, CVC, card, x402 and agentic. Such reads are `deny` in `read_only` and `ask` in `read_ask`, whatever the annotations say; only a User's own rule allows them.
-  - A destructive or write verb leading any `:` `.` `/` segment outweighs `readOnlyHint: true` (`delete_repo:get`), as does one after `and`, `or` or `then`.
+  - A destructive or write verb leading any `:` `.` `/` segment outweighs `readOnlyHint: true` (`delete_repo:get`), as does one after `and`, `or` or `then`. `issue` and `comment` count as nouns only as a whole namespace (`issue:list`) or in a two-word name (`issue_read`), so `issue_invoice:get` is a write.
 - `POST /api/v1/services/:id/policy-preview` → `PolicyPreviewResponse`
   Body: `{ "grant_id"?: string, "unknown_tool_action"?: "deny" | "ask", "rules": PolicyRuleInput[] }`
   - Evaluates a complete draft with the real policy engine and compares it to the saved policy of `grant_id` (or to no Grant). Saves nothing, needs no step-up, works on a locked Vault, and checks `grant_id` like `GET .../presets`. Works for every kind of Service: without a readable tool catalog, rules are still compared.
+  - Limits, shared with `GET .../presets`: a policy and catalog that would take too much matching, or a response over 8 MiB, are refused with `422 validation_error` before the result is built. Many patterns or conditional rules across many tools cause this; exact rules, as presets write them, do not. A few evaluations run at a time; `429 rate_limited` if none of those slots frees up within 5 seconds.
+  - Constraint values never appear in the response, only whether a rule is `conditional`.
   - Clients MUST take which rule wins from here or from `GET .../presets?grant_id=`, never from their own matching, and SHOULD ask for confirmation before saving a draft that `loosens`.
 
 ```ts
@@ -229,15 +231,25 @@ type ToolPresetDto = {
   access?: ToolAccess; // with `grant_id` only
 };
 
-type RuleRef = { capability: string; effect: "allow" | "ask" | "deny"; conditional: boolean };
+type RuleRef = {
+  capability: string;
+  effect: "allow" | "ask" | "deny";
+  priority: number;
+  conditional: boolean; // applies only to some arguments
+  pattern: boolean;     // can match more than one name
+};
 
-/** What a policy does with one tool, as if the Grant were active. */
+/** What a policy does with one tool, as if the Grant were active. Rules are given as
+    positions in the `rules` array of the same response. */
 type ToolAccess = {
   covered: boolean;               // any rule addresses the tool, whatever its constraints
   effect: "allow" | "ask" | "deny"; // when no conditional rule matches
-  decided_by: RuleRef | null;     // the unconditional rule behind `effect`; null: the fallback
-  conditional: RuleRef[];         // rules that change the outcome for the arguments they match
-  possible: ("allow" | "ask" | "deny")[]; // every outcome some call may get, least permissive first
+  decided_by: number | null;      // the unconditional rule behind `effect`; null: the fallback
+  conditional: number[];          // up to 3 rules that change the outcome for the arguments they
+                                  // match, leaving out those a stronger rule always overrides
+  conditional_count: number;      // how many there are in all
+  possible: ("allow" | "ask" | "deny")[]; // outcomes some call may get, least permissive first;
+                                  // an upper bound where several conditions interact
   empty_args_effect: "allow" | "ask" | "deny"; // example: a call without arguments
   refused: boolean;               // never called, because the name is reserved
 };
@@ -253,6 +265,7 @@ type ServicePresetsResponse = {
       has_annotations: boolean; // false for catalogs cached before annotations were stored
       supported_presets: GrantPreset[];
       tools: ToolPresetDto[];
+      rules?: RuleRef[]; // with `grant_id` only
     }
   | {
       service_kind: "http_upstream";
@@ -273,16 +286,19 @@ type PolicyPreviewResponse = {
     capability: string;
     before: ToolAccess | null; // null: no saved Grant, so every call is refused
     after: ToolAccess;
+    /** `looser`: some call gets more than before. `tighter`: none does. `changed`: conditions
+        moved and more access could not be ruled out, so treat it as looser. */
     change: "same" | "looser" | "tighter" | "changed";
   }[];
-  /** Differences, loosening ones first. `loosens` is exact for a rule naming one capability
-      and conservative for patterns, which also reach prompts, resources, HTTP paths and
-      tools the upstream adds later. */
-  rules: (RuleRef & { added: boolean; loosens: boolean })[];
-  retained_patterns: RuleRef[]; // saved patterns the draft keeps
+  /** Every rule of either policy. A changed constraint or priority is one rule removed and one
+      added. `loosens` looks at every capability an exact rule addresses (an escaped Deny
+      addresses two: its name and its own spelling) and is conservative for patterns, which
+      also reach prompts, resources, HTTP paths and tools the upstream adds later. */
+  rules: (RuleRef & { change: "kept" | "added" | "removed"; loosens: boolean })[];
   fallback_before: "deny" | "ask" | null;
   fallback_after: "deny" | "ask";
   newly_allowed: string[]; // tools some call of which would no longer need approval
+  possibly_newly_allowed: string[]; // the same, where interacting conditions leave it open
   loosens: boolean;
 };
 
@@ -340,18 +356,19 @@ type ServiceDto = {
   Body: `{ "agent_id": string, "service_id": string, "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "rules"?: PolicyRuleInput[], "expected_service_revision"?: string }`
   Response `201 Created`: `{ "grant": GrantDto }`
 - `PATCH /api/v1/grants/:id` (step-up required)
-  Body: `{ "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "revoked"?: boolean, "expected_grant_revision"?: string }` → `{ "grant": GrantDto }`
-  - Changes only the fields sent. `"revoked": false` restores the Grant and requires `expected_grant_revision` (`422` without it), so only the revoked state that was reviewed can be restored.
+  Body: `{ "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "revoked"?: boolean, "expected_grant_revision"?: string, "expected_service_revision"?: string }` → `{ "grant": GrantDto }`
+  - Changes only the fields sent. `"revoked": false` restores the Grant and requires both expected revisions (`422` without them): the saved rules come back exactly as reviewed, on the endpoint and tools they were reviewed for. `"revoked": true` needs none and always works.
 - `PUT /api/v1/grants/:id/rules` (step-up required)
   Body: `{ "rules": PolicyRuleInput[], "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "expected_grant_revision"?: string, "expected_service_revision"?: string, "expected_rule_ids"?: string[], "require_active"?: boolean, "restore"?: boolean }` → `{ "grant": GrantDto }`
   - Replaces the complete rule set and any supplied settings in one transaction. Omitted settings keep their value.
-  - A revoked Grant stays revoked unless `"restore": true` is sent with the `expected_grant_revision` of that revoked state. `"require_active": true` refuses a Grant that is revoked or expired at the moment of saving. The two exclude each other.
+  - A revoked Grant stays revoked unless `"restore": true` is sent with both the `expected_grant_revision` of that revoked state and `expected_service_revision` (`422` without them). `"require_active": true` refuses a Grant that is revoked or expired at the moment of saving. The two exclude each other.
 - All three writes check, under the database write lock, the caller's current Vault role and Agent ownership and every expectation sent. They write one Audit Event describing the committed state, and revoke every active Lease on the Grant. A write that changes nothing keeps rule IDs and Leases and is not audited.
 - Expectations (`409 conflict` on mismatch, and nothing is saved). Clients that read, edit and write back SHOULD send both revisions, and reload on `409`:
   - `expected_grant_revision`: `GrantDto.grant_revision`. Covers settings, revocation, expiry and rules, including an empty rule set.
   - `expected_service_revision`: from `ServiceDto`, the presets or the preview.
   - `expected_rule_ids`: the rule IDs the edit started from, in any order. Kept for compatibility; it misses changed settings.
-- Rule limits (`422 validation_error`; for a single rule, naming it and setting `details.rule_index`): at most 2000 rules, and 1 MiB (1048576 bytes) of capabilities and constraints in total, counting every copy made by `constraints_from`; `capability` 1-256 bytes with no surrounding whitespace; `priority` within ±(2^53 - 1); constraints may only use `arg_equals`, `arg_prefix`, `arg_allowed_values` and `forbidden_keys`, and no integer beyond 64 bits. `max_pending_approvals` is 1-100 (default 3) and `deny_cooldown_seconds` 0-86400 (default 300).
+- Rule limits (`422 validation_error`; for a single rule, naming it and setting `details.rule_index`): at most 2000 rules, and 1 MiB (1048576 bytes) of capabilities and constraints in total, counting every copy made by `constraints_from`; `capability` 1-256 bytes with no surrounding whitespace; `priority` within ±(2^53 - 1); constraints may only use `arg_equals`, `arg_prefix`, `arg_allowed_values` and `forbidden_keys`, and only exactly comparable numbers (below). `max_pending_approvals` is 1-100 (default 3) and `deny_cooldown_seconds` 0-86400 (default 300).
+- **Numbers in constraints.** Numbers written without a fraction or exponent are 64-bit integers and compare exactly. All others are double-precision and must be below 2^53 in magnitude, where neighbouring integers would start to share one value. `9007199254740993.0`, `9007199254740993e0` and integers beyond 64 bits are refused with `422`, naming the field (`arg_equals.id`), instead of being rounded to a different identifier. Other fractions round to the nearest double, in the rule and in the call alike. An integer and a decimal are different values: a rule for `1` does not match a call sending `1.0`, so guard identifiers with an Allow for the expected values rather than a Deny for one.
 - `DELETE /api/v1/grants/:id` (step-up required) → `204 No Content`
 
 ```ts
