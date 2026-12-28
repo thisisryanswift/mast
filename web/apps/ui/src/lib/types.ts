@@ -94,6 +94,7 @@ export type MeResponse = {
 };
 export type ChangePasswordRequest = { current_password: string; new_password: string };
 export type ChangePasswordResponse = { changed: true };
+export type CliLoginDecision = { login_id: string; user_code: string };
 export type StepUpResponse = { step_up_valid_until: number };
 
 /** JSON form of WebAuthn options as served by the server (binary fields are base64url). */

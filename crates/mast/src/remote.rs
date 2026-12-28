@@ -8,40 +8,153 @@ use std::path::Path;
 use mast_core::{SecretString, now_ms};
 use mast_policy::GrantPreset;
 use reqwest::Method;
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::{COOKIE, HeaderValue, SET_COOKIE};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::grant_plan::{self, PlanInput};
 use crate::read_secret_env;
+use crate::session_store::{LoginMethod, SessionStore, normalize_url};
 
 #[derive(Clone, Debug)]
 pub struct RemoteConfig {
     pub url: String,
-    pub username: String,
+    pub username: Option<String>,
     pub password_env: String,
     pub totp_code_env: String,
+    /// Ignore cached sessions and sign in for this command only.
+    pub fresh_login: bool,
     pub json: bool,
 }
 
-struct Session {
-    client: reqwest::Client,
-    base: String,
-    cookie: String,
-    password: SecretString,
-    stepped_up: bool,
+/// Overrides the session cache: a session token, or a `mast_session=<token>` cookie.
+pub(crate) const SESSION_ENV: &str = "MAST_SESSION_COOKIE";
+const COOKIE_PREFIX: &str = "mast_session=";
+/// A step-up this close to its end may not survive the next request.
+const STEP_UP_MARGIN_MS: i64 = 5_000;
+
+/// A session the server just created.
+pub(crate) struct NewSession {
+    pub token: SecretString,
+    pub expires_at: i64,
 }
 
-fn extract_session_cookie(response: &reqwest::Response) -> Option<String> {
-    response
+/// Where a [`Session`] comes from, and so who ends it and how its step-up is renewed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Signed in for this command only.
+    Ephemeral,
+    /// From the session cache.
+    Cached {
+        method: LoginMethod,
+        expires_at: i64,
+    },
+    /// From `MAST_SESSION_COOKIE`.
+    Environment,
+}
+
+/// The User behind a session, as `GET /auth/me` describes them.
+pub(crate) struct Identity {
+    pub id: String,
+    pub username: String,
+    pub role: String,
+    pub step_up_valid_until: Option<i64>,
+    totp_enabled: bool,
+    require_strong_auth: bool,
+}
+
+pub(crate) struct Session {
+    client: reqwest::Client,
+    base: String,
+    cookie: HeaderValue,
+    origin: Origin,
+    /// `None` for an ephemeral session, which is freshly stepped up.
+    identity: Option<Identity>,
+    password: Option<SecretString>,
+    password_env: String,
+    totp_code_env: String,
+}
+
+pub(crate) struct CallError {
+    /// `None` if the server did not answer.
+    pub status: Option<u16>,
+    code: String,
+    message: String,
+}
+
+/// What became of looking for a session to reuse.
+pub(crate) enum Resumed {
+    Active(Box<Session>),
+    /// There is none, and possibly a reason worth telling.
+    Missing(Option<String>),
+}
+
+pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+    mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn post_anonymous(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: &Value,
+) -> Result<reqwest::Response, String> {
+    client
+        .post(format!("{base}/api/v1{path}"))
+        .header("X-MAST-CSRF", "1")
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("could not reach {base}: {}", e.without_url()))
+}
+
+/// The session a response's `Set-Cookie` header signs the client in with.
+pub(crate) fn new_session(response: &reqwest::Response) -> Option<NewSession> {
+    let header = response
         .headers()
         .get_all(SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("mast_session="))
-        .and_then(|v| v.split(';').next())
-        .map(str::to_owned)
+        .find(|v| v.starts_with(COOKIE_PREFIX))?;
+    let mut parts = header.split(';').map(str::trim);
+    let token = parts.next()?.strip_prefix(COOKIE_PREFIX)?;
+    let max_age: i64 = parts
+        .find_map(|part| part.strip_prefix("Max-Age="))?
+        .parse()
+        .ok()?;
+    is_session_token(token).then(|| NewSession {
+        token: SecretString::new(token),
+        expires_at: now_ms().saturating_add(max_age.saturating_mul(1000)),
+    })
+}
+
+fn is_session_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// The session token in `MAST_SESSION_COOKIE`, if it is set.
+fn environment_token() -> Result<Option<SecretString>, String> {
+    let Ok(raw) = std::env::var(SESSION_ENV).map(Zeroizing::new) else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let token = raw.strip_prefix(COOKIE_PREFIX).unwrap_or(raw);
+    if !is_session_token(token) {
+        return Err(format!("{SESSION_ENV} does not hold a MAST session token"));
+    }
+    Ok(Some(SecretString::new(token)))
 }
 
 #[cfg(unix)]
@@ -79,18 +192,19 @@ impl Drop for EchoGuard {
     }
 }
 
-fn read_mfa_code_tty(prompt: &str) -> Result<SecretString, String> {
+/// Asks on the terminal without echo. `None` if there is no terminal.
+fn prompt_secret(prompt: &str) -> Result<Option<Zeroizing<String>>, String> {
     use std::io::{BufRead, Write};
-    let mut tty = std::fs::OpenOptions::new()
+    let Ok(mut tty) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|_| {
-            "2FA is required; set MAST_TOTP_CODE or run interactively on a terminal".to_owned()
-        })?;
+    else {
+        return Ok(None);
+    };
     write!(tty, "{prompt}")
         .and_then(|_| tty.flush())
-        .map_err(|e| format!("failed to prompt for 2FA code: {e}"))?;
+        .map_err(|e| format!("failed to prompt on the terminal: {e}"))?;
     #[cfg(unix)]
     let _echo_guard = {
         use std::os::unix::io::AsRawFd;
@@ -98,17 +212,37 @@ fn read_mfa_code_tty(prompt: &str) -> Result<SecretString, String> {
     };
     let mut line = Zeroizing::new(String::new());
     let read_res = std::io::BufReader::new(&tty).read_line(&mut line);
+    #[cfg(unix)]
     drop(_echo_guard);
     let _ = writeln!(tty);
-    read_res.map_err(|e| format!("failed to read 2FA code: {e}"))?;
-    let trimmed = line.trim().to_owned();
-    if trimmed.is_empty() {
-        return Err("2FA code cannot be empty".into());
-    }
-    Ok(SecretString::new(trimmed))
+    read_res.map_err(|e| format!("failed to read from the terminal: {e}"))?;
+    Ok(Some(line))
 }
 
-fn read_mfa_code(env_name: &str) -> Result<(SecretString, bool), String> {
+fn read_mfa_code_tty(prompt: &str) -> Result<SecretString, String> {
+    let line = prompt_secret(prompt)?
+        .ok_or("2FA is required; set MAST_TOTP_CODE or run interactively on a terminal")?;
+    match line.trim() {
+        "" => Err("2FA code cannot be empty".into()),
+        code => Ok(SecretString::new(code)),
+    }
+}
+
+/// The account password from `env_name`, or else from the terminal.
+pub(crate) fn read_password(env_name: &str) -> Result<SecretString, String> {
+    let not_set = match read_secret_env(env_name) {
+        Ok(password) => return Ok(password),
+        Err(error) => error,
+    };
+    let line = prompt_secret("MAST account password: ")?
+        .ok_or_else(|| format!("{not_set}, and there is no terminal to ask on"))?;
+    match line.trim_end_matches(['\r', '\n']) {
+        "" => Err("the password cannot be empty".into()),
+        password => Ok(SecretString::new(password)),
+    }
+}
+
+fn read_mfa_code(env_name: &str, prompt: &str) -> Result<(SecretString, bool), String> {
     if let Ok(raw) = std::env::var(env_name) {
         let value = Zeroizing::new(raw);
         let trimmed = value.trim().to_owned();
@@ -116,10 +250,7 @@ fn read_mfa_code(env_name: &str) -> Result<(SecretString, bool), String> {
             return Ok((SecretString::new(trimmed), true));
         }
     }
-    Ok((
-        read_mfa_code_tty("MAST 2FA code (6-digit TOTP or recovery code): ")?,
-        false,
-    ))
+    Ok((read_mfa_code_tty(prompt)?, false))
 }
 
 fn mfa_verify_error(status: u16, code: Option<&str>) -> String {
@@ -137,118 +268,304 @@ fn mfa_verify_error(status: u16, code: Option<&str>) -> String {
     }
 }
 
-impl Session {
-    async fn login(cfg: &RemoteConfig) -> Result<Self, String> {
-        mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
-        let password = read_secret_env(&cfg.password_env)?;
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| e.to_string())?;
-        let base = cfg.url.trim_end_matches('/').to_owned();
-        let response = client
-            .post(format!("{base}/api/v1/auth/login"))
-            .header("X-MAST-CSRF", "1")
-            .json(&json!({
-                "username": cfg.username,
-                "password": password.expose_secret()
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("could not reach {base}: {}", e.without_url()))?;
-        if !response.status().is_success() {
-            return Err(format!("login failed: HTTP {}", response.status().as_u16()));
+/// Signs in with a password and, if the account has one, a TOTP or recovery code.
+pub(crate) async fn password_login(
+    client: &reqwest::Client,
+    base: &str,
+    username: &str,
+    password: &SecretString,
+    totp_code_env: &str,
+) -> Result<NewSession, String> {
+    let credentials = json!({ "username": username, "password": password.expose_secret() });
+    let response = post_anonymous(client, base, "/auth/login", &credentials).await?;
+    if !response.status().is_success() {
+        return Err(format!("login failed: HTTP {}", response.status().as_u16()));
+    }
+    if let Some(session) = new_session(&response) {
+        return Ok(session);
+    }
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let Some(challenge_id) = body
+        .get("mfa_required")
+        .and_then(Value::as_bool)
+        .filter(|v| *v)
+        .and_then(|_| body.get("mfa_challenge_id").and_then(Value::as_str))
+    else {
+        return Err("login response did not set a session cookie".into());
+    };
+    let methods = body.get("methods").and_then(Value::as_array);
+    let supports_code = methods.is_none_or(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|m| matches!(m, "totp" | "recovery_code"))
+    });
+    if !supports_code {
+        return Err(
+            "this account needs a Passkey as its second factor; run `mast login --browser` to \
+             sign in through your browser"
+                .into(),
+        );
+    }
+    let (mut code, mut from_env) = read_mfa_code(
+        totp_code_env,
+        "MAST 2FA code (6-digit TOTP or recovery code): ",
+    )?;
+    loop {
+        let answer = json!({ "challenge_id": challenge_id, "code": code.expose_secret() });
+        let response = post_anonymous(client, base, "/auth/mfa/verify", &answer).await?;
+        if response.status().is_success() {
+            return new_session(&response)
+                .ok_or_else(|| "2FA verify response did not set a session cookie".into());
         }
-        let cookie = extract_session_cookie(&response);
-        let cookie = if let Some(cookie) = cookie {
-            cookie
-        } else {
-            let body: Value = response.json().await.unwrap_or(Value::Null);
-            let Some(challenge_id) = body
-                .get("mfa_required")
-                .and_then(Value::as_bool)
-                .filter(|v| *v)
-                .and_then(|_| body.get("mfa_challenge_id").and_then(Value::as_str))
-            else {
-                return Err("login response did not set a session cookie".into());
-            };
-            let methods = body.get("methods").and_then(Value::as_array);
-            let supports_code = methods.is_none_or(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|m| matches!(m, "totp" | "recovery_code"))
-            });
-            if !supports_code {
-                return Err(
-                    "this account requires a Passkey second factor after password login, which is only supported in a browser (enable TOTP 2FA if you also need CLI login)"
-                        .into(),
-                );
-            }
-            let (mut code, mut from_env) = read_mfa_code(&cfg.totp_code_env)?;
-            loop {
-                let mfa_resp = client
-                    .post(format!("{base}/api/v1/auth/mfa/verify"))
-                    .header("X-MAST-CSRF", "1")
-                    .json(&json!({
-                        "challenge_id": challenge_id,
-                        "code": code.expose_secret(),
-                    }))
-                    .send()
-                    .await
-                    .map_err(|e| format!("could not reach {base}: {}", e.without_url()))?;
-                if mfa_resp.status().is_success() {
-                    break extract_session_cookie(&mfa_resp)
-                        .ok_or("2FA verify response did not set a session cookie")?;
-                }
-                let status = mfa_resp.status().as_u16();
-                let parsed: Value = mfa_resp.json().await.unwrap_or(Value::Null);
-                let err_code = parsed["error"]["code"].as_str();
-                if from_env
-                    && status == 401
-                    && let Ok(fresh) = read_mfa_code_tty(
-                        "2FA code from env was rejected; enter a fresh 6-digit TOTP or recovery code: ",
-                    )
-                {
-                    code = fresh;
-                    from_env = false;
-                    continue;
-                }
-                return Err(mfa_verify_error(status, err_code));
-            }
-        };
+        let status = response.status().as_u16();
+        let parsed: Value = response.json().await.unwrap_or(Value::Null);
+        if from_env
+            && status == 401
+            && let Ok(fresh) = read_mfa_code_tty(
+                "2FA code from env was rejected; enter a fresh 6-digit TOTP or recovery code: ",
+            )
+        {
+            code = fresh;
+            from_env = false;
+            continue;
+        }
+        return Err(mfa_verify_error(status, parsed["error"]["code"].as_str()));
+    }
+}
+
+impl CallError {
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    fn describe(&self, path: &str) -> String {
+        match self.status {
+            Some(status) => format!("{path}: HTTP {status} {}", self.message)
+                .trim()
+                .to_owned(),
+            None => self.message.clone(),
+        }
+    }
+}
+
+impl Session {
+    pub(crate) fn new(
+        client: reqwest::Client,
+        base: String,
+        token: &SecretString,
+        origin: Origin,
+        cfg: &RemoteConfig,
+    ) -> Result<Self, String> {
+        let cookie = Zeroizing::new(format!("{COOKIE_PREFIX}{}", token.expose_secret()));
+        let mut cookie = HeaderValue::from_str(&cookie).map_err(|_| "invalid session token")?;
+        cookie.set_sensitive(true);
         Ok(Self {
             client,
             base,
             cookie,
-            password,
-            // Both password and password+MFA logins return a freshly stepped-up session.
-            stepped_up: true,
+            origin,
+            identity: None,
+            password: None,
+            password_env: cfg.password_env.clone(),
+            totp_code_env: cfg.totp_code_env.clone(),
         })
     }
 
-    async fn ensure_step_up(&mut self) -> Result<(), String> {
-        if self.stepped_up {
-            return Ok(());
+    /// Reuses the cached session if there is one, and otherwise signs in for this command only.
+    async fn open(cfg: &RemoteConfig) -> Result<Self, String> {
+        let client = http_client()?;
+        let missing = if cfg.fresh_login {
+            None
+        } else {
+            match Self::resume(&client, cfg).await? {
+                Resumed::Active(session) => return Ok(*session),
+                Resumed::Missing(reason) => reason,
+            }
+        };
+        let password = read_secret_env(&cfg.password_env);
+        let (Some(username), Ok(password)) = (&cfg.username, &password) else {
+            let reason = missing.unwrap_or_else(|| format!("not logged in to {}", cfg.url));
+            return Err(format!(
+                "{reason}; run `mast login`, or set MAST_USERNAME and {}",
+                cfg.password_env
+            ));
+        };
+        let base = cfg.url.trim_end_matches('/').to_owned();
+        let session =
+            password_login(&client, &base, username, password, &cfg.totp_code_env).await?;
+        let mut session = Self::new(client, base, &session.token, Origin::Ephemeral, cfg)?;
+        session.password = Some(password.clone());
+        Ok(session)
+    }
+
+    /// Finds a session in `MAST_SESSION_COOKIE` or the cache and checks it with the server.
+    /// Never returns one that belongs to a User other than `cfg.username`.
+    pub(crate) async fn resume(
+        client: &reqwest::Client,
+        cfg: &RemoteConfig,
+    ) -> Result<Resumed, String> {
+        if let Some(token) = environment_token()? {
+            let base = normalize_url(&cfg.url)?;
+            let mut session = Self::new(client.clone(), base, &token, Origin::Environment, cfg)?;
+            return match session.identify().await {
+                Ok(()) if session.belongs_to(cfg) => Ok(Resumed::Active(Box::new(session))),
+                Ok(()) => Err(format!(
+                    "{SESSION_ENV} is a session of another User than the requested one"
+                )),
+                Err(e) if e.status == Some(401) => Err(format!(
+                    "the session in {SESSION_ENV} expired or was revoked"
+                )),
+                Err(e) => Err(e.describe("/auth/me")),
+            };
         }
-        let body = json!({ "password": self.password.expose_secret() });
-        self.call_json(Method::POST, "/auth/step-up/password", Some(&body))
-            .await?;
-        self.stepped_up = true;
+        let Some(store) = SessionStore::locate() else {
+            return Ok(Resumed::Missing(None));
+        };
+        let base = normalize_url(&cfg.url)?;
+        let Some(cached) = store.get(&base)? else {
+            return Ok(Resumed::Missing(None));
+        };
+        let origin = Origin::Cached {
+            method: cached.login_method,
+            expires_at: cached.expires_at,
+        };
+        let mut session = Self::new(client.clone(), base.clone(), &cached.token, origin, cfg)?;
+        match session.identify().await {
+            Ok(()) if session.belongs_to(cfg) => Ok(Resumed::Active(Box::new(session))),
+            Ok(()) => Ok(Resumed::Missing(Some(format!(
+                "the cached session for {base} belongs to another User"
+            )))),
+            Err(e) if e.status == Some(401) => {
+                store.remove(&base, &cached.token)?;
+                Ok(Resumed::Missing(Some(format!(
+                    "your session for {base} expired or was revoked"
+                ))))
+            }
+            Err(e) => Err(e.describe("/auth/me")),
+        }
+    }
+
+    /// Asks the server whose session this is.
+    pub(crate) async fn identify(&mut self) -> Result<(), CallError> {
+        let me = self.send(Method::GET, "/auth/me", None).await?;
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        self.identity = Some(Identity {
+            id: text(&me["user"]["id"]),
+            username: text(&me["user"]["username"]),
+            role: text(&me["user"]["role"]),
+            step_up_valid_until: me["step_up_valid_until"].as_i64(),
+            totp_enabled: me["mfa"]["totp_enabled"] == true,
+            require_strong_auth: me["mfa"]["require_strong_auth"] == true,
+        });
         Ok(())
     }
 
-    async fn call_json(
+    fn belongs_to(&self, cfg: &RemoteConfig) -> bool {
+        let Some(wanted) = &cfg.username else {
+            return true;
+        };
+        self.identity
+            .as_ref()
+            .is_some_and(|me| me.username.eq_ignore_ascii_case(wanted.trim()))
+    }
+
+    pub(crate) fn identity(&self) -> Option<&Identity> {
+        self.identity.as_ref()
+    }
+
+    pub(crate) fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// How the User can renew this session, or its step-up.
+    fn login_hint(&self) -> String {
+        let login = match self.origin {
+            Origin::Cached {
+                method: LoginMethod::Password,
+                ..
+            } => "run `mast login`",
+            Origin::Environment => {
+                return format!("unset {SESSION_ENV} and run `mast login --browser`");
+            }
+            _ => "run `mast login --browser`",
+        };
+        format!("{login} (server {})", self.base)
+    }
+
+    /// The account password, for commands that send it. Asks on the terminal if need be.
+    fn account_password(&self) -> Result<SecretString, String> {
+        match &self.password {
+            Some(password) => Ok(password.clone()),
+            None => read_password(&self.password_env),
+        }
+    }
+
+    async fn ensure_step_up(&mut self) -> Result<(), String> {
+        let Some(identity) = &self.identity else {
+            return Ok(());
+        };
+        if identity
+            .step_up_valid_until
+            .is_some_and(|until| until > now_ms() + STEP_UP_MARGIN_MS)
+        {
+            return Ok(());
+        }
+        let expired = |why: &str| {
+            format!(
+                "this command needs a recent step-up{why}; {}",
+                self.login_hint()
+            )
+        };
+        let has_password = read_secret_env(&self.password_env).is_ok();
+        let by_password = matches!(
+            self.origin,
+            Origin::Cached {
+                method: LoginMethod::Password,
+                ..
+            }
+        );
+        let (path, body) = if identity.totp_enabled {
+            let (code, _) = read_mfa_code(
+                &self.totp_code_env,
+                "This command needs a step-up. MAST 2FA code (6 digits): ",
+            )
+            .map_err(|_| expired(""))?;
+            (
+                "/auth/step-up/totp",
+                json!({ "code": code.expose_secret() }),
+            )
+        } else if identity.require_strong_auth || !(has_password || by_password) {
+            return Err(expired(""));
+        } else {
+            let password = self.account_password().map_err(|_| expired(""))?;
+            let body = json!({ "password": password.expose_secret() });
+            ("/auth/step-up/password", body)
+        };
+        let renewed = self
+            .send(Method::POST, path, Some(&body))
+            .await
+            .map_err(|e| expired(&format!(" and it failed ({})", e.message)))?;
+        if let Some(identity) = &mut self.identity {
+            identity.step_up_valid_until = renewed["step_up_valid_until"].as_i64();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn send(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, CallError> {
         let mut request = self
             .client
             .request(method.clone(), format!("{}/api/v1{path}", self.base))
-            .header(COOKIE, &self.cookie);
+            .header(COOKIE, self.cookie.clone());
         if method != Method::GET {
             request = request.header("X-MAST-CSRF", "1");
             if let Some(payload) = body {
@@ -257,27 +574,54 @@ impl Session {
                 request = request.json(&json!({}));
             }
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| e.without_url().to_string())?;
+        let response = request.send().await.map_err(|e| CallError {
+            status: None,
+            code: String::new(),
+            message: format!("could not reach {}: {}", self.base, e.without_url()),
+        })?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !status.is_success() {
-            let msg = parsed["error"]["message"]
-                .as_str()
-                .or_else(|| parsed["error"]["code"].as_str())
-                .unwrap_or("");
-            return Err(format!("{path}: HTTP {} {msg}", status.as_u16())
-                .trim()
-                .to_owned());
+            let error = &parsed["error"];
+            let code = error["code"].as_str().unwrap_or_default();
+            return Err(CallError {
+                status: Some(status.as_u16()),
+                code: code.to_owned(),
+                message: error["message"].as_str().unwrap_or(code).to_owned(),
+            });
         }
         Ok(parsed)
     }
 
-    async fn logout(&self) {
-        let _ = self.call_json(Method::POST, "/auth/logout", None).await;
+    async fn call_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        self.send(method, path, body).await.map_err(|e| {
+            let message = e.describe(path);
+            let renewable = e.status == Some(401) || e.code == "step_up_required";
+            if renewable && self.origin != Origin::Ephemeral {
+                format!("{message}; {}", self.login_hint())
+            } else {
+                message
+            }
+        })
+    }
+
+    /// Ends the session on the server.
+    pub(crate) async fn revoke(&self) -> Result<(), CallError> {
+        self.send(Method::POST, "/auth/logout", None).await?;
+        Ok(())
+    }
+
+    /// Ends a session that was only for this command. Reused ones stay signed in.
+    async fn finish(&self) {
+        if self.origin == Origin::Ephemeral {
+            let _ = self.revoke().await;
+        }
     }
 
     async fn resolve_vault(&self, id_or_slug: &str) -> Result<Value, String> {
@@ -324,7 +668,7 @@ impl Session {
     }
 }
 
-fn emit_json(value: &Value) -> Result<(), String> {
+pub(crate) fn emit_json(value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     println!("{}", escape_json_text(&text));
     Ok(())
@@ -351,7 +695,7 @@ fn escape_json_text(json: &str) -> String {
 // ---------------------------------------------------------------------------
 
 pub async fn vault_list(cfg: &RemoteConfig) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let res = async {
         let body = session.call_json(Method::GET, "/vaults", None).await?;
         if cfg.json {
@@ -375,7 +719,7 @@ pub async fn vault_list(cfg: &RemoteConfig) -> Result<(), String> {
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -389,7 +733,7 @@ pub struct VaultCreateArgs {
 }
 
 pub async fn vault_create(cfg: &RemoteConfig, args: VaultCreateArgs) -> Result<(), String> {
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
         let mut payload = json!({
@@ -421,7 +765,7 @@ pub async fn vault_create(cfg: &RemoteConfig, args: VaultCreateArgs) -> Result<(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -430,7 +774,7 @@ pub async fn vault_unlock(
     vault: &str,
     master_password_env: Option<&str>,
 ) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let res = async {
         let target = session.resolve_vault(vault).await?;
         let id = target["id"].as_str().ok_or("missing vault id")?;
@@ -438,7 +782,7 @@ pub async fn vault_unlock(
             let pw = read_secret_env(env_name)?;
             json!({ "master_password": pw.expose_secret() })
         } else if target["lock_policy"] == "ram_locked" {
-            json!({ "master_password": session.password.expose_secret() })
+            json!({ "master_password": session.account_password()?.expose_secret() })
         } else {
             json!({})
         };
@@ -456,13 +800,13 @@ pub async fn vault_unlock(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
 /// Locks one Vault (by ID or slug) or, with `vault = None`, triggers Panic Lock.
 pub async fn lock(cfg: &RemoteConfig, vault: Option<&str>) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let result = async {
         match vault {
             Some(wanted) => {
@@ -492,7 +836,7 @@ pub async fn lock(cfg: &RemoteConfig, vault: Option<&str>) -> Result<(), String>
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     result
 }
 
@@ -501,7 +845,7 @@ pub async fn lock(cfg: &RemoteConfig, vault: Option<&str>) -> Result<(), String>
 // ---------------------------------------------------------------------------
 
 pub async fn service_list(cfg: &RemoteConfig, vault: &str) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let res = async {
         let v = session.resolve_vault(vault).await?;
         let vid = v["id"].as_str().ok_or("missing vault id")?;
@@ -525,7 +869,7 @@ pub async fn service_list(cfg: &RemoteConfig, vault: &str) -> Result<(), String>
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -680,7 +1024,7 @@ fn build_oauth_client_payload(args: &ServiceAddArgs) -> Result<Option<Value>, St
 }
 
 pub async fn service_add(cfg: &RemoteConfig, args: ServiceAddArgs) -> Result<(), String> {
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
         let v = session.resolve_vault(&args.vault).await?;
@@ -711,12 +1055,12 @@ pub async fn service_add(cfg: &RemoteConfig, args: ServiceAddArgs) -> Result<(),
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
 pub async fn service_delete(cfg: &RemoteConfig, vault: &str, service: &str) -> Result<(), String> {
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
         let v = session.resolve_vault(vault).await?;
@@ -736,7 +1080,7 @@ pub async fn service_delete(cfg: &RemoteConfig, vault: &str, service: &str) -> R
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -748,7 +1092,7 @@ pub async fn service_oauth_start(
     custom_redirect_uri: Option<&str>,
     scopes: &[String],
 ) -> Result<(), String> {
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
         let v = session.resolve_vault(vault).await?;
@@ -784,7 +1128,7 @@ pub async fn service_oauth_start(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -795,7 +1139,7 @@ pub async fn service_oauth_paste(
     state: &str,
     pasted_redirect_url: &str,
 ) -> Result<(), String> {
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
         let v = session.resolve_vault(vault).await?;
@@ -825,7 +1169,7 @@ pub async fn service_oauth_paste(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -834,7 +1178,7 @@ pub async fn service_sync_tools(
     vault: &str,
     service: &str,
 ) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let res = async {
         let v = session.resolve_vault(vault).await?;
         let vid = v["id"].as_str().ok_or("missing vault id")?;
@@ -858,7 +1202,7 @@ pub async fn service_sync_tools(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -867,7 +1211,7 @@ pub async fn service_sync_tools(
 // ---------------------------------------------------------------------------
 
 pub async fn agent_list(cfg: &RemoteConfig) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let res = async {
         let body = session.call_json(Method::GET, "/agents", None).await?;
         if cfg.json {
@@ -891,7 +1235,7 @@ pub async fn agent_list(cfg: &RemoteConfig) -> Result<(), String> {
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -901,7 +1245,7 @@ pub async fn agent_create(
     display_name: &str,
     description: &str,
 ) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let res = async {
         let payload = json!({
             "slug": slug,
@@ -923,7 +1267,7 @@ pub async fn agent_create(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -933,7 +1277,7 @@ pub async fn agent_mint_token(
     label: &str,
     expires_days: Option<i64>,
 ) -> Result<(), String> {
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
         let a = session.resolve_agent(agent).await?;
@@ -964,7 +1308,7 @@ pub async fn agent_mint_token(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -995,7 +1339,7 @@ pub fn parse_rule_spec(raw: &str) -> Result<Value, String> {
 }
 
 pub async fn grant_list(cfg: &RemoteConfig) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let res = async {
         let body = session.call_json(Method::GET, "/grants", None).await?;
         if cfg.json {
@@ -1023,7 +1367,7 @@ pub async fn grant_list(cfg: &RemoteConfig) -> Result<(), String> {
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -1100,7 +1444,7 @@ pub async fn grant_set(cfg: &RemoteConfig, args: &GrantSetArgs) -> Result<(), St
         .iter()
         .map(|spec| parse_rule_spec(spec))
         .collect::<Result<_, _>>()?;
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         let a = session.resolve_agent(&args.agent).await?;
         let aid = a["id"].as_str().ok_or("missing agent id")?;
@@ -1221,7 +1565,7 @@ pub async fn grant_set(cfg: &RemoteConfig, args: &GrantSetArgs) -> Result<(), St
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -1265,7 +1609,7 @@ pub async fn grant_revoke(
     vault: &str,
     service: &str,
 ) -> Result<(), String> {
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
         let a = session.resolve_agent(agent).await?;
@@ -1293,7 +1637,7 @@ pub async fn grant_revoke(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -1302,7 +1646,7 @@ pub async fn grant_revoke(
 // ---------------------------------------------------------------------------
 
 pub async fn bundle_list(cfg: &RemoteConfig) -> Result<(), String> {
-    let session = Session::login(cfg).await?;
+    let session = Session::open(cfg).await?;
     let res = async {
         let body = session.call_json(Method::GET, "/bundles", None).await?;
         if cfg.json {
@@ -1319,7 +1663,7 @@ pub async fn bundle_list(cfg: &RemoteConfig) -> Result<(), String> {
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -1353,7 +1697,7 @@ pub async fn bundle_create(
     if parsed.is_empty() {
         return Err("at least one --entry <vault>/<service>=<prefix> is required".into());
     }
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
         let mut services = Vec::with_capacity(parsed.len());
@@ -1388,7 +1732,7 @@ pub async fn bundle_create(
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }
 
@@ -1567,7 +1911,7 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path, restore_revoked: bool) -> Re
         )
     })?;
 
-    let mut session = Session::login(cfg).await?;
+    let mut session = Session::open(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;
 
@@ -1873,6 +2217,6 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path, restore_revoked: bool) -> Re
         Ok(())
     }
     .await;
-    session.logout().await;
+    session.finish().await;
     res
 }

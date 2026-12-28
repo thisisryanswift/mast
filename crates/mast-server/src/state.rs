@@ -25,6 +25,7 @@ use url::Url;
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration};
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
+use crate::cli_login::{CliLogins, DEFAULT_CLI_LOGIN_TTL};
 use crate::vault_keys;
 
 /// Management-plane step-up window (vault/grant/credential changes).
@@ -46,6 +47,8 @@ pub const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
 /// so only a few run at once and never on the async workers.
 pub const MAX_CONCURRENT_EVALUATIONS: usize = 4;
 
+/// Room for several CLIs behind one address, each polling every two seconds.
+const CLI_POLLS_PER_MINUTE: usize = 240;
 const MAX_CONCURRENT_KDFS: usize = 4;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -111,6 +114,8 @@ pub struct ServerConfig {
     pub step_up_window_ms: i64,
     pub jit_step_up_window_ms: i64,
     pub session_ttl_ms: i64,
+    /// How long a `mast login --browser` may wait for approval and pickup.
+    pub cli_login_ttl: Duration,
     /// Idle-read timeout for proxied upstream HTTP requests and streams.
     pub proxy_timeout: Duration,
     /// Root CA of the optional HTTPS CONNECT MITM listener (`--proxy-bind`).
@@ -127,6 +132,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("step_up_window_ms", &self.step_up_window_ms)
             .field("jit_step_up_window_ms", &self.jit_step_up_window_ms)
             .field("session_ttl_ms", &self.session_ttl_ms)
+            .field("cli_login_ttl", &self.cli_login_ttl)
             .field("proxy_timeout", &self.proxy_timeout)
             .field("mitm_ca", &self.mitm_ca.is_some())
             .field("oidc_providers", &self.oidc_providers)
@@ -142,6 +148,7 @@ impl ServerConfig {
             step_up_window_ms: DEFAULT_STEP_UP_WINDOW_MS,
             jit_step_up_window_ms: DEFAULT_JIT_STEP_UP_WINDOW_MS,
             session_ttl_ms: DEFAULT_SESSION_TTL_HOURS * 3_600_000,
+            cli_login_ttl: DEFAULT_CLI_LOGIN_TTL,
             proxy_timeout: Duration::from_secs(DEFAULT_PROXY_TIMEOUT_SECS),
             mitm_ca: None,
             oidc_providers: Vec::new(),
@@ -438,7 +445,11 @@ pub struct AppInner {
     pub webauthn: Arc<Webauthn>,
     pub challenges: RwLock<HashMap<String, PendingWebAuthnChallenge>>,
     pub mfa_challenges: RwLock<HashMap<String, PendingMfaChallenge>>,
+    /// Pending `mast login --browser` handoffs.
+    pub cli_logins: CliLogins,
     pub auth_limiter: AuthRateLimiter,
+    /// Per-address limit on CLI login polls, which are far more frequent than other attempts.
+    pub cli_poll_limiter: AuthRateLimiter,
     /// Limits concurrent Argon2id derivations.
     pub kdf_semaphore: Arc<tokio::sync::Semaphore>,
     /// Policy evaluations running at once. See [`MAX_CONCURRENT_EVALUATIONS`].
@@ -535,7 +546,9 @@ impl AppState {
             webauthn: Arc::new(webauthn),
             challenges: RwLock::default(),
             mfa_challenges: RwLock::default(),
+            cli_logins: CliLogins::new(config.cli_login_ttl),
             auth_limiter: AuthRateLimiter::new(60_000, 20),
+            cli_poll_limiter: AuthRateLimiter::new(60_000, CLI_POLLS_PER_MINUTE),
             kdf_semaphore,
             evaluation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EVALUATIONS)),
             vault_key_lock,
@@ -586,6 +599,8 @@ impl AppState {
         }
         let now = now_ms();
         self.auth_limiter.sweep(now);
+        self.cli_poll_limiter.sweep(now);
+        self.purge_cli_logins().await;
         if let Err(error) = self.store.delete_expired_sessions(now).await {
             tracing::warn!(%error, "session sweep failed");
         }
@@ -605,6 +620,16 @@ impl AppState {
             .retain(|_, challenge| challenge.expires_at > instant);
         self.oidc_states_write()
             .retain(|_, pending| pending.expires_at > instant);
+    }
+
+    /// Forgets expired CLI logins and revokes sessions that were approved but never collected.
+    pub async fn purge_cli_logins(&self) {
+        for token in self.cli_logins.purge_expired() {
+            let hash = crate::auth::hash_token(token.expose_secret());
+            if let Err(error) = self.store.delete_session_by_hash(&hash).await {
+                tracing::warn!(%error, "uncollected CLI session revocation failed");
+            }
+        }
     }
 
     /// Stores a pending OIDC login under a fresh random `state` and returns `(state, browser_token)`.

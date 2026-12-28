@@ -2,6 +2,7 @@
 //! upstream OAuth callback, MCP gateway routes, and the embedded Web UI.
 
 pub mod auth;
+pub mod cli_login;
 pub mod demo;
 pub mod dto;
 pub mod error;
@@ -17,8 +18,9 @@ use axum::routing::{any, delete, get, patch, post, put};
 pub use state::{AppState, ServerConfig};
 
 use routes::{
-    agents, approvals, audit, auth as auth_routes, bundles, grants, mcp, mfa, notifications,
-    oauth_as, oidc, passkeys, presets, proxy, services, ssh, users, vaults,
+    agents, approvals, audit, auth as auth_routes, bundles, cli_login as cli_login_routes, grants,
+    mcp, mfa, notifications, oauth_as, oidc, passkeys, presets, proxy, services, ssh, users,
+    vaults,
 };
 
 /// Builds the complete Axum router for an [`AppState`].
@@ -42,6 +44,10 @@ pub fn build_router(state: AppState) -> Router {
             post(mfa::regenerate_recovery_codes),
         )
         .route("/auth/mfa/policy", post(mfa::update_mfa_policy))
+        .route("/auth/cli/start", post(cli_login_routes::start))
+        .route("/auth/cli/approve", post(cli_login_routes::approve))
+        .route("/auth/cli/deny", post(cli_login_routes::deny))
+        .route("/auth/cli/poll", post(cli_login_routes::poll))
         .route("/auth/logout", post(auth_routes::logout))
         .route("/auth/me", get(auth_routes::me))
         .route("/auth/change-password", post(auth_routes::change_password))
@@ -247,5 +253,9 @@ async fn add_security_headers(mut response: axum::response::Response) -> axum::r
 
 /// Serves the router until the listener fails. Long-lived MCP streams are never timed out.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
-    axum::serve(listener, build_router(state)).await
+    axum::serve(
+        listener,
+        build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }

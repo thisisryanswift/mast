@@ -39,6 +39,8 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
 
 - `POST /api/v1/auth/logout` → `204 No Content` (clears session cookie & deletes DB session)
 
+- `POST /api/v1/auth/cli/start` | `/approve` | `/deny` | `/poll` — browser-approved CLI login (see §15)
+
 - `GET /api/v1/auth/me` → `200 OK` `{ "user": UserDto, "passkeys": PasskeyDto[], "mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }, "step_up_valid_until": number | null }`
 
 - `POST /api/v1/auth/step-up/password`
@@ -840,6 +842,39 @@ type VaultMemberDto = {
 - **DTO, CLI & offline recovery updates:**
   - `GET /api/v1/auth/me` includes `"mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }`.
   - `GET /api/v1/users` (admin) includes `"mfa_enabled": boolean`, `"totp_enabled": boolean`, and `"require_strong_auth": boolean` on each User.
-  - `mast` CLI automatically handles `mfa_required: true` via `MAST_TOTP_CODE` (single command; configurable via `--totp-code-env`) or a no-echo `/dev/tty` prompt, and skips redundant password step-up after fresh login.
+  - `mast` CLI automatically handles `mfa_required: true` via `MAST_TOTP_CODE` (single command; configurable via `--totp-code-env`) or a no-echo `/dev/tty` prompt, and skips redundant password step-up after fresh login. Accounts whose only second factor is a Passkey use `mast login --browser` (see §15).
   - Offline break-glass recovery: `mast mfa disable --db <path> <username>` disables TOTP, removes recovery codes, clears `require_strong_auth`, and appends a tamper-evident `mfa.disabled_offline` audit event.
   - Audit events: `mfa.enrolled`, `mfa.verified`, `mfa.recovery_code_used`, `mfa.recovery_codes_regenerated`, `mfa.failed`, `mfa.lockout`, `mfa.policy_updated`, `mfa.disabled`, `mfa.disabled_offline`, and `auth.step_up` (`method: "totp"`). Secrets and codes are never logged.
+
+---
+
+## 15. CLI Login (`mast login`, `mast logout`, `mast whoami`)
+
+`mast login --browser` gets a session by having a signed-in User approve it in the Web UI, so it works with Passkeys and OIDC SSO, and from a machine without a browser. The CLI keeps a random 256-bit PKCE `code_verifier` and sends only its SHA-256. Pending logins live in memory (at most 256, for 5 minutes each) and a restart cancels them. All four endpoints need `X-MAST-CSRF: 1`.
+
+- `POST /api/v1/auth/cli/start` (unauthenticated)
+  Body: `{ "code_challenge": string, "label"?: string }` (base64url SHA-256 of the `code_verifier`; `label` names the computer, at most 64 printable characters)
+  Response `200 OK` (`Cache-Control: no-store`): `{ "login_id": string, "user_code": "XXXX-XXXX", "authorize_url": string, "expires_in": 300, "poll_interval": 2 }`
+  - `authorize_url` is `<public_base_url>/cli-login?id=<login_id>&code=<user_code>`, plus `&label=<label>` if one was sent. The label is whatever the client claims; the page says so.
+  - Errors: `422 validation_error` (malformed challenge or label), `429 rate_limited` (20 per minute and client address, or 256 logins pending).
+- `POST /api/v1/auth/cli/approve` (session + step-up required)
+  Body: `{ "login_id": string, "user_code": string }`
+  Response `200 OK`: `{ "status": "approved" }`
+  - Creates a new session for the approving User with the normal session lifetime. The CLI session inherits the approving session's step-up time and method: approving neither extends a step-up nor makes it stronger. For the CLI to get a useful one, the step-up must be from the JIT approval window (60 seconds by default); otherwise `403 step_up_required`.
+  - Emits a `cli_login_approved` Audit Event with the label, session ID and step-up method.
+  - Errors: `404 not_found` (unknown or used login, or the code belongs to another one), `409 conflict` (already approved or denied), `410` with code `not_found` (expired), `429 rate_limited`.
+- `POST /api/v1/auth/cli/deny` (session required)
+  Body: `{ "login_id": string, "user_code": string }`
+  Response `200 OK`: `{ "status": "denied" }`. Emits `cli_login_denied`. Errors as for `approve`, but no step-up is needed.
+- `POST /api/v1/auth/cli/poll` (unauthenticated)
+  Body: `{ "login_id": string, "code_verifier": string }`
+  Response `200 OK` (`Cache-Control: no-store`): `{ "status": "pending" }`, or once approved `{ "status": "approved", "user": { "id": string, "username": string, "role": "admin" | "member" }, "expires_at": number }` with `Set-Cookie: mast_session=...`
+  - The session is handed out once; the login is then forgotten. A session that is not collected before the login expires is revoked.
+  - Errors: `401 unauthorized` (wrong `code_verifier`; the login is unaffected), `403 forbidden` (denied), `404 not_found` (unknown or already collected), `410` with code `not_found` (expired, or the session was revoked before pickup), `429 rate_limited` (240 per minute and client address; poll more slowly).
+- Client addresses are those of the TCP connection, by /64 for IPv6. Forwarding headers are not trusted, so clients behind one reverse proxy share these limits.
+
+**CLI behavior**
+- `mast login` signs in with a password (and 2FA code) if `--username` or `MAST_USERNAME` is set, and otherwise, or with `--browser`, in a browser. `mast whoami` shows the User, role, server and step-up. `mast logout` ends the session on the server and forgets it.
+- Sessions are kept per server URL in `$XDG_STATE_HOME/mast/sessions.json` (default `~/.local/state/mast/sessions.json`; `MAST_SESSION_FILE` overrides the path), with mode `0600` in a `0700` directory. `mast` refuses a session file that is a symbolic link, belongs to someone else, or that others can access.
+- Remote commands use, in this order: the session in `MAST_SESSION_COOKIE`; the cached session for the URL; a login with `MAST_USERNAME` and `MAST_PASSWORD` that lasts for one command. `--fresh-login` goes straight to the last. If a username is given, a session of another User is never used.
+- A reused session is not logged out. If its step-up has expired, `mast` asks for the TOTP code or password (or takes it from the environment), or says which `mast login` to run. If the server no longer accepts it, `mast` forgets it and falls back to the username and password, if given.

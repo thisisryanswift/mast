@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod bundles;
+pub mod cli_login;
 pub mod grants;
 pub mod mcp;
 pub mod mfa;

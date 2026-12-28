@@ -9,6 +9,7 @@ import { leaveSpa, pendingConsent, rememberConsent } from "@/lib/navigation";
 import { SetupPage } from "@/routes/Setup";
 import { LoginPage } from "@/routes/Login";
 import { RegisterPage } from "@/routes/Register";
+import { CliLoginPage } from "@/routes/CliLogin";
 import { AppShell } from "@/routes/AppShell";
 import { VaultsPage } from "@/routes/vaults/VaultsPage";
 import { ServicesPage } from "@/routes/services/ServicesPage";
@@ -25,7 +26,7 @@ function RequireAuth() {
   const { status, loading, error } = useAuth();
   const loc = useLocation();
   const authenticated = !!status?.authenticated;
-  // Single sign-on always lands here; resume the OAuth consent page it started from.
+  // Single sign-on always lands here; resume the page it started from.
   useEffect(() => {
     if (!authenticated) return;
     const consent = pendingConsent();
@@ -63,6 +64,7 @@ export function AppRoutes() {
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route element={<RequireAuth />}>
+        <Route path="/cli-login" element={<CliLoginPage />} />
         <Route element={<AppShell />}>
           <Route index element={<Navigate to="/vaults" replace />} />
           <Route path="/vaults" element={<VaultsPage />} />

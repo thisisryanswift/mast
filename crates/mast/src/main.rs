@@ -1,8 +1,10 @@
 //! `mast` — single binary for the MAST capability broker, vault, and MCP gateway.
 
 mod grant_plan;
+mod login;
 mod offline;
 mod remote;
+mod session_store;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -41,8 +43,10 @@ struct RemoteArgs {
     /// Base URL of the running MAST instance.
     #[arg(long, default_value = "http://127.0.0.1:8443", env = "MAST_URL")]
     url: String,
+    /// Sign in as this User for one command if there is no session from `mast login`, and
+    /// never use another User's session.
     #[arg(long, env = "MAST_USERNAME")]
-    username: String,
+    username: Option<String>,
     /// Name of the environment variable holding the account password.
     #[arg(long, default_value = "MAST_PASSWORD")]
     password_env: String,
@@ -51,6 +55,10 @@ struct RemoteArgs {
     /// When unset on a terminal, `mast` prompts interactively without echo.
     #[arg(long, default_value = "MAST_TOTP_CODE")]
     totp_code_env: String,
+    /// Ignore the session from `mast login` and sign in with a username and password for this
+    /// command only.
+    #[arg(long)]
+    fresh_login: bool,
     /// Emit machine-readable JSON on stdout.
     #[arg(long)]
     json: bool,
@@ -60,9 +68,76 @@ impl From<&RemoteArgs> for remote::RemoteConfig {
     fn from(args: &RemoteArgs) -> Self {
         Self {
             url: args.url.clone(),
-            username: args.username.clone(),
+            username: non_empty(&args.username),
             password_env: args.password_env.clone(),
             totp_code_env: args.totp_code_env.clone(),
+            fresh_login: args.fresh_login,
+            json: args.json,
+        }
+    }
+}
+
+fn non_empty(username: &Option<String>) -> Option<String> {
+    let trimmed = username.as_deref()?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[derive(Args)]
+struct LoginArgs {
+    /// Base URL of the running MAST instance.
+    #[arg(long, default_value = "http://127.0.0.1:8443", env = "MAST_URL")]
+    url: String,
+    /// Approve the login in a browser, with a Passkey, password or single sign-on. This is the
+    /// default without a username.
+    #[arg(long)]
+    browser: bool,
+    /// Sign in with this User's password, and 2FA code if enabled, instead of a browser.
+    #[arg(long, env = "MAST_USERNAME")]
+    username: Option<String>,
+    /// Name of the environment variable holding the account password. When it is unset on a
+    /// terminal, `mast` asks for the password without echo.
+    #[arg(long, value_name = "VAR", default_value = "MAST_PASSWORD")]
+    password_env: String,
+    /// Name of the environment variable holding a 6-digit TOTP or recovery code. When it is
+    /// unset on a terminal, `mast` asks for the code without echo.
+    #[arg(long, value_name = "VAR", default_value = "MAST_TOTP_CODE")]
+    totp_code_env: String,
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SessionArgs {
+    /// Base URL of the running MAST instance.
+    #[arg(long, default_value = "http://127.0.0.1:8443", env = "MAST_URL")]
+    url: String,
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+impl From<&LoginArgs> for remote::RemoteConfig {
+    fn from(args: &LoginArgs) -> Self {
+        Self {
+            url: args.url.clone(),
+            username: non_empty(&args.username),
+            password_env: args.password_env.clone(),
+            totp_code_env: args.totp_code_env.clone(),
+            fresh_login: false,
+            json: args.json,
+        }
+    }
+}
+
+impl From<&SessionArgs> for remote::RemoteConfig {
+    fn from(args: &SessionArgs) -> Self {
+        Self {
+            url: args.url.clone(),
+            username: None,
+            password_env: "MAST_PASSWORD".into(),
+            totp_code_env: "MAST_TOTP_CODE".into(),
+            fresh_login: false,
             json: args.json,
         }
     }
@@ -70,6 +145,16 @@ impl From<&RemoteArgs> for remote::RemoteConfig {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Sign in to a running MAST instance and reuse the session for later commands.
+    ///
+    /// The session is kept in $XDG_STATE_HOME/mast/sessions.json (default ~/.local/state, or
+    /// the file MAST_SESSION_FILE names), readable only by you. MAST_SESSION_COOKIE overrides
+    /// it.
+    Login(LoginArgs),
+    /// End the session from `mast login`, on the server and on this machine.
+    Logout(SessionArgs),
+    /// Show whose session later commands use, and whether its step-up is active.
+    Whoami(SessionArgs),
     /// Run the HTTP API, MCP gateway, and embedded Web UI.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8443", env = "MAST_BIND")]
@@ -821,6 +906,9 @@ async fn main() -> ExitCode {
             })
             .await
         }
+        Command::Login(args) => login::login(&(&args).into(), args.browser).await,
+        Command::Logout(args) => login::logout(&(&args).into()).await,
+        Command::Whoami(args) => login::whoami(&(&args).into()).await,
         Command::Audit {
             command: AuditCommand::Verify { db },
         } => match offline::audit_verify(&db).await {

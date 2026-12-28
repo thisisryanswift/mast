@@ -209,14 +209,18 @@ fn session_cookie_header(
     token: SecretString,
     session: UserSession,
 ) -> ApiResult<(UserSession, HeaderValue)> {
+    Ok((session, session_cookie_value(state, &token)?))
+}
+
+/// The `Set-Cookie` value that signs a client in with `token`.
+pub fn session_cookie_value(state: &AppState, token: &SecretString) -> ApiResult<HeaderValue> {
     let cookie = format!(
         "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
         token.expose_secret(),
         state.session_ttl_ms / 1000,
         if state.cookie_secure { "; Secure" } else { "" }
     );
-    let value = HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())?;
-    Ok((session, value))
+    HeaderValue::from_str(&cookie).map_err(|_| ApiError::internal())
 }
 
 pub fn clear_cookie(state: &AppState) -> HeaderValue {

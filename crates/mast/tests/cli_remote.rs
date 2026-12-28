@@ -53,11 +53,34 @@ async fn start_server_with_store() -> (String, tokio::task::JoinHandle<()>, Arc<
     (base, handle, store)
 }
 
-async fn run_mast(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (String, String) {
+/// `mast` without the environment, cached sessions or terminal of whoever runs the tests.
+fn mast_command(base: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mast"));
     cmd.args(args)
         .env("MAST_URL", base)
-        .env("MAST_USERNAME", ADMIN_USER)
+        .env("MAST_SESSION_FILE", "/nonexistent/mast-test/sessions.json");
+    for name in [
+        "MAST_USERNAME",
+        "MAST_PASSWORD",
+        "MAST_TOTP_CODE",
+        "MAST_SESSION_COOKIE",
+    ] {
+        cmd.env_remove(name);
+    }
+    // SAFETY: `setsid` is async-signal-safe. Without a terminal, prompts fail instead of waiting.
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd
+}
+
+async fn run_mast(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (String, String) {
+    let mut cmd = mast_command(base, args);
+    cmd.env("MAST_USERNAME", ADMIN_USER)
         .env("MAST_PASSWORD", ADMIN_PASS);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -84,9 +107,7 @@ async fn run_mast(base: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (Str
 
 /// Runs `mast` expecting it to fail, and returns stderr.
 async fn run_mast_err(base: &str, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_mast"))
-        .args(args)
-        .env("MAST_URL", base)
+    let out = mast_command(base, args)
         .env("MAST_USERNAME", ADMIN_USER)
         .env("MAST_PASSWORD", ADMIN_PASS)
         .output()
@@ -988,5 +1009,402 @@ async fn a_dry_run_says_correctly_whether_leases_survive() {
         assert_eq!(plan["revokes_active_leases"], revokes, "{plan}");
         grant_set_reviewed(&base, &set).await;
         assert_eq!(active().await == 0, revokes, "priority {priority}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `mast login`, `mast logout`, `mast whoami` and session reuse
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod sessions {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Output, Stdio};
+
+    use mast_core::{UserSession, now_ms};
+    use mast_store::UserRepo;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    use super::*;
+
+    const PASSWORD_LOGIN: [(&str, &str); 2] =
+        [("MAST_USERNAME", ADMIN_USER), ("MAST_PASSWORD", ADMIN_PASS)];
+    const CREATE_VAULT: [&str; 6] = ["vault", "create", "--slug", "extra", "--name", "Extra"];
+
+    /// A User's machine: a session file and commands that use it.
+    struct Machine {
+        base: String,
+        store: Arc<SqliteStore>,
+        dir: PathBuf,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Machine {
+        async fn new() -> Self {
+            let (base, _server, store) = start_server_with_store().await;
+            let dir = std::env::temp_dir().join(format!("mast-cli-{}", mast_core::VaultId::new()));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self {
+                base,
+                store,
+                dir,
+                _server,
+            }
+        }
+
+        fn file(&self) -> PathBuf {
+            self.dir.join("sessions.json")
+        }
+
+        fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
+            let mut cmd = mast_command(&self.base, args);
+            cmd.env("MAST_SESSION_FILE", self.file())
+                .envs(env.iter().copied());
+            cmd
+        }
+
+        async fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+            let token = self.token();
+            let output = self.command(args, env).output().await.unwrap();
+            let text = format!("{output:?}");
+            for secret in [Some(ADMIN_PASS.to_owned()), token, self.token()]
+                .into_iter()
+                .flatten()
+            {
+                assert!(!text.contains(&secret), "secret leaked by mast {args:?}");
+            }
+            output
+        }
+
+        async fn ok(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+            let output = self.run(args, env).await;
+            assert!(output.status.success(), "mast {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        async fn err(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+            let output = self.run(args, env).await;
+            assert!(!output.status.success(), "mast {args:?}: {output:?}");
+            String::from_utf8(output.stderr).unwrap()
+        }
+
+        /// The cached session token for this server.
+        fn token(&self) -> Option<String> {
+            let raw = std::fs::read(self.file()).ok()?;
+            let parsed: Value = serde_json::from_slice(&raw).ok()?;
+            let token = parsed["sessions"][&self.base]["token"].as_str()?;
+            Some(token.to_owned())
+        }
+
+        async fn server_session(&self, token: &str) -> Option<UserSession> {
+            let hash = mast_server::auth::hash_token(token);
+            self.store
+                .get_session_by_hash(&hash, now_ms())
+                .await
+                .unwrap()
+        }
+
+        async fn expire_step_up(&self) {
+            let session = self.server_session(&self.token().unwrap()).await.unwrap();
+            self.store
+                .update_session_step_up(&session.id, now_ms() - 3_600_000, "password")
+                .await
+                .unwrap();
+        }
+
+        async fn post(&self, path: &str, body: Value, cookie: &str) -> reqwest::Response {
+            reqwest::Client::new()
+                .post(format!("{}/api/v1{path}", self.base))
+                .header("X-MAST-CSRF", "1")
+                .header("Cookie", cookie)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        /// Signs in the way a browser does and returns its cookie.
+        async fn browser(&self) -> String {
+            let credentials = json!({ "username": ADMIN_USER, "password": ADMIN_PASS });
+            let response = self.post("/auth/login", credentials, "").await;
+            let cookie = response.headers()["set-cookie"].to_str().unwrap();
+            cookie.split(';').next().unwrap().to_owned()
+        }
+
+        /// Runs `mast login --browser` and has a browser `approve` or `deny` it.
+        async fn browser_login(&self, decision: &str) -> (std::process::ExitStatus, String) {
+            let mut child = self
+                .command(&["login", "--browser"], &[])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+            let mut seen = String::new();
+            let url = loop {
+                let line = lines.next_line().await.unwrap().expect("authorize URL");
+                seen.push_str(&line);
+                if let Ok(url) = reqwest::Url::parse(line.trim()) {
+                    break url;
+                }
+            };
+            assert!(
+                url.as_str()
+                    .starts_with(&format!("{}/cli-login?", self.base))
+            );
+            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            let body = json!({ "login_id": query["id"], "user_code": query["code"] });
+            let path = format!("/auth/cli/{decision}");
+            let decided = self.post(&path, body, &self.browser().await).await;
+            assert!(decided.status().is_success(), "{decided:?}");
+            while let Some(line) = lines.next_line().await.unwrap() {
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            assert!(seen.contains(&query["code"]), "{seen}");
+            let mut stdout = String::new();
+            let mut pipe = child.stdout.take().unwrap();
+            pipe.read_to_string(&mut stdout).await.unwrap();
+            seen.push_str(&stdout);
+            if let Some(token) = self.token() {
+                assert!(!seen.contains(&token));
+            }
+            (child.wait().await.unwrap(), seen)
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    fn base32_decode(input: &str) -> Vec<u8> {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let (mut buffer, mut bits, mut out) = (0u32, 0, Vec::new());
+        for byte in input.bytes() {
+            let value = ALPHABET.iter().position(|b| *b == byte).unwrap() as u32;
+            buffer = (buffer << 5) | value;
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn one_totp_code_signs_in_once_for_many_commands() {
+        let m = Machine::new().await;
+        let browser = m.browser().await;
+        let setup = m.post("/auth/mfa/totp/setup", json!({}), &browser).await;
+        let setup: Value = setup.json().await.unwrap();
+        let secret = base32_decode(setup["secret_base32"].as_str().unwrap());
+        let step = now_ms().div_euclid(30_000);
+        let code = |step| mast_crypto::totp_code_for_step(&secret, step);
+        let confirm = json!({ "code": code(step - 1) });
+        let confirmed = m.post("/auth/mfa/totp/confirm", confirm, &browser).await;
+        assert!(confirmed.status().is_success());
+
+        let used = code(step);
+        let env = [
+            PASSWORD_LOGIN[0],
+            PASSWORD_LOGIN[1],
+            ("MAST_TOTP_CODE", used.as_str()),
+        ];
+        m.ok(&["login"], &env).await;
+        assert_eq!(mode(&m.file()), 0o600);
+        // The code is spent, so these only work by reusing the session.
+        for _ in 0..2 {
+            m.ok(&["vault", "list"], &env).await;
+        }
+        m.ok(&CREATE_VAULT, &env).await;
+        let replayed = m.err(&["vault", "list", "--fresh-login"], &env).await;
+        assert!(replayed.contains("2FA verification failed"), "{replayed}");
+        // Without a new code or a terminal there is no way to step up again.
+        m.expire_step_up().await;
+        let expired = m.err(&CREATE_VAULT, &[]).await;
+        assert!(expired.contains("step-up") && expired.contains("mast login"));
+        m.ok(&["vault", "list"], &[]).await;
+    }
+
+    #[tokio::test]
+    async fn login_whoami_and_logout_share_one_session() {
+        let m = Machine::new().await;
+        let missing = m.err(&["whoami"], &[]).await;
+        assert!(missing.contains("run `mast login`"), "{missing}");
+        let missing = m.err(&["vault", "list"], &[]).await;
+        assert!(missing.contains("not logged in to"), "{missing}");
+
+        let login = m.ok(&["login"], &PASSWORD_LOGIN).await;
+        assert!(login.contains("as admin (admin)"), "{login}");
+        let token = m.token().unwrap();
+        let whoami: Value = serde_json::from_str(&m.ok(&["whoami", "--json"], &[]).await).unwrap();
+        assert_eq!(whoami["user"]["username"], ADMIN_USER);
+        assert_eq!(whoami["user"]["role"], "admin");
+        assert_eq!(whoami["url"], m.base.as_str());
+        assert_eq!(whoami["step_up_active"], true);
+        m.expire_step_up().await;
+        let whoami = m.ok(&["whoami"], &[]).await;
+        assert!(whoami.contains("step-up: not active"), "{whoami}");
+
+        // Signing in again ends the session it replaces.
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        assert!(m.server_session(&token).await.is_none());
+        let token = m.token().unwrap();
+        assert!(m.server_session(&token).await.is_some());
+
+        m.ok(&["logout"], &[]).await;
+        assert!(m.token().is_none());
+        assert!(m.server_session(&token).await.is_none());
+        let again = m.ok(&["logout"], &[]).await;
+        assert!(again.contains("not logged in"), "{again}");
+    }
+
+    #[tokio::test]
+    async fn an_expired_step_up_is_renewed_with_the_password_or_explained() {
+        let m = Machine::new().await;
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        m.expire_step_up().await;
+        let stale = m.err(&CREATE_VAULT, &[]).await;
+        assert!(stale.contains("recent step-up"), "{stale}");
+        assert!(stale.contains("run `mast login`"), "{stale}");
+        m.ok(&CREATE_VAULT, &PASSWORD_LOGIN).await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_is_forgotten_and_credentials_still_work() {
+        let m = Machine::new().await;
+        for env in [&[][..], &PASSWORD_LOGIN[..]] {
+            m.ok(&["login"], &PASSWORD_LOGIN).await;
+            let cookie = format!("mast_session={}", m.token().unwrap());
+            m.post("/auth/logout", json!({}), &cookie).await;
+            if env.is_empty() {
+                let error = m.err(&["vault", "list"], env).await;
+                assert!(error.contains("expired or was revoked"), "{error}");
+                assert!(error.contains("run `mast login`"), "{error}");
+            } else {
+                m.ok(&["vault", "list"], env).await;
+            }
+            assert!(m.token().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn another_users_session_is_never_used() {
+        let m = Machine::new().await;
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        let error = m.err(&["vault", "list", "--username", "bob"], &[]).await;
+        assert!(error.contains("belongs to another User"), "{error}");
+        let token = m.token().unwrap();
+        let env = [("MAST_SESSION_COOKIE", token.as_str())];
+        let error = m.err(&["vault", "list", "--username", "bob"], &env).await;
+        assert!(error.contains("another User"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_session_cookie_variable_overrides_the_cache_and_stays_signed_in() {
+        let m = Machine::new().await;
+        let cookie = m.browser().await;
+        let token = cookie.strip_prefix("mast_session=").unwrap();
+        for value in [&cookie, token] {
+            let env = [("MAST_SESSION_COOKIE", value)];
+            m.ok(&["vault", "list"], &env).await;
+        }
+        assert!(m.server_session(token).await.is_some());
+        assert!(!m.file().exists());
+        for bad in ["A".repeat(43), "two words".into()] {
+            let env = [
+                ("MAST_SESSION_COOKIE", bad.as_str()),
+                PASSWORD_LOGIN[0],
+                PASSWORD_LOGIN[1],
+            ];
+            let error = m.err(&["vault", "list"], &env).await;
+            assert!(error.contains("MAST_SESSION_COOKIE"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_approves_the_login() {
+        let m = Machine::new().await;
+        let (status, output) = m.browser_login("approve").await;
+        assert!(status.success(), "{output}");
+        assert_eq!(mode(&m.file()), 0o600);
+        m.ok(&CREATE_VAULT, &[]).await;
+
+        m.expire_step_up().await;
+        let stale = m
+            .err(&["vault", "create", "--slug", "x", "--name", "X"], &[])
+            .await;
+        assert!(stale.contains("run `mast login --browser`"), "{stale}");
+    }
+
+    #[tokio::test]
+    async fn a_browser_denies_the_login() {
+        let m = Machine::new().await;
+        let (status, output) = m.browser_login("deny").await;
+        assert!(!status.success());
+        assert!(output.contains("denied"), "{output}");
+        assert!(m.token().is_none());
+    }
+
+    #[tokio::test]
+    async fn unsafe_session_files_are_refused_and_left_alone() {
+        let m = Machine::new().await;
+        m.ok(&["login"], &PASSWORD_LOGIN).await;
+        let saved = std::fs::read(m.file()).unwrap();
+        let commands: [&[&str]; 4] = [&["vault", "list"], &["whoami"], &["login"], &["logout"]];
+
+        std::fs::set_permissions(m.file(), std::fs::Permissions::from_mode(0o640)).unwrap();
+        for args in commands {
+            let error = m.err(args, &PASSWORD_LOGIN).await;
+            assert!(error.contains("others can access"), "{args:?}: {error}");
+        }
+
+        let target = m.dir.join("target.json");
+        std::fs::rename(m.file(), &target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, m.file()).unwrap();
+        for args in commands {
+            let error = m.err(args, &PASSWORD_LOGIN).await;
+            assert!(error.contains("symbolic link"), "{args:?}: {error}");
+        }
+        assert!(m.file().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), saved);
+
+        std::fs::remove_file(m.file()).unwrap();
+        std::fs::set_permissions(&m.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = m.err(&["login"], &PASSWORD_LOGIN).await;
+        assert!(error.contains("must have mode 0700"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_default_location_is_private() {
+        let m = Machine::new().await;
+        let state = m.dir.join("state");
+        std::fs::create_dir_all(state.join("mast")).unwrap();
+        std::fs::set_permissions(state.join("mast"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let output = m
+            .command(&["login"], &PASSWORD_LOGIN)
+            .env_remove("MAST_SESSION_FILE")
+            .env("XDG_STATE_HOME", &state)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(mode(&state.join("mast")), 0o700);
+        assert_eq!(mode(&state.join("mast/sessions.json")), 0o600);
     }
 }
