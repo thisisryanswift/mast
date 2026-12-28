@@ -11,7 +11,7 @@ use mast_core::*;
 use mast_egress::{EgressPolicy, embedded_ipv4};
 use mast_mcp::{
     OAuth21ClientSecretPayload, OAuthCallbackMode, ServiceCredentialGuard, StaticSecretPayload,
-    service_egress_policy,
+    service_egress_policy, static_client_scopes,
 };
 use mast_store::{CredentialInvalidation, OAuthFlowRepo, ServicePatch, ServiceRepo, UserRepo};
 use serde::{Deserialize, Serialize};
@@ -772,6 +772,7 @@ async fn prepare_oauth_client(
     if client_id.is_empty() {
         return Err(ApiError::validation("oauth_client.client_id is required"));
     }
+    let scopes = static_client_scopes(&client.scopes)?;
     let basic_auth = parse_oauth_token_auth_method(client.token_auth_method.as_deref())?;
     let explicit_authorize = match client.authorize_url.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => {
@@ -833,7 +834,7 @@ async fn prepare_oauth_client(
         authorization_endpoint,
         token_endpoint,
         issuer,
-        scopes: client.scopes,
+        scopes,
         basic_auth,
     })
 }
@@ -1198,7 +1199,17 @@ pub async fn delete(
 pub struct OAuthStartBody {
     callback_mode: OAuthCallbackMode,
     custom_redirect_uri: Option<String>,
+    #[serde(default, deserialize_with = "present_scopes")]
     scopes: Option<Vec<String>>,
+}
+
+/// Refuses an explicit `null`, which would otherwise look like an omitted field and select
+/// the default scopes.
+fn present_scopes<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::deserialize(deserializer).map(Some)
 }
 
 /// Scopes to offer in the scope picker. Saves nothing. `sensitive_scopes` is guidance for the
@@ -1223,6 +1234,7 @@ pub async fn oauth_metadata(
     let mut body = json!({
         "scopes_supported": options.supported,
         "configured_scopes": options.configured,
+        "configured_scopes_truncated": options.configured_truncated,
         "sensitive_scopes": sensitive,
     });
     if let Some(reason) = options.discovery_error {

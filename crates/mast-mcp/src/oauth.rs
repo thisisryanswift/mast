@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use url::Url;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::scopes::{advertised_scopes, bounded_scopes, requested_scopes};
+use crate::scopes::{advertised_scopes, presentable_scopes, requested_scopes, split_scopes};
 
 const SUITE: CryptoSuiteId = CryptoSuiteId::XChaCha20Poly1305V1;
 const FLOW_TTL_MS: i64 = 10 * 60 * 1000;
@@ -166,8 +166,19 @@ pub struct ScopeOptions {
     pub supported: Vec<String>,
     /// Scopes of the static OAuth client, requested when the User chooses none.
     pub configured: Vec<String>,
+    /// `configured` is not all of them: the rest is invalid or beyond the limits. They are
+    /// requested all the same.
+    pub configured_truncated: bool,
     /// Why `supported` is unknown. Never contains anything the upstream sent.
     pub discovery_error: Option<String>,
+}
+
+/// Where a discovery gets the egress policy for each of its requests.
+enum DiscoveryPolicy<'a> {
+    /// The caller holds the Service's lock, or the Service is not saved yet.
+    Fixed(&'a EgressPolicy),
+    /// The caller does not hold the lock, so an Admin may narrow the policy meanwhile.
+    Saved(&'a Service),
 }
 
 #[derive(Debug)]
@@ -281,6 +292,34 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         upstream_url: &str,
         policy: &EgressPolicy,
     ) -> MastResult<DiscoveredOAuthMetadata> {
+        self.discover(upstream_url, &DiscoveryPolicy::Fixed(policy))
+            .await
+    }
+
+    /// Prepares one discovery request under the policy in force now. For a saved Service this
+    /// waits for an edit in progress and fails if the Service is gone, disabled or moved, so
+    /// that no request is prepared under a policy whose replacement was already confirmed.
+    async fn discovery_get(
+        &self,
+        policy: &DiscoveryPolicy<'_>,
+        url: Url,
+    ) -> MastResult<GuardedRequest> {
+        let client = match policy {
+            DiscoveryPolicy::Fixed(policy) => self.client(policy)?,
+            DiscoveryPolicy::Saved(service) => {
+                let guard = self.lock_service_credentials(&service.id).await;
+                let current = self.reload_locked(&guard, service).await?;
+                self.client(&service_egress_policy(&current)?)?
+            }
+        };
+        Ok(client.get(url)?.timeout(OAUTH_TIMEOUT))
+    }
+
+    async fn discover(
+        &self,
+        upstream_url: &str,
+        policy: &DiscoveryPolicy<'_>,
+    ) -> MastResult<DiscoveredOAuthMetadata> {
         #[derive(Deserialize)]
         struct ResourceMetadata {
             resource: String,
@@ -292,15 +331,14 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let resource = endpoint_url(upstream_url)?;
         require_secure_discovery(&resource, &resource)?;
         let well_known = metadata_url(&resource, "oauth-protected-resource", true);
-        let client = self.client(policy)?;
-        let response = checked_send(client.get(well_known)?.timeout(OAUTH_TIMEOUT)).await;
+        let response = checked_send(self.discovery_get(policy, well_known).await?).await;
         let metadata: ResourceMetadata = match response {
             Ok(response) if response.status().is_success() => read_json(response).await?,
             // Refused by policy, not missing: do not try the same host another way.
             Err(error @ MastError::Forbidden(_)) => return Err(error),
             _ => {
                 let response =
-                    checked_send(client.get(resource.clone())?.timeout(OAUTH_TIMEOUT)).await?;
+                    checked_send(self.discovery_get(policy, resource.clone()).await?).await?;
                 let advertised = (response.status() == StatusCode::UNAUTHORIZED)
                     .then(|| {
                         response
@@ -321,7 +359,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                     return Err(upstream("Protected resource metadata was not advertised"));
                 };
                 require_secure_discovery(&resource, &metadata_url)?;
-                read_json(checked_send(client.get(metadata_url)?.timeout(OAUTH_TIMEOUT)).await?)
+                read_json(checked_send(self.discovery_get(policy, metadata_url).await?).await?)
                     .await?
             }
         };
@@ -332,7 +370,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             .authorization_servers
             .first()
             .ok_or_else(|| upstream("No authorization server advertised"))?;
-        let mut discovered = self.discover_issuer(issuer, &resource, &client).await?;
+        let mut discovered = self.discover_issuer(issuer, &resource, policy).await?;
         if !metadata.scopes_supported.is_empty() {
             discovered.scopes_supported = metadata.scopes_supported;
         }
@@ -344,30 +382,39 @@ impl<S: Store + ?Sized> OAuthManager<S> {
     /// Vault or an unreadable Service configuration is an error, as it is for enrollment.
     pub async fn scope_options(&self, service: &Service) -> MastResult<ScopeOptions> {
         require_oauth(service)?;
-        let configured = match self.read_oauth_client(service).await? {
-            // Older clients may hold several scopes in one entry.
-            Some(client) => bounded_scopes(client.scopes.iter().flat_map(|s| s.split_whitespace())),
-            None => Vec::new(),
+        let (configured, configured_truncated) = match self.read_oauth_client(service).await? {
+            Some(client) => presentable_scopes(&client.scopes),
+            None => (Vec::new(), false),
         };
         let resource = service_endpoint(service)?;
-        let policy = service_egress_policy(service)?;
-        let discovery = self.discover_metadata(resource.as_str(), &policy);
+        // Refuse an unreadable policy instead of reporting it as failed discovery.
+        service_egress_policy(service)?;
+        let discovery = async {
+            let found = self
+                .discover(resource.as_str(), &DiscoveryPolicy::Saved(service))
+                .await;
+            // Nor offer one endpoint's scopes for another.
+            let guard = self.lock_service_credentials(&service.id).await;
+            self.reload_locked(&guard, service).await?;
+            Ok::<_, MastError>(found)
+        };
         let (supported, discovery_error) =
             match tokio::time::timeout(SCOPE_DISCOVERY_TIMEOUT, discovery).await {
-                Ok(Ok(metadata)) => (metadata.scopes_supported, None),
-                Ok(Err(MastError::Upstream(reason) | MastError::Validation(reason))) => {
+                Ok(Ok(Ok(metadata))) => (metadata.scopes_supported, None),
+                Ok(Ok(Err(MastError::Upstream(reason) | MastError::Validation(reason)))) => {
                     (Vec::new(), Some(reason))
                 }
-                Ok(Err(MastError::Forbidden(_))) => {
+                Ok(Ok(Err(MastError::Forbidden(_)))) => {
                     let reason = "OAuth discovery is blocked by the Service's egress policy";
                     (Vec::new(), Some(reason.into()))
                 }
-                Ok(Err(error)) => return Err(error),
+                Ok(Ok(Err(error)) | Err(error)) => return Err(error),
                 Err(_) => (Vec::new(), Some("OAuth discovery timed out".into())),
             };
         Ok(ScopeOptions {
             supported,
             configured,
+            configured_truncated,
             discovery_error,
         })
     }
@@ -376,35 +423,20 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         &self,
         issuer: &str,
         resource: &Url,
-        client: &EgressClient,
+        policy: &DiscoveryPolicy<'_>,
     ) -> MastResult<DiscoveredOAuthMetadata> {
         let issuer_url = endpoint_url(issuer)?;
         require_secure_discovery(resource, &issuer_url)?;
         if issuer_url.query().is_some() {
             return Err(upstream("Invalid authorization server issuer"));
         }
-        let response = checked_send(
-            client
-                .get(metadata_url(
-                    &issuer_url,
-                    "oauth-authorization-server",
-                    true,
-                ))?
-                .timeout(OAUTH_TIMEOUT),
-        )
-        .await?;
+        let url = metadata_url(&issuer_url, "oauth-authorization-server", true);
+        let response = checked_send(self.discovery_get(policy, url).await?).await?;
         let metadata: DiscoveredOAuthMetadata = if response.status().is_success() {
             read_json(response).await?
         } else {
-            read_json(
-                checked_send(
-                    client
-                        .get(metadata_url(&issuer_url, "openid-configuration", false))?
-                        .timeout(OAUTH_TIMEOUT),
-                )
-                .await?,
-            )
-            .await?
+            let url = metadata_url(&issuer_url, "openid-configuration", false);
+            read_json(checked_send(self.discovery_get(policy, url).await?).await?).await?
         };
         if metadata.issuer != issuer {
             return Err(upstream("Authorization server issuer mismatch"));
@@ -594,8 +626,14 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let client = &pending.registration.client;
         require_secure_discovery(&resource, &endpoint_url(&client.authorization_endpoint)?)?;
         require_secure_discovery(&resource, &endpoint_url(&client.token_endpoint)?)?;
+        let configured = split_scopes(&client.scopes);
+        if scopes.is_empty() && configured.is_empty() && !client.scopes.is_empty() {
+            return Err(MastError::Validation(
+                "The OAuth client's configured scopes are blank; edit them first".into(),
+            ));
+        }
         let scopes = if scopes.is_empty() {
-            &client.scopes
+            &configured
         } else {
             scopes
         };

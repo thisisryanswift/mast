@@ -139,6 +139,11 @@ fn unannotated_tools_are_classified_by_name() {
                 "get_cvv2s",
                 "read_token2",
                 "listCreditCards",
+                // Unusual endings that the word matcher has always reduced to the same word.
+                "get_tokens2ss",
+                "get_secretsss",
+                "get_keys2s",
+                "get_cards2",
             ][..],
             SENSITIVE_READ,
         ),

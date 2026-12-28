@@ -337,6 +337,8 @@ export type OAuthMetadataResponse = {
   scopes_supported: string[];
   /** Scopes of the static OAuth client, requested when `scopes` is omitted. */
   configured_scopes: string[];
+  /** `configured_scopes` is incomplete. The scopes left out are requested all the same. */
+  configured_scopes_truncated: boolean;
   /** Subset of `scopes_supported` that sounds high-risk. Guidance only: nothing enforces it. */
   sensitive_scopes: string[];
   /** Why the provider's scopes are unknown. Scopes can still be requested by name. */

@@ -11,4 +11,6 @@ pub use bundle::{BundleGateway, BundleHttpRequest, prefix_tool_name, split_prefi
 pub use gateway::*;
 pub use jit_hook::*;
 pub use oauth::*;
-pub use scopes::{MAX_SCOPE_BYTES, MAX_SCOPE_PARAMETER_BYTES, MAX_SCOPES};
+pub use scopes::{
+    MAX_SCOPE_BYTES, MAX_SCOPE_PARAMETER_BYTES, MAX_SCOPES, split_scopes, static_client_scopes,
+};

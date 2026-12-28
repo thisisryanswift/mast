@@ -165,7 +165,7 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
                 json!({
                     "client_id": c.client_id,
                     "has_client_secret": c.client_secret.as_deref().is_some_and(|s| !s.is_empty()),
-                    "scopes": c.scopes,
+                    "scopes": mast_mcp::split_scopes(&c.scopes),
                     "authorize_url": c.authorization_endpoint,
                     "token_url": c.token_endpoint,
                     "issuer": c.issuer,

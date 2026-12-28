@@ -106,20 +106,23 @@ function ConnectOAuth({ service, onConnected }: { service: ServiceDto; onConnect
         </Alert>
       ) : !flow ? (
         <>
-          <Tabs
-            items={[
-              { key: "server_callback", label: "Direct callback" },
-              { key: "paste_redirect", label: "Paste redirect URL" },
-            ]}
-            value={mode}
-            onChange={setMode}
-          />
-          <p className="text-sm text-muted">
-            {mode === "server_callback"
-              ? "You’ll be redirected to the provider and back to MAST’s /oauth/callback automatically."
-              : "For providers that only allow localhost or fixed redirect URIs: authorize in a new tab, then paste the final redirect URL (even if the page fails to load)."}
-          </p>
-          <ScopePicker selection={scopes} />
+          {/* What is being started is fixed, so nothing on screen may change to something else. */}
+          <fieldset disabled={busy} className="flex min-w-0 flex-col gap-4">
+            <Tabs
+              items={[
+                { key: "server_callback", label: "Direct callback" },
+                { key: "paste_redirect", label: "Paste redirect URL" },
+              ]}
+              value={mode}
+              onChange={setMode}
+            />
+            <p className="text-sm text-muted">
+              {mode === "server_callback"
+                ? "You’ll be redirected to the provider and back to MAST’s /oauth/callback automatically."
+                : "For providers that only allow localhost or fixed redirect URIs: authorize in a new tab, then paste the final redirect URL (even if the page fails to load)."}
+            </p>
+            <ScopePicker selection={scopes} />
+          </fieldset>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div id={summaryId} role="status" className="min-w-0 flex-1 text-[13px] text-muted">
               <p>{scopes.summary}</p>

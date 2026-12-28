@@ -10,6 +10,9 @@ import type { OAuthMetadataResponse, ServiceDto } from "@/lib/types";
 
 /** RFC 6749 scope-token, as the server checks it. */
 const SCOPE = /^[\x21\x23-\x5B\x5D-\x7E]{1,256}$/;
+/** The server's limits for one request. The second is for the space-separated list. */
+const MAX_SCOPES = 256;
+const MAX_BYTES = 8192;
 
 type Mode = "default" | "custom";
 
@@ -22,7 +25,7 @@ const plural = (n: number) => `${n} scope${n === 1 ? "" : "s"}`;
 export function useScopeSelection(service: ServiceDto) {
   const api = useApi();
   const [mode, setMode] = useState<Mode>("default");
-  // `null` until the User changes the checklist: the starting choice then follows the metadata.
+  // `null` until the User chooses anything: the starting choice then follows the metadata.
   const [picked, setPicked] = useState<ReadonlySet<string> | null>(null);
   const [extra, setExtra] = useState("");
   const [metadata, setMetadata] = useState<OAuthMetadataResponse | null>(null);
@@ -46,6 +49,7 @@ export function useScopeSelection(service: ServiceDto) {
     return () => request.abort();
   }, [api, service.id, attempt]);
 
+  const truncated = metadata?.configured_scopes_truncated ?? false;
   const configured = useMemo(
     () => metadata?.configured_scopes ?? service.oauth_client?.scopes ?? [],
     [metadata, service.oauth_client],
@@ -61,16 +65,18 @@ export function useScopeSelection(service: ServiceDto) {
   const checked = useMemo(() => {
     if (picked) return picked;
     const own = new Set(metadata?.configured_scopes);
-    return new Set(
-      [...supported].filter((s) => !sensitive.has(s) && (own.size === 0 || own.has(s))),
-    );
-  }, [picked, metadata, supported, sensitive]);
+    const unconfigured = own.size === 0 && !truncated;
+    return new Set([...supported].filter((s) => !sensitive.has(s) && (unconfigured || own.has(s))));
+  }, [picked, metadata, truncated, supported, sensitive]);
 
   const typed = useMemo(() => new Set(extra.split(/[\s,]+/).filter(Boolean)), [extra]);
   const invalid = [...typed].filter((s) => !SCOPE.test(s));
-  const chosenListed = listed.filter((s) => checked.has(s) || typed.has(s));
+  // A listed scope counts as selected whether it was checked or typed, and every control below
+  // changes both, so none of them can leave it behind.
+  const selected = new Set(listed.filter((s) => checked.has(s) || typed.has(s)));
   const added = [...typed].filter((s) => !listed.includes(s));
-  const chosen = [...chosenListed, ...added];
+  const chosen = [...selected, ...added];
+  const bytes = chosen.join(" ").length;
   const loading = attempt > 0 && !metadata && !loadError;
 
   let problem: string | null = null;
@@ -79,49 +85,66 @@ export function useScopeSelection(service: ServiceDto) {
     if (loading) problem = "Loading the provider’s scopes…";
     else if (invalid.length) problem = `Not a valid scope: ${invalid[0]}`;
     else if (!chosen.length) problem = "Choose at least one scope, or use the provider default.";
+    else if (chosen.length > MAX_SCOPES)
+      problem = `Choose at most ${MAX_SCOPES} scopes. ${chosen.length} are chosen.`;
+    else if (bytes > MAX_BYTES)
+      problem = `The chosen scopes are too long together: ${bytes} of ${MAX_BYTES} characters.`;
   }
 
   let summary: string;
   if (mode === "default") {
-    summary = configured.length
-      ? `Requesting the ${plural(configured.length)} configured on this OAuth client`
-      : "Requesting the provider’s default scopes";
+    summary = truncated
+      ? "Requesting every scope configured on this OAuth client, including some that cannot be shown"
+      : configured.length
+        ? `Requesting the ${plural(configured.length)} configured on this OAuth client`
+        : "Requesting the provider’s default scopes";
   } else {
     const risky = chosen.filter((s) => sensitive.has(s)).length;
     summary = [
       listed.length
-        ? `Requesting ${chosenListed.length} of ${plural(listed.length)}${added.length ? ` + ${added.length} added` : ""}`
+        ? `Requesting ${selected.size} of ${plural(listed.length)}${added.length ? ` + ${added.length} added` : ""}`
         : `Requesting ${plural(chosen.length)}`,
       ...(risky ? [`${risky} sensitive included`] : []),
       ...(sensitive.size > risky ? [`${sensitive.size - risky} sensitive excluded`] : []),
     ].join(" · ");
   }
 
+  /** Unselects listed scopes, however they were selected. */
+  const remove = (gone: ReadonlySet<string>) => {
+    if ([...typed].some((s) => gone.has(s))) setExtra([...typed].filter((s) => !gone.has(s)).join(" "));
+    return new Set([...checked].filter((s) => !gone.has(s)));
+  };
+
   return {
     mode,
-    setMode,
+    /** Custom always starts without sensitive scopes, also the second time. */
+    setMode: (next: Mode) => {
+      if (next === "custom" && mode !== "custom" && picked) setPicked(remove(sensitive));
+      setMode(next);
+    },
     metadata,
     loading,
     loadError,
     load: () => setAttempt((n) => n || 1),
     retry: () => setAttempt((n) => n + 1),
     configured,
+    truncated,
     listed,
     supported,
     sensitive,
-    checked,
-    typed,
+    selected,
     /** Checks or unchecks some of the listed scopes and leaves the others alone. */
     pick: (scopes: string[], on: (scope: string) => boolean) => {
-      const next = new Set(checked);
-      for (const s of scopes) {
-        if (on(s)) next.add(s);
-        else next.delete(s);
-      }
+      const next = remove(new Set(scopes.filter((s) => !on(s))));
+      for (const s of scopes) if (on(s)) next.add(s);
       setPicked(next);
     },
     extra,
-    setExtra,
+    /** Typing is a choice too: scopes that arrive later must not be added to it. */
+    setExtra: (text: string) => {
+      setPicked(checked);
+      setExtra(text);
+    },
     invalid,
     summary,
     problem,
@@ -143,7 +166,7 @@ export function ScopePicker({ selection: s }: { selection: ScopeSelection }) {
   const Chevron = open ? ChevronDown : ChevronRight;
   const hints: Record<Mode, string> = {
     default: s.configured.length
-      ? `Requests the scopes configured on this OAuth client: ${s.configured.join(", ")}`
+      ? `Requests the scopes configured on this OAuth client${s.truncated ? ", including some not shown" : ""}: ${s.configured.join(", ")}`
       : "Names no scopes, so the provider decides what to offer or grant.",
     custom: "Requests only the scopes you choose. Sensitive ones start unchecked.",
   };
@@ -192,6 +215,12 @@ export function ScopePicker({ selection: s }: { selection: ScopeSelection }) {
               </label>
             ))}
           </fieldset>
+          {s.truncated && (
+            <Alert tone="warning" title="Some configured scopes are not shown">
+              They are invalid or beyond the limit of {MAX_SCOPES} scopes. The default still includes them. Choose
+              custom scopes, or correct the list by editing the Service.
+            </Alert>
+          )}
           {s.mode === "custom" && <CustomScopes selection={s} />}
         </div>
       )}
@@ -254,8 +283,7 @@ function CustomScopes({ selection: s }: { selection: ScopeSelection }) {
                 <label className="flex items-center gap-2 px-3 py-2 text-sm">
                   <input
                     type="checkbox"
-                    checked={s.checked.has(scope) || s.typed.has(scope)}
-                    disabled={s.typed.has(scope)}
+                    checked={s.selected.has(scope)}
                     onChange={(e) => s.pick([scope], () => e.target.checked)}
                   />
                   <code className="min-w-0 flex-1 break-all font-mono text-[13px]">{scope}</code>{" "}

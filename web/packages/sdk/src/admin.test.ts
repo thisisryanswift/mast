@@ -141,6 +141,7 @@ describe("MastAdminClient", () => {
     const metadata = {
       scopes_supported: ["mail.read", "cards:read"],
       configured_scopes: [],
+      configured_scopes_truncated: false,
       sensitive_scopes: ["cards:read"],
     };
     const fetch = vi

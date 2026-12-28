@@ -740,6 +740,25 @@ pub async fn service_delete(cfg: &RemoteConfig, vault: &str, service: &str) -> R
     res
 }
 
+/// One scope per entry, as the API requires, from `--scope` flags that may hold a
+/// space-separated group. A blank flag is an error: dropping it could turn an empty choice
+/// into the provider's default.
+fn split_scope_flags(flags: &[String]) -> Result<Vec<String>, String> {
+    let mut scopes = Vec::new();
+    for flag in flags {
+        if flag.chars().any(char::is_control) {
+            return Err("--scope cannot contain control characters".into());
+        }
+        let before = scopes.len();
+        let group = flag.split(' ').filter(|scope| !scope.is_empty());
+        scopes.extend(group.map(str::to_owned));
+        if scopes.len() == before {
+            return Err("--scope cannot be blank; omit it for the default scopes".into());
+        }
+    }
+    Ok(scopes)
+}
+
 pub async fn service_oauth_start(
     cfg: &RemoteConfig,
     vault: &str,
@@ -748,6 +767,7 @@ pub async fn service_oauth_start(
     custom_redirect_uri: Option<&str>,
     scopes: &[String],
 ) -> Result<(), String> {
+    let scopes = split_scope_flags(scopes)?;
     let mut session = Session::login(cfg).await?;
     let res = async {
         session.ensure_step_up().await?;

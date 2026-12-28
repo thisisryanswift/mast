@@ -11,6 +11,7 @@ import { ConnectOAuthDialog } from "./ConnectOAuth";
 const META: OAuthMetadataResponse = {
   scopes_supported: ["mail.read", "mail.search", "cards:read", "agentic"],
   configured_scopes: [],
+  configured_scopes_truncated: false,
   sensitive_scopes: ["cards:read", "agentic"],
 };
 const FLOW = {
@@ -139,6 +140,7 @@ describe("ConnectOAuthDialog scopes", () => {
       oauthMetadata: async () => ({
         scopes_supported: [],
         configured_scopes: [],
+        configured_scopes_truncated: false,
         sensitive_scopes: [],
         discovery_error: "OAuth discovery timed out",
       }),
@@ -172,6 +174,161 @@ describe("ConnectOAuthDialog scopes", () => {
     expect(box("mail.read")).toBeChecked();
     for (const scope of ["mail.search", "cards:read", "legacy"]) expect(box(scope)).not.toBeChecked();
     expect((await start(api))[1].scopes).toEqual(["mail.read"]);
+  });
+});
+
+describe("ConnectOAuthDialog keeps to the choice on screen", () => {
+  it.each([
+    ["its checkbox", () => userEvent.click(box("agentic"))],
+    ["Select non-sensitive", () => userEvent.click(screen.getByRole("button", { name: "Select non-sensitive" }))],
+    ["Clear", () => userEvent.click(screen.getByRole("button", { name: "Clear" }))],
+  ])("removes a typed sensitive scope with %s", async (_, removeIt) => {
+    const { api } = setup();
+    await custom();
+    await screen.findByRole("list", { name: "Scopes" });
+    const extra = screen.getByLabelText("Additional scopes");
+    await userEvent.type(extra, "agentic offline_access");
+    expect(box("agentic")).toBeChecked();
+    expect(box("agentic")).toBeEnabled();
+    await removeIt();
+    expect(box("agentic")).not.toBeChecked();
+    expect(extra).toHaveValue("offline_access");
+    const sent = (await start(api))[1].scopes;
+    expect(sent).toContain("offline_access");
+    expect(sent).not.toContain("agentic");
+  });
+
+  it("leaves nothing to start after clearing typed duplicates", async () => {
+    setup();
+    await custom();
+    await screen.findByRole("list", { name: "Scopes" });
+    await userEvent.type(screen.getByLabelText("Additional scopes"), "agentic");
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(startButton()).toBeDisabled();
+  });
+
+  it("drops sensitive scopes, checked or typed, when Custom is chosen again", async () => {
+    const { api } = setup();
+    await custom();
+    await screen.findByRole("list", { name: "Scopes" });
+    await userEvent.click(box("mail.search"));
+    await userEvent.click(box("cards:read"));
+    await userEvent.type(screen.getByLabelText("Additional scopes"), "agentic extra.read");
+    await userEvent.click(screen.getByRole("radio", { name: "Provider default" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Custom scopes" }));
+    expect(screen.getByText("Requesting 1 of 4 scopes + 1 added · 2 sensitive excluded")).toBeInTheDocument();
+    expect((await start(api))[1].scopes).toEqual(["mail.read", "extra.read"]);
+  });
+
+  it("does not add the provider's scopes to a manual choice after a retry", async () => {
+    const { api } = setup();
+    vi.mocked(api.oauthMetadata).mockResolvedValueOnce({
+      ...META,
+      scopes_supported: [],
+      sensitive_scopes: [],
+      discovery_error: "OAuth discovery timed out",
+    });
+    await custom();
+    await screen.findByRole("alert");
+    await userEvent.type(screen.getByLabelText("Additional scopes"), "manual mail.read");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByRole("list", { name: "Scopes" });
+    expect(screen.getByText("Requesting 1 of 4 scopes + 1 added · 2 sensitive excluded")).toBeInTheDocument();
+    expect((await start(api))[1].scopes).toEqual(["mail.read", "manual"]);
+  });
+
+  it("does not add the provider's scopes to what was typed before they arrived", async () => {
+    let answer!: (m: OAuthMetadataResponse) => void;
+    const { api } = setup({ oauthMetadata: () => new Promise((resolve) => (answer = resolve)) });
+    await custom();
+    await userEvent.type(screen.getByLabelText("Additional scopes"), "manual");
+    await act(async () => answer(META));
+    expect(box("mail.read")).not.toBeChecked();
+    expect((await start(api))[1].scopes).toEqual(["manual"]);
+  });
+
+  it("freezes the choice while starting, and unfreezes it after an error", async () => {
+    let fail!: (e: Error) => void;
+    const { api } = setup({ oauthStart: () => new Promise((_, reject) => (fail = reject)) });
+    await custom();
+    await screen.findByRole("list", { name: "Scopes" });
+    await userEvent.click(box("agentic"));
+    await userEvent.click(startButton());
+
+    const controls = () => [
+      ...screen.getAllByRole("tab"),
+      ...screen.getAllByRole("radio"),
+      ...screen.getAllByRole("checkbox"),
+      screen.getByRole("searchbox"),
+      screen.getByLabelText("Additional scopes"),
+      ...["Select all", "Select non-sensitive", "Clear"].map((name) => screen.getByRole("button", { name })),
+      screen.getByRole("button", { name: /scope selection/i }),
+    ];
+    for (const control of controls()) expect(control).toBeDisabled();
+    await userEvent.click(box("agentic"));
+    await userEvent.click(screen.getByRole("tab", { name: /paste redirect/i }));
+    expect(box("agentic")).toBeChecked();
+    expect(screen.getByText("Requesting 3 of 4 scopes · 1 sensitive included · 1 sensitive excluded")).toBeInTheDocument();
+    expect(vi.mocked(api.oauthStart).mock.calls[0]![1].scopes).toContain("agentic");
+    expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
+
+    await act(async () => fail(new Error("Registration failed")));
+    expect(screen.getByRole("alert")).toHaveTextContent("Registration failed");
+    for (const control of controls()) expect(control).toBeEnabled();
+    await userEvent.click(box("agentic"));
+    expect(box("agentic")).not.toBeChecked();
+  });
+
+  it("warns instead of counting when configured scopes cannot all be shown", async () => {
+    setup({ oauthMetadata: async () => ({ ...META, configured_scopes: ["mail.read"], configured_scopes_truncated: true }) });
+    await toggleSection();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/some configured scopes are not shown/i);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Requesting every scope configured on this OAuth client, including some that cannot be shown",
+    );
+  });
+
+  it("does not take an unreadable configuration for none at all", async () => {
+    setup({ oauthMetadata: async () => ({ ...META, configured_scopes_truncated: true }) });
+    await custom();
+    await screen.findByRole("list", { name: "Scopes" });
+    for (const checkbox of screen.getAllByRole("checkbox")) expect(checkbox).not.toBeChecked();
+    expect(startButton()).toBeDisabled();
+  });
+});
+
+describe("ConnectOAuthDialog limits", () => {
+  const withScopes = async (scopes: string[]) => {
+    setup({ oauthMetadata: async () => ({ ...META, scopes_supported: scopes, sensitive_scopes: [] }) });
+    await custom();
+    await screen.findByRole("list", { name: "Scopes" });
+    return screen.getByLabelText("Additional scopes");
+  };
+
+  it("allows 256 different scopes and no more", async () => {
+    const extra = await withScopes(Array.from({ length: 256 }, (_, i) => `s${i}`));
+    expect(startButton()).toBeEnabled();
+    // Already chosen, so it does not count twice.
+    await userEvent.type(extra, "s0");
+    expect(startButton()).toBeEnabled();
+    await userEvent.type(extra, " x");
+    expect(screen.getByText("Choose at most 256 scopes. 257 are chosen.")).toBeInTheDocument();
+    expect(startButton()).toBeDisabled();
+  });
+
+  it("allows 8192 characters, spaces between scopes included, and no more", async () => {
+    // 31 of 255 characters with a space each leave exactly 256 for the last one.
+    const extra = await withScopes(Array.from({ length: 31 }, (_, i) => String(i).padStart(255, "0")));
+    await userEvent.click(extra);
+    await userEvent.paste("z".repeat(256));
+    expect(startButton()).toBeEnabled();
+    await userEvent.clear(extra);
+    await userEvent.paste(`${"z".repeat(254)} y`);
+    expect(startButton()).toBeEnabled();
+    await userEvent.clear(extra);
+    await userEvent.paste(`${"z".repeat(255)} y`);
+    expect(screen.getByText("The chosen scopes are too long together: 8193 of 8192 characters.")).toBeInTheDocument();
+    expect(startButton()).toBeDisabled();
   });
 });
 

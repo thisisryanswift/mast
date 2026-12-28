@@ -461,7 +461,7 @@ impl Name {
     pub(crate) fn has_word_of(&self, list: &[&str]) -> bool {
         self.words().any(|word| {
             let singular = word.strip_suffix('s').unwrap_or(word);
-            list.contains(&singular) || list.contains(&base_word(word))
+            list.contains(&singular) || list.contains(&base_word(singular))
         })
     }
 

@@ -2399,6 +2399,10 @@ struct ScopeUpstream {
     scopes: Arc<Mutex<(Value, Value)>>,
     /// Replaces the authorization server metadata.
     broken: Arc<Mutex<Option<(u16, String)>>>,
+    /// Names another authorization server than this one.
+    issuer: Arc<Mutex<Option<String>>>,
+    /// Holds back the protected resource metadata until notified.
+    pause: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     hits: Arc<Mutex<Vec<String>>>,
     registrations: Arc<Mutex<Vec<Value>>>,
 }
@@ -2418,8 +2422,13 @@ impl ScopeUpstream {
             let (resource, server) = up.scopes.lock().unwrap().clone();
             let mut reply = match uri.path() {
                 "/.well-known/oauth-protected-resource/mcp" => {
-                    json!({"resource": format!("{base}/mcp"), "authorization_servers": [base],
-                           "scopes_supported": resource})
+                    let pause = up.pause.lock().unwrap().clone();
+                    if let Some(pause) = pause {
+                        pause.notified().await;
+                    }
+                    let issuer = up.issuer.lock().unwrap().clone();
+                    json!({"resource": format!("{base}/mcp"), "scopes_supported": resource,
+                           "authorization_servers": [issuer.as_ref().unwrap_or(base)]})
                 }
                 "/.well-known/oauth-authorization-server" => {
                     if let Some((status, body)) = up.broken.lock().unwrap().clone() {
@@ -2511,6 +2520,7 @@ async fn oauth_metadata_reports_bounded_scopes_and_flags_sensitive_ones() {
         json!({
             "scopes_supported": ["mail.read", "cards:read", "agentic"],
             "configured_scopes": [],
+            "configured_scopes_truncated": false,
             "sensitive_scopes": ["cards:read", "agentic"],
         })
     );
@@ -2675,13 +2685,21 @@ async fn oauth_start_requests_exactly_the_chosen_scopes() {
     }
 
     upstream.registrations.lock().unwrap().clear();
+    use mast_store::OAuthFlowRepo;
+    let flows = h.state.store.clone();
+    assert!(flows.purge_expired_oauth_flows(i64::MAX).await.unwrap() > 0);
     let too_many: Vec<String> = (0..=mast_mcp::MAX_SCOPES).map(|i| i.to_string()).collect();
     let too_long: Vec<String> = (0..60)
         .map(|i| format!("{i}-{}", "x".repeat(200)))
         .collect();
     for bad in [
         // Never mistaken for the provider default, which may be everything.
+        json!(null),
         json!([]),
+        json!("mail.read"),
+        json!({"mail.read": true}),
+        json!([7]),
+        json!([null]),
         json!([""]),
         json!(["mail.read", "two words"]),
         json!(["line\nbreak"]),
@@ -2699,4 +2717,158 @@ async fn oauth_start_requests_exactly_the_chosen_scopes() {
         }
     }
     assert!(upstream.registrations.lock().unwrap().is_empty());
+    assert_eq!(flows.purge_expired_oauth_flows(i64::MAX).await.unwrap(), 0);
+}
+
+/// Discovery takes several requests, and an Admin may edit the Service between them.
+#[tokio::test]
+async fn oauth_metadata_makes_no_request_under_a_withdrawn_policy() {
+    let mut h = Harness::start().await;
+    let vault = h.setup().await;
+    let resource = ScopeUpstream::start().await;
+    let issuer = ScopeUpstream::start().await;
+    resource.advertise(json!(["mail.read"]), Value::Null);
+    *resource.issuer.lock().unwrap() = Some(issuer.base.clone());
+    for (slug, edit, expected) in [
+        ("same", json!({"display_name": "Renamed"}), StatusCode::OK),
+        (
+            "narrowed",
+            json!({"proxy_config": {"allow_loopback": false}}),
+            StatusCode::OK,
+        ),
+        ("disabled", json!({"enabled": false}), StatusCode::FORBIDDEN),
+        (
+            "moved",
+            json!({"upstream_url": "https://moved.example.test/mcp"}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let path = resource.service(&mut h, &vault, slug, Value::Null).await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        *resource.pause.lock().unwrap() = Some(release.clone());
+        resource.hits.lock().unwrap().clear();
+        issuer.hits.lock().unwrap().clear();
+        let request = h
+            .client
+            .get(format!("{}{path}/oauth/metadata", h.base))
+            .header(COOKIE, h.cookie.clone().unwrap());
+        let pending = tokio::spawn(async move { to_reply(request.send().await.unwrap()).await });
+        while resource.hits.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // The edit does not wait for the slow upstream.
+        let edited = h.send(Method::PATCH, &path, Some(edit), true).await;
+        assert_eq!(edited.status, StatusCode::OK, "{slug}: {:?}", edited.body);
+        assert!(issuer.hits.lock().unwrap().is_empty(), "{slug}");
+        release.notify_one();
+        let reply = pending.await.unwrap();
+        assert_eq!(reply.status, expected, "{slug}: {:?}", reply.body);
+        let contacted = !issuer.hits.lock().unwrap().is_empty();
+        assert_eq!(contacted, slug == "same", "{slug}");
+        if slug == "narrowed" {
+            assert_eq!(reply.body["scopes_supported"], json!([]));
+            let reason = reply.body["discovery_error"].as_str().unwrap();
+            assert!(reason.contains("egress policy"), "{reason}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete() {
+    let mut h = Harness::start().await;
+    let vault = h.setup().await;
+    let upstream = ScopeUpstream::start().await;
+    let many: Vec<String> = (0..mast_mcp::MAX_SCOPES)
+        .map(|i| format!("s{i}"))
+        .chain(["admin".to_owned()])
+        .collect();
+
+    // New and edited clients: groups are split, anything that could not be shown is refused.
+    let client = upstream.static_client(json!(["mail.read cards:read", "mail.read"]));
+    let path = upstream.service(&mut h, &vault, "static", client).await;
+    let saved = json!(["mail.read", "cards:read"]);
+    let services = format!("/api/v1/vaults/{vault}/services");
+    for bad in [
+        json!(many),
+        json!(["two\tscopes"]),
+        json!(["quo\"te"]),
+        json!([" "]),
+    ] {
+        let client = upstream.static_client(bad.clone());
+        let edited = h
+            .send(Method::PATCH, &path, Some(client.clone()), true)
+            .await;
+        assert_eq!(edited.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        let mut service = mcp_service("bad", &format!("{}/mcp", upstream.base), Value::Null);
+        service["auth_mode"] = json!("oauth21");
+        service["oauth_client"] = client["oauth_client"].clone();
+        let created = h.post(&services, service).await;
+        assert_eq!(created.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    let list = h.get(&services).await;
+    assert_eq!(list.body["services"].as_array().unwrap().len(), 1);
+    assert_eq!(list.body["services"][0]["oauth_client"]["scopes"], saved);
+
+    // Clients stored before that check keep working, and what cannot be shown is announced.
+    let id = path.rsplit('/').next().unwrap();
+    let service = h.state.store.get_service_by_id(&id.into()).await;
+    let service = service.unwrap().unwrap();
+    let grouped = vec!["read write".to_owned(), "read".to_owned()];
+    for (stored, shown, truncated, sent) in [
+        (
+            grouped,
+            vec!["read", "write"],
+            false,
+            Some("read write".to_owned()),
+        ),
+        (
+            many.clone(),
+            many[..mast_mcp::MAX_SCOPES]
+                .iter()
+                .map(String::as_str)
+                .collect(),
+            true,
+            Some(many.join(" ")),
+        ),
+        (vec![" ".to_owned()], vec![], true, None),
+    ] {
+        let payload = mast_mcp::OAuth21ClientSecretPayload {
+            client_id: "static".into(),
+            client_secret: None,
+            authorization_endpoint: format!("{}/authorize", upstream.base),
+            token_endpoint: format!("{}/token", upstream.base),
+            issuer: None,
+            scopes: stored,
+            basic_auth: false,
+        };
+        let kind = mast_core::CredentialKind::Oauth21Client;
+        let now = mast_core::now_ms();
+        let oauth = &h.state.oauth;
+        oauth
+            .store_credential(&service, kind, &payload, None, now)
+            .await
+            .unwrap();
+        let metadata = h.get(&format!("{path}/oauth/metadata")).await;
+        assert_eq!(metadata.body["configured_scopes"], json!(shown));
+        assert_eq!(metadata.body["configured_scopes_truncated"], truncated);
+        let start = h
+            .post(
+                &format!("{path}/oauth/start"),
+                json!({"callback_mode": "paste_redirect"}),
+            )
+            .await;
+        if let Some(sent) = sent {
+            assert_eq!(start.status, StatusCode::OK, "{:?}", start.body);
+            let url = start.body["authorize_url"].as_str().unwrap();
+            assert_eq!(query_param(url, "scope").unwrap(), sent);
+            // The Service itself lists exactly what is sent.
+            let dto = h.get(&path).await.body["service"]["oauth_client"]["scopes"].clone();
+            let names: Vec<&str> = sent.split(' ').collect();
+            assert_eq!(dto, json!(names));
+        } else {
+            // Not turned into a request for the provider default.
+            assert_eq!(start.status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
 }
