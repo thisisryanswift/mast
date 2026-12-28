@@ -10,7 +10,9 @@ use mast_crypto::{
     EnvelopeAad, SealedRecord, VaultKeyRing, decrypt_blob, decrypt_record, encrypt_blob,
     encrypt_record, generate_session_token,
 };
-use mast_egress::{EgressClient, EgressClientPool, EgressPolicy, EgressTimeouts, GuardedRequest};
+use mast_egress::{
+    EgressClient, EgressClientPool, EgressPolicy, EgressTimeouts, GuardedRequest, embedded_ipv4,
+};
 use mast_store::Store;
 use reqwest::Response;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -26,7 +28,7 @@ const SUITE: CryptoSuiteId = CryptoSuiteId::XChaCha20Poly1305V1;
 const FLOW_TTL_MS: i64 = 10 * 60 * 1000;
 const REFRESH_WINDOW_MS: i64 = 60_000;
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
-/// For a whole discovery that a User waits for, which takes up to five requests.
+/// For a whole discovery that a User waits for, which takes up to six requests.
 const SCOPE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const ROTATION_RETRIES: u32 = 20;
 const ROTATION_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -54,8 +56,8 @@ pub struct OAuth21TokenPayload {
     pub expires_at_ms: Option<i64>,
 }
 
-// Keep dynamically registered client material and rotated tokens in one
-// atomic Credential. Static client configuration stays a separate Credential.
+// Keep the client of an enrollment without a static one (`dcr` or `cimd`) and its
+// rotated tokens in one atomic Credential. Static client configuration stays a separate Credential.
 #[derive(Deserialize, Serialize)]
 struct StoredTokens {
     #[serde(flatten)]
@@ -64,10 +66,72 @@ struct StoredTokens {
     dynamic_client: Option<RegisteredClient>,
 }
 
+/// How the authorization server knows the client MAST presents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationKind {
+    /// Configured on the Service by a User.
+    Static,
+    /// By the URL of [`ClientMetadataDocument`].
+    Cimd,
+    /// Registered for this enrollment (RFC 7591). Records written before the kind was
+    /// stored hold only such clients.
+    #[default]
+    Dcr,
+}
+
 #[derive(Deserialize, Serialize)]
 struct RegisteredClient {
     client: OAuth21ClientSecretPayload,
     basic_auth: bool,
+    #[serde(default)]
+    registration_kind: RegistrationKind,
+}
+
+/// MAST's own public Client ID Metadata Document, served at its `client_id`. It is the same
+/// for every User and Vault, so it must never hold anything private.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClientMetadataDocument {
+    pub client_id: String,
+    pub client_name: &'static str,
+    pub client_uri: String,
+    pub redirect_uris: [String; 1],
+    pub grant_types: [&'static str; 2],
+    pub response_types: [&'static str; 1],
+    pub token_endpoint_auth_method: &'static str,
+}
+
+impl ClientMetadataDocument {
+    /// `None` unless `public_base_url` is an `https://` URL that could be reached from
+    /// elsewhere. Whether an authorization server really can reach it is not known here.
+    pub fn new(public_base_url: &str) -> Option<Self> {
+        let base = endpoint_url(public_base_url).ok()?;
+        let local = match base.host()? {
+            url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
+            url::Host::Ipv6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || embedded_ipv4(ip).iter().any(|ip| ip.is_loopback())
+            }
+            url::Host::Domain(name) => {
+                let name = name.trim_end_matches('.');
+                name == "localhost" || name.ends_with(".localhost")
+            }
+        };
+        if base.scheme() != "https" || base.query().is_some() || local {
+            return None;
+        }
+        let base = base.as_str().trim_end_matches('/');
+        Some(Self {
+            client_id: format!("{base}/oauth/client-metadata.json"),
+            client_name: "MAST",
+            client_uri: base.to_owned(),
+            redirect_uris: [format!("{base}/oauth/callback")],
+            grant_types: ["authorization_code", "refresh_token"],
+            response_types: ["code"],
+            token_endpoint_auth_method: "none",
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -112,6 +176,42 @@ pub fn service_egress_policy(service: &Service) -> MastResult<EgressPolicy> {
     EgressPolicy::parse(&config.allow_cidrs, config.allow_loopback)
 }
 
+/// Whether an authorization server takes a metadata document URL from a client without a
+/// secret, which is all MAST's document offers. A missing list of methods means
+/// `client_secret_basic` (RFC 8414 section 2).
+///
+/// Every server sees the same `client_id` and redirect URI, so only `iss` tells their
+/// responses apart (RFC 9700 section 4.4). Without it, each server gets its own client.
+fn accepts_metadata_document(metadata: &DiscoveredOAuthMetadata) -> bool {
+    metadata.client_id_metadata_document_supported
+        && metadata.authorization_response_iss_parameter_supported
+        && metadata
+            .token_endpoint_auth_methods_supported
+            .iter()
+            .flatten()
+            .any(|method| method == "none")
+}
+
+fn document_client(
+    document: ClientMetadataDocument,
+    metadata: &DiscoveredOAuthMetadata,
+    scopes: &[String],
+) -> RegisteredClient {
+    RegisteredClient {
+        client: OAuth21ClientSecretPayload {
+            client_id: document.client_id,
+            client_secret: None,
+            authorization_endpoint: metadata.authorization_endpoint.clone(),
+            token_endpoint: metadata.token_endpoint.clone(),
+            issuer: Some(metadata.issuer.clone()),
+            scopes: scopes.to_vec(),
+            basic_auth: false,
+        },
+        basic_auth: false,
+        registration_kind: RegistrationKind::Cimd,
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -129,12 +229,25 @@ pub enum OAuthCallbackMode {
     PasteRedirect,
 }
 
+/// What the User chose for one enrollment.
+#[derive(Clone, Copy, Debug)]
+pub struct OAuthFlowOptions<'a> {
+    pub callback_mode: OAuthCallbackMode,
+    pub public_base_url: &'a str,
+    pub custom_redirect_uri: Option<&'a str>,
+    pub scopes: &'a [String],
+    /// Register dynamically even if the authorization server supports metadata documents,
+    /// because it cannot reach this MAST to fetch one.
+    pub prefer_dcr: bool,
+}
+
 #[derive(Serialize)]
 pub struct StartedOAuthFlow {
     pub state: String,
     pub authorize_url: String,
     pub redirect_uri: String,
     pub callback_mode: OAuthCallbackMode,
+    pub registration_method: RegistrationKind,
     pub expires_at: i64,
 }
 
@@ -157,6 +270,8 @@ pub struct DiscoveredOAuthMetadata {
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
     #[serde(default)]
     pub authorization_response_iss_parameter_supported: bool,
+    #[serde(default)]
+    pub client_id_metadata_document_supported: bool,
 }
 
 /// What a User can choose from before enrollment. Guidance only: an authorization server may
@@ -333,7 +448,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let well_known = metadata_url(&resource, "oauth-protected-resource", true);
         let response = checked_send(self.discovery_get(policy, well_known).await?).await;
         let metadata: ResourceMetadata = match response {
-            Ok(response) if response.status().is_success() => read_json(response).await?,
+            Ok(response) if response.status() == StatusCode::OK => read_metadata(response).await?,
             // Refused by policy, not missing: do not try the same host another way.
             Err(error @ MastError::Forbidden(_)) => return Err(error),
             _ => {
@@ -359,8 +474,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                     return Err(upstream("Protected resource metadata was not advertised"));
                 };
                 require_secure_discovery(&resource, &metadata_url)?;
-                read_json(checked_send(self.discovery_get(policy, metadata_url).await?).await?)
-                    .await?
+                let request = self.discovery_get(policy, metadata_url).await?;
+                read_metadata(checked_send(request).await?).await?
             }
         };
         if endpoint_url(&metadata.resource)? != resource {
@@ -430,14 +545,24 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         if issuer_url.query().is_some() {
             return Err(upstream("Invalid authorization server issuer"));
         }
-        let url = metadata_url(&issuer_url, "oauth-authorization-server", true);
-        let response = checked_send(self.discovery_get(policy, url).await?).await?;
-        let metadata: DiscoveredOAuthMetadata = if response.status().is_success() {
-            read_json(response).await?
-        } else {
-            let url = metadata_url(&issuer_url, "openid-configuration", false);
-            read_json(checked_send(self.discovery_get(policy, url).await?).await?).await?
-        };
+        let mut candidates = vec![
+            metadata_url(&issuer_url, "oauth-authorization-server", true),
+            metadata_url(&issuer_url, "openid-configuration", true),
+            metadata_url(&issuer_url, "openid-configuration", false),
+        ];
+        // Both OpenID locations are the same for an issuer without a path.
+        candidates.dedup();
+        let mut found = Err(upstream("Authorization server metadata was not found"));
+        for candidate in candidates {
+            // A failed request ends discovery, above all one refused by the egress policy.
+            // Only an answer that is not metadata moves on to the next location.
+            let response = checked_send(self.discovery_get(policy, candidate).await?).await?;
+            found = read_metadata::<DiscoveredOAuthMetadata>(response).await;
+            if found.is_ok() {
+                break;
+            }
+        }
+        let metadata = found?;
         if metadata.issuer != issuer {
             return Err(upstream("Authorization server issuer mismatch"));
         }
@@ -447,10 +572,12 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         {
             require_secure_discovery(&issuer_url, &endpoint_url(endpoint)?)?;
         }
-        if metadata
+        // Leaving the list out means that PKCE is not supported (MCP 2025-11-25).
+        if !metadata
             .code_challenge_methods_supported
-            .as_ref()
-            .is_some_and(|methods| !methods.iter().any(|method| method == "S256"))
+            .iter()
+            .flatten()
+            .any(|method| method == "S256")
         {
             return Err(upstream("Authorization server does not support PKCE S256"));
         }
@@ -537,6 +664,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 scopes: scopes.to_vec(),
                 basic_auth: method == "client_secret_basic",
             },
+            registration_kind: RegistrationKind::Dcr,
         })
     }
 
@@ -546,11 +674,15 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         &self,
         service: &Service,
         user_id: &UserId,
-        callback_mode: OAuthCallbackMode,
-        public_base_url: &str,
-        custom_redirect_uri: Option<&str>,
-        scopes: &[String],
+        options: OAuthFlowOptions<'_>,
     ) -> MastResult<StartedOAuthFlow> {
+        let OAuthFlowOptions {
+            callback_mode,
+            public_base_url,
+            custom_redirect_uri,
+            scopes,
+            prefer_dcr,
+        } = options;
         require_oauth(service)?;
         let scopes = &requested_scopes(scopes)?;
         let vault = self.vault(service).await?;
@@ -598,14 +730,31 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                     ));
                 }
                 let basic_auth = client.basic_auth;
-                (RegisteredClient { client, basic_auth }, false, false)
+                let registration = RegisteredClient {
+                    client,
+                    basic_auth,
+                    registration_kind: RegistrationKind::Static,
+                };
+                (registration, false, false)
             }
             None => {
                 let policy = service_egress_policy(service)?;
                 let metadata = self.discover_metadata(resource.as_str(), &policy).await?;
-                let registration = self
-                    .register_client(&metadata, &redirect_uri, scopes, &policy)
-                    .await?;
+                // The document lists one redirect URI, so no other can be used with it.
+                let document = ClientMetadataDocument::new(public_base_url).filter(|document| {
+                    !prefer_dcr
+                        && matches!(callback_mode, OAuthCallbackMode::ServerCallback)
+                        && document.redirect_uris[0] == redirect_uri
+                });
+                let registration = match document {
+                    Some(document) if accepts_metadata_document(&metadata) => {
+                        document_client(document, &metadata, scopes)
+                    }
+                    _ => {
+                        self.register_client(&metadata, &redirect_uri, scopes, &policy)
+                            .await?
+                    }
+                };
                 (
                     registration,
                     true,
@@ -613,6 +762,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 )
             }
         };
+        let registration_method = registration.registration_kind;
         let include_resource = service.service_kind == ServiceKind::McpRemote;
         let pending = PendingClient {
             registration,
@@ -714,6 +864,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             authorize_url: authorize.into(),
             redirect_uri,
             callback_mode,
+            registration_method,
             expires_at: flow.expires_at,
         })
     }
@@ -782,9 +933,12 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         {
             return Err(MastError::Crypto("Pending OAuth client mismatch".into()));
         }
-        if pending.issuer_required && iss.is_none() {
+        let shared_client = pending.registration.registration_kind == RegistrationKind::Cimd;
+        if (pending.issuer_required || shared_client)
+            && (iss.is_none() || iss != flow.issuer.as_deref())
+        {
             return Err(MastError::Unauthorized(
-                "Required OAuth issuer is missing".into(),
+                "Required OAuth issuer is missing or wrong".into(),
             ));
         }
         let resource = service_endpoint(&service)?;
@@ -1110,6 +1264,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             static_client = RegisteredClient {
                 client: configured,
                 basic_auth,
+                registration_kind: RegistrationKind::Static,
             };
             &static_client
         };
@@ -1671,6 +1826,20 @@ async fn read_json<T: DeserializeOwned>(response: Response) -> MastResult<T> {
         .map_err(|_| upstream("OAuth endpoint returned invalid JSON"))
 }
 
+/// Reads a discovery document: a JSON object with status 200 exactly (RFC 8414 section 3.2,
+/// RFC 9728 section 3.2).
+async fn read_metadata<T: DeserializeOwned>(response: Response) -> MastResult<T> {
+    if response.status() != StatusCode::OK {
+        return Err(upstream("OAuth metadata was not found"));
+    }
+    let bytes = crate::sse::bounded_bytes(response).await?;
+    // The derived parsers would also take an array of the members' values.
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(upstream("OAuth metadata is not a JSON object"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| upstream("OAuth metadata is invalid"))
+}
+
 pub(crate) fn upstream(reason: &str) -> MastError {
     MastError::Upstream(reason.into())
 }
@@ -1697,6 +1866,17 @@ mod tests {
     fn validate_tokens_accepts_colon_delimited_opaque_tokens() {
         assert!(validate_tokens(&token("user123:grant456:secret_token.v1", "bearer")).is_ok());
         assert!(validate_tokens(&token("eyJhbGciOiJSUzI1NiJ9.a.b", "Bearer")).is_ok());
+    }
+
+    #[test]
+    fn clients_stored_before_the_registration_kind_were_registered_dynamically() {
+        let stored = r#"{"access_token":"a","refresh_token":null,"token_type":"Bearer",
+            "scope":null,"expires_at_ms":null,"dynamic_client":{"basic_auth":false,"client":{
+            "client_id":"c","client_secret":null,"authorization_endpoint":"https://as.test/a",
+            "token_endpoint":"https://as.test/t","issuer":null,"scopes":[]}}}"#;
+        let stored: StoredTokens = serde_json::from_str(stored).unwrap();
+        let client = stored.dynamic_client.unwrap();
+        assert_eq!(client.registration_kind, RegistrationKind::Dcr);
     }
 
     #[test]

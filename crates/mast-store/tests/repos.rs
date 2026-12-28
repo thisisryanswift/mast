@@ -1694,3 +1694,114 @@ async fn plain_members_do_not_list_other_users_agents_grants() {
     assert_eq!(listed(&by_agent).await, vec![alice.grant.id.clone()]);
     assert_eq!(listed(&by_service).await.len(), 2);
 }
+
+#[tokio::test]
+async fn refreshing_a_metadata_document_client_keeps_its_codes_and_registered_clients() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let client = |client_id: &str, name: &str, kind, cached_until| InboundOAuthClient {
+        id: InboundOAuthClientId::new(),
+        client_id: client_id.into(),
+        client_name: name.into(),
+        redirect_uris_json: "[]".into(),
+        client_kind: kind,
+        cached_until,
+        created_at: 1,
+    };
+    use InboundOAuthClientKind::{Cimd, Dcr};
+    let url = "https://app.example.test/client.json";
+    let first = client(url, "First", Cimd, Some(10));
+    s.upsert_inbound_oauth_client(&first).await.unwrap();
+    s.create_inbound_oauth_code(&InboundOAuthCode {
+        code_hash: vec![1; 32],
+        client_id: url.into(),
+        client_name: "First".into(),
+        agent_id: f.agent.id.clone(),
+        user_id: f.user.id.clone(),
+        redirect_uri: "https://app.example.test/cb".into(),
+        code_challenge: "c".into(),
+        expires_at: 100,
+        created_at: 1,
+    })
+    .await
+    .unwrap();
+    s.upsert_inbound_oauth_client(&client(url, "Second", Cimd, Some(20)))
+        .await
+        .unwrap();
+    let stored = s.get_inbound_oauth_client(url).await.unwrap().unwrap();
+    assert_eq!(stored.id, first.id);
+    assert_eq!(stored.client_name, "Second");
+    assert_eq!((stored.client_kind, stored.cached_until), (Cimd, Some(20)));
+    // An expired client stays for as long as a code refers to it.
+    assert_eq!(s.purge_expired_inbound_oauth_clients(20).await.unwrap(), 0);
+    let code = s.consume_inbound_oauth_code(&[1; 32], 50).await.unwrap();
+    let code = code.expect("the refresh must not delete codes");
+    assert_eq!(code.client_name, "First", "the approved name");
+
+    let registered = client("mast_oc_1", "Registered", Dcr, None);
+    s.create_inbound_oauth_client(&registered).await.unwrap();
+    let error = s
+        .upsert_inbound_oauth_client(&client("mast_oc_1", "Taken", Cimd, Some(20)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MastError::Conflict(_)), "{error:?}");
+    assert!(s.upsert_inbound_oauth_client(&registered).await.is_err());
+    let stored = s.get_inbound_oauth_client("mast_oc_1").await.unwrap();
+    assert_eq!(stored.unwrap().client_name, "Registered");
+
+    assert_eq!(s.purge_expired_inbound_oauth_clients(19).await.unwrap(), 0);
+    assert_eq!(s.purge_expired_inbound_oauth_clients(20).await.unwrap(), 1);
+    assert!(s.get_inbound_oauth_client(url).await.unwrap().is_none());
+    // Registered clients never expire.
+    let stored = s.get_inbound_oauth_client("mast_oc_1").await.unwrap();
+    assert!(stored.is_some());
+}
+
+#[tokio::test]
+async fn a_client_row_made_for_a_code_does_not_outlive_it() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let url = "https://app.example.test/client.json";
+    let code = |hash: u8, client_id: &str| InboundOAuthCode {
+        code_hash: vec![hash; 32],
+        client_id: client_id.into(),
+        client_name: "App".into(),
+        agent_id: f.agent.id.clone(),
+        user_id: f.user.id.clone(),
+        redirect_uri: "https://app.example.test/cb".into(),
+        code_challenge: "c".into(),
+        expires_at: 100,
+        created_at: 1,
+    };
+    let row = async || s.get_inbound_oauth_client(url).await.unwrap();
+
+    // Expired: removed by the next sweep.
+    let first = code(1, url);
+    s.create_inbound_oauth_document_code(&first).await.unwrap();
+    assert_eq!(row().await.unwrap().cached_until, Some(0));
+    assert_eq!(s.purge_expired_inbound_oauth_codes(100).await.unwrap(), 1);
+    let purged = s.purge_expired_inbound_oauth_clients(100).await.unwrap();
+    assert_eq!(purged, 1);
+
+    // Used too late: removed all the same.
+    s.create_inbound_oauth_document_code(&first).await.unwrap();
+    let late = s.consume_inbound_oauth_code(&[1; 32], 100).await.unwrap();
+    assert!(late.is_none());
+    assert!(row().await.is_none());
+
+    // A document cached in its own right is neither replaced nor removed.
+    let cached = InboundOAuthClient {
+        id: InboundOAuthClientId::new(),
+        client_id: url.into(),
+        client_name: "Cached".into(),
+        redirect_uris_json: "[]".into(),
+        client_kind: InboundOAuthClientKind::Cimd,
+        cached_until: Some(500),
+        created_at: 1,
+    };
+    s.upsert_inbound_oauth_client(&cached).await.unwrap();
+    s.create_inbound_oauth_document_code(&first).await.unwrap();
+    let used = s.consume_inbound_oauth_code(&[1; 32], 50).await.unwrap();
+    assert_eq!(used.unwrap().client_name, "App");
+    assert_eq!(row().await.unwrap().client_name, "Cached");
+}

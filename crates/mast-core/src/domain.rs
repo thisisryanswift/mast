@@ -929,12 +929,45 @@ pub struct BundleService {
     pub created_at: i64,
 }
 
+/// How an inbound OAuth client became known to MAST's authorization server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundOAuthClientKind {
+    /// Registered itself (RFC 7591).
+    #[default]
+    Dcr,
+    /// Its `client_id` is the URL of its Client ID Metadata Document.
+    Cimd,
+}
+
+impl InboundOAuthClientKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dcr => "dcr",
+            Self::Cimd => "cimd",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "dcr" => Some(Self::Dcr),
+            "cimd" => Some(Self::Cimd),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InboundOAuthClient {
     pub id: InboundOAuthClientId,
     pub client_id: String,
     pub client_name: String,
     pub redirect_uris_json: String,
+    #[serde(default)]
+    pub client_kind: InboundOAuthClientKind,
+    /// When a `cimd` client's document must be fetched again.
+    #[serde(default)]
+    pub cached_until: Option<i64>,
     pub created_at: i64,
 }
 
@@ -942,6 +975,9 @@ pub struct InboundOAuthClient {
 pub struct InboundOAuthCode {
     pub code_hash: Vec<u8>,
     pub client_id: String,
+    /// The name the User approved, whatever the client is called later.
+    #[serde(default)]
+    pub client_name: String,
     pub agent_id: AgentId,
     pub user_id: UserId,
     pub redirect_uri: String,

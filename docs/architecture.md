@@ -436,8 +436,9 @@ See [ADR 0005](./adr/0005-dual-mode-http-and-ssh-brokering.md).
 - **Legacy SSE (`GET /sse` + `POST /messages`):**
   - MAST proxies the upstream SSE stream and rewrites the upstream `event: endpoint` URL so all client JSON-RPC `POST` calls route back through MAST's authenticated `/mcp/<vault>/<service>/...` endpoint.
 
-### 5.3 Upstream OAuth 2.1 Discovery, DCR & Singleflight Rotation
+### 5.3 Upstream OAuth 2.1 Discovery, Client Identity & Singleflight Rotation
 1. **Discovery:** Supports RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`), RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), PKCE (`S256`), and RFC 9207 `iss` validation—plus manual static OAuth client credentials and static Bearer/header API keys for non-DCR upstreams.
+   - **Client identity** follows the MCP 2025-11-25 order: a static client, then MAST's own Client ID Metadata Document (CIMD, `/oauth/client-metadata.json`), then DCR. CIMD shares one `client_id` across authorization servers, so it is used only with those that send `iss`, which the callback then requires. It also needs a public HTTPS URL that the authorization server can reach, so `prefer_dcr` opts out per enrollment. The encrypted token record keeps how the client was enrolled. A CIMD `client_id` contains MAST's public URL, so changing that URL requires connecting those Services again.
 2. **Headless Server Ergonomics:** Enrollment supports both:
    - Direct HTTPS reverse-proxy callback (`https://<mast-host>/oauth/callback`), and
    - **Paste-redirect fallback:** for strict RFC 7591 providers restricting redirect URIs to `http://127.0.0.1:<port>/callback`, MAST displays the authorize URL and accepts the pasted redirect URL in the Web UI/CLI to complete the PKCE code exchange server-side.
@@ -506,7 +507,7 @@ sequenceDiagram
     4. Exact placeholder substitution & cookie/header injection.
 - **SSH Brokering:** Built-in OpenSSH Certificate Authority (`ssh_ca_key` stored encrypted in Vault) minting short-lived **5–15 minute** user certificates scoped to explicit principals, target hosts, and optional `force-command` restrictions—plus an optional policy-gated SSH agent / command execution broker.
 - **Generic Passwords & Logins:** Stored encrypted in Vaults like a personal password manager; brokered to Agents via HTTP Basic/header/form injection first. Raw secret checkout is disabled by default and requires explicit item opt-in plus a JIT Approval Request.
-- **Expanded Auth:** Optional OIDC SSO for Users and optional inbound OAuth 2.1 PKCE (issuing opaque tokens introspected by MAST) for OAuth-only Agent harnesses.
+- **Expanded Auth:** Optional OIDC SSO for Users and optional inbound OAuth 2.1 PKCE (issuing opaque tokens introspected by MAST) for OAuth-only Agent harnesses. Harnesses register (DCR) or present a CIMD URL. MAST fetches a CIMD document only for a signed-in User, through `mast-egress` with no exceptions, caches it in `inbound_oauth_clients` only if its cache headers allow, and signs the identity and redirect URI that were shown into the consent form.
 
 ### Slice 4 — Multi-User Sharing & Curated Bundles
 - **Strictly Opt-In Cross-User Grants:** A User can explicitly create a `Grant` binding another User's Agent to one of their Services (typically with `ask` policy rules for cross-user one-off delegation). Ungranted cross-user paths return `403`/`404` with zero owner notifications.
