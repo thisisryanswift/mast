@@ -357,16 +357,53 @@ impl InboundOAuthRepo for SqliteStore {
         exec_done(
             sqlx::query(
                 "INSERT INTO inbound_oauth_clients (id, client_id, client_name, \
-                 redirect_uris_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                 redirect_uris_json, client_kind, cached_until, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(c.id.as_str())
             .bind(&c.client_id)
             .bind(&c.client_name)
             .bind(&c.redirect_uris_json)
+            .bind(c.client_kind.as_str())
+            .bind(c.cached_until)
             .bind(c.created_at)
             .execute(self.pool())
             .await,
         )
+    }
+
+    async fn upsert_inbound_oauth_client(&self, c: &InboundOAuthClient) -> MastResult<()> {
+        if c.client_kind != InboundOAuthClientKind::Cimd {
+            return Err(MastError::Validation(
+                "only metadata document clients can be refreshed".into(),
+            ));
+        }
+        // Not `INSERT OR REPLACE`: that deletes the row, and its codes with it.
+        let written = affected(
+            sqlx::query(
+                "INSERT INTO inbound_oauth_clients (id, client_id, client_name, \
+                 redirect_uris_json, client_kind, cached_until, created_at) \
+                 VALUES (?, ?, ?, ?, 'cimd', ?, ?) \
+                 ON CONFLICT(client_id) DO UPDATE SET client_name = excluded.client_name, \
+                 redirect_uris_json = excluded.redirect_uris_json, \
+                 cached_until = excluded.cached_until \
+                 WHERE inbound_oauth_clients.client_kind = 'cimd'",
+            )
+            .bind(c.id.as_str())
+            .bind(&c.client_id)
+            .bind(&c.client_name)
+            .bind(&c.redirect_uris_json)
+            .bind(c.cached_until)
+            .bind(c.created_at)
+            .execute(self.pool())
+            .await,
+        )?;
+        if written == 0 {
+            return Err(MastError::Conflict(
+                "client_id belongs to a registered client".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn get_inbound_oauth_client(

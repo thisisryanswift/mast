@@ -356,6 +356,8 @@ pub(crate) fn inbound_oauth_client(row: &SqliteRow) -> MastResult<InboundOAuthCl
         client_id: get(row, "client_id")?,
         client_name: get(row, "client_name")?,
         redirect_uris_json: get(row, "redirect_uris_json")?,
+        client_kind: parse_enum(row, "client_kind", InboundOAuthClientKind::parse)?,
+        cached_until: get(row, "cached_until")?,
         created_at: get(row, "created_at")?,
     })
 }

@@ -10,8 +10,8 @@ use mast_broker::{GenericLoginPayload, HttpServiceConfig, canonicalize_request_p
 use mast_core::*;
 use mast_egress::{EgressPolicy, embedded_ipv4};
 use mast_mcp::{
-    OAuth21ClientSecretPayload, OAuthCallbackMode, ServiceCredentialGuard, StaticSecretPayload,
-    service_egress_policy,
+    ClientMetadataDocument, OAuth21ClientSecretPayload, OAuthCallbackMode, OAuthFlowOptions,
+    ServiceCredentialGuard, StaticSecretPayload, service_egress_policy,
 };
 use mast_store::{CredentialInvalidation, OAuthFlowRepo, ServicePatch, ServiceRepo, UserRepo};
 use serde::{Deserialize, Serialize};
@@ -1200,6 +1200,8 @@ pub struct OAuthStartBody {
     custom_redirect_uri: Option<String>,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default)]
+    prefer_dcr: bool,
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -1269,10 +1271,13 @@ pub async fn oauth_start(
         .start_oauth_flow(
             &service,
             &auth.user.id,
-            mode,
-            &state.public_base_url,
-            custom.as_deref(),
-            &body.scopes,
+            OAuthFlowOptions {
+                callback_mode: mode,
+                public_base_url: &state.public_base_url,
+                custom_redirect_uri: custom.as_deref(),
+                scopes: &body.scopes,
+                prefer_dcr: body.prefer_dcr,
+            },
         )
         .await?;
     Ok(Json(json!({
@@ -1280,6 +1285,7 @@ pub async fn oauth_start(
         "authorize_url": started.authorize_url,
         "redirect_uri": started.redirect_uri,
         "callback_mode": body.callback_mode,
+        "registration_method": started.registration_method,
         "expires_at": started.expires_at,
     })))
 }
@@ -1295,6 +1301,19 @@ async fn sync_best_effort(state: &AppState, service_id: &ServiceId) -> usize {
             tracing::warn!(service_id = %service.id, %error, "tool sync after OAuth failed");
             0
         }
+    }
+}
+
+/// `GET /oauth/client-metadata.json`: the document that identifies MAST to upstream
+/// authorization servers. Public by design, and absent where none could fetch it.
+pub async fn oauth_client_metadata(State(state): State<AppState>) -> Response {
+    match ClientMetadataDocument::new(&state.public_base_url) {
+        Some(document) => (
+            [(http::header::CACHE_CONTROL, "public, max-age=3600")],
+            Json(document),
+        )
+            .into_response(),
+        None => ApiError::not_found("Client metadata document not found").into_response(),
     }
 }
 

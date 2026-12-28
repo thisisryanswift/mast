@@ -9,6 +9,7 @@ use mast_core::{MastError, MastResult};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Body, Method, RequestBuilder, Response};
+use rustls::RootCertStore;
 use serde::Serialize;
 use url::Url;
 
@@ -105,9 +106,8 @@ impl EgressClient {
         policy: EgressPolicy,
         timeouts: EgressTimeouts,
         resolver: Arc<dyn Resolve>,
+        roots: RootCertStore,
     ) -> MastResult<Self> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         // Built per client: clones of a TLS config share its session resumption cache.
         let mut tls = mast_crypto::pq_tls_client_config_with_roots(roots)?;
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -240,6 +240,7 @@ impl GuardedRequest {
 /// connections, so one opened under a permissive policy cannot serve a strict caller.
 pub struct EgressClientPool {
     resolver: Arc<dyn Resolve>,
+    roots: RootCertStore,
     clients: Mutex<HashMap<(EgressPolicy, EgressTimeouts), EgressClient>>,
 }
 
@@ -264,8 +265,17 @@ impl EgressClientPool {
     pub fn with_resolver(resolver: Arc<dyn Resolve>) -> Self {
         Self {
             resolver,
+            roots: webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect(),
             clients: Mutex::default(),
         }
+    }
+
+    /// Trusts `roots` instead of the public web PKI, for example a test server's own
+    /// certificate. The egress policy applies all the same.
+    pub fn with_roots(mut self, roots: RootCertStore) -> Self {
+        self.roots = roots;
+        self.clients = Mutex::default();
+        self
     }
 
     pub fn client(
@@ -278,7 +288,12 @@ impl EgressClientPool {
         if let Some(client) = clients.get(&key) {
             return Ok(client.clone());
         }
-        let client = EgressClient::build(key.0.clone(), timeouts, self.resolver.clone())?;
+        let client = EgressClient::build(
+            key.0.clone(),
+            timeouts,
+            self.resolver.clone(),
+            self.roots.clone(),
+        )?;
         if clients.len() >= MAX_CLIENTS {
             // Requests in flight hold their own handle; only idle connections are lost.
             clients.clear();

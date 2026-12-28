@@ -634,6 +634,10 @@ pub trait BundleRepo: Send + Sync {
 #[async_trait]
 pub trait InboundOAuthRepo: Send + Sync {
     async fn create_inbound_oauth_client(&self, client: &InboundOAuthClient) -> MastResult<()>;
+    /// Stores or refreshes a `cimd` client, keeping the original ID, creation time and
+    /// outstanding authorization codes. Fails with `Conflict` rather than replace a
+    /// client of another kind.
+    async fn upsert_inbound_oauth_client(&self, client: &InboundOAuthClient) -> MastResult<()>;
     async fn get_inbound_oauth_client(
         &self,
         client_id: &str,

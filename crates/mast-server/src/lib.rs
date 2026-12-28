@@ -2,6 +2,7 @@
 //! upstream OAuth callback, MCP gateway routes, and the embedded Web UI.
 
 pub mod auth;
+pub mod cimd;
 pub mod demo;
 pub mod dto;
 pub mod error;
@@ -195,6 +196,10 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/mcp", mcp_routes)
         .nest("/proxy", proxy_routes)
         .route("/oauth/callback", get(services::oauth_callback))
+        .route(
+            "/oauth/client-metadata.json",
+            get(services::oauth_client_metadata),
+        )
         .route(
             "/.well-known/oauth-authorization-server",
             get(oauth_as::as_metadata),

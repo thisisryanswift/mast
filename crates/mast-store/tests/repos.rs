@@ -1694,3 +1694,54 @@ async fn plain_members_do_not_list_other_users_agents_grants() {
     assert_eq!(listed(&by_agent).await, vec![alice.grant.id.clone()]);
     assert_eq!(listed(&by_service).await.len(), 2);
 }
+
+#[tokio::test]
+async fn refreshing_a_metadata_document_client_keeps_its_codes_and_registered_clients() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let client = |client_id: &str, name: &str, kind, cached_until| InboundOAuthClient {
+        id: InboundOAuthClientId::new(),
+        client_id: client_id.into(),
+        client_name: name.into(),
+        redirect_uris_json: "[]".into(),
+        client_kind: kind,
+        cached_until,
+        created_at: 1,
+    };
+    use InboundOAuthClientKind::{Cimd, Dcr};
+    let url = "https://app.example.test/client.json";
+    let first = client(url, "First", Cimd, Some(10));
+    s.upsert_inbound_oauth_client(&first).await.unwrap();
+    s.create_inbound_oauth_code(&InboundOAuthCode {
+        code_hash: vec![1; 32],
+        client_id: url.into(),
+        agent_id: f.agent.id.clone(),
+        user_id: f.user.id.clone(),
+        redirect_uri: "https://app.example.test/cb".into(),
+        code_challenge: "c".into(),
+        expires_at: 100,
+        created_at: 1,
+    })
+    .await
+    .unwrap();
+    s.upsert_inbound_oauth_client(&client(url, "Second", Cimd, Some(20)))
+        .await
+        .unwrap();
+    let stored = s.get_inbound_oauth_client(url).await.unwrap().unwrap();
+    assert_eq!(stored.id, first.id);
+    assert_eq!(stored.client_name, "Second");
+    assert_eq!((stored.client_kind, stored.cached_until), (Cimd, Some(20)));
+    let code = s.consume_inbound_oauth_code(&[1; 32], 50).await.unwrap();
+    assert!(code.is_some(), "the refresh must not delete codes");
+
+    let registered = client("mast_oc_1", "Registered", Dcr, None);
+    s.create_inbound_oauth_client(&registered).await.unwrap();
+    let error = s
+        .upsert_inbound_oauth_client(&client("mast_oc_1", "Taken", Cimd, Some(20)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MastError::Conflict(_)), "{error:?}");
+    assert!(s.upsert_inbound_oauth_client(&registered).await.is_err());
+    let stored = s.get_inbound_oauth_client("mast_oc_1").await.unwrap();
+    assert_eq!(stored.unwrap().client_name, "Registered");
+}

@@ -26,6 +26,7 @@ use url::Url;
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration};
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
+use crate::cimd::CimdFetcher;
 use crate::vault_keys;
 
 /// Management-plane step-up window (vault/grant/credential changes).
@@ -118,6 +119,8 @@ pub struct ServerConfig {
     pub mitm_ca: Option<Arc<MitmCa>>,
     /// Optional OIDC SSO providers (`--oidc-config`).
     pub oidc_providers: Vec<OidcProviderConfig>,
+    /// Fetches the metadata documents of inbound OAuth clients. Only tests replace it.
+    pub cimd: CimdFetcher,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -146,6 +149,7 @@ impl ServerConfig {
             proxy_timeout: Duration::from_secs(DEFAULT_PROXY_TIMEOUT_SECS),
             mitm_ca: None,
             oidc_providers: Vec::new(),
+            cimd: CimdFetcher::default(),
         }
     }
 }
@@ -435,6 +439,7 @@ pub struct AppInner {
     pub mitm_ca: Option<Arc<MitmCa>>,
     pub oidc_providers: Vec<OidcProviderConfig>,
     pub oidc_egress: EgressClientPool,
+    pub cimd: CimdFetcher,
     pub oidc_states: RwLock<HashMap<String, PendingOidcState>>,
     pub dispatcher: Arc<dyn NotificationDispatcher>,
     pub webauthn: Arc<Webauthn>,
@@ -533,6 +538,7 @@ impl AppState {
             mitm_ca: config.mitm_ca,
             oidc_providers: config.oidc_providers,
             oidc_egress: EgressClientPool::default(),
+            cimd: config.cimd,
             oidc_states: RwLock::default(),
             dispatcher,
             webauthn: Arc::new(webauthn),

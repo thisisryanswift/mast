@@ -162,8 +162,12 @@ type VaultDto = {
 - `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean`, `has_refresh_token?: boolean` (for unlocked OAuth 2.1 Services with stored tokens), and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/services/:id/oauth/start` (step-up required)
-  Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[] }`
-  Response `200 OK`: `{ "state": string, "authorize_url": string, "redirect_uri": string, "callback_mode": "server_callback" | "paste_redirect", "expires_at": number }`
+  Body: `{ "callback_mode": "server_callback" | "paste_redirect", "custom_redirect_uri"?: string, "scopes"?: string[], "prefer_dcr"?: boolean }`
+  Response `200 OK`: `{ "state": string, "authorize_url": string, "redirect_uri": string, "callback_mode": "server_callback" | "paste_redirect", "registration_method": "static" | "cimd" | "dcr", "expires_at": number }`
+  - The client is, in order: the Service's `oauth_client` (`static`); MAST's Client ID Metadata Document (`cimd`), if the authorization server advertises `client_id_metadata_document_supported` and accepts clients without a secret, the mode is `server_callback`, and MAST's public URL is HTTPS and not loopback; else Dynamic Client Registration (`dcr`).
+  - `prefer_dcr: true` skips `cimd`. Use it when the authorization server cannot reach MAST (a Tailnet or LAN address): MAST cannot detect this, and the failure appears only on the authorization server's page.
+  - Discovery fails with `502` unless the authorization server's metadata lists `S256` in `code_challenge_methods_supported`.
+- `GET /oauth/client-metadata.json` (public, no session) → MAST's Client ID Metadata Document: `client_id` (this URL), `client_name`, `client_uri`, `redirect_uris` (`/oauth/callback` only), `grant_types`, `response_types`, `token_endpoint_auth_method: "none"`. `404` unless MAST's public URL is HTTPS and not loopback.
 - `POST /api/v1/services/:id/oauth/paste-redirect` (step-up required)
   Body: `{ "state": string, "pasted_redirect_url": string }`
   Response `200 OK`: `{ "service": ServiceDto, "oauth_connected": true, "tools_discovered": number }`
@@ -605,10 +609,15 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   - `GET /api/v1/auth/oidc/callback?code=...&state=...` → verifies state/PKCE/ID-token or userinfo, links existing User by subject (or by verified email when the provider sets `allow_email_linking: true`), sets `mast_session` cookie, redirects to `/vaults`
 
 - **Inbound OAuth 2.1 AS (Agent Plane for OAuth-only MCP clients):**
-  - `GET /.well-known/oauth-authorization-server` → RFC 8414 metadata (`issuer`, `authorization_endpoint`, `token_endpoint`, `registration_endpoint`, `code_challenge_methods_supported: ["S256"]`)
+  - `GET /.well-known/oauth-authorization-server` → RFC 8414 metadata (`issuer`, `authorization_endpoint`, `token_endpoint`, `registration_endpoint`, `code_challenge_methods_supported: ["S256"]`, `client_id_metadata_document_supported: true`)
   - `GET /.well-known/oauth-protected-resource` → RFC 9728 metadata pointing at MAST's AS
   - `POST /oauth2/register` → RFC 7591 DCR returning `{ "client_id", "client_name", "redirect_uris", "token_endpoint_auth_method": "none" }`
   - `GET /oauth2/authorize` & `POST /oauth2/authorize` (human session + CSRF) → consent screen/approval binding the OAuth client to a chosen Agent and issuing a single-use PKCE `S256` authorization code
+    - `client_id` is an ID from `/oauth2/register` or the `https://` URL of a Client ID Metadata Document. Such a URL needs a path and may not have user information, a fragment, dot segments or encoded separators.
+    - Without a session, `GET` checks only the syntax of the request (`400`), then redirects to `/login`. It never looks up the client or sends an outbound request.
+    - The document is fetched from public addresses only: no redirects, `200` only, at most 5 KiB, 10 seconds, and 20 fetches per User and minute (`429`). It must repeat the exact `client_id`, list 1-10 valid `redirect_uris`, and have no secret (`token_endpoint_auth_method` absent or `none`). Anything else is `400 invalid_client`. Valid documents are reused for their `max-age`, bounded to 1-60 minutes (5 minutes without one, never with `no-store` or `no-cache`); failures are never cached.
+    - `redirect_uri` must match exactly, except that `http://127.0.0.1` and `http://[::1]` match on any port (RFC 8252 §7.3). `localhost` does not.
+    - The consent page shows the host of a metadata document `client_id`. Its `csrf_token` is bound to the session, `client_id`, client name, `redirect_uri` and `code_challenge`; `POST` never fetches the document again and returns `403` if they differ. JSON callers with `X-MAST-CSRF: 1` may omit the token for registered clients only.
   - `POST /oauth2/token` (`grant_type=authorization_code`) → verifies PKCE `code_verifier`, mints a real revocable opaque 256-bit `mast_ag_...` token stored hashed in `agent_tokens`, and returns `{ "access_token", "token_type": "Bearer", "expires_in": 86400 }`
 
 ---

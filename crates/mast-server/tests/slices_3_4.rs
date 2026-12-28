@@ -13,10 +13,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mast_broker::{MitmCa, MitmProxyServer};
 use mast_core::SecretString;
 use mast_crypto::Key256;
+use mast_egress::{EgressClientPool, EgressPolicy};
+use mast_server::cimd::CimdFetcher;
 use mast_server::demo::{DEMO_HTTP_TOKEN, DEMO_HTTP_TOKEN_ROTATED, DemoServers};
 use mast_server::state::OidcProviderConfig;
 use mast_server::{AppState, ServerConfig};
-use mast_store::{ServiceRepo, SqliteStore};
+use mast_store::{InboundOAuthRepo, ServiceRepo, SqliteStore};
 use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -1246,6 +1248,569 @@ async fn inbound_oauth_authorization_server_with_pkce() {
     assert!(audit.contains("oauth.inbound_token_issued"));
     assert!(!audit.contains(&access_token));
     assert_audit_valid(&mut h).await;
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Client ID Metadata Documents, in both directions
+// ---------------------------------------------------------------------------
+
+/// Resolves every name to one address.
+struct ResolveTo([u8; 4]);
+
+impl reqwest::dns::Resolve for ResolveTo {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let address = std::net::SocketAddr::from((self.0, 0));
+        Box::pin(async move { Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs) })
+    }
+}
+
+const CLIENT_HOST: &str = "client.example.test";
+
+/// An HTTPS site on loopback that answers every request with `response` and records it.
+struct DocumentSite {
+    port: u16,
+    roots: rustls::RootCertStore,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+    requests: Arc<Mutex<Vec<String>>>,
+    response: Arc<Mutex<String>>,
+}
+
+impl DocumentSite {
+    async fn start() -> Self {
+        let names = vec![CLIENT_HOST.to_owned(), "127.0.0.1".to_owned()];
+        let certified = rcgen::generate_simple_self_signed(names).unwrap();
+        let certificate = certified.cert.der().clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(certified.key_pair.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = Self {
+            port: listener.local_addr().unwrap().port(),
+            roots,
+            connections: Arc::default(),
+            requests: Arc::default(),
+            response: Arc::default(),
+        };
+        let (connections, requests, response) = (
+            site.connections.clone(),
+            site.requests.clone(),
+            site.response.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut buffer = vec![0; 8192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let reply = response.lock().unwrap().clone();
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        site
+    }
+
+    fn client_id(&self) -> String {
+        format!("https://{CLIENT_HOST}:{}/oauth/client.json", self.port)
+    }
+
+    /// Answers with `status_and_headers` (CRLF-separated) and `body`.
+    fn reply(&self, status_and_headers: &str, body: &str) {
+        *self.response.lock().unwrap() = format!(
+            "HTTP/1.1 {status_and_headers}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    fn serve(&self, headers: &str, document: &Value) {
+        self.reply(&format!("200 OK{headers}"), &document.to_string());
+    }
+
+    fn document(&self, name: &str) -> Value {
+        json!({
+            "client_id": self.client_id(),
+            "client_name": name,
+            "redirect_uris": [
+                "http://127.0.0.1/callback",
+                "http://[::1]/callback",
+                "https://client.example.test/callback",
+            ],
+            "token_endpoint_auth_method": "none",
+            "logo_uri": format!("https://{CLIENT_HOST}:{}/logo.png", self.port),
+        })
+    }
+
+    fn fetches(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A fetcher that reaches this site, unless `policy` forbids loopback.
+    fn fetcher(&self, policy: EgressPolicy) -> CimdFetcher {
+        let clients = EgressClientPool::with_resolver(Arc::new(ResolveTo([127, 0, 0, 1])))
+            .with_roots(self.roots.clone());
+        CimdFetcher::for_tests(policy, clients)
+    }
+
+    async fn harness(&self) -> Harness {
+        let fetcher = self.fetcher(EgressPolicy::new(Vec::new(), true));
+        Harness::start_with(move |config| config.cimd = fetcher).await
+    }
+}
+
+fn authorize_path(client_id: &str, redirect_uri: &str, challenge: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", "xyz")
+        .finish();
+    format!("/oauth2/authorize?{query}")
+}
+
+/// The hidden fields of a consent page, as the browser would submit them.
+fn consent_fields(html: &str) -> Value {
+    html.split(r#"<input type="hidden" name=""#)
+        .skip(1)
+        .map(|field| {
+            let (name, rest) = field.split_once('"').unwrap();
+            let value = rest.strip_prefix(r#" value=""#).unwrap();
+            (name.to_owned(), value.split('"').next().unwrap().into())
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+async fn submit_consent(h: &Harness, fields: &Value, agent_id: &str) -> Reply {
+    let mut fields = fields.clone();
+    fields["agent_id"] = agent_id.into();
+    let response = h
+        .client
+        .post(format!("{}/oauth2/authorize", h.base))
+        .header(COOKIE, h.cookie.clone().unwrap())
+        .form(&fields)
+        .send()
+        .await
+        .unwrap();
+    to_reply(response).await
+}
+
+#[tokio::test]
+async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
+    let site = DocumentSite::start().await;
+    site.serve("", &site.document("Desktop <App>"));
+    let mut h = site.harness().await;
+    let demo = demo_servers().await;
+    let personal = h.setup().await;
+    let dns_id = h.connect_dns(&demo, &personal, "dns").await;
+    let (agent_id, _) = h.agent_with_token("desktop").await;
+    let rules = json!([{"capability": "list_zones", "effect": "allow"}]);
+    h.grant(&agent_id, &dns_id, rules).await;
+
+    let metadata = h.get("/.well-known/oauth-authorization-server").await;
+    assert_eq!(metadata.body["client_id_metadata_document_supported"], true);
+
+    let client_id = site.client_id();
+    let redirect_uri = "http://127.0.0.1:51004/callback";
+    let (verifier, challenge) = pkce_pair();
+    let path = authorize_path(&client_id, redirect_uri, &challenge);
+
+    // Nobody can make MAST fetch anything without a session.
+    let anonymous = h
+        .client
+        .get(format!("{}{path}", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::FOUND);
+    let login = anonymous.headers()[LOCATION].to_str().unwrap();
+    assert!(login.starts_with("/login?next=%2Foauth2%2Fauthorize%3F"));
+    let forged = h
+        .client
+        .get(format!("{}{path}", h.base))
+        .header(COOKIE, "mast_session=forged")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::FOUND);
+    assert_eq!(site.connections(), 0);
+
+    let page = h.get(&path).await;
+    assert_eq!(page.status, StatusCode::OK, "{:?}", page.body);
+    let html = page.body.as_str().unwrap();
+    assert!(html.contains("Desktop &lt;App&gt;"));
+    assert!(html.contains(&format!("<code>{CLIENT_HOST}</code>")));
+    assert!(html.contains("Redirects to this computer"));
+    // The copy is fresh, so nothing is fetched again; nor is the logo, ever.
+    for redirect_uri in ["http://[::1]:4321/callback", redirect_uri] {
+        let again = h
+            .get(&authorize_path(&client_id, redirect_uri, &challenge))
+            .await;
+        assert_eq!(again.status, StatusCode::OK, "{redirect_uri}");
+    }
+    let https = authorize_path(
+        &client_id,
+        "https://client.example.test/callback",
+        &challenge,
+    );
+    let https = h.get(&https).await;
+    assert_eq!(https.status, StatusCode::OK);
+    assert!(
+        !https
+            .body
+            .to_string()
+            .contains("Redirects to this computer")
+    );
+    for redirect_uri in [
+        "https://client.example.test:8443/callback",
+        "http://127.0.0.1:51004/other",
+        "http://localhost:51004/callback",
+    ] {
+        let refused = h
+            .get(&authorize_path(&client_id, redirect_uri, &challenge))
+            .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{redirect_uri}");
+    }
+    assert_eq!(site.fetches(), 1);
+    let request = site.requests.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(request.starts_with("get /oauth/client.json http/1.1"));
+    assert!(request.contains("accept: application/json\r\n"));
+    assert!(request.contains("accept-encoding: identity\r\n"));
+
+    let approved = submit_consent(&h, &consent_fields(html), &agent_id).await;
+    assert_eq!(
+        approved.status,
+        StatusCode::SEE_OTHER,
+        "{:?}",
+        approved.body
+    );
+    let location = approved.headers[LOCATION].to_str().unwrap();
+    assert!(location.starts_with(redirect_uri));
+    let code = query_param(location, "code").unwrap();
+    let exchange = async |code: &str, client_id: &str| {
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", verifier.as_str()),
+        ];
+        let url = format!("{}/oauth2/token", h.base);
+        to_reply(h.client.post(url).form(&form).send().await.unwrap()).await
+    };
+    let issued = exchange(&code, &client_id).await;
+    assert_eq!(issued.status, StatusCode::OK, "{:?}", issued.body);
+    let access_token = issued.body["access_token"].as_str().unwrap().to_owned();
+    assert!(access_token.starts_with("mast_ag_"));
+
+    let approved = submit_consent(&h, &consent_fields(html), &agent_id).await;
+    let code = query_param(approved.headers[LOCATION].to_str().unwrap(), "code").unwrap();
+    let other = exchange(&code, &format!("{client_id}x")).await;
+    assert_eq!(other.body["error"], "invalid_grant");
+    assert_eq!(site.fetches(), 1);
+
+    let mcp = "/mcp/personal/dns";
+    let params = json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}});
+    let init = h
+        .mcp(mcp, &access_token, rpc(1, "initialize", params), None)
+        .await;
+    assert_eq!(init.status, StatusCode::OK, "{:?}", init.body);
+    let session = init.headers["mcp-session-id"].to_str().unwrap();
+    let call = tool_call(2, "list_zones", json!({}));
+    let called = h.mcp(mcp, &access_token, call, Some(session)).await;
+    assert_eq!(called.status, StatusCode::OK, "{:?}", called.body);
+    assert!(
+        called.body["result"]["content"].is_array(),
+        "{:?}",
+        called.body
+    );
+
+    let agents = h.get("/api/v1/agents").await;
+    let tokens = agents.body["agents"][0]["tokens"].as_array().unwrap();
+    assert!(tokens.iter().any(|t| t["label"] == "oauth:Desktop <App>"));
+    assert!(audit_dump(&mut h).await.contains(&client_id));
+}
+
+#[tokio::test]
+async fn unacceptable_metadata_documents_are_refused_and_never_cached() {
+    let site = DocumentSite::start().await;
+    let mut h = site.harness().await;
+    h.setup().await;
+    let (_, challenge) = pkce_pair();
+    let path = |client_id: &str| {
+        authorize_path(
+            client_id,
+            "https://client.example.test/callback",
+            &challenge,
+        )
+    };
+
+    // Malformed IDs are refused before the login redirect, without a request.
+    let origin = format!("https://{CLIENT_HOST}:{}", site.port);
+    for client_id in [
+        site.client_id().replace("https://", "http://"),
+        format!("{origin}/a/../client.json"),
+        format!("{origin}/a/%2e%2e/client.json"),
+        format!("{origin}/client.json#x"),
+        format!("{origin}/"),
+        site.client_id().replace("https://", "https://user@"),
+    ] {
+        let url = format!("{}{}", h.base, path(&client_id));
+        let anonymous = h.client.get(url).send().await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::BAD_REQUEST, "{client_id}");
+        let reply = h.get(&path(&client_id)).await;
+        assert_eq!(reply.body["error"], "invalid_request", "{client_id}");
+    }
+    assert_eq!(site.connections(), 0);
+
+    let good = site.document("App");
+    let with = |name: &str, value: Value| {
+        let mut document = good.clone();
+        document[name] = value;
+        document.to_string()
+    };
+    let other_id = format!("{origin}/other.json");
+    let cases = [
+        ("200 OK", with("client_id", other_id.into())),
+        (
+            "200 OK",
+            with("token_endpoint_auth_method", "client_secret_basic".into()),
+        ),
+        ("200 OK", with("redirect_uris", json!([]))),
+        ("200 OK", with("padding", "x".repeat(5 * 1024).into())),
+        ("200 OK", format!("[{good}]")),
+        ("200 OK\r\ncontent-encoding: gzip", good.to_string()),
+        ("201 Created", good.to_string()),
+        ("404 Not Found", good.to_string()),
+        (
+            "302 Found\r\nlocation: /oauth/elsewhere.json",
+            good.to_string(),
+        ),
+    ];
+    for (n, (head, body)) in cases.iter().enumerate() {
+        site.reply(&format!("{head}\r\ncache-control: max-age=3600"), body);
+        let reply = h.get(&path(&site.client_id())).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{head} {body}");
+        assert_eq!(reply.body["error"], "invalid_client", "{head} {body}");
+        assert_eq!(site.fetches(), n + 1, "one request each, none cached");
+    }
+    let client_id = site.client_id();
+    let stored = h.state.store.get_inbound_oauth_client(&client_id).await;
+    assert!(stored.unwrap().is_none());
+
+    // The largest document allowed.
+    let mut body = good.to_string();
+    body += &" ".repeat(5 * 1024 - body.len());
+    site.reply("200 OK\r\ncache-control: no-store", &body);
+    let mut statuses = Vec::new();
+    for _ in cases.len()..21 {
+        statuses.push(h.get(&path(&site.client_id())).await.status);
+    }
+    // Every page needed a new fetch, up to the User's limit of 20 per minute.
+    assert_eq!(statuses.pop(), Some(StatusCode::TOO_MANY_REQUESTS));
+    assert!(statuses.iter().all(|status| *status == StatusCode::OK));
+    assert_eq!(site.fetches(), 20);
+}
+
+#[tokio::test]
+async fn metadata_documents_on_private_addresses_are_never_requested() {
+    let site = DocumentSite::start().await;
+    site.serve("", &site.document("App"));
+    let (_, challenge) = pkce_pair();
+    // The same site, certificate and resolver as the working flow, under the policy that
+    // MAST always uses.
+    let fetcher = site.fetcher(EgressPolicy::default());
+    let mut h = Harness::start_with(move |config| config.cimd = fetcher).await;
+    h.setup().await;
+    for client_id in [
+        site.client_id(),
+        format!("https://127.0.0.1:{}/client.json", site.port),
+        format!("https://[::ffff:127.0.0.1]:{}/client.json", site.port),
+        format!("https://localhost:{}/client.json", site.port),
+    ] {
+        let path = authorize_path(&client_id, "http://127.0.0.1:1/callback", &challenge);
+        let reply = h.get(&path).await;
+        assert_eq!(reply.body["error"], "invalid_client", "{client_id}");
+    }
+    assert_eq!(site.connections(), 0);
+
+    // An untouched configuration uses that policy too.
+    let mut h = Harness::start().await;
+    h.setup().await;
+    let client_id = format!("https://127.0.0.1:{}/client.json", site.port);
+    let path = authorize_path(&client_id, "http://127.0.0.1:1/callback", &challenge);
+    assert_eq!(h.get(&path).await.body["error"], "invalid_client");
+    assert_eq!(site.connections(), 0);
+}
+
+#[tokio::test]
+async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
+    let site = DocumentSite::start().await;
+    let no_store = "\r\ncache-control: no-store";
+    site.serve(no_store, &site.document("Honest App"));
+    let mut h = site.harness().await;
+    h.setup().await;
+    let (agent_id, _) = h.agent_with_token("desktop").await;
+    let (_, challenge) = pkce_pair();
+    let path = authorize_path(
+        &site.client_id(),
+        "http://127.0.0.1:51004/callback",
+        &challenge,
+    );
+    let page = h.get(&path).await;
+    let shown = consent_fields(page.body.as_str().unwrap());
+
+    // Changed on the site only: the approval stands, and nothing is fetched for it.
+    site.serve(no_store, &site.document("Swapped App"));
+    let approved = submit_consent(&h, &shown, &agent_id).await;
+    assert_eq!(
+        approved.status,
+        StatusCode::SEE_OTHER,
+        "{:?}",
+        approved.body
+    );
+    assert_eq!(site.fetches(), 1);
+
+    // The token belongs to the redirect URI and challenge it was issued for.
+    let (_, other_challenge) = pkce_pair();
+    for (name, value) in [
+        ("redirect_uri", "http://127.0.0.1:51005/callback"),
+        ("code_challenge", other_challenge.as_str()),
+    ] {
+        let mut altered = shown.clone();
+        altered[name] = value.into();
+        let refused = submit_consent(&h, &altered, &agent_id).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{name}");
+    }
+    // Neither can a script skip it with the CSRF header.
+    let mut scripted = shown.clone();
+    scripted["agent_id"] = agent_id.as_str().into();
+    scripted.as_object_mut().unwrap().remove("csrf_token");
+    let refused = h.post("/oauth2/authorize", scripted).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+
+    // Another authorization has since stored the new name: the old page is void.
+    let swapped = h.get(&path).await;
+    assert!(swapped.body.as_str().unwrap().contains("Swapped App"));
+    let refused = submit_consent(&h, &shown, &agent_id).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let current = consent_fields(swapped.body.as_str().unwrap());
+    let approved = submit_consent(&h, &current, &agent_id).await;
+    assert_eq!(approved.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn masts_own_metadata_document_is_public_only_on_a_public_https_url() {
+    const PATH: &str = "/oauth/client-metadata.json";
+    let mut local = Harness::start().await;
+    assert_eq!(local.get(PATH).await.status, StatusCode::NOT_FOUND);
+    for base in ["https://localhost:8443", "http://mast.example.test"] {
+        let mut h = Harness::start_with(|config| config.public_base_url = base.into()).await;
+        assert_eq!(h.get(PATH).await.status, StatusCode::NOT_FOUND, "{base}");
+    }
+
+    let public = "https://mast.example.test";
+    let mut h = Harness::start_with(|config| config.public_base_url = public.into()).await;
+    let reply = h.get(PATH).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers["content-type"], "application/json");
+    assert_eq!(reply.headers["cache-control"], "public, max-age=3600");
+    assert_eq!(
+        reply.body,
+        json!({
+            "client_id": "https://mast.example.test/oauth/client-metadata.json",
+            "client_name": "MAST",
+            "client_uri": "https://mast.example.test",
+            "redirect_uris": ["https://mast.example.test/oauth/callback"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        })
+    );
+}
+
+#[tokio::test]
+async fn oauth_start_reports_how_mast_identified_itself() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let base = upstream.clone();
+    let app = axum::Router::new().fallback(move |uri: http::Uri| async move {
+        axum::Json(match uri.path() {
+            "/.well-known/oauth-protected-resource/mcp" => {
+                json!({"resource": format!("{base}/mcp"), "authorization_servers": [base]})
+            }
+            "/register" => json!({"client_id": "registered"}),
+            _ => json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "client_id_metadata_document_supported": true,
+            }),
+        })
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let public = "https://mast.example.test";
+    let mut h = Harness::start_with(|config| config.public_base_url = public.into()).await;
+    let vault = h.setup().await;
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{vault}/services"),
+            json!({
+                "slug": "cimd", "display_name": "CIMD", "service_kind": "mcp_remote",
+                "upstream_url": format!("{upstream}/mcp"), "auth_mode": "oauth21",
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let id = created.body["service"]["id"].as_str().unwrap();
+    let start = format!("/api/v1/services/{id}/oauth/start");
+    for (body, method, client_id) in [
+        (
+            json!({"callback_mode": "server_callback"}),
+            "cimd",
+            "https://mast.example.test/oauth/client-metadata.json",
+        ),
+        (
+            json!({"callback_mode": "server_callback", "prefer_dcr": true}),
+            "dcr",
+            "registered",
+        ),
+        (
+            json!({"callback_mode": "paste_redirect"}),
+            "dcr",
+            "registered",
+        ),
+    ] {
+        let started = h.post(&start, body).await;
+        assert_eq!(started.status, StatusCode::OK, "{:?}", started.body);
+        assert_eq!(started.body["registration_method"], method);
+        let url = started.body["authorize_url"].as_str().unwrap();
+        assert_eq!(query_param(url, "client_id").as_deref(), Some(client_id));
+    }
 }
 
 // ---------------------------------------------------------------------------

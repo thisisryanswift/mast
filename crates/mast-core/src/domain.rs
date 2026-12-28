@@ -929,12 +929,45 @@ pub struct BundleService {
     pub created_at: i64,
 }
 
+/// How an inbound OAuth client became known to MAST's authorization server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundOAuthClientKind {
+    /// Registered itself (RFC 7591).
+    #[default]
+    Dcr,
+    /// Its `client_id` is the URL of its Client ID Metadata Document.
+    Cimd,
+}
+
+impl InboundOAuthClientKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dcr => "dcr",
+            Self::Cimd => "cimd",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "dcr" => Some(Self::Dcr),
+            "cimd" => Some(Self::Cimd),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InboundOAuthClient {
     pub id: InboundOAuthClientId,
     pub client_id: String,
     pub client_name: String,
     pub redirect_uris_json: String,
+    #[serde(default)]
+    pub client_kind: InboundOAuthClientKind,
+    /// When a `cimd` client's document must be fetched again.
+    #[serde(default)]
+    pub cached_until: Option<i64>,
     pub created_at: i64,
 }
 

@@ -223,7 +223,11 @@ struct MockUpstream {
     legacy: Mutex<HashMap<String, mpsc::Sender<Bytes>>>,
     registrations: Mutex<HashMap<String, String>>,
     codes: Mutex<HashMap<String, EnrollmentCode>>,
+    /// Members to set in the authorization server metadata; null removes one.
+    metadata: std::sync::Mutex<Value>,
 }
+
+const CLIENT_METADATA_URL: &str = "https://mast.example/oauth/client-metadata.json";
 
 struct EnrollmentCode {
     challenge: String,
@@ -245,6 +249,7 @@ impl MockUpstream {
             legacy: Mutex::default(),
             registrations: Mutex::default(),
             codes: Mutex::default(),
+            metadata: std::sync::Mutex::new(json!({})),
         });
         let app = Router::new()
             .route("/mcp", any(mcp_upstream))
@@ -425,14 +430,22 @@ async fn openid_metadata(State(state): State<Arc<MockUpstream>>) -> Json<Value> 
 }
 
 fn provider_metadata(state: &MockUpstream, path: &str) -> Value {
-    json!({
+    let mut metadata = json!({
         "issuer":format!("{}/{path}", state.base),
         "authorization_endpoint":format!("{}/authorize", state.base),
         "token_endpoint":format!("{}/token", state.base),
         "registration_endpoint":format!("{}/register", state.base),
         "code_challenge_methods_supported":["S256"],
         "token_endpoint_auth_methods_supported":["none"],
-    })
+    });
+    for (name, value) in state.metadata.lock().unwrap().as_object().unwrap() {
+        if value.is_null() {
+            metadata.as_object_mut().unwrap().remove(name);
+        } else {
+            metadata[name] = value.clone();
+        }
+    }
+    metadata
 }
 
 async fn register_client(
@@ -483,12 +496,10 @@ async fn exchange_token(
                     assert_eq!(params["client_secret"], "configured-secret")
                 }
                 "dcr-refresh" if count == 0 => {
+                    let client = &params["client_id"];
                     assert!(
-                        state
-                            .registrations
-                            .lock()
-                            .await
-                            .contains_key(&params["client_id"])
+                        client == CLIENT_METADATA_URL
+                            || state.registrations.lock().await.contains_key(client)
                     );
                     assert!(!params.contains_key("client_secret"));
                 }
@@ -867,10 +878,13 @@ async fn oauth_dcr_pkce_and_issuer_validation_work_in_both_callback_modes() {
             .start_oauth_flow(
                 &fixture.service,
                 &fixture.user.id,
-                mode,
-                "https://mast.example",
-                custom,
-                &scopes,
+                OAuthFlowOptions {
+                    callback_mode: mode,
+                    public_base_url: "https://mast.example",
+                    custom_redirect_uri: custom,
+                    scopes: &scopes,
+                    prefer_dcr: false,
+                },
             )
             .await
             .unwrap();
@@ -959,10 +973,13 @@ async fn oauth_dcr_pkce_and_issuer_validation_work_in_both_callback_modes() {
         .start_oauth_flow(
             &fixture.service,
             &fixture.user.id,
-            OAuthCallbackMode::PasteRedirect,
-            "",
-            None,
-            &[],
+            OAuthFlowOptions {
+                callback_mode: OAuthCallbackMode::PasteRedirect,
+                public_base_url: "",
+                custom_redirect_uri: None,
+                scopes: &[],
+                prefer_dcr: false,
+            },
         )
         .await
         .unwrap();
@@ -1819,10 +1836,13 @@ async fn http_upstream_static_oauth_omits_resource_preserves_query_accepts_unsol
         .start_oauth_flow(
             &http_service,
             &fixture.user.id,
-            OAuthCallbackMode::ServerCallback,
-            "https://mast.example.test",
-            None,
-            &[],
+            OAuthFlowOptions {
+                callback_mode: OAuthCallbackMode::ServerCallback,
+                public_base_url: "https://mast.example.test",
+                custom_redirect_uri: None,
+                scopes: &[],
+                prefer_dcr: false,
+            },
         )
         .await
         .unwrap();
@@ -1893,10 +1913,13 @@ async fn http_upstream_static_oauth_omits_resource_preserves_query_accepts_unsol
         .start_oauth_flow(
             &http_service,
             &fixture.user.id,
-            OAuthCallbackMode::ServerCallback,
-            "https://mast.example.test",
-            None,
-            &[],
+            OAuthFlowOptions {
+                callback_mode: OAuthCallbackMode::ServerCallback,
+                public_base_url: "https://mast.example.test",
+                custom_redirect_uri: None,
+                scopes: &[],
+                prefer_dcr: false,
+            },
         )
         .await
         .unwrap();
@@ -2042,10 +2065,13 @@ async fn oauth_requests_follow_the_service_egress_policy() {
             .start_oauth_flow(
                 &fixture.service,
                 &fixture.user.id,
-                OAuthCallbackMode::PasteRedirect,
-                "https://mast.example.test",
-                None,
-                &[],
+                OAuthFlowOptions {
+                    callback_mode: OAuthCallbackMode::PasteRedirect,
+                    public_base_url: "https://mast.example.test",
+                    custom_redirect_uri: None,
+                    scopes: &[],
+                    prefer_dcr: false,
+                },
             )
             .await;
         assert!(matches!(started, Err(MastError::Forbidden(_))), "{kind:?}");
@@ -2157,10 +2183,13 @@ async fn oauth_uses_the_saved_service_not_the_callers_snapshot() {
             .start_oauth_flow(
                 &fixture.service,
                 &fixture.user.id,
-                OAuthCallbackMode::PasteRedirect,
-                "https://mast.example.test",
-                None,
-                &[],
+                OAuthFlowOptions {
+                    callback_mode: OAuthCallbackMode::PasteRedirect,
+                    public_base_url: "https://mast.example.test",
+                    custom_redirect_uri: None,
+                    scopes: &[],
+                    prefer_dcr: false,
+                },
             )
             .await
             .err()
@@ -2235,4 +2264,245 @@ async fn discovery_stops_at_the_first_egress_refusal() {
     assert_eq!(resolver.0.load(Ordering::SeqCst), 1, "no second attempt");
     let connection = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
     assert!(connection.is_err());
+}
+
+fn server_callback(public_base_url: &str) -> OAuthFlowOptions<'_> {
+    OAuthFlowOptions {
+        callback_mode: OAuthCallbackMode::ServerCallback,
+        public_base_url,
+        custom_redirect_uri: None,
+        scopes: &[],
+        prefer_dcr: false,
+    }
+}
+
+#[test]
+fn the_client_metadata_document_needs_a_public_https_base() {
+    for base in ["https://mast.example", "https://mast.example/"] {
+        assert_eq!(
+            serde_json::to_value(ClientMetadataDocument::new(base).unwrap()).unwrap(),
+            json!({
+                "client_id": CLIENT_METADATA_URL,
+                "client_name": "MAST",
+                "client_uri": "https://mast.example",
+                "redirect_uris": ["https://mast.example/oauth/callback"],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            })
+        );
+    }
+    for base in [
+        "",
+        "http://mast.example",
+        "http://127.0.0.1:8443",
+        "https://localhost:8443",
+        "https://mast.localhost",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://[::ffff:127.0.0.1]",
+        "https://user@mast.example",
+        "https://mast.example?x=1",
+        "https://mast.example#x",
+    ] {
+        assert!(ClientMetadataDocument::new(base).is_none(), "{base}");
+    }
+}
+
+#[tokio::test]
+async fn a_metadata_document_client_enrolls_and_refreshes_without_registration() {
+    let fixture = Fixture::new().await;
+    *fixture.mock.metadata.lock().unwrap() = json!({"client_id_metadata_document_supported": true});
+    let start = fixture
+        .oauth
+        .start_oauth_flow(
+            &fixture.service,
+            &fixture.user.id,
+            server_callback("https://mast.example"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start.registration_method, RegistrationKind::Cimd);
+    let url = Url::parse(&start.authorize_url).unwrap();
+    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(query["client_id"], CLIENT_METADATA_URL);
+    assert_eq!(query["redirect_uri"], "https://mast.example/oauth/callback");
+    fixture.mock.codes.lock().await.insert(
+        "cimd-code".into(),
+        EnrollmentCode {
+            challenge: query["code_challenge"].clone(),
+            redirect: query["redirect_uri"].clone(),
+            client: CLIENT_METADATA_URL.into(),
+        },
+    );
+    let issuer = format!("{}/issuer", fixture.mock.base);
+    fixture
+        .oauth
+        .complete_oauth_callback(&start.state, "cimd-code", Some(&issuer), now_ms())
+        .await
+        .unwrap();
+    // The mock refuses a client secret and any client it does not know.
+    let refreshed = fixture
+        .oauth
+        .get_valid_upstream_auth_header(&fixture.service, now_ms() + 4_000_000)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.header.unwrap().1, "Bearer rotated-access");
+    assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 1);
+    assert!(fixture.mock.registrations.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn registration_is_the_fallback_and_a_static_client_comes_first() {
+    let supported = json!({"client_id_metadata_document_supported": true});
+    let secret_only = json!({
+        "client_id_metadata_document_supported": true,
+        "token_endpoint_auth_methods_supported": ["client_secret_post"],
+        // Shows which path ran: registration is then impossible.
+        "registration_endpoint": null,
+    });
+    let public = server_callback("https://mast.example");
+    let fixture = Fixture::new().await;
+    let start = async |metadata: &Value, options: OAuthFlowOptions<'_>| {
+        *fixture.mock.metadata.lock().unwrap() = metadata.clone();
+        fixture
+            .oauth
+            .start_oauth_flow(&fixture.service, &fixture.user.id, options)
+            .await
+            .map(|started| started.registration_method)
+    };
+    let paste = |uri| OAuthFlowOptions {
+        callback_mode: OAuthCallbackMode::PasteRedirect,
+        custom_redirect_uri: Some(uri),
+        ..public
+    };
+    let cases = [
+        ("unsupported", json!({}), public),
+        (
+            "preferred",
+            supported.clone(),
+            OAuthFlowOptions {
+                prefer_dcr: true,
+                ..public
+            },
+        ),
+        (
+            "pasted",
+            supported.clone(),
+            paste("http://127.0.0.1:4545/callback"),
+        ),
+        (
+            "pasted published URI",
+            supported.clone(),
+            paste("https://mast.example/oauth/callback"),
+        ),
+        (
+            "local HTTPS",
+            supported.clone(),
+            server_callback("https://localhost:8443"),
+        ),
+        (
+            "local HTTP",
+            supported.clone(),
+            OAuthFlowOptions {
+                public_base_url: "http://127.0.0.1:8443",
+                ..paste("http://127.0.0.1:8443/oauth/callback")
+            },
+        ),
+    ];
+    let expected = cases.len();
+    for (name, metadata, options) in cases {
+        let kind = start(&metadata, options).await.unwrap();
+        assert_eq!(kind, RegistrationKind::Dcr, "{name}");
+    }
+    assert_eq!(fixture.mock.registrations.lock().await.len(), expected);
+    assert!(start(&secret_only, public).await.is_err());
+
+    let mut unspecified = supported.clone();
+    unspecified["token_endpoint_auth_methods_supported"] = Value::Null;
+    let kind = start(&unspecified, public).await.unwrap();
+    assert_eq!(kind, RegistrationKind::Cimd);
+
+    let expires = now_ms() + 3_600_000;
+    fixture
+        .seed_tokens(&fixture.service, "primary-access", None, expires)
+        .await;
+    let kind = start(&supported, public).await.unwrap();
+    assert_eq!(kind, RegistrationKind::Static);
+    assert_eq!(fixture.mock.registrations.lock().await.len(), expected);
+}
+
+#[tokio::test]
+async fn discovery_requires_an_explicit_pkce_s256_method() {
+    use mast_egress::EgressPolicy;
+
+    let fixture = Fixture::new().await;
+    let resource = format!("{}/mcp", fixture.mock.base);
+    for methods in [Value::Null, json!([]), json!(["plain"])] {
+        *fixture.mock.metadata.lock().unwrap() =
+            json!({"code_challenge_methods_supported": methods});
+        let result = fixture
+            .oauth
+            .discover_metadata(&resource, &EgressPolicy::new(Vec::new(), true))
+            .await;
+        assert!(
+            matches!(&result, Err(MastError::Upstream(m)) if m.contains("S256")),
+            "{methods}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn discovery_tries_the_well_known_locations_in_order() {
+    use mast_egress::EgressPolicy;
+
+    const LOCATIONS: [&str; 3] = [
+        "/.well-known/oauth-authorization-server/tenant",
+        "/.well-known/openid-configuration/tenant",
+        "/tenant/.well-known/openid-configuration",
+    ];
+    for serving in 0..LOCATIONS.len() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let resource = format!("{base}/mcp");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = Router::new().fallback(move |uri: http::Uri| {
+            let (base, log) = (base.clone(), log.clone());
+            async move {
+                let path = uri.path().to_owned();
+                if path == "/.well-known/oauth-protected-resource/mcp" {
+                    return Json(json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [format!("{base}/tenant")],
+                    }))
+                    .into_response();
+                }
+                let found = path == LOCATIONS[serving];
+                log.lock().unwrap().push(path);
+                if found {
+                    return Json(json!({
+                        "issuer": format!("{base}/tenant"),
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"),
+                        "code_challenge_methods_supported": ["S256"],
+                    }))
+                    .into_response();
+                }
+                // A web app that answers every unknown path with its page.
+                "<!doctype html>".into_response()
+            }
+        });
+        let _server = Server(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let fixture = Fixture::new().await;
+        let metadata = fixture
+            .oauth
+            .discover_metadata(&resource, &EgressPolicy::new(Vec::new(), true))
+            .await
+            .unwrap();
+        assert!(!metadata.client_id_metadata_document_supported);
+        assert_eq!(*seen.lock().unwrap(), LOCATIONS[..=serving]);
+    }
 }
