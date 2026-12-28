@@ -5,7 +5,8 @@
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
-use http::StatusCode;
+use http::header::WWW_AUTHENTICATE;
+use http::{HeaderValue, StatusCode};
 use mast_core::MastError;
 use serde_json::{Value, json};
 
@@ -17,6 +18,8 @@ pub struct ApiError {
     pub code: &'static str,
     pub message: String,
     pub details: Value,
+    /// The caller failed Agent authentication, so the response carries a Bearer challenge.
+    agent_challenge: bool,
 }
 
 impl ApiError {
@@ -26,6 +29,7 @@ impl ApiError {
             code,
             message: message.into(),
             details: json!({}),
+            agent_challenge: false,
         }
     }
 
@@ -36,6 +40,25 @@ impl ApiError {
 
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    /// `401 unauthorized` with `WWW-Authenticate: Bearer realm="mast"`: a missing, invalid or
+    /// revoked Agent token. Nothing else may send this challenge, because clients answer it by
+    /// discarding their token and starting a new OAuth flow with MAST.
+    pub fn agent_unauthorized() -> Self {
+        Self {
+            agent_challenge: true,
+            ..Self::unauthorized("Valid Agent token required")
+        }
+    }
+
+    /// For errors of the MCP gateway and the brokers, which check the Agent again. Their only
+    /// `Unauthorized` is that check; upstream Credential failures are `UpstreamAuth`.
+    pub fn from_agent_plane(error: MastError) -> Self {
+        match error {
+            MastError::Unauthorized(_) => Self::agent_unauthorized(),
+            other => other.into(),
+        }
     }
 
     /// `401 unauthorized` signalling that the active login MFA challenge is terminal
@@ -103,6 +126,10 @@ impl From<MastError> for ApiError {
             }
             // mast-mcp builds upstream errors from fixed, secret-free strings.
             MastError::Upstream(m) => Self::new(StatusCode::BAD_GATEWAY, "internal_error", m),
+            // Also fixed strings, from mast-mcp and mast-broker.
+            MastError::UpstreamAuth(m) => {
+                Self::new(StatusCode::BAD_GATEWAY, "upstream_auth_failed", m)
+            }
             MastError::Crypto(_) | MastError::Storage(_) | MastError::Internal(_) => {
                 tracing::error!(kind = error.api_code(), "internal error: {error}");
                 Self::internal()
@@ -139,12 +166,19 @@ fn conflict_message(raw: &str) -> String {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.status,
             Json(json!({
                 "error": { "code": self.code, "message": self.message, "details": self.details }
             })),
         )
-            .into_response()
+            .into_response();
+        if self.agent_challenge {
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"mast\""),
+            );
+        }
+        response
     }
 }

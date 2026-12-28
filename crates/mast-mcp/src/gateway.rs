@@ -7,6 +7,7 @@ mod legacy;
 mod policy;
 mod rpc;
 mod sessions;
+mod stream;
 mod transport;
 
 use std::collections::HashMap;
@@ -25,7 +26,8 @@ use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
 use crate::jit_hook::JitApprovalHook;
-use crate::oauth::{OAuthManager, service_endpoint};
+use crate::oauth::{OAuthManager, service_endpoint, upstream};
+use crate::sse;
 use legacy::LegacySession;
 use sessions::{
     HttpSession, PooledKey, PooledSession, SESSION_HEADER, SessionKey, session_header,
@@ -190,6 +192,17 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 && let Some(session) = downstream
             {
                 set_session_header(&mut headers, session)?;
+            }
+            if req.method == Method::GET && response.status().is_success() {
+                // Anything but an event stream cannot be filtered.
+                if !sse::is_sse(response.headers()) {
+                    return Err(upstream("Upstream MCP GET did not return an SSE stream"));
+                }
+                return Ok(McpHttpResponse {
+                    status: response.status(),
+                    headers,
+                    body: McpResponseBody::Stream(self.filtered_events(&access, response)),
+                });
             }
             return Ok(proxy_response(response, headers));
         }

@@ -12,12 +12,15 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
   ```json
   {
     "error": {
-      "code": "unauthorized | forbidden | step_up_required | vault_locked | not_found | conflict | validation_error | rate_limited | internal_error",
+      "code": "unauthorized | forbidden | step_up_required | vault_locked | not_found | conflict | validation_error | rate_limited | upstream_auth_failed | internal_error",
       "message": "Human-readable message (never contains secret values)",
       "details": {}
     }
   }
   ```
+  - `502 upstream_auth_failed`: MAST could not authenticate to an upstream, because its Credential is missing, expired, unusable or was refused. It is never `401`: a `401` is always about the caller's own session or token, except on `/proxy/...`, which passes upstream statuses on.
+  - Other upstream failures are `502 internal_error`.
+  - `WWW-Authenticate: Bearer realm="mast"` is sent only when Agent authentication fails. An upstream's challenge is never passed on by `/mcp/...` or `/proxy/...`.
 
 ---
 
@@ -168,6 +171,7 @@ type VaultDto = {
 - `POST /api/v1/services/:id/tools/sync` → `{ "service": ServiceDto, "tools": DiscoveredToolDto[], "changes": ToolCatalogChanges }`
   - `changes` compares the new catalog with the cached one and is recorded in the `service.tools_synced` Audit Event. A Policy Rule for a changed tool still applies.
   - `409 conflict` if, while the tools were being fetched, the Service's configuration changed (they may be another endpoint's) or another sync finished (they may be older). The cached catalog is left alone; sync again.
+  - `502 upstream_auth_failed` if the Service has no usable Credential or the upstream refuses it.
   - `502` if a tool name repeats on any page, or the catalog exceeds 2000 tools or 16 MiB. The cached catalog is then kept.
 - `GET /api/v1/services/:id/presets` (optional `?preset=...&grant_id=...`) → `ServicePresetsResponse`
   - What each Grant Preset suggests for this Service. Any Vault member may read it. It uses the cached tool catalog only: it works on a locked Vault, never contacts the upstream and saves nothing. Save the rules with `POST /grants` or `PUT /grants/:id/rules`.
@@ -546,6 +550,12 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - `GET /mcp/:vault/:service/sse` & `POST /mcp/:vault/:service/messages` (legacy SSE)
 - `POST | GET | DELETE /mcp/u/:username/:vault/:service` (explicit multi-user disambiguation)
 - **Capabilities:** a tool's capability is its name, a prompt's is `prompt:<name>` and a resource's is `resource:<uri>`. Tools whose own name starts with `prompt:` or `resource:` are left out of `tools/list` and refused by `tools/call`, so a rule for a prompt or resource can never authorize a tool.
+- **Upstream responses:** `2xx` bodies are passed on. For anything else the upstream's body is discarded, because error pages can repeat the injected Credential:
+  - `401`, `403` and `407` (after one refresh and retry for OAuth) → `502 upstream_auth_failed`; `3xx` → `502 internal_error`. Redirects are never followed.
+  - Other `4xx` and `5xx` keep their status with a generic JSON error, including `404` for a lost session and `405` for an unsupported `GET` or `DELETE`. A `Retry-After` in seconds is kept on `429` and `503`.
+  - MAST asks for `Accept-Encoding: identity` and refuses any other `Content-Encoding` with `502`.
+- **Event streams** (`GET`, Streamable HTTP and legacy SSE): tools, resources, resource templates and prompts the Agent may not use are removed from every message, using the Grant and Policy Rules in effect when it arrives. A batched or unreadable message ends the stream, and a `GET` answered with another content type is a `502`.
+- **Bundles** repeat a call in a new upstream session only after `404`, never after `400`, so a call cannot run twice.
 
 ---
 

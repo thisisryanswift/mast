@@ -1296,7 +1296,13 @@ async fn configured_static_auth_and_credential_free_services_broker_only_their_o
             "x-mock-api-key",
             HeaderValue::from_static("downstream-injected"),
         );
-        let response = fixture.gateway.handle_streamable_http(req).await.unwrap();
+        let response = fixture.gateway.handle_streamable_http(req).await;
+        if mode == AuthMode::None {
+            // The upstream's 401 is not about the Agent's token.
+            assert!(matches!(response, Err(MastError::UpstreamAuth(_))));
+            continue;
+        }
+        let response = response.unwrap();
         match mode {
             AuthMode::StaticBearer => {
                 assert_eq!(json_body(response).await["result"]["account"], "primary")
@@ -1304,7 +1310,6 @@ async fn configured_static_auth_and_credential_free_services_broker_only_their_o
             AuthMode::StaticHeader => {
                 assert_eq!(json_body(response).await["result"]["account"], "header")
             }
-            AuthMode::None => assert_eq!(response.status, StatusCode::UNAUTHORIZED),
             _ => unreachable!(),
         }
     }
@@ -1991,12 +1996,8 @@ async fn upstreams_on_private_addresses_need_an_explicit_egress_setting() {
     let url = format!("{}/mcp", fixture.mock.base);
     reconfigure(&mut fixture, url, r#"{"allow_cidrs":["127.0.0.1/32"]}"#).await;
     let request = fixture.request(Method::GET, json!({}));
-    let response = fixture
-        .gateway
-        .handle_streamable_http(request)
-        .await
-        .unwrap();
-    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    let response = fixture.gateway.handle_streamable_http(request).await;
+    assert!(matches!(response, Err(MastError::UpstreamAuth(_))));
 }
 
 #[tokio::test]

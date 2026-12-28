@@ -153,8 +153,6 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         {
             return Ok(response);
         }
-        // The upstream forgot or rejected the session: re-initialize and retry once.
-        drop(response);
         {
             let mut sessions = self.pooled_sessions.lock().await;
             if sessions
@@ -164,6 +162,13 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 sessions.remove(&key);
             }
         }
+        // Only 404 says the session is gone and the call did not run. A 400 may follow a side
+        // effect, and a single-use Lease covers one execution. Some upstreams do answer 400
+        // for a lost session, so the next call starts a new one.
+        if response.status() != StatusCode::NOT_FOUND {
+            return Ok(response);
+        }
+        drop(response);
         let session = self.open_pooled(req, access, transport, auth, &key).await?;
         self.send_in_session(req, access, transport, auth, &session)
             .await

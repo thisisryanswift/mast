@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{ACCEPT, CONTENT_TYPE};
+use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use mast_core::*;
 use mast_store::Store;
@@ -11,14 +11,16 @@ use reqwest::Response;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::access::CallAccess;
+use super::access::{CallAccess, require_service};
 use super::audit::AuditOutcome;
-use super::catalog::filter_catalog;
+use super::catalog::filter_catalogs;
 use super::policy::Inspection;
 use super::rpc::Rpc;
 use super::sessions::{SESSION_HEADER, response_session};
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
-use crate::oauth::{UpstreamAuthHeader, send_error, service_egress_policy, upstream};
+use crate::oauth::{
+    UpstreamAuthHeader, send_error, service_egress_policy, upstream, upstream_auth,
+};
 use crate::sse::{self, BodyStream};
 
 pub(super) const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -100,7 +102,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await
             .map_err(|_| sse::stream_error())??;
         match (value.get("result"), value.get("error")) {
-            (Some(_), None) => filter_catalog(&mut value, Some(&access.grant), &rules, req.now_ms)?,
+            (Some(result), None) if result.get("tools").is_some() => {
+                filter_catalogs(&mut value, Some(&access.grant), &rules, req.now_ms)?;
+            }
             (None, Some(_)) => {}
             _ => return Err(upstream("Invalid upstream tools/list response")),
         }
@@ -150,6 +154,11 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         })
     }
 
+    /// Sends with one OAuth refresh and retry if the upstream answers 401.
+    ///
+    /// Returns only responses an Agent may learn the status of; see [`check_response`]. The
+    /// body of an unsuccessful one is still the upstream's, so pass it on only through
+    /// [`proxy_response`].
     pub(super) async fn send(
         &self,
         req: &McpHttpRequest,
@@ -165,10 +174,34 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .oauth
                 .refresh_after_unauthorized(service, auth, req.now_ms)
                 .await?;
-            self.keyring.get(&service.vault_id)?;
-            return self.send_once(req, service, transport, &refreshed).await;
+            // The refresh took a while, and the caller read the Service before the first send.
+            let current = self.reload_unchanged(service).await?;
+            self.keyring.get(&current.vault_id)?;
+            let response = self.send_once(req, &current, transport, &refreshed).await?;
+            return check_response(response);
         }
-        Ok(response)
+        check_response(response)
+    }
+
+    /// The saved Service, if requests prepared for `seen` may still be sent to it.
+    async fn reload_unchanged(&self, seen: &Service) -> MastResult<Service> {
+        let current = self
+            .store
+            .get_service_by_id(&seen.id)
+            .await?
+            .ok_or_else(|| MastError::NotFound("Service".into()))?;
+        require_service(&current)?;
+        if current.vault_id != seen.vault_id
+            || current.auth_mode != seen.auth_mode
+            || current.upstream_url != seen.upstream_url
+            // Holds the egress policy.
+            || current.config_json != seen.config_json
+        {
+            return Err(MastError::Conflict(
+                "Service configuration changed; retry".into(),
+            ));
+        }
+        Ok(current)
     }
 
     /// Sends once and waits for the response headers. Methods a human or a slow tool may
@@ -193,7 +226,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 } else {
                     ACCEPT_MCP
                 },
-            );
+            )
+            .header(ACCEPT_ENCODING, "identity");
         if let Some(value) = req.headers.get(PROTOCOL_HEADER) {
             request = request.header(PROTOCOL_HEADER, value.clone());
         }
@@ -235,6 +269,56 @@ pub(super) fn may_run_long(req: &McpHttpRequest) -> bool {
             }))
 }
 
+/// Refuses responses that must not reach an Agent in any form.
+///
+/// A 401, 403 or 407 is about MAST's Credential. Passed on, it would tell the Agent that its
+/// own token is bad. Redirects are never followed. Other statuses describe the request, and
+/// clients act on some: 404 ends a session and 405 means there is no GET stream.
+fn check_response(response: Response) -> MastResult<Response> {
+    let status = response.status();
+    if matches!(
+        status,
+        StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    ) {
+        return Err(upstream_auth("Upstream MCP server refused the Credential"));
+    }
+    if status.is_redirection() || status.is_informational() {
+        return Err(upstream("Upstream MCP server returned an unusable status"));
+    }
+    // MAST asked for `identity` and cannot inspect anything else.
+    let encoded = response
+        .headers()
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .any(|value| {
+            !value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .all(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+            })
+        });
+    if encoded {
+        return Err(upstream("Upstream MCP server returned an encoded response"));
+    }
+    Ok(response)
+}
+
+/// `Retry-After` in seconds, if the upstream sent a usable one with a status it applies to.
+fn retry_after(response: &Response) -> Option<HeaderValue> {
+    if !matches!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return None;
+    }
+    let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
+    let digits = value.bytes().all(|byte| byte.is_ascii_digit());
+    let seconds: u32 = value.parse().ok().filter(|_| digits)?;
+    Some(seconds.into())
+}
+
 pub(super) fn response_headers(response: &Response) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Some(content_type) = response.headers().get(CONTENT_TYPE) {
@@ -243,8 +327,26 @@ pub(super) fn response_headers(response: &Response) -> HeaderMap {
     headers
 }
 
-pub(super) fn proxy_response(response: Response, headers: HeaderMap) -> McpHttpResponse {
+/// Streams a successful response. Of any other, only the status and `Retry-After` pass:
+/// upstream error pages can echo the request, including the injected Credential.
+pub(super) fn proxy_response(response: Response, mut headers: HeaderMap) -> McpHttpResponse {
     let status = response.status();
+    if !status.is_success() {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(seconds) = retry_after(&response) {
+            headers.insert(RETRY_AFTER, seconds);
+        }
+        let error = json!({"error": {
+            "code": "internal_error",
+            "message": "Upstream MCP server returned an error",
+            "details": {},
+        }});
+        return McpHttpResponse {
+            status,
+            headers,
+            body: McpResponseBody::Bytes(error.to_string().into()),
+        };
+    }
     let body: BodyStream = sse::response_stream(response);
     McpHttpResponse {
         status,

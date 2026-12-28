@@ -965,7 +965,7 @@ fn status_for_error(error: MastError) -> StatusCode {
         }
         MastError::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
         MastError::VaultLocked(_) => StatusCode::LOCKED,
-        MastError::Upstream(_) => StatusCode::BAD_GATEWAY,
+        MastError::Upstream(_) | MastError::UpstreamAuth(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

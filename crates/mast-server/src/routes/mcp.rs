@@ -11,8 +11,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use http::header::WWW_AUTHENTICATE;
-use http::{HeaderMap, HeaderValue, Method};
+use http::{HeaderMap, Method};
 use mast_core::*;
 use mast_mcp::{BundleHttpRequest, McpHttpRequest, McpHttpResponse, McpResponseBody};
 use mast_store::{BundleRepo, UserRepo};
@@ -249,7 +248,7 @@ async fn dispatch(
                 .await
         }
     };
-    result.map_err(ApiError::from)
+    result.map_err(ApiError::from_agent_plane)
 }
 
 /// `POST /mcp/bundles/{bundle}`: curated Bundle endpoint (owned first, then a uniquely granted foreign Bundle).
@@ -343,7 +342,7 @@ async fn dispatch_bundle(
             now_ms: now,
         })
         .await
-        .map_err(ApiError::from)
+        .map_err(ApiError::from_agent_plane)
 }
 
 async fn agent_has_bundle_grant(
@@ -380,22 +379,5 @@ fn into_axum(response: McpHttpResponse) -> Response {
     let mut out = Response::new(body);
     *out.status_mut() = response.status;
     *out.headers_mut() = response.headers;
-    if response.status == http::StatusCode::UNAUTHORIZED {
-        out.headers_mut().insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer realm=\"mast\""),
-        );
-    }
     out
-}
-
-/// `401` responses for the MCP plane advertise the Bearer scheme.
-pub fn with_bearer_challenge(mut response: Response) -> Response {
-    if response.status() == http::StatusCode::UNAUTHORIZED {
-        response.headers_mut().insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer realm=\"mast\""),
-        );
-    }
-    response
 }

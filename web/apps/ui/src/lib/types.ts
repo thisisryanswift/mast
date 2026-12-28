@@ -9,6 +9,7 @@ export type ErrorCode =
   | "conflict"
   | "validation_error"
   | "rate_limited"
+  | "upstream_auth_failed"
   | "internal_error";
 
 export type ErrorEnvelope = {

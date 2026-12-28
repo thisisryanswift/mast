@@ -141,7 +141,14 @@ impl EgressClient {
     /// Starts a request, refusing a prohibited IP literal before anything is sent.
     pub fn request(&self, method: Method, url: Url) -> MastResult<GuardedRequest> {
         check_url_literal(&url, &self.policy)?;
-        Ok(GuardedRequest(self.client.request(method, url)))
+        let target = Target {
+            method: method.clone(),
+            origin: url.origin().ascii_serialization(),
+        };
+        Ok(GuardedRequest {
+            request: self.client.request(method, url),
+            target,
+        })
     }
 
     pub fn get(&self, url: Url) -> MastResult<GuardedRequest> {
@@ -155,11 +162,39 @@ impl EgressClient {
 
 /// A request whose URL has passed [`check_url_literal`] and can no longer change. Wraps
 /// [`RequestBuilder`] because that type gives out its unguarded client (`build_split`).
-#[derive(Debug)]
 #[must_use = "a request does nothing until it is sent"]
-pub struct GuardedRequest(RequestBuilder);
+pub struct GuardedRequest {
+    request: RequestBuilder,
+    target: Target,
+}
+
+/// The parts of a request that are safe to print.
+struct Target {
+    method: Method,
+    /// Scheme, host and port, without userinfo.
+    origin: String,
+}
+
+/// Paths, queries, headers and bodies can all hold secrets, such as ntfy topics, webhook
+/// tokens and Credentials.
+impl fmt::Debug for GuardedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardedRequest")
+            .field("method", &self.target.method)
+            .field("origin", &self.target.origin)
+            .field("rest", &"[REDACTED]")
+            .finish()
+    }
+}
 
 impl GuardedRequest {
+    fn map(self, change: impl FnOnce(RequestBuilder) -> RequestBuilder) -> Self {
+        Self {
+            request: change(self.request),
+            target: self.target,
+        }
+    }
+
     pub fn header<K, V>(self, name: K, value: V) -> Self
     where
         HeaderName: TryFrom<K>,
@@ -167,37 +202,37 @@ impl GuardedRequest {
         HeaderValue: TryFrom<V>,
         <HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
     {
-        Self(self.0.header(name, value))
+        self.map(|request| request.header(name, value))
     }
 
     pub fn basic_auth(self, username: &str, password: Option<&str>) -> Self {
-        Self(self.0.basic_auth(username, password))
+        self.map(|request| request.basic_auth(username, password))
     }
 
     pub fn bearer_auth(self, token: &str) -> Self {
-        Self(self.0.bearer_auth(token))
+        self.map(|request| request.bearer_auth(token))
     }
 
     pub fn body(self, body: impl Into<Body>) -> Self {
-        Self(self.0.body(body))
+        self.map(|request| request.body(body))
     }
 
     pub fn json<T: Serialize + ?Sized>(self, json: &T) -> Self {
-        Self(self.0.json(json))
+        self.map(|request| request.json(json))
     }
 
     pub fn form<T: Serialize + ?Sized>(self, form: &T) -> Self {
-        Self(self.0.form(form))
+        self.map(|request| request.form(form))
     }
 
     /// Whole-request timeout, overriding [`EgressTimeouts::total`].
     pub fn timeout(self, timeout: Duration) -> Self {
-        Self(self.0.timeout(timeout))
+        self.map(|request| request.timeout(timeout))
     }
 
     /// Names are resolved and checked here. See [`blocked_error`] for refusals.
     pub async fn send(self) -> Result<Response, reqwest::Error> {
-        self.0.send().await
+        self.request.send().await
     }
 }
 
@@ -264,4 +299,31 @@ pub fn blocked_error(error: &reqwest::Error) -> Option<MastError> {
         source = cause.source();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_of_a_request_holds_no_secrets() {
+        let client = EgressClientPool::new()
+            .client(&EgressPolicy::default(), EgressTimeouts::default())
+            .unwrap();
+        let url =
+            "https://user:url-password@hooks.example.test:8443/path-secret?token=query-secret";
+        let request = client
+            .post(url.parse().unwrap())
+            .unwrap()
+            .header("x-api-key", "header-secret")
+            .bearer_auth("bearer-secret")
+            .body("body-secret");
+        let printed = format!("{request:?} {request:#?}");
+        for secret in ["secret", "password", "user", "x-api-key", "token"] {
+            assert!(!printed.contains(secret), "{secret}: {printed}");
+        }
+        for shown in ["POST", "https://hooks.example.test:8443", "[REDACTED]"] {
+            assert!(printed.contains(shown), "{shown}: {printed}");
+        }
+    }
 }

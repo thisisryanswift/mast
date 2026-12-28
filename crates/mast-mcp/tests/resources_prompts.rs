@@ -6,7 +6,7 @@ use common::{Server, TestHook, create_agent, json_body};
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -276,6 +276,30 @@ async fn bundle_initializes_stateful_upstream_sessions_and_recovers_from_stale_o
     assert_eq!(tool_events, 4);
 }
 
+#[tokio::test]
+async fn bundle_calls_answered_with_400_run_once_and_leave_the_session() {
+    let f = Fixture::new().await;
+    f.bundle(tool_call("state__echo")).await.unwrap();
+    f.mock.calls.lock().await.clear();
+
+    // The upstream may have acted before it answered, so the call must not run again.
+    f.mock.reject_calls.store(true, Ordering::SeqCst);
+    let rejected = f.bundle(tool_call("state__echo")).await.unwrap();
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    assert_eq!(f.upstream_methods("stateful").await, ["tools/call"]);
+
+    // The 400 may have meant a lost session: the next call does not depend on it.
+    f.mock.reject_calls.store(false, Ordering::SeqCst);
+    f.mock.sessions.lock().await.clear();
+    f.mock.calls.lock().await.clear();
+    let next = json_body(f.bundle(tool_call("state__echo")).await.unwrap()).await;
+    assert_eq!(next["result"]["echo"], "echo");
+    assert_eq!(
+        f.upstream_methods("stateful").await,
+        ["initialize", "notifications/initialized", "tools/call"]
+    );
+}
+
 fn rpc(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
 }
@@ -535,6 +559,8 @@ struct Mock {
     sessions: Mutex<HashSet<String>>,
     initialized: Mutex<HashSet<String>>,
     next_session: AtomicUsize,
+    /// Answer every `tools/call` with 400.
+    reject_calls: AtomicBool,
 }
 
 impl Mock {
@@ -566,6 +592,9 @@ async fn mock_upstream(
         .push((service.clone(), method.clone(), session.clone()));
     if headers[AUTHORIZATION] != format!("Bearer {service}-secret") {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if method == "tools/call" && mock.reject_calls.load(Ordering::SeqCst) {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let reply = |result: Value| {
         axum::Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":result})).into_response()

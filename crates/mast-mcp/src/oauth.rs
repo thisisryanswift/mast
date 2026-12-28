@@ -162,7 +162,7 @@ pub struct UpstreamAuthHeader {
 impl UpstreamAuthHeader {
     fn new(credential: &Credential, name: HeaderName, value: &str) -> MastResult<Self> {
         let mut value = HeaderValue::from_str(value)
-            .map_err(|_| MastError::Unauthorized("Invalid upstream Credential header".into()))?;
+            .map_err(|_| MastError::UpstreamAuth("Invalid upstream Credential header".into()))?;
         value.set_sensitive(true);
         Ok(Self {
             header: Some((name, value)),
@@ -841,7 +841,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                     .expires_at
                     .is_some_and(|expires| expires <= now_ms)
                 {
-                    return Err(MastError::Unauthorized(
+                    return Err(MastError::UpstreamAuth(
                         "Expired upstream Credential".into(),
                     ));
                 }
@@ -853,22 +853,10 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                     .as_ref()
                     .and_then(|name| HeaderName::from_bytes(name.as_bytes()).ok())
                     .ok_or_else(|| {
-                        MastError::Unauthorized("Invalid static Credential header".into())
+                        MastError::UpstreamAuth("Invalid static Credential header".into())
                     })?;
-                if matches!(
-                    name.as_str(),
-                    "host"
-                        | "content-length"
-                        | "transfer-encoding"
-                        | "connection"
-                        | "mcp-session-id"
-                        | "mcp-protocol-version"
-                        | "content-type"
-                        | "accept"
-                        | "last-event-id"
-                ) || secret.value.is_empty()
-                {
-                    return Err(MastError::Unauthorized(
+                if reserved_header(&name) || secret.value.is_empty() {
+                    return Err(MastError::UpstreamAuth(
                         "Invalid static Credential header".into(),
                     ));
                 }
@@ -879,7 +867,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 credential_id: None,
                 generation: None,
             }),
-            _ => Err(MastError::Unauthorized(
+            _ => Err(MastError::UpstreamAuth(
                 "Unsupported MCP authentication mode".into(),
             )),
         }
@@ -950,7 +938,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         require_oauth(service)?;
         let generation = rejected
             .generation
-            .ok_or_else(|| MastError::Unauthorized("Missing rejected OAuth Credential".into()))?;
+            .ok_or_else(|| MastError::UpstreamAuth("Missing rejected OAuth Credential".into()))?;
         self.refresh(service, now_ms, Some(generation), true).await
     }
 
@@ -978,7 +966,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             if !forced && !expired {
                 return Ok(current);
             }
-            return Err(MastError::Unauthorized(
+            return Err(MastError::UpstreamAuth(
                 "OAuth refresh token unavailable".into(),
             ));
         };
@@ -1058,7 +1046,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             let id = form_encode(&client.client_id);
             let secret =
                 form_encode(client.client_secret.as_deref().ok_or_else(|| {
-                    MastError::Unauthorized("Missing OAuth client secret".into())
+                    MastError::UpstreamAuth("Missing OAuth client secret".into())
                 })?);
             request = request.basic_auth(id.expose_secret(), Some(secret.expose_secret()));
         } else {
@@ -1115,7 +1103,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
     ) -> MastResult<(Credential, T)> {
         self.read_payload(service, kind)
             .await?
-            .ok_or_else(|| MastError::Unauthorized("Missing upstream Credential".into()))
+            .ok_or_else(|| MastError::UpstreamAuth("Missing upstream Credential".into()))
     }
 
     async fn read_payload<T: DeserializeOwned>(
@@ -1395,17 +1383,40 @@ fn validate_tokens(tokens: &OAuth21TokenPayload) -> MastResult<()> {
             .bytes()
             .all(|byte| byte.is_ascii_graphic())
     {
-        return Err(MastError::Unauthorized("Invalid OAuth bearer token".into()));
+        return Err(MastError::UpstreamAuth("Invalid OAuth bearer token".into()));
     }
     Ok(())
 }
 
 fn bearer(credential: &Credential, token: &str) -> MastResult<UpstreamAuthHeader> {
     if token.is_empty() {
-        return Err(MastError::Unauthorized("Empty upstream Credential".into()));
+        return Err(MastError::UpstreamAuth("Empty upstream Credential".into()));
     }
     let value = SecretString::new(format!("Bearer {token}"));
     UpstreamAuthHeader::new(credential, AUTHORIZATION, value.expose_secret())
+}
+
+/// Headers MAST or the HTTP client sets, or that change how a message is framed or read. A
+/// static Credential in one of these would conflict with the transport.
+fn reserved_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "accept"
+            | "accept-encoding"
+            | "connection"
+            | "content-length"
+            | "content-type"
+            | "cookie"
+            | "host"
+            | "last-event-id"
+            | "mcp-protocol-version"
+            | "mcp-session-id"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
 }
 
 fn require_oauth(service: &Service) -> MastResult<()> {
@@ -1514,6 +1525,10 @@ async fn read_json<T: DeserializeOwned>(response: Response) -> MastResult<T> {
 
 pub(crate) fn upstream(reason: &str) -> MastError {
     MastError::Upstream(reason.into())
+}
+
+pub(crate) fn upstream_auth(reason: &str) -> MastError {
+    MastError::UpstreamAuth(reason.into())
 }
 
 #[cfg(test)]

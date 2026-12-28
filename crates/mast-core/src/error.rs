@@ -37,6 +37,11 @@ pub enum MastError {
     #[error("upstream error: {0}")]
     Upstream(String),
 
+    /// MAST could not authenticate to an upstream: its Credential is missing, expired,
+    /// unusable or was refused. Never an authentication failure of the caller.
+    #[error("upstream authentication failed: {0}")]
+    UpstreamAuth(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -52,6 +57,7 @@ impl MastError {
             Self::Conflict(_) => "conflict",
             Self::Validation(_) => "validation_error",
             Self::RateLimited(_) => "rate_limited",
+            Self::UpstreamAuth(_) => "upstream_auth_failed",
             Self::Crypto(_) | Self::Storage(_) | Self::Upstream(_) | Self::Internal(_) => {
                 "internal_error"
             }

@@ -41,7 +41,7 @@ pub async fn ca_pubkey(
     } else {
         let auth = authenticate(&headers, &state)
             .await?
-            .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
+            .ok_or_else(ApiError::agent_unauthorized)?;
         member_service(&state, &auth, &id).await?.1
     };
     if service.service_kind != ServiceKind::SshTarget {
@@ -53,7 +53,7 @@ pub async fn ca_pubkey(
         .await
         .map_err(|error| match error {
             // A missing CA key is not an authentication failure.
-            MastError::Unauthorized(_) => ApiError::not_found("SSH CA not found"),
+            MastError::UpstreamAuth(_) => ApiError::not_found("SSH CA not found"),
             other => other.into(),
         })?;
     Ok(Json(
@@ -203,7 +203,7 @@ pub async fn checkout(
                     // broker re-checks everything else, but never sees the token.
                     let current = authenticate_agent(&state, &headers, &path, now_ms()).await?;
                     if current.id != agent.id {
-                        return Err(ApiError::unauthorized("Valid Agent token required"));
+                        return Err(ApiError::agent_unauthorized());
                     }
                     checkout(true).await
                 }
@@ -235,12 +235,10 @@ pub async fn checkout(
 }
 
 /// Broker refusals map onto the API envelope. A missing Credential is reported as a
-/// `404` rather than an Agent authentication failure.
+/// `404`: these endpoints hand out Credential material and contact no upstream.
 fn broker_error(error: MastError) -> ApiError {
     match error {
-        MastError::Unauthorized(message) if message.contains("Credential") => {
-            ApiError::not_found("Credential not found")
-        }
-        other => other.into(),
+        MastError::UpstreamAuth(_) => ApiError::not_found("Credential not found"),
+        other => ApiError::from_agent_plane(other),
     }
 }

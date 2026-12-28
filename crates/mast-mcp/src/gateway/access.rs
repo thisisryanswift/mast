@@ -35,25 +35,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         service_id: &ServiceId,
         now_ms: i64,
     ) -> MastResult<Option<(Service, Grant)>> {
-        let Some(agent) = self.store.get_agent_by_id(agent_id).await? else {
-            return Ok(None);
-        };
-        let Some(service) = self
-            .store
-            .get_service_by_id(service_id)
-            .await?
-            .filter(|service| require_service(service).is_ok())
-        else {
-            return Ok(None);
-        };
-        let Some(vault) = self.store.get_vault_by_id(&service.vault_id).await? else {
-            return Ok(None);
-        };
-        Ok(
-            authorize_service(&*self.store, &agent, &vault, &service, now_ms)
-                .await?
-                .map(|grant| (service, grant)),
-        )
+        current_grant(&*self.store, agent_id, service_id, now_ms).await
     }
 
     pub(super) async fn authorize(&self, req: &McpHttpRequest) -> MastResult<CallAccess> {
@@ -94,4 +76,29 @@ pub(crate) fn require_service(service: &Service) -> MastResult<()> {
         return Err(MastError::NotFound("MCP Service".into()));
     }
     Ok(())
+}
+
+/// See [`McpGateway::granted_service`].
+pub(super) async fn current_grant<S: Store + ?Sized>(
+    store: &S,
+    agent_id: &AgentId,
+    service_id: &ServiceId,
+    now_ms: i64,
+) -> MastResult<Option<(Service, Grant)>> {
+    let Some(agent) = store.get_agent_by_id(agent_id).await? else {
+        return Ok(None);
+    };
+    let Some(service) = store
+        .get_service_by_id(service_id)
+        .await?
+        .filter(|service| require_service(service).is_ok())
+    else {
+        return Ok(None);
+    };
+    let Some(vault) = store.get_vault_by_id(&service.vault_id).await? else {
+        return Ok(None);
+    };
+    Ok(authorize_service(store, &agent, &vault, &service, now_ms)
+        .await?
+        .map(|grant| (service, grant)))
 }

@@ -1925,7 +1925,14 @@ async fn mcp_egress_overrides_are_admin_only_and_enforced() {
         json!(["127.0.0.1/32"])
     );
     let reached = h.post(&format!("{path}/tools/sync"), json!({})).await;
-    assert_ne!(reached.status, StatusCode::FORBIDDEN, "{:?}", reached.body);
+    // The demo upstream wants a token that this Service does not have.
+    assert_eq!(
+        reached.status,
+        StatusCode::BAD_GATEWAY,
+        "{:?}",
+        reached.body
+    );
+    assert_eq!(reached.body["error"]["code"], "upstream_auth_failed");
 
     // A non-Admin editor of the same Vault cannot move that opening to another endpoint.
     let admin = h.cookie.clone();
@@ -2263,4 +2270,119 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
             .await;
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     }
+}
+
+/// Clients answer `Bearer realm="mast"` by discarding their Agent token, and the UI answers
+/// any 401 by signing the User out. Both must be about MAST's own authentication.
+#[tokio::test]
+async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
+    const CHALLENGE: &str = "Bearer realm=\"mast\"";
+    const SECRET: &str = "upstream-secret-value";
+    // Refuses everything, with a challenge that looks like MAST's.
+    let refusing = axum::Router::new().fallback(|| async {
+        (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", CHALLENGE)],
+            format!("bad token {SECRET}"),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refusing_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, refusing).await.unwrap() });
+
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let vault = h.setup().await;
+    let (agent_id, token) = h.agent_with_token("bot").await;
+    let secret = json!({"value": SECRET});
+    let mut ids = Vec::new();
+    for body in [
+        json!({"slug": "refused", "display_name": "Refused", "service_kind": "mcp_remote",
+               "mcp_transport": "streamable_http", "upstream_url": format!("{refusing_url}/mcp"),
+               "auth_mode": "static_bearer", "static_secret": secret}),
+        json!({"slug": "unenrolled", "display_name": "Unenrolled", "service_kind": "mcp_remote",
+               "mcp_transport": "streamable_http", "upstream_url": demo.upstream.mcp_url(),
+               "auth_mode": "oauth21"}),
+        json!({"slug": "api", "display_name": "API", "service_kind": "http_upstream",
+               "upstream_url": refusing_url, "auth_mode": "none"}),
+        json!({"slug": "api-unenrolled", "display_name": "API", "service_kind": "http_upstream",
+               "upstream_url": refusing_url, "auth_mode": "oauth21",
+               "oauth_client": {"client_id": "x", "authorize_url": format!("{refusing_url}/a"),
+                                "token_url": format!("{refusing_url}/t")}}),
+    ] {
+        let created = h
+            .post(&format!("/api/v1/vaults/{vault}/services"), body)
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+        let id = created.body["service"]["id"].as_str().unwrap().to_owned();
+        let rules = json!([{"capability": "echo", "effect": "allow"},
+                           {"capability": "GET /*", "effect": "allow"}]);
+        h.grant(&agent_id, &id, rules).await;
+        ids.push(id);
+    }
+
+    // Upstream trouble is a 502 without a challenge, on every plane.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "echo", "arguments": {}}});
+    let mut replies = Vec::new();
+    for slug in ["refused", "unenrolled"] {
+        let path = format!("/mcp/personal/{slug}");
+        replies.push(h.mcp(&path, &token, call.clone(), None).await);
+        let sse = format!("{path}/sse");
+        for path in [&path, &sse] {
+            replies.push(h.agent(Method::GET, path, Some(&token), None).await);
+        }
+    }
+    replies.push(
+        h.agent(
+            Method::GET,
+            "/proxy/personal/api-unenrolled/x",
+            Some(&token),
+            None,
+        )
+        .await,
+    );
+    for id in &ids[..2] {
+        let path = format!("/api/v1/services/{id}/tools/sync");
+        replies.push(h.post(&path, json!({})).await);
+    }
+    for reply in replies {
+        assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{:?}", reply.body);
+        assert_eq!(reply.body["error"]["code"], "upstream_auth_failed");
+        assert!(!reply.headers.contains_key("www-authenticate"));
+        assert!(!reply.body.to_string().contains(SECRET));
+    }
+    // The HTTP proxy passes statuses on, but not a challenge the Agent cannot answer.
+    let proxied = h
+        .agent(Method::GET, "/proxy/personal/api/x", Some(&token), None)
+        .await;
+    assert_eq!(proxied.status, StatusCode::UNAUTHORIZED);
+    assert!(!proxied.headers.contains_key("www-authenticate"));
+
+    // A missing or bad Agent token still gets the challenge everywhere.
+    let service = &ids[0];
+    for (method, path) in [
+        (Method::POST, "/mcp/personal/refused".to_owned()),
+        (Method::GET, "/mcp/personal/refused/sse".to_owned()),
+        (Method::POST, "/mcp/personal/refused/messages".to_owned()),
+        (Method::POST, "/mcp/bundles/any".to_owned()),
+        (Method::GET, "/proxy/personal/api/x".to_owned()),
+        (
+            Method::GET,
+            format!("/api/v1/services/{service}/ssh/ca-pubkey"),
+        ),
+    ] {
+        for token in [None, Some("mast_ag_bad")] {
+            let reply = h.agent(method.clone(), &path, token, None).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(reply.headers["www-authenticate"], CHALLENGE, "{path}");
+            assert_eq!(reply.body["error"]["code"], "unauthorized");
+        }
+    }
+    // The User's own session errors are not about Bearer tokens.
+    h.cookie = None;
+    let signed_out = h.get("/api/v1/agents").await;
+    assert_eq!(signed_out.status, StatusCode::UNAUTHORIZED);
+    assert!(!signed_out.headers.contains_key("www-authenticate"));
+    upstream.abort();
 }

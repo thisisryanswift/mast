@@ -46,23 +46,34 @@ pub(crate) async fn bounded_bytes(response: reqwest::Response) -> MastResult<Vec
 pub(crate) struct SseEvent {
     pub event: Option<String>,
     pub data: Option<String>,
-    raw: Bytes,
+    /// The comments and known fields, as received.
+    raw: String,
 }
 
 impl SseEvent {
     fn parse(raw: Bytes) -> MastResult<Self> {
         let text = std::str::from_utf8(&raw).map_err(|_| upstream("Invalid SSE event encoding"))?;
+        // Clients drop one BOM at the start of a stream. Dropping every leading one here
+        // leaves none for them to remove from a line that was not recognized below.
+        let text = text.trim_start_matches('\u{feff}');
         let mut event = None;
         let mut data = Vec::new();
-        for line in text.split(['\r', '\n']) {
+        let mut raw = String::with_capacity(text.len());
+        for line in text.split(['\r', '\n']).filter(|line| !line.is_empty()) {
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
                 "event" => event = Some(value.to_owned()),
                 "data" => data.push(value),
-                _ => {}
+                "id" | "retry" | "" => {}
+                // Clients ignore unknown fields. Forwarding one could hide data in it, for
+                // example behind a BOM that a client strips once it comes first.
+                _ => continue,
             }
+            raw.push_str(line);
+            raw.push('\n');
         }
+        raw.push('\n');
         Ok(Self {
             event,
             // An empty data buffer dispatches nothing (WHATWG SSE). MCP 2025-11-25
@@ -72,14 +83,14 @@ impl SseEvent {
         })
     }
 
+    /// Only for events without data; use [`Self::with_data`] for the others.
     pub fn into_raw(self) -> Bytes {
-        self.raw
+        self.raw.into()
     }
 
     pub fn with_data(&self, data: &str) -> Bytes {
         let mut out = String::new();
-        let raw = std::str::from_utf8(&self.raw).expect("validated SSE UTF-8");
-        for line in raw.split(['\r', '\n']).filter(|line| !line.is_empty()) {
+        for line in self.raw.lines().filter(|line| !line.is_empty()) {
             if !line.starts_with("data:") && line != "data" {
                 out.push_str(line);
                 out.push('\n');
@@ -187,6 +198,9 @@ pub(crate) async fn next_result(
         if let Some(data) = event.data {
             let response: Value = serde_json::from_str(&data)
                 .map_err(|_| upstream("Invalid upstream JSON-RPC SSE event"))?;
+            if response.is_array() {
+                return Err(upstream("Batched upstream MCP messages are unsupported"));
+            }
             if response.get("id") == Some(id) {
                 return Ok(response);
             }
@@ -210,4 +224,38 @@ pub(crate) fn legacy_endpoint(base: &url::Url, data: &str) -> MastResult<url::Ur
 
 pub(crate) fn stream_error() -> MastError {
     upstream("Upstream MCP JSON-RPC response timed out")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn parse(text: &str) -> Vec<SseEvent> {
+        let body = Bytes::from(text.to_owned());
+        let events = events(Box::pin(stream::iter([Ok(body)])));
+        events.map(|event| event.unwrap()).collect().await
+    }
+
+    #[tokio::test]
+    async fn a_leading_bom_never_hides_data() {
+        for text in [
+            "\u{feff}data: x\n\n",
+            // A client would drop the second one if MAST forwarded it first.
+            "\u{feff}\u{feff}data: x\n\n",
+            "\u{feff}\ndata: x\n\n",
+        ] {
+            let parsed = parse(text).await;
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].data.as_deref(), Some("x"), "{text:?}");
+            assert_eq!(parsed[0].with_data("y"), "data: y\n\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn lines_that_are_not_known_fields_are_not_forwarded() {
+        let parsed = parse("data: x\n\u{feff}data: hidden\nid: 1\n\n").await;
+        assert_eq!(parsed[0].with_data("y"), "id: 1\ndata: y\n\n");
+        let mut parsed = parse(": note\n\u{feff}data: hidden\nother: hidden\nretry: 5\n\n").await;
+        assert_eq!(parsed.remove(0).into_raw(), ": note\nretry: 5\n\n");
+    }
 }

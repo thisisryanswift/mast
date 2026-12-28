@@ -6,11 +6,11 @@ use futures::StreamExt;
 use http::{Method, StatusCode};
 use mast_core::*;
 use mast_store::Store;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::RwLock;
 use url::Url;
 
-use super::catalog::{Catalog, filter_catalog};
+use super::catalog::Catalog;
 use super::rpc::{Rpc, parse_request};
 use super::sessions::{opaque_id, unknown_session};
 use super::transport::{
@@ -78,19 +78,13 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             sessions.insert(key, Arc::downgrade(&session));
         }
 
-        let store = self.store.clone();
-        let keyring = self.keyring.clone();
-        let grant_id = access.grant.id;
-        let vault_id = access.vault.id;
+        let filter = self.event_filter(&access);
         let body = sse::events(sse::response_stream(response)).then(move |event| {
-            let (session, endpoint, route, store, keyring, grant_id, vault_id) = (
+            let (session, endpoint, route, filter) = (
                 session.clone(),
                 endpoint.clone(),
                 route.clone(),
-                store.clone(),
-                keyring.clone(),
-                grant_id.clone(),
-                vault_id.clone(),
+                filter.clone(),
             );
             async move {
                 let event = event?;
@@ -105,26 +99,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         Ok(event.with_data(&route))
                     }
                     (Some("endpoint"), None) => Err(upstream("Legacy MCP endpoint missing")),
-                    (_, Some(data)) => {
-                        let mut value: Value = serde_json::from_str(data)
-                            .map_err(|_| upstream("Invalid legacy MCP SSE message"))?;
-                        if value.is_array() {
-                            return Err(upstream("Batched legacy MCP messages are unsupported"));
-                        }
-                        if value
-                            .get("result")
-                            .and_then(|result| result.get("tools"))
-                            .is_some()
-                        {
-                            let grant = store.get_grant_by_id(&grant_id).await?;
-                            let rules = store.list_policy_rules(&grant_id).await?;
-                            keyring.get(&vault_id)?;
-                            filter_catalog(&mut value, grant.as_ref(), &rules, now_ms())?;
-                            return Ok(event.with_data(&value.to_string()));
-                        }
-                        Ok(event.into_raw())
-                    }
-                    _ => Ok(event.into_raw()),
+                    _ => filter.apply(event).await,
                 }
             }
         });
