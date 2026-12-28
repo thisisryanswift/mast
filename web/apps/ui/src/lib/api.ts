@@ -222,6 +222,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       post<T.OAuthStartResponse>(`/services/${enc(id)}/oauth/start`, b),
     oauthPasteRedirect: (id: string, b: { state: string; pasted_redirect_url: string }) =>
       post<T.OAuthPasteRedirectResponse>(`/services/${enc(id)}/oauth/paste-redirect`, b),
+    /** With `grant_id`, also reports which saved rule decides each tool. */
+    getServicePresets: (id: string, q: { grant_id?: string; preset?: T.GrantPreset } = {}) =>
+      get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${qs(q)}`),
     syncTools: (id: string) => post<T.ToolSyncResponse>(`/services/${enc(id)}/tools/sync`),
 
     // §8 Credential rotation, SSH CA & MITM CA

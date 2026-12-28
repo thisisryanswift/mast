@@ -18,7 +18,7 @@ pub use state::{AppState, ServerConfig};
 
 use routes::{
     agents, approvals, audit, auth as auth_routes, bundles, grants, mcp, mfa, notifications,
-    oauth_as, oidc, passkeys, proxy, services, ssh, users, vaults,
+    oauth_as, oidc, passkeys, presets, proxy, services, ssh, users, vaults,
 };
 
 /// Builds the complete Axum router for an [`AppState`].
@@ -114,6 +114,7 @@ pub fn build_router(state: AppState) -> Router {
             post(services::oauth_paste_redirect),
         )
         .route("/services/{id}/tools/sync", post(services::tools_sync))
+        .route("/services/{id}/presets", get(presets::get))
         .route(
             "/services/{id}/credential",
             put(services::rotate_credential),

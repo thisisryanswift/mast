@@ -20,7 +20,7 @@ use super::{
     ApiJson, editable_service, member_service, require_vault_editor, require_vault_member,
 };
 use crate::auth::{AuthUser, require_step_up};
-use crate::dto::{service_dto, tool_dto};
+use crate::dto::{discovered_tools, service_dto, tool_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::vault_keys::{audit_user, validate_slug};
@@ -1343,7 +1343,9 @@ pub async fn tools_sync(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let (vault, service) = editable_service(&state, &auth, &id).await?;
+    let before = discovered_tools(&service);
     let tools = state.gateway.sync_service_tools(&service, now_ms()).await?;
+    let changes = catalog_changes(&before, &tools);
     audit_user(
         &*state.store,
         &auth.user.id,
@@ -1352,7 +1354,7 @@ pub async fn tools_sync(
         "upstream tool catalog synced",
         Some(&vault.id),
         Some(&service.id),
-        json!({ "tool_count": tools.len() }),
+        json!({ "tool_count": tools.len(), "changes": changes }),
     )
     .await?;
     let service = state
@@ -1363,7 +1365,37 @@ pub async fn tools_sync(
     Ok(Json(json!({
         "service": service_dto(&state, &vault, &service).await?,
         "tools": tools.iter().map(tool_dto).collect::<Vec<_>>(),
+        "changes": changes,
     })))
+}
+
+/// Names of tools a sync added, removed, or changed (description, schema or annotations). A
+/// rule for a changed tool still applies, so this is the only record that it now does
+/// something else. Each list is cut at 200 names; `truncated` says so.
+fn catalog_changes(before: &[DiscoveredTool], after: &[DiscoveredTool]) -> Value {
+    const MAX_NAMES: usize = 200;
+    fn by_name(tools: &[DiscoveredTool]) -> HashMap<&str, &DiscoveredTool> {
+        tools.iter().map(|t| (t.name.as_str(), t)).collect()
+    }
+    let (old, new) = (by_name(before), by_name(after));
+    let mut truncated = false;
+    let mut names = |tools: &[DiscoveredTool], keep: &dyn Fn(&DiscoveredTool) -> bool| {
+        let mut names: Vec<_> = tools
+            .iter()
+            .filter(|tool| keep(tool))
+            .map(|tool| tool.name.clone())
+            .collect();
+        truncated |= names.len() > MAX_NAMES;
+        names.truncate(MAX_NAMES);
+        names
+    };
+    let added = names(after, &|tool| !old.contains_key(tool.name.as_str()));
+    let removed = names(before, &|tool| !new.contains_key(tool.name.as_str()));
+    let changed = names(after, &|tool| {
+        old.get(tool.name.as_str())
+            .is_some_and(|previous| *previous != tool)
+    });
+    json!({ "added": added, "removed": removed, "changed": changed, "truncated": truncated })
 }
 
 #[derive(Deserialize)]

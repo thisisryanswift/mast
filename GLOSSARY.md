@@ -40,6 +40,10 @@ _Avoid_: Permission, binding, assignment
 A deterministic three-state rule (`allow`, `ask`, or `deny`) on a Grant matching a capability (such as an MCP tool name, HTTP method and path, or SSH command) with optional argument constraints.
 _Avoid_: ACL, filter, scope
 
+**Grant Preset**:
+A named starting point (`read_only`, `read_ask`, or `ask_all`) that suggests explicit Policy Rules for a Service's discovered tools, for a User to review and save on a Grant. It has no effect once applied: only the saved Policy Rules decide calls.
+_Avoid_: Template, role, profile, policy level
+
 **Approval Request**:
 A durable, time-bounded record created when an Agent triggers an `ask` Policy Rule, bound to the cryptographic hash of the exact requested operation until a User approves, denies, or lets it expire.
 _Avoid_: Prompt, ticket, pending call

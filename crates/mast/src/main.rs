@@ -1,5 +1,6 @@
 //! `mast` — single binary for the MAST capability broker, vault, and MCP gateway.
 
+mod grant_plan;
 mod offline;
 mod remote;
 
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use mast_broker::{MitmCa, MitmProxyServer};
+use mast_policy::GrantPreset;
 use mast_server::state::{
     DEFAULT_PROXY_TIMEOUT_SECS, DEFAULT_SESSION_TTL_HOURS, OidcProviderConfig,
 };
@@ -413,6 +415,11 @@ enum AgentCommand {
     },
 }
 
+fn parse_preset(raw: &str) -> Result<GrantPreset, String> {
+    GrantPreset::parse(&raw.replace('-', "_"))
+        .ok_or_else(|| "expected read-only, read-ask, or ask-all".into())
+}
+
 #[derive(Subcommand)]
 enum GrantCommand {
     /// List Grants visible to the current User.
@@ -420,7 +427,8 @@ enum GrantCommand {
         #[command(flatten)]
         remote: RemoteArgs,
     },
-    /// Idempotently create or update a Grant and its Policy Rules.
+    /// Create a Grant, or replace the Policy Rules of an existing one. Restores a revoked
+    /// Grant once its new rules are saved.
     Set {
         #[arg(long)]
         agent: String,
@@ -428,9 +436,23 @@ enum GrantCommand {
         vault: String,
         #[arg(long)]
         service: String,
-        /// Fallback for unmatched capabilities: deny or ask.
-        #[arg(long, default_value = "deny")]
-        unknown: String,
+        /// Fallback for unmatched capabilities: deny or ask. Defaults to deny, except with
+        /// --new-only, which keeps the Grant's current value.
+        #[arg(long)]
+        unknown: Option<String>,
+        /// Suggest a rule for every cached tool. HTTP Services support read-only.
+        /// --rule options override it. Check the result with --dry-run first.
+        #[arg(long, value_parser = parse_preset, value_name = "read-only|read-ask|ask-all")]
+        preset: Option<GrantPreset>,
+        /// Keep the Grant's rules and apply the preset only to tools no rule covers.
+        #[arg(long, requires = "preset")]
+        new_only: bool,
+        /// Refresh the tool catalog from the upstream first.
+        #[arg(long, conflicts_with = "dry_run")]
+        sync: bool,
+        /// Print the effective decision for every tool and save nothing.
+        #[arg(long)]
+        dry_run: bool,
         /// Repeatable rule in the form `<capability>=allow|ask|deny` (e.g. `list_*=allow`, `GET /v1/**=allow`).
         /// `*` stops at `/`; use `**` to match nested paths.
         #[arg(long = "rule")]
@@ -971,16 +993,26 @@ async fn main() -> ExitCode {
                 vault,
                 service,
                 unknown,
+                preset,
+                new_only,
+                sync,
+                dry_run,
                 rules,
                 remote,
             } => {
                 remote::grant_set(
                     &(&remote).into(),
-                    &agent,
-                    &vault,
-                    &service,
-                    &unknown,
-                    &rules,
+                    &remote::GrantSetArgs {
+                        agent,
+                        vault,
+                        service,
+                        unknown,
+                        preset,
+                        new_only,
+                        sync,
+                        dry_run,
+                        rules,
+                    },
                 )
                 .await
             }

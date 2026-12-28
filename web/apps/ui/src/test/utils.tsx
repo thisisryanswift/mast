@@ -5,7 +5,17 @@ import { vi } from "vitest";
 import { ApiProvider } from "@/app/ApiContext";
 import { AuthProvider } from "@/app/AuthContext";
 import type { ApiClient } from "@/lib/api";
-import type { ApprovalRequestDto, AuthStatusDto, BundleDto, ServiceDto, UserDto, VaultDto } from "@/lib/types";
+import type {
+  ApprovalRequestDto,
+  AuthStatusDto,
+  BundleDto,
+  ServiceDto,
+  ServicePresetsResponse,
+  ToolCategory,
+  ToolPresetDto,
+  UserDto,
+  VaultDto,
+} from "@/lib/types";
 
 /** API stub: listed methods are vi.fn mocks; any other call fails loudly. */
 export function stubApi(impl: Partial<Record<keyof ApiClient, (...args: never[]) => unknown>>): ApiClient {
@@ -143,5 +153,40 @@ export function approval(over: Partial<ApprovalRequestDto> = {}): ApprovalReques
     created_at: Date.now() - 10_000,
     decided_at: null,
     ...over,
+  };
+}
+
+/** A classified tool with the effects the server gives an unflagged tool of its category. */
+export function presetTool(name: string, category: ToolCategory, over: Partial<ToolPresetDto> = {}): ToolPresetDto {
+  const effects = {
+    read: { read_only: "allow", read_ask: "allow", ask_all: "ask" },
+    write: { read_only: "deny", read_ask: "ask", ask_all: "ask" },
+    unknown: { read_only: "deny", read_ask: "ask", ask_all: "ask" },
+    destructive: { read_only: "deny", read_ask: "deny", ask_all: "ask" },
+  } as const;
+  const supported = over.supported ?? true;
+  return {
+    name,
+    capability: name,
+    description: null,
+    category,
+    source: "annotation",
+    flags: [],
+    supported,
+    effects: supported ? effects[category] : { read_only: null, read_ask: null, ask_all: null },
+    decided_by: null,
+    ...over,
+  };
+}
+
+/** Presets matching the default `service()` fixture unless given other tools. */
+export function presetsFor(...tools: ToolPresetDto[]): ServicePresetsResponse {
+  return {
+    service_kind: "mcp_remote",
+    tools_synced_at: null,
+    has_annotations: true,
+    supported_presets: ["read_only", "read_ask", "ask_all"],
+    unknown_tool_action: "deny",
+    tools,
   };
 }

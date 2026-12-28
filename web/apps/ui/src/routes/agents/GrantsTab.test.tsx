@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { renderWithApi, service, stubApi, vault } from "@/test/utils";
+import { presetsFor, presetTool, renderWithApi, service, stubApi, vault } from "@/test/utils";
 import { ApiError } from "@/lib/api";
 import type { AgentDto, CreateGrantRequest, GrantDto, PutGrantRulesRequest } from "@/lib/types";
 import { AgentsPage } from "./AgentsPage";
@@ -168,6 +168,8 @@ describe("Grants — saving an existing policy", () => {
       listServices: async () => ({ services: [service()] }),
       listGrants: async () => ({ grants: [current] }),
       directory: async () => ({ users: [], agents: [] }),
+      getService: async () => ({ service: service() }),
+      getServicePresets: async () => presetsFor(),
       putGrantRules: async (_id: string, b: PutGrantRulesRequest) => {
         if (b.expected_rule_ids?.join() !== current.rules.map((r) => r.id).join()) {
           throw new ApiError(409, "conflict", "changed");
@@ -202,5 +204,72 @@ describe("Grants — saving an existing policy", () => {
       ],
       expected_rule_ids: ["r1", "r2"],
     });
+  });
+});
+
+describe("Grants — uncovered tools and unsaved drafts", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const own: GrantDto = {
+    ...grantFor({ agent_id: "01MINE", service_id: "01SVC" }),
+    id: "g1",
+    agent_slug: "claude-laptop",
+    direction: "self",
+    unreviewed_tool_count: 2,
+    unreviewed_tools: ["list_repos", "create_issue"],
+  };
+  const other: GrantDto = { ...own, id: "g2", service_id: "01SVC2", service_slug: "linear", unreviewed_tool_count: 0 };
+  const unmanaged: GrantDto = {
+    ...grantFor({ agent_id: "01X", service_id: "01SVC" }),
+    id: "g3",
+    agent_slug: "someone",
+    direction: "outgoing",
+  };
+  const open = async () => {
+    const api = stubApi({
+      listAgents: async () => ({ agents: [mine] }),
+      listVaults: async () => ({ vaults: [vault()] }),
+      listServices: async () => ({
+        services: [service({ tools_synced_at: Date.now() - 3 * 86_400_000 }), service({ id: "01SVC2", slug: "linear" })],
+      }),
+      listGrants: async () => ({ grants: [own, other, unmanaged] }),
+      directory: async () => ({ users: [], agents: [] }),
+      getServicePresets: async (id: string) =>
+        id === "01SVC" ? presetsFor(presetTool("list_repos", "read"), presetTool("delete_repo", "destructive")) : presetsFor(),
+    });
+    renderWithApi(<AgentsPage initialTab="grants" />, api);
+    return { api, row: await screen.findByRole("button", { name: /claude-laptop.*personal\/github/ }) };
+  };
+
+  it("badges Grants with tools no rule covers, and only those", async () => {
+    const { api, row } = await open();
+    expect(row).toHaveTextContent(/2 tools without a rule · last synced 3/);
+    expect(screen.getAllByText(/without a rule/)).toHaveLength(1);
+    await userEvent.click(row);
+    expect(await screen.findByText("destructive")).toBeInTheDocument();
+    expect(api.getServicePresets).toHaveBeenCalledWith("01SVC", { grant_id: "g1" });
+  });
+
+  it("asks before another selection or tab discards a draft", async () => {
+    const { row } = await open();
+    const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await userEvent.click(row);
+    const linear = screen.getByRole("button", { name: /personal\/linear/ });
+    const allow = () =>
+      within(screen.getByRole("group", { name: "Effect for list_repos" })).getByRole("button", { name: "allow" });
+    await userEvent.click(allow());
+
+    await userEvent.click(linear);
+    await userEvent.click(screen.getByRole("tab", { name: "Agents & tokens" }));
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
+    expect(allow()).toHaveAttribute("aria-pressed", "true");
+
+    ask.mockReturnValue(true);
+    await userEvent.click(linear);
+    expect(screen.getByLabelText("Service")).toHaveValue("01SVC2");
+    expect(allow()).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(row);
+    expect(ask).toHaveBeenCalledTimes(3);
   });
 });

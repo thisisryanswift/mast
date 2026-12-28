@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use http::{Method, StatusCode};
 use mast_core::*;
-use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy, filter_tools_for_grant};
+use mast_policy::{
+    PolicyDecision, PolicyInput, evaluate_policy, filter_tools_for_grant, is_reserved_tool_name,
+};
 use mast_store::Store;
 use serde_json::{Value, json};
 
@@ -19,6 +21,11 @@ use crate::oauth::{service_endpoint, upstream};
 use crate::sse;
 
 pub(super) const METHOD_NOT_FOUND: i64 = -32601;
+
+/// Bounds a cached catalog across all pages. Matches the Policy Rule limit per Grant, so a
+/// Grant Preset can always give every tool a rule.
+const MAX_CATALOG_TOOLS: usize = 2000;
+const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 
 /// Catalog methods forwarded unfiltered. Upstreams that do not implement them
 /// answer with a clean empty catalog instead of an error.
@@ -82,6 +89,8 @@ pub(super) struct Catalog {
     pub(super) tools: Vec<DiscoveredTool>,
     pub(super) cursor: Option<String>,
     pub(super) seen: HashSet<String>,
+    names: HashSet<String>,
+    bytes: usize,
 }
 
 impl Catalog {
@@ -94,7 +103,18 @@ impl Catalog {
     }
 
     pub(super) fn append(&mut self, value: Value) -> MastResult<bool> {
-        self.tools.extend(tool_list(&value["result"])?);
+        let page = tool_list(&value["result"])?;
+        // A name repeated on a later page would leave it unclear which tool a rule is for.
+        if !page.iter().all(|tool| self.names.insert(tool.name.clone())) {
+            return Err(upstream("Duplicate upstream tool name"));
+        }
+        self.bytes += value["result"]["tools"].to_string().len();
+        self.tools.extend(page);
+        if self.tools.len() > MAX_CATALOG_TOOLS || self.bytes > MAX_CATALOG_BYTES {
+            return Err(upstream(
+                "Upstream tool catalog is too large (limit 2000 tools, 16 MiB)",
+            ));
+        }
         let next = value["result"].get("nextCursor");
         let Some(cursor) = next else { return Ok(true) };
         let cursor = cursor
@@ -302,9 +322,22 @@ pub(super) fn tool_list(result: &Value) -> MastResult<Vec<DiscoveredTool>> {
                 name: name.to_owned(),
                 description: tool["description"].as_str().map(str::to_owned),
                 input_schema: tool.get("inputSchema").cloned(),
+                annotations: tool_annotations(&tool["annotations"]),
             })
         })
         .collect()
+}
+
+/// Reads each hint on its own, ignoring anything that is not a boolean. `None` without hints.
+fn tool_annotations(raw: &Value) -> Option<ToolAnnotations> {
+    let hint = |name: &str| raw.get(name).and_then(Value::as_bool);
+    let annotations = ToolAnnotations {
+        read_only_hint: hint("readOnlyHint"),
+        destructive_hint: hint("destructiveHint"),
+        idempotent_hint: hint("idempotentHint"),
+        open_world_hint: hint("openWorldHint"),
+    };
+    (annotations != ToolAnnotations::default()).then_some(annotations)
 }
 
 pub(super) fn filter_catalog(
@@ -324,7 +357,12 @@ pub(super) fn filter_catalog(
     // Retain MCP fields unknown to the persisted catalog, including annotations
     // and output schemas. The policy filter supplies only visibility and description.
     raw.retain_mut(|tool| {
-        let Some(description) = tool["name"].as_str().and_then(|name| filtered.get(name)) else {
+        let Some(description) = tool["name"]
+            .as_str()
+            // Never callable, whatever the Policy Rules say (see `inspect_tool`).
+            .filter(|name| !is_reserved_tool_name(name))
+            .and_then(|name| filtered.get(name))
+        else {
             return false;
         };
         if let Some(description) = description {

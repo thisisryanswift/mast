@@ -70,8 +70,9 @@ pub(crate) fn parse_request(body: &[u8]) -> MastResult<Value> {
 /// Maps a policy-gated MCP request to its audit event, Policy Rule capability and
 /// the arguments evaluated against Policy Rule constraints.
 ///
-/// Resources and prompts use namespaced capabilities (`resource:<uri>`,
-/// `prompt:<name>`) so they never collide with tool names.
+/// Resources and prompts use namespaced capabilities (`resource:<uri>`, `prompt:<name>`).
+/// Tools whose name starts with one of those prefixes would share a capability with them, so
+/// `inspect_tool` refuses to call such tools.
 pub(super) fn capability_call(rpc: &Rpc<'_>) -> MastResult<(&'static str, String, Value)> {
     let params = rpc
         .value

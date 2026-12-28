@@ -137,6 +137,53 @@ export type DiscoveredToolDto = {
   capability: string;
   description: string | null;
   input_schema?: Record<string, unknown>;
+  annotations?: ToolAnnotationsDto;
+};
+
+/** Hints the upstream claims about a tool. Untrusted, and never consulted when it is called. */
+export type ToolAnnotationsDto = {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+
+/** Tool names a sync added, removed, or changed. Lists are cut at 200 names. */
+export type ToolCatalogChanges = { added: string[]; removed: string[]; changed: string[]; truncated: boolean };
+export type ToolSyncResponse = { service: ServiceDto; tools: DiscoveredToolDto[]; changes: ToolCatalogChanges };
+
+export type GrantPreset = "read_only" | "read_ask" | "ask_all";
+export type ToolCategory = "read" | "write" | "destructive" | "unknown";
+export type ToolReviewFlag =
+  | "annotation_conflict"
+  | "sensitive_name"
+  | "destructive_unspecified"
+  | "unsupported_name"
+  | "reserved_namespace";
+
+/** How each Grant Preset would treat one cached tool. */
+export type ToolPresetDto = Omit<DiscoveredToolDto, "input_schema"> & {
+  category: ToolCategory;
+  source: "annotation" | "heuristic" | "unannotated";
+  flags: ToolReviewFlag[];
+  /** False if no rule can safely name the tool; it follows `unknown_tool_action`. */
+  supported: boolean;
+  effects: Record<GrantPreset, PolicyEffect | null>;
+  /** Only with `grant_id`: the saved rule that decides the tool, `null` if none covers it. */
+  decided_by?: { capability: string; effect: PolicyEffect } | null;
+};
+
+export type ServicePresetsResponse = {
+  service_kind: ServiceKind;
+  tools_synced_at: number | null;
+  has_annotations: boolean;
+  supported_presets: GrantPreset[];
+  /** What every preset sets the fallback to. */
+  unknown_tool_action: "deny";
+  /** `mcp_remote` only. */
+  tools: ToolPresetDto[];
+  /** `http_upstream` only: the rules of its one preset. */
+  read_only?: { capability: string; effect: PolicyEffect }[];
 };
 
 export type ServiceDto = {
@@ -234,6 +281,12 @@ export type GrantDto = {
   owner_username?: string;
   direction?: "outgoing" | "inbound" | "self";
   mcp_endpoint_path?: string;
+  /**
+   * Cached tools no Policy Rule covers. Only on `mcp_remote` Grants the caller may manage,
+   * and absent when the Service has no tool catalog. 0 on revoked and expired Grants.
+   */
+  unreviewed_tool_count?: number;
+  unreviewed_tools?: string[];
   created_at: number;
 };
 

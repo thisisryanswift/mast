@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http::{HeaderMap, Method};
 use mast_core::*;
-use mast_policy::filter_tools_for_grant;
+use mast_policy::{filter_tools_for_grant, is_reserved_tool_name};
 use mast_store::Store;
 use serde_json::{Value, json};
 
@@ -209,6 +209,9 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             };
             let rules = self.store.list_policy_rules(&grant.id).await?;
             for tool in filter_tools_for_grant(&tools, Some(&grant), &rules, now) {
+                if is_reserved_tool_name(&tool.name) {
+                    continue;
+                }
                 let mut tool_json = json!({
                     "name": prefix_tool_name(&entry.prefix, &tool.name),
                     "inputSchema": tool.input_schema.unwrap_or_else(|| json!({"type":"object"})),

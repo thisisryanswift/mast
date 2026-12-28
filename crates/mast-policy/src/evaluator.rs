@@ -51,12 +51,7 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
     let matched = input
         .rules
         .iter()
-        .filter(|rule| {
-            rule.grant_id == grant.id
-                && (capability_matches(&rule.capability, input.capability)
-                    // A Deny also blocks its own spelling, however it was escaped.
-                    || (rule.effect == PolicyEffect::Deny && rule.capability == input.capability))
-        })
+        .filter(|rule| rule.grant_id == grant.id && rule_covers(rule, input.capability))
         .filter(|rule| match Constraints::parse(&rule.constraints_json) {
             // A malformed Deny still blocks its capability.
             Err(_) => rule.effect == PolicyEffect::Deny,
@@ -65,14 +60,7 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
             }
             Ok(constraints) => constraints.matches(input.args),
         })
-        .min_by_key(|rule| {
-            let precedence = match rule.effect {
-                PolicyEffect::Deny => 0,
-                PolicyEffect::Allow => 1,
-                PolicyEffect::Ask => 2,
-            };
-            (precedence, rule.priority, &rule.id)
-        });
+        .min_by_key(|rule| precedence(rule));
 
     // Explicit Deny ALWAYS wins, even over an active TTL or call-bound Lease (ADR 0003).
     if let Some(rule) = matched.filter(|rule| rule.effect == PolicyEffect::Deny) {
@@ -137,6 +125,33 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
     }
 }
 
+/// Orders matching rules, winner first: Deny, then Allow, then Ask, whatever their priority or
+/// how specific their pattern is. Priority only breaks ties within one effect.
+pub(crate) fn precedence(rule: &PolicyRule) -> (u8, i64, &PolicyRuleId) {
+    let effect = match rule.effect {
+        PolicyEffect::Deny => 0,
+        PolicyEffect::Allow => 1,
+        PolicyEffect::Ask => 2,
+    };
+    (effect, rule.priority, &rule.id)
+}
+
+/// Whether `rule` addresses `capability`, before its constraints are considered.
+pub(crate) fn rule_covers(rule: &PolicyRule, capability: &str) -> bool {
+    capability_matches(&rule.capability, capability)
+        // A Deny also blocks its own spelling, however it was escaped.
+        || (rule.effect == PolicyEffect::Deny && rule.capability == capability)
+}
+
+/// Whether `rule` applies to every call it covers.
+pub(crate) fn is_unconditional(rule: &PolicyRule) -> bool {
+    match Constraints::parse(&rule.constraints_json) {
+        Ok(constraints) => constraints.is_empty(),
+        // A malformed Deny always blocks; any other malformed rule never matches.
+        Err(_) => rule.effect == PolicyEffect::Deny,
+    }
+}
+
 /// Matches a Policy Rule capability: an exact name, an [`escape_capability`] literal, or
 /// a glob.
 pub fn capability_matches(pattern: &str, capability: &str) -> bool {
@@ -150,7 +165,7 @@ pub fn capability_matches(pattern: &str, capability: &str) -> bool {
 const GLOB_METACHARACTERS: &[char] = &['*', '?', '[', ']', '{', '}', '!', '\\'];
 
 /// The one capability `pattern` stands for if it is an [`escape_capability`] result.
-fn escaped_literal(pattern: &str) -> Option<String> {
+pub(crate) fn escaped_literal(pattern: &str) -> Option<String> {
     let mut literal = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
@@ -161,6 +176,11 @@ fn escaped_literal(pattern: &str) -> Option<String> {
         });
     }
     Some(literal)
+}
+
+/// Whether `pattern` can match capabilities other than one exact name.
+pub fn is_glob(pattern: &str) -> bool {
+    escaped_literal(pattern).is_none()
 }
 
 /// Escapes glob metacharacters so the resulting pattern matches only `capability` itself.

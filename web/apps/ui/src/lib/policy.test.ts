@@ -2,14 +2,21 @@ import { describe, expect, it } from "vitest";
 import {
   addCustomRow,
   buildRuleRows,
+  denyRemaining,
   effectCounts,
+  fillUncovered,
+  isGlob,
+  lostRules,
   removeRow,
   RuleValidationError,
   rowsToRuleInputs,
-  setAllEffects,
+  replaceWithPreset,
+  setEffects,
   setConstraints,
   toggleEffect,
+  toolInfo,
 } from "./policy";
+import { presetsFor, presetTool } from "@/test/utils";
 import type { DiscoveredToolDto, PolicyEffect, PolicyRuleDto } from "./types";
 
 const tool = (name: string, capability = name): DiscoveredToolDto => ({ name, capability, description: null });
@@ -83,7 +90,7 @@ describe("policy rule editor logic", () => {
         rule("pay", "ask"),
       ],
     );
-    const allowed = setAllEffects(rows, "allow");
+    const allowed = setEffects(rows, new Set(rows.map((r) => r.key)), "allow");
     expect(allowed.map((r) => [r.label, r.effect])).toEqual([
       ["list_repos", "allow"],
       ["delete_repo", "allow"],
@@ -127,5 +134,87 @@ describe("policy rule editor logic", () => {
     expect(save("{nope")).toThrow(RuleValidationError);
     expect(save("[1]")).toThrow(/JSON object/);
     expect(save('{"path":{"prefix":"/x"}}')).toThrow(/“path”.*arg_prefix/);
+  });
+});
+
+describe("Grant Presets on draft rows", () => {
+  const catalog = [tool("get_a"), tool("send"), tool("drop_db"), tool("*", "\\*"), tool("bad ", "bad ")];
+  const presets = (decided: Record<string, { capability: string; effect: PolicyEffect }> = {}) =>
+    presetsFor(
+      presetTool("get_a", "read", { decided_by: decided.get_a ?? null }),
+      presetTool("send", "write", { decided_by: decided.send ?? null }),
+      presetTool("drop_db", "destructive", { decided_by: decided.drop_db ?? null }),
+      presetTool("*", "unknown", { capability: "\\*", decided_by: decided["*"] ?? null }),
+      presetTool("bad ", "read", { supported: false, flags: ["unsupported_name"] }),
+    );
+  const effects = (rows: ReturnType<typeof buildRuleRows>) => rows.map((r) => [r.pattern, r.effect]);
+
+  it("fills only tools the server reports uncovered, so an ask glob is never loosened", () => {
+    const glob = { capability: "*", effect: "ask" as const };
+    const rows = buildRuleRows(catalog, [rule("*", "ask")]);
+    const covered = toolInfo(presets({ get_a: glob, send: glob, drop_db: glob, "*": glob }));
+    expect(fillUncovered(rows, covered, "read_ask")).toEqual(rows);
+    // Clearing a tool's own rule does not make it uncovered: a glob may lie beneath.
+    const own = toolInfo(presets({ get_a: { capability: "get_a", effect: "deny" } }));
+    const cleared = toggleEffect(buildRuleRows(catalog, [rule("get_a", "deny")]), "tool:get_a", "deny");
+    expect(effects(fillUncovered(cleared, own, "read_ask"))[0]).toEqual(["get_a", null]);
+
+    const partly = toolInfo(presets({ send: { capability: "s*", effect: "allow" } }));
+    const some = buildRuleRows(catalog, [rule("s*", "allow"), rule("get_a", "deny")]);
+    expect(effects(fillUncovered(some, partly, "read_ask"))).toEqual([
+      ["get_a", "deny"],
+      ["send", null],
+      ["drop_db", "deny"],
+      ["\\*", "ask"],
+      ["bad ", null],
+      ["s*", "allow"],
+    ]);
+    // `send` is allowed by a glob, so it is not one of the remaining tools.
+    expect(effects(denyRemaining(some, partly)).slice(0, 5)).toEqual([
+      ["get_a", "deny"],
+      ["send", null],
+      ["drop_db", "deny"],
+      ["\\*", "deny"],
+      ["bad ", null],
+    ]);
+  });
+
+  it("replaces tool rules but not custom rules, and lists what is lost", () => {
+    const rows = buildRuleRows(catalog, [
+      rule("send", "deny"),
+      rule("send", "allow", { constraints: { forbidden_keys: ["bcc"] } }),
+      rule("get_a", "allow"),
+      rule("secret_*", "deny", { priority: 0 }),
+    ]);
+    const next = replaceWithPreset(rows, presets(), "read_ask");
+    expect(rowsToRuleInputs(next)).toEqual([
+      { capability: "get_a", effect: "allow" },
+      { capability: "send", effect: "ask" },
+      { capability: "drop_db", effect: "deny" },
+      { capability: "\\*", effect: "ask" },
+      { capability: "secret_*", effect: "deny", priority: 0 },
+    ]);
+    expect(lostRules(rows, next)).toEqual([{ label: "send", before: "deny + allow (constrained)", after: "ask" }]);
+  });
+
+  it("adds the HTTP read-only patterns without duplicating them", () => {
+    const http = presetsFor();
+    http.read_only = [
+      { capability: "GET /**", effect: "allow" },
+      { capability: "HEAD /**", effect: "allow" },
+    ];
+    const rows = buildRuleRows([], [rule("GET /**", "deny"), rule("POST /x", "deny")]);
+    const next = replaceWithPreset(rows, http, "read_only");
+    expect(effects(next)).toEqual([
+      ["GET /**", "allow"],
+      ["POST /x", "deny"],
+      ["HEAD /**", "allow"],
+    ]);
+    expect(lostRules(rows, next)).toEqual([{ label: "GET /**", before: "deny", after: "allow" }]);
+  });
+
+  it("tells patterns from escaped names", () => {
+    expect(["*", "get_?", "{a,b}", "\\\\*"].every(isGlob)).toBe(true);
+    expect(["\\*", "get_x", "\\[x\\]", "\\\\"].some(isGlob)).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { EffectChip } from "@/components/badges";
@@ -21,6 +21,7 @@ import { PolicyEditor, type PolicyDraft } from "./PolicyEditor";
 
 export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | "grants" }) {
   const [tab, setTab] = useState<"agents" | "grants">(initialTab);
+  const draft = useDraftGuard();
   return (
     <>
       <PageHeader
@@ -34,11 +35,45 @@ export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | 
           { key: "grants", label: "Grants & policy" },
         ]}
         value={tab}
-        onChange={setTab}
+        onChange={(t) => t !== tab && draft.mayDiscard() && setTab(t)}
       />
-      {tab === "agents" ? <AgentsTab /> : <GrantsTab />}
+      {tab === "agents" ? <AgentsTab /> : <GrantsTab draft={draft} />}
     </>
   );
+}
+
+const DISCARD = "Discard your unsaved policy changes?";
+
+/** Asks before an unsaved policy draft is lost to a selection change, link or page unload. */
+function useDraftGuard() {
+  const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault();
+    // Runs before the router sees the click.
+    const onClick = (e: MouseEvent) => {
+      const link = e.target instanceof Element && e.target.closest("a[href]");
+      if (!link || link.getAttribute("target") === "_blank" || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (!confirm(DISCARD)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    document.addEventListener("click", onClick, true);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      document.removeEventListener("click", onClick, true);
+    };
+  }, [dirty]);
+  const mayDiscard = useCallback(() => {
+    if (dirtyRef.current && !confirm(DISCARD)) return false;
+    setDirty(false);
+    return true;
+  }, []);
+  return { setDirty, mayDiscard };
 }
 
 function tokenState(t: AgentTokenDto): { tone: "allow" | "deny" | "ask"; label: string } {
@@ -278,7 +313,7 @@ function MintTokenDialog({ agent, onClose, onMinted }: { agent: AgentDto | null;
   );
 }
 
-function GrantsTab() {
+function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   const api = useApi();
   const data = useResource(async () => {
     const [{ agents }, services, { grants }, directory] = await Promise.all([
@@ -304,6 +339,7 @@ function GrantsTab() {
   const [revision, setRevision] = useState(0);
 
   const select = (agent: string, svc: string) => {
+    if ((agent === agentId && svc === serviceId) || !draft.mayDiscard()) return;
     setAgentId(agent);
     setServiceId(svc);
     setSaved(false);
@@ -318,6 +354,20 @@ function GrantsTab() {
     () => data.data?.grants.find((g) => g.agent_id === agentId && g.service_id === serviceId) ?? null,
     [data.data, agentId, serviceId],
   );
+
+  // Tagged with what they were loaded for: a late response must not describe another Grant.
+  const presetsFor = `${serviceId}/${grant?.id ?? ""}/${revision}`;
+  const hasPresets = service?.service_kind === "mcp_remote" || service?.service_kind === "http_upstream";
+  const presets = useResource(async () => {
+    if (!hasPresets) return null;
+    try {
+      const value = await api.getServicePresets(serviceId, { grant_id: grant?.id });
+      return { key: presetsFor, value, error: null };
+    } catch (e) {
+      return { key: presetsFor, value: undefined, error: errorMessage(e) };
+    }
+  }, [presetsFor, hasPresets]);
+  const currentPresets = presets.data?.key === presetsFor ? presets.data : null;
 
   const upsert = (g: GrantDto) =>
     data.setData((d) => (d ? { ...d, grants: [...d.grants.filter((x) => x.id !== g.id), g] } : d));
@@ -346,10 +396,17 @@ function GrantsTab() {
   const reloadGrant = async () => {
     setError(null);
     try {
-      const { grants } = await api.listGrants({ agent_id: agentId, service_id: serviceId });
+      const [{ grants }, fresh] = await Promise.all([
+        api.listGrants({ agent_id: agentId, service_id: serviceId }),
+        api.getService(serviceId),
+      ]);
       data.setData((d) =>
         d
-          ? { ...d, grants: [...d.grants.filter((g) => g.agent_id !== agentId || g.service_id !== serviceId), ...grants] }
+          ? {
+              ...d,
+              services: d.services.map((s) => (s.id === serviceId ? fresh.service : s)),
+              grants: [...d.grants.filter((g) => g.agent_id !== agentId || g.service_id !== serviceId), ...grants],
+            }
           : d,
       );
       setConflict(false);
@@ -382,11 +439,13 @@ function GrantsTab() {
     try {
       await api.deleteGrant(grant.id);
       data.setData((d) => (d ? { ...d, grants: d.grants.filter((x) => x.id !== grant.id) } : d));
+      setRevision((n) => n + 1);
     } catch (e) {
       setError(errorMessage(e));
     }
   };
 
+  const syncedAt = useMemo(() => new Map(data.data?.services.map((s) => [s.id, s.tools_synced_at])), [data.data]);
   const servicesByVault = useMemo(() => groupByVault(data.data?.services ?? []), [data.data]);
 
   return (
@@ -477,11 +536,21 @@ function GrantsTab() {
               </Alert>
             )}
             {saved && <Alert tone="success" className="mb-3">Policy saved.</Alert>}
+            {currentPresets?.value && currentPresets.value.tools_synced_at !== service.tools_synced_at && (
+              <Alert title="The tool catalog changed since this page loaded" className="mb-3">
+                <Button size="sm" onClick={() => draft.mayDiscard() && reloadGrant()}>
+                  Reload tools
+                </Button>
+              </Alert>
+            )}
             <PolicyEditor
               key={`${agentId}/${serviceId}/${revision}`}
               service={service}
               grant={grant}
+              presets={currentPresets?.value}
+              presetsError={currentPresets?.error}
               onSave={onSave}
+              onDirtyChange={draft.setDirty}
               saving={saving}
             />
           </CardContent>
@@ -514,7 +583,16 @@ function GrantsTab() {
                     <code className="font-mono text-xs">{cross ? `@${cross.owner_username} / ${g.agent_slug}` : g.agent_slug}</code>
                     <span className="text-muted">→</span>
                     <code className="font-mono text-xs">{g.vault_slug}/{g.service_slug}</code>
-                    <span className="ml-auto flex gap-1">
+                    <span className="ml-auto flex flex-wrap gap-1">
+                      {!!g.unreviewed_tool_count && (
+                        <Badge
+                          tone="ask"
+                          title={`${g.unknown_tool_action === "ask" ? "They require approval" : "They are denied"}. Tools the upstream added since the last sync are not counted.`}
+                        >
+                          {g.unreviewed_tool_count} {g.unreviewed_tool_count === 1 ? "tool" : "tools"} without a rule · last
+                          synced {relativeTime(syncedAt.get(g.service_id))}
+                        </Badge>
+                      )}
                       {cross && <Badge tone="ask">cross-user</Badge>}
                       {g.revoked_at ? <Badge tone="deny">revoked</Badge> : <Badge>{g.rules.length} rules</Badge>}
                       <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>

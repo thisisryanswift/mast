@@ -1,7 +1,7 @@
-//! Editing a Grant's policy through the live router: atomic conditional saves and rule
-//! validation.
+//! Editing a Grant's policy through the live router: atomic conditional saves, rule
+//! validation, Grant Presets, and coverage of a changing upstream tool catalog.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mast_core::*;
 use mast_crypto::Key256;
@@ -114,6 +114,59 @@ impl Harness {
         let id = id_of(&body["service"]);
         self.set_catalog(&id, tools).await;
         id
+    }
+
+    async fn http_service(&mut self, vault: &str, slug: &str, url: &str) -> String {
+        let (status, body) = self
+            .post(
+                &format!("/vaults/{vault}/services"),
+                json!({
+                    "slug": slug, "display_name": slug, "service_kind": "http_upstream",
+                    "upstream_url": url, "auth_mode": "none", "audit_redaction_mode": "keys_only"
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        id_of(&body["service"])
+    }
+
+    async fn token(&mut self, agent: &str) -> String {
+        let (status, body) = self
+            .post(&format!("/agents/{agent}/tokens"), json!({"label": "test"}))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["plaintext_token"].as_str().unwrap().to_owned()
+    }
+
+    /// Invites and registers `username`, then switches back. Returns their session and ID.
+    async fn invite(&mut self, username: &str) -> (Option<String>, String) {
+        let (_, invite) = self.post("/users/invites", json!({"role": "member"})).await;
+        let admin = self.cookie.take();
+        let (status, body) = self
+            .post(
+                "/auth/register",
+                json!({"invite_token": invite["invite_token"], "username": username,
+                       "display_name": username, "password": PASSWORD}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let cookie = std::mem::replace(&mut self.cookie, admin);
+        (cookie, id_of(&body["user"]))
+    }
+
+    /// One JSON-RPC request as the Agent holding `token`.
+    async fn mcp(&self, path: &str, token: &str, method: &str, params: Value) -> Value {
+        self.client
+            .post(format!("{}{path}", self.base))
+            .header("Accept", "application/json, text/event-stream")
+            .bearer_auth(token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     }
 
     async fn set_catalog(&self, service: &str, tools: Value) {
@@ -340,4 +393,426 @@ async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
     // That rule was replaced, so its old ID no longer names anything.
     let (status, _) = h.put_rules(&grant, from(&id)).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+fn tool<'a>(presets: &'a Value, name: &str) -> &'a Value {
+    presets["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("no tool {name}: {presets}"))
+}
+
+#[tokio::test]
+async fn presets_describe_the_cached_catalog_to_vault_members_only() {
+    let (mut h, vault) = Harness::start().await;
+    let service = h
+        .mcp_service(
+            &vault,
+            "tools",
+            json!([
+                {"name": "list_x", "description": "Lists", "input_schema": {"type": "object"},
+                 "annotations": {"readOnlyHint": true}},
+                {"name": "*"},
+                {"name": "delete_repo", "annotations": {"readOnlyHint": true}},
+                {"name": "list_secrets"},
+                {"name": "prompt:foo"},
+            ]),
+        )
+        .await;
+    let path = format!("/services/{service}/presets");
+    let (status, presets) = h.get(&path).await;
+    assert_eq!(status, StatusCode::OK, "{presets}");
+    assert_eq!(presets["service_kind"], "mcp_remote");
+    assert_eq!(presets["tools_synced_at"], 42);
+    assert_eq!(presets["has_annotations"], true);
+    assert_eq!(presets["unknown_tool_action"], "deny");
+    assert_eq!(
+        presets["supported_presets"],
+        json!(["read_only", "read_ask", "ask_all"])
+    );
+    assert_eq!(
+        *tool(&presets, "list_x"),
+        json!({
+            "name": "list_x", "capability": "list_x", "description": "Lists",
+            "annotations": {"readOnlyHint": true},
+            "category": "read", "source": "annotation", "flags": [], "supported": true,
+            "effects": {"read_only": "allow", "read_ask": "allow", "ask_all": "ask"},
+        })
+    );
+    assert_eq!(tool(&presets, "*")["capability"], "\\*");
+    let delete = tool(&presets, "delete_repo");
+    assert_eq!(delete["category"], "destructive");
+    assert_eq!(delete["flags"], json!(["annotation_conflict"]));
+    assert_eq!(delete["effects"]["read_ask"], "deny");
+    let secrets = tool(&presets, "list_secrets");
+    assert_eq!(secrets["flags"], json!(["sensitive_name"]));
+    assert_eq!(secrets["effects"]["read_only"], "deny");
+    assert_eq!(secrets["effects"]["read_ask"], "ask");
+    let reserved = tool(&presets, "prompt:foo");
+    assert_eq!(reserved["supported"], false);
+    assert_eq!(reserved["effects"]["ask_all"], Value::Null);
+
+    // With a Grant, each tool names the saved rule that decides it.
+    let agent = h.agent("bot").await;
+    let grant = h
+        .grant(
+            &agent,
+            &service,
+            json!([
+                {"capability": "list_*", "effect": "allow"},
+                {"capability": "list_x", "effect": "ask"},
+            ]),
+        )
+        .await;
+    let (_, for_grant) = h
+        .get(&format!(
+            "{path}?grant_id={}&preset=read_ask",
+            id_of(&grant)
+        ))
+        .await;
+    assert_eq!(
+        tool(&for_grant, "list_x")["decided_by"],
+        json!({"capability": "list_*", "effect": "allow"})
+    );
+    assert_eq!(tool(&for_grant, "delete_repo")["decided_by"], Value::Null);
+
+    // Never synced, and unreadable.
+    let empty = h.mcp_service(&vault, "empty", json!([])).await;
+    let (status, body) = h.get(&format!("/services/{empty}/presets")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["tools"], json!([]));
+    assert_eq!(body["has_annotations"], false);
+    let foreign = format!("/services/{empty}/presets?grant_id={}", id_of(&grant));
+    assert_eq!(h.get(&foreign).await.0, StatusCode::NOT_FOUND);
+    h.set_catalog(&empty, json!({"not": "a list"})).await;
+    let (status, body) = h.get(&format!("/services/{empty}/presets")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(message(&body).contains("sync tools first"), "{body}");
+
+    // Any member may look; everyone else learns nothing.
+    let (bob, bob_id) = h.invite("bob").await;
+    let alice = std::mem::replace(&mut h.cookie, bob.clone());
+    let (status, _) = h.get(&path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.cookie = alice;
+    let (status, body) = h
+        .post(
+            &format!("/vaults/{vault}/members"),
+            json!({"user_id": bob_id, "role": "member"}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    h.cookie = bob;
+    assert_eq!(h.get(&path).await, (StatusCode::OK, presets));
+    let (status, _) = h.get(&format!("{path}?grant_id={}", id_of(&grant))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    h.cookie = None;
+    assert_eq!(h.get(&path).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn presets_work_on_a_locked_vault() {
+    let (mut h, _) = Harness::start().await;
+    let (status, body) = h
+        .post(
+            "/vaults",
+            json!({"slug": "locked", "display_name": "Locked", "lock_policy": "ram_locked",
+                   "master_password": "a separate master password"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let vault = id_of(&body["vault"]);
+    let service = h
+        .mcp_service(&vault, "tools", json!([{"name": "list_x"}]))
+        .await;
+    let (status, body) = h.post(&format!("/vaults/{vault}/lock"), json!({})).await;
+    assert!(status.is_success(), "{body}");
+    let (_, listed) = h.get("/vaults").await;
+    let locked = listed["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == vault.as_str())
+        .unwrap();
+    assert_eq!(locked["unlocked"], false);
+    let (status, presets) = h.get(&format!("/services/{service}/presets")).await;
+    assert_eq!(status, StatusCode::OK, "{presets}");
+    assert_eq!(tool(&presets, "list_x")["effects"]["read_only"], "allow");
+}
+
+#[tokio::test]
+async fn the_http_read_only_preset_allows_nested_reads_and_nothing_else() {
+    let (mut h, vault) = Harness::start().await;
+    let upstream = axum::Router::new().fallback(|| async { "ok" });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let service = h.http_service(&vault, "api", &url).await;
+
+    let path = format!("/services/{service}/presets");
+    let (status, presets) = h.get(&format!("{path}?preset=read_only")).await;
+    assert_eq!(status, StatusCode::OK, "{presets}");
+    assert_eq!(presets["supported_presets"], json!(["read_only"]));
+    assert_eq!(
+        presets["read_only"],
+        json!([
+            {"capability": "GET /**", "effect": "allow"},
+            {"capability": "HEAD /**", "effect": "allow"},
+        ])
+    );
+    for preset in ["read_ask", "ask_all"] {
+        let (status, body) = h.get(&format!("{path}?preset={preset}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(message(&body).contains("approvals"), "{body}");
+    }
+    let (status, _) = h.get(&format!("{path}?preset=everything")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let agent = h.agent("bot").await;
+    let token = h.token(&agent).await;
+    let grant = h
+        .grant(&agent, &service, presets["read_only"].clone())
+        .await;
+    assert!(grant.get("unreviewed_tool_count").is_none());
+    let call = async |method: Method, path: &str| {
+        h.client
+            .request(method, format!("{}/proxy/personal/api{path}", h.base))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    // The bare endpoint is the upstream's `/`.
+    for path in ["", "/v1", "/v1/items/3"] {
+        assert_eq!(call(Method::GET, path).await, StatusCode::OK, "{path}");
+        assert_eq!(call(Method::HEAD, path).await, StatusCode::OK, "{path}");
+    }
+    for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+        let status = call(method.clone(), "/v1/items/3").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+    }
+
+    // No preset makes sense for the remaining kinds.
+    let (status, body) = h
+        .post(
+            &format!("/vaults/{vault}/services"),
+            json!({"slug": "login", "display_name": "Login", "service_kind": "generic_secret",
+                   "auth_mode": "none", "audit_redaction_mode": "keys_only",
+                   "generic_login": {"username": "u", "password": "p"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let secret = id_of(&body["service"]);
+    let (status, _) = h.get(&format!("/services/{secret}/presets")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
+    let (mut h, vault) = Harness::start().await;
+    let service = h
+        .mcp_service(
+            &vault,
+            "tools",
+            json!([{"name": "get_a"}, {"name": "get_b"}, {"name": "send"}, {"name": "*"},
+                   {"name": "resource:x"}]),
+        )
+        .await;
+    let agent = h.agent("bot").await;
+    let grant = h
+        .grant(
+            &agent,
+            &service,
+            json!([{"capability": "get_*", "effect": "allow"}]),
+        )
+        .await;
+    // The reserved name is never callable, so there is nothing to review.
+    assert_eq!(grant["unreviewed_tools"], json!(["send", "*"]));
+    assert_eq!(grant["unreviewed_tool_count"], 2);
+    assert_eq!(h.listed_grant(&id_of(&grant)).await, grant);
+
+    // An explicit Deny is a decision. `\\*` covers the tool `*` and only that.
+    let rules = json!([
+        {"capability": "send", "effect": "deny"},
+        {"capability": "\\*", "effect": "ask"},
+    ]);
+    let (_, body) = h.put_rules(&grant, json!({"rules": rules})).await;
+    assert_eq!(body["grant"]["unreviewed_tools"], json!(["get_a", "get_b"]));
+
+    let (bob, bob_id) = h.invite("bob").await;
+    let alice = std::mem::replace(&mut h.cookie, bob.clone());
+    let bobs_agent = h.agent("bob-bot").await;
+    h.cookie = alice.clone();
+    let shared = h.grant(&bobs_agent, &service, json!([])).await;
+    assert_eq!(shared["unreviewed_tool_count"], 4);
+    h.cookie = bob.clone();
+    let inbound = h.listed_grant(&id_of(&shared)).await;
+    assert_eq!(inbound["direction"], "inbound");
+    assert!(inbound.get("unreviewed_tools").is_none(), "{inbound}");
+    assert!(inbound.get("unreviewed_tool_count").is_none());
+
+    // A plain member sees the Service, but cannot change a Grant the owner made.
+    h.cookie = alice.clone();
+    h.post(
+        &format!("/vaults/{vault}/members"),
+        json!({"user_id": bob_id, "role": "member"}),
+    )
+    .await;
+    h.cookie = bob;
+    let own_agent = h.listed_grant(&id_of(&shared)).await;
+    assert_eq!(own_agent["direction"], "self");
+    assert!(own_agent.get("unreviewed_tools").is_none(), "{own_agent}");
+    h.cookie = alice;
+
+    let mut stored = h
+        .state
+        .store
+        .get_grant_by_id(&id_of(&shared).as_str().into())
+        .await
+        .unwrap()
+        .unwrap();
+    for (revoked_at, expires_at) in [(Some(1), None), (None, Some(1))] {
+        (stored.revoked_at, stored.expires_at) = (revoked_at, expires_at);
+        h.state.store.update_grant(&stored).await.unwrap();
+        assert_eq!(
+            h.listed_grant(&id_of(&shared)).await["unreviewed_tool_count"],
+            0
+        );
+    }
+
+    // Without a catalog, "no gaps" would be a guess.
+    let never_synced = h.mcp_service(&vault, "other", json!("unreadable")).await;
+    let unknown = h.grant(&agent, &never_synced, json!([])).await;
+    assert!(unknown.get("unreviewed_tool_count").is_none());
+}
+
+type Pages = Arc<Mutex<Vec<Value>>>;
+
+/// An MCP server whose `tools/list` serves `pages`, following cursors.
+async fn paged_upstream(pages: Pages) -> String {
+    use axum::response::IntoResponse;
+    let handler = move |body: String| {
+        let pages = pages.clone();
+        async move {
+            let rpc: Value = serde_json::from_str(&body).unwrap_or_default();
+            let result = match rpc["method"].as_str().unwrap_or_default() {
+                "initialize" => json!({"protocolVersion": "2025-03-26", "capabilities": {}}),
+                "tools/list" => {
+                    let pages = pages.lock().unwrap();
+                    let page: usize = rpc["params"]["cursor"]
+                        .as_str()
+                        .map_or(0, |c| c.parse().unwrap());
+                    let mut result = json!({"tools": pages[page]});
+                    if page + 1 < pages.len() {
+                        result["nextCursor"] = json!((page + 1).to_string());
+                    }
+                    result
+                }
+                "tools/call" | "prompts/get" => json!({"called": rpc["params"]["name"]}),
+                _ => return StatusCode::ACCEPTED.into_response(),
+            };
+            axum::Json(json!({"jsonrpc": "2.0", "id": rpc["id"], "result": result})).into_response()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(axum::routing::post(handler));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs() {
+    let (mut h, vault) = Harness::start().await;
+    let pages: Pages = Arc::new(Mutex::new(vec![
+        json!([{"name": "read", "annotations": {"readOnlyHint": true, "destructiveHint": "no",
+                                                "title": "Read"}},
+               {"name": "gone", "annotations": {"readOnlyHint": 1}}]),
+        json!([{"name": "prompt:x"}]),
+    ]));
+    let url = paged_upstream(pages.clone()).await;
+    let (status, body) = h
+        .post(
+            &format!("/vaults/{vault}/services"),
+            json!({"slug": "paged", "display_name": "Paged", "service_kind": "mcp_remote",
+                   "upstream_url": url, "mcp_transport": "streamable_http", "auth_mode": "none",
+                   "audit_redaction_mode": "keys_only"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let service = id_of(&body["service"]);
+    let sync = format!("/services/{service}/tools/sync");
+    let (status, body) = h.post(&sync, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Only real booleans are kept, each on its own.
+    assert_eq!(
+        body["tools"][0]["annotations"],
+        json!({"readOnlyHint": true})
+    );
+    assert!(body["tools"][1].get("annotations").is_none());
+    assert_eq!(
+        body["changes"]["added"],
+        json!(["read", "gone", "prompt:x"])
+    );
+
+    // The same name on two pages: refused, and the previous catalog stays.
+    *pages.lock().unwrap() = vec![json!([{"name": "read"}]), json!([{"name": "read"}])];
+    let (status, body) = h.post(&sync, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let (_, body) = h.get(&format!("/services/{service}")).await;
+    assert_eq!(
+        body["service"]["discovered_tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let huge: Vec<_> = (0..2001)
+        .map(|i| json!({"name": format!("t{i}")}))
+        .collect();
+    *pages.lock().unwrap() = vec![json!(huge)];
+    let (status, body) = h.post(&sync, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(message(&body).contains("too large"), "{body}");
+
+    // An allowed tool that turns destructive stays allowed, so the change is on record.
+    *pages.lock().unwrap() = vec![json!([
+        {"name": "read", "annotations": {"destructiveHint": true}}, {"name": "new"},
+        {"name": "prompt:x"},
+    ])];
+    h.post(&sync, json!({})).await;
+    let synced = h.audit_meta("service.tools_synced").await;
+    assert_eq!(synced.len(), 2);
+    assert_eq!(
+        synced[1],
+        json!({"tool_count": 3, "changes": {
+            "added": ["new"], "removed": ["gone"], "changed": ["read"], "truncated": false
+        }})
+    );
+
+    // A rule for the prompt `x` authorizes that prompt, never a tool posing as it.
+    let agent = h.agent("bot").await;
+    let token = h.token(&agent).await;
+    h.grant(
+        &agent,
+        &service,
+        json!([{"capability": "prompt:x", "effect": "allow"}]),
+    )
+    .await;
+    let path = "/mcp/personal/paged";
+    let listed = h.mcp(path, &token, "tools/list", json!({})).await;
+    assert_eq!(listed["result"]["tools"], json!([]), "{listed}");
+    let called = h
+        .mcp(path, &token, "tools/call", json!({"name": "prompt:x"}))
+        .await;
+    assert_eq!(called["result"]["isError"], true, "{called}");
+    assert!(called["result"].get("called").is_none());
+    let prompt = h
+        .mcp(path, &token, "prompts/get", json!({"name": "x"}))
+        .await;
+    assert_eq!(prompt["result"]["called"], "x", "{prompt}");
 }

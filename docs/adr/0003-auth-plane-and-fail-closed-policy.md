@@ -18,5 +18,6 @@ MAST separates human authentication (built-in local accounts + WebAuthn/Passkeys
 ## Consequences
 
 - Every protected endpoint fails closed on missing, malformed, revoked, or expired credentials—never passing through upstream tokens or falling back to an implicit default principal.
-- Policy precedence is deterministic: explicit `deny` > explicit `allow` / `ask` > implicit `deny`. Newly discovered tools on an upstream MCP default to `deny` (or opt-in `ask` per Grant), never silent `allow`.
+- Policy precedence is deterministic: explicit `deny` > explicit `allow` > explicit `ask` > the Grant's `unknown_tool_action` (`deny` unless a User opts into `ask`). Neither rule priority nor how specific a pattern is changes this order. A newly discovered tool that no rule matches is never silently allowed, but an existing `allow` pattern such as `get_*` does cover new tools that match it.
+- Upstream MCP annotations (`readOnlyHint`, `destructiveHint`, …) are untrusted. They may shape the rules a Grant Preset suggests for review, and are never consulted when a call or listing is evaluated.
 - In Slice 4 multi-user sharing, an ungranted Agent calling another User's Service receives an opaque `403`/`404` refusal and triggers zero notifications to the Service owner.

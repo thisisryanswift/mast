@@ -5,7 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_policy::validate_constraints_json;
+use mast_policy::{MAX_CAPABILITY_BYTES, validate_constraints_json};
 use mast_store::{
     AgentRepo, GrantListFilter, GrantPolicyUpdate, GrantRepo, ServiceRepo, VaultRepo,
 };
@@ -14,14 +14,13 @@ use serde_json::{Map, Value, json};
 
 use super::{ApiJson, can_manage_grant_for, manageable_grant, service_with_role};
 use crate::auth::{AuthUser, require_step_up};
-use crate::dto::grant_dto;
+use crate::dto::{ToolNames, grant_dto, grant_dto_with};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::vault_keys::{audit_user, user_audit_event};
 
 /// Bounds one policy save, which holds the write lock and audits every rule.
 const MAX_RULES_PER_GRANT: usize = 2000;
-const MAX_CAPABILITY_BYTES: usize = 256;
 
 #[derive(Deserialize)]
 pub struct ListQuery {
@@ -67,8 +66,9 @@ pub async fn list(
     found.retain(|grant| seen.insert(grant.id.clone()));
     found.sort_by(|a, b| (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str())));
     let mut grants = Vec::new();
+    let mut tool_names = ToolNames::default();
     for grant in found {
-        grants.push(grant_dto(&*state.store, &grant, &auth.user.id).await?);
+        grants.push(grant_dto_with(&*state.store, &grant, &auth.user.id, &mut tool_names).await?);
     }
     Ok(Json(json!({ "grants": grants })))
 }
@@ -207,7 +207,7 @@ pub async fn create(
         .await?
         .filter(|agent| agent.disabled_at.is_none())
         .ok_or_else(|| ApiError::not_found("Agent not found"))?;
-    if !can_manage_grant_for(role, &agent, &auth) {
+    if !can_manage_grant_for(role, &agent, &auth.user.id) {
         return Err(ApiError::forbidden(
             "Vault members may only grant their own Agents",
         ));

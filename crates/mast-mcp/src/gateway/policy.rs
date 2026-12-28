@@ -1,7 +1,9 @@
 //! Policy Rules, Leases and JIT approvals for one MCP call.
 
 use mast_core::*;
-use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy, scrub_arguments};
+use mast_policy::{
+    PolicyDecision, PolicyInput, evaluate_policy, is_reserved_tool_name, scrub_arguments,
+};
 use mast_store::Store;
 use serde_json::{Value, json};
 
@@ -68,6 +70,19 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             approval: None,
             lease: None,
         };
+        // A rule for the prompt `x` must never authorize a tool the upstream named `prompt:x`.
+        if rpc.method == "tools/call" && is_reserved_tool_name(capability) {
+            let reason = "Tool name uses a reserved namespace";
+            return self
+                .refuse_tool(
+                    access,
+                    req,
+                    rpc,
+                    AuditOutcome::tool(capability, &audit, AuditDecision::Deny, reason),
+                    json!({"mast_error": "policy_denied", "reason": reason}),
+                )
+                .await;
+        }
         // Explicit Deny rules MUST be checked before claiming or honoring any Lease (ADR 0003).
         let pre_lease = evaluate_policy(PolicyInput {
             grant: Some(&access.grant),

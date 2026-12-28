@@ -1,10 +1,15 @@
 //! JSON DTOs from `docs/api-contract.md`. Never carry secret material.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use mast_core::*;
 use mast_store::{AgentRepo, CredentialRepo, ServiceRepo, Store, VaultMemberRepo, VaultRepo};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::ApiResult;
+use crate::routes::{can_manage_grant_for, can_modify_grant};
 use crate::state::AppState;
 
 pub fn user_dto(user: &User) -> Value {
@@ -96,7 +101,40 @@ pub fn tool_dto(tool: &DiscoveredTool) -> Value {
     if let Some(schema) = &tool.input_schema {
         value["input_schema"] = schema.clone();
     }
+    if let Some(annotations) = &tool.annotations {
+        value["annotations"] = json!(annotations);
+    }
     value
+}
+
+/// Callable tool names per Service, parsed at most once per request. `None` when there is no
+/// usable cached catalog, which is not the same as a catalog without gaps.
+#[derive(Default)]
+pub struct ToolNames(HashMap<ServiceId, Option<Arc<[String]>>>);
+
+impl ToolNames {
+    fn of(&mut self, service: &Service) -> Option<Arc<[String]>> {
+        /// Skips descriptions and schemas, which dominate a catalog's size.
+        #[derive(Deserialize)]
+        struct NameOnly {
+            name: String,
+        }
+        self.0
+            .entry(service.id.clone())
+            .or_insert_with(|| {
+                let raw = service.discovered_tools_json.as_deref()?;
+                let tools: Vec<NameOnly> = serde_json::from_str(raw).ok()?;
+                Some(
+                    tools
+                        .into_iter()
+                        .map(|tool| tool.name)
+                        // MAST refuses to call these whatever the rules say.
+                        .filter(|name| !mast_policy::is_reserved_tool_name(name))
+                        .collect(),
+                )
+            })
+            .clone()
+    }
 }
 
 pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> ApiResult<Value> {
@@ -253,6 +291,16 @@ pub async fn grant_dto<S: Store + ?Sized>(
     grant: &Grant,
     viewer: &UserId,
 ) -> ApiResult<Value> {
+    grant_dto_with(store, grant, viewer, &mut ToolNames::default()).await
+}
+
+/// [`grant_dto`] sharing parsed tool catalogs between Grants on the same Service.
+pub async fn grant_dto_with<S: Store + ?Sized>(
+    store: &S,
+    grant: &Grant,
+    viewer: &UserId,
+    tool_names: &mut ToolNames,
+) -> ApiResult<Value> {
     let rules = store.list_policy_rules(&grant.id).await?;
     let agent = store.get_agent_by_id(&grant.agent_id).await?;
     let service = store.get_service_by_id(&grant.service_id).await?;
@@ -268,12 +316,27 @@ pub async fn grant_dto<S: Store + ?Sized>(
             .unwrap_or_default(),
         None => String::new(),
     };
-    let viewer_is_member = match &vault {
-        Some(vault) => store.get_vault_member(&vault.id, viewer).await?.is_some(),
-        None => false,
+    let membership = match &vault {
+        Some(vault) => store.get_vault_member(&vault.id, viewer).await?,
+        None => None,
+    };
+    // Only for a viewer who could act on it. An inbound viewer is not a Vault member and must
+    // not learn what else the Service offers.
+    let unreviewed = match (&membership, &agent, &service) {
+        (Some(member), Some(agent), Some(service))
+            if service.service_kind == ServiceKind::McpRemote
+                && can_manage_grant_for(member.role, agent, viewer)
+                && can_modify_grant(member.role, grant, viewer) =>
+        {
+            tool_names.of(service).map(|names| {
+                let names = names.iter().map(String::as_str);
+                json!(mast_policy::uncovered_tools(grant, &rules, names, now_ms()))
+            })
+        }
+        _ => None,
     };
     let viewer_owns_agent = agent.as_ref().is_some_and(|a| &a.owner_user_id == viewer);
-    let direction = match (viewer_owns_agent, viewer_is_member) {
+    let direction = match (viewer_owns_agent, membership.is_some()) {
         (true, true) => "self",
         (true, false) => "inbound",
         _ => "outgoing",
@@ -295,7 +358,7 @@ pub async fn grant_dto<S: Store + ?Sized>(
         }
         _ => String::new(),
     };
-    Ok(json!({
+    let mut out = json!({
         "id": grant.id,
         "agent_id": grant.agent_id,
         "agent_slug": agent.map(|a| a.slug).unwrap_or_default(),
@@ -311,7 +374,12 @@ pub async fn grant_dto<S: Store + ?Sized>(
         "revoked_at": grant.revoked_at,
         "rules": rules.iter().map(rule_dto).collect::<Vec<_>>(),
         "created_at": grant.created_at,
-    }))
+    });
+    if let Some(unreviewed) = unreviewed {
+        out["unreviewed_tool_count"] = json!(unreviewed.as_array().map_or(0, Vec::len));
+        out["unreviewed_tools"] = unreviewed;
+    }
+    Ok(out)
 }
 
 pub async fn approval_dto(state: &AppState, approval: &ApprovalRequest) -> ApiResult<Value> {

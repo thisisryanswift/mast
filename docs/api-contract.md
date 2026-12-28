@@ -162,7 +162,14 @@ type VaultDto = {
   Body: `{ "state": string, "pasted_redirect_url": string }`
   Response `200 OK`: `{ "service": ServiceDto, "oauth_connected": true, "tools_discovered": number }`
 - `GET /oauth/callback?code=...&state=...&iss=...` → Completes PKCE exchange, stores encrypted OAuth tokens, redirects browser to `/vaults/:vaultSlug/services?oauth=connected&service=:serviceSlug` (or `/vaults/:vaultSlug/services?oauth=error&reason=:code` / `/vaults?oauth=error&reason=:code` on failure).
-- `POST /api/v1/services/:id/tools/sync` → `{ "service": ServiceDto, "tools": DiscoveredToolDto[] }`
+- `POST /api/v1/services/:id/tools/sync` → `{ "service": ServiceDto, "tools": DiscoveredToolDto[], "changes": ToolCatalogChanges }`
+  - `changes` compares the new catalog with the cached one and is recorded in the `service.tools_synced` Audit Event. A Policy Rule for a changed tool still applies.
+  - `502` if a tool name repeats on any page, or the catalog exceeds 2000 tools or 16 MiB. The cached catalog is then kept.
+- `GET /api/v1/services/:id/presets` (optional `?preset=...&grant_id=...`) → `ServicePresetsResponse`
+  - What each Grant Preset suggests for this Service. Any Vault member may read it. It uses the cached tool catalog only: it works on a locked Vault, never contacts the upstream and saves nothing. Save the rules with `POST /grants` or `PUT /grants/:id/rules`.
+  - `preset` (`read_only`, `read_ask` or `ask_all`) refuses with `422` unless the Service supports it. `http_upstream` supports only `read_only`, because HTTP Services have no approvals yet and refuse every `ask`.
+  - `grant_id` adds `decided_by` to every tool. The caller must be able to manage that Grant (`403`), and it must be on this Service (`404`).
+  - `422` for `ssh_target` and `generic_secret`, and when the cached catalog is unreadable. An empty `tools` means there is nothing to apply; sync tools first.
 
 ```ts
 type DiscoveredToolDto = {
@@ -172,6 +179,51 @@ type DiscoveredToolDto = {
   capability: string;
   description: string | null;
   input_schema?: Record<string, unknown>;
+  /** Booleans the upstream claims, each present only if it sent one. Untrusted: they inform
+      Grant Presets and are never consulted by `tools/list` or `tools/call`. */
+  annotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
+};
+
+/** Tool names. Each list is cut at 200 names, and `truncated` is then true. */
+type ToolCatalogChanges = { added: string[]; removed: string[]; changed: string[]; truncated: boolean };
+
+type GrantPreset = "read_only" | "read_ask" | "ask_all";
+
+type ToolPresetDto = {
+  name: string;
+  capability: string;
+  description: string | null;
+  annotations?: DiscoveredToolDto["annotations"];
+  category: "read" | "write" | "destructive" | "unknown";
+  /** What decided the category: an annotation, the tool's name, or neither. */
+  source: "annotation" | "heuristic" | "unannotated";
+  flags: (
+    | "annotation_conflict"     // hints contradict each other or the name; stricter reading used
+    | "sensitive_name"          // secrets or card data: never allowed by a preset
+    | "destructive_unspecified" // readOnlyHint: false without a destructiveHint
+    | "unsupported_name"        // surrounding whitespace, invisible characters, or > 256 bytes escaped
+    | "reserved_namespace"      // starts with prompt: or resource:
+  )[];
+  /** False for the last two flags: presets write no rule, so `unknown_tool_action` decides. */
+  supported: boolean;
+  effects: Record<GrantPreset, "allow" | "ask" | "deny" | null>;
+  /** With `grant_id` only: the saved rule that wins for this tool, or `null` if none covers it. */
+  decided_by?: { capability: string; effect: "allow" | "ask" | "deny" } | null;
+};
+
+type ServicePresetsResponse = {
+  service_kind: "mcp_remote" | "http_upstream";
+  tools_synced_at: number | null;
+  has_annotations: boolean; // false for catalogs cached before annotations were stored
+  supported_presets: GrantPreset[];
+  unknown_tool_action: "deny"; // what every preset uses
+  tools: ToolPresetDto[]; // empty for http_upstream
+  read_only?: { capability: string; effect: "allow" }[]; // http_upstream: `GET /**`, `HEAD /**`
 };
 
 type ServiceDto = {
@@ -286,9 +338,19 @@ type GrantDto = {
   deny_cooldown_seconds: number;
   revoked_at: number | null;
   rules: PolicyRuleDto[];
+  /** Cached tools no Policy Rule covers, so `unknown_tool_action` decides them. Only on
+      `mcp_remote` Grants the caller can manage (never inbound ones), and absent when the
+      Service has no usable tool catalog. 0 on revoked and expired Grants. Tools the upstream
+      added since `tools_synced_at` are not counted. */
+  unreviewed_tool_count?: number;
+  unreviewed_tools?: string[];
   created_at: number;
 };
 ```
+
+**Precedence:** an explicit `deny` beats `allow`, which beats `ask`, whatever the priority or how specific the pattern is. `priority` only breaks ties within one effect. Adding an exact `allow` next to a `*` = `ask` rule therefore loosens the Grant, and an exact `ask` next to a `*` = `allow` rule has no effect.
+
+**Patterns:** `*` stops at `/` and `**` does not. `GET /*` matches `GET /v1` but not `GET /v1/items`; use `GET /**`.
 
 ---
 
@@ -381,7 +443,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - `POST | GET | DELETE /mcp/:vault/:service` (Streamable HTTP)
 - `GET /mcp/:vault/:service/sse` & `POST /mcp/:vault/:service/messages` (legacy SSE)
 - `POST | GET | DELETE /mcp/u/:username/:vault/:service` (explicit multi-user disambiguation)
-
+- **Capabilities:** a tool's capability is its name, a prompt's is `prompt:<name>` and a resource's is `resource:<uri>`. Tools whose own name starts with `prompt:` or `resource:` are left out of `tools/list` and refused by `tools/call`, so a rule for a prompt or resource can never authorize a tool.
 
 ---
 

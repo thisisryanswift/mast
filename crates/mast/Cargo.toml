@@ -10,6 +10,7 @@ mast-broker.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
 mast-mcp.workspace = true
+mast-policy.workspace = true
 mast-server.workspace = true
 mast-store.workspace = true
 reqwest.workspace = true
@@ -23,3 +24,7 @@ zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+http.workspace = true

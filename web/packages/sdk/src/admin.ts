@@ -113,6 +113,14 @@ export class MastAdminClient {
   getService(id: string) {
     return this.#get<{ service: T.ServiceDto }>(`/services/${enc(id)}`);
   }
+  /** Refreshes the cached tool catalog from the upstream. */
+  syncTools(id: string) {
+    return this.#post<T.ToolSyncResponse>(`/services/${enc(id)}/tools/sync`);
+  }
+  /** Rules each Grant Preset suggests. With `grant_id`, also which saved rule decides each tool. */
+  getServicePresets(id: string, q: { grant_id?: string; preset?: T.GrantPreset } = {}) {
+    return this.#get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${query(q)}`);
+  }
   listVaultMembers(vaultId: string) {
     return this.#get<{ members: T.VaultMemberDto[] }>(`/vaults/${enc(vaultId)}/members`);
   }

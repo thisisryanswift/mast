@@ -13,6 +13,7 @@ pub mod notifications;
 pub mod oauth_as;
 pub mod oidc;
 pub mod passkeys;
+pub mod presets;
 pub mod proxy;
 pub mod services;
 pub mod ssh;
@@ -207,8 +208,14 @@ pub async fn owned_agent(state: &AppState, auth: &AuthUser, id: &str) -> ApiResu
 
 /// ADR-0006 Grant management rule: `owner`/`editor` of the Service's Vault may manage
 /// Grants for any Agent; a plain `member` only for Agents they own themselves.
-pub fn can_manage_grant_for(role: VaultMemberRole, agent: &Agent, auth: &AuthUser) -> bool {
-    role.can_grant_any_agent() || agent.owner_user_id == auth.user.id
+pub fn can_manage_grant_for(role: VaultMemberRole, agent: &Agent, user: &UserId) -> bool {
+    role.can_grant_any_agent() || &agent.owner_user_id == user
+}
+
+/// A plain `member` may never override, rewrite rules on, or un-revoke a Grant authored by
+/// an `owner` or `editor`.
+pub fn can_modify_grant(role: VaultMemberRole, grant: &Grant, user: &UserId) -> bool {
+    role.can_grant_any_agent() || &grant.granted_by_user_id == user
 }
 
 /// A Grant the caller may manage (see [`can_manage_grant_for`]). Grants the caller
@@ -232,14 +239,12 @@ pub async fn manageable_grant(
         .get_agent_by_id(&grant.agent_id)
         .await?
         .ok_or_else(not_found)?;
-    if !can_manage_grant_for(role, &agent, auth) {
+    if !can_manage_grant_for(role, &agent, &auth.user.id) {
         return Err(ApiError::forbidden(
             "Vault members may only manage Grants for their own Agents",
         ));
     }
-    // A plain `member` may never override, rewrite rules on, or un-revoke a Grant
-    // authored by an `owner` or `editor`.
-    if !role.can_grant_any_agent() && grant.granted_by_user_id != auth.user.id {
+    if !can_modify_grant(role, &grant, &auth.user.id) {
         return Err(ApiError::forbidden(
             "Vault members may not modify Grants created by a Vault owner or editor",
         ));

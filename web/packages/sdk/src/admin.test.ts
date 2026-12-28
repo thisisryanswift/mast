@@ -120,6 +120,19 @@ describe("MastAdminClient", () => {
     expect(JSON.parse(init!.body as string)).toEqual(body);
   });
 
+  it("reads Grant Presets and syncs tools at contract paths", async () => {
+    const fetch = vi.fn<FetchLike>(async () => json(200, {}));
+    const c = new MastAdminClient({ baseUrl: BASE, fetch });
+    await c.getServicePresets("s1");
+    await c.getServicePresets("s1", { grant_id: "g1", preset: "read_ask" });
+    await c.syncTools("s1");
+    expect(fetch.mock.calls.map(([url, init]) => `${init!.method} ${url}`)).toEqual([
+      `GET ${BASE}/api/v1/services/s1/presets`,
+      `GET ${BASE}/api/v1/services/s1/presets?grant_id=g1&preset=read_ask`,
+      `POST ${BASE}/api/v1/services/s1/tools/sync`,
+    ]);
+  });
+
   it("surfaces step_up_required as a typed error", async () => {
     const fetch = vi.fn<FetchLike>(async () =>
       json(403, { error: { code: "step_up_required", message: "Step-up required" } }),
