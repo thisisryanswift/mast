@@ -1,6 +1,18 @@
-import { useMemo, useState } from "react";
-import { NavLink, Outlet, useNavigate } from "react-router-dom";
-import { Bell, Bot, Boxes, LogOut, ScrollText, ShieldAlert, ShieldCheck, Users, Vault as VaultIcon, Inbox } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import {
+  Bell,
+  Bot,
+  Boxes,
+  Inbox,
+  Lock,
+  LogOut,
+  ScrollText,
+  ShieldAlert,
+  ShieldCheck,
+  Users,
+  Vault as VaultIcon,
+} from "lucide-react";
 import { Wordmark } from "@/components/Logo";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { Button } from "@/components/ui/button";
@@ -8,6 +20,8 @@ import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
 import { ApprovalsProvider, useApprovals } from "@/app/ApprovalsContext";
 import { cn } from "@/lib/cn";
+import { VAULTS_CHANGED } from "@/lib/events";
+import type { VaultDto } from "@/lib/types";
 import { PanicLockDialog } from "./vaults/PanicLock";
 
 type NavItem = { to: string; label: string; icon: typeof VaultIcon; adminOnly?: boolean };
@@ -33,10 +47,51 @@ function ShellLayout() {
   const api = useApi();
   const auth = useAuth();
   const nav = useNavigate();
+  const loc = useLocation();
+  const [searchParams] = useSearchParams();
   const { pendingCount: count } = useApprovals();
   const [panicOpen, setPanicOpen] = useState(false);
+  const [sidebarVaults, setSidebarVaults] = useState<VaultDto[]>([]);
   const isAdmin = auth.status?.user?.role === "admin";
   const navItems = useMemo(() => NAV.filter((n) => !n.adminOnly || isAdmin), [isAdmin]);
+
+  const inVaults = loc.pathname === "/vaults" || loc.pathname.startsWith("/vaults/");
+  const inAgents = loc.pathname === "/agents";
+  const inApprovals = loc.pathname === "/approvals";
+
+  useEffect(() => {
+    if (!inVaults || typeof api.listVaults !== "function") return;
+    let active = true;
+    const load = (e?: Event) => {
+      const detail = (e as CustomEvent<{ vaults?: VaultDto[] }> | undefined)?.detail;
+      if (detail?.vaults) {
+        if (active) setSidebarVaults(detail.vaults);
+        return;
+      }
+      api
+        .listVaults()
+        .then((r) => {
+          if (active) setSidebarVaults(r.vaults);
+        })
+        .catch(() => {});
+    };
+    load();
+    window.addEventListener(VAULTS_CHANGED, load);
+    return () => {
+      active = false;
+      window.removeEventListener(VAULTS_CHANGED, load);
+    };
+  }, [api, inVaults]);
+
+  const activeVaultId = searchParams.get("vault_id");
+  const activeVaultSlug = useMemo(() => {
+    const m = /^\/vaults\/([^/]+)\/services$/.exec(loc.pathname);
+    return m ? decodeURIComponent(m[1]!) : null;
+  }, [loc.pathname]);
+  const tabParam = searchParams.get("tab");
+  const activeAgentsTab = tabParam === "policies" || tabParam === "grants" ? "policies" : "identities";
+  const activeApprovalsTab =
+    tabParam === "history" ? "history" : tabParam === "channels" ? "channels" : "pending";
 
   const logout = async () => {
     try {
@@ -54,25 +109,81 @@ function ShellLayout() {
         <div className="px-2.5 pb-6">
           <Wordmark />
         </div>
-        <nav aria-label="Primary" className="flex flex-col gap-0.5">
-          {navItems.map(({ to, label, icon: Icon }) => (
-            <NavLink
-              key={to}
-              to={to}
-              className={({ isActive }) =>
-                cn(
-                  "flex items-center gap-2.5 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
-                  isActive ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
-                )
-              }
-            >
-              <Icon className="h-4 w-4" aria-hidden />
-              <span className="flex-1">{label}</span>
-              {to === "/approvals" && count > 0 && (
-                <span aria-label={`${count} pending approvals`} className="rounded-sm bg-ask-fill px-1.5 font-mono text-xs font-medium text-on-ask-fill">{count}</span>
-              )}
-            </NavLink>
-          ))}
+        <nav aria-label="Primary" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
+          {navItems.map(({ to, label, icon: Icon }) => {
+            const subItems =
+              to === "/vaults" && inVaults && sidebarVaults.length > 0
+                ? sidebarVaults.map((v) => ({
+                    key: v.id,
+                    to: `/vaults/${encodeURIComponent(v.slug)}/services?vault_id=${encodeURIComponent(v.id)}`,
+                    label: v.display_name,
+                    active: activeVaultId ? v.id === activeVaultId : activeVaultSlug === v.slug,
+                    locked: !v.unlocked,
+                    badge: 0,
+                  }))
+                : to === "/agents" && inAgents
+                  ? [
+                      { key: "identities", to: "/agents", label: "Identities", active: activeAgentsTab === "identities", locked: false, badge: 0 },
+                      { key: "policies", to: "/agents?tab=policies", label: "Policies", active: activeAgentsTab === "policies", locked: false, badge: 0 },
+                    ]
+                  : to === "/approvals" && inApprovals
+                    ? [
+                        { key: "pending", to: "/approvals", label: "Inbox", active: activeApprovalsTab === "pending", locked: false, badge: count },
+                        { key: "history", to: "/approvals?tab=history", label: "History", active: activeApprovalsTab === "history", locked: false, badge: 0 },
+                        { key: "channels", to: "/approvals?tab=channels", label: "Notification Channels", active: activeApprovalsTab === "channels", locked: false, badge: 0 },
+                      ]
+                    : null;
+
+            return (
+              <div key={to} className="flex flex-col">
+                <NavLink
+                  to={to}
+                  className={({ isActive }) =>
+                    cn(
+                      "flex items-center gap-2.5 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
+                      isActive ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
+                    )
+                  }
+                >
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden />
+                  <span className="flex-1 truncate">{label}</span>
+                  {to === "/approvals" && count > 0 && (
+                    <span aria-label={`${count} pending approvals`} className="rounded-sm bg-ask-fill px-1.5 font-mono text-xs font-medium text-on-ask-fill">{count}</span>
+                  )}
+                </NavLink>
+                {subItems && (
+                  <div
+                    aria-label={`${label} sections`}
+                    className="mb-1.5 ml-4 mt-0.5 flex flex-col gap-0.5 border-l border-border pl-2.5"
+                  >
+                    {subItems.map((sub) => (
+                      <Link
+                        key={sub.key}
+                        to={sub.to}
+                        aria-current={sub.active ? "page" : undefined}
+                        className={cn(
+                          "flex items-center gap-1.5 rounded-sm px-2 py-1 text-[13px] transition-colors",
+                          sub.active
+                            ? "bg-surface-2/80 font-medium text-fg"
+                            : "text-muted hover:bg-surface-2/50 hover:text-fg",
+                        )}
+                      >
+                        <span className="flex-1 truncate">{sub.label}</span>
+                        {sub.locked && (
+                          <Lock className="h-3 w-3 shrink-0 text-muted" aria-label="Locked" />
+                        )}
+                        {sub.badge > 0 && (
+                          <span className="rounded-sm bg-ask-fill px-1 font-mono text-[10px] font-medium text-on-ask-fill">
+                            {sub.badge}
+                          </span>
+                        )}
+                      </Link>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </nav>
         <div className="mt-auto flex flex-col gap-3 border-t border-border/60 pt-4">
           <Button

@@ -6,7 +6,17 @@ import type { DitherVariant } from "@/lib/dither";
 import { DitherPlate } from "./DitherPlate";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 
-const VARIANTS: DitherVariant[] = ["mast", "compass", "lock", "seal"];
+const VARIANTS: DitherVariant[] = [
+  "mast",
+  "compass",
+  "lock",
+  "seal",
+  "sextant",
+  "lantern",
+  "ledger",
+  "helm",
+  "key",
+];
 const mockContext = (ctx: unknown) =>
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as null);
 
@@ -48,5 +58,14 @@ describe("DitherPlate", () => {
     expect(ctx.fillRect.mock.calls.length).toBeGreaterThan(initialCalls);
     unmount();
     vi.useRealTimers();
+  });
+
+  it("renders high-density sub-1x scales smoothly without pixelated upscaling", () => {
+    mockContext(null);
+    const { container } = render(<DitherPlate variant="mast" width={96} height={96} scale={38 / 96} />);
+    const canvas = container.querySelector("canvas")!;
+    expect(canvas.style.width).toBe("38px");
+    expect(canvas.style.height).toBe("38px");
+    expect(canvas.className).not.toContain("image-rendering:pixelated");
   });
 });

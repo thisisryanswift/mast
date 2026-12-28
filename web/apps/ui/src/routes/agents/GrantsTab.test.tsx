@@ -572,7 +572,7 @@ describe("Grants — uncovered tools and unsaved drafts", () => {
     await openGrant("github");
     await edit("list_repos", "allow");
     await openGrant("linear");
-    await userEvent.click(screen.getByRole("tab", { name: "Agents & tokens" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Identities" }));
     expect(ask).toHaveBeenCalledTimes(2);
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
     expect(isPressed("list_repos", "allow")).toBe(true);

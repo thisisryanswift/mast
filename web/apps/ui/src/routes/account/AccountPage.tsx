@@ -41,6 +41,7 @@ export function AccountPage() {
   return (
     <>
       <PageHeader
+        plate="key"
         title="Account & Security"
         description={
           user ? (

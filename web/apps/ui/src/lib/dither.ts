@@ -2,7 +2,16 @@
  * Procedural 1-bit nautical plates. Each variant is a tone field (0 = shadow, 1 = lit) that an
  * ordered 4×4 Bayer matrix reduces to on/off cells. Pure: no canvas, so it runs anywhere.
  */
-export type DitherVariant = "mast" | "compass" | "lock" | "seal";
+export type DitherVariant =
+  | "mast"
+  | "compass"
+  | "lock"
+  | "seal"
+  | "sextant"
+  | "lantern"
+  | "ledger"
+  | "helm"
+  | "key";
 
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
@@ -125,24 +134,88 @@ function ship(cell: number, phase: number): Tone {
   };
 }
 
-/** A single mast on clean ground: flat sails and hull, so it stays legible at emblem size. */
+/** Square three-masted moonlit tall ship emblem for the sidebar logo and square plates. */
 function mast(cell: number): Tone {
-  const sails = [
-    { top: 0.15, bottom: 0.33, w0: 0.13, w1: 0.19 },
-    { top: 0.38, bottom: 0.67, w0: 0.22, w1: 0.3 },
+  const horizon = 0.77;
+  const line = cell * 0.95;
+  const moonX = 0.3;
+  const moonY = 0.19;
+  const moonR = 0.105;
+  const masts = [
+    { x: -0.23, top: 0.22, s: 0.72 },
+    { x: -0.01, top: 0.11, s: 0.92 },
+    { x: 0.2, top: 0.18, s: 0.78 },
   ];
+  const sails: Sail[] = masts.flatMap(({ x, top, s }) => {
+    const h = 0.65 - top;
+    return [
+      { cx: x, top: top + h * 0.06, bottom: top + h * 0.3, w0: 0.058 * s, w1: 0.078 * s },
+      { cx: x, top: top + h * 0.3, bottom: top + h * 0.64, w0: 0.082 * s, w1: 0.112 * s },
+      { cx: x, top: top + h * 0.64, bottom: top + h * 0.98, w0: 0.114 * s, w1: 0.128 * s },
+    ];
+  });
   return (x, y) => {
-    for (const s of sails) {
-      const v = (y - s.top) / (s.bottom - s.top);
-      const u = x / mix(s.w0, s.w1, v);
-      if (v >= 0 && v < 1 - 0.16 * (1 - u * u) && Math.abs(u) < 1) return u < 0.2 ? 1 : 0.5;
+    // Hull with graceful sheer and gunport stripe.
+    const deck = 0.68 - 0.045 * Math.pow(Math.abs(x) / 0.38, 2.4) - (x < -0.24 ? 0.025 : 0);
+    const keel = 0.795;
+    const reach = 0.35 - (y - 0.64) * (x > 0 ? 0.45 : 0.24);
+    if (y > deck && y < keel && Math.abs(x) < reach) {
+      const v = (y - deck) / (keel - deck);
+      if (v < 0.15) return 0.96;
+      const port = Math.abs(((x + 1) % 0.062) - 0.031) < 0.011;
+      if (v > 0.32 && v < 0.56) return port ? 0.05 : 0.84;
+      return 0.06;
     }
-    if (y > 0.05 && y < 0.72 && Math.abs(x) < cell) return 1;
-    if (y > 0.72 && y < 0.83) return Math.abs(x) < 0.4 - (y - 0.72) ? 1 : 0;
-    const row = Math.floor(y / cell) - Math.floor(0.88 / cell);
-    if (row === 0) return Math.sin(x * 22) > -0.5 ? 1 : 0;
-    if (row === 2) return Math.sin(x * 22 + 2.5) > 0.1 ? 1 : 0;
-    return 0;
+    // Jib sail forward of foremast.
+    if (x > 0.2 && x < 0.44 && y > 0.24 && y < 0.64) {
+      const jibTop = mix(0.24, 0.55, (x - 0.2) / 0.24);
+      const jibBot = mix(0.58, 0.57, (x - 0.2) / 0.24);
+      if (y > jibTop && y < jibBot) {
+        const u = (x - 0.2) / 0.24;
+        if (Math.abs(y - jibTop) < line || Math.abs(y - jibBot) < line) return 0;
+        return 0.88 - 0.32 * u;
+      }
+    }
+    // Square sails.
+    for (const s of sails) {
+      const t = sailTone(s, x, y, line);
+      if (t !== null) return t;
+    }
+    // Masts and mainmast pennant.
+    for (const m of masts) {
+      if (y > m.top && y < 0.7 && Math.abs(x - m.x) < line * 0.65) return 0.04;
+    }
+    if (
+      x > -0.01 &&
+      x < 0.08 &&
+      Math.abs(y - (0.115 + (x + 0.01) * 0.15)) < 0.018 * (1 - (x + 0.01) / 0.09)
+    ) {
+      return 0.95;
+    }
+    // Bowsprit and standing stays.
+    const rig = Math.min(
+      segment(x, y, 0.32, 0.66, 0.46, 0.54),
+      segment(x, y, 0.46, 0.54, 0.2, 0.2),
+      segment(x, y, 0.2, 0.2, -0.01, 0.12),
+      segment(x, y, -0.01, 0.12, -0.23, 0.23),
+      segment(x, y, -0.23, 0.23, -0.35, 0.62),
+    );
+    if (rig < line * 0.62) return x > 0.33 ? 0.95 : 0.12;
+    // Moonlit sea.
+    if (y > horizon) {
+      const depth = (y - horizon) / (1 - horizon);
+      const swell = 0.5 + 0.5 * Math.sin(y * 165 - depth * 28 + Math.sin(x * 12 + y * 25) * 1.4);
+      const path = Math.exp(-Math.pow((x - moonX) / (0.09 + depth * 0.22), 2));
+      return 0.04 + 0.24 * swell + path * 0.65 * swell;
+    }
+    // Sky, moon, and subtle stars.
+    const d = Math.hypot(x - moonX, y - moonY);
+    if (d < moonR) return 1 - 0.12 * Math.pow(d / moonR, 4);
+    if (y < horizon - 0.08) {
+      const star = hash(Math.floor(x / (cell * 2)), Math.floor(y / (cell * 2)));
+      if (star > 0.986) return 0.95;
+    }
+    return 0.03 + 0.28 * Math.pow(y / horizon, 2.8) + 0.4 * Math.exp(-(d - moonR) * 8.5);
   };
 }
 
@@ -234,10 +307,169 @@ function seal(cell: number): Tone {
   };
 }
 
+/** A brass maritime sextant for Services. */
+function sextant(cell: number): Tone {
+  const line = cell * 0.8;
+  return (x, y0) => {
+    const y = y0 - 0.5;
+    const pivotY = -0.27;
+    const px = x;
+    const py = y - pivotY;
+    const r = Math.hypot(px, py);
+    const a = Math.atan2(px, py);
+    const spread = 0.68;
+    if (Math.abs(a) < spread && r > 0.5 && r < 0.62) {
+      if (Math.abs(r - 0.62) < line || Math.abs(r - 0.5) < line) return 1;
+      if (r > 0.57 && Math.floor((a + spread) * 24) % 2 === 0) return 0.1;
+      return clamp(0.84 - (r - 0.5) * 3.5, 0.25, 0.95);
+    }
+    const leftStrut = segment(px, py, 0, 0, -Math.sin(spread) * 0.56, Math.cos(spread) * 0.56);
+    const rightStrut = segment(px, py, 0, 0, Math.sin(spread) * 0.56, Math.cos(spread) * 0.56);
+    const midArc = Math.abs(a) < spread && Math.abs(r - 0.32) < 0.026;
+    if (Math.min(leftStrut, rightStrut) < 0.028 || midArc) {
+      return clamp(0.78 - px * 0.9, 0.22, 0.95);
+    }
+    const arm = segment(px, py, 0, 0, Math.sin(0.22) * 0.65, Math.cos(0.22) * 0.65);
+    if (arm < 0.026) return 0.95;
+    if (r < 0.09) {
+      if (r > 0.09 - line) return 1;
+      return r < 0.04 ? 0.1 : 0.85;
+    }
+    const scope = segment(px, py, -0.34, 0.2, -0.06, 0.22);
+    if (scope < 0.036) return 0.9;
+    return 0.28 * clamp(1 - Math.hypot(x, y) * 1.4);
+  };
+}
+
+/** A ship's lantern with a warm flame for Bundles. */
+function lantern(cell: number): Tone {
+  const line = cell * 0.85;
+  return (x, y) => {
+    const ring = Math.abs(Math.hypot(x, y - 0.13) - 0.07);
+    if (ring < 0.02 && y < 0.17) return 0.9;
+    if (y >= 0.17 && y < 0.31) {
+      const half = mix(0.08, 0.24, (y - 0.17) / 0.14);
+      if (Math.abs(x) < half) {
+        if (half - Math.abs(x) < line || y < 0.17 + line) return 1;
+        return clamp(0.75 - (x + half) / (half * 2.2), 0.12, 0.9);
+      }
+    }
+    if (y >= 0.77 && y < 0.89) {
+      const half = mix(0.2, 0.26, (y - 0.77) / 0.12);
+      if (Math.abs(x) < half) {
+        if (half - Math.abs(x) < line || y > 0.89 - line) return 1;
+        return clamp(0.72 - (x + half) / (half * 2.2), 0.12, 0.88);
+      }
+    }
+    if (y >= 0.31 && y < 0.77) {
+      const half = mix(0.21, 0.17, (y - 0.31) / 0.46);
+      if (Math.abs(x) < half) {
+        if (half - Math.abs(x) < line * 1.4 || (Math.abs(x) < line * 0.65 && y > 0.66)) return 0.95;
+        if (Math.abs(Math.abs(x) - half * 0.48) < line * 0.7) return 0.1;
+        const fy = (y - 0.56) / 0.14;
+        const fx = x / (0.075 * (1 - clamp((0.56 - y) * 3.5)));
+        if (Math.hypot(fx, fy) < 1) return 1;
+        const glow = Math.exp(-Math.hypot(x, y - 0.54) * 5.5);
+        return clamp(0.18 + glow * 0.8, 0.08, 0.95);
+      }
+    }
+    const glow = Math.exp(-Math.hypot(x, y - 0.53) * 3.6);
+    return 0.42 * glow;
+  };
+}
+
+/** An open captain's logbook for Audit. */
+function ledger(cell: number): Tone {
+  const line = cell * 0.85;
+  return (x, y) => {
+    const inBook = Math.abs(x) < 0.39 && y > 0.18 && y < 0.82;
+    if (inBook) {
+      const spine = Math.exp(-Math.abs(x) * 14) * 0.04;
+      const top = 0.21 + spine;
+      const bot = 0.79 - spine * 0.6;
+      if (y < top || y > bot || Math.abs(x) > 0.35) {
+        if (Math.abs(x) > 0.39 - line || y < 0.18 + line || y > 0.82 - line) return 0.95;
+        return 0.15;
+      }
+      if (Math.abs(x) < line * 0.9) return 0.05;
+      const row = Math.round((y - 0.28) / 0.085);
+      const onRule =
+        row >= 0 &&
+        row <= 5 &&
+        Math.abs(y - 0.28 - row * 0.085) < line * 0.55 &&
+        Math.abs(x) > 0.06 &&
+        Math.abs(x) < 0.3;
+      if (onRule) return 0.12;
+      const gutter = clamp(Math.abs(x) / 0.16);
+      return clamp((x < 0 ? 0.92 : 0.76) * (0.45 + 0.55 * gutter), 0.15, 0.95);
+    }
+    if (y >= 0.78 && y < 0.91 && Math.abs(x - 0.05) < 0.035 && y < 0.91 - Math.abs(x - 0.05) * 1.1) return 0.95;
+    return 0.24 * clamp(1 - Math.hypot(x, y - 0.5) * 1.35);
+  };
+}
+
+/** An eight-spoke ship's helm for Users. */
+function helm(cell: number): Tone {
+  const line = cell * 0.8;
+  return (x, y0) => {
+    const y = y0 - 0.5;
+    const r = Math.hypot(x, y);
+    const a = Math.atan2(y, x);
+    const step = Math.PI / 4;
+    let d = a % step;
+    if (d > step / 2) d -= step;
+    if (d < -step / 2) d += step;
+    const across = Math.abs(r * Math.sin(d));
+    const inSpoke = r < 0.44 && across < (r > 0.33 ? 0.022 : 0.025);
+    const inRing = r > 0.25 && r < 0.34;
+    const inHub = r < 0.1;
+    if (inHub) {
+      if (r < 0.04) return 0.05;
+      if (r > 0.1 - line) return 1;
+      return clamp(0.75 - (x + y) * 1.8, 0.15, 0.95);
+    }
+    if (inRing) {
+      if (Math.abs(r - 0.34) < line || Math.abs(r - 0.25) < line) return 1;
+      return clamp(0.7 - (x + y) * 1.1, 0.15, 0.92);
+    }
+    if (inSpoke) {
+      if (r > 0.41 && Math.hypot(r - 0.415, across) < 0.028) return 0.95;
+      return clamp(0.82 - across * 16, 0.2, 0.95);
+    }
+    return 0.28 * clamp(1 - r * 1.6);
+  };
+}
+
+/** A diagonal warded key for Account & Security. */
+function keyPlate(cell: number): Tone {
+  const line = cell * 0.85;
+  return (x, y0) => {
+    const y = y0 - 0.5;
+    const rx = (x + y) * 0.7071;
+    const ry = (-x + y) * 0.7071;
+    const br = Math.hypot(rx + 0.2, ry);
+    if (br < 0.18 && br > 0.09) {
+      if (br > 0.18 - line || br < 0.09 + line) return 1;
+      return clamp(0.78 - ry * 2.4, 0.18, 0.95);
+    }
+    if (Math.abs(rx + 0.01) < 0.032 && Math.abs(ry) < 0.07) return 0.92;
+    if (rx >= -0.02 && rx < 0.35 && Math.abs(ry) < 0.036) {
+      if (0.036 - Math.abs(ry) < line) return 1;
+      return ry < 0 ? 0.88 : 0.3;
+    }
+    if (rx >= 0.18 && rx < 0.33 && ry >= 0.03 && ry < 0.16) {
+      if (rx > 0.235 && rx < 0.275 && ry > 0.075) return 0.05;
+      if (ry > 0.16 - line || rx < 0.18 + line || rx > 0.33 - line) return 1;
+      return 0.75;
+    }
+    return 0.3 * clamp(1 - Math.hypot(x, y) * 1.45);
+  };
+}
+
 function toneFor(variant: DitherVariant, width: number, height: number, phase: number): Tone {
   const cell = 1 / height;
   if (variant === "mast") return width / height > 1.5 ? ship(cell, phase) : mast(cell);
-  return { compass, lock, seal }[variant](cell);
+  return { compass, lock, seal, sextant, lantern, ledger, helm, key: keyPlate }[variant](cell);
 }
 
 /** Row-major cells: 1 where the plate is lit. */

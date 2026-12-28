@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { EffectChip } from "@/components/badges";
@@ -22,22 +23,36 @@ import { PolicyEditor, type EvaluateDraft, type PolicyDraft } from "./PolicyEdit
 import { RestoreDialog } from "./RestoreDialog";
 
 export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | "grants" }) {
-  const [tab, setTab] = useState<"agents" | "grants">(initialTab);
+  const [params, setParams] = useSearchParams();
+  const paramTab = params.get("tab");
+  const tab: "agents" | "grants" =
+    paramTab === "policies" || paramTab === "grants"
+      ? "grants"
+      : paramTab === "identities" || paramTab === "agents"
+        ? "agents"
+        : initialTab;
   const draft = useDraftGuard();
   return (
     <>
       <PageHeader
+        plate="compass"
         title="Agents"
         description="Agent identities, revocable tokens, and Service Grants."
       />
       <Tabs
         className="mb-5"
         items={[
-          { key: "agents", label: "Agents & tokens" },
-          { key: "grants", label: "Grants & policy" },
+          { key: "agents", label: "Identities" },
+          { key: "grants", label: "Policies" },
         ]}
         value={tab}
-        onChange={(t) => t !== tab && draft.mayDiscard() && setTab(t)}
+        onChange={(t) => {
+          if (t === tab || !draft.mayDiscard()) return;
+          setParams(
+            t === "grants" ? { tab: "policies" } : initialTab === "grants" ? { tab: "identities" } : {},
+            { replace: true },
+          );
+        }}
       />
       {tab === "agents" ? <AgentsTab /> : <GrantsTab draft={draft} />}
     </>

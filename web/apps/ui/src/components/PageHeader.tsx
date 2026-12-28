@@ -2,12 +2,29 @@ import type { ReactNode } from "react";
 import type { DitherVariant } from "@/lib/dither";
 import { DitherPlate } from "./DitherPlate";
 
-export function PageHeader({ title, description, actions }: { title: ReactNode; description?: ReactNode; actions?: ReactNode }) {
+export function PageHeader({
+  title,
+  description,
+  actions,
+  plate,
+}: {
+  title: ReactNode;
+  description?: ReactNode;
+  actions?: ReactNode;
+  plate?: DitherVariant;
+}) {
   return (
     <div className="mb-7 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-      <div className="min-w-0">
-        <h1 className="text-4xl leading-[1.06] tracking-[-0.01em] sm:text-[42px]">{title}</h1>
-        {description && <p className="mt-1.5 text-[15px] leading-snug text-muted">{description}</p>}
+      <div className="flex min-w-0 items-center gap-4">
+        {plate && (
+          <div className="hidden shrink-0 rounded-[2px] border border-border-strong bg-surface p-[3px] shadow-[inset_0_0_0_1px_var(--color-border)] sm:block">
+            <DitherPlate variant={plate} width={64} height={64} scale={1} className="rounded-[1px]" />
+          </div>
+        )}
+        <div className="min-w-0">
+          <h1 className="text-4xl leading-[1.06] tracking-[-0.01em] sm:text-[42px]">{title}</h1>
+          {description && <p className="mt-1.5 text-[15px] leading-snug text-muted">{description}</p>}
+        </div>
       </div>
       {actions && <div className="flex shrink-0 flex-wrap gap-2">{actions}</div>}
     </div>

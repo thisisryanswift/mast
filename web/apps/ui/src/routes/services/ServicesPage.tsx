@@ -132,6 +132,7 @@ export function ServicesPage() {
         <ChevronLeft className="h-3.5 w-3.5" /> Vaults
       </Link>
       <PageHeader
+        plate="sextant"
         title={
           <span className="flex flex-wrap items-center gap-2">
             {vault?.display_name ?? slug} <span className="text-muted">/ Services</span>

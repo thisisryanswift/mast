@@ -81,6 +81,7 @@ export function AuditPage() {
   return (
     <>
       <PageHeader
+        plate="ledger"
         title="Audit Log"
         description="Append-only, SHA-512 hash-chained ledger of every decision and vault event."
         actions={

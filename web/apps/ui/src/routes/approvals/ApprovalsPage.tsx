@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ChevronRight } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -16,10 +16,13 @@ import { ChannelsPanel } from "./ChannelsPanel";
 type Tab = "pending" | "history" | "channels";
 
 export function ApprovalsPage() {
-  const [tab, setTab] = useState<Tab>("pending");
+  const [params, setParams] = useSearchParams();
+  const paramTab = params.get("tab");
+  const tab: Tab = paramTab === "history" ? "history" : paramTab === "channels" ? "channels" : "pending";
+  const setTab = (t: Tab) => setParams(t === "pending" ? {} : { tab: t }, { replace: true });
   return (
     <>
-      <PageHeader title="Approvals" description="Just-in-time decisions bound to the exact call hash." />
+      <PageHeader plate="seal" title="Approvals" description="Just-in-time decisions bound to the exact call hash." />
       <Tabs
         className="mb-5"
         items={[

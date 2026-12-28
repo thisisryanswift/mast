@@ -35,7 +35,7 @@ export function UsersPage() {
   if (role !== "admin") {
     return (
       <>
-        <PageHeader title="Users" />
+        <PageHeader plate="helm" title="Users" />
         <Alert tone="warning" title="Admins only">Only admin Users can manage Users and Invites.</Alert>
       </>
     );
@@ -53,6 +53,7 @@ function UsersAdmin() {
   return (
     <>
       <PageHeader
+        plate="helm"
         title="Users"
         description="Accounts and single-use registration invites."
         actions={

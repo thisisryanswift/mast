@@ -51,6 +51,7 @@ export function BundlesPage() {
   return (
     <>
       <PageHeader
+        plate="lantern"
         title="Bundles"
         description="Single MCP endpoints combining tools from multiple Services."
         actions={
@@ -63,7 +64,7 @@ export function BundlesPage() {
       {data.loading && !data.data ? (
         <p className="text-sm text-muted">Loading Bundles…</p>
       ) : bundles.length === 0 ? (
-        <EmptyState plate="compass" title="No Bundles yet">
+        <EmptyState plate="lantern" title="No Bundles yet">
           Combine Services into one MCP endpoint for harnesses that prefer a single server.
         </EmptyState>
       ) : (

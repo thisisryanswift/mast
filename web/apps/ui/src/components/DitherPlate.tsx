@@ -118,6 +118,8 @@ export function DitherPlate({
     return () => window.clearInterval(timer);
   }, [variant, activeWidth, height, theme, animate]);
 
+  const pixelated = scale >= 1;
+
   return (
     <canvas
       ref={ref}
@@ -126,11 +128,16 @@ export function DitherPlate({
       aria-hidden
       data-variant={variant}
       className={cn(
-        "block [image-rendering:pixelated]",
+        "block",
+        pixelated && "[image-rendering:pixelated]",
         fullWidth ? "h-full w-full object-cover" : "shrink-0",
         className,
       )}
-      style={fullWidth ? { height: height * scale } : { width: activeWidth * scale, height: height * scale }}
+      style={
+        fullWidth
+          ? { height: Math.round(height * scale) }
+          : { width: Math.round(activeWidth * scale), height: Math.round(height * scale) }
+      }
     />
   );
 }

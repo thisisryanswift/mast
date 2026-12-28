@@ -13,7 +13,7 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
 import { errorMessage } from "@/lib/api";
-import { VAULTS_CHANGED } from "@/lib/events";
+import { VAULTS_CHANGED, emitVaultsChanged } from "@/lib/events";
 import { slugify } from "@/lib/format";
 import { canManageVault, vaultRole } from "@/lib/roles";
 import type { LockPolicy, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
@@ -34,16 +34,28 @@ export function VaultsPage() {
   const membersOf = vaults.data?.find((v) => v.id === membersVaultId) ?? null;
 
   useEffect(() => {
-    const h = () => void vaults.reload();
+    const h = (e: Event) => {
+      // Events carrying an updated list originated from VaultsPage itself.
+      const detail = (e as CustomEvent<{ vaults?: VaultDto[] }>).detail;
+      if (detail?.vaults) return;
+      void vaults.reload();
+    };
     window.addEventListener(VAULTS_CHANGED, h);
     return () => window.removeEventListener(VAULTS_CHANGED, h);
   }, [vaults.reload]);
 
-  const replace = (v: VaultDto) => vaults.setData((list) => list?.map((x) => (x.id === v.id ? v : x)));
+  const updateVaults = (transform: (list: VaultDto[]) => VaultDto[]) => {
+    const next = transform(vaults.data ?? []);
+    vaults.setData(() => next);
+    emitVaultsChanged(next);
+  };
+
+  const replace = (v: VaultDto) => updateVaults((list) => list.map((x) => (x.id === v.id ? v : x)));
 
   return (
     <>
       <PageHeader
+        plate="lock"
         title="Vaults"
         description="Encrypted lock boundaries for Services and Credentials."
         actions={
@@ -88,7 +100,7 @@ export function VaultsPage() {
       <CreateVaultDialog
         open={creating}
         onClose={() => setCreating(false)}
-        onCreated={(v) => vaults.setData((l) => [...(l ?? []), v])}
+        onCreated={(v) => updateVaults((l) => [...l, v])}
       />
       <UnlockVaultDialog vault={unlocking} onClose={() => setUnlocking(null)} onUnlocked={replace} />
       <RecoveryKitDialog vault={recovery} onClose={() => setRecovery(null)} />
@@ -111,7 +123,7 @@ export function VaultsPage() {
           if (!deleting) return;
           await api.deleteVault(deleting.id);
           const id = deleting.id;
-          vaults.setData((l) => l?.filter((x) => x.id !== id));
+          updateVaults((l) => l.filter((x) => x.id !== id));
         }}
       >
         <Alert tone="danger" title="This cannot be undone">
