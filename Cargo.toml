@@ -6,6 +6,7 @@ members = [
     "crates/mast-store",
     "crates/mast-policy",
     "crates/mast-access",
+    "crates/mast-egress",
     "crates/mast-mcp",
     "crates/mast-jit",
     "crates/mast-broker",
@@ -25,6 +26,7 @@ mast-crypto = { path = "crates/mast-crypto" }
 mast-store = { path = "crates/mast-store" }
 mast-policy = { path = "crates/mast-policy" }
 mast-access = { path = "crates/mast-access" }
+mast-egress = { path = "crates/mast-egress" }
 mast-mcp = { path = "crates/mast-mcp" }
 mast-jit = { path = "crates/mast-jit" }
 mast-broker = { path = "crates/mast-broker" }
@@ -74,5 +76,6 @@ ulid = { version = "1.1", features = ["serde"] }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"] }
+webpki-roots = "1"
 x25519-dalek = { version = "3", features = ["getrandom", "static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }

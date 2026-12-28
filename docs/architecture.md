@@ -525,6 +525,7 @@ mast/
 │   ├── mast-store/                # Repository traits + SQLite (sqlx, WAL, STRICT) migrations & impl
 │   ├── mast-policy/               # Deterministic 3-state policy engine + arg scrubber + matcher
 │   ├── mast-access/               # Shared Agent token / Grant / Service authorization + Vault unlock
+│   ├── mast-egress/               # Shared SSRF guard: egress policy, DNS-pinned HTTP client pool
 │   ├── mast-mcp/                  # Streamable HTTP + legacy SSE proxy, OAuth 2.1 DCR/PKCE, singleflight refresh
 │   ├── mast-jit/                  # Slice 2: Wait-then-ticket coordinator, Leases, cooldowns, ntfy/webhook dispatchers
 │   ├── mast-broker/               # Slice 3: Dual-mode HTTP proxy, OpenSSH CA, generic credential brokering

@@ -1661,6 +1661,7 @@ dependencies = [
  "mast-access",
  "mast-core",
  "mast-crypto",
+ "mast-egress",
  "mast-policy",
  "mast-store",
  "rand 0.8.8",
@@ -1715,6 +1716,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mast-egress"
+version = "0.1.0"
+dependencies = [
+ "ipnet",
+ "mast-core",
+ "mast-crypto",
+ "reqwest",
+ "rustls",
+ "tokio",
+ "url",
+ "webpki-roots",
+]
+
+[[package]]
 name = "mast-jit"
 version = "0.1.0"
 dependencies = [
@@ -1724,16 +1739,15 @@ dependencies = [
  "mast-access",
  "mast-core",
  "mast-crypto",
+ "mast-egress",
  "mast-policy",
  "mast-store",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tracing",
- "webpki-roots",
  "zeroize",
 ]
 
@@ -1750,6 +1764,7 @@ dependencies = [
  "mast-access",
  "mast-core",
  "mast-crypto",
+ "mast-egress",
  "mast-policy",
  "mast-store",
  "reqwest",
@@ -1789,6 +1804,7 @@ dependencies = [
  "mast-broker",
  "mast-core",
  "mast-crypto",
+ "mast-egress",
  "mast-jit",
  "mast-mcp",
  "mast-policy",

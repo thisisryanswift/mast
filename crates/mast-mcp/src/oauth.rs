@@ -7,10 +7,11 @@ use http::header::{AUTHORIZATION, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use mast_core::*;
 use mast_crypto::{
     EnvelopeAad, SealedRecord, VaultKeyRing, decrypt_blob, decrypt_record, encrypt_blob,
-    encrypt_record, generate_session_token, install_pq_crypto_provider,
+    encrypt_record, generate_session_token,
 };
+use mast_egress::{EgressClient, EgressClientPool, EgressPolicy, EgressTimeouts};
 use mast_store::Store;
-use reqwest::{Client, Response};
+use reqwest::Response;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -90,6 +91,21 @@ fn normalized_service_allowed_hosts(service: &Service) -> Vec<String> {
     hosts
 }
 
+/// The egress settings an Admin stored on a Service (`allow_cidrs`, `allow_loopback`).
+/// Without any, only public addresses are reachable. The same policy covers the Service's
+/// authorization server: a private Service does not make a private one acceptable.
+pub fn service_egress_policy(service: &Service) -> MastResult<EgressPolicy> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct EgressConfig {
+        allow_cidrs: Vec<String>,
+        allow_loopback: bool,
+    }
+    let config: EgressConfig = serde_json::from_str(&service.config_json)
+        .map_err(|_| MastError::Validation("Invalid Service egress configuration".into()))?;
+    EgressPolicy::parse(&config.allow_cidrs, config.allow_loopback)
+}
+
 fn default_true() -> bool {
     true
 }
@@ -165,7 +181,7 @@ pub struct ServiceCredentialGuard {
 pub struct OAuthManager<S: Store + ?Sized> {
     store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
-    client: Client,
+    egress: Arc<EgressClientPool>,
     service_locks: Mutex<HashMap<ServiceId, Weak<Mutex<()>>>>,
 }
 
@@ -174,13 +190,14 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         Ok(Self {
             store,
             keyring,
-            client: build_http_client()?,
+            egress: Arc::default(),
             service_locks: Mutex::default(),
         })
     }
 
-    pub(crate) fn client(&self) -> Client {
-        self.client.clone()
+    /// The client for one egress policy. MCP and OAuth requests of a Service share it.
+    pub(crate) fn client(&self, policy: &EgressPolicy) -> MastResult<EgressClient> {
+        self.egress.client(policy, EgressTimeouts::default())
     }
 
     async fn service_lock(&self, id: &ServiceId) -> Arc<Mutex<()>> {
@@ -204,9 +221,11 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         }
     }
 
+    /// Takes the policy explicitly because the Service may not have been saved yet.
     pub async fn discover_metadata(
         &self,
         upstream_url: &str,
+        policy: &EgressPolicy,
     ) -> MastResult<DiscoveredOAuthMetadata> {
         #[derive(Deserialize)]
         struct ResourceMetadata {
@@ -217,17 +236,13 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let resource = endpoint_url(upstream_url)?;
         require_secure_discovery(&resource, &resource)?;
         let well_known = metadata_url(&resource, "oauth-protected-resource", true);
-        let response = self
-            .client
-            .get(well_known)
-            .timeout(OAUTH_TIMEOUT)
-            .send()
-            .await;
+        let client = self.client(policy)?;
+        let response = client.get(well_known)?.timeout(OAUTH_TIMEOUT).send().await;
         let metadata: ResourceMetadata = match response {
             Ok(response) if response.status().is_success() => read_json(response).await?,
             _ => {
                 let response =
-                    checked_send(self.client.get(resource.clone()).timeout(OAUTH_TIMEOUT)).await?;
+                    checked_send(client.get(resource.clone())?.timeout(OAUTH_TIMEOUT)).await?;
                 let advertised = (response.status() == http::StatusCode::UNAUTHORIZED)
                     .then(|| {
                         response
@@ -248,7 +263,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                     return Err(upstream("Protected resource metadata was not advertised"));
                 };
                 require_secure_discovery(&resource, &metadata_url)?;
-                read_json(checked_send(self.client.get(metadata_url).timeout(OAUTH_TIMEOUT)).await?)
+                read_json(checked_send(client.get(metadata_url)?.timeout(OAUTH_TIMEOUT)).await?)
                     .await?
             }
         };
@@ -259,13 +274,14 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             .authorization_servers
             .first()
             .ok_or_else(|| upstream("No authorization server advertised"))?;
-        self.discover_issuer(issuer, &resource).await
+        self.discover_issuer(issuer, &resource, &client).await
     }
 
     async fn discover_issuer(
         &self,
         issuer: &str,
         resource: &Url,
+        client: &EgressClient,
     ) -> MastResult<DiscoveredOAuthMetadata> {
         let issuer_url = endpoint_url(issuer)?;
         require_secure_discovery(resource, &issuer_url)?;
@@ -273,12 +289,12 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             return Err(upstream("Invalid authorization server issuer"));
         }
         let response = checked_send(
-            self.client
+            client
                 .get(metadata_url(
                     &issuer_url,
                     "oauth-authorization-server",
                     true,
-                ))
+                ))?
                 .timeout(OAUTH_TIMEOUT),
         )
         .await?;
@@ -287,8 +303,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         } else {
             read_json(
                 checked_send(
-                    self.client
-                        .get(metadata_url(&issuer_url, "openid-configuration", false))
+                    client
+                        .get(metadata_url(&issuer_url, "openid-configuration", false))?
                         .timeout(OAUTH_TIMEOUT),
                 )
                 .await?,
@@ -319,6 +335,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         metadata: &DiscoveredOAuthMetadata,
         redirect_uri: &str,
         scopes: &[String],
+        policy: &EgressPolicy,
     ) -> MastResult<RegisteredClient> {
         #[derive(Deserialize, ZeroizeOnDrop)]
         struct Registration {
@@ -331,7 +348,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             .registration_endpoint
             .as_deref()
             .ok_or_else(|| upstream("Dynamic client registration is unavailable"))?;
-        require_secure_discovery(&endpoint_url(&metadata.issuer)?, &endpoint_url(endpoint)?)?;
+        let endpoint = endpoint_url(endpoint)?;
+        require_secure_discovery(&endpoint_url(&metadata.issuer)?, &endpoint)?;
         let methods = metadata.token_endpoint_auth_methods_supported.as_deref();
         let method = if methods.is_some_and(|methods| methods.iter().any(|name| name == "none")) {
             "none"
@@ -360,8 +378,8 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         }
         let mut result: Registration = read_json(
             checked_send(
-                self.client
-                    .post(endpoint)
+                self.client(policy)?
+                    .post(endpoint)?
                     .timeout(OAUTH_TIMEOUT)
                     .json(&body),
             )
@@ -452,9 +470,10 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 (RegisteredClient { client, basic_auth }, false, false)
             }
             None => {
-                let metadata = self.discover_metadata(resource.as_str()).await?;
+                let policy = service_egress_policy(service)?;
+                let metadata = self.discover_metadata(resource.as_str(), &policy).await?;
                 let registration = self
-                    .register_client(&metadata, &redirect_uri, scopes)
+                    .register_client(&metadata, &redirect_uri, scopes, &policy)
                     .await?;
                 (
                     registration,
@@ -678,7 +697,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             form.push(("resource", resource.as_str()));
         }
         let tokens = self
-            .exchange(&pending.registration, &resource, &form, now_ms)
+            .exchange(&service, &pending.registration, &resource, &form, now_ms)
             .await?;
         let expires = tokens.expires_at_ms;
         let record = StoredTokens {
@@ -950,7 +969,9 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         if service.service_kind == ServiceKind::McpRemote {
             form.push(("resource", resource.as_str()));
         }
-        let mut replacement = self.exchange(client, &resource, &form, now_ms).await?;
+        let mut replacement = self
+            .exchange(service, client, &resource, &form, now_ms)
+            .await?;
         if replacement.refresh_token.is_none() {
             replacement.refresh_token = Some(refresh_token.to_owned());
         }
@@ -976,6 +997,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
 
     async fn exchange(
         &self,
+        service: &Service,
         registration: &RegisteredClient,
         resource: &Url,
         form: &[(&str, &str)],
@@ -993,7 +1015,10 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         let endpoint = endpoint_url(&client.token_endpoint)?;
         require_secure_discovery(resource, &endpoint)?;
         let mut form = form.to_vec();
-        let mut request = self.client.post(endpoint).timeout(OAUTH_TIMEOUT);
+        let mut request = self
+            .client(&service_egress_policy(service)?)?
+            .post(endpoint)?
+            .timeout(OAUTH_TIMEOUT);
         if registration.basic_auth {
             let id = form_encode(&client.client_id);
             let secret =
@@ -1435,7 +1460,12 @@ async fn checked_send(request: reqwest::RequestBuilder) -> MastResult<Response> 
     request
         .send()
         .await
-        .map_err(|_| upstream("OAuth endpoint request failed"))
+        .map_err(|error| send_error(&error, "OAuth endpoint request failed"))
+}
+
+/// A policy refusal is reported as such, so that an Admin knows what to change.
+pub(crate) fn send_error(error: &reqwest::Error, reason: &str) -> MastError {
+    mast_egress::blocked_error(error).unwrap_or_else(|| upstream(reason))
 }
 
 async fn read_json<T: DeserializeOwned>(response: Response) -> MastResult<T> {
@@ -1445,16 +1475,6 @@ async fn read_json<T: DeserializeOwned>(response: Response) -> MastResult<T> {
     let bytes = crate::sse::bounded_bytes(response).await?;
     decode_secret(SecretBytes::new(bytes))
         .map_err(|_| upstream("OAuth endpoint returned invalid JSON"))
-}
-
-pub(crate) fn build_http_client() -> MastResult<Client> {
-    install_pq_crypto_provider()?;
-    Client::builder()
-        .use_rustls_tls()
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| MastError::Internal("Could not initialize upstream HTTP client".into()))
 }
 
 pub(crate) fn upstream(reason: &str) -> MastError {

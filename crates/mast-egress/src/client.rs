@@ -1,0 +1,212 @@
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use mast_core::{MastError, MastResult};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::{Method, RequestBuilder};
+use url::Url;
+
+use crate::policy::{EgressPolicy, check_addresses, check_url_literal, lookup};
+
+/// Policies come from stored configuration, so only a runaway caller reaches this.
+const MAX_CLIENTS: usize = 256;
+
+/// Resolves through the operating system.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemResolver;
+
+impl Resolve for SystemResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            // The connector replaces port 0 with the request's port.
+            let addresses = lookup(name.as_str(), 0).await?;
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Refuses a DNS answer outright when it is empty or contains any blocked address. The
+/// connector uses exactly the addresses returned here, so there is no second lookup to race.
+pub struct GuardedResolver {
+    policy: Arc<EgressPolicy>,
+    inner: Arc<dyn Resolve>,
+}
+
+impl GuardedResolver {
+    pub fn new(policy: EgressPolicy, inner: Arc<dyn Resolve>) -> Self {
+        Self {
+            policy: Arc::new(policy),
+            inner,
+        }
+    }
+}
+
+impl Resolve for GuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let answer = self.inner.resolve(name);
+        let policy = self.policy.clone();
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> = answer.await?.collect();
+            check_addresses(&addresses, &policy)?;
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// `None` leaves that phase unbounded; callers then set a timeout per request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EgressTimeouts {
+    /// DNS, TCP and TLS together.
+    pub connect: Duration,
+    /// Longest silence while reading a response.
+    pub read: Option<Duration>,
+    /// Whole request, including the response body.
+    pub total: Option<Duration>,
+}
+
+impl Default for EgressTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            read: None,
+            total: None,
+        }
+    }
+}
+
+/// An HTTP client bound to one [`EgressPolicy`]. It never uses a proxy, never follows
+/// redirects, and offers `X25519MLKEM768`. The inner client stays private because it would
+/// connect to IP literals unchecked.
+#[derive(Clone)]
+pub struct EgressClient {
+    client: reqwest::Client,
+    policy: Arc<EgressPolicy>,
+}
+
+impl fmt::Debug for EgressClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EgressClient")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EgressClient {
+    fn build(
+        policy: EgressPolicy,
+        timeouts: EgressTimeouts,
+        resolver: Arc<dyn Resolve>,
+    ) -> MastResult<Self> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Built per client: clones of a TLS config share its session resumption cache.
+        let mut tls = mast_crypto::pq_tls_client_config_with_roots(roots)?;
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut builder = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .http1_only()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(GuardedResolver::new(policy.clone(), resolver)))
+            .connect_timeout(timeouts.connect);
+        if let Some(read) = timeouts.read {
+            builder = builder.read_timeout(read);
+        }
+        if let Some(total) = timeouts.total {
+            builder = builder.timeout(total);
+        }
+        Ok(Self {
+            client: builder.build().map_err(|_| {
+                MastError::Internal("could not initialize outbound HTTP client".into())
+            })?,
+            policy: Arc::new(policy),
+        })
+    }
+
+    pub fn policy(&self) -> &EgressPolicy {
+        &self.policy
+    }
+
+    /// Starts a request, refusing a prohibited IP literal before anything is sent.
+    pub fn request(&self, method: Method, url: Url) -> MastResult<RequestBuilder> {
+        check_url_literal(&url, &self.policy)?;
+        Ok(self.client.request(method, url))
+    }
+
+    pub fn get(&self, url: Url) -> MastResult<RequestBuilder> {
+        self.request(Method::GET, url)
+    }
+
+    pub fn post(&self, url: Url) -> MastResult<RequestBuilder> {
+        self.request(Method::POST, url)
+    }
+}
+
+/// Reuses one [`EgressClient`] per canonical policy and timeouts. Clients never share
+/// connections, so one opened under a permissive policy cannot serve a strict caller.
+pub struct EgressClientPool {
+    resolver: Arc<dyn Resolve>,
+    clients: Mutex<HashMap<(EgressPolicy, EgressTimeouts), EgressClient>>,
+}
+
+impl Default for EgressClientPool {
+    fn default() -> Self {
+        Self::with_resolver(Arc::new(SystemResolver))
+    }
+}
+
+impl fmt::Debug for EgressClientPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EgressClientPool").finish_non_exhaustive()
+    }
+}
+
+impl EgressClientPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Uses another DNS source. Its answers are still checked by [`GuardedResolver`].
+    pub fn with_resolver(resolver: Arc<dyn Resolve>) -> Self {
+        Self {
+            resolver,
+            clients: Mutex::default(),
+        }
+    }
+
+    pub fn client(
+        &self,
+        policy: &EgressPolicy,
+        timeouts: EgressTimeouts,
+    ) -> MastResult<EgressClient> {
+        let key = (policy.canonical(), timeouts);
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
+        }
+        let client = EgressClient::build(key.0.clone(), timeouts, self.resolver.clone())?;
+        if clients.len() >= MAX_CLIENTS {
+            // Requests in flight hold their own handle; only idle connections are lost.
+            clients.clear();
+        }
+        clients.insert(key, client.clone());
+        Ok(client)
+    }
+}
+
+/// The policy refusal behind a failed send, if that is why it failed. Lets callers tell an
+/// Admin to adjust the policy instead of reporting a network fault.
+pub fn blocked_error(error: &reqwest::Error) -> Option<MastError> {
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(MastError::Forbidden(reason)) = cause.downcast_ref::<MastError>() {
+            return Some(MastError::Forbidden(reason.clone()));
+        }
+        source = cause.source();
+    }
+    None
+}

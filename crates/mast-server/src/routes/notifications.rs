@@ -5,7 +5,9 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_jit::{ChannelConfig, decrypt_channel_config, encrypt_channel_config, test_channel};
+use mast_jit::{
+    ChannelConfig, ChannelEgress, decrypt_channel_config, encrypt_channel_config, test_channel,
+};
 use mast_store::NotificationRepo;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -17,14 +19,15 @@ use crate::state::AppState;
 use crate::vault_keys::audit_user;
 
 fn channel_dto(state: &AppState, channel: &NotificationChannel) -> Value {
-    let (preview, allow_quick_actions) = decrypt_channel_config(&state.host_key, channel)
+    let (preview, allow_quick_actions, egress) = decrypt_channel_config(&state.host_key, channel)
         .map(|config| {
             (
                 config.redacted_target_preview(),
                 config.allows_quick_actions(),
+                config.egress().clone(),
             )
         })
-        .unwrap_or_else(|_| ("[unreadable]".into(), false));
+        .unwrap_or_else(|_| ("[unreadable]".into(), false, ChannelEgress::default()));
     json!({
         "id": channel.id,
         "kind": channel.kind.as_str(),
@@ -32,6 +35,8 @@ fn channel_dto(state: &AppState, channel: &NotificationChannel) -> Value {
         "target_preview": preview,
         "enabled": channel.enabled,
         "allow_quick_actions": allow_quick_actions,
+        "allowed_cidrs": egress.allow_cidrs,
+        "allow_loopback": egress.allow_loopback,
         "created_at": channel.created_at,
     })
 }
@@ -60,6 +65,7 @@ pub fn normalize_channel_config(kind: NotificationChannelKind, config: &Value) -
             *value = Value::String(s.trim().to_owned());
         }
     }
+    rename(&mut object, "allowed_cidrs", "allow_cidrs");
     match kind {
         NotificationChannelKind::Ntfy => {
             rename(&mut object, "server_url", "base_url");
@@ -138,6 +144,12 @@ pub async fn create(
     }
     let normalized = normalize_channel_config(kind, &body.config)?;
     let config = ChannelConfig::from_kind_and_json(kind, &normalized)?;
+    if auth.user.role != UserRole::Admin && config.egress() != &ChannelEgress::default() {
+        return Err(ApiError::forbidden(
+            "Private or loopback egress overrides require an administrator",
+        ));
+    }
+    config.check_target()?;
     if config.allows_quick_actions() && !mast_jit::is_quick_action_safe_url(&state.public_base_url)
     {
         return Err(ApiError::validation(
@@ -170,6 +182,8 @@ pub async fn create(
             "kind": kind.as_str(),
             "target": config.redacted_target_preview(),
             "allow_quick_actions": config.allows_quick_actions(),
+            "allowed_cidrs": config.egress().allow_cidrs,
+            "allow_loopback": config.egress().allow_loopback,
         }),
     )
     .await?;

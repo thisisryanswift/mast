@@ -174,16 +174,7 @@ impl HttpServiceConfig {
     }
 
     fn egress_policy(&self) -> MastResult<EgressPolicy> {
-        let allow_cidrs = self
-            .allow_cidrs
-            .iter()
-            .map(|cidr| cidr.parse())
-            .collect::<Result<_, _>>()
-            .map_err(|_| MastError::Validation("invalid egress CIDR".into()))?;
-        Ok(EgressPolicy {
-            allow_cidrs,
-            allow_loopback: self.allow_loopback,
-        })
+        EgressPolicy::parse(&self.allow_cidrs, self.allow_loopback)
     }
 }
 

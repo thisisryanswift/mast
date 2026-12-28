@@ -13,6 +13,7 @@ http.workspace = true
 mast-access.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
+mast-egress.workspace = true
 mast-policy.workspace = true
 mast-store.workspace = true
 reqwest.workspace = true

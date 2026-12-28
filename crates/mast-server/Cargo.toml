@@ -17,6 +17,7 @@ mast-access.workspace = true
 mast-broker.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
+mast-egress.workspace = true
 mast-jit.workspace = true
 mast-mcp.workspace = true
 mast-policy.workspace = true

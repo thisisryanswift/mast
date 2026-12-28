@@ -207,6 +207,8 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
                 .collect()
         })
         .unwrap_or_default();
+    let allowed_cidrs = cfg["allow_cidrs"].as_array().cloned().unwrap_or_default();
+    let allow_loopback = cfg["allow_loopback"].as_bool().unwrap_or(false);
     let path_prefix = cfg["path_prefix"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -229,6 +231,8 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
         "static_header_name": static_header_name,
         "allowed_hosts": allowed_hosts,
         "path_prefix": path_prefix,
+        "allowed_cidrs": allowed_cidrs,
+        "allow_loopback": allow_loopback,
         "mcp_endpoint_path": format!("/mcp/{}/{}", vault.slug, service.slug),
         "discovered_tools": discovered_tools(service).iter().map(tool_dto).collect::<Vec<_>>(),
         "tools_synced_at": service.tools_synced_at,

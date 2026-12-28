@@ -10,6 +10,7 @@ use mast_access::vault::VaultUnlocker;
 use mast_broker::{GenericSecretBroker, HttpBroker, HttpOAuthTokenProvider, MitmCa, SshCaBroker};
 use mast_core::*;
 use mast_crypto::{Key256, VaultKeyRing};
+use mast_egress::EgressClientPool;
 use mast_jit::{
     HttpNotificationDispatcher, JitConfig, JitCoordinator, JitOutcome, JitRequestInput,
     NotificationDispatcher,
@@ -433,6 +434,7 @@ pub struct AppInner {
     pub bundle_gateway: Arc<BundleGateway<SqliteStore>>,
     pub mitm_ca: Option<Arc<MitmCa>>,
     pub oidc_providers: Vec<OidcProviderConfig>,
+    pub oidc_egress: EgressClientPool,
     pub oidc_states: RwLock<HashMap<String, PendingOidcState>>,
     pub dispatcher: Arc<dyn NotificationDispatcher>,
     pub webauthn: Arc<Webauthn>,
@@ -530,6 +532,7 @@ impl AppState {
             bundle_gateway,
             mitm_ca: config.mitm_ca,
             oidc_providers: config.oidc_providers,
+            oidc_egress: EgressClientPool::default(),
             oidc_states: RwLock::default(),
             dispatcher,
             webauthn: Arc::new(webauthn),

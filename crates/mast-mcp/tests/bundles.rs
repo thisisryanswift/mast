@@ -382,7 +382,7 @@ impl Fixture {
                 upstream_url: Some(format!("{base}/{slug}")),
                 mcp_transport: Some(McpTransport::StreamableHttp),
                 auth_mode: AuthMode::Oauth21,
-                config_json: "{}".into(),
+                config_json: r#"{"allow_loopback":true}"#.into(),
                 audit_redaction_mode: AuditRedactionMode::KeysOnly,
                 discovered_tools_json: cached.then(|| {
                     json!([

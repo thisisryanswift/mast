@@ -1819,3 +1819,304 @@ async fn invites_cross_user_grants_and_bundles() {
     }
     assert_audit_valid(&mut h).await;
 }
+
+// ---------------------------------------------------------------------------
+// Egress guard: MCP Services, Notification Channels, and OIDC
+// ---------------------------------------------------------------------------
+
+/// Registers a non-Admin through an invite and signs in as them. Returns their User and Vault IDs.
+async fn sign_in_member(h: &mut Harness) -> (String, String) {
+    let invite = h
+        .post(
+            "/api/v1/users/invites",
+            json!({"email": "bob@example.test"}),
+        )
+        .await;
+    h.cookie = None;
+    let bob = h
+        .post(
+            "/api/v1/auth/register",
+            json!({"invite_token": invite.body["invite_token"], "username": "bob",
+                   "display_name": "Bob", "email": "bob@example.test", "password": PASSWORD}),
+        )
+        .await;
+    assert_eq!(bob.status, StatusCode::CREATED, "{:?}", bob.body);
+    assert_eq!(bob.body["user"]["role"], "member");
+    let id = |value: &Value| value["id"].as_str().unwrap().to_owned();
+    (id(&bob.body["user"]), id(&bob.body["default_vault"]))
+}
+
+fn mcp_service(slug: &str, url: &str, proxy_config: Value) -> Value {
+    json!({"slug": slug, "display_name": slug, "service_kind": "mcp_remote", "upstream_url": url,
+           "mcp_transport": "streamable_http", "auth_mode": "none", "proxy_config": proxy_config})
+}
+
+#[tokio::test]
+async fn mcp_egress_overrides_are_admin_only_and_enforced() {
+    let mut h = Harness::start().await;
+    let demo = DemoServers::start(
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let vault = h.setup().await;
+    let services = format!("/api/v1/vaults/{vault}/services");
+    let loopback = demo.upstream.mcp_url();
+
+    // A literal loopback URL opts in by itself, but only to loopback.
+    let auto = h
+        .post(&services, mcp_service("auto", &loopback, Value::Null))
+        .await;
+    assert_eq!(auto.status, StatusCode::CREATED, "{:?}", auto.body);
+    assert_eq!(auto.body["service"]["allow_loopback"], true);
+    assert_eq!(auto.body["service"]["allowed_cidrs"], json!([]));
+    let public = h
+        .post(
+            &services,
+            mcp_service("public", "https://mcp.example.test/mcp", Value::Null),
+        )
+        .await;
+    assert_eq!(public.body["service"]["allow_loopback"], false);
+
+    // Without the opt-in, tool sync and OAuth discovery are refused.
+    let strict = json!({"allow_loopback": false});
+    let sync = h
+        .post(&services, mcp_service("strict", &loopback, strict.clone()))
+        .await;
+    let id = sync.body["service"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/services/{id}");
+    let blocked = h.post(&format!("{path}/tools/sync"), json!({})).await;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{:?}", blocked.body);
+    assert!(blocked.body.to_string().contains("egress policy"));
+    let mut discovery = mcp_service("discover", &loopback, strict);
+    discovery["auth_mode"] = json!("oauth21");
+    discovery["oauth_client"] = json!({"client_id": "x"});
+    let discovery = h.post(&services, discovery).await;
+    assert_eq!(discovery.status, StatusCode::FORBIDDEN);
+
+    // An Admin can open one network later; other settings and bad CIDRs are refused.
+    for bad in [
+        json!({"allowed_cidrs": ["127.0.0.1"]}),
+        json!({"allowed_hosts": ["example.test"]}),
+        json!({"inject_header": "x-key"}),
+    ] {
+        let reply = h
+            .send(
+                Method::PATCH,
+                &path,
+                Some(json!({"proxy_config": bad})),
+                true,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let opened = h
+        .send(
+            Method::PATCH,
+            &path,
+            Some(json!({"proxy_config": {"allowed_cidrs": ["127.0.0.1/32"]}})),
+            true,
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.body);
+    assert_eq!(
+        opened.body["service"]["allowed_cidrs"],
+        json!(["127.0.0.1/32"])
+    );
+    let reached = h.post(&format!("{path}/tools/sync"), json!({})).await;
+    assert_ne!(reached.status, StatusCode::FORBIDDEN, "{:?}", reached.body);
+
+    // A non-Admin editor of the same Vault cannot move that opening to another endpoint.
+    let admin = h.cookie.clone();
+    let (bob_id, bob_vault) = sign_in_member(&mut h).await;
+    let bob = h.cookie.clone();
+    h.cookie = admin;
+    let added = h
+        .post(
+            &format!("/api/v1/vaults/{vault}/members"),
+            json!({"user_id": bob_id, "role": "editor"}),
+        )
+        .await;
+    assert!(added.status.is_success(), "{:?}", added.body);
+    h.cookie = bob;
+    for body in [
+        json!({"upstream_url": "https://other.example.test/mcp"}),
+        json!({"proxy_config": {"allow_loopback": true}}),
+        json!({"proxy_config": {"allowed_cidrs": ["10.0.0.0/8"]}}),
+    ] {
+        let reply = h.send(Method::PATCH, &path, Some(body), true).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{:?}", reply.body);
+    }
+    let renamed = h
+        .send(
+            Method::PATCH,
+            &path,
+            Some(json!({"display_name": "Renamed"})),
+            true,
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{:?}", renamed.body);
+
+    // Nor can they create one with overrides or an obscured loopback host.
+    let services = format!("/api/v1/vaults/{bob_vault}/services");
+    for (url, config) in [
+        (
+            "https://mcp.example.test/mcp",
+            json!({"allow_loopback": true}),
+        ),
+        (
+            "https://mcp.example.test/mcp",
+            json!({"allowed_cidrs": ["10.0.0.0/8"]}),
+        ),
+        ("http://127.0.0.1:9/mcp", Value::Null),
+        ("https://[::ffff:127.0.0.1]/mcp", Value::Null),
+        ("https://[64:ff9b::7f00:1]/mcp", Value::Null),
+        ("https://localhost./mcp", Value::Null),
+        ("https://x.localhost/mcp", Value::Null),
+    ] {
+        let reply = h.post(&services, mcp_service("nope", url, config)).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    let plain = h
+        .post(
+            &services,
+            mcp_service("fine", "https://mcp.example.test/mcp", json!({})),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{:?}", plain.body);
+}
+
+#[tokio::test]
+async fn notification_channels_to_private_hosts_need_an_admin() {
+    let mut h = Harness::start().await;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().fallback(move || async move {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        "ok"
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let channel = |url: String, egress: Value| {
+        let mut config = json!({"url": url});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(egress.as_object().unwrap().clone());
+        json!({"kind": "webhook", "display_name": "Hook", "config": config})
+    };
+    const CHANNELS: &str = "/api/v1/notifications/channels";
+    let literal = format!("http://127.0.0.1:{port}/x");
+    let name = format!("http://localhost:{port}/x");
+
+    h.setup().await;
+    let admin = h.cookie.clone();
+    for (url, egress) in [
+        (&literal, json!({"allow_loopback": true})),
+        (&name, json!({"allow_loopback": true})),
+        (&literal, json!({"allowed_cidrs": ["127.0.0.0/8"]})),
+    ] {
+        let created = h.post(CHANNELS, channel(url.clone(), egress)).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+        let id = created.body["channel"]["id"].as_str().unwrap();
+        let test = h.post(&format!("{CHANNELS}/{id}/test"), json!({})).await;
+        assert_eq!(test.body["delivered"], true, "{:?}", test.body);
+    }
+    assert_eq!(hits.swap(0, std::sync::atomic::Ordering::SeqCst), 3);
+
+    sign_in_member(&mut h).await;
+    let bob = h.cookie.clone();
+    // An Admin who does not opt in is refused as well.
+    for cookie in [admin, bob.clone()] {
+        h.cookie = cookie;
+        for url in [
+            literal.clone(),
+            format!("http://[::ffff:127.0.0.1]:{port}/x"),
+            "http://169.254.169.254/latest".into(),
+            "http://10.0.0.1/x".into(),
+        ] {
+            let reply = h.post(CHANNELS, channel(url.clone(), json!({}))).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{url}");
+        }
+    }
+    h.cookie = bob;
+    for egress in [
+        json!({"allow_loopback": true}),
+        json!({"allow_cidrs": ["10.0.0.0/8"]}),
+        json!({"allowed_cidrs": ["10.0.0.0/8"]}),
+    ] {
+        for url in [&literal, "https://hooks.example.test/x"] {
+            let reply = h.post(CHANNELS, channel(url.into(), egress.clone())).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{url} {egress}");
+        }
+    }
+    // A name is judged by what it resolves to, when it is used.
+    let created = h.post(CHANNELS, channel(name, json!({}))).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(created.body["channel"]["allow_loopback"], false);
+    let id = created.body["channel"]["id"].as_str().unwrap();
+    let test = h.post(&format!("{CHANNELS}/{id}/test"), json!({})).await;
+    assert_eq!(test.body["delivered"], false);
+    assert!(
+        test.body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("egress policy")
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn oidc_exchange_never_connects_to_a_private_provider_without_opt_in() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let providers = ["localhost", "127.0.0.1", "[::ffff:127.0.0.1]"].map(|host| {
+        let base = format!("https://{host}:{port}");
+        OidcProviderConfig {
+            id: host.into(),
+            display_name: host.into(),
+            issuer: base.clone(),
+            authorization_endpoint: format!("{base}/authorize"),
+            token_endpoint: format!("{base}/token"),
+            userinfo_endpoint: format!("{base}/userinfo"),
+            client_id: "mast-test".into(),
+            client_secret: None,
+            scopes: OidcProviderConfig::default_scopes(),
+            allow_loopback_http: false,
+            allow_email_linking: false,
+        }
+    });
+    let ids = providers.clone().map(|p| p.id);
+    let mut h = Harness::start_with(move |config| config.oidc_providers = providers.into()).await;
+    h.setup().await;
+    for id in ids {
+        let login = h
+            .client
+            .get(format!("{}/api/v1/auth/oidc/login", h.base))
+            .query(&[("provider", &id)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::FOUND, "{id}");
+        let cookie = login.headers()[SET_COOKIE].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let state = query_param(login.headers()[LOCATION].to_str().unwrap(), "state").unwrap();
+        let callback = h
+            .client
+            .get(format!("{}/api/v1/auth/oidc/callback", h.base))
+            .query(&[("code", "abc"), ("state", state.as_str())])
+            .header(COOKIE, cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(callback.headers()[LOCATION], "/login?oidc=error", "{id}");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "a blocked provider received a connection"
+    );
+}

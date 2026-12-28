@@ -21,6 +21,14 @@ struct Captured {
     body: Bytes,
 }
 
+/// Mock receivers listen on loopback, which channels cannot reach by default.
+fn loopback() -> ChannelEgress {
+    ChannelEgress {
+        allow_loopback: true,
+        ..ChannelEgress::default()
+    }
+}
+
 type Inbox = Arc<Mutex<Vec<Captured>>>;
 
 async fn capture(
@@ -106,6 +114,7 @@ async fn ntfy_alert_from_real_request_flow_is_delivered_with_headers_and_scrubbe
         priority: Some(5),
         tags: vec!["lock".into(), "robot".into()],
         allow_quick_actions: false,
+        egress: loopback(),
     })
     .await;
 
@@ -145,6 +154,7 @@ async fn signed_webhook_carries_verifiable_hmac_sha512_signature() {
     let config = ChannelConfig::Webhook {
         url: format!("{base}/hooks/mast"),
         signing_secret: Some("whsec-shared".into()),
+        egress: loopback(),
     };
     let result = dispatcher
         .send(&config, &sample_alert(false))
@@ -172,6 +182,7 @@ async fn signed_webhook_carries_verifiable_hmac_sha512_signature() {
     let unsigned = ChannelConfig::Webhook {
         url: format!("{base}/hooks/plain"),
         signing_secret: None,
+        egress: loopback(),
     };
     dispatcher
         .send(&unsigned, &sample_alert(false))
@@ -189,6 +200,7 @@ async fn slack_and_matrix_payloads_include_summary_and_deep_link() {
         .send(
             &ChannelConfig::Slack {
                 webhook_url: format!("{base}/slack"),
+                egress: loopback(),
             },
             &sample_alert(true),
         )
@@ -199,6 +211,7 @@ async fn slack_and_matrix_payloads_include_summary_and_deep_link() {
             &ChannelConfig::Matrix {
                 webhook_url: format!("{base}/matrix"),
                 access_token: Some("syt_matrix".into()),
+                egress: loopback(),
             },
             &sample_alert(false),
         )
@@ -231,6 +244,7 @@ async fn failed_delivery_is_reported_and_audited_without_breaking_approval_creat
     let failing = ChannelConfig::Webhook {
         url: format!("{base}/fail"),
         signing_secret: None,
+        egress: loopback(),
     };
     let result = dispatcher
         .send(&failing, &sample_alert(false))
@@ -245,6 +259,7 @@ async fn failed_delivery_is_reported_and_audited_without_breaking_approval_creat
     h.add_channel(ChannelConfig::Webhook {
         url: "http://127.0.0.1:9/x?token=leaky".into(),
         signing_secret: None,
+        egress: loopback(),
     })
     .await;
     h.pending_ticket("delete_dns", json!({})).await;
@@ -284,6 +299,7 @@ async fn test_channel_reports_delivery() {
         priority: None,
         tags: vec![],
         allow_quick_actions: true,
+        egress: loopback(),
     };
     let result = test_channel(&dispatcher, &config, "https://mast.example.test/").await;
     assert!(result.delivered, "{result:?}");
@@ -300,6 +316,7 @@ async fn test_channel_reports_delivery() {
     let down = ChannelConfig::Webhook {
         url: "http://127.0.0.1:9/hook".into(),
         signing_secret: None,
+        egress: loopback(),
     };
     let result = test_channel(&dispatcher, &down, "https://mast.example.test").await;
     assert!(!result.delivered);
@@ -315,17 +332,21 @@ fn channel_config_previews_and_debug_never_leak_secrets() {
             priority: None,
             tags: vec![],
             allow_quick_actions: false,
+            egress: ChannelEgress::default(),
         },
         ChannelConfig::Matrix {
             webhook_url: "https://matrix.example.test/hook/abc?token=q1".into(),
             access_token: Some("syt_x".into()),
+            egress: ChannelEgress::default(),
         },
         ChannelConfig::Slack {
             webhook_url: "https://hooks.slack.example/services/T0/B0/XYZ".into(),
+            egress: ChannelEgress::default(),
         },
         ChannelConfig::Webhook {
             url: "https://hooks.example.test:8443/in/abc".into(),
             signing_secret: Some("whsec".into()),
+            egress: ChannelEgress::default(),
         },
     ];
     for config in &configs {
@@ -394,6 +415,7 @@ fn channel_config_round_trips_through_encryption_and_rejects_transplants() {
     let id = NotificationChannelId::new();
     let config = ChannelConfig::Slack {
         webhook_url: "https://hooks.example.test/x".into(),
+        egress: ChannelEgress::default(),
     };
     let mut channel = NotificationChannel {
         config_enc: encrypt_channel_config(&key, &id, &user, &config).unwrap(),
@@ -426,6 +448,7 @@ async fn slack_alerts_escape_agent_controlled_markup() {
         .send(
             &ChannelConfig::Slack {
                 webhook_url: format!("{base}/slack"),
+                egress: loopback(),
             },
             &alert,
         )
@@ -463,6 +486,7 @@ async fn quick_action_alert(lock_policy: VaultLockPolicy) -> (Harness, String, A
         priority: None,
         tags: vec![],
         allow_quick_actions: true,
+        egress: loopback(),
     })
     .await;
     let id = h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
@@ -555,10 +579,12 @@ async fn quick_action_tokens_never_reach_other_outputs_and_urls_cannot_add_actio
         priority: None,
         tags: vec![],
         allow_quick_actions,
+        egress: loopback(),
     };
     let webhook = ChannelConfig::Webhook {
         url: format!("{base}/hook"),
         signing_secret: None,
+        egress: loopback(),
     };
     for config in [ntfy(true), ntfy(false), webhook] {
         dispatcher.send(&config, &alert).await.unwrap();
@@ -572,4 +598,111 @@ async fn quick_action_tokens_never_reach_other_outputs_and_urls_cannot_add_actio
         assert!(!format!("{captured:?}").contains(secret));
     }
     assert!(!String::from_utf8_lossy(&got[2].body).contains(secret));
+}
+
+#[tokio::test]
+async fn private_targets_are_refused_unless_the_channel_opts_in() {
+    let (base, inbox) = mock_receiver().await;
+    let port = base.rsplit(':').next().unwrap();
+    let dispatcher = HttpNotificationDispatcher::new().unwrap();
+    let alert = sample_alert(false);
+    let private = |url: &str, egress: ChannelEgress| {
+        [
+            ChannelConfig::Ntfy {
+                base_url: url.into(),
+                topic: "t".into(),
+                bearer_token: None,
+                priority: None,
+                tags: vec![],
+                allow_quick_actions: false,
+                egress: egress.clone(),
+            },
+            ChannelConfig::Matrix {
+                webhook_url: url.into(),
+                access_token: None,
+                egress: egress.clone(),
+            },
+            ChannelConfig::Slack {
+                webhook_url: url.into(),
+                egress: egress.clone(),
+            },
+            ChannelConfig::Webhook {
+                url: url.into(),
+                signing_secret: None,
+                egress,
+            },
+        ]
+    };
+    let other_network = ChannelEgress {
+        allow_cidrs: vec!["10.0.0.0/8".into()],
+        allow_loopback: false,
+    };
+    for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]"] {
+        let url = format!("http://{host}:{port}/hook");
+        for config in private(&url, ChannelEgress::default())
+            .into_iter()
+            .chain(private(&url, other_network.clone()))
+        {
+            assert!(
+                matches!(
+                    dispatcher.send(&config, &alert).await,
+                    Err(MastError::Forbidden(_))
+                ),
+                "{config:?}"
+            );
+            let test = test_channel(&dispatcher, &config, BASE_URL).await;
+            assert!(!test.delivered && test.status.is_none(), "{test:?}");
+            // Only a literal can be recognized before delivery.
+            assert_eq!(config.check_target().is_ok(), host == "localhost");
+        }
+    }
+    assert!(inbox.lock().unwrap().is_empty());
+
+    let allowed = ChannelEgress {
+        allow_cidrs: vec!["127.0.0.0/8".into()],
+        allow_loopback: false,
+    };
+    for config in private(&format!("{base}/hook"), allowed) {
+        config.check_target().unwrap();
+        assert!(dispatcher.send(&config, &alert).await.unwrap().delivered);
+    }
+    let got = wait_for(&inbox, 4).await;
+    assert!(
+        got.iter()
+            .all(|c| header(c, "User-Agent").starts_with("mast/"))
+    );
+}
+
+#[test]
+fn channel_egress_defaults_to_strict_and_round_trips() {
+    let parse = |egress: Value| {
+        let mut config = json!({"url": "https://hooks.example.test/x"});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(egress.as_object().unwrap().clone());
+        ChannelConfig::from_kind_and_json(NotificationChannelKind::Webhook, &config)
+    };
+    // The shape stored before these settings existed.
+    let old = parse(json!({})).unwrap();
+    assert_eq!(old.egress(), &ChannelEgress::default());
+    assert_eq!(
+        serde_json::to_value(&old).unwrap(),
+        json!({"kind": "webhook", "url": "https://hooks.example.test/x"})
+    );
+    let config = parse(json!({"allow_cidrs": ["10.0.0.0/8"], "allow_loopback": true})).unwrap();
+    let stored = serde_json::to_string(&config).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ChannelConfig>(&stored).unwrap(),
+        config
+    );
+    assert!(config.egress().allow_loopback);
+    assert_eq!(config.egress().allow_cidrs, ["10.0.0.0/8"]);
+    for bad in [
+        json!({"allow_cidrs": ["10.0.0.0"]}),
+        json!({"allow_cidrs": vec!["10.0.0.0/8"; 65]}),
+        json!({"allow_loopback": "yes"}),
+    ] {
+        assert!(matches!(parse(bad), Err(MastError::Validation(_))));
+    }
 }

@@ -20,7 +20,6 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use mast_core::*;
 use mast_crypto::VaultKeyRing;
 use mast_store::Store;
-use reqwest::Client;
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
@@ -83,7 +82,6 @@ pub struct McpGateway<S: Store + ?Sized> {
     keyring: Arc<VaultKeyRing>,
     oauth: Arc<OAuthManager<S>>,
     jit: Arc<dyn JitApprovalHook>,
-    http_client: Client,
     sessions: RwLock<HashMap<SessionKey, HttpSession>>,
     legacy_sessions: Mutex<HashMap<SessionKey, Weak<LegacySession>>>,
     pooled_sessions: Mutex<HashMap<PooledKey, PooledSession>>,
@@ -99,7 +97,6 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Self {
             store,
             keyring,
-            http_client: oauth.client(),
             oauth,
             jit,
             sessions: RwLock::default(),

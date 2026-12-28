@@ -8,11 +8,13 @@ use axum::response::{IntoResponse, Redirect, Response};
 use http::StatusCode;
 use mast_broker::{GenericLoginPayload, HttpServiceConfig, canonicalize_request_path};
 use mast_core::*;
+use mast_egress::{EgressPolicy, embedded_ipv4};
 use mast_mcp::{
     OAuth21ClientSecretPayload, OAuthCallbackMode, ServiceCredentialGuard, StaticSecretPayload,
+    service_egress_policy,
 };
 use mast_store::{CredentialInvalidation, OAuthFlowRepo, ServicePatch, ServiceRepo, UserRepo};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -90,6 +92,7 @@ fn validate_oauth_url(field: &str, raw: &str) -> ApiResult<String> {
 }
 
 /// `http_upstream` injection & egress settings persisted in `service.config_json`.
+/// `mcp_remote` accepts the egress settings only.
 /// Both the Web UI names (`header_prefix`, `allowed_cidrs`) and the broker names
 /// (`inject_prefix`, `allow_cidrs`) are accepted.
 #[derive(Deserialize, Default)]
@@ -217,18 +220,79 @@ fn upstream_is_loopback(upstream_url: Option<&str>) -> bool {
         .is_some_and(|url| is_loopback(&url))
 }
 
-fn valid_cidr(raw: &str) -> bool {
-    let Some((addr, prefix)) = raw.split_once('/') else {
-        return false;
-    };
-    let Ok(prefix) = prefix.parse::<u8>() else {
-        return false;
-    };
-    match addr.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(_)) => prefix <= 32,
-        Ok(std::net::IpAddr::V6(_)) => prefix <= 128,
-        Err(_) => false,
+/// Accepts exactly what the egress guard can parse later.
+fn clean_cidrs(raw: Vec<String>) -> ApiResult<Vec<String>> {
+    let cidrs: Vec<String> = raw
+        .into_iter()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if cidrs.len() > 64 || EgressPolicy::parse(&cidrs, false).is_err() {
+        return Err(ApiError::validation(
+            "proxy_config.allowed_cidrs must be valid CIDR blocks",
+        ));
     }
+    Ok(cidrs)
+}
+
+/// The whole `config_json` of an `mcp_remote` Service, read by
+/// [`mast_mcp::service_egress_policy`].
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct McpEgressConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allow_cidrs: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    allow_loopback: bool,
+}
+
+impl McpEgressConfig {
+    fn from_service(service: &Service) -> ApiResult<Self> {
+        serde_json::from_str(&service.config_json).map_err(|_| ApiError::internal())
+    }
+
+    /// Applies a request's `proxy_config`, of which MCP Services support only egress.
+    fn merge(self, patch: ProxyConfigBody) -> ApiResult<Self> {
+        let ProxyConfigBody {
+            allowed_cidrs,
+            allow_cidrs,
+            allow_loopback,
+            header_prefix: None,
+            inject_prefix: None,
+            inject_header: None,
+            inject_suffix: None,
+            cookie_name: None,
+            placeholder: None,
+            allowed_hosts: None,
+            allow_set_cookie: None,
+            path_prefix: None,
+        } = patch
+        else {
+            return Err(ApiError::validation(
+                "mcp_remote services support only allowed_cidrs and allow_loopback in proxy_config",
+            ));
+        };
+        Ok(Self {
+            allow_cidrs: match allowed_cidrs.or(allow_cidrs) {
+                Some(raw) => clean_cidrs(raw)?,
+                None => self.allow_cidrs,
+            },
+            allow_loopback: allow_loopback.unwrap_or(self.allow_loopback),
+        })
+    }
+
+    fn has_overrides(&self) -> bool {
+        self.allow_loopback || !self.allow_cidrs.is_empty()
+    }
+}
+
+fn require_egress_admin(auth: &AuthUser, has_overrides: bool) -> ApiResult<()> {
+    if has_overrides && auth.user.role != UserRole::Admin {
+        return Err(ApiError::forbidden(
+            "Private or loopback egress overrides require an administrator",
+        ));
+    }
+    Ok(())
 }
 
 fn clean_opt(value: Option<String>) -> Option<String> {
@@ -242,19 +306,12 @@ fn build_http_config(
     allow_break_glass_checkout: bool,
     upstream_url: Option<&str>,
 ) -> ApiResult<HttpServiceConfig> {
-    let allow_cidrs: Vec<String> = proxy
-        .allowed_cidrs
-        .or(proxy.allow_cidrs)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| c.trim().to_owned())
-        .filter(|c| !c.is_empty())
-        .collect();
-    if allow_cidrs.len() > 64 || allow_cidrs.iter().any(|c| !valid_cidr(c)) {
-        return Err(ApiError::validation(
-            "proxy_config.allowed_cidrs must be valid CIDR blocks",
-        ));
-    }
+    let allow_cidrs = clean_cidrs(
+        proxy
+            .allowed_cidrs
+            .or(proxy.allow_cidrs)
+            .unwrap_or_default(),
+    )?;
     let allowed_hosts: Vec<String> = proxy
         .allowed_hosts
         .unwrap_or_default()
@@ -458,11 +515,11 @@ pub async fn create(
     if body.proxy_config.is_some()
         && !matches!(
             service_kind,
-            ServiceKind::HttpUpstream | ServiceKind::GenericSecret
+            ServiceKind::HttpUpstream | ServiceKind::GenericSecret | ServiceKind::McpRemote
         )
     {
         return Err(ApiError::validation(
-            "proxy_config is only supported for http_upstream and generic_secret services",
+            "proxy_config is not supported for ssh_target services",
         ));
     }
     let needs_credential = body.static_secret.is_some()
@@ -487,22 +544,25 @@ pub async fn create(
                 allow_break_glass,
                 upstream_url.as_deref(),
             )?;
-            if auth.user.role != UserRole::Admin
-                && (!config.allow_cidrs.is_empty() || config.allow_loopback)
-            {
-                return Err(ApiError::forbidden(
-                    "Private or loopback egress overrides require an administrator",
-                ));
-            }
+            require_egress_admin(
+                &auth,
+                !config.allow_cidrs.is_empty() || config.allow_loopback,
+            )?;
             serde_json::to_string(&config).map_err(|_| ApiError::internal())?
         }
-        _ => {
-            if auth.user.role != UserRole::Admin && upstream_is_loopback(upstream_url.as_deref()) {
-                return Err(ApiError::forbidden(
-                    "Loopback upstream URLs require an administrator",
-                ));
+        ServiceKind::McpRemote | ServiceKind::SshTarget => {
+            require_loopback_admin(&auth, upstream_url.as_deref())?;
+            if service_kind == ServiceKind::SshTarget {
+                "{}".to_owned()
+            } else {
+                let config = McpEgressConfig {
+                    allow_cidrs: Vec::new(),
+                    allow_loopback: upstream_is_loopback(upstream_url.as_deref()),
+                }
+                .merge(body.proxy_config.unwrap_or_default())?;
+                require_egress_admin(&auth, config.has_overrides())?;
+                serde_json::to_string(&config).map_err(|_| ApiError::internal())?
             }
-            "{}".to_owned()
         }
     };
 
@@ -718,7 +778,10 @@ async fn prepare_oauth_client(
                 let upstream = service.upstream_url.as_deref().ok_or_else(|| {
                     ApiError::validation("upstream_url is required for OAuth discovery")
                 })?;
-                let metadata = state.oauth.discover_metadata(upstream).await?;
+                let metadata = state
+                    .oauth
+                    .discover_metadata(upstream, &service_egress_policy(service)?)
+                    .await?;
                 (
                     authorize_opt.unwrap_or(metadata.authorization_endpoint.clone()),
                     token_opt.unwrap_or(metadata.token_endpoint.clone()),
@@ -787,19 +850,7 @@ fn merge_http_config(
     patch: ProxyConfigBody,
 ) -> ApiResult<HttpServiceConfig> {
     let allow_cidrs = match patch.allowed_cidrs.or(patch.allow_cidrs) {
-        Some(list) => {
-            let cleaned: Vec<String> = list
-                .into_iter()
-                .map(|c| c.trim().to_owned())
-                .filter(|c| !c.is_empty())
-                .collect();
-            if cleaned.len() > 64 || cleaned.iter().any(|c| !valid_cidr(c)) {
-                return Err(ApiError::validation(
-                    "proxy_config.allowed_cidrs must be valid CIDR blocks",
-                ));
-            }
-            cleaned
-        }
+        Some(list) => clean_cidrs(list)?,
         None => existing.allow_cidrs,
     };
     let allowed_hosts = match patch.allowed_hosts {
@@ -930,12 +981,15 @@ pub async fn patch(
     let mut url_changed = false;
     if let Some(url) = body.upstream_url {
         let parsed = parse_upstream_url(&url)?;
-        if upstream_is_loopback(Some(&parsed)) && auth.user.role != UserRole::Admin {
-            return Err(ApiError::forbidden(
-                "Loopback upstream URLs require an administrator",
-            ));
-        }
+        require_loopback_admin(&auth, Some(&parsed))?;
         if service.upstream_url.as_deref() != Some(parsed.as_str()) {
+            if service.service_kind == ServiceKind::McpRemote {
+                // The Admin opened private addresses for the old endpoint, not for any other.
+                require_egress_admin(
+                    &auth,
+                    McpEgressConfig::from_service(&service)?.has_overrides(),
+                )?;
+            }
             url_changed = true;
             service.upstream_url = Some(parsed);
         }
@@ -956,59 +1010,65 @@ pub async fn patch(
     let proxy_config_updated = body.proxy_config.is_some();
     let mut hosts_widened = false;
     if let Some(proxy_patch) = body.proxy_config {
-        if service.service_kind != ServiceKind::HttpUpstream {
-            return Err(ApiError::validation(
-                "proxy_config is only supported for http_upstream services",
-            ));
-        }
-        let existing: HttpServiceConfig =
-            serde_json::from_str(&service.config_json).unwrap_or_default();
-        let prev_hosts: std::collections::HashSet<String> = if existing.allowed_hosts.is_empty() {
-            service
-                .upstream_url
-                .as_deref()
-                .and_then(|u| Url::parse(u).ok())
-                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                .into_iter()
-                .collect()
+        if service.service_kind == ServiceKind::McpRemote {
+            let merged = McpEgressConfig::from_service(&service)?.merge(proxy_patch)?;
+            require_egress_admin(&auth, merged.has_overrides())?;
+            service.config_json =
+                serde_json::to_string(&merged).map_err(|_| ApiError::internal())?;
         } else {
-            existing
-                .allowed_hosts
-                .iter()
-                .map(|h| h.trim().to_ascii_lowercase())
-                .collect()
-        };
-        let merged = merge_http_config(existing, proxy_patch)?;
-        if auth.user.role != UserRole::Admin
-            && (!merged.allow_cidrs.is_empty() || merged.allow_loopback)
-        {
-            return Err(ApiError::forbidden(
-                "Private or loopback egress overrides require an administrator",
-            ));
+            if service.service_kind != ServiceKind::HttpUpstream {
+                return Err(ApiError::validation(
+                    "proxy_config is only supported for http_upstream and mcp_remote services",
+                ));
+            }
+            let existing: HttpServiceConfig =
+                serde_json::from_str(&service.config_json).unwrap_or_default();
+            let prev_hosts: std::collections::HashSet<String> = if existing.allowed_hosts.is_empty()
+            {
+                service
+                    .upstream_url
+                    .as_deref()
+                    .and_then(|u| Url::parse(u).ok())
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .into_iter()
+                    .collect()
+            } else {
+                existing
+                    .allowed_hosts
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .collect()
+            };
+            let merged = merge_http_config(existing, proxy_patch)?;
+            require_egress_admin(
+                &auth,
+                !merged.allow_cidrs.is_empty() || merged.allow_loopback,
+            )?;
+            let next_hosts: Vec<String> = if merged.allowed_hosts.is_empty() {
+                service
+                    .upstream_url
+                    .as_deref()
+                    .and_then(|u| Url::parse(u).ok())
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .into_iter()
+                    .collect()
+            } else {
+                merged
+                    .allowed_hosts
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .collect()
+            };
+            // Expanding allowed_hosts adds new egress targets; invalidate pre-existing
+            // access/refresh tokens or static secrets so they cannot be redirected to newly
+            // added hosts (while preserving any static OAuth client registration unless the
+            // upstream URL itself changed).
+            if next_hosts.iter().any(|h| !prev_hosts.contains(h)) {
+                hosts_widened = true;
+            }
+            service.config_json =
+                serde_json::to_string(&merged).map_err(|_| ApiError::internal())?;
         }
-        let next_hosts: Vec<String> = if merged.allowed_hosts.is_empty() {
-            service
-                .upstream_url
-                .as_deref()
-                .and_then(|u| Url::parse(u).ok())
-                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                .into_iter()
-                .collect()
-        } else {
-            merged
-                .allowed_hosts
-                .iter()
-                .map(|h| h.trim().to_ascii_lowercase())
-                .collect()
-        };
-        // Expanding allowed_hosts adds new egress targets; invalidate pre-existing
-        // access/refresh tokens or static secrets so they cannot be redirected to newly
-        // added hosts (while preserving any static OAuth client registration unless the
-        // upstream URL itself changed).
-        if next_hosts.iter().any(|h| !prev_hosts.contains(h)) {
-            hosts_widened = true;
-        }
-        service.config_json = serde_json::to_string(&merged).map_err(|_| ApiError::internal())?;
     }
     let now = now_ms();
     let replacement_credential = match body.oauth_client {
@@ -1125,6 +1185,29 @@ fn is_loopback(url: &Url) -> bool {
         Some(url::Host::Domain(d)) => d == "localhost",
         None => false,
     }
+}
+
+/// Stricter than [`is_loopback`], which also decides where plain HTTP is acceptable: covers
+/// IPv4 loopback written inside an IPv6 address and every name RFC 6761 maps to loopback.
+fn require_loopback_admin(auth: &AuthUser, upstream_url: Option<&str>) -> ApiResult<()> {
+    let Some(url) = upstream_url.and_then(|raw| Url::parse(raw).ok()) else {
+        return Ok(());
+    };
+    let loopback = is_loopback(&url)
+        || match url.host() {
+            Some(url::Host::Ipv6(ip)) => embedded_ipv4(ip).iter().any(|ip| ip.is_loopback()),
+            Some(url::Host::Domain(d)) => {
+                let d = d.trim_end_matches('.');
+                d == "localhost" || d.ends_with(".localhost")
+            }
+            _ => false,
+        };
+    if loopback && auth.user.role != UserRole::Admin {
+        return Err(ApiError::forbidden(
+            "Loopback upstream URLs require an administrator",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn oauth_start(

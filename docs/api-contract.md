@@ -149,7 +149,9 @@ type VaultDto = {
   Slice 3 rules:
   - `upstream_url` is required for `mcp_remote` and `http_upstream` (HTTPS, or HTTP on a loopback host) and optional for `ssh_target` (`ssh://host[:port]`) and `generic_secret`.
   - Supported `auth_mode` per `service_kind`: `mcp_remote` → `oauth21` | `static_bearer` | `static_header` | `none`; `http_upstream` → `static_bearer` | `static_header` | `http_basic` | `oauth21` | `none`; `ssh_target` → `ssh_ca` | `none`; `generic_secret` → `http_basic` | `none`. `http_basic` requires `generic_login`.
-  - `proxy_config` (only `http_upstream` / `generic_secret`) is persisted as the Service's HTTP broker config: `header_prefix` → `inject_prefix`, `allowed_cidrs` → `allow_cidrs`, `static_secret.header_name` (or `proxy_config.inject_header`) → `inject_header`, `generic_login.allow_break_glass_checkout` → `allow_break_glass_checkout`. `allow_loopback` defaults to `true` only when `upstream_url` is an explicit loopback host (`127.0.0.1`, `::1`, `localhost`), else `false`. `allowed_hosts` defaults to the `upstream_url` host and is matched against CONNECT hosts on the MITM proxy.
+  - `proxy_config` for `http_upstream` / `generic_secret` is persisted as the Service's HTTP broker config: `header_prefix` → `inject_prefix`, `allowed_cidrs` → `allow_cidrs`, `static_secret.header_name` (or `proxy_config.inject_header`) → `inject_header`, `generic_login.allow_break_glass_checkout` → `allow_break_glass_checkout`. `allow_loopback` defaults to `true` only when `upstream_url` is an explicit loopback host (`127.0.0.1`, `::1`, `localhost`), else `false`. Private CIDRs and loopback require an Admin (`403`). `allowed_hosts` defaults to the `upstream_url` host and is matched against CONNECT hosts on the MITM proxy.
+  - **`mcp_remote` egress:** MCP requests and every OAuth 2.1 request made for a Service (discovery, client registration, token exchange, refresh) reach public addresses only, checked against the addresses actually connected to. `mcp_remote` accepts `proxy_config` with `allowed_cidrs` / `allow_loopback` only (`422` for any other member), on create and `PATCH`, with the same Admin requirement and `allow_loopback` default. The settings also cover the authorization server, which gets no other exception. A non-Admin cannot change `upstream_url` while a Service has either setting (`403`). A blocked request fails with `403 forbidden`.
+  - An `allowed_cidrs` entry that covers an IPv4-in-IPv6 range (such as NAT64 `64:ff9b::/96`) does not allow private IPv4 addresses inside it; list those too.
   - `generic_login` is accepted for `generic_secret` and `http_upstream`; `generate_ssh_ca: true` only for `ssh_target` (the Ed25519 CA private key never leaves the Vault; only `ssh_ca_public_key` is returned).
   - Storing any initial Credential (`static_secret`, `oauth_client`, `generic_login`, `generate_ssh_ca`) requires an unlocked Vault (`423 vault_locked`).
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
@@ -327,6 +329,8 @@ type ServiceDto = {
   /** Present for unlocked OAuth 2.1 Services with stored tokens; true only when refresh token + client material are both stored. */
   has_refresh_token?: boolean;
   credential_expires_at: number | null;
+  allowed_cidrs: string[]; // Admin-set egress exceptions
+  allow_loopback: boolean;
   mcp_endpoint_path: string; // e.g. /mcp/<vault>/<service>
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
@@ -466,6 +470,7 @@ type GrantDto = {
 - `POST /api/v1/notifications/channels` (step-up required)
   Body: `{ "kind": "ntfy" | "matrix" | "slack" | "webhook", "display_name": string, "config": Record<string, unknown>, "enabled"?: boolean }`
   Response `201 Created`: `{ "channel": NotificationChannelDto }`
+  `config` also accepts `allowed_cidrs?: string[]` (alias `allow_cidrs`) and `allow_loopback?: boolean` for every kind. Channels reach public addresses only unless these allow more, and only an Admin may set them (`403`). A private or loopback IP literal they do not allow is refused with `403`; a hostname is checked on each delivery and `/test`, against the addresses it resolves to.
 - `DELETE /api/v1/notifications/channels/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/notifications/channels/:id/test` → `{ "delivered": boolean, "detail": string }`
 
@@ -497,6 +502,8 @@ type NotificationChannelDto = {
   target_preview: string; // redacted URL / topic without auth secrets
   enabled: boolean;
   allow_quick_actions: boolean; // ntfy only (§12); always false for other kinds
+  allowed_cidrs: string[]; // Admin-set egress exceptions
+  allow_loopback: boolean;
   created_at: number;
 };
 ```
@@ -779,7 +786,7 @@ type VaultMemberDto = {
 - **Static OAuth 2.0 / 2.1 clients & `PATCH /api/v1/services/:id`:**
   - `oauth_client` (on `POST /api/v1/vaults/:id/services` and `PATCH /api/v1/services/:id`) adds optional `issuer?: string` and `token_auth_method?: "post" | "basic"` (default `"post"`; `"basic"` requires `client_secret` and authenticates to the token endpoint with HTTP Basic).
   - For `http_upstream` Services, OAuth 2.1 flows omit the MCP-specific RFC 8707 `resource` parameter, preserve non-reserved query parameters on `authorize_url` (e.g. `?access_type=offline&prompt=consent`), and accept unsolicited RFC 9207 `iss` callback parameters when `oauth_client.issuer` is omitted (strict equality still applies whenever `issuer` is set or discovered via DCR).
-  - `PATCH /api/v1/services/:id` accepts optional `proxy_config` (partial merge for `http_upstream` Services; private CIDRs / loopback still require Admin) and `oauth_client` (for `auth_mode = oauth21`, requiring an unlocked Vault).
+  - `PATCH /api/v1/services/:id` accepts optional `proxy_config` (partial merge for `http_upstream` Services, and the egress settings of `mcp_remote` Services; private CIDRs / loopback still require Admin) and `oauth_client` (for `auth_mode = oauth21`, requiring an unlocked Vault).
   - `mast apply` and `mast service add` support `allowed_hosts` (`--allowed-host`) and static OAuth client fields (`oauth_client_id_env`, `oauth_client_secret_env`, `oauth_scopes`, `oauth_authorize_url`, `oauth_token_url`, `oauth_issuer`, `oauth_token_auth_method`).
 
 ---

@@ -16,8 +16,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::header::{COOKIE, LOCATION, SET_COOKIE};
 use http::{HeaderMap, HeaderValue, StatusCode};
-use mast_broker::{EgressPolicy, validate_outbound_url};
 use mast_core::*;
+use mast_egress::{EgressPolicy, EgressTimeouts};
 use mast_store::{AuditRepo, OidcRepo, UserRepo};
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -32,6 +32,7 @@ use crate::state::{AppState, OidcProviderConfig};
 use crate::vault_keys::audit_user;
 
 const MAX_OIDC_RESPONSE: usize = 64 * 1024;
+const OIDC_TIMEOUT: Duration = Duration::from_secs(15);
 const OIDC_STATE_COOKIE: &str = "mast_oidc_state";
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -205,17 +206,6 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(response: reqwest::Respons
     parsed
 }
 
-fn http_client() -> ApiResult<reqwest::Client> {
-    mast_crypto::install_pq_crypto_provider()?;
-    reqwest::Client::builder()
-        .use_rustls_tls()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| ApiError::internal())
-}
-
 struct OidcIdentityClaims {
     subject: String,
     email: Option<String>,
@@ -269,13 +259,12 @@ async fn fetch_identity(
 ) -> Option<OidcIdentityClaims> {
     let token_url = provider_url(provider, &provider.token_endpoint).ok()?;
     let userinfo_url = provider_url(provider, &provider.userinfo_endpoint).ok()?;
-    let egress = EgressPolicy {
-        allow_cidrs: Vec::new(),
-        allow_loopback: provider.allow_loopback_http,
+    let policy = EgressPolicy::new(Vec::new(), provider.allow_loopback_http);
+    let timeouts = EgressTimeouts {
+        total: Some(OIDC_TIMEOUT),
+        ..EgressTimeouts::default()
     };
-    validate_outbound_url(&token_url, &egress).await.ok()?;
-    validate_outbound_url(&userinfo_url, &egress).await.ok()?;
-    let client = http_client().ok()?;
+    let client = state.oidc_egress.client(&policy, timeouts).ok()?;
     let redirect_uri = callback_url(state);
     let mut form = vec![
         ("grant_type", "authorization_code"),
@@ -289,6 +278,7 @@ async fn fetch_identity(
     }
     let response = client
         .post(token_url)
+        .ok()?
         .header("Accept", "application/json")
         .form(&form)
         .send()
@@ -300,6 +290,7 @@ async fn fetch_identity(
     }
     let response = client
         .get(userinfo_url)
+        .ok()?
         .bearer_auth(tokens.access_token.expose_secret())
         .header("Accept", "application/json")
         .send()

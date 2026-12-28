@@ -10,16 +10,15 @@ hex.workspace = true
 mast-access.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
+mast-egress.workspace = true
 mast-policy.workspace = true
 mast-store.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-webpki-roots = "1"
 zeroize.workspace = true
 
 [dev-dependencies]

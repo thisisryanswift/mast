@@ -2023,8 +2023,8 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     let (ntfy, seen) = ntfy_actions_receiver().await;
     let mut channels = Vec::new();
     for config in [
-        json!({"server_url": ntfy, "topic": "plain"}),
-        json!({"server_url": ntfy, "topic": "quick", "allow_quick_actions": true}),
+        json!({"server_url": ntfy, "topic": "plain", "allow_loopback": true}),
+        json!({"server_url": ntfy, "topic": "quick", "allow_quick_actions": true, "allow_loopback": true}),
     ] {
         let created = h
             .post(

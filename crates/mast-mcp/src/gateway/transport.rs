@@ -18,7 +18,7 @@ use super::policy::Inspection;
 use super::rpc::Rpc;
 use super::sessions::{SESSION_HEADER, response_session};
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
-use crate::oauth::{UpstreamAuthHeader, upstream};
+use crate::oauth::{UpstreamAuthHeader, send_error, service_egress_policy, upstream};
 use crate::sse::{self, BodyStream};
 
 pub(super) const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -158,7 +158,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         auth: &UpstreamAuthHeader,
     ) -> MastResult<Response> {
         self.keyring.get(&service.vault_id)?;
-        let response = self.send_once(req, transport, auth).await?;
+        let response = self.send_once(req, service, transport, auth).await?;
         if response.status() == StatusCode::UNAUTHORIZED && service.auth_mode == AuthMode::Oauth21 {
             drop(response);
             let refreshed = self
@@ -166,7 +166,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .refresh_after_unauthorized(service, auth, req.now_ms)
                 .await?;
             self.keyring.get(&service.vault_id)?;
-            return self.send_once(req, transport, &refreshed).await;
+            return self.send_once(req, service, transport, &refreshed).await;
         }
         Ok(response)
     }
@@ -176,14 +176,16 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     pub(super) async fn send_once(
         &self,
         req: &McpHttpRequest,
+        service: &Service,
         transport: &Transport,
         auth: &UpstreamAuthHeader,
     ) -> MastResult<Response> {
         // Forward only the transport fields understood by MCP. In particular, downstream
         // Authorization, cookies, upstream session IDs and hop-by-hop headers stay local.
         let mut request = self
-            .http_client
-            .request(req.method.clone(), transport.endpoint.clone())
+            .oauth
+            .client(&service_egress_policy(service)?)?
+            .request(req.method.clone(), transport.endpoint.clone())?
             .header(
                 ACCEPT,
                 if req.method == Method::GET {
@@ -217,7 +219,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .await
                 .map_err(|_| sse::stream_error())?
         };
-        response.map_err(|_| upstream("Upstream MCP request failed"))
+        response.map_err(|error| send_error(&error, "Upstream MCP request failed"))
     }
 }
 
