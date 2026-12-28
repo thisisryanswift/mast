@@ -43,7 +43,7 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
             .map_err(|rejection| {
                 ApiError::validation(
                     if rejection.status() == http::StatusCode::PAYLOAD_TOO_LARGE {
-                        "Request body is too large (2 MiB limit)"
+                        "Request body is too large"
                     } else {
                         "Could not read request body"
                     },

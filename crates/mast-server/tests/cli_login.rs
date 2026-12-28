@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mast_core::now_ms;
+use mast_core::{UserId, UserSession, now_ms};
 use mast_crypto::Key256;
-use mast_server::cli_login::code_challenge;
+use mast_server::auth::AuthUser;
+use mast_server::cli_login::{CliLoginPoll, code_challenge};
 use mast_server::{AppState, ServerConfig};
 use mast_store::{SqliteStore, UserRepo};
 use reqwest::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
@@ -39,12 +40,6 @@ impl Reply {
 struct Login {
     id: String,
     code: String,
-}
-
-impl Login {
-    fn decision(&self) -> Value {
-        json!({ "login_id": self.id, "user_code": self.code })
-    }
 }
 
 impl Server {
@@ -121,21 +116,85 @@ impl Server {
         self.post("/auth/cli/poll", body, None).await
     }
 
-    async fn decide(&self, verb: &str, login: &Login) -> Reply {
-        let path = format!("/auth/cli/{verb}");
-        self.post(&path, login.decision(), Some(&self.browser))
+    async fn inspect(&self, login: &Login, cookie: Option<&str>) -> Reply {
+        let body = json!({ "login_id": login.id, "user_code": login.code });
+        self.post("/auth/cli/inspect", body, cookie).await
+    }
+
+    /// A decision by whoever `cookie` belongs to, on the login as it was shown to `shown`.
+    async fn decide_as(&self, verb: &str, login: &Login, shown: &str, cookie: &str) -> Reply {
+        let body = self.decision(login, shown).await;
+        self.post(&format!("/auth/cli/{verb}"), body, Some(cookie))
             .await
     }
 
-    async fn set_step_up_age(&self, age_ms: i64) {
-        let token = self.browser.strip_prefix("mast_session=").unwrap();
-        let session = self
-            .state
+    async fn decide(&self, verb: &str, login: &Login) -> Reply {
+        self.decide_as(verb, login, &self.browser, &self.browser)
+            .await
+    }
+
+    /// The token does not depend on the login's state, so this works for ended logins too.
+    async fn decision(&self, login: &Login, shown: &str) -> Value {
+        let session = self.session(shown).await;
+        json!({
+            "login_id": login.id,
+            "user_code": login.code,
+            "consent_token": self.state.cli_logins.consent_token(
+                &login.id,
+                &session.id,
+                &session.user_id,
+            ),
+        })
+    }
+
+    async fn session(&self, cookie: &str) -> UserSession {
+        let token = cookie.strip_prefix("mast_session=").unwrap();
+        self.state
             .store
             .get_session_by_hash(&mast_server::auth::hash_token(token), now_ms())
             .await
             .unwrap()
+            .unwrap()
+    }
+
+    /// Creates another User and signs them in.
+    async fn sign_in_another_user(&self, username: &str) -> String {
+        let mut user = self
+            .state
+            .store
+            .get_user_by_username("alice")
+            .await
+            .unwrap()
             .unwrap();
+        user.id = UserId::new();
+        user.username = username.into();
+        self.state.store.create_user(&user).await.unwrap();
+        let credentials = json!({ "username": username, "password": PASSWORD });
+        let reply = self.post("/auth/login", credentials, None).await;
+        reply.session_cookie().unwrap()
+    }
+
+    /// Whether the login has an approved session waiting, without collecting it.
+    fn is_approved(&self, login: &Login) -> bool {
+        matches!(
+            self.state.cli_logins.poll(&login.id, VERIFIER),
+            Ok(CliLoginPoll::Approved(..))
+        )
+    }
+
+    /// For calling handlers directly, which allows dropping them halfway.
+    async fn auth_user(&self) -> AuthUser {
+        let session = self.session(&self.browser).await;
+        let store = &self.state.store;
+        let user = store.get_user_by_id(&session.user_id).await;
+        AuthUser {
+            user: user.unwrap().unwrap(),
+            session,
+        }
+    }
+
+    async fn set_step_up_age(&self, age_ms: i64) {
+        let session = self.session(&self.browser).await;
         self.state
             .store
             .update_session_step_up(&session.id, now_ms() - age_ms, "password")
@@ -177,8 +236,10 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
     assert_eq!(
         started.body["authorize_url"],
         format!(
-            "{}/cli-login?id={}&code={}&label=test+laptop",
-            server.base, login.id, login.code
+            "{}/cli-login?id={}&code={}",
+            server.base.replace("127.0.0.1", "localhost"),
+            login.id,
+            login.code
         )
     );
 
@@ -235,9 +296,8 @@ async fn approving_needs_a_recent_step_up_which_the_cli_inherits_unextended() {
     let server = Server::start().await;
     let login = server.start_login().await;
 
-    let anonymous = server
-        .post("/auth/cli/approve", login.decision(), None)
-        .await;
+    let decision = server.decision(&login, &server.browser).await;
+    let anonymous = server.post("/auth/cli/approve", decision, None).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 
     // Recent enough for ordinary management, but not to hand on to another client.
@@ -276,7 +336,7 @@ async fn decisions_need_the_csrf_header_and_the_matching_user_code() {
     let request = server
         .client
         .post(format!("{}/api/v1/auth/cli/approve", server.base))
-        .json(&login.decision());
+        .json(&server.decision(&login, &server.browser).await);
     let no_csrf = server.send(request, Some(&server.browser)).await;
     assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
 
@@ -300,7 +360,8 @@ async fn decisions_need_the_csrf_header_and_the_matching_user_code() {
 async fn a_denied_login_stops_polling_and_cannot_be_approved() {
     let server = Server::start().await;
     let login = server.start_login().await;
-    let anonymous = server.post("/auth/cli/deny", login.decision(), None).await;
+    let decision = server.decision(&login, &server.browser).await;
+    let anonymous = server.post("/auth/cli/deny", decision, None).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 
     // Denying is always safe, so it needs no step-up.
@@ -363,17 +424,18 @@ async fn malformed_starts_are_refused_and_starts_are_rate_limited() {
         json!({ "code_challenge": "short" }),
         json!({ "code_challenge": challenge, "label": "x".repeat(65) }),
         json!({ "code_challenge": challenge, "label": "evil\u{202e}label" }),
+        json!({ "code_challenge": challenge, "padding": "x".repeat(5000) }),
     ] {
         let reply = server.post("/auth/cli/start", body, None).await;
         assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
     }
     let mut statuses = Vec::new();
-    for _ in 0..18 {
+    for _ in 0..17 {
         let body = json!({ "code_challenge": challenge });
         statuses.push(server.post("/auth/cli/start", body, None).await.status);
     }
-    assert_eq!(statuses[..17], [StatusCode::OK; 17]);
-    assert_eq!(statuses[17], StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(statuses[..16], [StatusCode::OK; 16]);
+    assert_eq!(statuses[16], StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -388,4 +450,246 @@ async fn polling_is_rate_limited() {
         }
     }
     assert_eq!(limited, Some(241));
+}
+
+#[tokio::test]
+async fn the_approval_page_learns_the_label_and_the_approving_user_from_the_server() {
+    let server = Server::start().await;
+    let login = server.start_login().await;
+    assert_eq!(
+        server.inspect(&login, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let shown = server.inspect(&login, Some(&server.browser)).await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.body["status"], "pending");
+    assert_eq!(shown.body["label"], "test laptop");
+    assert_eq!(shown.body["user"]["username"], "alice");
+    assert!(shown.body["expires_in"].as_u64().unwrap() <= 300);
+
+    let guessed = Login {
+        id: login.id.clone(),
+        code: "AAAA-AAAA".into(),
+    };
+    let guess = server.inspect(&guessed, Some(&server.browser)).await;
+    assert_eq!(guess.status, StatusCode::NOT_FOUND);
+
+    let decision = json!({
+        "login_id": login.id,
+        "user_code": login.code,
+        "consent_token": shown.body["consent_token"],
+    });
+    let approved = server
+        .post("/auth/cli/approve", decision, Some(&server.browser))
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    let decided = server.inspect(&login, Some(&server.browser)).await;
+    assert_eq!(decided.status, StatusCode::CONFLICT);
+
+    let mut last = StatusCode::OK;
+    for _ in 0..20 {
+        last = server.inspect(&login, Some(&server.browser)).await.status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_decision_counts_only_for_the_user_and_session_it_was_shown_to() {
+    let server = Server::start().await;
+    let login = server.start_login().await;
+    let bob = server.sign_in_another_user("bob").await;
+    for verb in ["approve", "deny"] {
+        let switched = server.decide_as(verb, &login, &server.browser, &bob).await;
+        assert_eq!(switched.status, StatusCode::CONFLICT);
+        assert_eq!(switched.body["error"]["details"]["consent_changed"], true);
+    }
+
+    // The same User, signed in again: also a page that shows an outdated state.
+    let credentials = json!({ "username": "alice", "password": PASSWORD });
+    let again = server.post("/auth/login", credentials, None).await;
+    let again = again.session_cookie().unwrap();
+    let switched = server
+        .decide_as("approve", &login, &server.browser, &again)
+        .await;
+    assert_eq!(switched.status, StatusCode::CONFLICT);
+
+    // Switching while the step-up dialog is open: the retry is refused even though Bob's
+    // session is freshly stepped up.
+    server.set_step_up_age(90_000).await;
+    let challenged = server.decide("approve", &login).await;
+    assert_eq!(challenged.body["error"]["code"], "step_up_required");
+    let retried = server
+        .decide_as("approve", &login, &server.browser, &bob)
+        .await;
+    assert_eq!(retried.status, StatusCode::CONFLICT);
+
+    let missing = json!({ "login_id": login.id, "user_code": login.code });
+    let missing = server
+        .post("/auth/cli/approve", missing, Some(&server.browser))
+        .await;
+    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    assert_eq!(
+        server.poll(&login, VERIFIER).await.body["status"],
+        "pending"
+    );
+    // Stepping up in the same session does not invalidate what was shown.
+    server.set_step_up_age(0).await;
+    assert_eq!(
+        server.decide("approve", &login).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_late_pickup_does_not_extend_the_session() {
+    const TTL_MS: i64 = 3_600_000;
+    let server = Server::with_config(|c| c.session_ttl_ms = TTL_MS).await;
+    let login = server.start_login().await;
+    let before = now_ms();
+    assert_eq!(
+        server.decide("approve", &login).await.status,
+        StatusCode::OK
+    );
+    let after = now_ms();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let collected = server.poll(&login, VERIFIER).await;
+    let expires_at = collected.body["expires_at"].as_i64().unwrap();
+    assert!((before + TTL_MS..=after + TTL_MS).contains(&expires_at));
+    let cookie = collected.headers[SET_COOKIE].to_str().unwrap();
+    let max_age: i64 = cookie
+        .split("Max-Age=")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(max_age < TTL_MS / 1000, "{max_age}");
+    let session = server.session(&collected.session_cookie().unwrap()).await;
+    assert_eq!(session.expires_at, expires_at);
+}
+
+#[tokio::test]
+async fn malformed_verifiers_are_refused_without_disturbing_the_login() {
+    let server = Server::start().await;
+    let login = server.start_login().await;
+    for bad in ["", "short", &"A".repeat(3000)] {
+        let reply = server.poll(&login, bad).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(
+        server.poll(&login, VERIFIER).await.body["status"],
+        "pending"
+    );
+}
+
+#[tokio::test]
+async fn disconnecting_clients_leave_no_half_made_decision_or_pickup() {
+    use axum::extract::State;
+    use futures::FutureExt;
+    use mast_server::routes::ApiJson;
+    use mast_server::routes::cli_login;
+
+    let server = Server::start().await;
+    let login = server.start_login().await;
+    let auth = server.auth_user().await;
+    let body = server.decision(&login, &server.browser).await;
+    let body = serde_json::from_value(body).unwrap();
+    // Polled once, then dropped.
+    let _ = cli_login::approve(State(server.state.clone()), auth, ApiJson(body)).now_or_never();
+    let mut approved = false;
+    for _ in 0..100 {
+        if server.is_approved(&login) {
+            approved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(approved, "the approval was abandoned");
+    assert_eq!(server.audit_events("cli_login_approved").await.len(), 1);
+
+    let body = json!({ "login_id": login.id, "code_verifier": VERIFIER });
+    let body = serde_json::from_value(body).unwrap();
+    let state = State(server.state.clone());
+    let dropped = cli_login::poll(state, cli_login::PollQuota, ApiJson(body)).now_or_never();
+    assert!(dropped.is_none());
+    let collected = server.poll(&login, VERIFIER).await;
+    assert_eq!(collected.body["status"], "approved", "{}", collected.body);
+    let cookie = collected.session_cookie().unwrap();
+    assert_eq!(server.get("/auth/me", &cookie).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn storage_faults_keep_a_denial_final_and_a_session_collectable() {
+    use axum::extract::State;
+    use mast_server::routes::ApiJson;
+    use mast_server::routes::cli_login;
+
+    let server = Server::start().await;
+    let (denied, approved) = (server.start_login().await, server.start_login().await);
+    assert_eq!(
+        server.decide("approve", &approved).await.status,
+        StatusCode::OK
+    );
+    let auth = server.auth_user().await;
+    let body = server.decision(&denied, &server.browser).await;
+    server.state.store.close().await;
+
+    // Neither attempt can be audited, and neither is reported as done.
+    for _ in 0..2 {
+        let body = serde_json::from_value(body.clone()).unwrap();
+        let state = State(server.state.clone());
+        let failed = cli_login::deny(state, auth.clone(), ApiJson(body)).await;
+        assert_eq!(
+            failed.unwrap_err().status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let poll = server.poll(&denied, VERIFIER).await;
+        assert_eq!(poll.status, StatusCode::FORBIDDEN);
+    }
+    // The session is not lost either.
+    for _ in 0..2 {
+        let poll = server.poll(&approved, VERIFIER).await;
+        assert_eq!(poll.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
+
+#[tokio::test]
+async fn an_uncollected_session_ends_by_itself_and_is_revoked() {
+    let ttl = Duration::from_millis(300);
+    let server = Server::with_config(|c| c.cli_login_ttl = ttl).await;
+    let login = server.start_login().await;
+    let user = server.session(&server.browser).await.user_id;
+    assert_eq!(
+        server.decide("approve", &login).await.status,
+        StatusCode::OK
+    );
+    tokio::time::sleep(ttl * 2).await;
+    assert_eq!(server.poll(&login, VERIFIER).await.status, StatusCode::GONE);
+    server.state.sweep().await;
+    assert_eq!(
+        server.poll(&login, VERIFIER).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // Only the browser's own session is left.
+    let keep = server.session(&server.browser).await.id;
+    let others = server
+        .state
+        .store
+        .delete_other_sessions_for_user(&user, &keep)
+        .await
+        .unwrap();
+    assert_eq!(others, 0);
+}
+
+#[tokio::test]
+async fn session_cookies_are_redacted_in_debug_output() {
+    let server = Server::start().await;
+    let token = "very-secret".into();
+    let cookie = mast_server::auth::session_cookie_value(&server.state, &token, now_ms() + 5_000);
+    let cookie = cookie.unwrap();
+    assert!(cookie.is_sensitive());
+    assert!(!format!("{cookie:?}").contains("very-secret"));
 }

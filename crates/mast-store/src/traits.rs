@@ -29,6 +29,27 @@ pub struct PasswordChange {
     pub now_ms: i64,
 }
 
+/// Input for [`UserRepo::create_cli_session`].
+#[derive(Debug)]
+pub struct CliSessionApproval {
+    /// The new session. Its step-up is the one the caller saw on `parent`.
+    pub session: UserSession,
+    /// The browser session that approved it.
+    pub parent: SessionId,
+    pub step_up_window_ms: i64,
+    pub audit_event: NewAuditEvent,
+    pub now_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliSessionOutcome {
+    Created,
+    /// The approving session ended, or its User was disabled.
+    ParentGone,
+    /// The step-up is too old, was replaced, or is of a kind the account no longer accepts.
+    StepUpChanged,
+}
+
 #[async_trait]
 pub trait UserRepo: Send + Sync {
     async fn count_users(&self) -> MastResult<i64>;
@@ -88,6 +109,20 @@ pub trait UserRepo: Send + Sync {
         new_passkey_json: &str,
         expected_password_hash: Option<&str>,
         session: &UserSession,
+        now_ms: i64,
+    ) -> MastResult<bool>;
+    /// Creates a CLI session on the authority of a live browser session and audits it, in one
+    /// `BEGIN IMMEDIATE` transaction. Unless the outcome is `Created`, nothing is written.
+    async fn create_cli_session(
+        &self,
+        approval: CliSessionApproval,
+    ) -> MastResult<CliSessionOutcome>;
+    /// Sets the lifetime of a session its client is about to receive. Returns `false` if the
+    /// session is gone or expired, or its User was disabled. Safe to repeat.
+    async fn activate_cli_session(
+        &self,
+        token_hash: &[u8],
+        expires_at: i64,
         now_ms: i64,
     ) -> MastResult<bool>;
     /// Returns the session for `token_hash` only if it has not expired at `now_ms`.

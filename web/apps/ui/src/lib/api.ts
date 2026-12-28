@@ -164,6 +164,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     updateMfaPolicy: (require_strong_auth: boolean) =>
       post<T.MfaPolicyResponse>("/auth/mfa/policy", { require_strong_auth }),
     logout: () => post<void>("/auth/logout"),
+    inspectCliLogin: (b: T.CliLoginRef) => post<T.CliLoginDto>("/auth/cli/inspect", b),
     approveCliLogin: (b: T.CliLoginDecision) => post<{ status: "approved" }>("/auth/cli/approve", b),
     denyCliLogin: (b: T.CliLoginDecision) => post<{ status: "denied" }>("/auth/cli/deny", b),
     me: () => get<T.MeResponse>("/auth/me"),

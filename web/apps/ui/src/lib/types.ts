@@ -94,7 +94,18 @@ export type MeResponse = {
 };
 export type ChangePasswordRequest = { current_password: string; new_password: string };
 export type ChangePasswordResponse = { changed: true };
-export type CliLoginDecision = { login_id: string; user_code: string };
+export type CliLoginRef = { login_id: string; user_code: string };
+export type CliLoginDto = {
+  status: "pending";
+  /** What the CLI calls its computer. Validated as plain text, but only a claim. */
+  label: string | null;
+  expires_in: number;
+  /** Who would approve it: the User this answer was given to. */
+  user: Pick<UserDto, "id" | "username" | "role">;
+  /** Send it with the decision. It counts only for this User in this session. */
+  consent_token: string;
+};
+export type CliLoginDecision = CliLoginRef & { consent_token: string };
 export type StepUpResponse = { step_up_valid_until: number };
 
 /** JSON form of WebAuthn options as served by the server (binary fields are base64url). */

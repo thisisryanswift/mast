@@ -48,7 +48,7 @@ cargo run -p mast -- whoami
 cargo run -p mast -- vault list
 cargo run -p mast -- logout
 ```
-`mast login --username <name>` signs in on the terminal instead. The session is kept in `~/.local/state/mast/sessions.json`, readable only by you. Scripts can skip it and set `MAST_USERNAME` and `MAST_PASSWORD`, or pass a session in `MAST_SESSION_COOKIE`.
+`mast login --username <name>` signs in on the terminal instead. The session is kept in `~/.local/state/mast/sessions.json`, readable only by you. Scripts can skip it and set `MAST_USERNAME` and `MAST_PASSWORD`, or pass a session in `MAST_SESSION_COOKIE` along with its server in `MAST_SESSION_URL`. Servers on other machines must be reached over `https://`.
 
 ### Shared / Team Vaults
 Vaults can be shared with other Users as `owner`, `editor`, or `member` (ADR-0006). Every User gets a hybrid `ML-KEM-768 + X25519` keypair sealed under their account password, so a `ram_locked` Team Vault is wrapped once per member: each member unlocks (or **Unlock & Approve**s) with **their own password**, and no vault password is ever shared. Owners manage members under **Vault → Members**; after removing someone, `POST /api/v1/vaults/:id/rotate-key` re-encrypts every Credential under a fresh Vault Key and re-wraps it for the remaining members.

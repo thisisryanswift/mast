@@ -49,6 +49,8 @@ pub const MAX_CONCURRENT_EVALUATIONS: usize = 4;
 
 /// Room for several CLIs behind one address, each polling every two seconds.
 const CLI_POLLS_PER_MINUTE: usize = 240;
+/// Addresses whose CLI login attempts are tracked at once.
+const MAX_CLI_CLIENTS: usize = 4096;
 const MAX_CONCURRENT_KDFS: usize = 4;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -191,16 +193,23 @@ impl ChallengeKind {
 
 /// WebAuthn needs a registrable domain as RP ID. Browsers (and webauthn-rs) reject IP
 /// literals, so loopback-IP deployments use RP ID `localhost` on the same port/scheme.
-fn build_webauthn(public: &Url) -> MastResult<(Webauthn, Vec<String>)> {
+///
+/// Also returns `public` as a browser must open it for Passkeys to work.
+fn build_webauthn(public: &Url) -> MastResult<(Webauthn, Vec<String>, Url)> {
     let mut allowed = vec![public.origin().ascii_serialization()];
-    let rp_origin = match public.host() {
-        Some(url::Host::Domain(_)) => public.clone(),
-        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => localhost_alias(public, &mut allowed)?,
-        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => localhost_alias(public, &mut allowed)?,
-        _ => {
-            tracing::warn!("public_base_url host is an IP address; Passkeys require a DNS name");
-            localhost_alias(public, &mut Vec::new())?
-        }
+    let loopback = match public.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    let (rp_origin, browser_url) = if matches!(public.host(), Some(url::Host::Domain(_))) {
+        (public.clone(), public.clone())
+    } else if loopback {
+        let alias = localhost_alias(public, &mut allowed)?;
+        (alias.clone(), alias)
+    } else {
+        tracing::warn!("public_base_url host is an IP address; Passkeys require a DNS name");
+        (localhost_alias(public, &mut Vec::new())?, public.clone())
     };
     let rp_id = rp_origin
         .domain()
@@ -209,7 +218,7 @@ fn build_webauthn(public: &Url) -> MastResult<(Webauthn, Vec<String>)> {
     let webauthn = WebauthnBuilder::new(&rp_id, &rp_origin)
         .and_then(|b| b.rp_name("MAST").build())
         .map_err(|e| MastError::Validation(format!("WebAuthn configuration failed: {e}")))?;
-    Ok((webauthn, allowed))
+    Ok((webauthn, allowed, browser_url))
 }
 
 fn localhost_alias(public: &Url, allowed: &mut Vec<String>) -> MastResult<Url> {
@@ -390,6 +399,7 @@ impl HttpOAuthTokenProvider for GatewayOAuthProvider {
 pub struct AuthRateLimiter {
     window_ms: i64,
     max_attempts: usize,
+    max_keys: usize,
     buckets: std::sync::Mutex<HashMap<String, Vec<i64>>>,
 }
 
@@ -398,20 +408,37 @@ impl AuthRateLimiter {
         Self {
             window_ms,
             max_attempts,
+            max_keys: usize::MAX,
             buckets: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Tracks at most `max_keys` keys, for keys that unauthenticated clients choose. While all
+    /// are in use, new ones are refused and existing ones keep their quota.
+    pub fn with_max_keys(mut self, max_keys: usize) -> Self {
+        self.max_keys = max_keys;
+        self
     }
 
     /// Returns `Ok(())` and records the attempt if within limit; `Err(RateLimited)` otherwise.
     pub fn check_and_record(&self, key: &str, now: i64) -> MastResult<()> {
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let cutoff = now - self.window_ms;
+        let limited = || {
+            MastError::RateLimited(
+                "Too many authentication attempts; please wait and try again".into(),
+            )
+        };
+        if map.len() >= self.max_keys && !map.contains_key(key) {
+            Self::drop_expired(&mut map, cutoff);
+            if map.len() >= self.max_keys {
+                return Err(limited());
+            }
+        }
         let entries = map.entry(key.to_owned()).or_default();
         entries.retain(|ts| *ts > cutoff);
         if entries.len() >= self.max_attempts {
-            return Err(MastError::RateLimited(
-                "Too many authentication attempts; please wait and try again".into(),
-            ));
+            return Err(limited());
         }
         entries.push(now);
         Ok(())
@@ -419,7 +446,10 @@ impl AuthRateLimiter {
 
     pub fn sweep(&self, now: i64) {
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        let cutoff = now - self.window_ms;
+        Self::drop_expired(&mut map, now - self.window_ms);
+    }
+
+    fn drop_expired(map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
         map.retain(|_, v| {
             v.retain(|ts| *ts > cutoff);
             !v.is_empty()
@@ -448,6 +478,8 @@ pub struct AppInner {
     /// Pending `mast login --browser` handoffs.
     pub cli_logins: CliLogins,
     pub auth_limiter: AuthRateLimiter,
+    /// Per-address limit on starting CLI logins.
+    pub cli_start_limiter: AuthRateLimiter,
     /// Per-address limit on CLI login polls, which are far more frequent than other attempts.
     pub cli_poll_limiter: AuthRateLimiter,
     /// Limits concurrent Argon2id derivations.
@@ -459,6 +491,9 @@ pub struct AppInner {
     /// Password unlock shared with the JIT coordinator's Unlock & Approve.
     pub vault_unlocker: Arc<VaultUnlocker<SqliteStore>>,
     pub public_base_url: String,
+    /// `public_base_url` on the origin Passkeys belong to, which for a loopback address is
+    /// `localhost`. For links a User opens in a browser.
+    pub browser_base_url: String,
     pub public_origin: String,
     /// Origins accepted by the CSRF check (the public origin, plus the `localhost`
     /// alias for loopback-IP deployments so Passkeys can be used there).
@@ -492,7 +527,7 @@ impl AppState {
                 "public_base_url must be http(s)".into(),
             ));
         }
-        let (webauthn, allowed_origins) = build_webauthn(&public)?;
+        let (webauthn, allowed_origins, browser_url) = build_webauthn(&public)?;
 
         let keyring = Arc::new(VaultKeyRing::new());
         let oauth = Arc::new(OAuthManager::new(store.clone(), keyring.clone())?);
@@ -548,11 +583,14 @@ impl AppState {
             mfa_challenges: RwLock::default(),
             cli_logins: CliLogins::new(config.cli_login_ttl),
             auth_limiter: AuthRateLimiter::new(60_000, 20),
-            cli_poll_limiter: AuthRateLimiter::new(60_000, CLI_POLLS_PER_MINUTE),
+            cli_start_limiter: AuthRateLimiter::new(60_000, 20).with_max_keys(MAX_CLI_CLIENTS),
+            cli_poll_limiter: AuthRateLimiter::new(60_000, CLI_POLLS_PER_MINUTE)
+                .with_max_keys(MAX_CLI_CLIENTS),
             kdf_semaphore,
             evaluation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EVALUATIONS)),
             vault_key_lock,
             vault_unlocker,
+            browser_base_url: browser_url.as_str().trim_end_matches('/').to_owned(),
             public_origin: public.origin().ascii_serialization(),
             allowed_origins,
             cookie_secure: public.scheme() == "https",
@@ -599,6 +637,7 @@ impl AppState {
         }
         let now = now_ms();
         self.auth_limiter.sweep(now);
+        self.cli_start_limiter.sweep(now);
         self.cli_poll_limiter.sweep(now);
         self.purge_cli_logins().await;
         if let Err(error) = self.store.delete_expired_sessions(now).await {
@@ -624,10 +663,14 @@ impl AppState {
 
     /// Forgets expired CLI logins and revokes sessions that were approved but never collected.
     pub async fn purge_cli_logins(&self) {
-        for token in self.cli_logins.purge_expired() {
+        for (login_id, token) in self.cli_logins.purge_expired() {
             let hash = crate::auth::hash_token(token.expose_secret());
-            if let Err(error) = self.store.delete_session_by_hash(&hash).await {
-                tracing::warn!(%error, "uncollected CLI session revocation failed");
+            match self.store.delete_session_by_hash(&hash).await {
+                Ok(_) => self.cli_logins.forget_uncollected(&login_id),
+                // Kept, so that the next sweep tries again.
+                Err(error) => {
+                    tracing::warn!(%error, "uncollected CLI session revocation failed");
+                }
             }
         }
     }
@@ -833,5 +876,48 @@ impl AppState {
 
     pub fn is_vault_unlocked(&self, vault: &Vault) -> bool {
         self.keyring.is_unlocked(&vault.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_limiter_refuses_new_keys_without_touching_existing_quotas() {
+        let limiter = AuthRateLimiter::new(1_000, 2).with_max_keys(2);
+        let attempt = |key: &str, now| limiter.check_and_record(key, now).is_ok();
+        assert!(attempt("a", 0) && attempt("b", 500));
+        for n in 0..100 {
+            assert!(!attempt(&format!("flood-{n}"), 600));
+        }
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 2);
+        // `a` has one attempt left, not two.
+        assert!(attempt("a", 700));
+        assert!(!attempt("a", 800));
+        // An expired key makes room, a live one does not.
+        assert!(attempt("c", 1_600));
+        assert!(!attempt("d", 1_600));
+    }
+
+    #[test]
+    fn browser_links_use_the_origin_passkeys_belong_to() {
+        let browser = |raw: &str| build_webauthn(&Url::parse(raw).unwrap()).unwrap().2;
+        assert_eq!(
+            browser("http://127.0.0.1:8443").as_str(),
+            "http://localhost:8443/"
+        );
+        assert_eq!(
+            browser("http://[::1]:8443").as_str(),
+            "http://localhost:8443/"
+        );
+        for unchanged in [
+            "http://localhost:8443/",
+            "https://mast.example.test/",
+            "https://mast.example.test/sub",
+            "http://192.0.2.1:8443/",
+        ] {
+            assert_eq!(browser(unchanged).as_str(), unchanged);
+        }
     }
 }

@@ -5,6 +5,7 @@ import { AppRoutes } from "@/App";
 import { StepUpProvider } from "@/app/StepUp";
 import { ApiError, createApiClient } from "@/lib/api";
 import { leaveSpa } from "@/lib/navigation";
+import type { CliLoginDto } from "@/lib/types";
 import { authStatus, renderWithAuth, stubApi, user } from "@/test/utils";
 
 vi.mock("@/lib/navigation", async (original) => ({
@@ -15,6 +16,16 @@ vi.mock("@/lib/navigation", async (original) => ({
 const ID = "a".repeat(43);
 const CODE = "ABCD-2345";
 const ROUTE = `/cli-login?id=${ID}&code=${CODE}`;
+const TOKEN = "consent-admin";
+const pending = (over: Partial<CliLoginDto> = {}): CliLoginDto => ({
+  status: "pending",
+  label: "test laptop",
+  expires_in: 300,
+  user: { id: "01USER", username: "admin", role: "admin" },
+  consent_token: TOKEN,
+  ...over,
+});
+const inspectCliLogin = async () => pending();
 const signedIn = async () => authStatus({ authenticated: true, user: user() });
 const open = (api: Parameters<typeof renderWithAuth>[1], route = ROUTE) =>
   renderWithAuth(<AppRoutes />, api, route, "/*");
@@ -26,11 +37,18 @@ describe("CliLoginPage", () => {
   });
 
   it("shows what is being approved and approves it", async () => {
-    const api = stubApi({ authStatus: signedIn, approveCliLogin: async () => ({ status: "approved" }) });
-    open(api, `${ROUTE}&label=test+laptop`);
+    const api = stubApi({
+      authStatus: signedIn,
+      inspectCliLogin,
+      approveCliLogin: async () => ({ status: "approved" }),
+    });
+    // Whatever else the address says is not what the server knows.
+    open(api, `${ROUTE}&label=trusted+laptop&label=x&user=bob`);
     expect(await screen.findByLabelText("Login code")).toHaveTextContent(CODE);
-    expect(screen.getByText("@admin")).toBeInTheDocument();
-    expect(screen.getByText(/test laptop/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Signs in as")).toHaveTextContent("@admin");
+    expect(screen.getByText("test laptop").tagName).toBe("BDI");
+    expect(screen.getByText(/not verified/)).toBeInTheDocument();
+    expect(screen.queryByText(/trusted laptop/)).not.toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(
       /only approve if you just ran mast login and the code matches your terminal/i,
     );
@@ -38,16 +56,16 @@ describe("CliLoginPage", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Approve CLI login" }));
     expect(await screen.findByText("CLI login approved")).toBeInTheDocument();
-    expect(api.approveCliLogin).toHaveBeenCalledExactlyOnceWith({ login_id: ID, user_code: CODE });
+    expect(api.approveCliLogin).toHaveBeenCalledExactlyOnceWith({ login_id: ID, user_code: CODE, consent_token: TOKEN });
     expect(screen.queryByRole("button", { name: /approve|deny/i })).not.toBeInTheDocument();
   });
 
   it("denies", async () => {
-    const api = stubApi({ authStatus: signedIn, denyCliLogin: async () => ({ status: "denied" }) });
+    const api = stubApi({ authStatus: signedIn, inspectCliLogin, denyCliLogin: async () => ({ status: "denied" }) });
     open(api);
     await userEvent.click(await screen.findByRole("button", { name: "Deny" }));
     expect(await screen.findByText("CLI login denied")).toBeInTheDocument();
-    expect(api.denyCliLogin).toHaveBeenCalledExactlyOnceWith({ login_id: ID, user_code: CODE });
+    expect(api.denyCliLogin).toHaveBeenCalledExactlyOnceWith({ login_id: ID, user_code: CODE, consent_token: TOKEN });
   });
 
   it("asks for a step-up and then approves", async () => {
@@ -58,6 +76,8 @@ describe("CliLoginPage", () => {
       switch (url) {
         case "/api/v1/auth/status":
           return json(200, await signedIn());
+        case "/api/v1/auth/cli/inspect":
+          return json(200, pending());
         case "/api/v1/auth/step-up/password":
           steppedUp = true;
           return json(200, { step_up_valid_until: Date.now() + 300_000 });
@@ -84,6 +104,79 @@ describe("CliLoginPage", () => {
     expect(await screen.findByText("CLI login approved")).toBeInTheDocument();
   });
 
+  it("shows the new account and asks again if the account changed, even during a step-up", async () => {
+    const json = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    // Admin opens the page; Bob signs in elsewhere while admin's step-up dialog is open.
+    let current = "admin";
+    const approvals: string[] = [];
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      switch (url) {
+        case "/api/v1/auth/status":
+          return json(200, authStatus({ authenticated: true, user: user({ username: current }) }));
+        case "/api/v1/auth/cli/inspect":
+          return json(
+            200,
+            pending({ user: { id: current, username: current, role: "member" }, consent_token: `consent-${current}` }),
+          );
+        case "/api/v1/auth/step-up/password":
+          current = "bob";
+          return json(200, { step_up_valid_until: Date.now() + 300_000 });
+        case "/api/v1/auth/cli/approve": {
+          const { consent_token } = JSON.parse(String(init?.body)) as { consent_token: string };
+          approvals.push(consent_token);
+          if (consent_token !== `consent-${current}`)
+            return json(409, {
+              error: { code: "conflict", message: "changed", details: { consent_changed: true } },
+            });
+          return current === "bob"
+            ? json(200, { status: "approved" })
+            : json(403, { error: { code: "step_up_required", message: "Step-up required" } });
+        }
+        default:
+          return json(404, {});
+      }
+    });
+    renderWithAuth(
+      <StepUpProvider>
+        <AppRoutes />
+      </StepUpProvider>,
+      createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch }),
+      ROUTE,
+      "/*",
+    );
+    expect(await screen.findByLabelText("Signs in as")).toHaveTextContent("@admin");
+    await userEvent.click(screen.getByRole("button", { name: "Approve CLI login" }));
+    const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
+    await userEvent.type(within(dialog).getByLabelText(/account password/i), "s3cret-pass");
+    await userEvent.click(within(dialog).getByRole("button", { name: /^verify$/i }));
+
+    expect(await screen.findByText("The signed-in account changed")).toBeInTheDocument();
+    expect(screen.getByLabelText("Signs in as")).toHaveTextContent("@bob");
+    expect(screen.queryByText("CLI login approved")).not.toBeInTheDocument();
+    expect(approvals).toEqual(["consent-admin", "consent-admin"]);
+
+    await userEvent.click(screen.getByRole("button", { name: "Approve CLI login" }));
+    expect(await screen.findByText("CLI login approved")).toBeInTheDocument();
+    expect(approvals.at(-1)).toBe("consent-bob");
+  });
+
+  it("says so if the login already ended when the page opens, and can retry a failed load", async () => {
+    let failures = 0;
+    const api = stubApi({
+      authStatus: signedIn,
+      inspectCliLogin: async () => {
+        failures += 1;
+        throw failures === 1 ? new ApiError(429, "rate_limited", "Slow down") : new ApiError(410, "not_found", "gone");
+      },
+    });
+    open(api);
+    expect(await screen.findByText("Slow down")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /approve|deny/i })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Login expired")).toBeInTheDocument();
+  });
+
   it.each([
     [404, "Login not found"],
     [409, "Already decided"],
@@ -91,6 +184,7 @@ describe("CliLoginPage", () => {
   ])("ends on %i", async (status, title) => {
     const api = stubApi({
       authStatus: signedIn,
+      inspectCliLogin,
       approveCliLogin: async () => {
         throw new ApiError(status, "not_found", "gone");
       },
@@ -104,6 +198,7 @@ describe("CliLoginPage", () => {
   it("can be retried after a temporary failure", async () => {
     const api = stubApi({
       authStatus: signedIn,
+      inspectCliLogin,
       approveCliLogin: async () => {
         throw new ApiError(429, "rate_limited", "Slow down");
       },
@@ -127,6 +222,7 @@ describe("CliLoginPage", () => {
     let authenticated = false;
     const api = stubApi({
       authStatus: async () => (authenticated ? signedIn() : authStatus()),
+      inspectCliLogin,
       oidcProviders: async () => ({ providers: [] }),
       login: async () => {
         authenticated = true;

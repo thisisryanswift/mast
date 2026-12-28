@@ -1,20 +1,24 @@
 //! CLI sessions cached between commands, one per MAST URL.
 //!
 //! A cached session is as powerful as its User's password until it expires, so the file must be
-//! the User's own regular file with mode `0600`. Anything else is refused, never repaired.
+//! the User's own regular file with mode `0600`, in their own `0700` directory. Anything else is
+//! refused, never repaired. The directory is opened once, and everything in it is reached
+//! through that descriptor, so replacing a path meanwhile cannot redirect an operation.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use mast_core::{SecretString, now_ms};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use url::Url;
 use zeroize::Zeroizing;
 
+use crate::server_url::ServerUrl;
+
 const FILE_ENV: &str = "MAST_SESSION_FILE";
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_FILE_BYTES: usize = 1024 * 1024;
 const FORMAT_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,55 +61,52 @@ impl Default for Contents {
     }
 }
 
-/// The key a session is cached under, and the only base URL it is ever sent to.
-pub fn normalize_url(raw: &str) -> Result<String, String> {
-    let url = Url::parse(raw.trim()).map_err(|_| format!("'{raw}' is not a valid MAST URL"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err("the MAST URL must start with http:// or https://".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("the MAST URL must not contain credentials".into());
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("the MAST URL must not contain a query or fragment".into());
-    }
-    Ok(url.as_str().trim_end_matches('/').to_owned())
-}
-
 pub struct SessionStore {
     path: PathBuf,
-    /// The directory is MAST's own, so its mode may be tightened.
+    /// The directory is MAST's own, so its mode may be tightened when saving.
     owns_dir: bool,
 }
 
 impl SessionStore {
     /// `None` if neither `MAST_SESSION_FILE`, `XDG_STATE_HOME` nor `HOME` says where it is.
-    pub fn locate() -> Option<Self> {
-        let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-        if let Some(path) = var(FILE_ENV) {
-            return Some(Self {
+    pub fn locate() -> Result<Option<Self>, String> {
+        if let Some(path) = std::env::var_os(FILE_ENV) {
+            if path.is_empty() {
+                return Err(format!(
+                    "{FILE_ENV} is set but empty; unset it or name a file"
+                ));
+            }
+            return Ok(Some(Self {
                 path: path.into(),
                 owns_dir: false,
-            });
+            }));
         }
+        let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
         let state = var("XDG_STATE_HOME")
             .map(PathBuf::from)
             // The XDG specification says to ignore relative paths.
             .filter(|path| path.is_absolute())
-            .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/state")))?;
-        Some(Self {
+            .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/state")));
+        Ok(state.map(|state| Self {
             path: state.join("mast/sessions.json"),
             owns_dir: true,
-        })
+        }))
     }
 
     pub fn required() -> Result<Self, String> {
-        Self::locate()
+        Self::locate()?
             .ok_or_else(|| format!("cannot tell where to keep sessions; set HOME or {FILE_ENV}"))
     }
 
-    pub fn get(&self, url: &str) -> Result<Option<CachedSession>, String> {
-        Ok(self.read()?.sessions.remove(url))
+    pub fn get(&self, url: &ServerUrl) -> Result<Option<CachedSession>, String> {
+        match Dir::open(self.dir()) {
+            Ok(dir) => {
+                dir.check_private()?;
+                Ok(self.read(&dir)?.sessions.remove(url.as_str()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(self.dir_error(&e)),
+        }
     }
 
     /// Fails if a session could not be saved, so that a login is not attempted in vain.
@@ -114,9 +115,13 @@ impl SessionStore {
     }
 
     /// Caches `session` for `url` and returns the one it replaces. Drops expired sessions.
-    pub fn put(&self, url: &str, session: CachedSession) -> Result<Option<CachedSession>, String> {
+    pub fn put(
+        &self,
+        url: &ServerUrl,
+        session: CachedSession,
+    ) -> Result<Option<CachedSession>, String> {
         self.locked(|contents| {
-            let replaced = contents.sessions.insert(url.to_owned(), session);
+            let replaced = contents.sessions.insert(url.as_str().to_owned(), session);
             let now = now_ms();
             contents.sessions.retain(|_, s| s.expires_at > now);
             replaced
@@ -124,14 +129,11 @@ impl SessionStore {
     }
 
     /// Forgets the session for `url`, unless another command replaced `token` meanwhile.
-    pub fn remove(&self, url: &str, token: &SecretString) -> Result<(), String> {
+    pub fn remove(&self, url: &ServerUrl, token: &SecretString) -> Result<(), String> {
         self.locked(|contents| {
-            if contents
-                .sessions
-                .get(url)
-                .is_some_and(|s| s.token == *token)
-            {
-                contents.sessions.remove(url);
+            let cached = contents.sessions.get(url.as_str());
+            if cached.is_some_and(|s| s.token == *token) {
+                contents.sessions.remove(url.as_str());
             }
         })
     }
@@ -143,40 +145,67 @@ impl SessionStore {
         }
     }
 
+    fn name(&self) -> Result<&OsStr, String> {
+        self.path
+            .file_name()
+            .ok_or_else(|| self.fail("not a file name"))
+    }
+
     fn fail(&self, error: impl std::fmt::Display) -> String {
         format!("session file {}: {error}", self.path.display())
     }
 
+    fn dir_error(&self, error: &io::Error) -> String {
+        let dir = self.dir();
+        if dir.is_symlink() {
+            format!(
+                "session directory {}: refusing to follow a symbolic link",
+                dir.display()
+            )
+        } else {
+            format!("session directory {}: {error}", dir.display())
+        }
+    }
+
     /// Updates the file while holding a lock, so that concurrent commands lose nothing.
     fn locked<T>(&self, update: impl FnOnce(&mut Contents) -> T) -> Result<T, String> {
-        self.prepare_dir()?;
-        let mut lock_path = self.path.clone().into_os_string();
-        lock_path.push(".lock");
-        let lock = private_file(fs::OpenOptions::new().write(true).create(true))
-            .open(&lock_path)
-            .map_err(|e| self.fail(e))?;
+        create_private_dir(self.dir()).map_err(|e| self.dir_error(&e))?;
+        let dir = Dir::open(self.dir()).map_err(|e| self.dir_error(&e))?;
+        if self.owns_dir {
+            dir.tighten()?;
+        }
+        dir.check_private()?;
+        let mut lock_name = self.name()?.to_owned();
+        lock_name.push(".lock");
+        let lock = dir
+            .open_or_create(&lock_name)
+            .and_then(|lock| check_private_file(&lock).map(|()| lock))
+            .map_err(|e| self.fail(format!("cannot use its .lock file: {e}")))?;
         lock.lock().map_err(|e| self.fail(e))?;
-        let mut contents = self.read()?;
+        let mut contents = self.read(&dir)?;
         let result = update(&mut contents);
-        self.write(&contents)?;
+        self.write(&dir, &contents)?;
         Ok(result)
     }
 
-    fn read(&self) -> Result<Contents, String> {
-        let file = match private_file(fs::OpenOptions::new().read(true)).open(&self.path) {
+    fn read(&self, dir: &Dir) -> Result<Contents, String> {
+        let file = match dir.open_existing(self.name()?) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Contents::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Contents::default()),
             Err(_) if self.path.is_symlink() => {
                 return Err(self.fail("refusing to follow a symbolic link; remove it"));
             }
             Err(e) => return Err(self.fail(e)),
         };
         // Checks the opened file, which nobody can swap for another.
-        self.check_file(&file)?;
-        let mut raw = Zeroizing::new(Vec::new());
-        file.take(MAX_FILE_BYTES)
+        check_private_file(&file).map_err(|e| self.fail(e))?;
+        let mut raw = Zeroizing::new(Vec::with_capacity(8192));
+        file.take(MAX_FILE_BYTES as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| self.fail(e))?;
+        if raw.len() > MAX_FILE_BYTES {
+            return Err(self.fail("larger than 1 MiB, so not a session file; delete it"));
+        }
         // serde errors may quote the input, so only say where it is wrong.
         let contents: Contents = serde_json::from_slice(&raw).map_err(|e| {
             self.fail(format!(
@@ -191,175 +220,401 @@ impl SessionStore {
         Ok(contents)
     }
 
-    fn write(&self, contents: &Contents) -> Result<(), String> {
+    fn write(&self, dir: &Dir, contents: &Contents) -> Result<(), String> {
         let bytes = Zeroizing::new(serde_json::to_vec_pretty(contents).map_err(|e| self.fail(e))?);
-        let name = format!(".sessions-{}.tmp", mast_core::SessionId::new());
-        let temporary = self.dir().join(name);
-        let written = private_file(fs::OpenOptions::new().write(true).create_new(true))
-            .open(&temporary)
+        // It could not be read again.
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(self.fail("too many sessions to save; run `mast logout` for some"));
+        }
+        let temporary = OsString::from(format!(".sessions-{}.tmp", mast_core::SessionId::new()));
+        let name = self.name()?;
+        dir.create_new(&temporary)
             .and_then(|mut file| {
-                restrict(&file, 0o600)?;
                 file.write_all(&bytes)?;
                 file.sync_all()
             })
-            .and_then(|()| fs::rename(&temporary, &self.path));
-        written.map_err(|e| {
-            let _ = fs::remove_file(&temporary);
-            self.fail(e)
-        })
+            .and_then(|()| dir.rename(&temporary, name))
+            .map_err(|e| {
+                dir.remove(&temporary);
+                self.fail(e)
+            })
     }
+}
 
+/// An open directory. Its entries are never reached through its path again.
+struct Dir {
+    path: PathBuf,
     #[cfg(unix)]
-    fn check_file(&self, file: &File) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata().map_err(|e| self.fail(e))?;
-        if !meta.is_file() {
-            return Err(self.fail("not a regular file"));
-        }
-        if meta.uid() != effective_uid() {
-            return Err(self.fail("refusing to use a file that belongs to another user"));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(self.fail(format!(
-                "refusing to use a file that others can access (mode {:04o}); its sessions may \
-                 have leaked. Delete it and run `mast login`",
-                meta.mode() & 0o7777
-            )));
-        }
-        Ok(())
+    file: File,
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    use super::*;
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
     }
 
-    #[cfg(not(unix))]
-    fn check_file(&self, file: &File) -> Result<(), String> {
-        let meta = file.metadata().map_err(|e| self.fail(e))?;
-        if !meta.is_file() || self.path.is_symlink() {
-            return Err(self.fail("not a regular file"));
+    fn succeeded(result: libc::c_int) -> io::Result<()> {
+        match result {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
         }
-        Ok(())
     }
 
-    #[cfg(unix)]
-    fn prepare_dir(&self) -> Result<(), String> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        let dir = self.dir();
-        let fail = |e: String| format!("session directory {}: {e}", dir.display());
+    pub(super) fn effective_uid() -> u32 {
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    impl Dir {
+        pub(super) fn open(path: &Path) -> io::Result<Self> {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)?;
+            Ok(Self {
+                path: path.to_owned(),
+                file,
+            })
+        }
+
+        fn fail(&self, error: impl std::fmt::Display) -> String {
+            format!("session directory {}: {error}", self.path.display())
+        }
+
+        pub(super) fn check_private(&self) -> Result<(), String> {
+            let meta = self.file.metadata().map_err(|e| self.fail(e))?;
+            if meta.uid() != effective_uid() {
+                return Err(self.fail("refusing to use a directory of another user"));
+            }
+            if meta.mode() & 0o077 != 0 {
+                return Err(self.fail("others can access it; it must have mode 0700"));
+            }
+            Ok(())
+        }
+
+        /// Removes access that only let others look. If they could write, its contents cannot
+        /// be trusted, and it is left for `check_private` to refuse.
+        pub(super) fn tighten(&self) -> Result<(), String> {
+            let meta = self.file.metadata().map_err(|e| self.fail(e))?;
+            if meta.uid() == effective_uid() && meta.mode() & 0o022 == 0 {
+                self.file
+                    .set_permissions(fs::Permissions::from_mode(0o700))
+                    .map_err(|e| self.fail(e))?;
+            }
+            Ok(())
+        }
+
+        /// Never follows a symbolic link, and does not wait for the other end of a FIFO.
+        fn open_at(&self, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
+            let name = c_name(name)?;
+            let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            let mode: libc::c_uint = 0o600;
+            // SAFETY: `name` is a C string, and a returned descriptor belongs to nobody else.
+            unsafe {
+                match libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags, mode) {
+                    -1 => Err(io::Error::last_os_error()),
+                    fd => Ok(File::from_raw_fd(fd)),
+                }
+            }
+        }
+
+        pub(super) fn open_existing(&self, name: &OsStr) -> io::Result<File> {
+            self.open_at(name, libc::O_RDONLY)
+        }
+
+        pub(super) fn open_or_create(&self, name: &OsStr) -> io::Result<File> {
+            self.open_at(name, libc::O_RDWR | libc::O_CREAT)
+        }
+
+        pub(super) fn create_new(&self, name: &OsStr) -> io::Result<File> {
+            self.open_at(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+        }
+
+        pub(super) fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+            let (from, to) = (c_name(from)?, c_name(to)?);
+            let dir = self.file.as_raw_fd();
+            // SAFETY: both names are C strings and `dir` is open.
+            succeeded(unsafe { libc::renameat(dir, from.as_ptr(), dir, to.as_ptr()) })
+        }
+
+        pub(super) fn remove(&self, name: &OsStr) {
+            if let Ok(name) = c_name(name) {
+                // SAFETY: `name` is a C string and the directory is open.
+                unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) };
+            }
+        }
+    }
+
+    pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
+        // A symbolic link counts as existing here, and `Dir::open` then refuses it.
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)
-            .map_err(|e| fail(e.to_string()))?;
-        let opened = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags_nofollow()
-            .open(dir)
-            .map_err(|e| fail(format!("refusing to use it ({e}); is it a symbolic link?")))?;
-        let meta = opened.metadata().map_err(|e| fail(e.to_string()))?;
-        if !meta.is_dir() || meta.uid() != effective_uid() {
-            return Err(fail("not a directory that belongs to you".into()));
-        }
-        if meta.mode() & 0o077 != 0 {
-            if !self.owns_dir {
-                return Err(fail("others can access it; it must have mode 0700".into()));
-            }
-            restrict(&opened, 0o700).map_err(|e| fail(e.to_string()))?;
-        }
-        Ok(())
+            .create(path)
     }
 
-    #[cfg(not(unix))]
-    fn prepare_dir(&self) -> Result<(), String> {
-        fs::create_dir_all(self.dir()).map_err(|e| self.fail(e))
+    pub(super) fn check_private_file(file: &File) -> io::Result<()> {
+        let meta = file.metadata()?;
+        let problem = if !meta.is_file() {
+            "not a regular file".to_owned()
+        } else if meta.uid() != effective_uid() {
+            "refusing to use a file that belongs to another user".to_owned()
+        } else if meta.mode() & 0o077 != 0 {
+            format!(
+                "refusing to use a file that others can access (mode {:04o}); its sessions may \
+                 have leaked. Delete it and run `mast login`",
+                meta.mode() & 0o7777
+            )
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::other(problem))
     }
 }
 
 #[cfg(unix)]
-trait NoFollow {
-    fn custom_flags_nofollow(&mut self) -> &mut Self;
-}
+use unix::{check_private_file, create_private_dir};
 
-#[cfg(unix)]
-impl NoFollow for fs::OpenOptions {
-    fn custom_flags_nofollow(&mut self) -> &mut Self {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK: opening a FIFO must not hang before it is refused.
-        self.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-    }
-}
-
-/// Never follows a symbolic link, and creates files with mode `0600`.
-#[cfg(unix)]
-fn private_file(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600).custom_flags_nofollow()
-}
-
+/// Without Unix permissions, the User's profile directory has to keep others out.
 #[cfg(not(unix))]
-fn private_file(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
-    options
-}
-
-#[cfg(unix)]
-fn restrict(file: &File, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn restrict(_: &File, _: u32) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
-#[cfg(test)]
-mod tests {
+mod other {
     use super::*;
 
-    #[test]
-    fn equivalent_urls_share_a_session_and_different_origins_do_not() {
-        let key = |raw| normalize_url(raw).unwrap();
-        assert_eq!(
-            key("https://mast.example.test"),
-            "https://mast.example.test"
-        );
-        assert_eq!(
-            key("HTTPS://MAST.example.test:443/"),
-            key("https://mast.example.test")
-        );
-        assert_eq!(
-            key("https://mast.example.test/sub/"),
-            "https://mast.example.test/sub"
-        );
-        assert_ne!(
-            key("http://mast.example.test"),
-            key("https://mast.example.test")
-        );
-        assert_ne!(
-            key("https://mast.example.test:8443"),
-            key("https://mast.example.test")
-        );
-        for bad in [
-            "mast.example.test",
-            "file:///etc/passwd",
-            "https://user:pw@mast.example.test",
-            "https://mast.example.test/?next=x",
-        ] {
-            assert!(normalize_url(bad).is_err(), "{bad}");
+    impl Dir {
+        pub(super) fn open(path: &Path) -> io::Result<Self> {
+            fs::metadata(path)?;
+            Ok(Self {
+                path: path.to_owned(),
+            })
         }
+
+        pub(super) fn check_private(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        pub(super) fn tighten(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        pub(super) fn open_existing(&self, name: &OsStr) -> io::Result<File> {
+            let path = self.path.join(name);
+            if path.is_symlink() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            File::open(path)
+        }
+
+        pub(super) fn open_or_create(&self, name: &OsStr) -> io::Result<File> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(false);
+            options.open(self.path.join(name))
+        }
+
+        pub(super) fn create_new(&self, name: &OsStr) -> io::Result<File> {
+            File::create_new(self.path.join(name))
+        }
+
+        pub(super) fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+            fs::rename(self.path.join(from), self.path.join(to))
+        }
+
+        pub(super) fn remove(&self, name: &OsStr) {
+            let _ = fs::remove_file(self.path.join(name));
+        }
+    }
+
+    pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
+        fs::create_dir_all(path)
+    }
+
+    pub(super) fn check_private_file(file: &File) -> io::Result<()> {
+        if file.metadata()?.is_file() {
+            Ok(())
+        } else {
+            Err(io::Error::other("not a regular file"))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+use other::{check_private_file, create_private_dir};
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let name = format!("mast-store-{}", mast_core::VaultId::new());
+            let path = std::env::temp_dir().join(name);
+            create_private_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn store(&self) -> SessionStore {
+            SessionStore {
+                path: self.0.join("sessions.json"),
+                owns_dir: false,
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn url(n: usize) -> ServerUrl {
+        ServerUrl::parse(&format!("https://host-{n}.example.test")).unwrap()
+    }
+
+    fn session(token: &str) -> CachedSession {
+        CachedSession {
+            token: token.into(),
+            username: "alice".into(),
+            login_method: LoginMethod::Browser,
+            expires_at: now_ms() + 60_000,
+        }
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
     #[test]
     fn debug_output_redacts_the_token() {
-        let session = CachedSession {
-            token: "very-secret".into(),
-            username: "alice".into(),
-            login_method: LoginMethod::Browser,
-            expires_at: 0,
+        assert!(!format!("{:?}", session("very-secret")).contains("very-secret"));
+    }
+
+    #[test]
+    fn concurrent_writers_lose_nothing() {
+        let dir = TempDir::new();
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let store = dir.store();
+                scope.spawn(move || store.put(&url(n), session("token")).unwrap());
+            }
+        });
+        for n in 0..16 {
+            assert!(dir.store().get(&url(n)).unwrap().is_some(), "{n}");
+        }
+        // The file and its lock; no temporary files.
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_newer_session_survives_removing_an_older_one() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        store.put(&url(1), session("old")).unwrap();
+        store.put(&url(1), session("new")).unwrap();
+        store.remove(&url(1), &"old".into()).unwrap();
+        let kept = store.get(&url(1)).unwrap().unwrap();
+        assert_eq!(kept.token.expose_secret(), "new");
+    }
+
+    #[test]
+    fn unsafe_directories_are_refused_for_reads_and_writes() {
+        let dir = TempDir::new();
+        dir.store().put(&url(1), session("token")).unwrap();
+        let refused = |store: &SessionStore, reason: &str| {
+            for error in [
+                store.get(&url(1)).err(),
+                store.check_writable().err(),
+                store.remove(&url(1), &"token".into()).err(),
+            ] {
+                let error = error.expect("accepted an unsafe directory");
+                assert!(error.contains(reason), "{error}");
+            }
         };
-        assert!(!format!("{session:?}").contains("very-secret"));
+
+        let link = dir.0.with_extension("link");
+        symlink(&dir.0, &link).unwrap();
+        let linked = SessionStore {
+            path: link.join("sessions.json"),
+            owns_dir: true,
+        };
+        refused(&linked, "symbolic link");
+        fs::remove_file(link).unwrap();
+
+        chmod(&dir.0, 0o750);
+        refused(&dir.store(), "must have mode 0700");
+        // Even MAST's own directory, if others could have changed what is in it.
+        chmod(&dir.0, 0o770);
+        let own = SessionStore {
+            owns_dir: true,
+            ..dir.store()
+        };
+        refused(&own, "must have mode 0700");
+        chmod(&dir.0, 0o700);
+        assert!(dir.store().get(&url(1)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_replaced_directory_does_not_redirect_an_open_one() {
+        let dir = TempDir::new();
+        let (original, moved) = (dir.0.join("a"), dir.0.join("b"));
+        create_private_dir(&original).unwrap();
+        let open = Dir::open(&original).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        create_private_dir(&original).unwrap();
+        open.create_new(OsStr::new("temporary")).unwrap();
+        open.rename(OsStr::new("temporary"), OsStr::new("final"))
+            .unwrap();
+        assert!(moved.join("final").exists());
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unsafe_lock_files_are_refused() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        let lock = dir.0.join("sessions.json.lock");
+        store.put(&url(1), session("token")).unwrap();
+
+        chmod(&lock, 0o666);
+        assert!(store.check_writable().unwrap_err().contains(".lock"));
+        fs::remove_file(&lock).unwrap();
+        fs::write(dir.0.join("elsewhere"), "").unwrap();
+        symlink(dir.0.join("elsewhere"), &lock).unwrap();
+        assert!(store.check_writable().unwrap_err().contains(".lock"));
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        assert!(store.check_writable().unwrap_err().contains(".lock"));
+        fs::remove_dir(&lock).unwrap();
+        store.check_writable().unwrap();
+    }
+
+    #[test]
+    fn sessions_that_do_not_fit_are_refused_and_the_file_stays_readable() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        store.put(&url(1), session("token")).unwrap();
+        let before = fs::read(&store.path).unwrap();
+        let huge = session(&"x".repeat(MAX_FILE_BYTES));
+        assert!(store.put(&url(2), huge).unwrap_err().contains("too many"));
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+
+        // Exactly the limit is fine; one byte more is not, though it starts like valid JSON.
+        let mut padded = before;
+        padded.resize(MAX_FILE_BYTES, b' ');
+        fs::write(&store.path, &padded).unwrap();
+        assert!(store.get(&url(1)).unwrap().is_some());
+        padded.push(b' ');
+        fs::write(&store.path, &padded).unwrap();
+        assert!(store.get(&url(1)).unwrap_err().contains("1 MiB"));
     }
 }

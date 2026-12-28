@@ -11,17 +11,18 @@ use http::header::{CACHE_CONTROL, SET_COOKIE};
 use http::request::Parts;
 use mast_core::*;
 use mast_crypto::generate_session_token;
-use mast_store::UserRepo;
+use mast_store::{AuditRepo, CliSessionApproval, CliSessionOutcome, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ApiJson;
 use crate::auth::{AuthUser, hash_token, require_step_up, session_cookie_value};
-use crate::cli_login::{CLI_LOGIN_POLL_SECS, CliLoginError, CliLoginPoll};
+use crate::cli_login::{ApprovedSession, CLI_LOGIN_POLL_SECS, CliLoginError, CliLoginPoll};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::audit_user;
 
+/// Largest request body of any CLI login endpoint.
+pub const MAX_BODY: usize = 4096;
 const MAX_LABEL_CHARS: usize = 64;
 
 impl From<CliLoginError> for ApiError {
@@ -37,6 +38,13 @@ impl From<CliLoginError> for ApiError {
             ),
             CliLoginError::AlreadyDecided => {
                 Self::conflict("This CLI login was already approved or denied")
+            }
+            CliLoginError::ConsentChanged => {
+                Self::conflict("The signed-in account changed; check the login again")
+                    .with_details(json!({ "consent_changed": true }))
+            }
+            CliLoginError::MalformedVerifier => {
+                Self::validation("code_verifier must be 32 bytes in unpadded base64url")
             }
             CliLoginError::Denied => Self::forbidden("This CLI login was denied"),
             CliLoginError::WrongVerifier => Self::unauthorized("Invalid code_verifier"),
@@ -54,23 +62,43 @@ impl From<CliLoginError> for ApiError {
 
 /// Rate-limit key for the connecting address. Forwarding headers are client-controlled and
 /// ignored, so clients behind one reverse proxy share a limit.
-pub struct ClientKey(String);
+fn client_key(parts: &Parts) -> String {
+    match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+        Some(ConnectInfo(address)) => address_key(address.ip()),
+        None => "unknown".into(),
+    }
+}
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientKey {
-    type Rejection = std::convert::Infallible;
+/// Charges one login start to the client, before its body is read.
+pub struct StartQuota;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-                Some(ConnectInfo(address)) => client_key(address.ip()),
-                None => "unknown".into(),
-            },
-        ))
+impl FromRequestParts<AppState> for StartQuota {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Self> {
+        state
+            .cli_start_limiter
+            .check_and_record(&client_key(parts), now_ms())?;
+        Ok(Self)
+    }
+}
+
+/// Charges one poll to the client, before its body is read.
+pub struct PollQuota;
+
+impl FromRequestParts<AppState> for PollQuota {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Self> {
+        state
+            .cli_poll_limiter
+            .check_and_record(&client_key(parts), now_ms())?;
+        Ok(Self)
     }
 }
 
 /// One IPv6 client typically controls a whole /64.
-fn client_key(ip: IpAddr) -> String {
+fn address_key(ip: IpAddr) -> String {
     match ip.to_canonical() {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => {
@@ -102,26 +130,18 @@ fn validate_label(label: Option<String>) -> ApiResult<Option<String>> {
 /// `POST /api/v1/auth/cli/start`.
 pub async fn start(
     State(state): State<AppState>,
-    client: ClientKey,
+    _: StartQuota,
     ApiJson(body): ApiJson<StartBody>,
 ) -> ApiResult<Response> {
-    state
-        .auth_limiter
-        .check_and_record(&format!("cli_start:{}", client.0), now_ms())?;
     let label = validate_label(body.label)?;
     state.purge_cli_logins().await;
-    let started = state
-        .cli_logins
-        .start(&body.code_challenge, label.clone())?;
-    let mut authorize_url = url::Url::parse(&format!("{}/cli-login", state.public_base_url))
+    let started = state.cli_logins.start(&body.code_challenge, label)?;
+    let mut authorize_url = url::Url::parse(&format!("{}/cli-login", state.browser_base_url))
         .map_err(|_| ApiError::internal())?;
     authorize_url
         .query_pairs_mut()
         .append_pair("id", &started.login_id)
         .append_pair("code", &started.user_code);
-    if let Some(label) = &label {
-        authorize_url.query_pairs_mut().append_pair("label", label);
-    }
     Ok((
         [(CACHE_CONTROL, "no-store")],
         Json(json!({
@@ -136,9 +156,68 @@ pub async fn start(
 }
 
 #[derive(Deserialize)]
+pub struct InspectBody {
+    login_id: String,
+    user_code: String,
+}
+
+/// `POST /api/v1/auth/cli/inspect`: what the approval page shows, and the token that ties the
+/// User's decision to it.
+pub async fn inspect(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiJson(body): ApiJson<InspectBody>,
+) -> ApiResult<Response> {
+    state
+        .auth_limiter
+        .check_and_record(&format!("cli_inspect:{}", auth.user.id), now_ms())?;
+    let pending = state.cli_logins.inspect(&body.login_id, &body.user_code)?;
+    let consent_token =
+        state
+            .cli_logins
+            .consent_token(&body.login_id, &auth.session.id, &auth.user.id);
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "status": "pending",
+            "label": pending.label,
+            "expires_in": pending.expires_in.as_secs(),
+            "user": { "id": auth.user.id, "username": auth.user.username, "role": auth.user.role },
+            "consent_token": consent_token,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
 pub struct DecideBody {
     login_id: String,
     user_code: String,
+    /// From `inspect`, for the User and session the login was shown to.
+    consent_token: String,
+}
+
+/// Checks run before anything else, a step-up included: whoever is signed in now must be the
+/// one who was shown the login.
+fn admit_decision(state: &AppState, auth: &AuthUser, body: &DecideBody) -> ApiResult<()> {
+    state
+        .auth_limiter
+        .check_and_record(&format!("cli_decide:{}", auth.user.id), now_ms())?;
+    state.cli_logins.check_consent(
+        &body.consent_token,
+        &body.login_id,
+        &auth.session.id,
+        &auth.user.id,
+    )?;
+    Ok(())
+}
+
+/// Runs `work` to its end even if the client disconnects, so that a decision and its Audit
+/// Event stay together.
+async fn uninterrupted<T: Send + 'static>(
+    work: impl Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::spawn(work).await.map_err(|_| ApiError::internal())?
 }
 
 /// `POST /api/v1/auth/cli/approve`.
@@ -147,97 +226,114 @@ pub async fn approve(
     auth: AuthUser,
     ApiJson(body): ApiJson<DecideBody>,
 ) -> ApiResult<Json<Value>> {
+    admit_decision(&state, &auth, &body)?;
     // The CLI inherits this step-up, so it must be recent enough to still be useful there.
-    require_step_up(
-        &auth,
-        state.jit_step_up_window_ms.min(state.step_up_window_ms),
-    )?;
-    state
-        .auth_limiter
-        .check_and_record(&format!("cli_decide:{}", auth.user.id), now_ms())?;
-    let approval = state
-        .cli_logins
-        .begin_approval(&body.login_id, &body.user_code)?;
+    let window_ms = state.jit_step_up_window_ms.min(state.step_up_window_ms);
+    require_step_up(&auth, window_ms)?;
+    uninterrupted(async move {
+        let claim = state
+            .cli_logins
+            .begin_approval(&body.login_id, &body.user_code)?;
+        let (token, token_hash) = generate_session_token();
+        let now = now_ms();
+        let pickup_ms = state.cli_logins.max_pickup_delay().as_millis() as i64;
+        let session = UserSession {
+            id: SessionId::new(),
+            user_id: auth.user.id.clone(),
+            token_hash,
+            // Inherited, not renewed: otherwise approving logins in a chain would keep a step-up
+            // alive forever, or turn a password or SSO step-up into a stronger one.
+            step_up_at: auth.session.step_up_at,
+            step_up_method: auth.session.step_up_method.clone(),
+            // Only pickup gives it a full lifetime, so one that is never collected ends by
+            // itself, even across a restart.
+            expires_at: now + pickup_ms.min(state.session_ttl_ms),
+            created_at: now,
+        };
+        let audit_event = decision_event(
+            &auth.user.id,
+            "cli_login_approved",
+            AuditDecision::Allow,
+            "CLI login approved in the browser",
+            json!({
+                "session_id": session.id,
+                "label": claim.label(),
+                "step_up_method": session.step_up_method,
+            }),
+        );
+        let outcome = state
+            .store
+            .create_cli_session(CliSessionApproval {
+                session,
+                parent: auth.session.id,
+                step_up_window_ms: window_ms,
+                audit_event,
+                now_ms: now,
+            })
+            .await?;
+        match outcome {
+            CliSessionOutcome::Created => claim.approve(ApprovedSession {
+                token,
+                expires_at: now + state.session_ttl_ms,
+            }),
+            CliSessionOutcome::ParentGone => {
+                return Err(ApiError::unauthorized("Authentication required"));
+            }
+            CliSessionOutcome::StepUpChanged => return Err(ApiError::step_up_required(window_ms)),
+        }
+        Ok(Json(json!({ "status": "approved" })))
+    })
+    .await
+}
 
-    let (token, token_hash) = generate_session_token();
-    let now = now_ms();
-    let session = UserSession {
-        id: SessionId::new(),
-        user_id: auth.user.id.clone(),
-        token_hash: token_hash.clone(),
-        // Inherited, not renewed: otherwise approving logins in a chain would keep a step-up
-        // alive forever, or turn a password or SSO step-up into a stronger one.
-        step_up_at: auth.session.step_up_at,
-        step_up_method: auth.session.step_up_method.clone(),
-        expires_at: now + state.session_ttl_ms,
-        created_at: now,
-    };
-    state.store.create_session(&session).await?;
-    let label = approval.label().map(str::to_owned);
-    let published = match confirm_approval(&state, &auth, &session, label.as_deref()).await {
-        Ok(()) => approval.complete(token).map_err(ApiError::from),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = published {
-        state.store.delete_session_by_hash(&token_hash).await?;
-        return Err(error);
+fn decision_event(
+    user_id: &UserId,
+    event_type: &str,
+    decision: AuditDecision,
+    reason: &str,
+    meta: Value,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: AuditEventId::new(),
+        occurred_at: now_ms(),
+        event_type: event_type.into(),
+        actor_kind: ActorKind::User,
+        actor_id: Some(user_id.to_string()),
+        owner_user_id: Some(user_id.clone()),
+        vault_id: None,
+        service_id: None,
+        credential_id: None,
+        capability: None,
+        decision,
+        reason: reason.into(),
+        sanitized_meta_json: meta.to_string(),
     }
-    Ok(Json(json!({ "status": "approved" })))
 }
 
-/// Runs once the new session exists, so a concurrent sign-out or password change either
-/// removed it already or is noticed here.
-async fn confirm_approval(
-    state: &AppState,
-    auth: &AuthUser,
-    session: &UserSession,
-    label: Option<&str>,
-) -> ApiResult<()> {
-    state
-        .store
-        .get_session_by_hash(&auth.session.token_hash, now_ms())
-        .await?
-        .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "cli_login_approved",
-        AuditDecision::Allow,
-        "CLI login approved in the browser",
-        None,
-        None,
-        json!({
-            "session_id": session.id,
-            "label": label,
-            "step_up_method": session.step_up_method,
-        }),
-    )
-    .await?;
-    Ok(())
-}
-
-/// `POST /api/v1/auth/cli/deny`.
+/// `POST /api/v1/auth/cli/deny`. The login is denied even if recording that fails, in which
+/// case the request can be repeated.
 pub async fn deny(
     State(state): State<AppState>,
     auth: AuthUser,
     ApiJson(body): ApiJson<DecideBody>,
 ) -> ApiResult<Json<Value>> {
-    state
-        .auth_limiter
-        .check_and_record(&format!("cli_decide:{}", auth.user.id), now_ms())?;
-    let label = state.cli_logins.deny(&body.login_id, &body.user_code)?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "cli_login_denied",
-        AuditDecision::Deny,
-        "CLI login denied in the browser",
-        None,
-        None,
-        json!({ "label": label }),
-    )
-    .await?;
-    Ok(Json(json!({ "status": "denied" })))
+    admit_decision(&state, &auth, &body)?;
+    uninterrupted(async move {
+        let claim = state
+            .cli_logins
+            .begin_denial(&body.login_id, &body.user_code)?;
+        let event = decision_event(
+            &auth.user.id,
+            "cli_login_denied",
+            AuditDecision::Deny,
+            "CLI login denied in the browser",
+            json!({ "label": claim.label() }),
+        );
+        state.store.append_audit_event(event).await?;
+        claim.record_denial();
+        Ok(Json(json!({ "status": "denied" })))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -246,17 +342,15 @@ pub struct PollBody {
     code_verifier: String,
 }
 
-/// `POST /api/v1/auth/cli/poll`.
+/// `POST /api/v1/auth/cli/poll`. If this fails or is cut off before it answers, the session
+/// stays available to the next poll.
 pub async fn poll(
     State(state): State<AppState>,
-    client: ClientKey,
+    _: PollQuota,
     ApiJson(body): ApiJson<PollBody>,
 ) -> ApiResult<Response> {
     let verifier = SecretString::new(body.code_verifier);
-    state
-        .cli_poll_limiter
-        .check_and_record(&client.0, now_ms())?;
-    let token = match state
+    let (approved, claim) = match state
         .cli_logins
         .poll(&body.login_id, verifier.expose_secret())?
     {
@@ -267,22 +361,32 @@ pub async fn poll(
             )
                 .into_response());
         }
-        CliLoginPoll::Approved(token) => token,
+        CliLoginPoll::Approved(approved, claim) => (approved, claim),
     };
+    let token_hash = hash_token(approved.token.expose_secret());
     // The session may have been revoked, or the User disabled, since the approval.
-    let gone = || ApiError::from(CliLoginError::Expired);
-    let session = state
+    let live = state
         .store
-        .get_session_by_hash(&hash_token(token.expose_secret()), now_ms())
-        .await?
-        .ok_or_else(gone)?;
-    let user = state
-        .store
-        .get_user_by_id(&session.user_id)
-        .await?
-        .filter(|user| user.disabled_at.is_none())
-        .ok_or_else(gone)?;
-    let cookie = session_cookie_value(&state, &token)?;
+        .activate_cli_session(&token_hash, approved.expires_at, now_ms())
+        .await?;
+    let session = match live {
+        true => {
+            state
+                .store
+                .get_session_by_hash(&token_hash, now_ms())
+                .await?
+        }
+        false => None,
+    };
+    let user = match &session {
+        Some(session) => state.store.get_user_by_id(&session.user_id).await?,
+        None => None,
+    };
+    let (Some(session), Some(user)) = (session, user) else {
+        claim.collected();
+        return Err(CliLoginError::Expired.into());
+    };
+    let cookie = session_cookie_value(&state, &approved.token, session.expires_at)?;
     let mut response = Json(json!({
         "status": "approved",
         "user": { "id": user.id, "username": user.username, "role": user.role },
@@ -292,5 +396,20 @@ pub async fn poll(
     let headers = response.headers_mut();
     headers.insert(SET_COOKIE, cookie);
     headers.insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+    claim.collected();
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_clients_are_grouped_by_network_and_mapped_ipv4_is_ipv4() {
+        let key = |ip: &str| address_key(ip.parse().unwrap());
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
+        assert_ne!(key("192.0.2.1"), key("192.0.2.2"));
+    }
 }

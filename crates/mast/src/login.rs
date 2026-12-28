@@ -5,82 +5,77 @@ use std::time::{Duration, Instant};
 
 use mast_core::now_ms;
 use mast_server::cli_login::code_challenge;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use url::Url;
 
 use crate::remote::{
-    NewSession, Origin, RemoteConfig, Resumed, SESSION_ENV, Session, emit_json, http_client,
-    new_session, password_login, post_anonymous, read_password,
+    IdentifiedUser, NewSession, Origin, RemoteConfig, Resumed, SESSION_ENV, Session, emit_json,
+    http_client, new_session, password_login, post_anonymous,
 };
-use crate::session_store::{CachedSession, LoginMethod, SessionStore, normalize_url};
+use crate::server_url::{ServerUrl, is_loopback};
+use crate::session_store::{CachedSession, LoginMethod, SessionStore};
+use crate::terminal::read_password;
 
 const MAX_LABEL_CHARS: usize = 64;
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const START_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub async fn login(cfg: &RemoteConfig, browser: bool) -> Result<(), String> {
-    let base = normalize_url(&cfg.url)?;
+    let base = &cfg.url;
     let store = SessionStore::required()?;
     store.check_writable()?;
-    let client = http_client()?;
-    let (created, method) = match &cfg.username {
+    let client = http_client(&cfg.url)?;
+    let (created, approver, method) = match &cfg.username {
         Some(username) if !browser => {
             let password = read_password(&cfg.password_env)?;
             let created =
-                password_login(&client, &base, username, &password, &cfg.totp_code_env).await?;
-            (created, LoginMethod::Password)
+                password_login(&client, base, username, &password, &cfg.totp_code_env).await?;
+            (created, None, LoginMethod::Password)
         }
-        _ => (browser_login(&client, &base).await?, LoginMethod::Browser),
+        _ => {
+            let (created, approver) = browser_login(&client, base).await?;
+            (created, Some(approver), LoginMethod::Browser)
+        }
     };
 
     let origin = Origin::Cached {
         method,
         expires_at: created.expires_at,
     };
-    let mut session = Session::new(client.clone(), base.clone(), &created.token, origin, cfg)?;
-    let saved = match session.identify().await {
-        Ok(()) => {
-            let username = session.identity().map(|me| me.username.clone());
-            store.put(
-                &base,
-                CachedSession {
-                    token: created.token,
-                    username: username.unwrap_or_default(),
-                    login_method: method,
-                    expires_at: created.expires_at,
-                },
-            )
-        }
-        Err(e) => Err(format!("the new session does not work: {}", e.message())),
+    let mut session = Session::new(client.clone(), created.token.clone(), origin, cfg);
+    let accepted = match accept(&mut session, approver.as_ref(), cfg).await {
+        Ok(username) => store.put(
+            base,
+            CachedSession {
+                token: created.token,
+                username,
+                login_method: method,
+                expires_at: created.expires_at,
+            },
+        ),
+        Err(error) => Err(error),
     };
-    let replaced = match saved {
+    let replaced = match accepted {
         Ok(replaced) => replaced,
         Err(error) => {
-            // Nobody could use or end it any more.
+            // Nobody could use or end it any more. An earlier session is still in place.
             let _ = session.revoke().await;
             return Err(error);
         }
     };
     if let Some(old) = replaced {
-        let old = Session::new(client, base.clone(), &old.token, origin, cfg)?;
-        let _ = old.revoke().await;
+        let _ = Session::new(client, old.token, origin, cfg).revoke().await;
     }
 
-    let me = session.identity().ok_or("missing User")?;
-    if let Some(wanted) = &cfg.username
-        && !wanted.eq_ignore_ascii_case(&me.username)
-    {
-        eprintln!(
-            "warning: you approved this login as {}, but the requested username is {wanted}; \
-             commands for {wanted} will not use this session",
-            me.username
-        );
-    }
-    if std::env::var_os(SESSION_ENV).is_some_and(|v| !v.is_empty()) {
+    if std::env::var_os(SESSION_ENV).is_some() {
         eprintln!("warning: {SESSION_ENV} is set and still overrides this session");
     }
+    let me = &session.identity().ok_or("missing User")?.user;
     if cfg.json {
         return emit_json(&json!({
-            "url": base,
-            "user": { "id": me.id, "username": me.username, "role": me.role },
+            "url": base.as_str(),
+            "user": me,
             "expires_at": created.expires_at,
         }));
     }
@@ -93,34 +88,52 @@ pub async fn login(cfg: &RemoteConfig, browser: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks a new session before it replaces anything, and returns its username.
+async fn accept(
+    session: &mut Session,
+    approver: Option<&IdentifiedUser>,
+    cfg: &RemoteConfig,
+) -> Result<String, String> {
+    session
+        .identify()
+        .await
+        .map_err(|e| format!("the new session does not work: {}", e.message()))?;
+    if let Some(other) = session.other_user(cfg) {
+        return Err(format!(
+            "the new session {other}, so it was ended and nothing was saved"
+        ));
+    }
+    let me = &session.identity().ok_or("missing User")?.user;
+    if approver.is_some_and(|approver| approver.id != me.id) {
+        return Err("the new session is not the approving User's; nothing was saved".into());
+    }
+    Ok(me.username.clone())
+}
+
 pub async fn logout(cfg: &RemoteConfig) -> Result<(), String> {
-    let base = normalize_url(&cfg.url)?;
+    let base = &cfg.url;
     let store = SessionStore::required()?;
-    let cached = store.get(&base)?;
+    let cached = store.get(base)?;
     let mut revoked = false;
     if let Some(cached) = &cached {
-        let origin = Origin::Cached {
-            method: cached.login_method,
-            expires_at: cached.expires_at,
-        };
-        let session = Session::new(http_client()?, base.clone(), &cached.token, origin, cfg)?;
-        let result = session.revoke().await;
-        store.remove(&base, &cached.token)?;
+        let result = revoke(cached, cfg).await;
+        // Whatever the server said, or did not say in time.
+        store.remove(base, &cached.token)?;
         match result {
             Ok(()) => revoked = true,
-            Err(e) => eprintln!(
-                "warning: the server did not end the session ({}); it stays valid for {}",
-                e.message(),
+            Err(error) => eprintln!(
+                "warning: could not confirm that the server ended the session ({error}); it may \
+                 stay valid for {}",
                 remaining(cached.expires_at)
             ),
         }
     }
-    if std::env::var_os(SESSION_ENV).is_some_and(|v| !v.is_empty()) {
+    if std::env::var_os(SESSION_ENV).is_some() {
         eprintln!("warning: {SESSION_ENV} is set and was not logged out");
     }
     if cfg.json {
         return emit_json(&json!({
-            "url": base,
+            "url": base.as_str(),
             "logged_out": cached.is_some(),
             "revoked": revoked,
         }));
@@ -132,8 +145,19 @@ pub async fn logout(cfg: &RemoteConfig) -> Result<(), String> {
     Ok(())
 }
 
+async fn revoke(cached: &CachedSession, cfg: &RemoteConfig) -> Result<(), String> {
+    let origin = Origin::Cached {
+        method: cached.login_method,
+        expires_at: cached.expires_at,
+    };
+    Session::new(http_client(&cfg.url)?, cached.token.clone(), origin, cfg)
+        .revoke()
+        .await
+        .map_err(|e| e.message().to_owned())
+}
+
 pub async fn whoami(cfg: &RemoteConfig) -> Result<(), String> {
-    let session = match Session::resume(&http_client()?, cfg).await? {
+    let session = match Session::resume(&http_client(&cfg.url)?, cfg).await? {
         Resumed::Active(session) => session,
         Resumed::Missing(reason) => {
             let reason = reason.unwrap_or_else(|| format!("not logged in to {}", cfg.url));
@@ -148,17 +172,17 @@ pub async fn whoami(cfg: &RemoteConfig) -> Result<(), String> {
     };
     if cfg.json {
         return emit_json(&json!({
-            "url": session.base(),
-            "user": { "id": me.id, "username": me.username, "role": me.role },
+            "url": cfg.url.as_str(),
+            "user": me.user,
             "step_up_active": step_up.is_some(),
             "step_up_valid_until": me.step_up_valid_until,
             "session_source": source,
             "expires_at": expires_at,
         }));
     }
-    println!("user:    {}", me.username);
-    println!("role:    {}", me.role);
-    println!("server:  {}", session.base());
+    println!("user:    {}", me.user.username);
+    println!("role:    {}", me.user.role);
+    println!("server:  {}", cfg.url);
     match step_up {
         Some(until) => println!("step-up: active for {}", remaining(until)),
         None => println!("step-up: not active"),
@@ -170,73 +194,180 @@ pub async fn whoami(cfg: &RemoteConfig) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct StartRequest {
+    code_challenge: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Started {
+    login_id: String,
+    user_code: String,
+    authorize_url: String,
+    expires_in: u64,
+    poll_interval: u64,
+}
+
+#[derive(Serialize)]
+struct PollRequest<'a> {
+    login_id: &'a str,
+    code_verifier: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum PollReply {
+    Pending,
+    Approved {
+        user: IdentifiedUser,
+        expires_at: i64,
+    },
+}
+
 /// Has a signed-in User approve this login in a browser, on this machine or any other.
-async fn browser_login(client: &reqwest::Client, base: &str) -> Result<NewSession, String> {
+async fn browser_login(
+    client: &reqwest::Client,
+    base: &ServerUrl,
+) -> Result<(NewSession, IdentifiedUser), String> {
     // 256 random bits in base64url, which is what a PKCE verifier has to be.
     let (verifier, _) = mast_crypto::generate_session_token();
-    let mut request = json!({ "code_challenge": code_challenge(verifier.expose_secret()) });
-    if let Some(label) = machine_label() {
-        request["label"] = json!(label);
-    }
-    let response = post_anonymous(client, base, "/auth/cli/start", &request).await?;
-    let status = response.status().as_u16();
-    let started: Value = response.json().await.unwrap_or(Value::Null);
-    match status {
+    let request = StartRequest {
+        code_challenge: code_challenge(verifier.expose_secret()),
+        label: machine_label(),
+    };
+    let response = post_anonymous(client, base, "/auth/cli/start", &request, START_TIMEOUT).await?;
+    match response.status().as_u16() {
         200 => {}
         404 => return Err("this server does not support `mast login --browser`".into()),
         429 => return Err("too many CLI logins; wait a minute and try again".into()),
-        _ => return Err(format!("could not start the login: HTTP {status}")),
+        status => return Err(format!("could not start the login: HTTP {status}")),
     }
-    let malformed = || "the server sent an invalid login response".to_owned();
-    let login_id = started["login_id"].as_str().ok_or_else(malformed)?;
-    let user_code = started["user_code"]
-        .as_str()
-        .filter(|code| code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        .ok_or_else(malformed)?;
-    // Printed and handed to the desktop, so accept nothing but a web address.
-    let authorize_url = started["authorize_url"]
-        .as_str()
-        .and_then(|raw| url::Url::parse(raw).ok())
-        .filter(|url| matches!(url.scheme(), "http" | "https"))
-        .ok_or_else(malformed)?;
-    let lifetime = Duration::from_secs(started["expires_in"].as_u64().unwrap_or(300).min(900));
-    let interval = Duration::from_secs(started["poll_interval"].as_u64().unwrap_or(2).max(1));
+    let started: Started = response
+        .json()
+        .await
+        .map_err(|_| "the server sent an invalid login response")?;
+    let page = ApprovalPage::check(&started, base)?;
 
-    eprintln!("Open this page in a browser to approve the login:\n\n  {authorize_url}\n");
-    eprintln!("Check that it shows this code:\n\n  {user_code}\n");
-    if can_open_browser() {
-        open_browser(authorize_url.as_str());
+    eprintln!(
+        "Open this page in a browser to approve the login:\n\n  {}\n",
+        page.url
+    );
+    eprintln!(
+        "Check that it shows this code:\n\n  {}\n",
+        started.user_code
+    );
+    if !page.trusted {
+        eprintln!("The page is not at {base}. Only open it if you know that address.\n");
+    } else if can_open_browser() {
+        open_browser(page.url.as_str());
     }
     eprintln!("Waiting for approval...");
-    let poll = json!({ "login_id": login_id, "code_verifier": verifier.expose_secret() });
+    let poll = PollRequest {
+        login_id: &started.login_id,
+        code_verifier: verifier.expose_secret(),
+    };
+    let lifetime = Duration::from_secs(started.expires_in.min(900));
+    let interval = Duration::from_secs(started.poll_interval.max(1));
     wait_for_approval(client, base, &poll, lifetime, interval).await
+}
+
+/// The address a server wants opened to approve one particular login.
+#[derive(Debug)]
+struct ApprovalPage {
+    url: Url,
+    /// It is on the server the User named, so it may be opened for them.
+    trusted: bool,
+}
+
+impl ApprovalPage {
+    /// Refuses addresses that are not the approval page of this login. A page on another host
+    /// is possible, if the server is reached through an internal address, but not trusted.
+    fn check(started: &Started, base: &ServerUrl) -> Result<Self, String> {
+        let invalid = || "the server sent an invalid address for approving the login".to_owned();
+        let code_ok = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        if !started.user_code.bytes().all(code_ok) {
+            return Err(invalid());
+        }
+        let url = Url::parse(&started.authorize_url).map_err(|_| invalid())?;
+        let server = base.url();
+        match (base.is_https(), url.scheme()) {
+            (true, "https") | (false, "http") => {}
+            // Its session cookie would be refused after the approval.
+            (false, "https") => {
+                return Err(
+                    "this server only allows its sessions over https://; use its https:// address"
+                        .into(),
+                );
+            }
+            _ => return Err(invalid()),
+        }
+        let mut query: Vec<_> = url.query_pairs().collect();
+        query.sort();
+        let expected = [("code", &started.user_code), ("id", &started.login_id)];
+        let query_ok = query.len() == expected.len()
+            && query
+                .iter()
+                .zip(expected)
+                .all(|(found, (name, value))| found.0 == name && found.1 == value.as_str());
+        let clean =
+            url.username().is_empty() && url.password().is_none() && url.fragment().is_none();
+        if !(query_ok && clean && url.path().ends_with("/cli-login")) {
+            return Err(invalid());
+        }
+        let same_host = url.host() == server.host() || (is_loopback(&url) && is_loopback(server));
+        let same_path = url.path() == format!("{}/cli-login", server.path().trim_end_matches('/'));
+        let trusted =
+            same_host && url.port_or_known_default() == server.port_or_known_default() && same_path;
+        Ok(Self { url, trusted })
+    }
 }
 
 async fn wait_for_approval(
     client: &reqwest::Client,
-    base: &str,
-    poll: &Value,
+    base: &ServerUrl,
+    poll: &PollRequest<'_>,
     lifetime: Duration,
     interval: Duration,
-) -> Result<NewSession, String> {
+) -> Result<(NewSession, IdentifiedUser), String> {
     const EXPIRED: &str = "the login expired before it was approved; run `mast login` again";
     let deadline = Instant::now() + lifetime;
     let mut interval = interval.min(MAX_POLL_INTERVAL);
-    while Instant::now() < deadline {
+    loop {
         tokio::time::sleep(interval).await;
-        // A dropped connection must not end a login that is being approved.
-        let Ok(response) = post_anonymous(client, base, "/auth/cli/poll", poll).await else {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(EXPIRED.into());
+        }
+        // A dropped or stalled connection must not end a login that is being approved.
+        let timeout = left.min(MAX_POLL_INTERVAL);
+        let Ok(response) = post_anonymous(client, base, "/auth/cli/poll", poll, timeout).await
+        else {
             continue;
         };
         match response.status().as_u16() {
             200 => {
-                if let Some(session) = new_session(&response) {
-                    return Ok(session);
+                let session = new_session(&response, base);
+                let Ok(body) = response.bytes().await else {
+                    continue;
+                };
+                let reply = serde_json::from_slice(&body)
+                    .map_err(|_| "the server sent an invalid login response")?;
+                // Only an approval counts, whatever cookies come with other replies.
+                let PollReply::Approved { user, expires_at } = reply else {
+                    continue;
+                };
+                let session =
+                    session?.ok_or("the server approved the login but sent no session")?;
+                if !user.is_valid() || expires_at <= now_ms() {
+                    return Err("the server sent an invalid login response".into());
                 }
-                let body: Value = response.json().await.unwrap_or(Value::Null);
-                if body["status"] != "pending" {
-                    return Err("the server approved the login but sent no session".into());
-                }
+                let session = NewSession {
+                    token: session.token,
+                    expires_at,
+                };
+                return Ok((session, user));
             }
             403 => return Err("the login was denied in the browser".into()),
             404 | 410 => return Err(EXPIRED.into()),
@@ -244,7 +375,6 @@ async fn wait_for_approval(
             status => return Err(format!("the login failed: HTTP {status}")),
         }
     }
-    Err(EXPIRED.into())
 }
 
 /// This machine's name, which the approval page shows.
@@ -306,5 +436,93 @@ fn remaining(at: i64) -> String {
         (0, 0, _) => format!("{minutes}m {}s", seconds % 60),
         (0, _, _) => format!("{hours}h {minutes}m"),
         _ => format!("{days}d {hours}h"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "login-id";
+    const CODE: &str = "ABCD-2345";
+
+    fn check(base: &str, address: &str) -> Result<ApprovalPage, String> {
+        let started = Started {
+            login_id: ID.into(),
+            user_code: CODE.into(),
+            authorize_url: address.replace("QUERY", &format!("id={ID}&code={CODE}")),
+            expires_in: 300,
+            poll_interval: 2,
+        };
+        ApprovalPage::check(&started, &ServerUrl::parse(base).unwrap())
+    }
+
+    #[test]
+    fn only_the_servers_own_approval_page_is_opened() {
+        for (base, address) in [
+            (
+                "https://a.example.test",
+                "https://a.example.test/cli-login?QUERY",
+            ),
+            (
+                "https://a.example.test/m",
+                "https://a.example.test/m/cli-login?QUERY",
+            ),
+            (
+                "http://127.0.0.1:8443",
+                "http://localhost:8443/cli-login?QUERY",
+            ),
+            (
+                "http://localhost:8443",
+                "http://localhost:8443/cli-login?QUERY",
+            ),
+        ] {
+            assert!(check(base, address).unwrap().trusted, "{address}");
+        }
+        for (base, address) in [
+            (
+                "https://a.example.test",
+                "https://b.example.test/cli-login?QUERY",
+            ),
+            (
+                "https://a.example.test",
+                "https://a.example.test:444/cli-login?QUERY",
+            ),
+            (
+                "https://a.example.test",
+                "https://a.example.test/x/cli-login?QUERY",
+            ),
+            (
+                "http://localhost:9000",
+                "http://localhost:8443/cli-login?QUERY",
+            ),
+        ] {
+            assert!(!check(base, address).unwrap().trusted, "{address}");
+        }
+    }
+
+    #[test]
+    fn addresses_for_anything_but_this_login_are_refused() {
+        for address in [
+            "http://a.example.test/cli-login?QUERY",
+            "https://user:pw@a.example.test/cli-login?QUERY",
+            "https://a.example.test/cli-login?QUERY#x",
+            "https://a.example.test/vaults?QUERY",
+            "https://a.example.test/cli-login",
+            "https://a.example.test/cli-login?id=login-id",
+            "https://a.example.test/cli-login?id=other&code=ABCD-2345",
+            "https://a.example.test/cli-login?id=login-id&code=XXXX-2345",
+            "https://a.example.test/cli-login?QUERY&id=other",
+            "https://a.example.test/cli-login?QUERY&next=x",
+            "file:///cli-login?QUERY",
+            "-flag",
+        ] {
+            assert!(
+                check("https://a.example.test", address).is_err(),
+                "{address}"
+            );
+        }
+        let error = check("http://127.0.0.1", "https://a.example.test/cli-login?QUERY");
+        assert!(error.unwrap_err().contains("https://"));
     }
 }

@@ -4,22 +4,26 @@
 //! secret values strictly in environment variables (never CLI arguments or stdout logs).
 
 use std::path::Path;
+use std::time::Duration;
 
 use mast_core::{SecretString, now_ms};
 use mast_policy::GrantPreset;
 use reqwest::Method;
 use reqwest::header::{COOKIE, HeaderValue, SET_COOKIE};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::grant_plan::{self, PlanInput};
 use crate::read_secret_env;
-use crate::session_store::{LoginMethod, SessionStore, normalize_url};
+use crate::server_url::ServerUrl;
+use crate::session_store::{LoginMethod, SessionStore};
+use crate::terminal::{printable, prompt_mfa_code, read_mfa_code, read_password};
 
 #[derive(Clone, Debug)]
 pub struct RemoteConfig {
-    pub url: String,
+    pub url: ServerUrl,
+    /// The User to act as. A session of another User is never used.
     pub username: Option<String>,
     pub password_env: String,
     pub totp_code_env: String,
@@ -30,9 +34,18 @@ pub struct RemoteConfig {
 
 /// Overrides the session cache: a session token, or a `mast_session=<token>` cookie.
 pub(crate) const SESSION_ENV: &str = "MAST_SESSION_COOKIE";
+/// The server `MAST_SESSION_COOKIE` belongs to. It is never sent anywhere else.
+pub(crate) const SESSION_URL_ENV: &str = "MAST_SESSION_URL";
 const COOKIE_PREFIX: &str = "mast_session=";
 /// A step-up this close to its end may not survive the next request.
 const STEP_UP_MARGIN_MS: i64 = 5_000;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// For requests that only check credentials.
+pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ending a session is best effort and must not hold up the command.
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SERVER_TEXT: usize = 500;
 
 /// A session the server just created.
 pub(crate) struct NewSession {
@@ -54,20 +67,60 @@ pub(crate) enum Origin {
     Environment,
 }
 
-/// The User behind a session, as `GET /auth/me` describes them.
+/// The User behind a session, as `GET /auth/me` describes them. A response without all of this
+/// does not identify anyone.
+#[derive(Deserialize)]
 pub(crate) struct Identity {
+    pub user: IdentifiedUser,
+    mfa: MfaState,
+    pub step_up_valid_until: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct IdentifiedUser {
     pub id: String,
     pub username: String,
-    pub role: String,
-    pub step_up_valid_until: Option<i64>,
+    pub role: Role,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Role {
+    Admin,
+    Member,
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Admin => "admin",
+            Self::Member => "member",
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct MfaState {
     totp_enabled: bool,
     require_strong_auth: bool,
 }
 
+impl IdentifiedUser {
+    pub fn is_valid(&self) -> bool {
+        [&self.id, &self.username]
+            .iter()
+            .all(|text| !text.trim().is_empty() && !text.chars().any(mast_policy::is_unprintable))
+    }
+
+    pub fn is_named(&self, username: &str) -> bool {
+        self.username.eq_ignore_ascii_case(username)
+    }
+}
+
 pub(crate) struct Session {
     client: reqwest::Client,
-    base: String,
-    cookie: HeaderValue,
+    base: ServerUrl,
+    token: SecretString,
     origin: Origin,
     /// `None` for an ephemeral session, which is freshly stepped up.
     identity: Option<Identity>,
@@ -80,6 +133,7 @@ pub(crate) struct CallError {
     /// `None` if the server did not answer.
     pub status: Option<u16>,
     code: String,
+    /// Safe to print.
     message: String,
 }
 
@@ -90,48 +144,77 @@ pub(crate) enum Resumed {
     Missing(Option<String>),
 }
 
-pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+pub(crate) fn http_client(base: &ServerUrl) -> Result<reqwest::Client, String> {
     mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())
+        .connect_timeout(CONNECT_TIMEOUT);
+    if !base.is_https() {
+        // Plain HTTP is only for this machine, so a proxy must not see it.
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
 }
 
-pub(crate) async fn post_anonymous(
+/// `timeout` covers the whole exchange, including reading the response body.
+pub(crate) async fn post_anonymous<B: Serialize>(
     client: &reqwest::Client,
-    base: &str,
+    base: &ServerUrl,
     path: &str,
-    body: &Value,
+    body: &B,
+    timeout: Duration,
 ) -> Result<reqwest::Response, String> {
     client
         .post(format!("{base}/api/v1{path}"))
         .header("X-MAST-CSRF", "1")
+        .timeout(timeout)
         .json(body)
         .send()
         .await
         .map_err(|e| format!("could not reach {base}: {}", e.without_url()))
 }
 
-/// The session a response's `Set-Cookie` header signs the client in with.
-pub(crate) fn new_session(response: &reqwest::Response) -> Option<NewSession> {
-    let header = response
+/// The session a response's `Set-Cookie` header signs the client in with, if any.
+pub(crate) fn new_session(
+    response: &reqwest::Response,
+    base: &ServerUrl,
+) -> Result<Option<NewSession>, String> {
+    let Some(header) = response
         .headers()
         .get_all(SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with(COOKIE_PREFIX))?;
+        .find(|v| v.starts_with(COOKIE_PREFIX))
+    else {
+        return Ok(None);
+    };
     let mut parts = header.split(';').map(str::trim);
-    let token = parts.next()?.strip_prefix(COOKIE_PREFIX)?;
-    let max_age: i64 = parts
-        .find_map(|part| part.strip_prefix("Max-Age="))?
-        .parse()
-        .ok()?;
-    is_session_token(token).then(|| NewSession {
-        token: SecretString::new(token),
-        expires_at: now_ms().saturating_add(max_age.saturating_mul(1000)),
-    })
+    let token = parts
+        .next()
+        .and_then(|cookie| cookie.strip_prefix(COOKIE_PREFIX))
+        .unwrap_or_default();
+    let (mut secure, mut max_age) = (false, None);
+    for attribute in parts {
+        let (name, value) = attribute.split_once('=').unwrap_or((attribute, ""));
+        if name.eq_ignore_ascii_case("Secure") {
+            secure = true;
+        } else if name.eq_ignore_ascii_case("Max-Age") {
+            max_age = value.trim().parse::<i64>().ok();
+        }
+    }
+    if secure && !base.is_https() {
+        return Err(
+            "this server only allows its sessions over https://; use its https:// address".into(),
+        );
+    }
+    match max_age {
+        Some(seconds) if is_session_token(token) => Ok(Some(NewSession {
+            token: SecretString::new(token),
+            expires_at: now_ms().saturating_add(seconds.saturating_mul(1000)),
+        })),
+        _ => Err("the server sent an invalid session cookie".into()),
+    }
 }
 
 fn is_session_token(token: &str) -> bool {
@@ -141,116 +224,86 @@ fn is_session_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// The session token in `MAST_SESSION_COOKIE`, if it is set.
-fn environment_token() -> Result<Option<SecretString>, String> {
-    let Ok(raw) = std::env::var(SESSION_ENV).map(Zeroizing::new) else {
+/// An environment variable that selects whom to act as. Present but unusable is an error, never
+/// the same as absent.
+fn selecting_env(name: &str) -> Result<Option<Zeroizing<String>>, String> {
+    match std::env::var(name).map(Zeroizing::new) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid text")),
+        Ok(value) if value.trim().is_empty() => Err(format!(
+            "{name} is set but blank; unset it or give it a value"
+        )),
+        Ok(value) => Ok(Some(value)),
+    }
+}
+
+/// The session token in `MAST_SESSION_COOKIE`, if it is set and belongs to `base`.
+fn environment_token(base: &ServerUrl) -> Result<Option<SecretString>, String> {
+    let Some(raw) = selecting_env(SESSION_ENV)? else {
         return Ok(None);
     };
     let raw = raw.trim();
-    if raw.is_empty() {
-        return Ok(None);
-    }
     let token = raw.strip_prefix(COOKIE_PREFIX).unwrap_or(raw);
     if !is_session_token(token) {
         return Err(format!("{SESSION_ENV} does not hold a MAST session token"));
     }
+    let owner = selecting_env(SESSION_URL_ENV)?.ok_or_else(|| {
+        format!("{SESSION_ENV} also needs {SESSION_URL_ENV}, the URL of the server it is for")
+    })?;
+    let owner = ServerUrl::parse(&owner).map_err(|e| format!("{SESSION_URL_ENV}: {e}"))?;
+    if owner != *base {
+        return Err(format!(
+            "{SESSION_ENV} is for {owner} (from {SESSION_URL_ENV}), not for {base}"
+        ));
+    }
     Ok(Some(SecretString::new(token)))
 }
 
-#[cfg(unix)]
-struct EchoGuard {
-    fd: std::os::unix::io::RawFd,
-    orig: libc::termios,
+/// Server text that may be shown: without secrets, control characters or excessive length.
+fn server_text(raw: &str, secrets: &[&str]) -> String {
+    if secrets.iter().any(|s| !s.is_empty() && raw.contains(s)) {
+        return "(the server's message repeated a secret and is not shown)".into();
+    }
+    let short: String = raw.chars().take(MAX_SERVER_TEXT).collect();
+    mast_policy::printable_name(&short)
 }
 
-#[cfg(unix)]
-impl EchoGuard {
-    fn disable(fd: std::os::unix::io::RawFd) -> Option<Self> {
-        // SAFETY: `tcgetattr`/`tcsetattr` operate on a valid open tty file descriptor.
-        unsafe {
-            let mut orig: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(fd, &mut orig) != 0 {
-                return None;
+/// The secret values in a request body, which an error response might repeat.
+fn secret_fields<'a>(body: &'a Value, found: &mut Vec<&'a str>) {
+    const NAMES: [&str; 8] = [
+        "password",
+        "master_password",
+        "code",
+        "value",
+        "cookie_value",
+        "client_id",
+        "client_secret",
+        "pasted_redirect_url",
+    ];
+    match body {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                match value {
+                    Value::String(text) if NAMES.contains(&name.as_str()) => found.push(text),
+                    nested => secret_fields(nested, found),
+                }
             }
-            let mut noecho = orig;
-            noecho.c_lflag &= !libc::ECHO;
-            if libc::tcsetattr(fd, libc::TCSANOW, &noecho) != 0 {
-                return None;
-            }
-            Some(Self { fd, orig })
         }
+        Value::Array(items) => items.iter().for_each(|item| secret_fields(item, found)),
+        _ => {}
     }
 }
 
-#[cfg(unix)]
-impl Drop for EchoGuard {
-    fn drop(&mut self) {
-        // SAFETY: Restores the saved termios attributes on the open tty fd.
-        unsafe {
-            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
-        }
-    }
-}
-
-/// Asks on the terminal without echo. `None` if there is no terminal.
-fn prompt_secret(prompt: &str) -> Result<Option<Zeroizing<String>>, String> {
-    use std::io::{BufRead, Write};
-    let Ok(mut tty) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-    else {
-        return Ok(None);
-    };
-    write!(tty, "{prompt}")
-        .and_then(|_| tty.flush())
-        .map_err(|e| format!("failed to prompt on the terminal: {e}"))?;
-    #[cfg(unix)]
-    let _echo_guard = {
-        use std::os::unix::io::AsRawFd;
-        EchoGuard::disable(tty.as_raw_fd())
-    };
-    let mut line = Zeroizing::new(String::new());
-    let read_res = std::io::BufReader::new(&tty).read_line(&mut line);
-    #[cfg(unix)]
-    drop(_echo_guard);
-    let _ = writeln!(tty);
-    read_res.map_err(|e| format!("failed to read from the terminal: {e}"))?;
-    Ok(Some(line))
-}
-
-fn read_mfa_code_tty(prompt: &str) -> Result<SecretString, String> {
-    let line = prompt_secret(prompt)?
-        .ok_or("2FA is required; set MAST_TOTP_CODE or run interactively on a terminal")?;
-    match line.trim() {
-        "" => Err("2FA code cannot be empty".into()),
-        code => Ok(SecretString::new(code)),
-    }
-}
-
-/// The account password from `env_name`, or else from the terminal.
-pub(crate) fn read_password(env_name: &str) -> Result<SecretString, String> {
-    let not_set = match read_secret_env(env_name) {
-        Ok(password) => return Ok(password),
-        Err(error) => error,
-    };
-    let line = prompt_secret("MAST account password: ")?
-        .ok_or_else(|| format!("{not_set}, and there is no terminal to ask on"))?;
-    match line.trim_end_matches(['\r', '\n']) {
-        "" => Err("the password cannot be empty".into()),
-        password => Ok(SecretString::new(password)),
-    }
-}
-
-fn read_mfa_code(env_name: &str, prompt: &str) -> Result<(SecretString, bool), String> {
-    if let Ok(raw) = std::env::var(env_name) {
-        let value = Zeroizing::new(raw);
-        let trimmed = value.trim().to_owned();
-        if !trimmed.is_empty() {
-            return Ok((SecretString::new(trimmed), true));
-        }
-    }
-    Ok((read_mfa_code_tty(prompt)?, false))
+/// What to say about failures whose cause is known, instead of trusting the server's words.
+fn local_message(path: &str, status: u16, code: &str) -> Option<&'static str> {
+    Some(match (status, code) {
+        (_, "step_up_required") => "a recent step-up is required",
+        (401, _) => "not signed in",
+        _ if !path.starts_with("/auth/") => return None,
+        (403, _) => "not accepted",
+        (429, _) => "too many attempts; wait a minute and try again",
+        _ => "the request failed",
+    })
 }
 
 fn mfa_verify_error(status: u16, code: Option<&str>) -> String {
@@ -271,17 +324,31 @@ fn mfa_verify_error(status: u16, code: Option<&str>) -> String {
 /// Signs in with a password and, if the account has one, a TOTP or recovery code.
 pub(crate) async fn password_login(
     client: &reqwest::Client,
-    base: &str,
+    base: &ServerUrl,
     username: &str,
     password: &SecretString,
     totp_code_env: &str,
 ) -> Result<NewSession, String> {
-    let credentials = json!({ "username": username, "password": password.expose_secret() });
-    let response = post_anonymous(client, base, "/auth/login", &credentials).await?;
+    #[derive(Serialize)]
+    struct Credentials<'a> {
+        username: &'a str,
+        password: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Answer<'a> {
+        challenge_id: &'a str,
+        code: &'a str,
+    }
+
+    let credentials = Credentials {
+        username,
+        password: password.expose_secret(),
+    };
+    let response = post_anonymous(client, base, "/auth/login", &credentials, AUTH_TIMEOUT).await?;
     if !response.status().is_success() {
         return Err(format!("login failed: HTTP {}", response.status().as_u16()));
     }
-    if let Some(session) = new_session(&response) {
+    if let Some(session) = new_session(&response, base)? {
         return Ok(session);
     }
     let body: Value = response.json().await.unwrap_or(Value::Null);
@@ -312,17 +379,21 @@ pub(crate) async fn password_login(
         "MAST 2FA code (6-digit TOTP or recovery code): ",
     )?;
     loop {
-        let answer = json!({ "challenge_id": challenge_id, "code": code.expose_secret() });
-        let response = post_anonymous(client, base, "/auth/mfa/verify", &answer).await?;
+        let answer = Answer {
+            challenge_id,
+            code: code.expose_secret(),
+        };
+        let response =
+            post_anonymous(client, base, "/auth/mfa/verify", &answer, AUTH_TIMEOUT).await?;
         if response.status().is_success() {
-            return new_session(&response)
+            return new_session(&response, base)?
                 .ok_or_else(|| "2FA verify response did not set a session cookie".into());
         }
         let status = response.status().as_u16();
         let parsed: Value = response.json().await.unwrap_or(Value::Null);
         if from_env
             && status == 401
-            && let Ok(fresh) = read_mfa_code_tty(
+            && let Ok(fresh) = prompt_mfa_code(
                 "2FA code from env was rejected; enter a fresh 6-digit TOTP or recovery code: ",
             )
         {
@@ -335,6 +406,14 @@ pub(crate) async fn password_login(
 }
 
 impl CallError {
+    fn local(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            code: String::new(),
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn message(&self) -> &str {
         &self.message
     }
@@ -352,29 +431,25 @@ impl CallError {
 impl Session {
     pub(crate) fn new(
         client: reqwest::Client,
-        base: String,
-        token: &SecretString,
+        token: SecretString,
         origin: Origin,
         cfg: &RemoteConfig,
-    ) -> Result<Self, String> {
-        let cookie = Zeroizing::new(format!("{COOKIE_PREFIX}{}", token.expose_secret()));
-        let mut cookie = HeaderValue::from_str(&cookie).map_err(|_| "invalid session token")?;
-        cookie.set_sensitive(true);
-        Ok(Self {
+    ) -> Self {
+        Self {
             client,
-            base,
-            cookie,
+            base: cfg.url.clone(),
+            token,
             origin,
             identity: None,
             password: None,
             password_env: cfg.password_env.clone(),
             totp_code_env: cfg.totp_code_env.clone(),
-        })
+        }
     }
 
     /// Reuses the cached session if there is one, and otherwise signs in for this command only.
     async fn open(cfg: &RemoteConfig) -> Result<Self, String> {
-        let client = http_client()?;
+        let client = http_client(&cfg.url)?;
         let missing = if cfg.fresh_login {
             None
         } else {
@@ -384,18 +459,17 @@ impl Session {
             }
         };
         let password = read_secret_env(&cfg.password_env);
-        let (Some(username), Ok(password)) = (&cfg.username, &password) else {
+        let (Some(username), Ok(password)) = (&cfg.username, password) else {
             let reason = missing.unwrap_or_else(|| format!("not logged in to {}", cfg.url));
             return Err(format!(
                 "{reason}; run `mast login`, or set MAST_USERNAME and {}",
                 cfg.password_env
             ));
         };
-        let base = cfg.url.trim_end_matches('/').to_owned();
-        let session =
-            password_login(&client, &base, username, password, &cfg.totp_code_env).await?;
-        let mut session = Self::new(client, base, &session.token, Origin::Ephemeral, cfg)?;
-        session.password = Some(password.clone());
+        let created =
+            password_login(&client, &cfg.url, username, &password, &cfg.totp_code_env).await?;
+        let mut session = Self::new(client, created.token, Origin::Ephemeral, cfg);
+        session.password = Some(password);
         Ok(session)
     }
 
@@ -405,39 +479,40 @@ impl Session {
         client: &reqwest::Client,
         cfg: &RemoteConfig,
     ) -> Result<Resumed, String> {
-        if let Some(token) = environment_token()? {
-            let base = normalize_url(&cfg.url)?;
-            let mut session = Self::new(client.clone(), base, &token, Origin::Environment, cfg)?;
+        let base = &cfg.url;
+        if let Some(token) = environment_token(base)? {
+            let mut session = Self::new(client.clone(), token, Origin::Environment, cfg);
             return match session.identify().await {
-                Ok(()) if session.belongs_to(cfg) => Ok(Resumed::Active(Box::new(session))),
-                Ok(()) => Err(format!(
-                    "{SESSION_ENV} is a session of another User than the requested one"
-                )),
+                Ok(()) => match session.other_user(cfg) {
+                    None => Ok(Resumed::Active(Box::new(session))),
+                    Some(other) => Err(format!("the session in {SESSION_ENV} {other}")),
+                },
                 Err(e) if e.status == Some(401) => Err(format!(
                     "the session in {SESSION_ENV} expired or was revoked"
                 )),
                 Err(e) => Err(e.describe("/auth/me")),
             };
         }
-        let Some(store) = SessionStore::locate() else {
+        let Some(store) = SessionStore::locate()? else {
             return Ok(Resumed::Missing(None));
         };
-        let base = normalize_url(&cfg.url)?;
-        let Some(cached) = store.get(&base)? else {
+        let Some(cached) = store.get(base)? else {
             return Ok(Resumed::Missing(None));
         };
         let origin = Origin::Cached {
             method: cached.login_method,
             expires_at: cached.expires_at,
         };
-        let mut session = Self::new(client.clone(), base.clone(), &cached.token, origin, cfg)?;
+        let mut session = Self::new(client.clone(), cached.token.clone(), origin, cfg);
         match session.identify().await {
-            Ok(()) if session.belongs_to(cfg) => Ok(Resumed::Active(Box::new(session))),
-            Ok(()) => Ok(Resumed::Missing(Some(format!(
-                "the cached session for {base} belongs to another User"
-            )))),
+            Ok(()) => Ok(match session.other_user(cfg) {
+                None => Resumed::Active(Box::new(session)),
+                Some(other) => {
+                    Resumed::Missing(Some(format!("the cached session for {base} {other}")))
+                }
+            }),
             Err(e) if e.status == Some(401) => {
-                store.remove(&base, &cached.token)?;
+                store.remove(base, &cached.token)?;
                 Ok(Resumed::Missing(Some(format!(
                     "your session for {base} expired or was revoked"
                 ))))
@@ -448,26 +523,29 @@ impl Session {
 
     /// Asks the server whose session this is.
     pub(crate) async fn identify(&mut self) -> Result<(), CallError> {
-        let me = self.send(Method::GET, "/auth/me", None).await?;
-        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        self.identity = Some(Identity {
-            id: text(&me["user"]["id"]),
-            username: text(&me["user"]["username"]),
-            role: text(&me["user"]["role"]),
-            step_up_valid_until: me["step_up_valid_until"].as_i64(),
-            totp_enabled: me["mfa"]["totp_enabled"] == true,
-            require_strong_auth: me["mfa"]["require_strong_auth"] == true,
-        });
+        let me = self
+            .request::<()>(Method::GET, "/auth/me", None, Some(AUTH_TIMEOUT), &[])
+            .await?;
+        let identity = serde_json::from_value::<Identity>(me)
+            .ok()
+            .filter(|me| me.user.is_valid())
+            .ok_or_else(|| CallError::local("the server did not say whose session this is"))?;
+        self.identity = Some(identity);
         Ok(())
     }
 
-    fn belongs_to(&self, cfg: &RemoteConfig) -> bool {
-        let Some(wanted) = &cfg.username else {
-            return true;
-        };
-        self.identity
-            .as_ref()
-            .is_some_and(|me| me.username.eq_ignore_ascii_case(wanted.trim()))
+    /// If `cfg` asks for a User and this session is another's, how to say so.
+    pub(crate) fn other_user(&self, cfg: &RemoteConfig) -> Option<String> {
+        let wanted = cfg.username.as_deref()?;
+        match &self.identity {
+            Some(me) if me.user.is_named(wanted) => None,
+            Some(me) => Some(format!(
+                "belongs to another User ({}), not to {}",
+                me.user.username,
+                printable(wanted)
+            )),
+            None => Some("belongs to an unknown User".into()),
+        }
     }
 
     pub(crate) fn identity(&self) -> Option<&Identity> {
@@ -476,10 +554,6 @@ impl Session {
 
     pub(crate) fn origin(&self) -> Origin {
         self.origin
-    }
-
-    pub(crate) fn base(&self) -> &str {
-        &self.base
     }
 
     /// How the User can renew this session, or its step-up.
@@ -515,6 +589,8 @@ impl Session {
         {
             return Ok(());
         }
+        let (totp_enabled, strong_auth) =
+            (identity.mfa.totp_enabled, identity.mfa.require_strong_auth);
         let expired = |why: &str| {
             format!(
                 "this command needs a recent step-up{why}; {}",
@@ -529,69 +605,146 @@ impl Session {
                 ..
             }
         );
-        let (path, body) = if identity.totp_enabled {
-            let (code, _) = read_mfa_code(
-                &self.totp_code_env,
-                "This command needs a step-up. MAST 2FA code (6 digits): ",
-            )
-            .map_err(|_| expired(""))?;
-            (
-                "/auth/step-up/totp",
-                json!({ "code": code.expose_secret() }),
-            )
-        } else if identity.require_strong_auth || !(has_password || by_password) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Proof<'a> {
+            Code(&'a str),
+            Password(&'a str),
+        }
+        let (path, secret) = if totp_enabled {
+            let prompt = "This command needs a step-up. MAST 2FA code (6 digits): ";
+            let (code, _) = read_mfa_code(&self.totp_code_env, prompt).map_err(|_| expired(""))?;
+            ("/auth/step-up/totp", code)
+        } else if strong_auth || !(has_password || by_password) {
             return Err(expired(""));
         } else {
             let password = self.account_password().map_err(|_| expired(""))?;
-            let body = json!({ "password": password.expose_secret() });
-            ("/auth/step-up/password", body)
+            ("/auth/step-up/password", password)
+        };
+        let proof = match totp_enabled {
+            true => Proof::Code(secret.expose_secret()),
+            false => Proof::Password(secret.expose_secret()),
         };
         let renewed = self
-            .send(Method::POST, path, Some(&body))
-            .await
-            .map_err(|e| expired(&format!(" and it failed ({})", e.message)))?;
+            .request(Method::POST, path, Some(&proof), Some(AUTH_TIMEOUT), &[])
+            .await;
+        let renewed = match renewed {
+            Ok(renewed) => renewed,
+            Err(e) if e.status == Some(401) && self.forget_if_ended().await => {
+                return Err(self.ended());
+            }
+            Err(e) => return Err(expired(&format!(" and it failed ({})", e.message))),
+        };
         if let Some(identity) = &mut self.identity {
             identity.step_up_valid_until = renewed["step_up_valid_until"].as_i64();
         }
         Ok(())
     }
 
-    pub(crate) async fn send(
+    async fn send(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, CallError> {
+        let mut secrets = Vec::new();
+        if let Some(body) = body {
+            secret_fields(body, &mut secrets);
+        }
+        let empty = json!({});
+        let body =
+            body.or_else(|| (method != Method::GET && method != Method::DELETE).then_some(&empty));
+        self.request(method, path, body, None, &secrets).await
+    }
+
+    /// `secrets` are values in `body` that must not come back in an error message.
+    async fn request<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        timeout: Option<Duration>,
+        secrets: &[&str],
+    ) -> Result<Value, CallError> {
+        let token = self.token.expose_secret();
+        let cookie = Zeroizing::new(format!("{COOKIE_PREFIX}{token}"));
+        let mut cookie = HeaderValue::from_str(&cookie)
+            .map_err(|_| CallError::local("the session token is invalid"))?;
+        cookie.set_sensitive(true);
         let mut request = self
             .client
             .request(method.clone(), format!("{}/api/v1{path}", self.base))
-            .header(COOKIE, self.cookie.clone());
+            .header(COOKIE, cookie);
         if method != Method::GET {
             request = request.header("X-MAST-CSRF", "1");
-            if let Some(payload) = body {
-                request = request.json(payload);
-            } else if method != Method::DELETE {
-                request = request.json(&json!({}));
-            }
         }
-        let response = request.send().await.map_err(|e| CallError {
-            status: None,
-            code: String::new(),
-            message: format!("could not reach {}: {}", self.base, e.without_url()),
-        })?;
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let unreachable = |e: reqwest::Error| {
+            CallError::local(format!(
+                "could not reach {}: {}",
+                self.base,
+                e.without_url()
+            ))
+        };
+        let response = request.send().await.map_err(unreachable)?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if !status.is_success() {
-            let error = &parsed["error"];
-            let code = error["code"].as_str().unwrap_or_default();
-            return Err(CallError {
-                status: Some(status.as_u16()),
-                code: code.to_owned(),
-                message: error["message"].as_str().unwrap_or(code).to_owned(),
-            });
+        let text = response.text().await;
+        if status.is_success() {
+            let text = text.map_err(unreachable)?;
+            if status.as_u16() == 204 {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_str(&text)
+                .map_err(|_| CallError::local(format!("{} sent an invalid response", self.base)));
         }
-        Ok(parsed)
+        let parsed: Value = serde_json::from_str(&text.unwrap_or_default()).unwrap_or(Value::Null);
+        let error = &parsed["error"];
+        let code = error["code"].as_str().unwrap_or_default();
+        let message = match local_message(path, status.as_u16(), code) {
+            Some(message) => message.to_owned(),
+            None => {
+                let mut secrets = secrets.to_vec();
+                secrets.push(token);
+                secrets.extend(self.password.as_ref().map(SecretString::expose_secret));
+                server_text(error["message"].as_str().unwrap_or(code), &secrets)
+            }
+        };
+        Err(CallError {
+            status: Some(status.as_u16()),
+            code: code.to_owned(),
+            message,
+        })
+    }
+
+    /// After a `401`: whether the session itself has ended, rather than one request failing. If
+    /// so, it is also dropped from the cache, unless a newer one replaced it there.
+    async fn forget_if_ended(&self) -> bool {
+        let checked = self
+            .request::<()>(Method::GET, "/auth/me", None, Some(AUTH_TIMEOUT), &[])
+            .await;
+        if !matches!(checked, Err(e) if e.status == Some(401)) {
+            return false;
+        }
+        if matches!(self.origin, Origin::Cached { .. })
+            && let Ok(Some(store)) = SessionStore::locate()
+            && let Err(error) = store.remove(&self.base, &self.token)
+        {
+            eprintln!("warning: {}", printable(&error));
+        }
+        true
+    }
+
+    fn ended(&self) -> String {
+        format!(
+            "your session ended before the command was done; {}, then check what was changed \
+             before you repeat it",
+            self.login_hint()
+        )
     }
 
     async fn call_json(
@@ -600,20 +753,27 @@ impl Session {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, String> {
-        self.send(method, path, body).await.map_err(|e| {
-            let message = e.describe(path);
-            let renewable = e.status == Some(401) || e.code == "step_up_required";
-            if renewable && self.origin != Origin::Ephemeral {
-                format!("{message}; {}", self.login_hint())
-            } else {
-                message
-            }
-        })
+        let error = match self.send(method, path, body).await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let reused = self.origin != Origin::Ephemeral;
+        if error.status == Some(401) && reused && self.forget_if_ended().await {
+            return Err(self.ended());
+        }
+        let message = error.describe(path);
+        if error.code == "step_up_required" && reused {
+            return Err(format!("{message}; {}", self.login_hint()));
+        }
+        Err(message)
     }
 
     /// Ends the session on the server.
     pub(crate) async fn revoke(&self) -> Result<(), CallError> {
-        self.send(Method::POST, "/auth/logout", None).await?;
+        let body = json!({});
+        let timeout = Some(REVOKE_TIMEOUT);
+        self.request(Method::POST, "/auth/logout", Some(&body), timeout, &[])
+            .await?;
         Ok(())
     }
 
@@ -2219,4 +2379,35 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path, restore_revoked: bool) -> Re
     .await;
     session.finish().await;
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_messages_lose_secrets_controls_and_excess() {
+        assert_eq!(server_text("slug taken", &["secret"]), "slug taken");
+        let hidden = server_text("you sent secret, right?", &["", "secret"]);
+        assert!(!hidden.contains("you sent"), "{hidden}");
+        assert_eq!(
+            server_text("a\u{1b}]0;x\u{7}\nb", &[]),
+            "a\\u{1b}]0;x\\u{7}\\u{a}b"
+        );
+        assert_eq!(server_text(&"x".repeat(9_999), &[]).len(), MAX_SERVER_TEXT);
+    }
+
+    #[test]
+    fn secrets_are_found_wherever_a_body_carries_them() {
+        let body = json!({
+            "slug": "visible",
+            "static_secret": { "value": "s1", "header_name": "visible" },
+            "oauth_client": { "client_secret": "s2" },
+            "list": [{ "password": "s3" }],
+        });
+        let mut found = Vec::new();
+        secret_fields(&body, &mut found);
+        found.sort_unstable();
+        assert_eq!(found, ["s1", "s2", "s3"]);
+    }
 }

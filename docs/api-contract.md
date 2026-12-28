@@ -39,7 +39,7 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
 
 - `POST /api/v1/auth/logout` → `204 No Content` (clears session cookie & deletes DB session)
 
-- `POST /api/v1/auth/cli/start` | `/approve` | `/deny` | `/poll` — browser-approved CLI login (see §15)
+- `POST /api/v1/auth/cli/start` | `/inspect` | `/approve` | `/deny` | `/poll` — browser-approved CLI login (see §15)
 
 - `GET /api/v1/auth/me` → `200 OK` `{ "user": UserDto, "passkeys": PasskeyDto[], "mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }, "step_up_valid_until": number | null }`
 
@@ -850,31 +850,40 @@ type VaultMemberDto = {
 
 ## 15. CLI Login (`mast login`, `mast logout`, `mast whoami`)
 
-`mast login --browser` gets a session by having a signed-in User approve it in the Web UI, so it works with Passkeys and OIDC SSO, and from a machine without a browser. The CLI keeps a random 256-bit PKCE `code_verifier` and sends only its SHA-256. Pending logins live in memory (at most 256, for 5 minutes each) and a restart cancels them. All four endpoints need `X-MAST-CSRF: 1`.
+`mast login --browser` gets a session by having a signed-in User approve it in the Web UI, so it works with Passkeys and OIDC SSO, and from a machine without a browser. The CLI keeps a random 256-bit PKCE `code_verifier` and sends only its SHA-256. Pending logins live in memory (at most 256, for 5 minutes each) and a restart cancels them. All five endpoints need `X-MAST-CSRF: 1` and accept bodies of at most 4 KiB (`422` otherwise).
 
 - `POST /api/v1/auth/cli/start` (unauthenticated)
-  Body: `{ "code_challenge": string, "label"?: string }` (base64url SHA-256 of the `code_verifier`; `label` names the computer, at most 64 printable characters)
+  Body: `{ "code_challenge": string, "label"?: string }` (unpadded base64url SHA-256 of the `code_verifier`; `label` names the computer, at most 64 printable characters)
   Response `200 OK` (`Cache-Control: no-store`): `{ "login_id": string, "user_code": "XXXX-XXXX", "authorize_url": string, "expires_in": 300, "poll_interval": 2 }`
-  - `authorize_url` is `<public_base_url>/cli-login?id=<login_id>&code=<user_code>`, plus `&label=<label>` if one was sent. The label is whatever the client claims; the page says so.
+  - `authorize_url` is `<public_base_url>/cli-login?id=<login_id>&code=<user_code>` and nothing more. If the public URL is a loopback address such as `http://127.0.0.1:8443`, the page is on `localhost` instead, because Passkeys do not work on numeric addresses. (With OIDC SSO, set `--public-url` to the `localhost` address too, so that the callback returns to the same origin.)
   - Errors: `422 validation_error` (malformed challenge or label), `429 rate_limited` (20 per minute and client address, or 256 logins pending).
+- `POST /api/v1/auth/cli/inspect` (session required)
+  Body: `{ "login_id": string, "user_code": string }`
+  Response `200 OK` (`Cache-Control: no-store`): `{ "status": "pending", "label": string | null, "expires_in": number, "user": { "id": string, "username": string, "role": "admin" | "member" }, "consent_token": string }`
+  - Everything the approval page shows comes from here, never from its URL. `label` is whatever the CLI claimed; the page says so. `user` is the User who would approve.
+  - `consent_token` ties a decision to this login, this User and this browser session. It survives a step-up, but not signing in again.
+  - Errors: `404 not_found` (unknown or used login, or the code belongs to another one), `409 conflict` (already approved or denied), `410` with code `not_found` (expired), `429 rate_limited` (20 per minute and User).
 - `POST /api/v1/auth/cli/approve` (session + step-up required)
-  Body: `{ "login_id": string, "user_code": string }`
+  Body: `{ "login_id": string, "user_code": string, "consent_token": string }`
   Response `200 OK`: `{ "status": "approved" }`
-  - Creates a new session for the approving User with the normal session lifetime. The CLI session inherits the approving session's step-up time and method: approving neither extends a step-up nor makes it stronger. For the CLI to get a useful one, the step-up must be from the JIT approval window (60 seconds by default); otherwise `403 step_up_required`.
-  - Emits a `cli_login_approved` Audit Event with the label, session ID and step-up method.
-  - Errors: `404 not_found` (unknown or used login, or the code belongs to another one), `409 conflict` (already approved or denied), `410` with code `not_found` (expired), `429 rate_limited`.
+  - If the User or session is not the one `consent_token` was issued to: `409 conflict` with `details.consent_changed: true`, before any step-up is asked for. Clients MUST then inspect again, show the result, and wait for a new confirmation.
+  - Creates a new session for the approving User. It inherits the approving session's step-up time and method: approving neither extends a step-up nor makes it stronger. For the CLI to get a useful one, the step-up must be from the JIT approval window (60 seconds by default); otherwise `403 step_up_required`.
+  - The session and its `cli_login_approved` Audit Event (label, session ID, step-up method) are written in one transaction, which checks again that the User is enabled, the approving session is live, and its step-up is unchanged, fresh and of a kind the account still accepts. Enrolling TOTP meanwhile, for instance, yields `403 step_up_required`.
+  - Other errors as for `inspect`.
 - `POST /api/v1/auth/cli/deny` (session required)
-  Body: `{ "login_id": string, "user_code": string }`
-  Response `200 OK`: `{ "status": "denied" }`. Emits `cli_login_denied`. Errors as for `approve`, but no step-up is needed.
+  Body and errors as for `approve`, but no step-up is needed.
+  Response `200 OK`: `{ "status": "denied" }`. Emits `cli_login_denied`. If that event cannot be written the answer is `500`; the login stays denied, and the request can be repeated.
 - `POST /api/v1/auth/cli/poll` (unauthenticated)
-  Body: `{ "login_id": string, "code_verifier": string }`
-  Response `200 OK` (`Cache-Control: no-store`): `{ "status": "pending" }`, or once approved `{ "status": "approved", "user": { "id": string, "username": string, "role": "admin" | "member" }, "expires_at": number }` with `Set-Cookie: mast_session=...`
-  - The session is handed out once; the login is then forgotten. A session that is not collected before the login expires is revoked.
-  - Errors: `401 unauthorized` (wrong `code_verifier`; the login is unaffected), `403 forbidden` (denied), `404 not_found` (unknown or already collected), `410` with code `not_found` (expired, or the session was revoked before pickup), `429 rate_limited` (240 per minute and client address; poll more slowly).
-- Client addresses are those of the TCP connection, by /64 for IPv6. Forwarding headers are not trusted, so clients behind one reverse proxy share these limits.
+  Body: `{ "login_id": string, "code_verifier": string }` (32 bytes in unpadded base64url, 43 characters)
+  Response `200 OK` (`Cache-Control: no-store`): `{ "status": "pending" }`, or once approved `{ "status": "approved", "user": { "id": string, "username": string, "role": "admin" | "member" }, "expires_at": number }` with `Set-Cookie: mast_session=...`, whose `Max-Age` ends at `expires_at`
+  - The session is handed out once; the login is then forgotten. It lasts the normal session lifetime counted from the approval. Until it is collected it lasts only as long as the login, so one that nobody collects ends by itself.
+  - If a poll fails with `5xx` or is cut off before the server answers, the session stays available to the next poll.
+  - Errors: `422 validation_error` (malformed `code_verifier`), `401 unauthorized` (wrong `code_verifier`; the login is unaffected), `403 forbidden` (denied), `404 not_found` (unknown or already collected), `410` with code `not_found` (expired, or the session was revoked before pickup), `429 rate_limited` (240 per minute and client address; poll more slowly).
+- Client addresses are those of the TCP connection, by /64 for IPv6. Forwarding headers are not trusted, so clients behind one reverse proxy share these limits. At most 4096 addresses are tracked at once; further ones get `429` until an older one expires.
 
 **CLI behavior**
-- `mast login` signs in with a password (and 2FA code) if `--username` or `MAST_USERNAME` is set, and otherwise, or with `--browser`, in a browser. `mast whoami` shows the User, role, server and step-up. `mast logout` ends the session on the server and forgets it.
-- Sessions are kept per server URL in `$XDG_STATE_HOME/mast/sessions.json` (default `~/.local/state/mast/sessions.json`; `MAST_SESSION_FILE` overrides the path), with mode `0600` in a `0700` directory. `mast` refuses a session file that is a symbolic link, belongs to someone else, or that others can access.
-- Remote commands use, in this order: the session in `MAST_SESSION_COOKIE`; the cached session for the URL; a login with `MAST_USERNAME` and `MAST_PASSWORD` that lasts for one command. `--fresh-login` goes straight to the last. If a username is given, a session of another User is never used.
-- A reused session is not logged out. If its step-up has expired, `mast` asks for the TOTP code or password (or takes it from the environment), or says which `mast login` to run. If the server no longer accepts it, `mast` forgets it and falls back to the username and password, if given.
+- `mast login` signs in with a password (and 2FA code) if `--username` or `MAST_USERNAME` is set, and otherwise, or with `--browser`, in a browser. If a username is given and another User approves, the new session is ended and the cached one stays. `mast whoami` shows the User, role, server and step-up. `mast logout` ends the session on the server and forgets it, even if the server does not answer.
+- **Addresses.** The server URL must be `https://`. `http://` is accepted only for `localhost` and loopback addresses, and never carries a session whose cookie the server marked `Secure`: if the server's public URL is `https://`, use that. The approval page is opened automatically only if it is on the server that was named (`localhost` and loopback addresses count as the same host); an address that is not the approval page of this login is refused.
+- **Session file.** Sessions are kept per server URL in `$XDG_STATE_HOME/mast/sessions.json` (default `~/.local/state/mast/sessions.json`; `MAST_SESSION_FILE` overrides the path), with mode `0600` in a `0700` directory. For reading and for writing, `mast` refuses a file or directory that is a symbolic link, belongs to someone else, or that others can access.
+- **Which session.** Remote commands use, in this order: the session in `MAST_SESSION_COOKIE`; the cached session for the URL; a login with `MAST_USERNAME` and `MAST_PASSWORD` that lasts for one command. `--fresh-login` goes straight to the last. `MAST_SESSION_COOKIE` needs `MAST_SESSION_URL`, the server it is for, and is an error for any other. If a username is given, a session of another User is never used. A selection that is set but blank or malformed is an error, never treated as absent.
+- **Renewal.** A reused session is not logged out. If its step-up has expired, `mast` asks for the TOTP code or password (or takes it from the environment), or says which `mast login` to run. If the server no longer accepts it at the start of a command, `mast` forgets it and falls back to the username and password, if given. If it ends during a command, `mast` forgets it and stops without repeating anything.

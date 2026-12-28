@@ -25,7 +25,18 @@ use routes::{
 
 /// Builds the complete Axum router for an [`AppState`].
 pub fn build_router(state: AppState) -> Router {
+    let cli_login = Router::new()
+        .route("/auth/cli/start", post(cli_login_routes::start))
+        .route("/auth/cli/inspect", post(cli_login_routes::inspect))
+        .route("/auth/cli/approve", post(cli_login_routes::approve))
+        .route("/auth/cli/deny", post(cli_login_routes::deny))
+        .route("/auth/cli/poll", post(cli_login_routes::poll))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            cli_login_routes::MAX_BODY,
+        ));
+
     let api = Router::new()
+        .merge(cli_login)
         .route("/health", get(auth_routes::health))
         .route("/auth/status", get(auth_routes::status))
         .route("/auth/setup", post(auth_routes::setup))
@@ -44,10 +55,6 @@ pub fn build_router(state: AppState) -> Router {
             post(mfa::regenerate_recovery_codes),
         )
         .route("/auth/mfa/policy", post(mfa::update_mfa_policy))
-        .route("/auth/cli/start", post(cli_login_routes::start))
-        .route("/auth/cli/approve", post(cli_login_routes::approve))
-        .route("/auth/cli/deny", post(cli_login_routes::deny))
-        .route("/auth/cli/poll", post(cli_login_routes::poll))
         .route("/auth/logout", post(auth_routes::logout))
         .route("/auth/me", get(auth_routes::me))
         .route("/auth/change-password", post(auth_routes::change_password))

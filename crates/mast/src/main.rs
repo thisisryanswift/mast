@@ -4,7 +4,9 @@ mod grant_plan;
 mod login;
 mod offline;
 mod remote;
+mod server_url;
 mod session_store;
+mod terminal;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,6 +22,7 @@ use mast_server::state::{
 };
 use mast_server::{AppState, ServerConfig};
 use mast_store::SqliteStore;
+use server_url::ServerUrl;
 
 #[derive(Parser)]
 #[command(name = "mast", version, about = "MAST — MCP, Access & Secrets Trust")]
@@ -64,22 +67,28 @@ struct RemoteArgs {
     json: bool,
 }
 
-impl From<&RemoteArgs> for remote::RemoteConfig {
-    fn from(args: &RemoteArgs) -> Self {
-        Self {
-            url: args.url.clone(),
-            username: non_empty(&args.username),
-            password_env: args.password_env.clone(),
-            totp_code_env: args.totp_code_env.clone(),
-            fresh_login: args.fresh_login,
-            json: args.json,
-        }
+impl RemoteArgs {
+    fn config(&self) -> Result<remote::RemoteConfig, String> {
+        Ok(remote::RemoteConfig {
+            url: ServerUrl::parse(&self.url)?,
+            username: requested_username(self.username.as_deref())?,
+            password_env: self.password_env.clone(),
+            totp_code_env: self.totp_code_env.clone(),
+            fresh_login: self.fresh_login,
+            json: self.json,
+        })
     }
 }
 
-fn non_empty(username: &Option<String>) -> Option<String> {
-    let trimmed = username.as_deref()?.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+/// `--username` or `MAST_USERNAME`. A blank one is an error: a script that meant to name a User
+/// must not end up as whoever is logged in.
+fn requested_username(given: Option<&str>) -> Result<Option<String>, String> {
+    match given.map(str::trim) {
+        Some("") => {}
+        None if std::env::var_os("MAST_USERNAME").is_some() => {}
+        given => return Ok(given.map(str::to_owned)),
+    }
+    Err("the username (--username or MAST_USERNAME) is blank; name a User or leave it out".into())
 }
 
 #[derive(Args)]
@@ -117,29 +126,38 @@ struct SessionArgs {
     json: bool,
 }
 
-impl From<&LoginArgs> for remote::RemoteConfig {
-    fn from(args: &LoginArgs) -> Self {
-        Self {
-            url: args.url.clone(),
-            username: non_empty(&args.username),
-            password_env: args.password_env.clone(),
-            totp_code_env: args.totp_code_env.clone(),
+#[derive(Args)]
+struct WhoamiArgs {
+    /// Fail if the session belongs to another User than this one.
+    #[arg(long, env = "MAST_USERNAME")]
+    username: Option<String>,
+    #[command(flatten)]
+    session: SessionArgs,
+}
+
+impl LoginArgs {
+    fn config(&self) -> Result<remote::RemoteConfig, String> {
+        Ok(remote::RemoteConfig {
+            url: ServerUrl::parse(&self.url)?,
+            username: requested_username(self.username.as_deref())?,
+            password_env: self.password_env.clone(),
+            totp_code_env: self.totp_code_env.clone(),
             fresh_login: false,
-            json: args.json,
-        }
+            json: self.json,
+        })
     }
 }
 
-impl From<&SessionArgs> for remote::RemoteConfig {
-    fn from(args: &SessionArgs) -> Self {
-        Self {
-            url: args.url.clone(),
-            username: None,
+impl SessionArgs {
+    fn config(&self, username: Option<String>) -> Result<remote::RemoteConfig, String> {
+        Ok(remote::RemoteConfig {
+            url: ServerUrl::parse(&self.url)?,
+            username,
             password_env: "MAST_PASSWORD".into(),
             totp_code_env: "MAST_TOTP_CODE".into(),
             fresh_login: false,
-            json: args.json,
-        }
+            json: self.json,
+        })
     }
 }
 
@@ -148,13 +166,13 @@ enum Command {
     /// Sign in to a running MAST instance and reuse the session for later commands.
     ///
     /// The session is kept in $XDG_STATE_HOME/mast/sessions.json (default ~/.local/state, or
-    /// the file MAST_SESSION_FILE names), readable only by you. MAST_SESSION_COOKIE overrides
-    /// it.
+    /// the file MAST_SESSION_FILE names), readable only by you. MAST_SESSION_COOKIE, for the
+    /// server MAST_SESSION_URL names, overrides it.
     Login(LoginArgs),
     /// End the session from `mast login`, on the server and on this machine.
     Logout(SessionArgs),
     /// Show whose session later commands use, and whether its step-up is active.
-    Whoami(SessionArgs),
+    Whoami(WhoamiArgs),
     /// Run the HTTP API, MCP gateway, and embedded Web UI.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8443", env = "MAST_BIND")]
@@ -862,7 +880,17 @@ async fn demo_upstream(bind: SocketAddr, ntfy_bind: SocketAddr) -> Result<(), St
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing();
-    let result = match cli.command {
+    match run(cli.command).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {}", terminal::printable(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(command: Command) -> Result<ExitCode, String> {
+    let result = match command {
         Command::Serve {
             bind,
             storage,
@@ -906,18 +934,21 @@ async fn main() -> ExitCode {
             })
             .await
         }
-        Command::Login(args) => login::login(&(&args).into(), args.browser).await,
-        Command::Logout(args) => login::logout(&(&args).into()).await,
-        Command::Whoami(args) => login::whoami(&(&args).into()).await,
+        Command::Login(args) => login::login(&args.config()?, args.browser).await,
+        Command::Logout(args) => login::logout(&args.config(None)?).await,
+        Command::Whoami(args) => {
+            let username = requested_username(args.username.as_deref())?;
+            login::whoami(&args.session.config(username)?).await
+        }
         Command::Audit {
             command: AuditCommand::Verify { db },
         } => match offline::audit_verify(&db).await {
             Ok(true) => Ok(()),
-            Ok(false) => return ExitCode::from(2),
+            Ok(false) => return Ok(ExitCode::from(2)),
             Err(error) => Err(error),
         },
         Command::Vault { command } => match command {
-            VaultCommand::List { remote } => remote::vault_list(&(&remote).into()).await,
+            VaultCommand::List { remote } => remote::vault_list(&remote.config()?).await,
             VaultCommand::Create {
                 slug,
                 name,
@@ -928,7 +959,7 @@ async fn main() -> ExitCode {
                 remote,
             } => {
                 remote::vault_create(
-                    &(&remote).into(),
+                    &remote.config()?,
                     remote::VaultCreateArgs {
                         slug,
                         display_name: name,
@@ -945,17 +976,17 @@ async fn main() -> ExitCode {
                 master_password_env,
                 remote,
             } => {
-                remote::vault_unlock(&(&remote).into(), &vault, master_password_env.as_deref())
+                remote::vault_unlock(&remote.config()?, &vault, master_password_env.as_deref())
                     .await
             }
             VaultCommand::Lock { vault, remote } => {
-                remote::lock(&(&remote).into(), Some(&vault)).await
+                remote::lock(&remote.config()?, Some(&vault)).await
             }
-            VaultCommand::PanicLock { remote } => remote::lock(&(&remote).into(), None).await,
+            VaultCommand::PanicLock { remote } => remote::lock(&remote.config()?, None).await,
         },
         Command::Service { command } => match command {
             ServiceCommand::List { vault, remote } => {
-                remote::service_list(&(&remote).into(), &vault).await
+                remote::service_list(&remote.config()?, &vault).await
             }
             ServiceCommand::Add(args) => {
                 let ServiceAddCliArgs {
@@ -990,7 +1021,7 @@ async fn main() -> ExitCode {
                     remote,
                 } = *args;
                 remote::service_add(
-                    &(&remote).into(),
+                    &remote.config()?,
                     remote::ServiceAddArgs {
                         vault,
                         slug,
@@ -1028,7 +1059,7 @@ async fn main() -> ExitCode {
                 vault,
                 service,
                 remote,
-            } => remote::service_delete(&(&remote).into(), &vault, &service).await,
+            } => remote::service_delete(&remote.config()?, &vault, &service).await,
             ServiceCommand::OauthStart {
                 vault,
                 service,
@@ -1038,7 +1069,7 @@ async fn main() -> ExitCode {
                 remote,
             } => {
                 remote::service_oauth_start(
-                    &(&remote).into(),
+                    &remote.config()?,
                     &vault,
                     &service,
                     &callback_mode,
@@ -1055,7 +1086,7 @@ async fn main() -> ExitCode {
                 remote,
             } => {
                 remote::service_oauth_paste(
-                    &(&remote).into(),
+                    &remote.config()?,
                     &vault,
                     &service,
                     &state,
@@ -1067,25 +1098,25 @@ async fn main() -> ExitCode {
                 vault,
                 service,
                 remote,
-            } => remote::service_sync_tools(&(&remote).into(), &vault, &service).await,
+            } => remote::service_sync_tools(&remote.config()?, &vault, &service).await,
         },
         Command::Agent { command } => match command {
-            AgentCommand::List { remote } => remote::agent_list(&(&remote).into()).await,
+            AgentCommand::List { remote } => remote::agent_list(&remote.config()?).await,
             AgentCommand::Create {
                 slug,
                 name,
                 description,
                 remote,
-            } => remote::agent_create(&(&remote).into(), &slug, &name, &description).await,
+            } => remote::agent_create(&remote.config()?, &slug, &name, &description).await,
             AgentCommand::MintToken {
                 agent,
                 label,
                 expires_days,
                 remote,
-            } => remote::agent_mint_token(&(&remote).into(), &agent, &label, expires_days).await,
+            } => remote::agent_mint_token(&remote.config()?, &agent, &label, expires_days).await,
         },
         Command::Grant { command } => match command {
-            GrantCommand::List { remote } => remote::grant_list(&(&remote).into()).await,
+            GrantCommand::List { remote } => remote::grant_list(&remote.config()?).await,
             GrantCommand::Set {
                 agent,
                 vault,
@@ -1100,7 +1131,7 @@ async fn main() -> ExitCode {
                 remote,
             } => {
                 remote::grant_set(
-                    &(&remote).into(),
+                    &remote.config()?,
                     &remote::GrantSetArgs {
                         agent,
                         vault,
@@ -1121,10 +1152,10 @@ async fn main() -> ExitCode {
                 vault,
                 service,
                 remote,
-            } => remote::grant_revoke(&(&remote).into(), &agent, &vault, &service).await,
+            } => remote::grant_revoke(&remote.config()?, &agent, &vault, &service).await,
         },
         Command::Bundle { command } => match command {
-            BundleCommand::List { remote } => remote::bundle_list(&(&remote).into()).await,
+            BundleCommand::List { remote } => remote::bundle_list(&remote.config()?).await,
             BundleCommand::Create {
                 slug,
                 name,
@@ -1132,14 +1163,14 @@ async fn main() -> ExitCode {
                 entries,
                 remote,
             } => {
-                remote::bundle_create(&(&remote).into(), &slug, &name, &description, &entries).await
+                remote::bundle_create(&remote.config()?, &slug, &name, &description, &entries).await
             }
         },
         Command::Apply {
             file,
             restore_revoked,
             remote,
-        } => remote::apply(&(&remote).into(), &file, restore_revoked).await,
+        } => remote::apply(&remote.config()?, &file, restore_revoked).await,
         Command::Recovery { command } => match command {
             RecoveryCommand::Export {
                 vault,
@@ -1179,11 +1210,5 @@ async fn main() -> ExitCode {
         } => offline::mfa_disable(&db, &username).await,
         Command::DemoUpstream { bind, ntfy_bind } => demo_upstream(bind, ntfy_bind).await,
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    result.map(|()| ExitCode::SUCCESS)
 }
