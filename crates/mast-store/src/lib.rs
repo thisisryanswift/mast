@@ -13,11 +13,13 @@ mod rows;
 mod store;
 pub mod traits;
 
+pub use repos::grants::resolve_rules;
 pub use store::SqliteStore;
 pub use traits::{
     AgentRepo, ApprovalActionTokenRepo, ApprovalDecision, ApprovalOutcome, ApprovalRepo,
     AuditListFilter, AuditRepo, BundleRepo, CredentialInvalidation, CredentialRepo,
-    GrantListFilter, GrantPolicyUpdate, GrantRepo, InboundOAuthRepo, InviteRepo, MfaRepo,
-    NotificationRepo, OAuthFlowRepo, OidcRepo, PasswordChange, ReencryptedCredential, ServicePatch,
-    ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
+    GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, InboundOAuthRepo, InviteRepo,
+    MAX_POLICY_BYTES, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo, OidcRepo, PasswordChange,
+    ReencryptedCredential, RuleConstraints, RuleDraft, ServicePatch, ServiceRepo, Store,
+    UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
 };

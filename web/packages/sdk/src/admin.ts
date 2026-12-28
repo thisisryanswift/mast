@@ -121,6 +121,10 @@ export class MastAdminClient {
   getServicePresets(id: string, q: { grant_id?: string; preset?: T.GrantPreset } = {}) {
     return this.#get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${query(q)}`);
   }
+  /** Evaluates a whole draft with the server's policy engine. Saves nothing. */
+  previewPolicy(serviceId: string, b: T.PolicyPreviewRequest) {
+    return this.#post<T.PolicyPreviewResponse>(`/services/${enc(serviceId)}/policy-preview`, b);
+  }
   listVaultMembers(vaultId: string) {
     return this.#get<{ members: T.VaultMemberDto[] }>(`/vaults/${enc(vaultId)}/members`);
   }
@@ -158,6 +162,9 @@ export class MastAdminClient {
   }
   createGrant(b: T.CreateGrantRequest) {
     return this.#post<{ grant: T.GrantDto }>("/grants", b);
+  }
+  patchGrant(id: string, b: T.PatchGrantRequest) {
+    return this.#patch<{ grant: T.GrantDto }>(`/grants/${enc(id)}`, b);
   }
   putGrantRules(id: string, b: T.PutGrantRulesRequest) {
     return this.#put<{ grant: T.GrantDto }>(`/grants/${enc(id)}/rules`, b);

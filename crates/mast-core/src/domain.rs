@@ -453,6 +453,37 @@ pub struct Grant {
     pub updated_at: i64,
 }
 
+/// Whether a Grant currently permits anything at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+impl GrantStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+impl Grant {
+    pub fn status(&self, now_ms: i64) -> GrantStatus {
+        if self.revoked_at.is_some() {
+            GrantStatus::Revoked
+        } else if self.expires_at.is_some_and(|expiry| expiry <= now_ms) {
+            GrantStatus::Expired
+        } else {
+            GrantStatus::Active
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyEffect {
@@ -462,6 +493,15 @@ pub enum PolicyEffect {
 }
 
 impl PolicyEffect {
+    /// How much an effect permits, least first.
+    pub fn permissiveness(self) -> u8 {
+        match self {
+            Self::Deny => 0,
+            Self::Ask => 1,
+            Self::Allow => 2,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Allow => "allow",

@@ -148,7 +148,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let encoded = serde_json::to_string(&tools)
             .map_err(|_| MastError::Internal("Could not serialize tool catalog".into()))?;
         self.store
-            .update_service_discovered_tools(&service.id, Some(&encoded), now_ms)
+            .update_service_discovered_tools(service, Some(&encoded), now_ms)
             .await?;
         Ok(tools)
     }

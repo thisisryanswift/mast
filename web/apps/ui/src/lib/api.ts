@@ -225,6 +225,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     /** With `grant_id`, also reports which saved rule decides each tool. */
     getServicePresets: (id: string, q: { grant_id?: string; preset?: T.GrantPreset } = {}) =>
       get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${qs(q)}`),
+    /** Evaluates a whole draft with the server's policy engine. Saves nothing. */
+    previewPolicy: (id: string, b: T.PolicyPreviewRequest) =>
+      post<T.PolicyPreviewResponse>(`/services/${enc(id)}/policy-preview`, b),
     syncTools: (id: string) => post<T.ToolSyncResponse>(`/services/${enc(id)}/tools/sync`),
 
     // §8 Credential rotation, SSH CA & MITM CA

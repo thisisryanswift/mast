@@ -91,12 +91,15 @@ pub fn discovered_tools(service: &Service) -> Vec<DiscoveredTool> {
 }
 
 /// `capability` is the Policy Rule pattern matching only this tool. Clients send it verbatim:
-/// a tool literally named `*` must never be saved as a wildcard rule.
+/// a tool literally named `*` must never be saved as a wildcard rule. A tool that is not
+/// `callable` shares its capability with an MCP prompt or resource, so rules for that
+/// capability are not the tool's.
 pub fn tool_dto(tool: &DiscoveredTool) -> Value {
     let mut value = json!({
         "name": tool.name,
         "capability": mast_policy::escape_capability(&tool.name),
         "description": tool.description,
+        "callable": !mast_policy::is_reserved_tool_name(&tool.name),
     });
     if let Some(schema) = &tool.input_schema {
         value["input_schema"] = schema.clone();
@@ -229,6 +232,7 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
         "mcp_endpoint_path": format!("/mcp/{}/{}", vault.slug, service.slug),
         "discovered_tools": discovered_tools(service).iter().map(tool_dto).collect::<Vec<_>>(),
         "tools_synced_at": service.tools_synced_at,
+        "service_revision": service_revision(service),
         "enabled": service.enabled,
         "created_at": service.created_at,
     });
@@ -279,6 +283,8 @@ pub fn rule_dto(rule: &PolicyRule) -> Value {
         "capability": rule.capability,
         "effect": rule.effect.as_str(),
         "constraints": constraints,
+        // Exactly as stored: JavaScript would round large integers in `constraints`.
+        "constraints_json": rule.constraints_json,
         "priority": rule.priority,
     })
 }
@@ -322,12 +328,15 @@ pub async fn grant_dto_with<S: Store + ?Sized>(
     };
     // Only for a viewer who could act on it. An inbound viewer is not a Vault member and must
     // not learn what else the Service offers.
-    let unreviewed = match (&membership, &agent, &service) {
-        (Some(member), Some(agent), Some(service))
-            if service.service_kind == ServiceKind::McpRemote
-                && can_manage_grant_for(member.role, agent, viewer)
-                && can_modify_grant(member.role, grant, viewer) =>
-        {
+    let manageable = match (&membership, &agent) {
+        (Some(member), Some(agent)) => {
+            can_manage_grant_for(member.role, agent, viewer)
+                && can_modify_grant(member.role, grant, viewer)
+        }
+        _ => false,
+    };
+    let unreviewed = match &service {
+        Some(service) if manageable && service.service_kind == ServiceKind::McpRemote => {
             tool_names.of(service).map(|names| {
                 let names = names.iter().map(String::as_str);
                 json!(mast_policy::uncovered_tools(grant, &rules, names, now_ms()))
@@ -372,6 +381,10 @@ pub async fn grant_dto_with<S: Store + ?Sized>(
         "max_pending_approvals": grant.max_pending_approvals,
         "deny_cooldown_seconds": grant.deny_cooldown_seconds,
         "revoked_at": grant.revoked_at,
+        "expires_at": grant.expires_at,
+        "status": grant.status(now_ms()).as_str(),
+        "manageable": manageable,
+        "grant_revision": grant_revision(grant, &rules),
         "rules": rules.iter().map(rule_dto).collect::<Vec<_>>(),
         "created_at": grant.created_at,
     });

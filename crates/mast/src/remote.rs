@@ -976,10 +976,15 @@ pub fn parse_rule_spec(raw: &str) -> Result<Value, String> {
     let (capability, effect) = raw
         .rsplit_once('=')
         .ok_or_else(|| format!("invalid rule '{raw}'; expected <capability>=allow|ask|deny"))?;
-    let capability = capability.trim();
     let effect = effect.trim();
     if capability.is_empty() {
         return Err(format!("empty capability in rule '{raw}'"));
+    }
+    if capability.trim() != capability {
+        // Trimming would write a rule for a different capability than the one named.
+        return Err(format!(
+            "capability in rule '{raw}' must not start or end with whitespace"
+        ));
     }
     if !matches!(effect, "allow" | "ask" | "deny") {
         return Err(format!(
@@ -1007,11 +1012,7 @@ pub async fn grant_list(cfg: &RemoteConfig) -> Result<(), String> {
                 ),
                 g["unknown_tool_action"].as_str().unwrap_or("deny"),
                 g["rules"].as_array().map_or(0, Vec::len),
-                if g["revoked_at"].is_null() {
-                    "active"
-                } else {
-                    "revoked"
-                },
+                g["status"].as_str().unwrap_or("unknown"),
                 match g["unreviewed_tool_count"].as_u64() {
                     Some(count) if count > 0 => format!(" uncovered={count}"),
                     _ => String::new(),
@@ -1040,53 +1041,43 @@ async fn find_grant(session: &Session, aid: &str, sid: &str) -> Result<Option<Va
         .cloned())
 }
 
-/// Creates the Grant, or replaces the settings and Policy Rules of `existing` in one request
-/// that fails with `409` if its rules changed since they were read. A revoked Grant is
-/// restored only after its new policy is saved, so a failure never revives the old one.
-async fn save_grant(
-    session: &Session,
-    existing: Option<&Value>,
-    (aid, sid): (&str, &str),
-    unknown_tool_action: Option<&str>,
-    rules: &[Value],
-) -> Result<Value, String> {
-    let Some(grant) = existing else {
-        return session
-            .call_json(
-                Method::POST,
-                "/grants",
-                Some(&json!({
-                    "agent_id": aid,
-                    "service_id": sid,
-                    "unknown_tool_action": unknown_tool_action,
-                    "rules": rules,
-                })),
-            )
-            .await;
-    };
-    let gid = grant["id"].as_str().ok_or("missing grant id")?;
-    let expected: Vec<&Value> = grant["rules"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|rule| &rule["id"])
-        .collect();
-    let mut body = json!({ "rules": rules, "expected_rule_ids": expected });
-    if let Some(action) = unknown_tool_action {
+/// What to save, and what it was planned against.
+struct GrantSave<'a> {
+    agent_id: &'a str,
+    service: &'a Value,
+    existing: Option<&'a Value>,
+    service_revision: &'a str,
+    unknown_tool_action: Option<&'a str>,
+    rules: &'a [Value],
+    /// Restore `existing`, which was revoked when it was read.
+    restore: bool,
+    require_active: bool,
+}
+
+/// Creates the Grant, or replaces the policy of `existing`, in one request. The server refuses
+/// it with `409` if the Grant or Service changed since they were read. Only the caller's plan
+/// decides whether a revoked Grant is restored, never the state found while saving.
+async fn save_grant(session: &Session, save: GrantSave<'_>) -> Result<Value, String> {
+    let mut body = json!({
+        "rules": save.rules,
+        "expected_service_revision": save.service_revision,
+    });
+    if let Some(action) = save.unknown_tool_action {
         body["unknown_tool_action"] = json!(action);
     }
-    let saved = session
-        .call_json(Method::PUT, &format!("/grants/{gid}/rules"), Some(&body))
-        .await?;
-    if saved["grant"]["revoked_at"].is_null() {
-        return Ok(saved);
-    }
+    let Some(grant) = save.existing else {
+        body["agent_id"] = json!(save.agent_id);
+        body["service_id"] = save.service["id"].clone();
+        return session
+            .call_json(Method::POST, "/grants", Some(&body))
+            .await;
+    };
+    body["expected_grant_revision"] = grant["grant_revision"].clone();
+    body["restore"] = json!(save.restore);
+    body["require_active"] = json!(save.require_active);
+    let gid = grant["id"].as_str().ok_or("missing grant id")?;
     session
-        .call_json(
-            Method::PATCH,
-            &format!("/grants/{gid}"),
-            Some(&json!({ "revoked": false })),
-        )
+        .call_json(Method::PUT, &format!("/grants/{gid}/rules"), Some(&body))
         .await
 }
 
@@ -1099,6 +1090,7 @@ pub struct GrantSetArgs {
     pub new_only: bool,
     pub sync: bool,
     pub dry_run: bool,
+    pub plan_digest: Option<String>,
     pub rules: Vec<String>,
 }
 
@@ -1108,82 +1100,79 @@ pub async fn grant_set(cfg: &RemoteConfig, args: &GrantSetArgs) -> Result<(), St
         .iter()
         .map(|spec| parse_rule_spec(spec))
         .collect::<Result<_, _>>()?;
-    if args
-        .unknown
-        .as_deref()
-        .is_some_and(|action| !matches!(action, "deny" | "ask"))
-    {
-        return Err("--unknown must be deny or ask".into());
-    }
     let mut session = Session::login(cfg).await?;
     let res = async {
         let a = session.resolve_agent(&args.agent).await?;
         let aid = a["id"].as_str().ok_or("missing agent id")?;
         let v = session.resolve_vault(&args.vault).await?;
         let vid = v["id"].as_str().ok_or("missing vault id")?;
-        let mut s = session.resolve_service(vid, &args.service).await?;
-        let sid = s["id"].as_str().ok_or("missing service id")?.to_owned();
-        let sid = sid.as_str();
-
-        let existing = find_grant(&session, aid, sid).await?;
-        let revoked = existing
-            .as_ref()
-            .is_some_and(|grant| !grant["revoked_at"].is_null());
-        if args.new_only {
-            if existing.is_none() {
-                return Err("--new-only extends an existing Grant, but there is none".into());
-            }
-            if revoked {
-                return Err(
-                    "this Grant is revoked; restore it in the web UI, or run without --new-only \
-                     to replace its rules and restore it"
-                        .into(),
-                );
-            }
+        let mut service = session.resolve_service(vid, &args.service).await?;
+        let sid = service["id"]
+            .as_str()
+            .ok_or("missing service id")?
+            .to_owned();
+        let is_mcp = service["service_kind"] == "mcp_remote";
+        if args.new_only && !is_mcp {
+            return Err(grant_plan::HTTP_NEW_ONLY.into());
+        }
+        if args.preset.is_some() && service["enabled"] == false {
+            return Err("this Service is disabled; enable it before applying a preset".into());
         }
         if args.sync {
-            let synced = session
-                .call_json(Method::POST, &format!("/services/{sid}/tools/sync"), None)
-                .await?;
-            s = synced["service"].clone();
+            let path = format!("/services/{sid}/tools/sync");
+            let synced = session.call_json(Method::POST, &path, None).await?;
+            service = synced["service"].clone();
+        }
+
+        let existing = find_grant(&session, aid, &sid).await?;
+        if args.new_only {
+            match existing.as_ref().map(|grant| &grant["status"]) {
+                None => {
+                    return Err("--new-only extends an existing Grant, but there is none".into());
+                }
+                Some(status) if status != "active" => {
+                    return Err(format!(
+                        "--new-only extends an active Grant, but this one is {}; run without \
+                         --new-only to review a full replacement",
+                        status.as_str().unwrap_or("inactive")
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         let preset = args.preset.map(GrantPreset::as_str);
-        let catalog = if preset.is_some()
-            || (args.dry_run && s["service_kind"].as_str() == Some("mcp_remote"))
-        {
-            let mut query = vec![];
-            query.extend(preset.map(|preset| format!("preset={preset}")));
-            if let Some(grant) = &existing {
-                let gid = grant["id"].as_str().ok_or("missing grant id")?;
-                query.push(format!("grant_id={gid}"));
-            }
-            session
-                .call_json(
-                    Method::GET,
-                    &format!("/services/{sid}/presets?{}", query.join("&")),
-                    None,
-                )
-                .await?
-        } else {
-            json!({ "tools": s["discovered_tools"] })
+        // Classification is worth showing in any dry run, not only with a preset.
+        let query = match preset {
+            Some(preset) => Some(format!("?preset={preset}")),
+            None => (args.dry_run && is_mcp).then(String::new),
         };
-        if preset.is_some()
-            && s["service_kind"].as_str() == Some("mcp_remote")
+        let catalog = match query {
+            Some(query) => {
+                let path = format!("/services/{sid}/presets{query}");
+                Some(session.call_json(Method::GET, &path, None).await?)
+            }
+            None => None,
+        };
+        if let Some(catalog) = catalog.as_ref().filter(|_| preset.is_some() && is_mcp)
             && catalog["tools"].as_array().is_none_or(Vec::is_empty)
         {
             return Err("this Service has no cached tools; sync tools first (add --sync)".into());
         }
         let mut plan = grant_plan::plan(&PlanInput {
+            agent_id: aid,
+            service: &service,
             preset,
             new_only: args.new_only,
-            catalog: &catalog,
+            catalog: catalog.as_ref(),
             existing: existing.as_ref(),
             overrides: &overrides,
             unknown: args.unknown.as_deref(),
         })?;
         if preset.is_some()
-            && s["service_kind"].as_str() == Some("mcp_remote")
-            && catalog["has_annotations"] == false
+            && is_mcp
+            && catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog["has_annotations"] == false)
         {
             plan.warnings.push(
                 "no MCP annotations are cached, so tools are classified by name alone; run with \
@@ -1191,36 +1180,30 @@ pub async fn grant_set(cfg: &RemoteConfig, args: &GrantSetArgs) -> Result<(), St
                     .into(),
             );
         }
-        if revoked && !args.dry_run {
-            plan.warnings
-                .push("this Grant was revoked; saving restores it".into());
-        }
+        let target = format!("{} -> {}/{}", args.agent, args.vault, args.service);
         if args.dry_run {
             if cfg.json {
                 return emit_json(&plan.to_json());
             }
-            println!(
-                "{}",
-                plan.render(&format!(
-                    "{} -> {}/{}",
-                    args.agent, args.vault, args.service
-                ))
-            );
+            println!("{}", plan.render(&target));
+            println!("Dry run: nothing was saved. Apply exactly this plan with --plan-digest.");
             return Ok(());
         }
-        for warning in &plan.warnings {
-            eprintln!("warning: {warning}");
-        }
-        for rule in &plan.removed {
-            eprintln!("replacing existing rule: {rule}");
-        }
+        eprintln!("{}", plan.render(&target));
+        accept_plan(&plan, args.plan_digest.as_deref())?;
         session.ensure_step_up().await?;
         let body = save_grant(
             &session,
-            existing.as_ref(),
-            (aid, sid),
-            plan.unknown.as_deref(),
-            &plan.rules,
+            GrantSave {
+                agent_id: aid,
+                service: &service,
+                existing: existing.as_ref(),
+                service_revision: &plan.service_revision,
+                unknown_tool_action: plan.unknown.as_deref(),
+                rules: &plan.rules,
+                restore: plan.restore,
+                require_active: args.new_only,
+            },
         )
         .await?;
         if cfg.json {
@@ -1240,6 +1223,40 @@ pub async fn grant_set(cfg: &RemoteConfig, args: &GrantSetArgs) -> Result<(), St
     .await;
     session.logout().await;
     res
+}
+
+/// A plan that permits more, drops rules or restores access needs a User who saw it: here on
+/// the terminal, or earlier in a dry run whose digest still matches.
+fn accept_plan(plan: &grant_plan::Plan, reviewed: Option<&str>) -> Result<(), String> {
+    use std::io::IsTerminal;
+    if let Some(reviewed) = reviewed {
+        if reviewed == plan.digest {
+            return Ok(());
+        }
+        return Err(
+            "the Grant, the Service or its tools changed since that plan was reviewed; nothing \
+             was saved. Review it again with --dry-run"
+                .into(),
+        );
+    }
+    let reasons = plan.needs_acceptance();
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    eprintln!("\nThis plan {}.", reasons.join(", and "));
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Err(format!(
+            "nothing was saved: this plan needs review. Repeat the command with --plan-digest {}",
+            plan.digest
+        ));
+    }
+    let accepted = grant_plan::ask_to_apply(&mut std::io::stdin().lock(), &mut std::io::stderr())
+        .map_err(|e| format!("could not read an answer: {e}"))?;
+    if accepted {
+        Ok(())
+    } else {
+        Err("nothing was saved".into())
+    }
 }
 
 pub async fn grant_revoke(
@@ -1530,7 +1547,7 @@ fn manifest_service_to_add_args(ms: &ManifestService) -> ServiceAddArgs {
     }
 }
 
-pub async fn apply(cfg: &RemoteConfig, file: &Path) -> Result<(), String> {
+pub async fn apply(cfg: &RemoteConfig, file: &Path, restore_revoked: bool) -> Result<(), String> {
     let raw = if file == Path::new("-") {
         use std::io::Read;
         let mut buf = String::new();
@@ -1757,12 +1774,28 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path) -> Result<(), String> {
                 })
                 .collect();
             let existing = find_grant(&session, aid, sid).await?;
+            let revoked = existing
+                .as_ref()
+                .is_some_and(|grant| !grant["revoked_at"].is_null());
+            if revoked && !restore_revoked {
+                return Err(format!(
+                    "the Grant for {} on {}/{} is revoked; pass --restore-revoked to restore it \
+                     with the manifest's policy",
+                    mg.agent, mg.vault, mg.service
+                ));
+            }
             save_grant(
                 &session,
-                existing.as_ref(),
-                (aid, sid),
-                Some(&mg.unknown_tool_action),
-                &rules,
+                GrantSave {
+                    agent_id: aid,
+                    service: &s,
+                    existing: existing.as_ref(),
+                    service_revision: s["service_revision"].as_str().unwrap_or_default(),
+                    unknown_tool_action: Some(&mg.unknown_tool_action),
+                    rules: &rules,
+                    restore: revoked,
+                    require_active: false,
+                },
             )
             .await?;
             summary["grants_upserted"] =

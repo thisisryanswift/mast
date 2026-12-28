@@ -561,3 +561,21 @@ fn constraint_validation_accepts_exactly_what_the_evaluator_understands() {
     }
     assert!(!typo.contains("hunter2"));
 }
+
+#[test]
+fn constraints_may_not_hold_integers_that_would_be_rounded() {
+    let valid = |text: &str| validate_constraints_json(text);
+    for exact in [
+        r#"{"arg_equals":{"id":9007199254740993}}"#,
+        r#"{"arg_equals":{"id":18446744073709551615,"n":-9223372036854775808}}"#,
+        r#"{"arg_equals":{"id":"99999999999999999999","a\"b":1.5e300}}"#,
+    ] {
+        assert_eq!(valid(exact), Ok(()), "{exact}");
+    }
+    for inexact in [
+        r#"{"arg_equals":{"id":99999999999999999999}}"#,
+        r#"{"arg_allowed_values":{"id":["\\",-9223372036854775809]}}"#,
+    ] {
+        assert!(valid(inexact).unwrap_err().contains("64 bits"), "{inexact}");
+    }
+}

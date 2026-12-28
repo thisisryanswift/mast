@@ -115,6 +115,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/services/{id}/tools/sync", post(services::tools_sync))
         .route("/services/{id}/presets", get(presets::get))
+        .route("/services/{id}/policy-preview", post(presets::preview))
         .route(
             "/services/{id}/credential",
             put(services::rotate_credential),

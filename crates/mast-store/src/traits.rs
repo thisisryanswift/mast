@@ -230,9 +230,11 @@ pub trait ServiceRepo: Send + Sync {
     /// Atomically applies a Service patch together with credential invalidation/replacement,
     /// pending OAuth flow cleanup, discovered-tool reset, and approval/lease revocation.
     async fn apply_service_patch(&self, patch: ServicePatch) -> MastResult<()>;
+    /// Stores a catalog fetched from `synced`, the Service as it was when the sync began.
+    /// `Conflict` if its configuration changed meanwhile: the tools may be another endpoint's.
     async fn update_service_discovered_tools(
         &self,
-        id: &ServiceId,
+        synced: &Service,
         discovered_tools_json: Option<&str>,
         synced_at: i64,
     ) -> MastResult<()>;
@@ -313,45 +315,87 @@ pub struct GrantListFilter {
     pub vault_id: Option<VaultId>,
 }
 
-/// Input for [`GrantRepo::save_grant_policy`]. `None` settings keep their current value.
+/// Combined size limit of the capabilities and constraints of one Grant's Policy Rules.
+pub const MAX_POLICY_BYTES: usize = 1024 * 1024;
+
+/// Where a drafted rule's constraints come from.
 #[derive(Clone, Debug)]
-pub struct GrantPolicyUpdate {
+pub enum RuleConstraints {
+    /// Validated constraint JSON.
+    Json(String),
+    /// The constraints of a rule currently on the Grant, byte for byte.
+    CopyOf(PolicyRuleId),
+}
+
+#[derive(Clone, Debug)]
+pub struct RuleDraft {
+    pub capability: String,
+    pub effect: PolicyEffect,
+    pub constraints: RuleConstraints,
+    pub priority: i64,
+}
+
+/// What a write was reviewed against. Every mismatch is a `Conflict`.
+#[derive(Clone, Debug, Default)]
+pub struct GrantExpectation {
+    /// Current rule IDs, in any order. Misses changed settings; prefer `grant_revision`.
+    pub rule_ids: Option<Vec<PolicyRuleId>>,
+    /// [`mast_core::grant_revision`].
+    pub grant_revision: Option<String>,
+    /// [`mast_core::service_revision`].
+    pub service_revision: Option<String>,
+    /// The Grant must be neither revoked nor expired when the write commits.
+    pub active: bool,
+}
+
+/// Input for [`GrantRepo::write_grant_policy`]. `None` fields keep their current value.
+#[derive(Clone, Debug)]
+pub struct GrantWrite {
+    /// The authenticated User. Their right to manage the Grant is checked in the transaction.
+    pub actor: UserId,
     pub grant_id: GrantId,
     pub unknown_tool_action: Option<UnknownToolAction>,
     pub max_pending_approvals: Option<i64>,
     pub deny_cooldown_seconds: Option<i64>,
     /// The complete replacement rule set.
-    pub rules: Vec<PolicyRule>,
-    /// The rule IDs the caller based its edit on, in any order. A mismatch is a `Conflict`.
-    pub expected_rule_ids: Option<Vec<PolicyRuleId>>,
-    /// Appended in the same transaction, only if something changed.
-    pub audit_event: NewAuditEvent,
+    pub rules: Option<Vec<RuleDraft>>,
+    /// `Some(false)` restores a revoked Grant and requires `expected.grant_revision`.
+    pub revoked: Option<bool>,
+    pub expected: GrantExpectation,
+    pub event_type: &'static str,
     pub now_ms: i64,
+}
+
+/// Input for [`GrantRepo::create_grant_policy`]. `grant.granted_by_user_id` is the actor.
+#[derive(Clone, Debug)]
+pub struct NewGrant {
+    pub grant: Grant,
+    pub rules: Vec<RuleDraft>,
+    pub expected_service_revision: Option<String>,
 }
 
 #[async_trait]
 pub trait GrantRepo: Send + Sync {
+    /// Inserts a Grant as is, checking nobody's authority. Request handlers use
+    /// `create_grant_policy`.
     async fn create_grant(&self, grant: &Grant) -> MastResult<()>;
-    /// Atomically creates a Grant, its Policy Rules and the Audit Event recording them.
-    async fn create_grant_with_rules(
-        &self,
-        grant: &Grant,
-        rules: &[PolicyRule],
-        audit_event: NewAuditEvent,
-    ) -> MastResult<()>;
+    /// Creates a Grant, its Policy Rules and the `grant.created` Audit Event, after checking
+    /// under the write lock that the granting User may still do so.
+    async fn create_grant_policy(&self, new: NewGrant) -> MastResult<()>;
     async fn get_grant_by_id(&self, id: &GrantId) -> MastResult<Option<Grant>>;
     async fn get_grant_by_agent_and_service(
         &self,
         agent_id: &AgentId,
         service_id: &ServiceId,
     ) -> MastResult<Option<Grant>>;
-    /// Grants visible to `user_id`: the Service's Vault is owned by the User, or the
-    /// Agent is owned by the User.
+    /// Grants visible to `user_id`: they are `owner` or `editor` of the Service's Vault, or
+    /// they own the Agent. A plain `member` does not see other Users' Agents' Policy Rules.
     async fn list_grants_for_user(
         &self,
         user_id: &UserId,
         filter: &GrantListFilter,
     ) -> MastResult<Vec<Grant>>;
+    /// Unconditional: request handlers use `write_grant_policy`.
     /// Updates mutable fields (`unknown_tool_action`, `max_pending_approvals`,
     /// `deny_cooldown_seconds`, `expires_at`, `revoked_at`, `updated_at`).
     async fn update_grant(&self, grant: &Grant) -> MastResult<()>;
@@ -363,11 +407,11 @@ pub trait GrantRepo: Send + Sync {
         grant_id: &GrantId,
         rules: &[PolicyRule],
     ) -> MastResult<()>;
-    /// Atomically updates settings, replaces every Policy Rule, revokes active Leases and
-    /// appends the Audit Event, returning the saved Grant. Saving an identical policy writes
-    /// nothing, so rule IDs and Leases survive. `Conflict` if the current rule IDs differ
-    /// from `expected_rule_ids`; nothing changes on error.
-    async fn save_grant_policy(&self, update: GrantPolicyUpdate) -> MastResult<Grant>;
+    /// Changes a Grant in one transaction: checks the actor's current authority and every
+    /// expectation, applies settings, rules and revocation, revokes active Leases, and appends
+    /// an Audit Event describing the committed state. Returns the saved Grant. A write that
+    /// changes nothing leaves rule IDs and Leases alone. Nothing changes on error.
+    async fn write_grant_policy(&self, write: GrantWrite) -> MastResult<Grant>;
     /// Atomically appends a single Policy Rule to its Grant inside `BEGIN IMMEDIATE` without
     /// overwriting concurrent rule edits.
     async fn append_policy_rule(&self, rule: &PolicyRule) -> MastResult<()>;

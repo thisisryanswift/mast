@@ -171,10 +171,16 @@ export type AuditRedactionMode = "keys_only" | "truncated_scrubbed";
 
 export type DiscoveredToolDto = {
   name: string;
-  /** Policy Rule capability matching exactly this tool (glob characters escaped). */
+  /**
+   * Policy Rule capability matching exactly this tool (glob characters escaped). Only the
+   * tool's own if `callable`: otherwise it belongs to an MCP prompt or resource.
+   */
   capability: string;
   description: string | null;
-  input_schema?: Record<string, unknown>;
+  /** False for names starting with `prompt:` or `resource:`, which MAST never calls. */
+  callable: boolean;
+  /** Whatever the upstream sent, normally a JSON Schema object. Not validated. */
+  input_schema?: unknown;
   annotations?: ToolAnnotationsDto;
 };
 
@@ -199,29 +205,110 @@ export type ToolReviewFlag =
   | "unsupported_name"
   | "reserved_namespace";
 
+export type RuleRef = {
+  capability: string;
+  effect: PolicyEffect;
+  /** Whether the rule applies only to some arguments. */
+  conditional: boolean;
+};
+
+/**
+ * What a policy does with one tool on an active Grant. Being covered by a rule and having a
+ * certain outcome are separate: a conditional rule covers a tool but may not match a call.
+ */
+export type ToolAccess = {
+  /** Whether any rule addresses the tool, whatever its constraints. */
+  covered: boolean;
+  /** The outcome when no conditional rule matches. */
+  effect: PolicyEffect;
+  /** The unconditional rule behind `effect`; `null` if `unknown_tool_action` is. */
+  decided_by: RuleRef | null;
+  /** Rules that change the outcome for the arguments they match. */
+  conditional: RuleRef[];
+  /** Every outcome some call may get, least permissive first. */
+  possible: PolicyEffect[];
+  /** The outcome of a call without arguments, as an example. */
+  empty_args_effect: PolicyEffect;
+  /** MAST never calls the tool, because its name is reserved. */
+  refused: boolean;
+};
+
 /** How each Grant Preset would treat one cached tool. */
 export type ToolPresetDto = Omit<DiscoveredToolDto, "input_schema"> & {
   category: ToolCategory;
   source: "annotation" | "heuristic" | "unannotated";
   flags: ToolReviewFlag[];
-  /** False if no rule can safely name the tool; it follows `unknown_tool_action`. */
+  /**
+   * False if presets write no rule for the tool. A reserved name is never called; for any
+   * other, existing patterns still apply and otherwise `unknown_tool_action` decides.
+   */
   supported: boolean;
   effects: Record<GrantPreset, PolicyEffect | null>;
-  /** Only with `grant_id`: the saved rule that decides the tool, `null` if none covers it. */
-  decided_by?: { capability: string; effect: PolicyEffect } | null;
+  /** Only with `grant_id`: what the saved policy does. */
+  access?: ToolAccess;
 };
 
-export type ServicePresetsResponse = {
-  service_kind: ServiceKind;
+type ServicePresetsBase = {
+  /** Send it back as `expected_service_revision` when saving. */
+  service_revision: string;
+  /** Only with `grant_id`. */
+  grant_revision?: string;
   tools_synced_at: number | null;
-  has_annotations: boolean;
-  supported_presets: GrantPreset[];
   /** What every preset sets the fallback to. */
   unknown_tool_action: "deny";
-  /** `mcp_remote` only. */
+};
+
+export type McpServicePresets = ServicePresetsBase & {
+  service_kind: "mcp_remote";
+  /** False for a catalog cached before annotations were stored, or an upstream without any. */
+  has_annotations: boolean;
+  supported_presets: GrantPreset[];
   tools: ToolPresetDto[];
-  /** `http_upstream` only: the rules of its one preset. */
-  read_only?: { capability: string; effect: PolicyEffect }[];
+};
+
+/** HTTP Services have paths instead of tools, and one preset with fixed rules. */
+export type HttpServicePresets = ServicePresetsBase & {
+  service_kind: "http_upstream";
+  has_annotations: false;
+  supported_presets: ["read_only"];
+  tools: [];
+  read_only: { capability: string; effect: "allow" }[];
+};
+
+export type ServicePresetsResponse = McpServicePresets | HttpServicePresets;
+
+export type PolicyPreviewRequest = {
+  /** The Grant the draft would replace. Omit it for a new Grant. */
+  grant_id?: string;
+  unknown_tool_action?: "deny" | "ask";
+  rules: PolicyRuleInput[];
+};
+
+/** What a whole draft would change compared to the saved policy. */
+export type PolicyPreviewResponse = {
+  service_revision: string;
+  grant_revision: string | null;
+  /** `null` for a new Grant. The comparison always describes an active Grant. */
+  grant_status: GrantStatus | null;
+  /** Unless `ready`, `tools` is empty and only rules were compared. */
+  catalog: "ready" | "missing" | "unreadable";
+  tools: {
+    name: string;
+    capability: string;
+    /** `null` without a saved Grant, when every call is refused. */
+    before: ToolAccess | null;
+    after: ToolAccess;
+    change: "same" | "looser" | "tighter" | "changed";
+  }[];
+  /** Conservative for patterns, which also reach prompts, resources, paths and future tools. */
+  rules: (RuleRef & { added: boolean; loosens: boolean })[];
+  retained_patterns: RuleRef[];
+  fallback_before: "deny" | "ask" | null;
+  fallback_after: "deny" | "ask";
+  /** Tools some call of which would no longer need approval. */
+  newly_allowed: string[];
+  /** Whether the draft permits anything the saved policy does not. */
+  loosens: boolean;
 };
 
 export type OAuthClientSummaryDto = {
@@ -257,6 +344,8 @@ export type ServiceDto = {
   mcp_endpoint_path: string;
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
+  /** Identifies where calls go and which tools are offered. */
+  service_revision: string;
   enabled: boolean;
   created_at: number;
 };
@@ -383,22 +472,45 @@ export type MintTokenResponse = { token: AgentTokenDto; plaintext_token: string 
 export type PolicyEffect = "allow" | "ask" | "deny";
 export type UnknownToolAction = "deny" | "ask";
 
-export type PolicyRuleInput = {
+type PolicyRuleFields = {
   capability: string;
   effect: PolicyEffect;
-  constraints?: Record<string, unknown>;
-  /** Keeps the stored constraints of this current rule verbatim. Not with `constraints`. */
-  constraints_from?: string;
+  /** An integer within ±(2^53 - 1); 100 if omitted. */
   priority?: number;
 };
+
+type NoConstraints = { constraints?: never; constraints_json?: never; constraints_from?: never };
+
+/** A rule for a new Grant. */
+export type NewPolicyRuleInput = PolicyRuleFields &
+  (
+    | NoConstraints
+    | (Omit<NoConstraints, "constraints"> & { constraints: Record<string, unknown> })
+    /** The constraints object as JSON text, for integers a JavaScript number would round. */
+    | (Omit<NoConstraints, "constraints_json"> & { constraints_json: string })
+  );
+
+/** A rule for an existing Grant, which may keep a current rule's constraints verbatim. */
+export type PolicyRuleInput =
+  | NewPolicyRuleInput
+  | (PolicyRuleFields &
+      Omit<NoConstraints, "constraints_from"> & {
+        /** ID of a rule now on the Grant. Needs an expected Grant revision or rule IDs. */
+        constraints_from: string;
+      });
 
 export type PolicyRuleDto = {
   id: string;
   capability: string;
   effect: PolicyEffect;
+  /** Parsed, so large integers may already be rounded. Never send this back unedited. */
   constraints: Record<string, unknown>;
+  /** The constraints exactly as stored. */
+  constraints_json: string;
   priority: number;
 };
+
+export type GrantStatus = "active" | "expired" | "revoked";
 
 export type GrantDto = {
   id: string;
@@ -411,6 +523,13 @@ export type GrantDto = {
   max_pending_approvals: number;
   deny_cooldown_seconds: number;
   revoked_at: number | null;
+  expires_at: number | null;
+  /** Only an `active` Grant permits anything. */
+  status: GrantStatus;
+  /** Whether the caller may change this Grant. */
+  manageable: boolean;
+  /** Identifies the settings, status and rules. Send it back as `expected_grant_revision`. */
+  grant_revision: string;
   rules: PolicyRuleDto[];
   /** Owner of the target Vault. */
   owner_username?: string;
@@ -432,23 +551,46 @@ export type CreateGrantRequest = {
   unknown_tool_action?: UnknownToolAction;
   max_pending_approvals?: number;
   deny_cooldown_seconds?: number;
-  rules?: PolicyRuleInput[];
+  rules?: NewPolicyRuleInput[];
+  /** `409 conflict` if the Service or its tools changed since this revision. */
+  expected_service_revision?: string;
 };
 /** Saves settings and the complete rule set together. Omitted settings keep their value. */
-export type PutGrantRulesRequest = {
+type PutGrantRulesFields = {
   rules: PolicyRuleInput[];
-  unknown_tool_action?: UnknownToolAction;
+  unknown_tool_action?: "deny" | "ask";
   max_pending_approvals?: number;
   deny_cooldown_seconds?: number;
-  /** Rule IDs the edit is based on; `409 conflict` if the Grant's rules changed since. */
+  /** `409 conflict` if the Service or its tools changed since this revision. */
+  expected_service_revision?: string;
+  /** `409 conflict` if the set of rule IDs changed. Misses changed settings. */
   expected_rule_ids?: string[];
 };
+export type PutGrantRulesRequest = PutGrantRulesFields &
+  (
+    | {
+        /** `409 conflict` if anything about the Grant changed since this revision. */
+        expected_grant_revision?: string;
+        /** `409 conflict` if the Grant is revoked or expired when it is saved. */
+        require_active?: boolean;
+        restore?: false;
+      }
+    | {
+        expected_grant_revision: string;
+        require_active?: false;
+        /** Also restore the revoked Grant that `expected_grant_revision` identifies. */
+        restore: true;
+      }
+  );
 export type PatchGrantRequest = {
-  unknown_tool_action?: UnknownToolAction;
+  unknown_tool_action?: "deny" | "ask";
   max_pending_approvals?: number;
   deny_cooldown_seconds?: number;
-  revoked?: boolean;
-};
+} & (
+  | { revoked?: true; expected_grant_revision?: string }
+  /** Restores exactly the revoked state that was reviewed. */
+  | { revoked: false; expected_grant_revision: string }
+);
 
 // §5 Approvals & Notifications
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";

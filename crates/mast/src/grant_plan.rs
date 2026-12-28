@@ -1,22 +1,28 @@
-//! Works out what `mast grant set` would save, and what it would mean, without writing.
+//! Works out what `mast grant set` would save, and what it would change, without writing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Write};
 
-use mast_core::{Grant, PolicyEffect, PolicyRule, UnknownToolAction};
+use mast_core::{PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction, grant_plan_digest};
 use mast_policy::{
-    PolicyDecision, PolicyInput, capability_matches, evaluate_policy, is_glob,
-    is_reserved_tool_name, printable_name,
+    PolicyDiff, PolicyIndex, PolicyView, RuleRef, ToolAccess, capability_matches, compare_policies,
+    is_glob, is_reserved_tool_name, printable_name,
 };
 use serde_json::{Value, json};
 
 /// The API values a plan is computed from.
 pub struct PlanInput<'a> {
+    pub agent_id: &'a str,
+    /// `ServiceDto`.
+    pub service: &'a Value,
     /// `read_only`, `read_ask` or `ask_all`.
     pub preset: Option<&'a str>,
     /// Keep the Grant's rules and only add to them.
     pub new_only: bool,
-    /// `GET /services/:id/presets`, or just `{ "tools": discovered_tools }` without a preset.
-    pub catalog: &'a Value,
+    /// `GET /services/:id/presets`, needed with a preset. Otherwise the `ServiceDto`'s own
+    /// tools and revision are used.
+    pub catalog: Option<&'a Value>,
+    /// `GrantDto`.
     pub existing: Option<&'a Value>,
     /// Parsed `--rule` options.
     pub overrides: &'a [Value],
@@ -29,22 +35,16 @@ pub struct Plan {
     pub rules: Vec<Value>,
     /// `None` leaves the Grant's current value alone.
     pub unknown: Option<String>,
-    effective_unknown: String,
-    tools: Vec<PlannedTool>,
-    added: Vec<String>,
-    /// Existing rules the plan drops or changes, printable.
-    pub removed: Vec<String>,
+    /// The Grant was revoked when this was planned, and saving restores it.
+    pub restore: bool,
+    pub service_revision: String,
+    /// Identifies the target, the reviewed catalog and Grant, and the resulting policy.
+    pub digest: String,
     pub warnings: Vec<String>,
-}
-
-#[derive(Debug)]
-struct PlannedTool {
-    name: String,
-    /// What the policy engine decides for a call without arguments.
-    effect: &'static str,
-    has_rule: bool,
-    /// Classification from the preset endpoint; `Null` without one.
-    info: Value,
+    diff: PolicyDiff,
+    replaces: bool,
+    /// Classification by tool name, from the preset endpoint.
+    info: HashMap<String, Value>,
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -55,16 +55,12 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value[key].as_array().map_or(&[], Vec::as_slice)
 }
 
-fn describe(rule: &Value) -> String {
-    let constrained = rule.get("constraints_from").is_some()
-        || rule["constraints"]
-            .as_object()
-            .is_some_and(|c| !c.is_empty());
+fn describe(rule: &RuleRef) -> String {
     format!(
         "{}={}{}",
-        printable_name(text(rule, "capability")),
-        text(rule, "effect"),
-        if constrained {
+        printable_name(&rule.capability),
+        rule.effect.as_str(),
+        if rule.conditional {
             " (with constraints)"
         } else {
             ""
@@ -72,12 +68,144 @@ fn describe(rule: &Value) -> String {
     )
 }
 
+/// A rule as saved, from its DTO.
+fn saved_rule(rule: &Value) -> Result<PolicyRule, String> {
+    policy_rule(rule, text(rule, "constraints_json"))
+}
+
+fn policy_rule(rule: &Value, constraints: &str) -> Result<PolicyRule, String> {
+    Ok(PolicyRule {
+        id: text(rule, "id").into(),
+        grant_id: "plan".into(),
+        capability: text(rule, "capability").to_owned(),
+        effect: PolicyEffect::parse(text(rule, "effect")).ok_or("unknown Policy Rule effect")?,
+        constraints_json: constraints.to_owned(),
+        priority: rule["priority"].as_i64().unwrap_or(100),
+        created_at: 0,
+        updated_at: 0,
+    })
+}
+
+fn unknown_action(raw: &str) -> Result<UnknownToolAction, String> {
+    UnknownToolAction::parse(raw).ok_or_else(|| "--unknown must be deny or ask".to_owned())
+}
+
 pub fn plan(input: &PlanInput<'_>) -> Result<Plan, String> {
-    let tools = list(input.catalog, "tools");
-    let existing_rules = input.existing.map_or(&[][..], |grant| list(grant, "rules"));
+    let kind =
+        ServiceKind::parse(text(input.service, "service_kind")).ok_or("unknown kind of Service")?;
+    let source = input.catalog.unwrap_or(input.service);
+    let tools = match input.catalog {
+        Some(catalog) => list(catalog, "tools"),
+        None => list(input.service, "discovered_tools"),
+    };
+    let saved: Vec<_> = input
+        .existing
+        .map_or(&[][..], |grant| list(grant, "rules"))
+        .iter()
+        .map(saved_rule)
+        .collect::<Result<_, _>>()?;
+    let saved_unknown = input
+        .existing
+        .map(|grant| unknown_action(text(grant, "unknown_tool_action")))
+        .transpose()?;
+    refuse_ambiguous_overrides(input.overrides, tools)?;
+
+    let rules = draft(input, kind, tools, &saved, saved_unknown)?;
+    let unknown = match input.unknown {
+        Some(chosen) => Some(chosen.to_owned()),
+        None if input.new_only => None,
+        None => Some("deny".to_owned()),
+    };
+    let fallback = match &unknown {
+        Some(raw) => unknown_action(raw)?,
+        None => saved_unknown.unwrap_or(UnknownToolAction::Deny),
+    };
+    let planned: Vec<_> = rules
+        .iter()
+        .map(|rule| {
+            let kept = saved
+                .iter()
+                .find(|s| rule["constraints_from"] == s.id.as_str());
+            policy_rule(rule, kept.map_or("{}", |s| &s.constraints_json))
+        })
+        .collect::<Result<_, _>>()?;
+    let before = saved_unknown.map(|unknown| PolicyView {
+        unknown,
+        rules: &saved,
+    });
+    let after = PolicyView {
+        unknown: fallback,
+        rules: &planned,
+    };
+    let names = tools.iter().map(|tool| text(tool, "name"));
+    let diff = compare_policies(kind, before, after, names);
+
+    let mut warnings = Vec::new();
     for rule in input.overrides {
+        warn_about_override(rule, &diff, &mut warnings);
+    }
+    if fallback == UnknownToolAction::Ask {
+        warnings.push(if kind == ServiceKind::HttpUpstream {
+            "unknown_tool_action is ask, but HTTP Services have no approvals: such calls are \
+             refused"
+                .into()
+        } else {
+            "unknown_tool_action is ask: tools without a rule, including ones the upstream adds \
+             later, can be requested"
+                .into()
+        });
+    }
+    for rule in planned.iter().filter(|r| r.effect == PolicyEffect::Allow) {
+        if kind == ServiceKind::McpRemote && is_glob(&rule.capability) {
+            warnings.push(format!(
+                "{} also allows matching tools the upstream adds later",
+                describe(&RuleRef::from(rule))
+            ));
+        }
+    }
+    let restore = input
+        .existing
+        .is_some_and(|grant| !grant["revoked_at"].is_null());
+    if restore {
+        warnings.push("this Grant is revoked; saving restores it".into());
+    }
+    if input
+        .existing
+        .is_some_and(|grant| grant["status"] == "expired")
+    {
+        warnings.push("this Grant has expired; saving does not make it active".into());
+    }
+    let service_revision = text(source, "service_revision").to_owned();
+    let digest = grant_plan_digest(&json!([
+        input.agent_id,
+        input.service["id"],
+        service_revision,
+        input.existing.map(|grant| &grant["grant_revision"]),
+        fallback.as_str(),
+        restore,
+        input.new_only,
+        rules,
+    ]));
+    Ok(Plan {
+        rules,
+        unknown,
+        restore,
+        service_revision,
+        digest,
+        warnings,
+        diff,
+        replaces: input.existing.is_some(),
+        info: tools
+            .iter()
+            .map(|tool| (text(tool, "name").to_owned(), tool.clone()))
+            .collect(),
+    })
+}
+
+/// `--rule 'get_*=allow'` next to a tool literally named `get_*` could mean either.
+fn refuse_ambiguous_overrides(overrides: &[Value], tools: &[Value]) -> Result<(), String> {
+    for rule in overrides {
         let capability = text(rule, "capability");
-        // `--rule 'get_*=allow'` next to a tool literally named `get_*` could mean either.
         if let Some(tool) = tools
             .iter()
             .find(|t| t["name"] == capability && t["capability"] != capability)
@@ -90,42 +218,50 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, String> {
             ));
         }
     }
+    Ok(())
+}
 
+fn draft(
+    input: &PlanInput<'_>,
+    kind: ServiceKind,
+    tools: &[Value],
+    saved: &[PolicyRule],
+    saved_unknown: Option<UnknownToolAction>,
+) -> Result<Vec<Value>, String> {
     let mut rules: Vec<Value> = Vec::new();
     if input.new_only {
-        for rule in existing_rules {
+        if kind != ServiceKind::McpRemote {
+            return Err(HTTP_NEW_ONLY.into());
+        }
+        for rule in saved {
             let mut kept = json!({
-                "capability": rule["capability"],
-                "effect": rule["effect"],
-                "priority": rule["priority"],
+                "capability": rule.capability,
+                "effect": rule.effect.as_str(),
+                "priority": rule.priority,
             });
-            if rule["constraints"]
-                .as_object()
-                .is_some_and(|c| !c.is_empty())
-            {
-                kept["constraints_from"] = rule["id"].clone();
+            if rule.constraints_json != "{}" {
+                kept["constraints_from"] = json!(rule.id);
             }
             rules.push(kept);
         }
     }
-    let kept = rules.len();
     if let Some(preset) = input.preset {
-        rules.extend(
-            tools
-                .iter()
-                .filter(|tool| !input.new_only || tool["decided_by"].is_null())
-                .filter(|tool| tool["effects"][preset].is_string())
-                .map(|tool| {
-                    json!({"capability": tool["capability"], "effect": tool["effects"][preset]})
-                }),
-        );
-        // `http_upstream` presets are fixed patterns instead of tools.
-        for rule in list(input.catalog, preset) {
-            if !rules.iter().any(|r| r["capability"] == rule["capability"]) {
-                rules.push(rule.clone());
+        let index = PolicyIndex::new(saved_unknown.unwrap_or(UnknownToolAction::Deny), saved);
+        let suggested = rules.len();
+        for tool in tools {
+            let effect = &tool["effects"][preset];
+            let covered = input.new_only && index.access(text(tool, "name")).covered;
+            if effect.is_string() && !covered {
+                rules.push(json!({ "capability": tool["capability"], "effect": effect }));
             }
         }
-        if rules.len() == kept && !input.new_only {
+        // `http_upstream` presets are fixed patterns instead of tools.
+        rules.extend(
+            list(input.catalog.unwrap_or(&Value::Null), preset)
+                .iter()
+                .cloned(),
+        );
+        if rules.len() == suggested && !input.new_only {
             return Err(
                 "this Service has no cached tools a preset could cover; sync tools first \
                  (add --sync)"
@@ -161,234 +297,104 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, String> {
             }
         }
     }
-
-    let current_unknown = input
-        .existing
-        .map(|grant| text(grant, "unknown_tool_action"));
-    let unknown = match (input.unknown, current_unknown) {
-        (Some(chosen), _) => Some(chosen.to_owned()),
-        (None, Some(_)) if input.new_only => None,
-        (None, _) => Some("deny".to_owned()),
-    };
-    let effective_unknown = unknown
-        .clone()
-        .or(current_unknown.map(str::to_owned))
-        .unwrap_or_else(|| "deny".into());
-
-    let evaluator = Evaluator::new(&rules, existing_rules, &effective_unknown)?;
-    let tools: Vec<_> = tools
-        .iter()
-        .map(|tool| {
-            let name = text(tool, "name");
-            let (effect, winner) = evaluator.decide(name);
-            PlannedTool {
-                name: name.to_owned(),
-                effect,
-                has_rule: winner.is_some(),
-                info: tool.clone(),
-            }
-        })
-        .collect();
-    let mut warnings = Vec::new();
-    for rule in input.overrides {
-        warn_about_override(rule, &tools, &evaluator, &mut warnings);
-    }
-    if effective_unknown == "ask" && input.preset.is_some() {
-        warnings.push(
-            "unknown_tool_action is ask: tools without a rule, including ones the upstream adds \
-             later, can be requested"
-                .into(),
-        );
-    }
-    for rule in rules.iter().filter(|rule| rule["effect"] == "allow") {
-        if !tools.is_empty() && is_glob(text(rule, "capability")) {
-            warnings.push(format!(
-                "{} also allows matching tools the upstream adds later",
-                describe(rule)
-            ));
-        }
-    }
-
-    // Constraints are compared by reference for kept rules, which never differ.
-    let key = |rule: &Value| {
-        (
-            text(rule, "capability").to_owned(),
-            text(rule, "effect").to_owned(),
-        )
-    };
-    let mut remaining: Vec<_> = rules.iter().collect();
-    let mut removed = Vec::new();
-    for old in existing_rules {
-        let same_constraints = |new: &Value| {
-            new["constraints_from"] == old["id"]
-                || (new.get("constraints_from").is_none()
-                    && new.get("constraints").unwrap_or(&json!({})) == &old["constraints"])
-        };
-        match remaining
-            .iter()
-            .position(|new| key(new) == key(old) && same_constraints(new))
-        {
-            Some(index) => {
-                remaining.remove(index);
-            }
-            None => removed.push(describe(old)),
-        }
-    }
-    let added = remaining.into_iter().map(describe).collect();
-    Ok(Plan {
-        rules,
-        unknown,
-        effective_unknown,
-        tools,
-        added,
-        removed,
-        warnings,
-    })
+    Ok(rules)
 }
+
+/// An HTTP Service has paths rather than a list of tools, so nothing can say which of them no
+/// rule covers, and `GET /**=allow` would override an existing `ask`.
+pub const HTTP_NEW_ONLY: &str = "--new-only works only for mcp_remote Services, whose tools are \
+     known. Review a full replacement instead: --preset read-only --dry-run";
 
 /// Says so when a `--rule` does not do what it says for a tool, or matches nothing.
-fn warn_about_override(
-    rule: &Value,
-    tools: &[PlannedTool],
-    evaluator: &Evaluator,
-    warnings: &mut Vec<String>,
-) {
+fn warn_about_override(rule: &Value, diff: &PolicyDiff, warnings: &mut Vec<String>) {
     let (capability, wanted) = (text(rule, "capability"), text(rule, "effect"));
-    let matching: Vec<_> = tools
+    let shown = format!("{}={wanted}", printable_name(capability));
+    let matching: Vec<_> = diff
+        .tools
         .iter()
-        .filter(|tool| capability_matches(capability, &tool.name))
+        .filter(|tool| !tool.after.refused && capability_matches(capability, &tool.name))
         .collect();
-    if matching.is_empty() && !tools.is_empty() && !is_reserved_tool_name(capability) {
-        warnings.push(format!(
-            "--rule {} matches no discovered tool",
-            describe(rule)
-        ));
+    if matching.is_empty() && !diff.tools.is_empty() && !is_reserved_tool_name(capability) {
+        warnings.push(format!("--rule {shown} matches no discovered tool"));
     }
-    let shadowed: Vec<_> = matching.iter().filter(|t| t.effect != wanted).collect();
-    if let Some(first) = shadowed.first() {
-        let winner = evaluator.decide(&first.name).1.unwrap_or_default();
+    let shadowed: Vec<_> = matching
+        .iter()
+        .filter(|tool| tool.after.effect.as_str() != wanted)
+        .collect();
+    if let Some(first) = shadowed.first()
+        && let Some(winner) = &first.after.decided_by
+    {
         warnings.push(format!(
-            "--rule {} has no effect on {} tool(s), e.g. {}: {winner} wins (Deny beats Allow beats \
+            "--rule {shown} has no effect on {} tool(s), e.g. {}: {} wins (Deny beats Allow beats \
              Ask, however specific)",
-            describe(rule),
             shadowed.len(),
             printable_name(&first.name),
+            describe(winner),
         ));
-    }
-}
-
-/// The real policy engine over the planned rules.
-struct Evaluator {
-    grant: Grant,
-    rules: Vec<PolicyRule>,
-}
-
-impl Evaluator {
-    fn new(rules: &[Value], existing: &[Value], unknown: &str) -> Result<Self, String> {
-        let grant = Grant {
-            id: "plan".into(),
-            agent_id: "plan".into(),
-            service_id: "plan".into(),
-            granted_by_user_id: "plan".into(),
-            unknown_tool_action: UnknownToolAction::parse(unknown)
-                .ok_or("--unknown must be deny or ask")?,
-            max_pending_approvals: 1,
-            deny_cooldown_seconds: 0,
-            expires_at: None,
-            revoked_at: None,
-            created_at: 0,
-            updated_at: 0,
-        };
-        let rules = rules
-            .iter()
-            .enumerate()
-            .map(|(index, rule)| {
-                let constraints = existing
-                    .iter()
-                    .find(|old| !old["id"].is_null() && old["id"] == rule["constraints_from"])
-                    .map_or(&rule["constraints"], |old| &old["constraints"]);
-                Ok(PolicyRule {
-                    id: index.to_string().into(),
-                    grant_id: grant.id.clone(),
-                    capability: text(rule, "capability").to_owned(),
-                    effect: PolicyEffect::parse(text(rule, "effect"))
-                        .ok_or("unknown effect in Policy Rule")?,
-                    constraints_json: if constraints.is_null() {
-                        "{}".into()
-                    } else {
-                        constraints.to_string()
-                    },
-                    priority: rule["priority"].as_i64().unwrap_or(100),
-                    created_at: 0,
-                    updated_at: 0,
-                })
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(Self { grant, rules })
-    }
-
-    /// The effect on a call to `tool` without arguments, and the rule that decided it.
-    fn decide(&self, tool: &str) -> (&'static str, Option<String>) {
-        let decision = evaluate_policy(PolicyInput {
-            grant: Some(&self.grant),
-            rules: &self.rules,
-            active_lease: None,
-            capability: tool,
-            args: &json!({}),
-            now_ms: 0,
-        });
-        let (effect, id) = match decision {
-            PolicyDecision::Allow {
-                matched_rule_id, ..
-            } => ("allow", matched_rule_id),
-            PolicyDecision::Ask {
-                matched_rule_id, ..
-            } => ("ask", matched_rule_id),
-            PolicyDecision::Deny {
-                matched_rule_id, ..
-            } => ("deny", matched_rule_id),
-        };
-        let winner = id.and_then(|id| self.rules.iter().find(|rule| rule.id == id));
-        (
-            effect,
-            winner.map(|rule| {
-                format!(
-                    "{}={}",
-                    printable_name(&rule.capability),
-                    rule.effect.as_str()
-                )
-            }),
-        )
     }
 }
 
 impl Plan {
-    /// Machine-readable `--dry-run --json` output.
-    pub fn to_json(&self) -> Value {
-        json!({
-            "dry_run": true,
-            "unknown_tool_action": self.effective_unknown,
-            "rules": self.rules,
-            "added": self.added,
-            "removed": self.removed,
-            "warnings": self.warnings,
-            "tools": self.tools.iter().map(|tool| json!({
-                "name": tool.name,
-                "effect": tool.effect,
-                "has_rule": tool.has_rule,
-                "category": tool.info["category"],
-                "source": tool.info["source"],
-                "flags": tool.info["flags"],
-            })).collect::<Vec<_>>(),
-        })
+    /// Why a User has to accept this plan, empty if it only tightens or adds approvals.
+    pub fn needs_acceptance(&self) -> Vec<&'static str> {
+        let changes = &self.diff.rules;
+        let mut reasons = Vec::new();
+        if !self.diff.newly_allowed.is_empty()
+            || changes
+                .iter()
+                .any(|c| c.added && c.loosens && c.rule.effect == PolicyEffect::Allow)
+        {
+            reasons.push("allows calls without approval that are not allowed now");
+        }
+        if changes.iter().any(|c| !c.added) {
+            reasons.push("removes or changes existing rules");
+        }
+        if self.restore {
+            reasons.push("restores a revoked Grant");
+        }
+        reasons
     }
 
-    /// The `--dry-run` checklist. Every upstream-supplied name is escaped.
+    /// Machine-readable `--dry-run --json` output.
+    pub fn to_json(&self) -> Value {
+        let mut out = json!({
+            "dry_run": true,
+            "plan_digest": self.digest,
+            "needs_acceptance": self.needs_acceptance(),
+            "restores_revoked_grant": self.restore,
+            "revokes_active_leases": self.revokes_leases(),
+            "unknown_tool_action": self.diff.fallback_after.as_str(),
+            "rules": self.rules,
+            "warnings": self.warnings,
+            "changes": self.diff,
+        });
+        for tool in out["changes"]["tools"].as_array_mut().into_iter().flatten() {
+            let info = &self.info[tool["name"].as_str().unwrap_or_default()];
+            for key in ["category", "source", "flags"] {
+                tool[key] = info[key].clone();
+            }
+        }
+        out
+    }
+
+    /// Saving any change does, on a Grant that already exists.
+    fn revokes_leases(&self) -> bool {
+        self.replaces
+            && (self.restore
+                || !self.diff.rules.is_empty()
+                || self.diff.fallback_before != Some(self.diff.fallback_after))
+    }
+
+    /// The checklist and everything that changes. Upstream-supplied names are escaped.
     pub fn render(&self, target: &str) -> String {
-        let mut out = format!(
-            "{target}\nunknown_tool_action: {}\n",
-            self.effective_unknown
-        );
+        let fallback = self.diff.fallback_after.as_str();
+        let mut out = format!("{target}\nunknown_tool_action: ");
+        match self.diff.fallback_before {
+            Some(before) if before != self.diff.fallback_after => {
+                out.push_str(&format!("{} -> {fallback}\n", before.as_str()));
+            }
+            _ => out.push_str(&format!("{fallback}\n")),
+        }
         let mut section = |title: &str, lines: Vec<String>| {
             if !lines.is_empty() {
                 out.push_str(&format!("\n{title} ({})\n", lines.len()));
@@ -397,56 +403,89 @@ impl Plan {
                 }
             }
         };
-        // The preset hid these because of their name alone, so they need the closest look.
-        let guessed = |tool: &PlannedTool| {
-            tool.effect == "deny"
-                && tool.info["category"] == "destructive"
-                && tool.info["source"] == "heuristic"
+        let guessed = |name: &str| {
+            let info = &self.info[name];
+            info["category"] == "destructive" && info["source"] == "heuristic"
         };
-        type Pick<'a> = &'a dyn Fn(&PlannedTool) -> bool;
-        let groups: [(&str, Pick<'_>); 5] = [
-            ("ALLOW", &|t| t.has_rule && t.effect == "allow"),
-            ("ASK", &|t| t.has_rule && t.effect == "ask"),
-            ("DENY", &|t| t.has_rule && t.effect == "deny" && !guessed(t)),
+        let fixed = |access: &ToolAccess, effect| {
+            access.covered && access.conditional.is_empty() && access.effect == effect
+        };
+        type Pick<'a> = &'a dyn Fn(&str, &ToolAccess) -> bool;
+        let groups: [(&str, Pick<'_>); 7] = [
+            ("ALLOW", &|_, a| fixed(a, PolicyEffect::Allow)),
+            ("ASK", &|_, a| fixed(a, PolicyEffect::Ask)),
+            ("DENY", &|name, a| {
+                fixed(a, PolicyEffect::Deny) && !guessed(name)
+            }),
+            // The preset hid these because of their name alone, so they need the closest look.
             (
                 "DENY, judged destructive by name only: please review",
-                &|t| t.has_rule && guessed(t),
+                &|name, a| fixed(a, PolicyEffect::Deny) && guessed(name),
             ),
-            ("NO RULE, follows unknown_tool_action", &|t| !t.has_rule),
+            ("DEPENDS ON THE ARGUMENTS", &|_, a| {
+                !a.conditional.is_empty()
+            }),
+            ("NO RULE, follows unknown_tool_action", &|_, a| {
+                !a.covered && !a.refused
+            }),
+            ("NEVER CALLED, reserved name", &|_, a| a.refused),
         ];
         for (title, pick) in groups {
-            section(
-                title,
-                self.tools
-                    .iter()
-                    .filter(|tool| pick(tool))
-                    .map(PlannedTool::line)
-                    .collect(),
-            );
+            let lines = self
+                .diff
+                .tools
+                .iter()
+                .filter(|tool| pick(&tool.name, &tool.after))
+                .map(|tool| self.tool_line(&tool.name, &tool.after))
+                .collect();
+            section(title, lines);
         }
-        section("RULES ADDED", self.added.clone());
-        section("RULES REMOVED", self.removed.clone());
+        if self.replaces {
+            let changed = self.diff.tools.iter().filter_map(|tool| {
+                let before = tool.before.as_ref()?;
+                (before.possible != tool.after.possible || before.effect != tool.after.effect).then(
+                    || {
+                        format!(
+                            "{}: {} -> {}",
+                            printable_name(&tool.name),
+                            outcomes(before),
+                            outcomes(&tool.after)
+                        )
+                    },
+                )
+            });
+            section("EFFECTIVE CHANGES", changed.collect());
+        }
+        let changes = |added: bool| {
+            let rules = self.diff.rules.iter().filter(move |c| c.added == added);
+            rules.map(|change| describe(&change.rule)).collect()
+        };
+        section("RULES ADDED", changes(true));
+        section("RULES REMOVED", changes(false));
+        section(
+            "PATTERNS KEPT",
+            self.diff.retained_patterns.iter().map(describe).collect(),
+        );
         section("WARNINGS", self.warnings.clone());
-        out.push_str("\nDry run: nothing was saved.");
+        if self.revokes_leases() {
+            out.push_str("\nSaving revokes every active Lease on this Grant.\n");
+        }
+        out.push_str(&format!("\nPlan digest: {}", self.digest));
         out
     }
-}
 
-impl PlannedTool {
-    fn line(&self) -> String {
-        let mut notes: Vec<String> = ["category", "source"]
+    fn tool_line(&self, name: &str, access: &ToolAccess) -> String {
+        let info = &self.info[name];
+        let mut notes: Vec<String> = [text(info, "category"), text(info, "source")]
             .into_iter()
-            .map(|key| text(&self.info, key))
-            .chain(
-                list(&self.info, "flags")
-                    .iter()
-                    .filter_map(|flag| flag.as_str()),
-            )
+            .chain(list(info, "flags").iter().filter_map(Value::as_str))
             .filter(|note| !note.is_empty())
             .map(str::to_owned)
             .collect();
-        notes.dedup();
-        let name = printable_name(&self.name);
+        if !access.conditional.is_empty() {
+            notes.insert(0, outcomes(access));
+        }
+        let name = printable_name(name);
         if notes.is_empty() {
             name
         } else {
@@ -455,45 +494,97 @@ impl PlannedTool {
     }
 }
 
+/// `allow`, or for example `deny, or allow for some arguments`.
+fn outcomes(access: &ToolAccess) -> String {
+    let others: Vec<_> = access
+        .possible
+        .iter()
+        .filter(|effect| **effect != access.effect)
+        .map(|effect| effect.as_str())
+        .collect();
+    if others.is_empty() {
+        access.effect.as_str().to_owned()
+    } else {
+        format!(
+            "{}, or {} for some arguments",
+            access.effect.as_str(),
+            others.join(" or ")
+        )
+    }
+}
+
+/// Asks on a terminal. Anything but an explicit yes, including end of input, declines.
+pub fn ask_to_apply(input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<bool> {
+    write!(output, "Apply this plan? [y/N] ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn catalog() -> Value {
-        let tool = |name: &str, capability: &str, ask: Value, decided_by: Value| {
-            json!({"name": name, "capability": capability, "decided_by": decided_by,
-                   "effects": {"read_ask": ask}, "flags": []})
+    fn service(kind: &str) -> Value {
+        let tool = |name: &str, capability: &str, ask: Value| {
+            json!({"name": name, "capability": capability, "effects": {"read_ask": ask},
+                   "category": "read", "source": "annotation", "flags": []})
         };
-        let glob = json!({"capability": "get_*", "effect": "ask"});
-        json!({"tools": [
-            tool("get_a", "get_a", json!("allow"), glob),
-            tool("send", "send", json!("ask"), Value::Null),
-            tool("*", "\\*", json!("ask"), Value::Null),
-            tool("bad\u{1b}[2K ", "bad\u{1b}[2K ", Value::Null, Value::Null),
+        json!({"id": "svc", "service_kind": kind, "service_revision": "s1", "tools": [
+            tool("get_a", "get_a", json!("allow")),
+            tool("send", "send", json!("ask")),
+            tool("*", "\\*", json!("ask")),
+            tool("bad\u{1b}[2K ", "bad\u{1b}[2K ", Value::Null),
         ]})
     }
 
+    fn saved(id: &str, capability: &str, effect: &str, constraints: &str) -> Value {
+        json!({"id": id, "capability": capability, "effect": effect, "priority": 7,
+               "constraints_json": constraints})
+    }
+
+    fn grant(rules: Value) -> Value {
+        json!({"grant_revision": "g1", "status": "active", "revoked_at": null,
+               "unknown_tool_action": "ask", "rules": rules})
+    }
+
     fn existing() -> Value {
-        json!({"unknown_tool_action": "ask", "rules": [
-            {"id": "r1", "capability": "get_*", "effect": "ask", "constraints": {}, "priority": 0},
-            {"id": "r2", "capability": "pay", "effect": "deny", "priority": 7,
-             "constraints": {"arg_equals": {"n": 9007199254740993_u64}}},
-        ]})
+        grant(json!([
+            saved("r1", "get_*", "ask", "{}"),
+            saved(
+                "r2",
+                "pay",
+                "deny",
+                r#"{"arg_equals":{"n":9007199254740993}}"#
+            ),
+        ]))
     }
 
     fn rule(capability: &str, effect: &str) -> Value {
         json!({"capability": capability, "effect": effect})
     }
 
-    fn run(new_only: bool, existing: Option<&Value>, overrides: &[Value]) -> Result<Plan, String> {
+    fn run_on(
+        service: &Value,
+        new_only: bool,
+        existing: Option<&Value>,
+        overrides: &[Value],
+    ) -> Result<Plan, String> {
         plan(&PlanInput {
+            agent_id: "agent",
+            service,
             preset: Some("read_ask"),
             new_only,
-            catalog: &catalog(),
+            catalog: Some(service),
             existing,
             overrides,
             unknown: None,
         })
+    }
+
+    fn run(new_only: bool, existing: Option<&Value>, overrides: &[Value]) -> Result<Plan, String> {
+        run_on(&service("mcp_remote"), new_only, existing, overrides)
     }
 
     #[test]
@@ -503,7 +594,7 @@ mod tests {
         assert_eq!(
             plan.rules,
             [
-                json!({"capability": "get_*", "effect": "ask", "priority": 0}),
+                json!({"capability": "get_*", "effect": "ask", "priority": 7}),
                 json!({"capability": "pay", "effect": "deny", "priority": 7,
                        "constraints_from": "r2"}),
                 rule("send", "ask"),
@@ -511,25 +602,67 @@ mod tests {
             ]
         );
         assert_eq!(plan.unknown, None, "the current fallback is kept");
-        assert_eq!(plan.removed, [""; 0]);
-        assert_eq!(plan.added, ["send=ask", "\\*=ask"]);
         // `get_a` was not loosened to Allow under the User's own ask pattern.
-        assert_eq!(plan.tools[0].effect, "ask");
+        assert!(plan.diff.newly_allowed.is_empty());
+        assert_eq!(plan.needs_acceptance(), [""; 0]);
         assert!(plan.warnings[0].contains("unknown_tool_action is ask"));
     }
 
     #[test]
-    fn replacing_reports_what_is_lost_and_resets_the_fallback() {
+    fn new_only_is_refused_for_http_whatever_the_existing_ask_covers() {
+        let http = service("http_upstream");
+        for pattern in ["GET /private/**", "GET /**", "**"] {
+            let grant = grant(json!([saved("r1", pattern, "ask", "{}")]));
+            let error = run_on(&http, true, Some(&grant), &[]).unwrap_err();
+            assert!(error.contains("full replacement"), "{error}");
+        }
+    }
+
+    #[test]
+    fn replacing_shows_what_is_lost_and_what_becomes_autonomous() {
         let grant = existing();
         let plan = run(false, Some(&grant), &[rule("send", "deny")]).unwrap();
         assert_eq!(plan.unknown.as_deref(), Some("deny"));
         assert_eq!(plan.rules[1], rule("send", "deny"), "replaced in place");
-        assert_eq!(plan.rules.len(), 3);
-        assert_eq!(plan.removed, ["get_*=ask", "pay=deny (with constraints)"]);
+        assert_eq!(plan.needs_acceptance().len(), 2);
         let rendered = plan.render("bot -> v/s");
-        assert!(rendered.contains("RULES REMOVED (2)"), "{rendered}");
-        assert!(rendered.contains("bad\\u{1b}[2K "), "{rendered}");
+        for expected in [
+            "unknown_tool_action: ask -> deny",
+            "EFFECTIVE CHANGES",
+            "get_a: ask -> allow",
+            "RULES REMOVED (2)",
+            "pay=deny (with constraints)",
+            "revokes every active Lease",
+            "bad\\u{1b}[2K ",
+            &plan.digest,
+        ] {
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+        }
         assert!(!rendered.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn conditional_rules_are_not_shown_as_missing_or_unconditional() {
+        let only_three = r#"{"arg_equals":{"id":3}}"#;
+        let grant = grant(json!([
+            saved("r1", "get_a", "allow", only_three),
+            saved("r2", "send", "allow", "{}"),
+            saved("r3", "send", "deny", only_three),
+        ]));
+        let rendered = run(true, Some(&grant), &[]).unwrap().render("t");
+        assert!(
+            rendered.contains("DEPENDS ON THE ARGUMENTS (2)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("get_a  [ask, or allow for some arguments"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("send  [allow, or deny for some arguments"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("\nALLOW"), "{rendered}");
     }
 
     #[test]
@@ -550,5 +683,53 @@ mod tests {
         assert!(run(false, None, &[rule("x", "allow"), rule("x", "deny")]).is_err());
         // Rewriting a constrained rule would silently drop its constraints.
         assert!(run(true, Some(&existing()), &[rule("pay", "allow")]).is_err());
+    }
+
+    #[test]
+    fn the_digest_changes_with_anything_that_was_reviewed() {
+        let digest = |service: &Value, grant: &Value, overrides: &[Value]| {
+            run_on(service, false, Some(grant), overrides)
+                .unwrap()
+                .digest
+        };
+        let (svc, base) = (service("mcp_remote"), existing());
+        let reviewed = digest(&svc, &base, &[]);
+        assert_eq!(digest(&svc, &base, &[]), reviewed);
+        let mut other_service = svc.clone();
+        other_service["service_revision"] = json!("s2");
+        let mut other_grant = base.clone();
+        other_grant["grant_revision"] = json!("g2");
+        let mut revoked = base.clone();
+        revoked["revoked_at"] = json!(1);
+        for changed in [
+            digest(&other_service, &base, &[]),
+            digest(&svc, &other_grant, &[]),
+            digest(&svc, &revoked, &[]),
+            digest(&svc, &base, &[rule("send", "deny")]),
+            run(false, None, &[]).unwrap().digest,
+        ] {
+            assert_ne!(changed, reviewed);
+        }
+        let restoring = run(false, Some(&revoked), &[]).unwrap();
+        assert!(restoring.restore && restoring.needs_acceptance().len() == 3);
+        assert!(restoring.render("t").contains("saving restores it"));
+    }
+
+    #[test]
+    fn only_an_explicit_yes_applies_a_plan() {
+        for (answer, expected) in [
+            ("y\n", true),
+            ("yes\n", true),
+            ("\n", false),
+            ("n\n", false),
+            ("", false),
+        ] {
+            let mut prompt = Vec::new();
+            assert_eq!(
+                ask_to_apply(&mut answer.as_bytes(), &mut prompt).unwrap(),
+                expected
+            );
+            assert!(String::from_utf8(prompt).unwrap().contains("[y/N]"));
+        }
     }
 }

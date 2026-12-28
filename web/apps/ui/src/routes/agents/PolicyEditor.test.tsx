@@ -1,212 +1,330 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { presetsFor, presetTool, service } from "@/test/utils";
-import { PolicyEditor } from "./PolicyEditor";
-import type { GrantDto } from "@/lib/types";
+import { fakePreview, grantDto, presetsFor, presetTool, ruleDto, service } from "@/test/utils";
+import type { GrantDto, HttpServicePresets, PolicyRuleInput, ServiceDto } from "@/lib/types";
+import { PolicyEditor, type EvaluateDraft } from "./PolicyEditor";
 
-const grant: GrantDto = {
-  id: "g1",
-  agent_id: "a1",
-  agent_slug: "claude",
-  service_id: "01SVC",
-  service_slug: "github",
-  vault_slug: "personal",
-  unknown_tool_action: "ask",
-  max_pending_approvals: 3,
-  deny_cooldown_seconds: 60,
-  revoked_at: null,
-  rules: [{ id: "r1", capability: "delete_repo", effect: "deny", constraints: {}, priority: 0 }],
-  created_at: 0,
-};
+const presets = presetsFor(
+  presetTool("list_repos", "read"),
+  presetTool("create_issue", "write", { source: "heuristic" }),
+  presetTool("delete_repo", "destructive", { flags: ["annotation_conflict"] }),
+);
+const deny = ruleDto("r1", "delete_repo", "deny", { priority: 0 });
+const grant = (over: Partial<GrantDto> = {}) => grantDto({ unknown_tool_action: "ask", rules: [deny], ...over });
 
 const effect = (tool: string, name: string) =>
   within(screen.getByRole("group", { name: `Effect for ${tool}` })).getByRole("button", { name });
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+const click = (name: string | RegExp) => userEvent.click(button(name));
+const dialog = () => screen.findByRole("dialog");
+const pressed = () =>
+  Object.fromEntries(
+    screen.getAllByRole("group", { name: /^Effect for/ }).map((g) => [
+      g.getAttribute("aria-label")!.slice("Effect for ".length),
+      within(g).queryByRole("button", { pressed: true })?.textContent ?? null,
+    ]),
+  );
+
+type Props = Parameters<typeof PolicyEditor>[0];
+
+/** An `evaluate` answering like the server would for `saved` on `svc`. */
+const evaluator = (svc: ServiceDto, saved: GrantDto | null) =>
+  vi.fn<EvaluateDraft>(async (unknown, rules) => fakePreview(svc.discovered_tools, saved, unknown, rules));
+
+function setup(over: Partial<Props> = {}) {
+  const svc = over.service ?? service();
+  const saved = over.grant === undefined ? grant() : over.grant;
+  const props: Props = {
+    service: svc,
+    grant: saved,
+    presets,
+    evaluate: evaluator(svc, saved),
+    onSave: vi.fn(),
+    onDraftChange: vi.fn(),
+    ...over,
+  };
+  const view = render(<PolicyEditor {...props} />);
+  return { ...view, props, onSave: vi.mocked(props.onSave), onDraftChange: vi.mocked(props.onDraftChange!) };
+}
+/** Until the draft on screen has been evaluated. */
+const settled = () => waitFor(() => expect(screen.queryByText(/^Checking which rule/)).not.toBeInTheDocument());
+
+/** Saves, confirming if asked to, and returns the submitted draft. */
+async function save(onSave: ReturnType<typeof setup>["onSave"], name: RegExp = /save policy/i) {
+  await click(name);
+  await waitFor(() => expect(onSave.mock.calls.length + screen.queryAllByRole("dialog").length).toBeGreaterThan(0));
+  const confirm = screen.queryByRole("dialog");
+  if (confirm) await userEvent.click(within(confirm).getByRole("button", { name }));
+  await waitFor(() => expect(onSave).toHaveBeenCalled());
+  return onSave.mock.lastCall![0];
+}
 
 describe("PolicyEditor", () => {
   it("shows existing effects as pressed toggles and saves the updated 3-state rules", async () => {
-    const onSave = vi.fn();
-    render(<PolicyEditor service={service()} grant={grant} onSave={onSave} />);
-
-    const del = screen.getByRole("group", { name: "Effect for delete_repo" });
-    expect(within(del).getByRole("button", { name: "deny" })).toHaveAttribute("aria-pressed", "true");
-
-    const list = screen.getByRole("group", { name: "Effect for list_repos" });
-    expect(within(list).getAllByRole("button").every((b) => b.getAttribute("aria-pressed") === "false")).toBe(true);
-    await userEvent.click(within(list).getByRole("button", { name: "allow" }));
-    expect(within(list).getByRole("button", { name: "allow" })).toHaveAttribute("aria-pressed", "true");
-
-    const create = screen.getByRole("group", { name: "Effect for create_issue" });
-    await userEvent.click(within(create).getByRole("button", { name: "ask" }));
-    await userEvent.click(within(create).getByRole("button", { name: "ask" })); // toggle off → inherit
-
+    const { onSave } = setup();
+    expect(pressed()).toEqual({ list_repos: null, create_issue: null, delete_repo: "deny" });
+    await userEvent.click(effect("list_repos", "allow"));
+    await userEvent.click(effect("create_issue", "ask"));
+    await userEvent.click(effect("create_issue", "ask")); // toggle off → inherit
     await userEvent.type(screen.getByLabelText("Custom capability glob"), "admin_*");
-    await userEvent.click(screen.getByRole("button", { name: /add glob/i }));
-    await userEvent.click(within(screen.getByRole("group", { name: "Effect for admin_*" })).getByRole("button", { name: "deny" }));
+    await click(/add glob/i);
+    await userEvent.click(effect("admin_*", "deny"));
 
-    await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
-    expect(onSave).toHaveBeenCalledWith({
+    expect(await save(onSave)).toMatchObject({
       settings: {}, // none edited
       rules: [
         { capability: "list_repos", effect: "allow" },
         { capability: "delete_repo", effect: "deny", priority: 0 },
         { capability: "admin_*", effect: "deny" },
       ],
-      expected_rule_ids: ["r1"],
+      expected_grant_revision: "rev1",
+      expected_service_revision: "s1",
     });
   });
 
   it("blocks saving when constraint JSON is invalid", async () => {
-    const onSave = vi.fn();
-    render(<PolicyEditor service={service()} grant={null} onSave={onSave} />);
-    await userEvent.click(within(screen.getByRole("group", { name: "Effect for list_repos" })).getByRole("button", { name: "allow" }));
-    await userEvent.click(screen.getByRole("button", { name: "Constraints for list_repos" }));
-    await userEvent.type(screen.getByLabelText("Constraints JSON for list_repos"), "not json");
-    await userEvent.click(screen.getByRole("button", { name: /create grant/i }));
-    expect(onSave).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert")).toHaveTextContent(/not valid JSON/);
-  });
-
-  it("keeps the draft and its starting rule IDs when newer props arrive", async () => {
-    const onSave = vi.fn();
-    const { rerender } = render(<PolicyEditor service={service()} grant={grant} onSave={onSave} />);
+    const { onSave } = setup({ grant: null });
     await userEvent.click(effect("list_repos", "allow"));
-    await userEvent.selectOptions(screen.getByLabelText("Unknown tool action"), "deny");
-    const newer = { ...grant, rules: [{ ...grant.rules[0]!, id: "r9" }] };
-    rerender(<PolicyEditor service={service()} grant={newer} onSave={onSave} />);
-    expect(effect("list_repos", "allow")).toHaveAttribute("aria-pressed", "true");
-    await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
-    expect(onSave).toHaveBeenCalledWith(
-      expect.objectContaining({ settings: { unknown_tool_action: "deny" }, expected_rule_ids: ["r1"] }),
-    );
+    await click("Constraints for list_repos");
+    await userEvent.type(screen.getByLabelText("Constraints JSON for list_repos"), "not json");
+    await click(/create grant/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/not valid JSON/);
+    expect(onSave).not.toHaveBeenCalled();
   });
 
-  it("sends every setting for a new Grant, matching the server's defaults", async () => {
-    const onSave = vi.fn();
-    render(<PolicyEditor service={service()} grant={null} onSave={onSave} />);
-    await userEvent.click(screen.getByRole("button", { name: /create grant/i }));
-    expect(onSave).toHaveBeenCalledWith({
-      settings: { unknown_tool_action: "deny", max_pending_approvals: 3, deny_cooldown_seconds: 300 },
-      rules: [],
-      expected_rule_ids: [],
+  it("keeps the draft and its starting revision when newer props arrive", async () => {
+    const { onSave, props, rerender } = setup();
+    await userEvent.click(effect("list_repos", "deny"));
+    await userEvent.selectOptions(screen.getByLabelText("Unknown tool action"), "deny");
+    rerender(<PolicyEditor {...props} grant={grant({ rules: [], grant_revision: "rev2" })} />);
+    expect(effect("list_repos", "deny")).toHaveAttribute("aria-pressed", "true");
+    expect(await save(onSave)).toMatchObject({
+      settings: { unknown_tool_action: "deny" },
+      expected_grant_revision: "rev1",
     });
   });
 
+  it("sends every setting for a new Grant, matching the server's defaults", async () => {
+    const { onSave } = setup({ grant: null });
+    const draft = await save(onSave, /create grant/i);
+    expect(draft).toMatchObject({
+      settings: { unknown_tool_action: "deny", max_pending_approvals: 3, deny_cooldown_seconds: 300 },
+      rules: [],
+      expected_service_revision: "s1",
+    });
+    expect(draft).not.toHaveProperty("expected_grant_revision");
+  });
+
   it("warns that ask cannot work on an HTTP Service", async () => {
-    render(<PolicyEditor service={service({ service_kind: "http_upstream", discovered_tools: [] })} grant={null} onSave={vi.fn()} />);
+    setup({ service: service({ service_kind: "http_upstream", discovered_tools: [] }), grant: null, presets: undefined });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     await userEvent.type(screen.getByLabelText("Custom capability glob"), "POST /**");
-    await userEvent.click(screen.getByRole("button", { name: /add glob/i }));
+    await click(/add glob/i);
     expect(screen.getByRole("alert")).toHaveTextContent(/do not support approvals yet/);
     await userEvent.click(effect("POST /**", "deny"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("keeps large integers in constraints, and drafts them as changed only when they are", async () => {
+    const json = '{"arg_equals":{"id":9007199254740993}}';
+    const rules = [
+      ruleDto("r1", "delete_repo", "deny", { constraints_json: json }),
+      ruleDto("r2", "delete_repo", "allow"),
+    ];
+    const { onSave, onDraftChange } = setup({ grant: grant({ rules }) });
+    await click("Constraints for delete_repo (rule 1 of 2)");
+    const box = screen.getByLabelText("Constraints JSON for delete_repo (rule 1 of 2)");
+    expect(box).toHaveTextContent("9007199254740993");
+    await userEvent.type(box, "  ");
+    expect(onDraftChange).toHaveBeenLastCalledWith(expect.objectContaining({ dirty: false }));
+    expect((await save(onSave)).rules[0]).toMatchObject({ constraints_from: "r1" });
+
+    onSave.mockClear();
+    await userEvent.clear(box);
+    await userEvent.click(box);
+    await userEvent.paste('{"arg_equals":{"id":9007199254740995}}');
+    expect(onDraftChange).toHaveBeenLastCalledWith(expect.objectContaining({ dirty: true }));
+    expect((await save(onSave)).rules).toEqual([
+      { capability: "delete_repo", effect: "deny", constraints_json: '{"arg_equals":{"id":9007199254740995}}', priority: 100 },
+      { capability: "delete_repo", effect: "allow", priority: 100 },
+    ]);
+  });
+
+  it("is read-only for a Grant the User may not manage", () => {
+    const { props } = setup({ grant: grant({ manageable: false }) });
+    expect(screen.getByText(/only they can change it/)).toBeInTheDocument();
+    expect(effect("list_repos", "deny")).toBeDisabled();
+    expect(button(/save policy/i)).toBeDisabled();
+    expect(props.evaluate).not.toHaveBeenCalled();
+  });
+
+  it("says when nothing on screen is in force", () => {
+    setup({ grant: grant({ status: "expired", expires_at: 1 }) });
+    expect(screen.getByRole("alert")).toHaveTextContent(/This Grant is expired.*would apply if the Grant were active/);
+  });
+});
+
+describe("PolicyEditor — effective access", () => {
+  it("does not hide that Read-Only bypasses an ask glob", async () => {
+    const { onSave } = setup({ grant: grant({ rules: [ruleDto("r1", "*", "ask")] }) });
+    await settled();
+    await click("Read-Only");
+    expect(button("Apply preset to uncovered tools (0)")).toBeDisabled();
+    await click("Replace discovered tool rules with preset");
+    // No rule is lost and no Allow glob exists, yet approval for list_repos disappears.
+    const review = await dialog();
+    expect(within(review).queryByRole("list", { name: "Changed rules" })).not.toBeInTheDocument();
+    expect(within(review).getByRole("list", { name: "Newly allowed" })).toHaveTextContent("list_repos");
+    expect(within(review).getByRole("alert")).toHaveTextContent("* = ask");
+    expect(pressed().list_repos).toBeNull();
+    await click("Replace in draft");
+    await waitFor(() => expect(pressed().list_repos).toBe("allow"));
+
+    // Saving asks again, about the policy as a whole.
+    await click(/save policy/i);
+    expect(within(await dialog()).getByRole("list", { name: "Newly allowed" })).toHaveTextContent("list_repos");
+    await click("Cancel");
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("shows the Allow glob beneath a Deny that is cleared", async () => {
+    const rules = [ruleDto("r1", "*", "allow"), ruleDto("r2", "delete_repo", "deny")];
+    const { onSave } = setup({ grant: grant({ unknown_tool_action: "deny", rules }) });
+    await settled();
+    expect(screen.getAllByText(/^allow by/)).toHaveLength(2);
+    await userEvent.click(effect("delete_repo", "deny"));
+    // No claim until the server has evaluated the edit, then the right one.
+    expect(screen.queryByText(/calls are denied/)).not.toBeInTheDocument();
+    expect(await screen.findByText("Every tool is covered by a rule.")).toBeInTheDocument();
+    expect(screen.getAllByText(/^allow by/)).toHaveLength(3);
+    expect(screen.queryByText("no rule")).not.toBeInTheDocument();
+    await click(/save policy/i);
+    const confirm = await dialog();
+    expect(within(confirm).getByRole("list", { name: "Newly allowed" })).toHaveTextContent("delete_repo");
+    expect(within(confirm).getByRole("list", { name: "Removed protections" })).toHaveTextContent("delete_repo = deny");
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("asks before a constrained glob is changed", async () => {
+    const glob = ruleDto("r1", "list_*", "allow", { constraints_json: '{"arg_equals":{"n":1}}' });
+    const { onSave } = setup({ grant: grant({ rules: [glob] }) });
+    await settled();
+    // Covered, and neither allowed nor denied outright.
+    expect(screen.getByText("ask, or allow for some arguments")).toBeInTheDocument();
+    await click("Constraints for list_*");
+    const box = screen.getByLabelText("Constraints JSON for list_*");
+    await userEvent.clear(box);
+    expect(screen.queryByText(/for some arguments/)).not.toBeInTheDocument();
+    await click(/save policy/i);
+    expect(await dialog()).toHaveTextContent("list_* = allow");
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("saves a tightening without asking", async () => {
+    const { onSave } = setup({ grant: grant({ rules: [ruleDto("r1", "list_repos", "allow")] }) });
+    await userEvent.click(effect("list_repos", "deny"));
+    await click(/save policy/i);
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("refuses to describe or save a change to a Grant or Service that moved on", async () => {
+    const onStale = vi.fn();
+    const evaluate: EvaluateDraft = async (unknown, rules) => ({
+      ...fakePreview(service().discovered_tools, grant(), unknown, rules),
+      grant_revision: "rev2",
+    });
+    const { onSave } = setup({ evaluate, onStale });
+    await click(/save policy/i);
+    await waitFor(() => expect(onStale).toHaveBeenCalled());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("makes no claims, and does not save, when the draft cannot be evaluated", async () => {
+    const evaluate = async () => Promise.reject(new Error("offline"));
+    const { onSave } = setup({ evaluate });
+    expect(await screen.findByText(/could not be checked: offline/)).toBeInTheDocument();
+    expect(screen.queryByText("no rule")).not.toBeInTheDocument();
+    expect(button("Uncovered")).toBeDisabled();
+    expect(button("Deny remaining")).toBeDisabled();
+    await click(/save policy/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    expect(onSave).not.toHaveBeenCalled();
+  });
 });
 
 describe("PolicyEditor — Grant Presets and review", () => {
-  const decided = { capability: "delete_repo", effect: "deny" as const };
-  const presets = presetsFor(
-    presetTool("list_repos", "read"),
-    presetTool("create_issue", "write", { source: "heuristic" }),
-    presetTool("delete_repo", "destructive", { flags: ["annotation_conflict"], decided_by: decided }),
-  );
-  const button = (name: string | RegExp) => screen.getByRole("button", { name });
-  const click = (name: string | RegExp) => userEvent.click(button(name));
-  const pressed = () =>
-    Object.fromEntries(
-      screen.getAllByRole("group", { name: /^Effect for/ }).map((g) => [
-        g.getAttribute("aria-label")!.slice("Effect for ".length),
-        within(g).queryByRole("button", { pressed: true })?.textContent ?? null,
-      ]),
-    );
-  const setup = (over: Partial<Parameters<typeof PolicyEditor>[0]> = {}) => {
-    const onSave = vi.fn();
-    const onDirtyChange = vi.fn();
-    render(
-      <PolicyEditor service={service()} grant={grant} presets={presets} onSave={onSave} onDirtyChange={onDirtyChange} {...over} />,
-    );
-    return { onSave, onDirtyChange };
-  };
-
-  it("stages a preset for a new Grant, which is saved only on request", async () => {
-    const { onSave, onDirtyChange } = setup({ grant: null });
-    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  it("stages a preset for a new Grant, which is saved only after confirmation", async () => {
+    const { onSave, onDraftChange } = setup({ grant: null });
+    expect(onDraftChange).toHaveBeenLastCalledWith(expect.objectContaining({ dirty: false }));
     await click("Read + Ask-to-Act");
     await click("Replace discovered tool rules with preset");
     expect(pressed()).toEqual({ list_repos: "allow", create_issue: "ask", delete_repo: "deny" });
     expect(screen.getByText(/staged: 1 allow, 1 ask, 1 deny \(1 flagged\)/)).toBeInTheDocument();
-    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(onDraftChange).toHaveBeenLastCalledWith(expect.objectContaining({ dirty: true }));
+    await click(/create grant/i);
+    const confirm = await dialog();
+    expect(confirm).toHaveTextContent("could call this tool without approval");
+    expect(within(confirm).getByRole("list", { name: "Looser tools" })).toHaveTextContent("create_issue: no Grant → ask");
+    // Each tool is mentioned once, not again as a rule.
+    expect(within(confirm).queryByRole("list", { name: "Looser rules" })).not.toBeInTheDocument();
+    await click("Cancel");
     expect(onSave).not.toHaveBeenCalled();
     await click(/undo bulk change/i);
     expect(pressed()).toEqual({ list_repos: null, create_issue: null, delete_repo: null });
-    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
   });
 
-  it("confirms before a preset replaces rules, warning about Allow globs that stay", async () => {
-    const rule = (id: string, capability: string, effect: "allow" | "deny") => ({
-      id,
-      capability,
-      effect,
-      constraints: {},
-      priority: 1,
-    });
-    setup({ grant: { ...grant, rules: [rule("r1", "list_repos", "deny"), rule("r2", "create_*", "allow")] } });
+  it("lists replaced rules and custom rules that stay", async () => {
+    const rules = [ruleDto("r1", "list_repos", "deny"), ruleDto("r2", "create_*", "allow")];
+    setup({ grant: grant({ rules }) });
     await click("Read-Only");
     await click("Replace discovered tool rules with preset");
-    const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByRole("list", { name: "Changed rules" })).toHaveTextContent("list_repos: deny → allow");
-    expect(within(dialog).getByRole("alert")).toHaveTextContent("create_*");
-    expect(pressed().list_repos).toBe("deny");
+    const review = await dialog();
+    expect(within(review).getByRole("list", { name: "Changed rules" })).toHaveTextContent("list_repos: deny → allow");
+    expect(within(review).getByRole("alert")).toHaveTextContent("create_* = allow");
     await click("Replace in draft");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(pressed()).toEqual({ list_repos: "allow", create_issue: "deny", delete_repo: "deny", "create_*": "allow" });
     expect(screen.getByLabelText("Unknown tool action")).toHaveValue("deny");
   });
 
-  it("fills uncovered tools without touching covered ones, and not on top of unsaved globs", async () => {
-    const ask = { capability: "*", effect: "ask" as const };
-    const underGlob = presetsFor(...presets.tools.map((t) => ({ ...t, decided_by: ask })));
-    const starred = { ...grant, rules: [{ ...grant.rules[0]!, capability: "*", effect: "ask" as const }] };
-    const { rerender } = render(<PolicyEditor service={service()} grant={starred} presets={underGlob} onSave={vi.fn()} />);
-    await click("Read + Ask-to-Act");
-    expect(button("Apply preset to uncovered tools (0)")).toBeDisabled();
-    expect(screen.getAllByText(/ask by glob/)).toHaveLength(3);
-    expect(screen.queryByText("no rule")).not.toBeInTheDocument();
-
-    rerender(<PolicyEditor key="2" service={service()} grant={grant} presets={presets} onSave={vi.fn()} />);
+  it("fills uncovered tools, taking unsaved globs into account", async () => {
+    setup();
+    await settled();
     expect(screen.getAllByText("no rule")).toHaveLength(2);
     await click("Read + Ask-to-Act");
     await userEvent.type(screen.getByLabelText("Custom capability glob"), "list_*");
     await click(/add glob/i);
-    expect(button(/uncovered tools \(2\)/)).toBeDisabled();
-    await click("Remove list_*");
-    await click(/uncovered tools \(2\)/);
-    expect(pressed()).toEqual({ list_repos: "allow", create_issue: "ask", delete_repo: "deny" });
+    expect(button("Apply preset to uncovered tools (…)")).toBeDisabled();
+    await click(await screen.findByRole("button", { name: /uncovered tools \(1\)/ }).then((b) => b.textContent!));
+    expect(pressed()).toEqual({ list_repos: null, create_issue: "ask", delete_repo: "deny", "list_*": "ask" });
     expect(screen.getByLabelText("Unknown tool action")).toHaveValue("ask");
   });
 
   it("denies the remaining tools explicitly", async () => {
     const { onSave } = setup();
-    expect(screen.getByText(/2 tools have no rule, so each call requires approval/)).toBeInTheDocument();
+    expect(await screen.findByText(/2 tools have no matching rule, so each call requires approval/)).toBeInTheDocument();
     await click("Deny remaining");
     expect(pressed()).toEqual({ list_repos: "deny", create_issue: "deny", delete_repo: "deny" });
-    expect(screen.queryByText(/have no rule/)).not.toBeInTheDocument();
-    await click(/save policy/i);
-    expect(onSave.mock.calls[0]![0].rules).toHaveLength(3);
+    expect((await save(onSave)).rules).toHaveLength(3);
   });
 
   it("keeps filtered rows in place while they are edited", async () => {
     setup();
+    await settled();
     await click(/^Uncovered/);
     expect(Object.keys(pressed())).toEqual(["list_repos", "create_issue"]);
     await userEvent.click(effect("list_repos", "ask"));
     expect(pressed()).toEqual({ list_repos: "ask", create_issue: null });
-    expect(button(/^Uncovered/)).toHaveTextContent("1");
+    await waitFor(() => expect(button(/^Uncovered/)).toHaveTextContent("1"));
     await userEvent.selectOptions(screen.getByLabelText("Filter by effect"), "inherit");
     expect(Object.keys(pressed())).toEqual(["create_issue"]);
     expect(screen.getByText(/1 changed rule is hidden by the filter/)).toBeInTheDocument();
     await userEvent.selectOptions(screen.getByLabelText("Filter by effect"), "any");
     await click(/^Flagged/);
+    expect(Object.keys(pressed())).toEqual(["delete_repo"]);
+    await userEvent.selectOptions(screen.getByLabelText("Filter by reason"), "conflict (1)");
     expect(Object.keys(pressed())).toEqual(["delete_repo"]);
     await click(/^All \d/);
     await userEvent.type(screen.getByLabelText("Search rules"), "OPEN AN");
@@ -217,9 +335,9 @@ describe("PolicyEditor — Grant Presets and review", () => {
     setup();
     await userEvent.type(screen.getByLabelText("Search rules"), "repo");
     await click("Shown allow");
-    const dialog = screen.getByRole("dialog");
-    expect(dialog).toHaveTextContent("delete_repo");
-    expect(dialog).not.toHaveTextContent("list_repos");
+    const review = await dialog();
+    expect(review).toHaveTextContent("delete_repo");
+    expect(review).not.toHaveTextContent("list_repos");
     await click("Cancel");
     expect(pressed()).toEqual({ list_repos: null, delete_repo: "deny" });
     await click("Shown allow");
@@ -230,20 +348,20 @@ describe("PolicyEditor — Grant Presets and review", () => {
     expect(screen.getByText(/allows 1 destructive or flagged tool without approval/)).toBeInTheDocument();
   });
 
-  it("claims nothing about coverage, and confirms every bulk Allow, until tools are classified", async () => {
-    setup({ presets: undefined, presetsError: "offline" });
-    expect(screen.getByText(/Presets are unavailable: offline/)).toBeInTheDocument();
-    expect(screen.queryByText(/no rule/)).not.toBeInTheDocument();
-    expect(button("Uncovered")).toBeDisabled();
-    await click("All allow");
-    expect(screen.getByRole("dialog")).toHaveTextContent("list_repos");
-    expect(pressed().list_repos).toBeNull();
+  it("only lets unclassified tools be tightened, and applies no preset to them", async () => {
+    const rules = [ruleDto("r1", "list_repos", "allow")];
+    setup({ grant: grant({ rules }), presets: undefined, presetsUnavailable: "this Service is disabled." });
+    expect(screen.getByText(/Presets are unavailable: this Service is disabled/)).toBeInTheDocument();
+    expect(button("Read-Only")).toBeDisabled();
+    expect(button("All allow")).toBeDisabled();
+    for (const name of ["allow", "ask", "deny"]) expect(effect("create_issue", name)).toBeDisabled();
+    expect(effect("list_repos", "ask")).toBeDisabled();
+    await userEvent.click(effect("list_repos", "deny"));
+    expect(pressed().list_repos).toBe("deny");
   });
 
   it("offers nothing to apply without a catalog, and says when hints are missing", () => {
-    const { unmount } = render(
-      <PolicyEditor service={service({ discovered_tools: [] })} grant={null} presets={presetsFor()} onSave={vi.fn()} />,
-    );
+    const { unmount } = setup({ service: service({ discovered_tools: [] }), grant: null, presets: presetsFor() });
     for (const name of ["Read-Only", "Read + Ask-to-Act", "Ask Everything"]) {
       expect(button(name)).toBeDisabled();
       expect(button(name)).toHaveAttribute("title", "Sync tools first");
@@ -253,42 +371,93 @@ describe("PolicyEditor — Grant Presets and review", () => {
     expect(screen.getByText(/No MCP annotations cached/)).toBeInTheDocument();
   });
 
-  it("offers only Read-Only on HTTP Services", async () => {
-    const http = { ...presetsFor(), service_kind: "http_upstream" as const, supported_presets: ["read_only" as const] };
-    const { onSave } = setup({
-      service: service({ service_kind: "http_upstream", discovered_tools: [] }),
-      grant: null,
-      presets: {
-        ...http,
-        read_only: [
-          { capability: "GET /**", effect: "allow" },
-          { capability: "HEAD /**", effect: "allow" },
-        ],
-      },
+  describe("on HTTP Services", () => {
+    const http: HttpServicePresets = {
+      service_kind: "http_upstream",
+      service_revision: "s1",
+      tools_synced_at: null,
+      has_annotations: false,
+      supported_presets: ["read_only"],
+      unknown_tool_action: "deny",
+      tools: [],
+      read_only: [
+        { capability: "GET /**", effect: "allow" },
+        { capability: "HEAD /**", effect: "allow" },
+      ],
+    };
+    const svc = service({ service_kind: "http_upstream", discovered_tools: [] });
+
+    it("offers only Read-Only", async () => {
+      const { onSave } = setup({ service: svc, grant: null, presets: http });
+      for (const name of ["Read + Ask-to-Act", "Ask Everything"]) {
+        expect(button(name)).toBeDisabled();
+        expect(button(name)).toHaveAttribute("title", "HTTP Services do not support approvals yet");
+      }
+      await click("Read-Only");
+      await click("Replace all rules with Read-Only");
+      expect((await save(onSave, /create grant/i)).rules).toEqual(http.read_only);
     });
-    for (const name of ["Read + Ask-to-Act", "Ask Everything"]) {
-      expect(button(name)).toBeDisabled();
-      expect(button(name)).toHaveAttribute("title", "HTTP Services do not support approvals yet");
-    }
-    await click("Read-Only");
-    await click("Apply preset");
-    await click(/create grant/i);
-    expect(onSave.mock.calls[0]![0].rules).toEqual([
-      { capability: "GET /**", effect: "allow" },
-      { capability: "HEAD /**", effect: "allow" },
-    ]);
+
+    it("replaces every rule after listing them, leaving no write allowed", async () => {
+      const rules = [
+        ruleDto("r1", "POST /**", "allow"),
+        ruleDto("r2", "GET /**", "deny", { constraints_json: '{"forbidden_keys":["x"]}' }),
+      ];
+      const { onSave } = setup({ service: svc, grant: grant({ rules }), presets: http });
+      await click("Read-Only");
+      await click("Replace all rules with Read-Only");
+      const lost = within(await dialog()).getByRole("list", { name: "Changed rules" });
+      expect(lost).toHaveTextContent("POST /**: allow → removed");
+      expect(lost).toHaveTextContent("GET /**: deny (constrained) → allow");
+      await click("Replace in draft");
+      await waitFor(() => expect(pressed()).toEqual({ "GET /**": "allow", "HEAD /**": "allow" }));
+      expect(await save(onSave)).toMatchObject({ settings: { unknown_tool_action: "deny" }, rules: http.read_only });
+    });
   });
 
   it("does not let an unsupported tool name get a rule, or pass for another name", async () => {
     const name = "list_\u202erepos";
     const bad = presetTool(name, "read", { supported: false, flags: ["unsupported_name"] });
-    const tools = [{ name, capability: name, description: null }];
+    const tools = [{ name, capability: name, callable: true, description: null }];
     setup({ service: service({ discovered_tools: tools }), grant: null, presets: presetsFor(bad) });
     expect(effect("list_\\u{202e}repos", "allow")).toBeDisabled();
     expect(button("All allow")).toBeDisabled();
-    expect(button("Deny remaining")).toBeDisabled();
     expect(screen.getByText("unsupported name")).toBeInTheDocument();
+    await settled();
+    expect(button("Deny remaining")).toBeDisabled();
     await click("Ask Everything");
     expect(button("Apply preset to uncovered tools (0)")).toBeDisabled();
+  });
+
+  describe("with a tool named like a prompt", () => {
+    const tools = [...service().discovered_tools, { name: "prompt:x", capability: "prompt:x", callable: false, description: null }];
+    const svc = service({ discovered_tools: tools });
+    const rules = [ruleDto("r1", "prompt:x", "deny"), ruleDto("r2", "prompt:*", "allow")];
+    let onSave: ReturnType<typeof setup>["onSave"];
+    const withPresets = (over: Partial<Props>) => ({ onSave } = setup({ service: svc, grant: grant({ rules }), ...over }));
+    beforeEach(() => vi.clearAllMocks());
+
+    it.each([
+      ["loading", { presets: undefined }],
+      ["failed", { presets: undefined, presetsUnavailable: "offline" }],
+      ["loaded", { presets }],
+    ])("keeps the prompt's rules as custom rules while presets are %s", async (_, over) => {
+      withPresets(over);
+      expect(screen.getByText(/MAST never calls this tool/)).toHaveTextContent("prompt:x");
+      expect(button("Remove prompt:x")).toBeInTheDocument();
+      expect((await save(onSave)).rules.map((r: PolicyRuleInput) => `${r.capability}=${r.effect}`)).toEqual([
+        "prompt:x=deny",
+        "prompt:*=allow",
+      ]);
+    });
+
+    it("never replaces them with a preset", async () => {
+      withPresets({ presets });
+      await click("Read-Only");
+      await click("Replace discovered tool rules with preset");
+      expect(within(await dialog()).queryByRole("list", { name: "Changed rules" })).not.toBeInTheDocument();
+      await click("Replace in draft");
+      await waitFor(() => expect(pressed()).toMatchObject({ "prompt:x": "deny", list_repos: "allow" }));
+    });
   });
 });

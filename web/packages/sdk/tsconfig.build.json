@@ -7,5 +7,5 @@
     "declaration": true,
     "sourceMap": false
   },
-  "exclude": ["src/**/*.test.ts"]
+  "exclude": ["src/**/*.test.ts", "src/**/*.typetest.ts"]
 }

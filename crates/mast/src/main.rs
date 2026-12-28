@@ -164,6 +164,10 @@ enum Command {
         /// Path to manifest JSON file (or `-` to read from stdin).
         #[arg(short = 'f', long)]
         file: PathBuf,
+        /// Restore Grants in the manifest that were revoked. Without it, a revoked Grant stops
+        /// the run.
+        #[arg(long)]
+        restore_revoked: bool,
         #[command(flatten)]
         remote: RemoteArgs,
     },
@@ -427,8 +431,8 @@ enum GrantCommand {
         #[command(flatten)]
         remote: RemoteArgs,
     },
-    /// Create a Grant, or replace the Policy Rules of an existing one. Restores a revoked
-    /// Grant once its new rules are saved.
+    /// Create a Grant, or replace the Policy Rules of an existing one. Shows the result and
+    /// asks before allowing calls, dropping rules or restoring a revoked Grant.
     Set {
         #[arg(long)]
         agent: String,
@@ -444,15 +448,21 @@ enum GrantCommand {
         /// --rule options override it. Check the result with --dry-run first.
         #[arg(long, value_parser = parse_preset, value_name = "read-only|read-ask|ask-all")]
         preset: Option<GrantPreset>,
-        /// Keep the Grant's rules and apply the preset only to tools no rule covers.
+        /// Keep an active Grant's rules and apply the preset only to tools no rule covers.
+        /// MCP Services only.
         #[arg(long, requires = "preset")]
         new_only: bool,
         /// Refresh the tool catalog from the upstream first.
         #[arg(long, conflicts_with = "dry_run")]
         sync: bool,
-        /// Print the effective decision for every tool and save nothing.
+        /// Print the effective decision for every tool, what would change and a plan digest,
+        /// and save nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Apply only if planning again gives the plan with this digest, from --dry-run.
+        /// Required to allow calls, drop rules or restore a Grant without a terminal.
+        #[arg(long, conflicts_with = "dry_run", value_name = "DIGEST")]
+        plan_digest: Option<String>,
         /// Repeatable rule in the form `<capability>=allow|ask|deny` (e.g. `list_*=allow`, `GET /v1/**=allow`).
         /// `*` stops at `/`; use `**` to match nested paths.
         #[arg(long = "rule")]
@@ -997,6 +1007,7 @@ async fn main() -> ExitCode {
                 new_only,
                 sync,
                 dry_run,
+                plan_digest,
                 rules,
                 remote,
             } => {
@@ -1011,6 +1022,7 @@ async fn main() -> ExitCode {
                         new_only,
                         sync,
                         dry_run,
+                        plan_digest,
                         rules,
                     },
                 )
@@ -1035,7 +1047,11 @@ async fn main() -> ExitCode {
                 remote::bundle_create(&(&remote).into(), &slug, &name, &description, &entries).await
             }
         },
-        Command::Apply { file, remote } => remote::apply(&(&remote).into(), &file).await,
+        Command::Apply {
+            file,
+            restore_revoked,
+            remote,
+        } => remote::apply(&(&remote).into(), &file, restore_revoked).await,
         Command::Recovery { command } => match command {
             RecoveryCommand::Export {
                 vault,

@@ -1,5 +1,7 @@
 //! Grants and 3-state Policy Rules.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
@@ -7,20 +9,24 @@ use http::StatusCode;
 use mast_core::*;
 use mast_policy::{MAX_CAPABILITY_BYTES, validate_constraints_json};
 use mast_store::{
-    AgentRepo, GrantListFilter, GrantPolicyUpdate, GrantRepo, ServiceRepo, VaultRepo,
+    AgentRepo, GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, NewGrant, RuleConstraints,
+    RuleDraft, ServiceRepo,
 };
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
 
 use super::{ApiJson, can_manage_grant_for, manageable_grant, service_with_role};
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{ToolNames, grant_dto, grant_dto_with};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::{audit_user, user_audit_event};
+use crate::vault_keys::audit_user;
 
 /// Bounds one policy save, which holds the write lock and audits every rule.
 const MAX_RULES_PER_GRANT: usize = 2000;
+/// Priorities survive a round trip through a JavaScript number.
+const MAX_PRIORITY: i64 = (1 << 53) - 1;
 
 #[derive(Deserialize)]
 pub struct ListQuery {
@@ -41,30 +47,11 @@ pub async fn list(
             .map(ServiceId::from),
         vault_id: None,
     };
-    // Grants on Vaults the caller owns plus inbound Grants on the caller's own Agents.
-    let mut found = state
+    // Grants on Vaults the caller owns or edits, plus every Grant of their own Agents.
+    let found = state
         .store
         .list_grants_for_user(&auth.user.id, &filter)
         .await?;
-    // Plus every Grant on Shared Vaults where the caller is `owner`/`editor`.
-    for (vault, role) in state.store.list_vaults_for_member(&auth.user.id).await? {
-        if !role.can_grant_any_agent() || vault.owner_user_id == auth.user.id {
-            continue;
-        }
-        let shared = GrantListFilter {
-            vault_id: Some(vault.id.clone()),
-            ..filter.clone()
-        };
-        found.extend(
-            state
-                .store
-                .list_grants_for_user(&vault.owner_user_id, &shared)
-                .await?,
-        );
-    }
-    let mut seen = std::collections::HashSet::new();
-    found.retain(|grant| seen.insert(grant.id.clone()));
-    found.sort_by(|a, b| (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str())));
     let mut grants = Vec::new();
     let mut tool_names = ToolNames::default();
     for grant in found {
@@ -77,27 +64,33 @@ pub async fn list(
 pub struct RuleInput {
     capability: String,
     effect: String,
+    /// Kept as text: parsing it here would round integers beyond 64 bits unnoticed.
     #[serde(default)]
-    constraints: Option<Map<String, Value>>,
-    /// Copies the stored constraints of this existing Policy Rule byte for byte, so a client
-    /// that did not edit them cannot corrupt them (JavaScript rounds large integers).
+    constraints: Option<Box<RawValue>>,
+    /// The same object as JSON text, for clients that cannot represent its numbers.
+    #[serde(default)]
+    constraints_json: Option<String>,
+    /// Copies the stored constraints of this existing Policy Rule byte for byte.
     #[serde(default)]
     constraints_from: Option<String>,
     priority: Option<i64>,
 }
 
-fn build_rules(
-    grant_id: &GrantId,
-    inputs: Vec<RuleInput>,
-    existing: &[PolicyRule],
-) -> ApiResult<Vec<PolicyRule>> {
+/// Validates rules as sent. `existing` are the rules `constraints_from` may refer to; the
+/// store resolves the reference again under the write lock.
+pub fn draft_rules(inputs: Vec<RuleInput>, existing: &[PolicyRule]) -> ApiResult<Vec<RuleDraft>> {
     if inputs.len() > MAX_RULES_PER_GRANT {
         return Err(ApiError::validation(format!(
             "a Grant may hold at most {MAX_RULES_PER_GRANT} Policy Rules (got {})",
             inputs.len()
         )));
     }
-    let now = now_ms();
+    let by_id: HashMap<_, _> = existing
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect();
+    // Constraints never change under an ID, so each referenced rule is checked once.
+    let mut checked: HashMap<String, Result<(), String>> = HashMap::new();
     inputs
         .into_iter()
         .enumerate()
@@ -123,44 +116,53 @@ fn build_rules(
             }
             let effect = PolicyEffect::parse(&input.effect)
                 .ok_or_else(|| invalid("effect must be allow, ask, or deny".into()))?;
-            let constraints_json = match (input.constraints, input.constraints_from) {
-                (Some(_), Some(_)) => {
+            let priority = input.priority.unwrap_or(100);
+            if !(-MAX_PRIORITY..=MAX_PRIORITY).contains(&priority) {
+                return Err(invalid("priority must be within ±(2^53 - 1)".into()));
+            }
+            let text = match (
+                input.constraints,
+                input.constraints_json,
+                input.constraints_from,
+            ) {
+                (None, None, None) => "{}".to_owned(),
+                (Some(raw), None, None) => raw.get().to_owned(),
+                (None, Some(text), None) => text,
+                (None, None, Some(id)) => {
+                    let check = checked.entry(id.clone()).or_insert_with(|| {
+                        by_id.get(id.as_str()).map_or(Ok(()), |rule| {
+                            validate_constraints_json(&rule.constraints_json)
+                        })
+                    });
+                    check
+                        .clone()
+                        .map_err(|problem| invalid(format!("invalid constraints: {problem}")))?;
+                    return Ok(RuleDraft {
+                        capability,
+                        effect,
+                        constraints: RuleConstraints::CopyOf(id.into()),
+                        priority,
+                    });
+                }
+                _ => {
                     return Err(invalid(
-                        "use either constraints or constraints_from, not both".into(),
+                        "use only one of constraints, constraints_json and constraints_from".into(),
                     ));
                 }
-                (None, Some(id)) => existing
-                    .iter()
-                    .find(|rule| rule.id.as_str() == id)
-                    .map(|rule| rule.constraints_json.clone())
-                    .ok_or_else(|| {
-                        ApiError::conflict(format!(
-                            "rules[{index}]: constraints_from names a Policy Rule that is no \
-                             longer on this Grant; reload and retry"
-                        ))
-                    })?,
-                (constraints, None) => Value::Object(constraints.unwrap_or_default()).to_string(),
             };
-            validate_constraints_json(&constraints_json)
+            validate_constraints_json(&text)
                 .map_err(|problem| invalid(format!("invalid constraints: {problem}")))?;
-            Ok(PolicyRule {
-                id: PolicyRuleId::new(),
-                grant_id: grant_id.clone(),
+            // Validated as exactly representable, so this only drops formatting.
+            let constraints = serde_json::from_str::<Value>(&text)
+                .map_err(|_| invalid("constraints are not valid JSON".into()))?
+                .to_string();
+            Ok(RuleDraft {
                 capability,
                 effect,
-                constraints_json,
-                priority: input.priority.unwrap_or(100),
-                created_at: now,
-                updated_at: now,
+                constraints: RuleConstraints::Json(constraints),
+                priority,
             })
         })
-        .collect()
-}
-
-fn audited_rules(rules: &[PolicyRule]) -> Value {
-    rules
-        .iter()
-        .map(|r| json!({ "capability": r.capability, "effect": r.effect.as_str() }))
         .collect()
 }
 
@@ -172,9 +174,10 @@ pub struct CreateBody {
     max_pending_approvals: Option<i64>,
     deny_cooldown_seconds: Option<i64>,
     rules: Option<Vec<RuleInput>>,
+    expected_service_revision: Option<String>,
 }
 
-fn parse_unknown(raw: &str) -> ApiResult<UnknownToolAction> {
+pub fn parse_unknown(raw: &str) -> ApiResult<UnknownToolAction> {
     UnknownToolAction::parse(raw)
         .ok_or_else(|| ApiError::validation("unknown_tool_action must be deny or ask"))
 }
@@ -197,7 +200,7 @@ pub async fn create(
     ApiJson(body): ApiJson<CreateBody>,
 ) -> ApiResult<Response> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (vault, service, role) = service_with_role(&state, &auth, body.service_id.trim()).await?;
+    let (_, service, role) = service_with_role(&state, &auth, body.service_id.trim()).await?;
     // Opt-in cross-user Grants: an `owner`/`editor` of the Service's Vault may grant
     // ANY active Agent, including other Users' Agents; a plain `member` only their own.
     // Disabled or missing Agents are refused.
@@ -232,26 +235,14 @@ pub async fn create(
         updated_at: now,
     };
     validate_limits(grant.max_pending_approvals, grant.deny_cooldown_seconds)?;
-    let rules = build_rules(&grant.id, body.rules.unwrap_or_default(), &[])?;
-    let event = user_audit_event(
-        &auth.user.id,
-        "grant.created",
-        AuditDecision::Info,
-        "grant created",
-        Some(&vault.id),
-        Some(&service.id),
-        json!({
-            "grant_id": grant.id,
-            "agent_id": agent.id,
-            "cross_user": agent.owner_user_id != auth.user.id,
-            "unknown_tool_action": grant.unknown_tool_action.as_str(),
-            "rule_count": rules.len(),
-            "rules": audited_rules(&rules),
-        }),
-    );
+    let rules = draft_rules(body.rules.unwrap_or_default(), &[])?;
     state
         .store
-        .create_grant_with_rules(&grant, &rules, event)
+        .create_grant_policy(NewGrant {
+            grant: grant.clone(),
+            rules,
+            expected_service_revision: body.expected_service_revision,
+        })
         .await?;
     let dto = grant_dto(&*state.store, &grant, &auth.user.id).await?;
     Ok((StatusCode::CREATED, Json(json!({ "grant": dto }))).into_response())
@@ -262,9 +253,12 @@ pub struct PatchBody {
     unknown_tool_action: Option<String>,
     max_pending_approvals: Option<i64>,
     deny_cooldown_seconds: Option<i64>,
+    /// `false` restores the Grant and requires `expected_grant_revision`.
     revoked: Option<bool>,
+    expected_grant_revision: Option<String>,
 }
 
+/// Changes only the fields sent, leaving a concurrent change to the others alone.
 pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -272,46 +266,63 @@ pub async fn patch(
     ApiJson(body): ApiJson<PatchBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (_, mut grant) = manageable_grant(&state, &auth, &id).await?;
-    if let Some(raw) = body.unknown_tool_action {
-        grant.unknown_tool_action = parse_unknown(&raw)?;
+    let (_, grant) = manageable_grant(&state, &auth, &id).await?;
+    let settings = Settings {
+        unknown_tool_action: body.unknown_tool_action,
+        max_pending_approvals: body.max_pending_approvals,
+        deny_cooldown_seconds: body.deny_cooldown_seconds,
+    };
+    let expected = GrantExpectation {
+        grant_revision: body.expected_grant_revision,
+        ..GrantExpectation::default()
+    };
+    let write = settings.write(&auth, &grant, "grant.updated", None, body.revoked, expected)?;
+    save(&state, &auth, write).await
+}
+
+struct Settings {
+    unknown_tool_action: Option<String>,
+    max_pending_approvals: Option<i64>,
+    deny_cooldown_seconds: Option<i64>,
+}
+
+impl Settings {
+    fn write(
+        self,
+        auth: &AuthUser,
+        grant: &Grant,
+        event_type: &'static str,
+        rules: Option<Vec<RuleDraft>>,
+        revoked: Option<bool>,
+        expected: GrantExpectation,
+    ) -> ApiResult<GrantWrite> {
+        validate_limits(
+            self.max_pending_approvals
+                .unwrap_or(grant.max_pending_approvals),
+            self.deny_cooldown_seconds
+                .unwrap_or(grant.deny_cooldown_seconds),
+        )?;
+        Ok(GrantWrite {
+            actor: auth.user.id.clone(),
+            grant_id: grant.id.clone(),
+            unknown_tool_action: self
+                .unknown_tool_action
+                .as_deref()
+                .map(parse_unknown)
+                .transpose()?,
+            max_pending_approvals: self.max_pending_approvals,
+            deny_cooldown_seconds: self.deny_cooldown_seconds,
+            rules,
+            revoked,
+            expected,
+            event_type,
+            now_ms: now_ms(),
+        })
     }
-    if let Some(max) = body.max_pending_approvals {
-        grant.max_pending_approvals = max;
-    }
-    if let Some(cooldown) = body.deny_cooldown_seconds {
-        grant.deny_cooldown_seconds = cooldown;
-    }
-    validate_limits(grant.max_pending_approvals, grant.deny_cooldown_seconds)?;
-    let now = now_ms();
-    let revoking = matches!(body.revoked, Some(true));
-    match body.revoked {
-        Some(true) if grant.revoked_at.is_none() => grant.revoked_at = Some(now),
-        Some(false) => grant.revoked_at = None,
-        _ => {}
-    }
-    grant.updated_at = now;
-    state.store.update_grant(&grant).await?;
-    if revoking {
-        let _ = mast_store::ApprovalRepo::revoke_leases_for_grant(&*state.store, &grant.id, now)
-            .await?;
-    }
-    let vault_id = state
-        .store
-        .get_service_by_id(&grant.service_id)
-        .await?
-        .map(|s| s.vault_id);
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "grant.updated",
-        AuditDecision::Info,
-        "grant updated",
-        vault_id.as_ref(),
-        Some(&grant.service_id),
-        json!({ "grant_id": grant.id, "revoked": grant.revoked_at.is_some() }),
-    )
-    .await?;
+}
+
+async fn save(state: &AppState, auth: &AuthUser, write: GrantWrite) -> ApiResult<Json<Value>> {
+    let grant = state.store.write_grant_policy(write).await?;
     Ok(Json(
         json!({ "grant": grant_dto(&*state.store, &grant, &auth.user.id).await? }),
     ))
@@ -324,9 +335,18 @@ pub struct RulesBody {
     max_pending_approvals: Option<i64>,
     deny_cooldown_seconds: Option<i64>,
     expected_rule_ids: Option<Vec<String>>,
+    expected_grant_revision: Option<String>,
+    expected_service_revision: Option<String>,
+    /// Refuse with `409` if the Grant is revoked or expired when the write commits.
+    #[serde(default)]
+    require_active: bool,
+    /// Also restore the revoked Grant that `expected_grant_revision` identifies.
+    #[serde(default)]
+    restore: bool,
 }
 
-/// Saves settings and Policy Rules in one transaction. Never restores a revoked Grant.
+/// Saves settings and Policy Rules in one transaction. A revoked Grant stays revoked unless
+/// the request asks to restore exactly the revoked state it was planned against.
 pub async fn put_rules(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -334,53 +354,37 @@ pub async fn put_rules(
     ApiJson(body): ApiJson<RulesBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (vault, grant) = manageable_grant(&state, &auth, &id).await?;
-    let unknown_tool_action = body
-        .unknown_tool_action
-        .as_deref()
-        .map(parse_unknown)
-        .transpose()?;
-    validate_limits(
-        body.max_pending_approvals
-            .unwrap_or(grant.max_pending_approvals),
-        body.deny_cooldown_seconds
-            .unwrap_or(grant.deny_cooldown_seconds),
-    )?;
+    let (_, grant) = manageable_grant(&state, &auth, &id).await?;
+    if body.restore && body.require_active {
+        return Err(ApiError::validation(
+            "restore and require_active cannot be combined",
+        ));
+    }
     let existing = state.store.list_policy_rules(&grant.id).await?;
-    let rules = build_rules(&grant.id, body.rules, &existing)?;
-    let audit_event = user_audit_event(
-        &auth.user.id,
+    let rules = draft_rules(body.rules, &existing)?;
+    let settings = Settings {
+        unknown_tool_action: body.unknown_tool_action,
+        max_pending_approvals: body.max_pending_approvals,
+        deny_cooldown_seconds: body.deny_cooldown_seconds,
+    };
+    let expected = GrantExpectation {
+        rule_ids: body
+            .expected_rule_ids
+            .map(|ids| ids.into_iter().map(PolicyRuleId::from).collect()),
+        grant_revision: body.expected_grant_revision,
+        service_revision: body.expected_service_revision,
+        active: body.require_active,
+    };
+    let revoked = body.restore.then_some(false);
+    let write = settings.write(
+        &auth,
+        &grant,
         "grant.rules_replaced",
-        AuditDecision::Info,
-        "policy rules replaced",
-        Some(&vault.id),
-        Some(&grant.service_id),
-        json!({
-            "grant_id": grant.id,
-            "unknown_tool_action": unknown_tool_action
-                .unwrap_or(grant.unknown_tool_action)
-                .as_str(),
-            "rules": audited_rules(&rules),
-        }),
-    );
-    let grant = state
-        .store
-        .save_grant_policy(GrantPolicyUpdate {
-            grant_id: grant.id,
-            unknown_tool_action,
-            max_pending_approvals: body.max_pending_approvals,
-            deny_cooldown_seconds: body.deny_cooldown_seconds,
-            rules,
-            expected_rule_ids: body
-                .expected_rule_ids
-                .map(|ids| ids.into_iter().map(PolicyRuleId::from).collect()),
-            audit_event,
-            now_ms: now_ms(),
-        })
-        .await?;
-    Ok(Json(
-        json!({ "grant": grant_dto(&*state.store, &grant, &auth.user.id).await? }),
-    ))
+        Some(rules),
+        revoked,
+        expected,
+    )?;
+    save(&state, &auth, write).await
 }
 
 pub async fn delete(

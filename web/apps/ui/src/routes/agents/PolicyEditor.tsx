@@ -8,16 +8,19 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import {
   EFFECTS,
+  FLAG_ORDER,
   NO_FILTER,
   addCustomRow,
   buildRuleRows,
-  decidingGlob,
+  countTools,
+  currentAccess,
   denyRemaining,
   effectCounts,
+  evaluationOf,
+  filterRows,
   infoOf,
   isBulkEditable,
   isUncovered,
-  matchesFilter,
   needsReview,
   printable,
   removeRow,
@@ -27,19 +30,23 @@ import {
   setEffects,
   toggleEffect,
   toolInfo,
+  type Evaluation,
   type RuleFilter,
   type RuleRow,
 } from "@/lib/policy";
 import type {
   GrantDto,
   PolicyEffect,
+  PolicyPreviewResponse,
   PolicyRuleInput,
   ServiceDto,
   ServicePresetsResponse,
+  ToolAccess,
   UnknownToolAction,
 } from "@/lib/types";
+import { PolicyChanges } from "./PolicyChanges";
 import { PresetBar } from "./PresetBar";
-import { RuleRowItem } from "./RuleRowItem";
+import { FLAGS, RuleRowItem } from "./RuleRowItem";
 
 export type GrantSettings = {
   unknown_tool_action: UnknownToolAction;
@@ -47,14 +54,20 @@ export type GrantSettings = {
   deny_cooldown_seconds: number;
 };
 
-/** Everything to save, relative to the Grant the editor was opened on. */
+/** Everything to save, relative to the Grant and Service the editor was opened on. */
 export type PolicyDraft = {
   /** All settings for a new Grant, only the edited ones for an existing Grant. */
   settings: Partial<GrantSettings>;
   rules: PolicyRuleInput[];
-  /** Rule IDs the draft started from. */
-  expected_rule_ids: string[];
+  /** Absent for a new Grant. */
+  expected_grant_revision?: string;
+  expected_service_revision: string;
+  /** Identifies the draft, to recognize it again when the save completes. */
+  signature: string;
 };
+
+/** Evaluates a draft with the server's policy engine. */
+export type EvaluateDraft = (unknown: UnknownToolAction, rules: PolicyRuleInput[]) => Promise<PolicyPreviewResponse>;
 
 function initialSettings(grant: GrantDto | null): GrantSettings {
   return {
@@ -71,32 +84,51 @@ const PILLS: { key: RuleFilter["show"]; label: string }[] = [
   { key: "flagged", label: "Flagged" },
 ];
 
+/** A new Grant permits nothing yet, so only unattended access needs a second look there. */
+function needsConfirmation(preview: PolicyPreviewResponse, isNew: boolean): boolean {
+  return isNew
+    ? preview.newly_allowed.length > 0 || preview.rules.some((r) => r.loosens && r.effect === "allow")
+    : preview.loosens;
+}
+
+const EVALUATE_AFTER_MS = 150;
+
 /**
  * 3-state Policy Rule editor for one Grant (or a new Grant when `grant` is null).
  * Rows without an explicit effect inherit `unknown_tool_action` (fail-closed default).
  *
  * The draft starts from the props at mount and ignores later ones, so a background refresh
  * cannot discard it. Change `key` to start over.
+ *
+ * Which rule wins for a tool is only ever taken from the server's evaluation of the draft.
+ * Until there is one, the editor makes no claim about it.
  */
 export function PolicyEditor({
   service,
   grant,
   presets,
-  presetsError,
+  presetsUnavailable,
+  evaluate,
   onSave,
-  onDirtyChange,
+  onStale,
+  onDraftChange,
   saving,
 }: {
   service: ServiceDto;
   grant: GrantDto | null;
-  /** Classification and saved coverage of the Service's tools. Absent while loading. */
+  /** Classification of the Service's tools. Absent while loading or if it is out of date. */
   presets?: ServicePresetsResponse;
-  presetsError?: string | null;
+  /** Why presets cannot be applied now, if they cannot. */
+  presetsUnavailable?: string | null;
+  evaluate: EvaluateDraft;
   onSave: (draft: PolicyDraft) => Promise<void> | void;
-  onDirtyChange?: (dirty: boolean) => void;
+  /** The Grant or Service is no longer what the draft was based on. */
+  onStale?: () => void;
+  onDraftChange?: (draft: { dirty: boolean; signature: string }) => void;
   saving?: boolean;
 }) {
-  const [base] = useState(grant);
+  const [base] = useState({ grant, serviceRevision: service.service_revision });
+  const readOnly = base.grant?.manageable === false;
   const [savedRows] = useState<RuleRow[]>(() => buildRuleRows(service.discovered_tools, grant?.rules ?? []));
   const [rows, setRows] = useState(savedRows);
   const [settings, setSettings] = useState<GrantSettings>(() => initialSettings(grant));
@@ -105,53 +137,90 @@ export function PolicyEditor({
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<RuleFilter>(NO_FILTER);
   // Decided when the filter changes, not on every edit, so a row never vanishes mid-review.
-  const [shownKeys, setShownKeys] = useState<ReadonlySet<string> | null>(null);
+  const [shownKeys, setShownKeys] = useState<string[] | null>(null);
   const [staged, setStaged] = useState<string | null>(null);
   const [undo, setUndo] = useState<{ rows: RuleRow[]; settings: GrantSettings } | null>(null);
   const [confirmAllow, setConfirmAllow] = useState<RuleRow[] | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [confirmSave, setConfirmSave] = useState<{ draft: PolicyDraft; preview: PolicyPreviewResponse } | null>(null);
+  const [evaluation, setEvaluation] = useState<(Evaluation & { signature: string }) | null>(null);
+  const [evaluationError, setEvaluationError] = useState<string | null>(null);
 
   const info = useMemo(() => toolInfo(presets), [presets]);
   const isHttp = service.service_kind === "http_upstream";
+  const isMcp = service.service_kind === "mcp_remote";
+  const unknown = settings.unknown_tool_action;
   const counts = effectCounts(rows);
-  const asksOverHttp = isHttp && (counts.ask > 0 || settings.unknown_tool_action === "ask");
+  const asksOverHttp = isHttp && (counts.ask > 0 || unknown === "ask");
+  const excluded = useMemo(
+    () => service.discovered_tools.filter((t) => !t.callable).map((t) => printable(t.name)),
+    [service.discovered_tools],
+  );
 
-  const signature = useMemo(() => rowsSignature(rows), [rows]);
+  const ruleSignature = useMemo(() => rowsSignature(rows), [rows]);
   const savedSignature = useMemo(() => rowsSignature(savedRows), [savedRows]);
-  const dirty =
-    signature !== savedSignature || JSON.stringify(settings) !== JSON.stringify(initialSettings(base));
-  useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
+  const signature = `${JSON.stringify(settings)} ${ruleSignature}`;
+  const dirty = signature !== `${JSON.stringify(initialSettings(base.grant))} ${savedSignature}`;
+  useEffect(() => onDraftChange?.({ dirty, signature }), [dirty, signature, onDraftChange]);
 
-  const keysMatching = (from: RuleRow[], f: RuleFilter) =>
-    f.show === "all" && f.effect === "any" && !f.text.trim()
-      ? null
-      : new Set(from.filter((r) => matchesFilter(r, infoOf(info, r), f)).map((r) => r.key));
+  // Evaluate the draft once it settles. A result that a newer edit overtook is dropped.
+  const draftKey = `${unknown} ${ruleSignature}`;
+  useEffect(() => {
+    if (readOnly) return;
+    let current = true;
+    const timer = setTimeout(async () => {
+      try {
+        const result = await evaluate(unknown, rowsToRuleInputs(rows));
+        if (!current) return;
+        setEvaluation((old) => ({ ...evaluationOf(rows, unknown, result, old), signature: draftKey }));
+        setEvaluationError(null);
+      } catch (e) {
+        if (current) setEvaluationError(e instanceof Error ? e.message : "The draft could not be checked");
+      }
+    }, EVALUATE_AFTER_MS);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+    // `draftKey` stands for `rows` and `unknown`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey, evaluate, readOnly]);
+  const evaluated = evaluation?.signature === draftKey;
+  // Per tool, so an edit to one row does not blank what is still known about the others.
+  const access = useMemo(() => currentAccess(rows, unknown, evaluation), [rows, unknown, evaluation]);
+
   const changeFilter = (change: Partial<RuleFilter>) => {
     const next = { ...filter, ...change };
     setFilter(next);
-    setShownKeys(keysMatching(rows, next));
+    setShownKeys(filterRows(rows, info, access, next));
   };
 
-  const shown = shownKeys ? rows.filter((r) => shownKeys.has(r.key)) : rows;
-  const bulk = shown.filter((r) => isBulkEditable(r) && infoOf(info, r)?.supported !== false);
-  // Unknown until the server has matched the saved globs against the tools.
-  const uncovered = presets ? rows.filter((r) => isUncovered(r, infoOf(info, r))) : [];
-  const denied = denyRemaining(rows, info);
+  const byKey = new Map(rows.map((r) => [r.key, r]));
+  const shown = shownKeys ? shownKeys.flatMap((k) => byKey.get(k) ?? []) : rows;
+  const bulk = shown.filter((r) => isBulkEditable(r) && infoOf(info, r)?.supported);
+  const uncovered = evaluated ? rows.filter((r) => r.kind === "tool" && isUncovered(access.get(r.pattern))).length : null;
+  const denied = evaluated ? denyRemaining(rows, info, access) : rows;
   const deniable = denied.some((r, i) => r !== rows[i]);
-  const pillCounts: Record<RuleFilter["show"], number> = {
-    all: rows.length,
-    uncovered: uncovered.length,
-    destructive: rows.filter((r) => infoOf(info, r)?.category === "destructive").length,
-    flagged: rows.filter((r) => infoOf(info, r)?.flags.length).length,
-  };
-  const customRules = useMemo(
-    () => new Set(rows.filter((r) => r.kind === "custom").map((r) => `${r.effect} ${r.pattern}`)),
-    [rows],
+  const flagCounts = useMemo(
+    () => FLAG_ORDER.map((f) => ({ flag: f, count: countTools(rows, info, (t) => t.flags.includes(f)) })),
+    [rows, info],
   );
-  const riskyAllows = rows.filter((r) => r.effect === "allow" && needsReview(infoOf(info, r))).length;
+  const pillCounts: Record<RuleFilter["show"], number | null> = {
+    all: rows.length,
+    uncovered,
+    destructive: presets ? countTools(rows, info, (t) => t.category === "destructive") : null,
+    flagged: presets ? countTools(rows, info, (t) => t.flags.length > 0) : null,
+  };
+  const riskyAllows = countTools(
+    rows.filter((r) => r.effect === "allow"),
+    info,
+    needsReview,
+  );
   const hiddenChanges = useMemo(() => {
     if (!shownKeys) return 0;
+    const visible = new Set(shownKeys);
     const before = new Map(savedRows.map((r) => [r.key, rowsSignature([r])]));
-    return rows.filter((r) => !shownKeys.has(r.key) && rowsSignature([r]) !== (before.get(r.key) ?? "[]")).length;
+    return rows.filter((r) => !visible.has(r.key) && rowsSignature([r]) !== (before.get(r.key) ?? "[]")).length;
   }, [rows, savedRows, shownKeys]);
 
   /** A bulk change the User can take back. */
@@ -165,8 +234,7 @@ export function PolicyEditor({
     change(setEffects(rows, new Set(bulk.map((r) => r.key)), effect));
   };
   const requestBulk = (effect: PolicyEffect | null) => {
-    // Without a classification, any tool may be destructive.
-    const risky = effect === "allow" ? bulk.filter((r) => !infoOf(info, r) || needsReview(infoOf(info, r))) : [];
+    const risky = effect === "allow" ? bulk.filter((r) => needsReview(infoOf(info, r))) : [];
     if (risky.length) setConfirmAllow(risky);
     else setBulk(effect);
   };
@@ -187,23 +255,52 @@ export function PolicyEditor({
 
   const save = async () => {
     setError(null);
-    let rules: PolicyRuleInput[];
+    setChecking(true);
     try {
-      rules = rowsToRuleInputs(rows);
+      const rules = rowsToRuleInputs(rows);
+      // Sending only edited settings leaves a concurrent change to the others alone.
+      const before = initialSettings(base.grant);
+      const edited = Object.fromEntries(
+        Object.entries(settings).filter(([k, v]) => !base.grant || v !== before[k as keyof GrantSettings]),
+      ) as Partial<GrantSettings>;
+      const draft: PolicyDraft = {
+        settings: edited,
+        rules,
+        ...(base.grant ? { expected_grant_revision: base.grant.grant_revision } : {}),
+        expected_service_revision: base.serviceRevision,
+        signature,
+      };
+      const preview = await evaluate(unknown, rules);
+      if (
+        preview.service_revision !== base.serviceRevision ||
+        (base.grant && preview.grant_revision !== base.grant.grant_revision)
+      ) {
+        // It would describe a change to something the User has not seen.
+        onStale?.();
+      } else if (needsConfirmation(preview, !base.grant)) {
+        setConfirmSave({ draft, preview });
+      } else {
+        await onSave(draft);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Invalid rules");
-      return;
+    } finally {
+      setChecking(false);
     }
-    // Sending only edited settings leaves a concurrent change to the others alone.
-    const before = initialSettings(base);
-    const edited = Object.fromEntries(
-      Object.entries(settings).filter(([k, v]) => !base || v !== before[k as keyof GrantSettings]),
-    ) as Partial<GrantSettings>;
-    await onSave({ settings: edited, rules, expected_rule_ids: (base?.rules ?? []).map((r) => r.id) });
   };
 
   return (
-    <div className="flex flex-col gap-4">
+    <fieldset disabled={saving || readOnly} className="flex min-w-0 flex-col gap-4">
+      {readOnly && (
+        <Alert title="Read-only">
+          A Vault owner or editor made this Grant, so only they can change it.
+        </Alert>
+      )}
+      {base.grant && base.grant.status !== "active" && (
+        <Alert tone="warning" title={`This Grant is ${base.grant.status}`}>
+          The Agent has no access. Everything below describes what would apply if the Grant were active.
+        </Alert>
+      )}
       <div className="grid gap-3 sm:grid-cols-3">
         <Field label="Unknown tool action" hint="Applied to tools with no explicit rule">
           {(id) => (
@@ -245,16 +342,17 @@ export function PolicyEditor({
       <PresetBar
         service={service}
         presets={presets}
-        error={presetsError}
+        unavailable={presetsUnavailable}
         info={info}
         rows={rows}
-        savedRows={savedRows}
-        unknownAsks={settings.unknown_tool_action === "ask"}
+        access={evaluated ? access : null}
+        unknownAsks={unknown === "ask"}
+        evaluate={readOnly ? undefined : (next) => evaluate("deny", rowsToRuleInputs(next))}
         onStage={(next, summary) => {
           change(next.rows, next.replaced ? { ...settings, unknown_tool_action: "deny" } : settings);
           setStaged(summary);
           // Replacing can merge several rows into one; filling keeps the rows on screen.
-          if (next.replaced) setShownKeys(keysMatching(next.rows, filter));
+          if (next.replaced) setShownKeys(filterRows(next.rows, info, new Map<string, ToolAccess>(), filter));
         }}
       />
       {staged && <Alert tone="info">{staged}</Alert>}
@@ -272,7 +370,7 @@ export function PolicyEditor({
             onClick={() => {
               setRows(undo.rows);
               setSettings(undo.settings);
-              setShownKeys(keysMatching(undo.rows, filter));
+              setShownKeys(filterRows(undo.rows, info, access, filter));
               setUndo(null);
               setStaged(null);
             }}
@@ -282,20 +380,23 @@ export function PolicyEditor({
         )}
       </div>
 
-      {service.service_kind === "mcp_remote" && uncovered.length > 0 && (
+      {isMcp && !readOnly && (
         <div className="flex flex-wrap items-center gap-2 text-sm">
-          <p className="mr-auto text-muted">
-            {uncovered.length} {uncovered.length === 1 ? "tool has" : "tools have"} no rule, so{" "}
-            {settings.unknown_tool_action === "ask" ? "each call requires approval" : "calls are denied"}.
+          <p className="mr-auto text-muted" aria-live="polite">
+            {evaluationError
+              ? `Which rule applies to each tool could not be checked: ${evaluationError}`
+              : uncovered === null
+                ? "Checking which rule applies to each tool…"
+                : uncovered === 0
+                  ? "Every tool is covered by a rule."
+                  : `${uncovered} ${uncovered === 1 ? "tool has" : "tools have"} no matching rule, so ${
+                      unknown === "ask" ? "each call requires approval" : "calls are denied"
+                    }.`}
           </p>
           <Button
             size="sm"
             disabled={!deniable}
-            title={
-              presets && !deniable
-                ? "No rule can name these tools safely"
-                : "Adds an explicit Deny for every tool without a rule"
-            }
+            title="Adds an explicit Deny for every tool no rule matches"
             onClick={() => {
               setStaged(null);
               change(denied);
@@ -304,6 +405,13 @@ export function PolicyEditor({
             Deny remaining
           </Button>
         </div>
+      )}
+      {excluded.length > 0 && (
+        <p className="text-xs text-muted">
+          MAST never calls {excluded.length === 1 ? "this tool" : "these tools"}, because names starting with prompt: or
+          resource: belong to MCP prompts and resources:{" "}
+          <code className="break-all font-mono">{excluded.join(", ")}</code>
+        </p>
       )}
 
       {asksOverHttp && (
@@ -330,16 +438,35 @@ export function PolicyEditor({
                 size="sm"
                 variant={filter.show === p.key ? "outline" : "ghost"}
                 aria-pressed={filter.show === p.key}
-                disabled={p.key !== "all" && !presets}
+                disabled={(p.key === "uncovered" && !evaluated) || (p.key !== "all" && pillCounts[p.key] === null)}
                 onClick={() => changeFilter({ show: p.key })}
               >
                 {p.label}{" "}
-                {(p.key === "all" || presets) && (
+                {pillCounts[p.key] !== null && (
                   <span className="font-mono text-xs tabular-nums">{pillCounts[p.key]}</span>
                 )}
               </Button>
             ))}
           </div>
+          {filter.show === "flagged" && (
+            <div className="w-52">
+              <Select
+                aria-label="Filter by reason"
+                className="h-8 text-[13px]"
+                value={filter.reason}
+                onChange={(e) => changeFilter({ reason: e.target.value as RuleFilter["reason"] })}
+              >
+                <option value="any">All reasons</option>
+                {flagCounts
+                  .filter((f) => f.count > 0)
+                  .map((f) => (
+                    <option key={f.flag} value={f.flag}>
+                      {FLAGS[f.flag].label} ({f.count})
+                    </option>
+                  ))}
+              </Select>
+            </div>
+          )}
           <div className="w-36">
             <Select
               aria-label="Filter by effect"
@@ -382,23 +509,19 @@ export function PolicyEditor({
           <p className="p-4 text-sm text-muted">No rules match this filter.</p>
         ) : (
           <ul className="divide-y divide-border" aria-label="Policy rules">
-            {shown.map((r) => {
-              const tool = infoOf(info, r);
-              const glob = decidingGlob(r, tool);
-              return (
-                <RuleRowItem
-                  key={r.key}
-                  row={r}
-                  tool={tool}
-                  globInDraft={!!glob && customRules.has(`${glob.effect} ${glob.capability}`)}
-                  expanded={expanded === r.key}
-                  onToggle={onToggle}
-                  onExpand={onExpand}
-                  onConstraints={onConstraints}
-                  onRemove={onRemove}
-                />
-              );
-            })}
+            {shown.map((r) => (
+              <RuleRowItem
+                key={r.key}
+                row={r}
+                tool={infoOf(info, r)}
+                access={r.kind === "tool" ? access.get(r.pattern) : undefined}
+                expanded={expanded === r.key}
+                onToggle={onToggle}
+                onExpand={onExpand}
+                onConstraints={onConstraints}
+                onRemove={onRemove}
+              />
+            ))}
           </ul>
         )}
       </div>
@@ -411,7 +534,7 @@ export function PolicyEditor({
           setUndo(null);
           setRows(next);
           const added = next.find((r) => !rows.includes(r));
-          if (added) setShownKeys((keys) => keys && new Set([...keys, added.key]));
+          if (added) setShownKeys((keys) => keys && [...keys, added.key]);
           setCustom("");
         }}
       >
@@ -434,14 +557,14 @@ export function PolicyEditor({
       {error && <Alert tone="danger">{error}</Alert>}
       <div className="flex flex-wrap items-center justify-end gap-3">
         {grant && <p className="text-xs text-muted">Saving changes revokes active Leases on this Grant.</p>}
-        <Button variant="primary" onClick={save} loading={saving}>
+        <Button variant="primary" onClick={save} loading={saving || checking}>
           <Save className="h-4 w-4" /> {grant ? "Save policy" : "Create Grant"}
         </Button>
       </div>
 
       <ConfirmDialog
         open={!!confirmAllow}
-        title={presets ? "Allow destructive or flagged tools?" : "Allow unclassified tools?"}
+        title="Allow destructive or flagged tools?"
         confirmLabel={`Allow ${bulk.length} tools`}
         onClose={() => setConfirmAllow(null)}
         onConfirm={async () => setBulk("allow")}
@@ -455,6 +578,17 @@ export function PolicyEditor({
           ))}
         </ul>
       </ConfirmDialog>
-    </div>
+      <ConfirmDialog
+        open={!!confirmSave}
+        title="Permit more than now?"
+        confirmLabel={grant ? "Save policy" : "Create Grant"}
+        onClose={() => setConfirmSave(null)}
+        onConfirm={async () => {
+          await onSave(confirmSave!.draft);
+        }}
+      >
+        {confirmSave && <PolicyChanges preview={confirmSave.preview} />}
+      </ConfirmDialog>
+    </fieldset>
   );
 }

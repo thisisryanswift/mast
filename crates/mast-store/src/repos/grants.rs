@@ -1,13 +1,17 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use mast_core::*;
 use sqlx::{QueryBuilder, SqliteConnection};
 
 use super::audit::append_event;
 use super::{affected, exec_done, map_all, map_opt, require_one};
-use crate::error::map_sqlx;
+use crate::error::{corrupt, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{GrantListFilter, GrantPolicyUpdate, GrantRepo};
+use crate::traits::{
+    GrantListFilter, GrantRepo, GrantWrite, MAX_POLICY_BYTES, NewGrant, RuleConstraints, RuleDraft,
+};
 
 pub(super) async fn insert_policy_rule(
     conn: &mut SqliteConnection,
@@ -126,11 +130,10 @@ fn rule_contents(rules: &[PolicyRule]) -> Vec<(&str, &str, i64, String)> {
 }
 
 /// `conn` must be inside a transaction.
-async fn replace_rules_and_revoke_leases(
+async fn replace_rules(
     conn: &mut SqliteConnection,
     grant_id: &GrantId,
     rules: &[PolicyRule],
-    now_ms: i64,
 ) -> MastResult<()> {
     sqlx::query("DELETE FROM policy_rules WHERE grant_id = ?")
         .bind(grant_id.as_str())
@@ -140,6 +143,14 @@ async fn replace_rules_and_revoke_leases(
     for rule in rules {
         insert_policy_rule(conn, rule).await?;
     }
+    Ok(())
+}
+
+async fn revoke_leases(
+    conn: &mut SqliteConnection,
+    grant_id: &GrantId,
+    now_ms: i64,
+) -> MastResult<()> {
     sqlx::query(
         "UPDATE ephemeral_leases SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL",
     )
@@ -151,6 +162,179 @@ async fn replace_rules_and_revoke_leases(
     Ok(())
 }
 
+/// Turns drafts into rules, resolving copied constraints against `current`. The size limit is
+/// enforced before anything is copied, because many small drafts may copy one large original.
+pub fn resolve_rules(
+    grant_id: &GrantId,
+    drafts: Vec<RuleDraft>,
+    current: &[PolicyRule],
+    max_bytes: usize,
+    now_ms: i64,
+) -> MastResult<Vec<PolicyRule>> {
+    let originals: HashMap<_, _> = current
+        .iter()
+        .map(|rule| (&rule.id, rule.constraints_json.as_str()))
+        .collect();
+    let mut total: usize = 0;
+    for draft in &drafts {
+        let constraints = match &draft.constraints {
+            RuleConstraints::Json(json) => json.as_str(),
+            RuleConstraints::CopyOf(id) => originals.get(id).ok_or_else(|| {
+                MastError::Conflict(
+                    "constraints_from names a Policy Rule that is no longer on this Grant; \
+                     reload and retry"
+                        .to_string(),
+                )
+            })?,
+        };
+        total = total
+            .checked_add(draft.capability.len())
+            .and_then(|total| total.checked_add(constraints.len()))
+            .filter(|total| *total <= max_bytes)
+            .ok_or_else(|| {
+                MastError::Validation(format!(
+                    "Policy Rules may hold at most {max_bytes} bytes of capabilities and \
+                     constraints in total"
+                ))
+            })?;
+    }
+    Ok(drafts
+        .into_iter()
+        .map(|draft| PolicyRule {
+            id: PolicyRuleId::new(),
+            grant_id: grant_id.clone(),
+            capability: draft.capability,
+            effect: draft.effect,
+            constraints_json: match draft.constraints {
+                RuleConstraints::Json(json) => json,
+                RuleConstraints::CopyOf(id) => originals[&id].to_owned(),
+            },
+            priority: draft.priority,
+            created_at: now_ms,
+            updated_at: now_ms,
+        })
+        .collect())
+}
+
+/// Checks ADR 0006 under the write lock: `owner`/`editor` of the Service's Vault manage any
+/// Grant on it, a plain `member` only Grants they made for their own Agents. The caller's
+/// earlier check may predate a demotion.
+async fn require_manager(
+    conn: &mut SqliteConnection,
+    actor: &UserId,
+    grant: &Grant,
+) -> MastResult<AgentState> {
+    let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT vm.role, a.owner_user_id, a.disabled_at FROM services s \
+         JOIN vault_members vm ON vm.vault_id = s.vault_id \
+         JOIN users u ON u.id = vm.user_id AND u.disabled_at IS NULL \
+         JOIN agents a ON a.id = ? \
+         WHERE s.id = ? AND vm.user_id = ?",
+    )
+    .bind(grant.agent_id.as_str())
+    .bind(grant.service_id.as_str())
+    .bind(actor.as_str())
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)?;
+    let Some((role, agent_owner, disabled_at)) = row else {
+        return Err(MastError::NotFound("grant not found".to_string()));
+    };
+    let role = VaultMemberRole::parse(&role).ok_or_else(|| corrupt("vault_members.role", &role))?;
+    let own = agent_owner == actor.as_str();
+    if !role.can_grant_any_agent() && !(own && &grant.granted_by_user_id == actor) {
+        return Err(MastError::Forbidden(
+            "Vault members may only manage Grants they made for their own Agents".to_string(),
+        ));
+    }
+    Ok(AgentState {
+        enabled: disabled_at.is_none(),
+        cross_user: !own,
+    })
+}
+
+struct AgentState {
+    enabled: bool,
+    cross_user: bool,
+}
+
+async fn require_service_revision(
+    conn: &mut SqliteConnection,
+    id: &ServiceId,
+    expected: Option<&str>,
+) -> MastResult<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let service = map_opt(
+        sqlx::query("SELECT * FROM services WHERE id = ?")
+            .bind(id.as_str())
+            .fetch_optional(conn)
+            .await,
+        rows::service,
+    )?;
+    if service.is_none_or(|service| service_revision(&service) != expected) {
+        return Err(MastError::Conflict(
+            "This Service or its tools changed since they were reviewed; reload and retry"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn grant_event(
+    actor: &UserId,
+    event_type: &str,
+    reason: &str,
+    vault_id: VaultId,
+    grant: &Grant,
+    details: serde_json::Value,
+    now_ms: i64,
+) -> NewAuditEvent {
+    let mut meta = serde_json::json!({
+        "grant_id": grant.id,
+        "agent_id": grant.agent_id,
+        "unknown_tool_action": grant.unknown_tool_action.as_str(),
+        "max_pending_approvals": grant.max_pending_approvals,
+        "deny_cooldown_seconds": grant.deny_cooldown_seconds,
+        "revoked": grant.revoked_at.is_some(),
+    });
+    if let (Some(meta), serde_json::Value::Object(details)) = (meta.as_object_mut(), details) {
+        meta.extend(details);
+    }
+    NewAuditEvent {
+        id: AuditEventId::new(),
+        occurred_at: now_ms,
+        event_type: event_type.to_string(),
+        actor_kind: ActorKind::User,
+        actor_id: Some(actor.to_string()),
+        owner_user_id: Some(actor.clone()),
+        vault_id: Some(vault_id),
+        service_id: Some(grant.service_id.clone()),
+        credential_id: None,
+        capability: None,
+        decision: AuditDecision::Info,
+        reason: reason.to_string(),
+        sanitized_meta_json: meta.to_string(),
+    }
+}
+
+fn audited_rules(rules: &[PolicyRule]) -> serde_json::Value {
+    rules
+        .iter()
+        .map(|r| serde_json::json!({ "capability": r.capability, "effect": r.effect.as_str() }))
+        .collect()
+}
+
+async fn vault_of(conn: &mut SqliteConnection, service_id: &ServiceId) -> MastResult<VaultId> {
+    sqlx::query_scalar::<_, String>("SELECT vault_id FROM services WHERE id = ?")
+        .bind(service_id.as_str())
+        .fetch_one(conn)
+        .await
+        .map(VaultId::from)
+        .map_err(map_sqlx)
+}
+
 #[async_trait]
 impl GrantRepo for SqliteStore {
     async fn create_grant(&self, g: &Grant) -> MastResult<()> {
@@ -158,19 +342,46 @@ impl GrantRepo for SqliteStore {
         insert_grant(&mut conn, g).await
     }
 
-    async fn create_grant_with_rules(
-        &self,
-        grant: &Grant,
-        rules: &[PolicyRule],
-        audit_event: NewAuditEvent,
-    ) -> MastResult<()> {
-        require_rules_of(&grant.id, rules)?;
+    async fn create_grant_policy(&self, new: NewGrant) -> MastResult<()> {
+        let NewGrant {
+            grant,
+            rules,
+            expected_service_revision,
+        } = new;
+        let actor = grant.granted_by_user_id.clone();
+        // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
-        insert_grant(&mut tx, grant).await?;
-        for rule in rules {
+        let agent = require_manager(&mut tx, &actor, &grant).await?;
+        if !agent.enabled {
+            return Err(MastError::NotFound("Agent not found".to_string()));
+        }
+        require_service_revision(
+            &mut tx,
+            &grant.service_id,
+            expected_service_revision.as_deref(),
+        )
+        .await?;
+        let rules = resolve_rules(&grant.id, rules, &[], MAX_POLICY_BYTES, grant.created_at)?;
+        insert_grant(&mut tx, &grant).await?;
+        for rule in &rules {
             insert_policy_rule(&mut tx, rule).await?;
         }
-        append_event(&mut tx, audit_event).await?;
+        let vault_id = vault_of(&mut tx, &grant.service_id).await?;
+        let details = serde_json::json!({
+            "cross_user": agent.cross_user,
+            "rule_count": rules.len(),
+            "rules": audited_rules(&rules),
+        });
+        let event = grant_event(
+            &actor,
+            "grant.created",
+            "grant created",
+            vault_id,
+            &grant,
+            details,
+            grant.created_at,
+        );
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
@@ -210,7 +421,8 @@ impl GrantRepo for SqliteStore {
              JOIN agents a ON a.id = g.agent_id \
              WHERE (EXISTS ( \
                  SELECT 1 FROM vault_members vm \
-                 WHERE vm.vault_id = s.vault_id AND vm.user_id = ",
+                 WHERE vm.vault_id = s.vault_id AND vm.role IN ('owner', 'editor') \
+                   AND vm.user_id = ",
         );
         qb.push_bind(user_id.as_str())
             .push(") OR a.owner_user_id = ")
@@ -253,37 +465,76 @@ impl GrantRepo for SqliteStore {
         require_rules_of(grant_id, rules)?;
         let mut tx = self.begin_immediate().await?;
         find_grant(&mut tx, grant_id).await?;
-        replace_rules_and_revoke_leases(&mut tx, grant_id, rules, now_ms()).await?;
+        replace_rules(&mut tx, grant_id, rules).await?;
+        revoke_leases(&mut tx, grant_id, now_ms()).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
-    async fn save_grant_policy(&self, update: GrantPolicyUpdate) -> MastResult<Grant> {
-        let GrantPolicyUpdate {
+    async fn write_grant_policy(&self, write: GrantWrite) -> MastResult<Grant> {
+        let GrantWrite {
+            actor,
             grant_id,
             unknown_tool_action,
             max_pending_approvals,
             deny_cooldown_seconds,
             rules,
-            expected_rule_ids,
-            audit_event,
+            revoked,
+            expected,
+            event_type,
             now_ms,
-        } = update;
-        require_rules_of(&grant_id, &rules)?;
+        } = write;
+        let copies = rules
+            .iter()
+            .flatten()
+            .any(|draft| matches!(draft.constraints, RuleConstraints::CopyOf(_)));
+        if copies && expected.grant_revision.is_none() && expected.rule_ids.is_none() {
+            return Err(MastError::Validation(
+                "constraints_from requires expected_grant_revision or expected_rule_ids"
+                    .to_string(),
+            ));
+        }
+        if revoked == Some(false) && expected.grant_revision.is_none() {
+            return Err(MastError::Validation(
+                "restoring a Grant requires expected_grant_revision".to_string(),
+            ));
+        }
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
         let current = find_grant(&mut tx, &grant_id).await?;
+        require_manager(&mut tx, &actor, &current).await?;
         let current_rules = rules_of(&mut tx, &grant_id).await?;
-        if let Some(mut expected) = expected_rule_ids {
-            let mut ids: Vec<_> = current_rules.iter().map(|r| r.id.clone()).collect();
+        let stale = |what: &str| {
+            MastError::Conflict(format!("{what} since it was loaded; reload and retry"))
+        };
+        if let Some(mut ids) = expected.rule_ids {
+            let mut current_ids: Vec<_> = current_rules.iter().map(|r| r.id.clone()).collect();
+            current_ids.sort_unstable();
             ids.sort_unstable();
-            expected.sort_unstable();
-            if ids != expected {
-                return Err(MastError::Conflict(
-                    "Policy Rules on this Grant changed since they were loaded; reload and retry"
-                        .to_string(),
-                ));
+            if ids != current_ids {
+                return Err(stale("The rules on this Grant changed"));
             }
         }
+        if expected
+            .grant_revision
+            .is_some_and(|revision| revision != grant_revision(&current, &current_rules))
+        {
+            return Err(stale("This Grant changed"));
+        }
+        // The caller read the clock before waiting for this lock.
+        let checked_at = mast_core::now_ms().max(now_ms);
+        if expected.active && current.status(checked_at) != GrantStatus::Active {
+            return Err(MastError::Conflict(format!(
+                "This Grant is {}",
+                current.status(checked_at).as_str()
+            )));
+        }
+        require_service_revision(
+            &mut tx,
+            &current.service_id,
+            expected.service_revision.as_deref(),
+        )
+        .await?;
+
         let mut grant = current.clone();
         if let Some(action) = unknown_tool_action {
             grant.unknown_tool_action = action;
@@ -294,16 +545,45 @@ impl GrantRepo for SqliteStore {
         if let Some(cooldown) = deny_cooldown_seconds {
             grant.deny_cooldown_seconds = cooldown;
         }
-        let same_settings = grant.unknown_tool_action == current.unknown_tool_action
+        match revoked {
+            Some(true) => grant.revoked_at = current.revoked_at.or(Some(now_ms)),
+            Some(false) => grant.revoked_at = None,
+            None => {}
+        }
+        let same_grant = grant.unknown_tool_action == current.unknown_tool_action
             && grant.max_pending_approvals == current.max_pending_approvals
-            && grant.deny_cooldown_seconds == current.deny_cooldown_seconds;
-        if same_settings && rule_contents(&current_rules) == rule_contents(&rules) {
+            && grant.deny_cooldown_seconds == current.deny_cooldown_seconds
+            && grant.revoked_at == current.revoked_at;
+        let new_rules = rules
+            .map(|drafts| {
+                resolve_rules(&grant_id, drafts, &current_rules, MAX_POLICY_BYTES, now_ms)
+            })
+            .transpose()?
+            .filter(|rules| rule_contents(rules) != rule_contents(&current_rules));
+        if same_grant && new_rules.is_none() {
             return Ok(current);
         }
         grant.updated_at = now_ms;
         write_grant(&mut tx, &grant).await?;
-        replace_rules_and_revoke_leases(&mut tx, &grant_id, &rules, now_ms).await?;
-        append_event(&mut tx, audit_event).await?;
+        if let Some(rules) = &new_rules {
+            replace_rules(&mut tx, &grant_id, rules).await?;
+        }
+        revoke_leases(&mut tx, &grant_id, now_ms).await?;
+        let vault_id = vault_of(&mut tx, &grant.service_id).await?;
+        let details = match &new_rules {
+            Some(rules) => serde_json::json!({ "rules": audited_rules(rules) }),
+            None => serde_json::json!({}),
+        };
+        let reason = match (current.revoked_at, grant.revoked_at) {
+            (None, Some(_)) => "grant revoked",
+            (Some(_), None) => "grant restored",
+            _ if new_rules.is_some() => "policy rules replaced",
+            _ => "grant updated",
+        };
+        let event = grant_event(
+            &actor, event_type, reason, vault_id, &grant, details, now_ms,
+        );
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(grant)
     }
@@ -318,5 +598,49 @@ impl GrantRepo for SqliteStore {
     async fn list_policy_rules(&self, grant_id: &GrantId) -> MastResult<Vec<PolicyRule>> {
         let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
         rules_of(&mut conn, grant_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_constraints_count_towards_the_size_limit_every_time() {
+        let grant_id = GrantId::new();
+        let original = PolicyRule {
+            id: PolicyRuleId::new(),
+            grant_id: grant_id.clone(),
+            capability: "x".into(),
+            effect: PolicyEffect::Deny,
+            constraints_json: "c".repeat(30),
+            priority: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let copy = |id: &PolicyRuleId| RuleDraft {
+            capability: "ab".into(),
+            effect: PolicyEffect::Deny,
+            constraints: RuleConstraints::CopyOf(id.clone()),
+            priority: 0,
+        };
+        let resolve = |count, id: &PolicyRuleId| {
+            let current = std::slice::from_ref(&original);
+            resolve_rules(&grant_id, vec![copy(id); count], current, 100, 0)
+        };
+        let rules = resolve(3, &original.id).unwrap();
+        assert!(
+            rules
+                .iter()
+                .all(|r| r.constraints_json == original.constraints_json)
+        );
+        assert!(matches!(
+            resolve(4, &original.id),
+            Err(MastError::Validation(_))
+        ));
+        assert!(matches!(
+            resolve(1, &PolicyRuleId::new()),
+            Err(MastError::Conflict(_))
+        ));
     }
 }

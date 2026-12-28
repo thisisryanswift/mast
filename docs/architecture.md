@@ -549,6 +549,8 @@ mast/
 - `mast init` — Bootstrap initial admin User, host sealed keyfile, and offline hybrid PQ Recovery Kit.
 - `mast audit verify` — Verify the entire SQLite `SHA-512` audit hash chain offline.
 - `mast vault lock <slug>` / `mast vault panic-lock` — Lock RAM-Locked vaults locally or against a remote MAST instance.
+- `mast grant set` — Create or replace a Grant, optionally from a Grant Preset (`--preset`, `--new-only` for uncovered MCP tools). `--dry-run` prints the effective decision per tool, the changes and a plan digest. A plan that allows calls, drops rules or restores a revoked Grant is confirmed on the terminal, or applied unattended with `--plan-digest <digest>`, which aborts if planning again gives anything else.
+- `mast apply -f <manifest>` — Reconcile a manifest. A revoked Grant stops the run unless `--restore-revoked` is given.
 - `mast recovery export` / `mast recovery restore` — Export/restore Vault Keys using hybrid `ML-KEM-768 + X25519` (`age1pq1`).
 
 ### Web UI Routes (`web/apps/ui`)

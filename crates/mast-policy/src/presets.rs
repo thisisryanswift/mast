@@ -1,19 +1,12 @@
-//! Grant Presets: static Policy Rule suggestions for a User to review, and coverage of a
-//! Service's tools by a Grant's rules.
+//! Grant Presets: static Policy Rule suggestions for a User to review.
 //!
 //! Tool names and annotations come from the upstream and are untrusted. They only decide
 //! which rule is *suggested*; [`crate::evaluate_policy`] never sees them.
 
-use std::collections::HashSet;
-
-use mast_core::{
-    DiscoveredTool, Grant, MastError, MastResult, PolicyEffect, PolicyRule, ServiceKind,
-};
+use mast_core::{DiscoveredTool, MastError, MastResult, PolicyEffect, ServiceKind};
 use serde::{Deserialize, Serialize};
 
-use crate::evaluator::{
-    escape_capability, escaped_literal, is_unconditional, precedence, rule_covers,
-};
+use crate::evaluator::escape_capability;
 
 /// Longest capability a Policy Rule may hold, in bytes.
 pub const MAX_CAPABILITY_BYTES: usize = 256;
@@ -332,22 +325,31 @@ const NOUN_LIKE: &[&str] = &[
     "reply", "grant", "start", "stop",
 ];
 
+/// What a namespace such as `issue:list` is usually named after. Other noun-like verbs lead a
+/// segment only when they are the action, as in `transfer:list`.
+const RESOURCE_NOUNS: &[&str] = &["issue", "comment"];
+
+/// Reads mentioning these may return secrets, card data or payment capability. Matched as
+/// whole words, plural or numbered (`keys`, `cvv2`), so `company` is not `pan`.
 const SENSITIVE_WORDS: &[&str] = &[
     "secret",
     "token",
     "credential",
     "password",
     "passphrase",
+    "key",
+    "apikey",
+    "privatekey",
+    "secretkey",
+    "accesskey",
+    "oauth",
     "pan",
     "cvv",
     "cvc",
-];
-const SENSITIVE_PAIRS: &[(&str, &str)] = &[
-    ("api", "key"),
-    ("private", "key"),
-    ("secret", "key"),
-    ("access", "key"),
-    ("card", "number"),
+    "card",
+    "cardnumber",
+    "x402",
+    "agentic",
 ];
 
 /// A tool name as lowercase words, grouped by `:` `.` `/` namespace segments.
@@ -375,9 +377,18 @@ impl Name {
     fn action(&self) -> Option<&str> {
         let words = self.segments.last()?;
         let (first, last) = (words.first()?.as_str(), words.last()?.as_str());
-        let noun_first = matches!(first, "issue" | "comment")
-            && matches!(last, "read" | "get" | "list" | "search" | "find");
-        Some(if noun_first { last } else { first })
+        Some(if is_noun_first(words) { last } else { first })
+    }
+
+    /// Whether any namespace segment starts with one of `verbs`: `delete_repo:get` deletes,
+    /// whatever its last segment says.
+    fn leads_with(&self, verbs: &[&str]) -> bool {
+        let last = self.segments.len().saturating_sub(1);
+        self.segments.iter().enumerate().any(|(index, words)| {
+            let noun = RESOURCE_NOUNS.contains(&words[0].as_str())
+                && (index < last || is_noun_first(words));
+            verbs.contains(&words[0].as_str()) && !noun
+        })
     }
 
     fn starts_with_read_verb(&self) -> bool {
@@ -398,7 +409,7 @@ impl Name {
     fn mentions(&self, verbs: &[&str]) -> bool {
         self.words()
             .any(|word| verbs.contains(&word) && !NOUN_LIKE.contains(&word))
-            || self.action().is_some_and(|verb| verbs.contains(&verb))
+            || self.leads_with(verbs)
             || self.segments.iter().any(|words| {
                 words
                     .windows(2)
@@ -429,9 +440,11 @@ impl Name {
     }
 
     /// The stricter category of a tool that claims to be read-only but whose name says
-    /// otherwise. A leading read verb is believed: `list_cancel_reasons` stays a read.
+    /// otherwise. A leading read verb is believed (`list_cancel_reasons` stays a read), unless
+    /// another segment leads with something stronger.
     fn contradicts_read_only(&self) -> Option<ToolCategory> {
-        if self.starts_with_read_verb() && !self.is_compound() {
+        let leads_stronger = self.leads_with(DESTRUCTIVE_VERBS) || self.leads_with(WRITE_VERBS);
+        if self.starts_with_read_verb() && !self.is_compound() && !leads_stronger {
             None
         } else if self.sounds_destructive() {
             Some(ToolCategory::Destructive)
@@ -444,27 +457,37 @@ impl Name {
 
     fn is_sensitive(&self) -> bool {
         let words: Vec<_> = self.words().collect();
-        words.iter().any(|word| {
-            SENSITIVE_WORDS.iter().any(|w| is_word(word, w))
-                || SENSITIVE_PAIRS.iter().any(|(first, second)| {
-                    word.strip_prefix(first)
-                        .is_some_and(|rest| is_word(rest, second))
-                })
-        }) || words.windows(2).any(|pair| {
-            SENSITIVE_PAIRS
-                .iter()
-                .any(|(first, second)| pair[0] == *first && is_word(pair[1], second))
-        })
+        words.iter().any(|word| is_sensitive_word(word))
+            // Split by punctuation or case: `x_402`, `OAuth`.
+            || words
+                .windows(2)
+                .any(|pair| matches!((pair[0], base_word(pair[1])), ("x", "402") | ("o", "auth")))
     }
+}
+
+/// `issue_read` names its resource first.
+fn is_noun_first(words: &[String]) -> bool {
+    matches!(words, [first, .., last] if RESOURCE_NOUNS.contains(&first.as_str())
+        && matches!(last.as_str(), "read" | "get" | "list" | "search" | "find"))
 }
 
 fn is_conjunction(word: &str) -> bool {
     matches!(word, "and" | "or" | "then")
 }
 
-/// Whether `word` is `singular` or its plural. Whole words only: `company` is not `pan`.
-fn is_word(word: &str, singular: &str) -> bool {
-    word == singular || word.strip_suffix('s') == Some(singular)
+fn is_sensitive_word(word: &str) -> bool {
+    let word = word.strip_suffix('s').unwrap_or(word);
+    SENSITIVE_WORDS.contains(&word) || SENSITIVE_WORDS.contains(&base_word(word))
+}
+
+/// Drops a plural and a version number: `keys`, `cvv2`, `oauth2`.
+fn base_word(word: &str) -> &str {
+    if word.bytes().all(|b| b.is_ascii_digit()) {
+        return word;
+    }
+    let word = word.strip_suffix('s').unwrap_or(word);
+    let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    word.strip_suffix('s').unwrap_or(word)
 }
 
 /// Splits on punctuation and on `camelCase` and `ACRONYMWord` boundaries, lowercased. A plural
@@ -491,44 +514,4 @@ fn split_words(segment: &str) -> Vec<String> {
     }
     words.retain(|word| !word.is_empty());
     words
-}
-
-/// The Policy Rule that decides ordinary calls to `tool`, or `None` exactly when the tool is
-/// uncovered. A rule with constraints is reported only if no unconditional rule applies.
-pub fn covering_rule<'a>(rules: &'a [PolicyRule], tool: &str) -> Option<&'a PolicyRule> {
-    rules
-        .iter()
-        .filter(|rule| rule_covers(rule, tool))
-        .min_by_key(|rule| (!is_unconditional(rule), precedence(rule)))
-}
-
-/// The tools no Policy Rule on the Grant addresses, so `unknown_tool_action` decides them. A
-/// rule with constraints counts, because a User wrote it for that tool. Nothing is uncovered
-/// on a revoked or expired Grant, where no rule applies anyway.
-pub fn uncovered_tools<'a>(
-    grant: &Grant,
-    rules: &[PolicyRule],
-    tools: impl IntoIterator<Item = &'a str>,
-    now_ms: i64,
-) -> Vec<&'a str> {
-    if grant.revoked_at.is_some() || grant.expires_at.is_some_and(|expiry| expiry <= now_ms) {
-        return Vec::new();
-    }
-    // Presets write one literal rule per tool, so look those up instead of scanning them.
-    let mut literals = HashSet::new();
-    let mut patterns = Vec::new();
-    for rule in rules {
-        match escaped_literal(&rule.capability) {
-            Some(literal) if literal == rule.capability || rule.effect != PolicyEffect::Deny => {
-                literals.insert(literal);
-            }
-            _ => patterns.push(rule),
-        }
-    }
-    tools
-        .into_iter()
-        .filter(|tool| {
-            !literals.contains(*tool) && !patterns.iter().any(|rule| rule_covers(rule, tool))
-        })
-        .collect()
 }

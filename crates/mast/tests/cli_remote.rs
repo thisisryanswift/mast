@@ -102,6 +102,16 @@ async fn run_mast_json(base: &str, args: &[&str], extra_env: &[(&str, &str)]) ->
     serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid JSON ({e}):\n{stdout}"))
 }
 
+/// `grant set` the way automation does it: review a dry run, then apply exactly that plan.
+async fn grant_set_reviewed(base: &str, args: &[&str]) -> Value {
+    let mut dry_run = args.to_vec();
+    dry_run.push("--dry-run");
+    let plan = run_mast_json(base, &dry_run, &[]).await;
+    let mut apply = args.to_vec();
+    apply.extend(["--plan-digest", plan["plan_digest"].as_str().unwrap()]);
+    run_mast_json(base, &apply, &[]).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_imperative_and_declarative_apply_lifecycle() {
     let (base, _server) = start_server().await;
@@ -247,7 +257,7 @@ async fn cli_imperative_and_declarative_apply_lifecycle() {
     );
 
     // 4. Grant set (create + idempotent update)
-    let grant1 = run_mast_json(
+    let grant1 = grant_set_reviewed(
         &base,
         &[
             "grant",
@@ -263,12 +273,11 @@ async fn cli_imperative_and_declarative_apply_lifecycle() {
             "--rule",
             "GET /v1/*=allow",
         ],
-        &[],
     )
     .await;
     assert_eq!(grant1["grant"]["rules"].as_array().unwrap().len(), 1);
 
-    let grant2 = run_mast_json(
+    let grant2 = grant_set_reviewed(
         &base,
         &[
             "grant",
@@ -286,7 +295,6 @@ async fn cli_imperative_and_declarative_apply_lifecycle() {
             "--rule",
             "DELETE /*=deny",
         ],
-        &[],
     )
     .await;
     assert_eq!(grant2["grant"]["id"], grant1["grant"]["id"]);
@@ -468,9 +476,8 @@ fn grant_args<'a>(command: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
     args
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_grant_set_never_revives_a_revoked_grant() {
-    let (base, _server) = start_server().await;
+/// Agent `bot` and HTTP Service `api`, with `GET /**` allowed.
+async fn granted_http_service(base: &str) {
     for args in [
         &["agent", "create", "--slug", "bot", "--name", "Bot"][..],
         &[
@@ -489,29 +496,185 @@ async fn a_failed_grant_set_never_revives_a_revoked_grant() {
             "--upstream-url",
             "https://api.example.test",
         ],
-        &grant_args("set", &["--rule", "GET /**=allow"]),
-        &grant_args("revoke", &[]),
     ] {
-        run_mast(&base, args, &[]).await;
+        run_mast(base, args, &[]).await;
     }
+    grant_set_reviewed(base, &grant_args("set", &["--rule", "GET /**=allow"])).await;
+}
 
-    let too_long = format!("{}=allow", "x".repeat(257));
-    let error = run_mast_err(&base, &grant_args("set", &["--rule", &too_long])).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_grant_set_never_revives_a_revoked_grant() {
+    let (base, _server) = start_server().await;
+    granted_http_service(&base).await;
+    run_mast(&base, &grant_args("revoke", &[]), &[]).await;
+
+    // Even a plan that only denies restores access here, so it says so and needs review.
+    let restoring = grant_args(
+        "set",
+        &["--rule", "GET /**=allow", "--rule", "POST /**=deny"],
+    );
+    let mut preview = restoring.clone();
+    preview.push("--dry-run");
+    let (stdout, _) = run_mast(&base, &preview, &[]).await;
+    assert!(
+        stdout.contains("this Grant is revoked; saving restores it"),
+        "{stdout}"
+    );
+    let error = run_mast_err(&base, &restoring).await;
+    assert!(error.contains("restores a revoked Grant"), "{error}");
+
+    let too_long = format!("{}=deny", "x".repeat(257));
+    let dry_run = grant_args("set", &["--rule", &too_long, "--dry-run"]);
+    let plan = run_mast_json(&base, &dry_run, &[]).await;
+    let digest = plan["plan_digest"].as_str().unwrap();
+    let invalid = grant_args("set", &["--rule", &too_long, "--plan-digest", digest]);
+    let error = run_mast_err(&base, &invalid).await;
     assert!(error.contains("HTTP 422"), "{error}");
     let listed = run_mast_json(&base, &["grant", "list"], &[]).await;
     let grant = &listed["grants"][0];
-    assert!(!grant["revoked_at"].is_null(), "{grant}");
+    assert_eq!(grant["status"], "revoked", "{grant}");
     assert_eq!(grant["rules"][0]["capability"], "GET /**");
 
-    // Once the new policy is saved, `grant set` restores the Grant as before.
-    let set = run_mast_json(
-        &base,
-        &grant_args("set", &["--rule", "GET /v1/**=allow"]),
-        &[],
-    )
-    .await;
-    assert!(set["grant"]["revoked_at"].is_null(), "{set}");
-    assert_eq!(set["grant"]["rules"][0]["capability"], "GET /v1/**");
+    let set = grant_set_reviewed(&base, &restoring).await;
+    assert_eq!(set["grant"]["status"], "active", "{set}");
+
+    let error = run_mast_err(&base, &grant_args("set", &["--rule", "x =deny"])).await;
+    assert!(error.contains("whitespace"), "{error}");
+}
+
+type Requests = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Forwards to `base`, calling `before_save` once, just before the first Grant write arrives:
+/// the moment after the CLI has planned and before the server saves. Records Grant writes.
+async fn interposing_proxy<F, Fut>(base: String, before_save: F) -> (String, Requests)
+where
+    F: FnOnce(String) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    use axum::response::IntoResponse;
+    let hook = Arc::new(tokio::sync::Mutex::new(Some(before_save)));
+    let writes = Requests::default();
+    let seen = writes.clone();
+    let handler = move |request: axum::extract::Request| {
+        let (base, hook, seen) = (base.clone(), hook.clone(), seen.clone());
+        async move {
+            let (parts, body) = request.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let path = parts.uri.path_and_query().unwrap().to_string();
+            if path.contains("/grants") && parts.method != http::Method::GET {
+                seen.lock().unwrap().push(parts.method.to_string());
+                if let Some(hook) = hook.lock().await.take() {
+                    hook(base.clone()).await;
+                }
+            }
+            let mut headers = parts.headers;
+            headers.remove("host");
+            let response = reqwest::Client::new()
+                .request(parts.method, format!("{base}{path}"))
+                .headers(headers)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let (status, mut headers) = (response.status(), response.headers().clone());
+            headers.remove("transfer-encoding");
+            (status, headers, response.bytes().await.unwrap()).into_response()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(handler);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, writes)
+}
+
+/// A manifest granting `bot` on `personal/api` a new policy.
+fn manifest_file() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("mast-race-{}.json", mast_core::VaultId::new()));
+    let manifest = json!({"grants": [{
+        "agent": "bot", "vault": "personal", "service": "api",
+        "rules": [{"capability": "POST /**", "effect": "allow"}]
+    }]});
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_while_saving_is_never_undone() {
+    let manifest = manifest_file();
+    let manifest = manifest.to_str().unwrap();
+    let set = grant_args("set", &["--rule", "POST /**=allow"]);
+    let revoke = async |base: String| {
+        run_mast(&base, &grant_args("revoke", &[]), &[]).await;
+    };
+    let state =
+        async |base: &str| run_mast_json(base, &["grant", "list"], &[]).await["grants"][0].clone();
+
+    for apply in [false, true] {
+        // Planned while active, revoked before the save arrives.
+        let (base, _server) = start_server().await;
+        granted_http_service(&base).await;
+        let (proxy, writes) = interposing_proxy(base.clone(), revoke).await;
+        let args = if apply {
+            vec!["apply", "-f", manifest]
+        } else {
+            let mut dry_run = set.clone();
+            dry_run.push("--dry-run");
+            let plan = run_mast_json(&base, &dry_run, &[]).await;
+            let digest = plan["plan_digest"].as_str().unwrap().to_owned();
+            let mut args = set.clone();
+            args.extend(["--plan-digest", digest.leak()]);
+            args
+        };
+        let error = run_mast_err(&proxy, &args).await;
+        assert!(error.contains("HTTP 409"), "{error}");
+        let grant = state(&base).await;
+        assert_eq!(grant["status"], "revoked", "{grant}");
+        assert_eq!(grant["rules"][0]["capability"], "GET /**", "{grant}");
+        assert_eq!(
+            *writes.lock().unwrap(),
+            ["PUT"],
+            "no separate restore request"
+        );
+
+        // Planned while revoked. Before the restore arrives, someone else restores the Grant
+        // with their own policy and revokes it again: not the revocation that was reviewed.
+        let replace_and_revoke = async |base: String| {
+            let set = grant_args("set", &["--rule", "HEAD /**=allow"]);
+            grant_set_reviewed(&base, &set).await;
+            run_mast(&base, &grant_args("revoke", &[]), &[]).await;
+        };
+        let (proxy, writes) = interposing_proxy(base.clone(), replace_and_revoke).await;
+        let args = if apply {
+            let error = run_mast_err(&base, &["apply", "-f", manifest]).await;
+            assert!(error.contains("--restore-revoked"), "{error}");
+            vec!["apply", "-f", manifest, "--restore-revoked"]
+        } else {
+            let mut dry_run = set.clone();
+            dry_run.push("--dry-run");
+            let plan = run_mast_json(&base, &dry_run, &[]).await;
+            assert_eq!(plan["restores_revoked_grant"], true);
+            let digest = plan["plan_digest"].as_str().unwrap().to_owned();
+            let mut args = set.clone();
+            args.extend(["--plan-digest", digest.leak()]);
+            args
+        };
+        let error = run_mast_err(&proxy, &args).await;
+        assert!(error.contains("HTTP 409"), "{error}");
+        let grant = state(&base).await;
+        assert_eq!(grant["status"], "revoked", "{grant}");
+        assert_eq!(grant["rules"][0]["capability"], "HEAD /**", "{grant}");
+        assert_eq!(writes.lock().unwrap().len(), 1);
+
+        // Undisturbed, the same explicit intent works.
+        if apply {
+            run_mast(&base, &args, &[]).await;
+        } else {
+            grant_set_reviewed(&base, &set).await;
+        }
+        assert_eq!(state(&base).await["status"], "active");
+    }
+    let _ = std::fs::remove_file(manifest);
 }
 
 /// An MCP server whose first catalog lets a hostile name try to rewrite the terminal, and
@@ -528,7 +691,7 @@ async fn drifting_mcp_upstream() -> String {
                 "initialize" => json!({"protocolVersion": "2025-03-26", "capabilities": {}}),
                 "tools/list" => {
                     let mut tools = vec![
-                        json!({"name": "list_cards", "annotations": {"readOnlyHint": true}}),
+                        json!({"name": "list_limits", "annotations": {"readOnlyHint": true}}),
                         json!({"name": "send_payment", "annotations": {"readOnlyHint": false}}),
                         json!({"name": "delete_card"}),
                         json!({"name": "list_x\u{1b}[2K\u{9b}\u{202e}"}),
@@ -550,9 +713,27 @@ async fn drifting_mcp_upstream() -> String {
     url
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn grant_set_presets_preview_override_and_fill_drift() {
-    let (base, _server) = start_server().await;
+/// `grant_args("set", …)` with the read-ask preset.
+fn read_ask<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = grant_args("set", &["--preset", "read-ask"]);
+    args.extend(extra);
+    args
+}
+
+/// A Grant's rules as sorted `capability=effect`.
+fn effects(grant: &Value) -> Vec<String> {
+    let mut rules: Vec<_> = grant["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| format!("{}={}", r["capability"], r["effect"]).replace('"', ""))
+        .collect();
+    rules.sort();
+    rules
+}
+
+/// Agent `bot` and MCP Service `api` in front of [`drifting_mcp_upstream`], not yet synced.
+async fn drifting_service(base: &str) {
     let url = drifting_mcp_upstream().await;
     for args in [
         &["agent", "create", "--slug", "bot", "--name", "Bot"][..],
@@ -573,15 +754,15 @@ async fn grant_set_presets_preview_override_and_fill_drift() {
             &url,
         ],
     ] {
-        run_mast(&base, args, &[]).await;
+        run_mast(base, args, &[]).await;
     }
-    let grants = async || run_mast_json(&base, &["grant", "list"], &[]).await["grants"].clone();
-    let read_ask = |extra: &[&'static str]| {
-        let mut args = grant_args("set", &["--preset", "read-ask"]);
-        args.extend(extra);
-        args
-    };
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_set_presets_preview_and_override() {
+    let (base, _server) = start_server().await;
+    drifting_service(&base).await;
+    let grants = async || run_mast_json(&base, &["grant", "list"], &[]).await["grants"].clone();
     // Nothing to go on yet, and flags that contradict each other.
     for (extra, expected) in [
         (&[][..], "sync tools first"),
@@ -595,28 +776,23 @@ async fn grant_set_presets_preview_override_and_fill_drift() {
     assert!(error.contains("--preset"), "{error}");
     assert_eq!(grants().await, json!([]));
 
-    let created = run_mast_json(&base, &read_ask(&["--sync"]), &[]).await;
+    // The sync is kept, but Allow rules nobody has seen are not saved.
+    let error = run_mast_err(&base, &read_ask(&["--sync"])).await;
+    assert!(error.contains("allows calls without approval"), "{error}");
+    assert!(error.contains("ALLOW (1)\n  list_limits"), "{error}");
+    assert_eq!(grants().await, json!([]));
+    let created = grant_set_reviewed(&base, &read_ask(&[])).await;
     assert_eq!(created["grant"]["unknown_tool_action"], "deny");
-    let effects = |grant: &Value| -> Vec<String> {
-        let mut rules: Vec<_> = grant["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| format!("{}={}", r["capability"], r["effect"]).replace('"', ""))
-            .collect();
-        rules.sort();
-        rules
-    };
     assert_eq!(
         effects(&created["grant"]),
-        ["delete_card=deny", "list_cards=allow", "send_payment=ask"]
+        ["delete_card=deny", "list_limits=allow", "send_payment=ask"]
     );
 
     // A preview writes nothing and cannot act on the terminal.
     let before = grants().await;
     let preview = read_ask(&["--dry-run", "--rule", "delete_*=allow"]);
     let (stdout, _) = run_mast(&base, &preview, &[]).await;
-    assert!(stdout.contains("ALLOW (1)\n  list_cards"), "{stdout}");
+    assert!(stdout.contains("ALLOW (1)\n  list_limits"), "{stdout}");
     assert!(
         stdout.contains("judged destructive by name only"),
         "{stdout}"
@@ -637,26 +813,59 @@ async fn grant_set_presets_preview_override_and_fill_drift() {
     assert_eq!(grants().await, before);
 
     // An override replaces the suggestion for exactly that tool, and says what it displaced.
-    let mut set = read_ask(&["--unknown", "ask", "--rule", "send_payment=deny"]);
-    set.push("--json");
-    let (set, stderr) = run_mast(&base, &set, &[]).await;
-    let set: Value = serde_json::from_str(&set).unwrap();
+    let replace = read_ask(&["--unknown", "ask", "--rule", "send_payment=deny"]);
+    let mut dry_run = replace.clone();
+    dry_run.push("--dry-run");
+    let (stdout, _) = run_mast(&base, &dry_run, &[]).await;
     assert!(
-        stderr.contains("replacing existing rule: send_payment=ask"),
-        "{stderr}"
+        stdout.contains("RULES REMOVED (1)\n  send_payment=ask"),
+        "{stdout}"
     );
+    let set = grant_set_reviewed(&base, &replace).await;
     assert_eq!(
         effects(&set["grant"]),
-        ["delete_card=deny", "list_cards=allow", "send_payment=deny"]
+        ["delete_card=deny", "list_limits=allow", "send_payment=deny"]
     );
+}
 
-    // The upstream adds a tool. Only that tool gets a rule, and the fallback stays.
-    let filled = run_mast_json(&base, &read_ask(&["--new-only", "--sync"]), &[]).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_set_new_only_fills_what_the_upstream_added() {
+    let (base, _server) = start_server().await;
+    drifting_service(&base).await;
+    let sync = ["service", "sync-tools", "--vault", "personal", "api"];
+    run_mast(&base, &sync, &[]).await;
+    let grants = async || run_mast_json(&base, &["grant", "list"], &[]).await["grants"].clone();
+    let set = read_ask(&["--unknown", "ask", "--rule", "send_payment=deny"]);
+    grant_set_reviewed(&base, &set).await;
+
+    // A plan reviewed before the upstream added a tool no longer applies.
+    let fill = read_ask(&["--new-only"]);
+    let mut dry_run = fill.clone();
+    dry_run.push("--dry-run");
+    let old = run_mast_json(&base, &dry_run, &[]).await;
+    run_mast(
+        &base,
+        &["service", "sync-tools", "--vault", "personal", "api"],
+        &[],
+    )
+    .await;
+    let mut outdated = fill.clone();
+    outdated.extend(["--plan-digest", old["plan_digest"].as_str().unwrap()]);
+    let before = grants().await;
+    let error = run_mast_err(&base, &outdated).await;
+    assert!(
+        error.contains("changed since that plan was reviewed"),
+        "{error}"
+    );
+    assert_eq!(grants().await, before);
+
+    // Only the new tool gets a rule, and the fallback stays.
+    let filled = grant_set_reviewed(&base, &fill).await;
     assert_eq!(
         effects(&filled["grant"]),
         [
             "delete_card=deny",
-            "list_cards=allow",
+            "list_limits=allow",
             "list_new=allow",
             "send_payment=deny"
         ]
@@ -668,6 +877,27 @@ async fn grant_set_presets_preview_override_and_fill_drift() {
     run_mast(&base, &grant_args("revoke", &[]), &[]).await;
     let revoked = grants().await;
     let error = run_mast_err(&base, &read_ask(&["--new-only"])).await;
-    assert!(error.contains("revoked"), "{error}");
+    assert!(error.contains("this one is revoked"), "{error}");
     assert_eq!(grants().await, revoked);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_only_is_refused_for_http_services() {
+    let (base, _server) = start_server().await;
+    granted_http_service(&base).await;
+    for ask in ["GET /private/**=ask", "GET /**=ask"] {
+        grant_set_reviewed(&base, &grant_args("set", &["--rule", ask])).await;
+        let before = run_mast_json(&base, &["grant", "list"], &[]).await;
+        let fill = grant_args("set", &["--preset", "read-only", "--new-only"]);
+        let error = run_mast_err(&base, &fill).await;
+        assert!(error.contains("Review a full replacement"), "{error}");
+        assert_eq!(run_mast_json(&base, &["grant", "list"], &[]).await, before);
+    }
+    // The replacement lists the approval requirement it drops.
+    let replace = grant_args("set", &["--preset", "read-only", "--dry-run"]);
+    let (stdout, _) = run_mast(&base, &replace, &[]).await;
+    assert!(
+        stdout.contains("RULES REMOVED (1)\n  GET /**=ask"),
+        "{stdout}"
+    );
 }

@@ -1,5 +1,5 @@
 use crate::canonical::canonical_json_string;
-use crate::domain::NewAuditEvent;
+use crate::domain::{Grant, NewAuditEvent, PolicyRule, Service};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
 
@@ -61,6 +61,73 @@ pub fn compute_call_hash(
     hasher.update(b"\0");
     hasher.update(canonical.as_bytes());
     hasher.finalize().to_vec()
+}
+
+/// Opaque identity of everything that decides what a Grant permits: its settings, revocation,
+/// expiry and rule set, including an empty one. Rule order does not matter. Clients send it
+/// back to make a write conditional on the Grant they reviewed.
+pub fn grant_revision(grant: &Grant, rules: &[PolicyRule]) -> String {
+    let mut rules: Vec<_> = rules.iter().collect();
+    rules.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let rules: Vec<_> = rules
+        .iter()
+        .map(|r| {
+            json!([
+                r.id.as_str(),
+                r.capability,
+                r.effect.as_str(),
+                r.constraints_json,
+                r.priority
+            ])
+        })
+        .collect();
+    revision(
+        b"mast-grant-revision-v1\0",
+        &json!([
+            grant.id.as_str(),
+            grant.unknown_tool_action.as_str(),
+            grant.max_pending_approvals,
+            grant.deny_cooldown_seconds,
+            grant.expires_at,
+            grant.revoked_at,
+            rules,
+        ]),
+    )
+}
+
+/// Opaque identity of what a policy for this Service was reviewed against: where its calls go
+/// and which tools it offers. Renaming the Service or re-syncing an identical catalog keeps it.
+pub fn service_revision(service: &Service) -> String {
+    revision(
+        b"mast-service-revision-v1\0",
+        &json!([
+            service.id.as_str(),
+            service.service_kind.as_str(),
+            service.upstream_url,
+            service.mcp_transport.map(|t| t.as_str()),
+            service.auth_mode.as_str(),
+            service.config_json,
+            service.enabled,
+            service.discovered_tools_json,
+        ]),
+    )
+}
+
+/// Identifies a reviewed `mast grant set` plan, so it can be applied only if planning again
+/// gives the same result.
+pub fn grant_plan_digest(plan: &Value) -> String {
+    revision(b"mast-grant-plan-v1\0", plan)
+}
+
+fn revision(domain: &[u8], content: &Value) -> String {
+    let mut hasher = Sha512::new();
+    hasher.update(domain);
+    hasher.update(canonical_json_string(content).as_bytes());
+    // 256 bits identify a state just as well as 512 and are easier to pass around.
+    hasher.finalize()[..32]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]

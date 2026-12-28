@@ -1,41 +1,49 @@
 import { describe, expect, it } from "vitest";
 import {
+  NO_FILTER,
   addCustomRow,
   buildRuleRows,
+  countTools,
+  currentAccess,
   denyRemaining,
   effectCounts,
+  evaluationOf,
   fillUncovered,
-  isGlob,
+  filterRows,
   lostRules,
+  minifyJson,
+  prettyJson,
   removeRow,
-  RuleValidationError,
-  rowsToRuleInputs,
   replaceWithPreset,
-  setEffects,
+  RuleValidationError,
+  rowsSignature,
+  rowsToRuleInputs,
   setConstraints,
+  setEffects,
   toggleEffect,
   toolInfo,
+  type RuleRow,
 } from "./policy";
-import { presetsFor, presetTool } from "@/test/utils";
-import type { DiscoveredToolDto, PolicyEffect, PolicyRuleDto } from "./types";
+import { fakePreview, grantDto, presetsFor, presetTool, ruleDto } from "@/test/utils";
+import type { DiscoveredToolDto, HttpServicePresets, PolicyEffect, PolicyRuleDto, ToolPresetDto } from "./types";
 
-const tool = (name: string, capability = name): DiscoveredToolDto => ({ name, capability, description: null });
+const tool = (name: string, capability = name): DiscoveredToolDto => ({
+  name,
+  capability,
+  callable: !/^(prompt|resource):/.test(name),
+  description: null,
+});
 const tools = [tool("list_repos"), tool("delete_repo")];
 let nextId = 0;
-const rule = (capability: string, effect: PolicyEffect, over: Partial<PolicyRuleDto> = {}): PolicyRuleDto => ({
-  id: `r${++nextId}`,
-  capability,
-  effect,
-  constraints: {},
-  priority: 100,
-  ...over,
-});
+const rule = (capability: string, effect: PolicyEffect, over: Partial<PolicyRuleDto> = {}) =>
+  ruleDto(`r${++nextId}`, capability, effect, over);
+const when = (json: string) => ({ constraints_json: json, constraints: JSON.parse(json) as Record<string, unknown> });
 
 describe("policy rule editor logic", () => {
   it("merges discovered tools with existing rules; unknown rules become custom rows", () => {
     const rows = buildRuleRows(tools, [
       rule("delete_repo", "deny"),
-      rule("repo.*", "ask", { constraints: { arg_equals: { owner: "acme" } } }),
+      rule("repo.*", "ask", when('{"arg_equals":{"owner":"acme"}}')),
     ]);
     expect(rows.map((r) => [r.label, r.effect, r.kind])).toEqual([
       ["list_repos", null, "tool"],
@@ -46,8 +54,7 @@ describe("policy rule editor logic", () => {
   });
 
   it("round-trips every rule unchanged, including duplicates, constraints and priority 0", () => {
-    const constraints = { arg_equals: { to: "ext" } };
-    const denied = rule("delete_repo", "deny", { constraints, priority: 5 });
+    const denied = rule("delete_repo", "deny", { ...when('{"arg_equals":{"to":"ext"}}'), priority: 5 });
     const rows = buildRuleRows(tools, [
       denied,
       rule("delete_repo", "allow", { priority: 0 }),
@@ -85,7 +92,7 @@ describe("policy rule editor logic", () => {
       [...tools, tool("send"), tool("pay")],
       [
         rule("secret_*", "deny"),
-        rule("send", "deny", { constraints: { forbidden_keys: ["bcc"] } }),
+        rule("send", "deny", when('{"forbidden_keys":["bcc"]}')),
         rule("pay", "deny"),
         rule("pay", "ask"),
       ],
@@ -112,7 +119,7 @@ describe("policy rule editor logic", () => {
   });
 
   it("serializes only explicit rules, and edited constraints by value", () => {
-    let rows = buildRuleRows(tools, [rule("send", "ask", { constraints: { forbidden_keys: ["bcc"] } })]);
+    let rows = buildRuleRows(tools, [rule("send", "ask", when('{"forbidden_keys":["bcc"]}'))]);
     rows = toggleEffect(rows, "tool:delete_repo", "deny");
     rows = addCustomRow(rows, "  issues.* ", "ask");
     rows = addCustomRow(rows, "issues.*"); // duplicate ignored
@@ -122,8 +129,8 @@ describe("policy rule editor logic", () => {
     expect(effectCounts(rows)).toEqual({ allow: 0, ask: 2, deny: 1, inherit: 1 });
     expect(rowsToRuleInputs(rows)).toEqual([
       { capability: "delete_repo", effect: "deny" },
-      { capability: "send", effect: "ask", constraints: { forbidden_keys: ["cc"] }, priority: 100 },
-      { capability: "issues.*", effect: "ask", constraints: { arg_equals: { repo: "acme/x" } } },
+      { capability: "send", effect: "ask", constraints_json: '{"forbidden_keys":["cc"]}', priority: 100 },
+      { capability: "issues.*", effect: "ask", constraints_json: '{"arg_equals":{"repo":"acme/x"}}' },
     ]);
     expect(removeRow(rows, "custom:issues.*")).toHaveLength(3);
   });
@@ -137,31 +144,81 @@ describe("policy rule editor logic", () => {
   });
 });
 
+describe("constraints keep every digit", () => {
+  const big = '{"arg_equals":{"id":9007199254740993,"note":"a , b"}}';
+  const saved = { ...when(big), constraints_json: big };
+  const rows = buildRuleRows([tool("send")], [rule("send", "deny", saved), rule("send", "allow")]);
+  const edit = (text: string) => setConstraints(rows, rows[0]!.key, text);
+
+  it("formats JSON text without parsing it", () => {
+    expect(rows[0]!.constraintsText).toContain("9007199254740993");
+    expect(minifyJson(prettyJson(big))).toBe(big);
+    expect(prettyJson('{"a":[],"b":{}}')).toBe('{\n  "a": [],\n  "b": {}\n}');
+  });
+
+  it("keeps the saved constraints by reference through whitespace-only edits", () => {
+    for (const text of [`${rows[0]!.constraintsText} `, big]) {
+      expect(rowsToRuleInputs(edit(text))[0]).toMatchObject({ constraints_from: rows[0]!.saved!.id });
+      expect(rowsSignature(edit(text))).toBe(rowsSignature(rows));
+    }
+    // A space inside a string is an edit.
+    expect(rowsSignature(edit(big.replace("a , b", "a ,  b")))).not.toBe(rowsSignature(rows));
+  });
+
+  it("sends an edited Deny as text, with its sibling Allow untouched", () => {
+    const edited = big.replace("a , b", "c");
+    expect(rowsToRuleInputs(edit(edited))).toEqual([
+      { capability: "send", effect: "deny", constraints_json: edited, priority: 100 },
+      { capability: "send", effect: "allow", priority: 100 },
+    ]);
+    // One digit makes a different rule, though both parse to the same JavaScript number.
+    expect(rowsSignature(edit(big.replace("993", "992")))).not.toBe(rowsSignature(rows));
+  });
+});
+
+describe("reserved tool names", () => {
+  it("get no row, and never claim the prompt's or resource's own rules", () => {
+    const catalog = [tool("get_a"), tool("prompt:x"), tool("resource:y")];
+    const rows = buildRuleRows(catalog, [rule("prompt:x", "deny"), rule("prompt:*", "allow")]);
+    expect(rows.map((r) => [r.kind, r.pattern])).toEqual([
+      ["tool", "get_a"],
+      ["custom", "prompt:x"],
+      ["custom", "prompt:*"],
+    ]);
+    const presets = presetsFor(
+      presetTool("get_a", "read"),
+      presetTool("prompt:x", "unknown", { callable: false, supported: false, flags: ["reserved_namespace"] }),
+    );
+    const next = replaceWithPreset(rows, presets, "read_only");
+    expect(rowsToRuleInputs(next).map((r) => `${r.capability}=${r.effect}`)).toEqual([
+      "get_a=allow",
+      "prompt:x=deny",
+      "prompt:*=allow",
+    ]);
+  });
+});
+
 describe("Grant Presets on draft rows", () => {
   const catalog = [tool("get_a"), tool("send"), tool("drop_db"), tool("*", "\\*"), tool("bad ", "bad ")];
-  const presets = (decided: Record<string, { capability: string; effect: PolicyEffect }> = {}) =>
-    presetsFor(
-      presetTool("get_a", "read", { decided_by: decided.get_a ?? null }),
-      presetTool("send", "write", { decided_by: decided.send ?? null }),
-      presetTool("drop_db", "destructive", { decided_by: decided.drop_db ?? null }),
-      presetTool("*", "unknown", { capability: "\\*", decided_by: decided["*"] ?? null }),
-      presetTool("bad ", "read", { supported: false, flags: ["unsupported_name"] }),
-    );
-  const effects = (rows: ReturnType<typeof buildRuleRows>) => rows.map((r) => [r.pattern, r.effect]);
+  const presets = presetsFor(
+    presetTool("get_a", "read"),
+    presetTool("send", "write"),
+    presetTool("drop_db", "destructive"),
+    presetTool("*", "unknown", { capability: "\\*" }),
+    presetTool("bad ", "read", { supported: false, flags: ["unsupported_name"] }),
+  );
+  const info = toolInfo(presets);
+  const effects = (rows: RuleRow[]) => rows.map((r) => [r.pattern, r.effect]);
+  const evaluate = (rows: RuleRow[], unknown: "deny" | "ask" = "deny") =>
+    evaluationOf(rows, unknown, fakePreview(catalog, grantDto(), unknown, rowsToRuleInputs(rows)));
+  const accessOf = (rows: RuleRow[]) => currentAccess(rows, "deny", evaluate(rows));
 
-  it("fills only tools the server reports uncovered, so an ask glob is never loosened", () => {
-    const glob = { capability: "*", effect: "ask" as const };
-    const rows = buildRuleRows(catalog, [rule("*", "ask")]);
-    const covered = toolInfo(presets({ get_a: glob, send: glob, drop_db: glob, "*": glob }));
-    expect(fillUncovered(rows, covered, "read_ask")).toEqual(rows);
-    // Clearing a tool's own rule does not make it uncovered: a glob may lie beneath.
-    const own = toolInfo(presets({ get_a: { capability: "get_a", effect: "deny" } }));
-    const cleared = toggleEffect(buildRuleRows(catalog, [rule("get_a", "deny")]), "tool:get_a", "deny");
-    expect(effects(fillUncovered(cleared, own, "read_ask"))[0]).toEqual(["get_a", null]);
+  it("fills only tools the evaluated draft leaves uncovered", () => {
+    const underGlob = buildRuleRows(catalog, [rule("*", "ask")]);
+    expect(fillUncovered(underGlob, info, accessOf(underGlob), "read_ask")).toEqual(underGlob);
 
-    const partly = toolInfo(presets({ send: { capability: "s*", effect: "allow" } }));
     const some = buildRuleRows(catalog, [rule("s*", "allow"), rule("get_a", "deny")]);
-    expect(effects(fillUncovered(some, partly, "read_ask"))).toEqual([
+    expect(effects(fillUncovered(some, info, accessOf(some), "read_ask"))).toEqual([
       ["get_a", "deny"],
       ["send", null],
       ["drop_db", "deny"],
@@ -170,51 +227,102 @@ describe("Grant Presets on draft rows", () => {
       ["s*", "allow"],
     ]);
     // `send` is allowed by a glob, so it is not one of the remaining tools.
-    expect(effects(denyRemaining(some, partly)).slice(0, 5)).toEqual([
+    expect(effects(denyRemaining(some, info, accessOf(some))).slice(0, 4)).toEqual([
       ["get_a", "deny"],
       ["send", null],
       ["drop_db", "deny"],
       ["\\*", "deny"],
-      ["bad ", null],
     ]);
   });
 
-  it("replaces tool rules but not custom rules, and lists what is lost", () => {
+  it("forgets what it knew as soon as an edit could change it", () => {
+    const rows = buildRuleRows(catalog, [rule("*", "ask"), rule("get_*", "allow", when('{"arg_equals":{"n":1}}'))]);
+    const evaluation = evaluate(rows);
+    const known = (next: RuleRow[], unknown: "deny" | "ask" = "deny") =>
+      [...currentAccess(next, unknown, evaluation).keys()];
+    expect(known(rows)).toHaveLength(5);
+    // A rule for one tool says nothing about the others.
+    expect(known(toggleEffect(rows, "tool:send", "allow"))).toEqual(["get_a", "drop_db", "\\*", "bad "]);
+    // A glob, its constraints and the fallback may affect any tool.
+    const glob = rows.find((r) => r.pattern === "get_*")!;
+    expect(known(toggleEffect(rows, glob.key, "deny"))).toEqual([]);
+    expect(known(setConstraints(rows, glob.key, '{"arg_equals":{"n":2}}'))).toEqual([]);
+    expect(known(removeRow(rows, glob.key))).toEqual([]);
+    expect(known(rows, "ask")).toEqual([]);
+    expect(currentAccess(rows, "deny", null).size).toBe(0);
+  });
+
+  it("replaces the rules of supported tools only, and lists what is lost", () => {
     const rows = buildRuleRows(catalog, [
       rule("send", "deny"),
-      rule("send", "allow", { constraints: { forbidden_keys: ["bcc"] } }),
+      rule("send", "allow", when('{"forbidden_keys":["bcc"]}')),
       rule("get_a", "allow"),
+      rule("bad ", "deny"),
       rule("secret_*", "deny", { priority: 0 }),
     ]);
-    const next = replaceWithPreset(rows, presets(), "read_ask");
+    const next = replaceWithPreset(rows, presets, "read_ask");
     expect(rowsToRuleInputs(next)).toEqual([
       { capability: "get_a", effect: "allow" },
       { capability: "send", effect: "ask" },
       { capability: "drop_db", effect: "deny" },
       { capability: "\\*", effect: "ask" },
+      { capability: "bad ", effect: "deny", priority: 100 },
       { capability: "secret_*", effect: "deny", priority: 0 },
     ]);
     expect(lostRules(rows, next)).toEqual([{ label: "send", before: "deny + allow (constrained)", after: "ask" }]);
   });
 
-  it("adds the HTTP read-only patterns without duplicating them", () => {
-    const http = presetsFor();
-    http.read_only = [
-      { capability: "GET /**", effect: "allow" },
-      { capability: "HEAD /**", effect: "allow" },
-    ];
-    const rows = buildRuleRows([], [rule("GET /**", "deny"), rule("POST /x", "deny")]);
-    const next = replaceWithPreset(rows, http, "read_only");
-    expect(effects(next)).toEqual([
-      ["GET /**", "allow"],
-      ["POST /x", "deny"],
-      ["HEAD /**", "allow"],
-    ]);
-    expect(lostRules(rows, next)).toEqual([{ label: "GET /**", before: "deny", after: "allow" }]);
+  it("notices when only a constraint's value changes", () => {
+    const rows = buildRuleRows([], [rule("x_*", "deny", when('{"arg_equals":{"n":1}}'))]);
+    const next = setConstraints(rows, rows[0]!.key, '{"arg_equals":{"n":2}}');
+    expect(lostRules(rows, next)).toHaveLength(1);
   });
 
-  it("tells patterns from escaped names", () => {
-    expect(["*", "get_?", "{a,b}", "\\\\*"].every(isGlob)).toBe(true);
-    expect(["\\*", "get_x", "\\[x\\]", "\\\\"].some(isGlob)).toBe(false);
+  it("makes HTTP Read-Only the whole policy, whatever was there", () => {
+    const http: HttpServicePresets = {
+      service_kind: "http_upstream",
+      service_revision: "s1",
+      tools_synced_at: null,
+      has_annotations: false,
+      supported_presets: ["read_only"],
+      unknown_tool_action: "deny",
+      tools: [],
+      read_only: [
+        { capability: "GET /**", effect: "allow" },
+        { capability: "HEAD /**", effect: "allow" },
+      ],
+    };
+    const rows = buildRuleRows([], [
+      rule("POST /**", "allow"),
+      rule("GET /**", "deny", when('{"arg_equals":{"n":1}}')),
+    ]);
+    const next = replaceWithPreset(rows, http, "read_only");
+    expect(rowsToRuleInputs(next)).toEqual(http.read_only);
+    expect(lostRules(rows, next)).toEqual([
+      { label: "POST /**", before: "allow", after: null },
+      { label: "GET /**", before: "deny (constrained)", after: "allow" },
+    ]);
+  });
+
+  it("shows pressing flags first, narrows by reason, and counts tools instead of rows", () => {
+    const flagged = (name: string, ...flags: ToolPresetDto["flags"]) => presetTool(name, "write", { flags });
+    const list = [
+      flagged("w1", "destructive_unspecified"),
+      flagged("w2", "destructive_unspecified"),
+      flagged("odd", "unsupported_name"),
+      flagged("secret", "destructive_unspecified", "sensitive_name"),
+      flagged("liar", "annotation_conflict"),
+      presetTool("plain", "read"),
+    ];
+    const known = toolInfo(presetsFor(...list));
+    const rows = buildRuleRows(list, [rule("liar", "ask"), rule("liar", "deny")]);
+    const show = (f: Partial<typeof NO_FILTER>) =>
+      filterRows(rows, known, new Map(), { ...NO_FILTER, show: "flagged", ...f })!.map(
+        (k) => rows.find((r) => r.key === k)!.label,
+      );
+    expect(show({})).toEqual(["liar", "liar", "secret", "odd", "w1", "w2"]);
+    expect(show({ reason: "destructive_unspecified" })).toEqual(["secret", "w1", "w2"]);
+    expect(countTools(rows, known, (t) => t.flags.length > 0)).toBe(5);
+    expect(filterRows(rows, known, new Map(), NO_FILTER)).toBeNull();
   });
 });

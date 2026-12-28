@@ -9,8 +9,15 @@ import type {
   ApprovalRequestDto,
   AuthStatusDto,
   BundleDto,
+  GrantDto,
+  McpServicePresets,
+  PolicyEffect,
+  PolicyPreviewResponse,
+  PolicyRuleDto,
+  PolicyRuleInput,
+  RuleRef,
   ServiceDto,
-  ServicePresetsResponse,
+  ToolAccess,
   ToolCategory,
   ToolPresetDto,
   UserDto,
@@ -122,11 +129,12 @@ export function service(over: Partial<ServiceDto> = {}): ServiceDto {
     credential_expires_at: null,
     mcp_endpoint_path: "/mcp/personal/github",
     discovered_tools: [
-      { name: "list_repos", capability: "list_repos", description: "List repositories" },
-      { name: "create_issue", capability: "create_issue", description: "Open an issue" },
-      { name: "delete_repo", capability: "delete_repo", description: "Delete a repository" },
+      { name: "list_repos", capability: "list_repos", callable: true, description: "List repositories" },
+      { name: "create_issue", capability: "create_issue", callable: true, description: "Open an issue" },
+      { name: "delete_repo", capability: "delete_repo", callable: true, description: "Delete a repository" },
     ],
     tools_synced_at: null,
+    service_revision: "s1",
     enabled: true,
     created_at: 1_700_000_000_000,
     ...over,
@@ -168,25 +176,128 @@ export function presetTool(name: string, category: ToolCategory, over: Partial<T
   return {
     name,
     capability: name,
+    callable: true,
     description: null,
     category,
     source: "annotation",
     flags: [],
     supported,
     effects: supported ? effects[category] : { read_only: null, read_ask: null, ask_all: null },
-    decided_by: null,
     ...over,
   };
 }
 
 /** Presets matching the default `service()` fixture unless given other tools. */
-export function presetsFor(...tools: ToolPresetDto[]): ServicePresetsResponse {
+export function presetsFor(...tools: ToolPresetDto[]): McpServicePresets {
   return {
     service_kind: "mcp_remote",
+    service_revision: "s1",
     tools_synced_at: null,
     has_annotations: true,
     supported_presets: ["read_only", "read_ask", "ask_all"],
     unknown_tool_action: "deny",
     tools,
+  };
+}
+
+export function ruleDto(id: string, capability: string, effect: PolicyEffect, over: Partial<PolicyRuleDto> = {}): PolicyRuleDto {
+  return { id, capability, effect, constraints: {}, constraints_json: "{}", priority: 100, ...over };
+}
+
+export function grantDto(over: Partial<GrantDto> = {}): GrantDto {
+  return {
+    id: "g1",
+    agent_id: "01MINE",
+    agent_slug: "claude-laptop",
+    service_id: "01SVC",
+    service_slug: "github",
+    vault_slug: "personal",
+    unknown_tool_action: "deny",
+    max_pending_approvals: 3,
+    deny_cooldown_seconds: 300,
+    revoked_at: null,
+    expires_at: null,
+    status: "active",
+    manageable: true,
+    grant_revision: "rev1",
+    direction: "self",
+    rules: [],
+    created_at: 0,
+    ...over,
+  };
+}
+
+const rank = { deny: 0, ask: 1, allow: 2 };
+const strength = { deny: 0, allow: 1, ask: 2 };
+type SimpleRule = { capability: string; effect: PolicyEffect; conditional: boolean };
+
+function simpleRule(r: PolicyRuleInput | PolicyRuleDto): SimpleRule {
+  const json = "id" in r ? r.constraints_json : r.constraints_json ?? (r.constraints_from ? "{…}" : "{}");
+  return { capability: r.capability, effect: r.effect, conditional: json.replace(/\s/g, "") !== "{}" };
+}
+
+const covers = ({ capability }: SimpleRule, name: string) =>
+  capability.replace(/\\(.)/g, "$1") === name && capability.includes("\\")
+    ? true
+    : new RegExp(`^${capability.split("*").map((s) => s.replace(/[^\w]/g, "\\$&")).join("[^/]*")}$`).test(name) &&
+      !capability.includes("\\");
+
+/** A stand-in for the server's evaluator, enough for exact names, `*` patterns and conditions. */
+export function fakePreview(
+  tools: { name: string; capability: string; callable: boolean }[],
+  saved: GrantDto | null,
+  unknown: "deny" | "ask",
+  draft: PolicyRuleInput[],
+): PolicyPreviewResponse {
+  const accessWith = (rules: SimpleRule[], fallback: PolicyEffect) => (name: string): ToolAccess => {
+    const matching = rules.filter((r) => covers(r, name)).sort((a, b) => strength[a.effect] - strength[b.effect]);
+    const winner = matching.find((r) => !r.conditional);
+    const effect = winner?.effect ?? fallback;
+    const conditional = matching.filter(
+      (r) => r.conditional && (!winner || strength[r.effect] < strength[winner.effect]),
+    );
+    const possible = [...new Set([effect, ...conditional.map((r) => r.effect)])].sort((a, b) => rank[a] - rank[b]);
+    return {
+      covered: matching.length > 0,
+      effect,
+      decided_by: winner ?? null,
+      conditional,
+      possible,
+      empty_args_effect: effect,
+      refused: false,
+    };
+  };
+  const after = draft.map(simpleRule);
+  const before = (saved?.rules ?? []).map(simpleRule);
+  const has = (list: SimpleRule[], r: SimpleRule) => list.some((x) => JSON.stringify(x) === JSON.stringify(r));
+  const newAccess = accessWith(after, unknown);
+  const oldAccess = accessWith(before, saved?.unknown_tool_action ?? "deny");
+  const highest = (a: ToolAccess | null) => (a ? rank[a.possible.at(-1)!] : 0);
+  const compared = tools
+    .filter((t) => t.callable)
+    .map((t) => {
+      const [b, a] = [saved ? oldAccess(t.name) : null, newAccess(t.name)];
+      const looser = highest(a) > highest(b) || rank[a.effect] > rank[b?.effect ?? "deny"];
+      return { name: t.name, capability: t.capability, before: b, after: a, change: looser ? "looser" : "same" } as const;
+    });
+  const changed: (RuleRef & { added: boolean; loosens: boolean })[] = [
+    ...before.filter((r) => !has(after, r)).map((r) => ({ ...r, added: false, loosens: r.effect === "deny" })),
+    ...after.filter((r) => !has(before, r)).map((r) => ({ ...r, added: true, loosens: r.effect === "allow" })),
+  ];
+  return {
+    service_revision: "s1",
+    grant_revision: saved?.grant_revision ?? null,
+    grant_status: saved?.status ?? null,
+    catalog: tools.length ? "ready" : "missing",
+    tools: compared,
+    rules: changed,
+    retained_patterns: after.filter((r) => r.capability.includes("*") && !r.capability.includes("\\") && has(before, r)),
+    fallback_before: saved?.unknown_tool_action ?? null,
+    fallback_after: unknown,
+    newly_allowed: compared.filter((t) => highest(t.after) === 2 && highest(t.before) < 2).map((t) => t.name),
+    loosens:
+      changed.some((r) => r.loosens) ||
+      compared.some((t) => t.change === "looser") ||
+      (unknown === "ask" && saved?.unknown_tool_action !== "ask"),
   };
 }

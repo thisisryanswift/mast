@@ -204,6 +204,11 @@ pub fn constraints_match(constraints_json: &str, args: &Value) -> bool {
 /// would make an Allow or Ask rule never match and a Deny rule block unconditionally.
 /// The error names the problem without echoing constraint values.
 pub fn validate_constraints_json(constraints_json: &str) -> Result<(), String> {
+    if has_inexact_integer(constraints_json) {
+        return Err(
+            "integers beyond 64 bits cannot be compared exactly; match a string instead".into(),
+        );
+    }
     Constraints::parse(constraints_json)
         .map(drop)
         .map_err(|error| {
@@ -221,6 +226,33 @@ pub fn validate_constraints_json(constraints_json: &str) -> Result<(), String> {
                     .to_owned()
             }
         })
+}
+
+/// Whether JSON text holds an integer that parses to a rounded float. A rule naming it would
+/// silently match its neighbours too.
+fn has_inexact_integer(json: &str) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    let outside_strings: String = json
+        .chars()
+        .map(|c| {
+            let skip = in_string || c == '"';
+            if in_string {
+                in_string = escaped || c != '"';
+                escaped = !escaped && c == '\\';
+            } else if c == '"' {
+                in_string = true;
+            }
+            if skip { ' ' } else { c }
+        })
+        .collect();
+    outside_strings
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.')))
+        .filter(|token| {
+            let digits = token.strip_prefix('-').unwrap_or(token);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+        .any(|token| token.parse::<i64>().is_err() && token.parse::<u64>().is_err())
 }
 
 #[derive(Default, Deserialize)]

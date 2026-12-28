@@ -4,8 +4,8 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { cn } from "@/lib/cn";
-import { EFFECTS, decidingGlob, isUncovered, printable, rowName, type RuleRow } from "@/lib/policy";
-import type { PolicyEffect, ToolPresetDto, ToolReviewFlag } from "@/lib/types";
+import { EFFECTS, isUncovered, printable, rowName, type RuleRow } from "@/lib/policy";
+import type { PolicyEffect, ToolAccess, ToolPresetDto, ToolReviewFlag } from "@/lib/types";
 
 const effectStyles: Record<PolicyEffect, string> = {
   allow: "aria-pressed:bg-allow/20 aria-pressed:text-allow-ink aria-pressed:border-allow/50",
@@ -17,12 +17,13 @@ export function EffectToggle({
   capability,
   value,
   onToggle,
-  disabled,
+  permits = () => true,
 }: {
   capability: string;
   value: PolicyEffect | null;
   onToggle: (e: PolicyEffect) => void;
-  disabled?: boolean;
+  /** Whether a button may be used now. */
+  permits?: (e: PolicyEffect) => boolean;
 }) {
   return (
     <div role="group" aria-label={`Effect for ${capability}`} className="inline-flex overflow-hidden rounded-sm border border-border">
@@ -31,7 +32,7 @@ export function EffectToggle({
           key={e}
           type="button"
           aria-pressed={value === e}
-          disabled={disabled}
+          disabled={!permits(e)}
           onClick={() => onToggle(e)}
           className={cn(
             "border-l border-transparent px-2.5 py-1 text-xs font-medium text-muted first:border-l-0 hover:text-fg disabled:opacity-50",
@@ -46,7 +47,7 @@ export function EffectToggle({
   );
 }
 
-const FLAGS: Record<ToolReviewFlag, { label: string; tone: BadgeTone; title: string }> = {
+export const FLAGS: Record<ToolReviewFlag, { label: string; tone: BadgeTone; title: string }> = {
   annotation_conflict: {
     label: "conflict",
     tone: "deny",
@@ -65,7 +66,7 @@ const FLAGS: Record<ToolReviewFlag, { label: string; tone: BadgeTone; title: str
   unsupported_name: {
     label: "unsupported name",
     tone: "deny",
-    title: "The name has invisible characters or surrounding spaces, or is too long for a rule. It follows the unknown tool action.",
+    title: "The name has invisible characters or surrounding spaces, or is too long for a rule. Presets leave it alone.",
   },
   reserved_namespace: {
     label: "reserved name",
@@ -74,13 +75,22 @@ const FLAGS: Record<ToolReviewFlag, { label: string; tone: BadgeTone; title: str
   },
 };
 
-const precedence: PolicyEffect[] = ["deny", "allow", "ask"];
+/** Which effects a row accepts. A tool may only be loosened once its name is known to be safe. */
+function permitted(r: RuleRow, tool: ToolPresetDto | undefined) {
+  return (e: PolicyEffect) => {
+    if (r.kind === "custom" || tool?.supported) return true;
+    // Unsupported: the saved rule can only be cleared, by pressing it again.
+    if (tool) return r.effect === e;
+    // Not classified: an existing rule can still be tightened.
+    return e === "deny" && r.effect !== null && r.effect !== "deny";
+  };
+}
 
 /** One rule row. Memoized with stable callbacks so editing one of 400 rows renders one row. */
 export const RuleRowItem = memo(function RuleRowItem({
   row: r,
   tool,
-  globInDraft,
+  access,
   expanded,
   onToggle,
   onExpand,
@@ -89,8 +99,8 @@ export const RuleRowItem = memo(function RuleRowItem({
 }: {
   row: RuleRow;
   tool: ToolPresetDto | undefined;
-  /** Whether the saved glob deciding this tool is still in the draft. */
-  globInDraft: boolean;
+  /** What the draft does with the tool. Absent while that is being worked out. */
+  access: ToolAccess | undefined;
   expanded: boolean;
   onToggle: (key: string, effect: PolicyEffect) => void;
   onExpand: (key: string) => void;
@@ -98,10 +108,10 @@ export const RuleRowItem = memo(function RuleRowItem({
   onRemove: (key: string) => void;
 }) {
   const name = rowName(r);
-  const glob = globInDraft ? decidingGlob(r, tool) : null;
-  const globWins = glob && (!r.effect || precedence.indexOf(glob.effect) < precedence.indexOf(r.effect));
-  // A saved rule can always be cleared, even if its tool has since become unsupported.
-  const locked = r.kind === "tool" && tool?.supported === false && !r.effect;
+  const permits = permitted(r, tool);
+  const elsewhere = access?.decided_by && access.decided_by.capability !== r.pattern ? access.decided_by : null;
+  const overridden = elsewhere && access!.effect !== r.effect;
+  const others = access?.possible.filter((e) => e !== access.effect) ?? [];
   return (
     <li className="flex flex-col gap-2 px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
@@ -122,16 +132,21 @@ export const RuleRowItem = memo(function RuleRowItem({
                 {FLAGS[f].label}
               </Badge>
             ))}
-            {tool && isUncovered(r, tool) && <Badge tone="ask">no rule</Badge>}
-            {globWins && (
-              <Badge tone={glob.effect} title="Deny beats Allow beats Ask, however specific the rule is.">
-                {glob.effect} by glob <code className="font-mono">{glob.capability}</code>
+            {isUncovered(access) && <Badge tone="ask">no rule</Badge>}
+            {overridden && (
+              <Badge tone={elsewhere.effect} title="Deny beats Allow beats Ask, however specific the rule is.">
+                {elsewhere.effect} by <code className="font-mono">{printable(elsewhere.capability)}</code>
+              </Badge>
+            )}
+            {others.length > 0 && (
+              <Badge title={`Rules with constraints: ${access!.conditional.map((c) => `${c.capability}=${c.effect}`).join(", ")}`}>
+                {access!.effect}, or {others.join(" or ")} for some arguments
               </Badge>
             )}
           </div>
           {r.description && <p className="truncate text-[11px] text-muted">{printable(r.description)}</p>}
         </div>
-        <EffectToggle capability={name} value={r.effect} disabled={locked} onToggle={(e) => onToggle(r.key, e)} />
+        <EffectToggle capability={name} value={r.effect} permits={permits} onToggle={(e) => onToggle(r.key, e)} />
         <Button
           size="icon"
           variant="ghost"
@@ -152,6 +167,7 @@ export const RuleRowItem = memo(function RuleRowItem({
         <Textarea
           aria-label={`Constraints JSON for ${name}`}
           placeholder='{ "arg_prefix": { "path": "/repos/acme/" } }'
+          readOnly={r.kind === "tool" && !tool?.supported}
           value={r.constraintsText}
           onChange={(e) => onConstraints(r.key, e.target.value)}
         />

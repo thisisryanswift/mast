@@ -297,21 +297,39 @@ impl ServiceRepo for SqliteStore {
 
     async fn update_service_discovered_tools(
         &self,
-        id: &ServiceId,
+        synced: &Service,
         discovered_tools_json: Option<&str>,
         synced_at: i64,
     ) -> MastResult<()> {
-        require_one(
+        let updated = affected(
             sqlx::query(
-                "UPDATE services SET discovered_tools_json = ?, tools_synced_at = ? WHERE id = ?",
+                "UPDATE services SET discovered_tools_json = ?, tools_synced_at = ? \
+                 WHERE id = ? AND service_kind = ? AND upstream_url IS ? AND mcp_transport IS ? \
+                 AND auth_mode = ? AND config_json = ? AND enabled = ? AND updated_at = ?",
             )
             .bind(discovered_tools_json)
             .bind(synced_at)
-            .bind(id.as_str())
+            .bind(synced.id.as_str())
+            .bind(synced.service_kind.as_str())
+            .bind(&synced.upstream_url)
+            .bind(synced.mcp_transport.map(|t| t.as_str()))
+            .bind(synced.auth_mode.as_str())
+            .bind(&synced.config_json)
+            .bind(i64::from(synced.enabled))
+            // Replacing the OAuth client changes nothing else, but may change the account.
+            .bind(synced.updated_at)
             .execute(self.pool())
             .await,
-            "service",
-        )
+        )?;
+        if updated > 0 {
+            return Ok(());
+        }
+        if self.get_service_by_id(&synced.id).await?.is_none() {
+            return Err(MastError::NotFound("service".to_string()));
+        }
+        Err(MastError::Conflict(
+            "This Service changed while its tools were syncing; sync again".to_string(),
+        ))
     }
 
     async fn delete_service(&self, id: &ServiceId) -> MastResult<bool> {

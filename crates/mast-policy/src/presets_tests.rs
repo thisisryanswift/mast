@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use mast_core::{
     DiscoveredTool, Grant, PolicyEffect, PolicyRule, ServiceKind, ToolAnnotations,
     UnknownToolAction,
@@ -11,8 +9,8 @@ use crate::{
     GrantPreset, HTTP_READ_ONLY_RULES, PolicyDecision, PolicyInput,
     ReviewFlag::{self, *},
     ToolCategory::{self, *},
-    assess_tool, capability_matches, covering_rule, escape_capability, evaluate_policy,
-    filter_tools_for_grant, is_reserved_tool_name, printable_name, uncovered_tools,
+    assess_tool, capability_matches, escape_capability, evaluate_policy, filter_tools_for_grant,
+    is_reserved_tool_name, printable_name,
 };
 
 const NOW: i64 = 100;
@@ -101,10 +99,12 @@ fn unannotated_tools_are_classified_by_name() {
                 "list_pull_requests",
                 "list_my_issues",
                 "get_start_date",
-                "cards:read_agentic",
                 "issue:list",
                 "listCompanies",
                 "getCompanySpend",
+                "get_tokenizer_config",
+                "list_keywords",
+                "get_cardinality",
                 "whoami",
             ][..],
             READ,
@@ -123,6 +123,20 @@ fn unannotated_tools_are_classified_by_name() {
                 "list_access_keys",
                 "credentials:list",
                 "get-private-key",
+                "get_key",
+                "list_keys",
+                "get_key_results",
+                "get_oauth",
+                "getOAuth2Apps",
+                "list_oauth2_clients",
+                "get_x402",
+                "get_x_402_quote",
+                "cards:read_agentic",
+                "list_cards",
+                "getCVV2",
+                "get_cvv2s",
+                "read_token2",
+                "listCreditCards",
             ][..],
             SENSITIVE_READ,
         ),
@@ -138,6 +152,8 @@ fn unannotated_tools_are_classified_by_name() {
                 "run_workflow",
                 "ramp_attach_receipt_to_transaction",
                 "get_import_job",
+                "send.read",
+                "post:list",
             ][..],
             WRITE,
         ),
@@ -157,6 +173,9 @@ fn unannotated_tools_are_classified_by_name() {
                 "search_then_refund",
                 "suspend_card",
                 "truncate_table",
+                "delete_repo:get",
+                "transfer:list",
+                "refund.search/get",
             ][..],
             DESTROY,
         ),
@@ -193,7 +212,8 @@ fn unannotated_tools_are_classified_by_name() {
         "get_company",
         "list_panels",
         "get_tokenizer",
-        "get_key_results",
+        "get_monkeys",
+        "list_discards",
     ] {
         assert_eq!(assess_tool(&tool(name, None)).flags, [], "{name}");
     }
@@ -224,6 +244,64 @@ fn annotations_never_loosen_what_the_name_or_another_hint_says() {
         ("transactions", T, F, Read, Annotation, &[], "++?"),
         ("list_cancel_reasons", T, None, Read, Annotation, &[], "++?"),
         ("issue_read", T, None, Read, Annotation, &[], "++?"),
+        (
+            "delete_repo:get",
+            T,
+            None,
+            Destructive,
+            Annotation,
+            &[AnnotationConflict],
+            "--?",
+        ),
+        (
+            "transfer:list",
+            T,
+            None,
+            Destructive,
+            Annotation,
+            &[AnnotationConflict],
+            "--?",
+        ),
+        (
+            "send.read",
+            T,
+            None,
+            Write,
+            Annotation,
+            &[AnnotationConflict],
+            "-??",
+        ),
+        (
+            "send_refund/list",
+            T,
+            F,
+            Write,
+            Annotation,
+            &[AnnotationConflict],
+            "-??",
+        ),
+        ("issue:list", T, None, Read, Annotation, &[], "++?"),
+        ("get_transfer", T, None, Read, Annotation, &[], "++?"),
+        ("get_issue", T, None, Read, Annotation, &[], "++?"),
+        (
+            "cards:read_agentic",
+            T,
+            None,
+            Read,
+            Annotation,
+            &[SensitiveName],
+            "-??",
+        ),
+        ("getCVV2", T, F, Read, Annotation, &[SensitiveName], "-??"),
+        (
+            "get_x402",
+            T,
+            None,
+            Read,
+            Annotation,
+            &[SensitiveName],
+            "-??",
+        ),
         (
             "list_secrets",
             T,
@@ -449,111 +527,6 @@ fn annotations_never_reach_policy_evaluation() {
     for name in names {
         let listed = plain.iter().any(|(listed, _)| listed == name);
         assert_eq!(!matches!(decide(name), PolicyDecision::Deny { .. }), listed);
-    }
-}
-
-#[test]
-fn coverage_agrees_with_the_evaluator_for_every_kind_of_pattern() {
-    use PolicyEffect::*;
-    let tools = [
-        "*",
-        "\\*",
-        "get_x",
-        "get_y",
-        "send",
-        "org/delete",
-        "[x]",
-        "x",
-        "new",
-    ];
-    let uncovered = |rules: &[PolicyRule]| uncovered_tools(&grant(), rules, tools, NOW);
-    assert_eq!(uncovered(&[]), tools);
-    let constrained = PolicyRule {
-        constraints_json: r#"{"arg_equals":{"to":"ext"}}"#.into(),
-        ..rule("send", Deny)
-    };
-    assert_eq!(
-        uncovered(&[rule("\\*", Allow), rule("get_*", Ask), constrained]),
-        ["\\*", "org/delete", "[x]", "x", "new"]
-    );
-    // `*` stops at `/`.
-    assert_eq!(uncovered(&[rule("*", Ask)]), ["org/delete"]);
-    // A Deny also blocks its own spelling.
-    assert_eq!(
-        uncovered(&[rule("\\*", Deny), rule("[x]", Deny)]),
-        ["get_x", "get_y", "send", "org/delete", "new"]
-    );
-
-    // The reported rule is the one that wins, not the most specific one.
-    let conditional = PolicyRule {
-        constraints_json: r#"{"forbidden_keys":["force"]}"#.into(),
-        ..rule("get_x", Allow)
-    };
-    for (rules, winner) in [
-        (vec![rule("*", Allow), rule("get_x", Ask)], "*"),
-        (vec![rule("*", Ask), rule("get_x", Allow)], "get_x"),
-        (vec![rule("get_*", Deny), rule("get_x", Allow)], "get_*"),
-        (vec![conditional.clone(), rule("*", Ask)], "*"),
-        (vec![conditional], "get_x"),
-    ] {
-        assert_eq!(covering_rule(&rules, "get_x").unwrap().capability, winner);
-    }
-
-    let patterns = [
-        "*",
-        "\\*",
-        "\\\\*",
-        "**",
-        "get_?",
-        "[x]",
-        "\\[x\\]",
-        "send",
-        "{get_x,new}",
-    ];
-    let ask = Grant {
-        unknown_tool_action: UnknownToolAction::Ask,
-        ..grant()
-    };
-    for pattern in patterns {
-        for effect in [Allow, Ask, Deny] {
-            let rules = [rule(pattern, effect)];
-            let missing: BTreeSet<_> = uncovered(&rules).into_iter().collect();
-            for tool in tools {
-                let decision = evaluate_policy(PolicyInput {
-                    grant: Some(&ask),
-                    rules: &rules,
-                    active_lease: None,
-                    capability: tool,
-                    args: &json!({}),
-                    now_ms: NOW,
-                });
-                let matched = !matches!(
-                    decision,
-                    PolicyDecision::Ask {
-                        matched_rule_id: None,
-                        ..
-                    }
-                );
-                assert_eq!(
-                    matched,
-                    !missing.contains(tool),
-                    "{pattern} {effect:?} {tool}"
-                );
-                assert_eq!(matched, covering_rule(&rules, tool).is_some());
-            }
-        }
-    }
-    for inactive in [
-        Grant {
-            revoked_at: Some(1),
-            ..grant()
-        },
-        Grant {
-            expires_at: Some(NOW),
-            ..grant()
-        },
-    ] {
-        assert!(uncovered_tools(&inactive, &[], tools, NOW).is_empty());
     }
 }
 

@@ -284,7 +284,7 @@ async fn services_round_trip() {
     svc.config_json = r#"{"timeout_ms":5000}"#.to_string();
     svc.discovered_tools_json = Some("ignored by update_service".to_string());
     s.update_service(&svc).await.unwrap();
-    s.update_service_discovered_tools(&svc.id, Some(r#"[{"name":"list_zones"}]"#), T0 + 9)
+    s.update_service_discovered_tools(&svc, Some(r#"[{"name":"list_zones"}]"#), T0 + 9)
         .await
         .unwrap();
     let got = s.get_service_by_id(&svc.id).await.unwrap().unwrap();
@@ -1189,8 +1189,44 @@ async fn approvals_and_leases_for_a_replaced_endpoint_are_rejected() {
     s.create_lease(&lease, url).await.unwrap();
 }
 
+fn draft(capability: &str, effect: PolicyEffect, priority: i64) -> RuleDraft {
+    RuleDraft {
+        capability: capability.into(),
+        effect,
+        constraints: RuleConstraints::Json("{}".into()),
+        priority,
+    }
+}
+
+fn write_as(actor: &UserId, grant: &Grant) -> GrantWrite {
+    GrantWrite {
+        actor: actor.clone(),
+        grant_id: grant.id.clone(),
+        unknown_tool_action: None,
+        max_pending_approvals: None,
+        deny_cooldown_seconds: None,
+        rules: None,
+        revoked: None,
+        expected: GrantExpectation::default(),
+        event_type: "grant.rules_replaced",
+        now_ms: T0 + 5,
+    }
+}
+
+async fn revision(s: &SqliteStore, id: &GrantId) -> String {
+    let grant = s.get_grant_by_id(id).await.unwrap().unwrap();
+    grant_revision(&grant, &s.list_policy_rules(id).await.unwrap())
+}
+
+fn expecting(grant_revision: String) -> GrantExpectation {
+    GrantExpectation {
+        grant_revision: Some(grant_revision),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
-async fn saving_a_grant_policy_is_atomic_conditional_and_skips_no_ops() {
+async fn writing_a_grant_policy_is_atomic_conditional_and_skips_no_ops() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
     let id = &f.grant.id;
@@ -1198,13 +1234,10 @@ async fn saving_a_grant_policy_is_atomic_conditional_and_skips_no_ops() {
     s.create_approval_request(&request, f.service.upstream_url.as_deref())
         .await
         .unwrap();
-    let lease = |s: &SqliteStore| {
-        let (s, request, url) = (s.clone(), request.clone(), f.service.upstream_url.clone());
-        async move {
-            s.create_lease(&ttl_lease(&request), url.as_deref())
-                .await
-                .unwrap();
-        }
+    let lease = async |s: &SqliteStore| {
+        s.create_lease(&ttl_lease(&request), f.service.upstream_url.as_deref())
+            .await
+            .unwrap();
     };
     let leases = async |s: &SqliteStore| {
         s.list_active_leases(&request.grant_id, &request.capability, T0)
@@ -1213,121 +1246,405 @@ async fn saving_a_grant_policy_is_atomic_conditional_and_skips_no_ops() {
             .len()
     };
     let ids = async |s: &SqliteStore| -> Vec<PolicyRuleId> {
-        s.list_policy_rules(&f.grant.id)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.id)
-            .collect()
+        let rules = s.list_policy_rules(id).await.unwrap();
+        rules.into_iter().map(|r| r.id).collect()
     };
-    let update = |rules: Vec<PolicyRule>, expected: Option<Vec<PolicyRuleId>>| GrantPolicyUpdate {
-        grant_id: id.clone(),
-        unknown_tool_action: None,
-        max_pending_approvals: None,
-        deny_cooldown_seconds: None,
-        rules,
-        expected_rule_ids: expected,
-        audit_event: audit_event("grant.rules_replaced"),
-        now_ms: T0 + 5,
-    };
-    let audited = async |s: &SqliteStore| s.list_all_audit_events_ordered().await.unwrap().len();
+    let events = async |s: &SqliteStore| s.list_all_audit_events_ordered().await.unwrap();
+    let write = || write_as(&f.user.id, &f.grant);
     // Two rules for one capability, one of them with priority 0, are distinct.
     let policy = || {
         vec![
-            rule(id, "send", PolicyEffect::Deny, 0),
-            rule(id, "send", PolicyEffect::Allow, 100),
+            draft("send", PolicyEffect::Deny, 0),
+            draft("send", PolicyEffect::Allow, 100),
         ]
     };
 
     lease(&s).await;
     let saved = s
-        .save_grant_policy(GrantPolicyUpdate {
+        .write_grant_policy(GrantWrite {
             unknown_tool_action: Some(UnknownToolAction::Ask),
-            ..update(policy(), Some(vec![]))
+            rules: Some(policy()),
+            expected: GrantExpectation {
+                rule_ids: Some(vec![]),
+                ..Default::default()
+            },
+            ..write()
         })
         .await
         .unwrap();
     assert_eq!(saved.unknown_tool_action, UnknownToolAction::Ask);
     assert_eq!(saved.max_pending_approvals, f.grant.max_pending_approvals);
-    assert_eq!(
-        format!("{:?}", s.get_grant_by_id(id).await.unwrap().unwrap()),
-        format!("{saved:?}")
-    );
-    assert_eq!((leases(&s).await, audited(&s).await), (0, 1));
+    assert_eq!((leases(&s).await, events(&s).await.len()), (0, 1));
 
-    // The same policy in another order, with new IDs, changes nothing.
+    // The same policy in another order changes nothing.
     lease(&s).await;
     let before = ids(&s).await;
     let mut reversed = policy();
     reversed.reverse();
-    s.save_grant_policy(update(reversed, None)).await.unwrap();
+    s.write_grant_policy(GrantWrite {
+        rules: Some(reversed),
+        ..write()
+    })
+    .await
+    .unwrap();
     assert_eq!(ids(&s).await, before);
-    assert_eq!((leases(&s).await, audited(&s).await), (1, 1));
+    assert_eq!((leases(&s).await, events(&s).await.len()), (1, 1));
 
     // A rule promoted meanwhile makes the draft stale. Settings are not half-applied.
     s.append_policy_rule(&rule(id, "other", PolicyEffect::Allow, 0))
         .await
         .unwrap();
     let stale = s
-        .save_grant_policy(GrantPolicyUpdate {
+        .write_grant_policy(GrantWrite {
             unknown_tool_action: Some(UnknownToolAction::Deny),
-            ..update(vec![], Some(before))
+            rules: Some(vec![]),
+            expected: GrantExpectation {
+                rule_ids: Some(before),
+                ..Default::default()
+            },
+            ..write()
         })
         .await;
     assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
     assert_eq!(ids(&s).await.len(), 3);
-    assert_eq!(
-        format!("{:?}", s.get_grant_by_id(id).await.unwrap().unwrap()),
-        format!("{saved:?}")
-    );
-    assert_eq!((leases(&s).await, audited(&s).await), (1, 1));
+    let stored = s.get_grant_by_id(id).await.unwrap().unwrap();
+    assert_eq!(stored.unknown_tool_action, UnknownToolAction::Ask);
+    assert_eq!((leases(&s).await, events(&s).await.len()), (1, 1));
 
-    // Expected IDs are compared as a set, and saving never restores a revoked Grant.
+    let missing = s
+        .write_grant_policy(GrantWrite {
+            grant_id: GrantId::new(),
+            ..write()
+        })
+        .await;
+    assert!(matches!(missing, Err(MastError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn a_grant_revision_covers_settings_and_an_empty_rule_set() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let id = &f.grant.id;
+    let loaded = revision(&s, id).await;
+    let pending = |max| GrantWrite {
+        max_pending_approvals: Some(max),
+        rules: Some(vec![]),
+        expected: expecting(loaded.clone()),
+        ..write_as(&f.user.id, &f.grant)
+    };
+    s.write_grant_policy(pending(7)).await.unwrap();
+    let second = s.write_grant_policy(pending(8)).await;
+    assert!(matches!(second, Err(MastError::Conflict(_))), "{second:?}");
+
+    // A settings-only write is conditional too, and leaves other fields alone.
+    let patch = |cooldown, expected| GrantWrite {
+        deny_cooldown_seconds: Some(cooldown),
+        expected,
+        ..write_as(&f.user.id, &f.grant)
+    };
+    let stale = s
+        .write_grant_policy(patch(9, expecting(loaded.clone())))
+        .await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+    let saved = s
+        .write_grant_policy(patch(9, GrantExpectation::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (saved.max_pending_approvals, saved.deny_cooldown_seconds),
+        (7, 9)
+    );
+
+    // The Audit Event describes what was committed, not what the writer had loaded.
+    let events = s.list_all_audit_events_ordered().await.unwrap();
+    let meta: serde_json::Value =
+        serde_json::from_str(&events.last().unwrap().sanitized_meta_json).unwrap();
+    assert_eq!(meta["max_pending_approvals"], 7);
+    assert_eq!(meta["deny_cooldown_seconds"], 9);
+    assert_eq!(meta["unknown_tool_action"], "deny");
+    assert_eq!(meta["revoked"], false);
+}
+
+#[tokio::test]
+async fn restoring_is_explicit_and_bound_to_the_revoked_state_that_was_seen() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let id = &f.grant.id;
+    let set_revoked = |revoked, expected| GrantWrite {
+        revoked: Some(revoked),
+        expected,
+        ..write_as(&f.user.id, &f.grant)
+    };
+    let replace = |revoked, expected| GrantWrite {
+        rules: Some(vec![draft("x", PolicyEffect::Allow, 1)]),
+        ..set_revoked(revoked, expected)
+    };
+    let active = revision(&s, id).await;
+    s.write_grant_policy(set_revoked(true, GrantExpectation::default()))
+        .await
+        .unwrap();
+
+    // Planned while active: neither a replacement nor a fill survives the revocation.
+    for write in [
+        GrantWrite {
+            revoked: None,
+            ..replace(false, expecting(active.clone()))
+        },
+        replace(false, expecting(active)),
+        GrantWrite {
+            revoked: None,
+            ..replace(
+                false,
+                GrantExpectation {
+                    active: true,
+                    ..Default::default()
+                },
+            )
+        },
+    ] {
+        let refused = s.write_grant_policy(write).await;
+        assert!(
+            matches!(refused, Err(MastError::Conflict(_))),
+            "{refused:?}"
+        );
+    }
+    let unbound = s
+        .write_grant_policy(replace(false, GrantExpectation::default()))
+        .await;
+    assert!(
+        matches!(unbound, Err(MastError::Validation(_))),
+        "{unbound:?}"
+    );
+
+    // Without restore intent, a new policy is saved but the Grant stays revoked.
+    let seen = revision(&s, id).await;
+    let saved = s
+        .write_grant_policy(GrantWrite {
+            revoked: None,
+            ..replace(false, expecting(seen.clone()))
+        })
+        .await
+        .unwrap();
+    assert!(saved.revoked_at.is_some());
+    // That was another editor's replacement, so the first restore plan is stale.
+    let stale = s
+        .write_grant_policy(set_revoked(false, expecting(seen)))
+        .await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+
+    let current = revision(&s, id).await;
+    let restored = s
+        .write_grant_policy(set_revoked(false, expecting(current)))
+        .await
+        .unwrap();
+    assert_eq!(restored.revoked_at, None);
+    let events = s.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(events.last().unwrap().reason, "grant restored");
+
+    // Expiry counts as inactive when the write commits.
     s.update_grant(&Grant {
-        revoked_at: Some(T0 + 1),
-        ..saved
+        expires_at: Some(T0),
+        ..restored
     })
     .await
     .unwrap();
-    let mut current = ids(&s).await;
-    current.reverse();
-    let saved = s
-        .save_grant_policy(update(vec![], Some(current)))
+    let expired = GrantExpectation {
+        active: true,
+        ..Default::default()
+    };
+    let refused = s
+        .write_grant_policy(GrantWrite {
+            revoked: None,
+            ..replace(false, expired)
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(MastError::Conflict(_))),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_manager_demoted_before_the_write_lock_can_no_longer_write() {
+    let s = store().await;
+    let owner = fixture(&s, "alice").await;
+    let editor = fixture(&s, "bob").await;
+    let member = |role| VaultMember {
+        vault_id: owner.vault.id.clone(),
+        user_id: editor.user.id.clone(),
+        role,
+        added_by_user_id: Some(owner.user.id.clone()),
+        created_at: T0,
+        updated_at: T0,
+    };
+    s.upsert_vault_member(&member(VaultMemberRole::Editor))
         .await
         .unwrap();
-    assert_eq!(saved.revoked_at, Some(T0 + 1));
-    assert_eq!((ids(&s).await.len(), audited(&s).await), (0, 2));
-    assert!(matches!(
-        s.save_grant_policy(GrantPolicyUpdate {
-            grant_id: GrantId::new(),
-            ..update(vec![], None)
+    let write = |grant: &Grant| GrantWrite {
+        rules: Some(vec![draft("x", PolicyEffect::Allow, 1)]),
+        ..write_as(&editor.user.id, grant)
+    };
+    let new_grant = |agent: &AgentId| NewGrant {
+        grant: grant(agent, &owner.service.id, &editor.user.id),
+        rules: vec![],
+        expected_service_revision: None,
+    };
+    s.write_grant_policy(write(&owner.grant)).await.unwrap();
+
+    // The route has already accepted the editor when the owner demotes them.
+    s.upsert_vault_member(&member(VaultMemberRole::Member))
+        .await
+        .unwrap();
+    for refused in [
+        s.write_grant_policy(write(&owner.grant)).await.map(drop),
+        s.write_grant_policy(GrantWrite {
+            revoked: Some(true),
+            ..write_as(&editor.user.id, &owner.grant)
         })
-        .await,
-        Err(MastError::NotFound(_))
+        .await
+        .map(drop),
+        s.create_grant_policy(new_grant(&owner.agent.id)).await,
+    ] {
+        assert!(
+            matches!(refused, Err(MastError::Forbidden(_))),
+            "{refused:?}"
+        );
+    }
+    // A member still manages what they granted to their own Agent, but nothing once removed.
+    let own = new_grant(&editor.agent.id);
+    s.create_grant_policy(own.clone()).await.unwrap();
+    s.write_grant_policy(write(&own.grant)).await.unwrap();
+    s.remove_vault_member(&owner.vault.id, &editor.user.id)
+        .await
+        .unwrap();
+    let gone = s.write_grant_policy(write(&own.grant)).await;
+    assert!(matches!(gone, Err(MastError::NotFound(_))), "{gone:?}");
+}
+
+#[tokio::test]
+async fn writes_are_bound_to_the_service_that_was_reviewed() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let current =
+        async |s: &SqliteStore| s.get_service_by_id(&f.service.id).await.unwrap().unwrap();
+    s.update_service_discovered_tools(&f.service, Some(r#"[{"name":"a"}]"#), T0 + 1)
+        .await
+        .unwrap();
+    let reviewed = service_revision(&current(&s).await);
+    // Syncing the same tools again is not a change.
+    s.update_service_discovered_tools(&f.service, Some(r#"[{"name":"a"}]"#), T0 + 2)
+        .await
+        .unwrap();
+    let write = |revision: &str| GrantWrite {
+        rules: Some(vec![draft("a", PolicyEffect::Allow, 1)]),
+        expected: GrantExpectation {
+            service_revision: Some(revision.to_owned()),
+            ..Default::default()
+        },
+        ..write_as(&f.user.id, &f.grant)
+    };
+    s.write_grant_policy(write(&reviewed)).await.unwrap();
+
+    // An editor points the Service elsewhere while a sync of the old endpoint is running.
+    let before_move = current(&s).await;
+    let mut moved = before_move.clone();
+    moved.upstream_url = Some("https://other.example.com/mcp".into());
+    moved.updated_at = T0 + 3;
+    s.update_service(&moved).await.unwrap();
+    let late = s
+        .update_service_discovered_tools(&before_move, Some(r#"[{"name":"old"}]"#), T0 + 4)
+        .await;
+    assert!(matches!(late, Err(MastError::Conflict(_))), "{late:?}");
+    assert_eq!(
+        current(&s).await.discovered_tools_json,
+        before_move.discovered_tools_json
+    );
+
+    let stale = s.write_grant_policy(write(&reviewed)).await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+    s.delete_grant(&f.grant.id).await.unwrap();
+    let create = |revision: String| {
+        s.create_grant_policy(NewGrant {
+            grant: grant(&f.agent.id, &f.service.id, &f.user.id),
+            rules: vec![],
+            expected_service_revision: Some(revision),
+        })
+    };
+    assert!(matches!(
+        create(reviewed).await,
+        Err(MastError::Conflict(_))
     ));
+    create(service_revision(&current(&s).await)).await.unwrap();
 }
 
 #[tokio::test]
 async fn creating_a_grant_with_rules_is_all_or_nothing() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
-    s.delete_grant(&f.grant.id).await.unwrap();
-    let g = grant(&f.agent.id, &f.service.id, &f.user.id);
-    let duplicate = rule(&g.id, "x", PolicyEffect::Deny, 1);
-    let failed = s
-        .create_grant_with_rules(
-            &g,
-            &[duplicate.clone(), duplicate.clone()],
-            audit_event("grant.created"),
-        )
-        .await;
-    assert!(matches!(failed, Err(MastError::Conflict(_))), "{failed:?}");
-    assert!(s.get_grant_by_id(&g.id).await.unwrap().is_none());
+    let new = NewGrant {
+        grant: grant(&f.agent.id, &f.service.id, &f.user.id),
+        rules: vec![draft("x", PolicyEffect::Deny, 1)],
+        expected_service_revision: None,
+    };
+    // The fixture already granted this pair.
+    let duplicate = s.create_grant_policy(new.clone()).await;
+    assert!(matches!(duplicate, Err(MastError::Conflict(_))));
     assert!(s.list_all_audit_events_ordered().await.unwrap().is_empty());
+    s.delete_grant(&f.grant.id).await.unwrap();
 
-    s.create_grant_with_rules(&g, &[duplicate], audit_event("grant.created"))
+    let too_large = NewGrant {
+        rules: vec![draft(&"x".repeat(MAX_POLICY_BYTES), PolicyEffect::Deny, 1)],
+        ..new.clone()
+    };
+    let refused = s.create_grant_policy(too_large).await;
+    assert!(
+        matches!(refused, Err(MastError::Validation(_))),
+        "{refused:?}"
+    );
+    assert!(s.get_grant_by_id(&new.grant.id).await.unwrap().is_none());
+
+    s.create_grant_policy(new.clone()).await.unwrap();
+    assert_eq!(s.list_policy_rules(&new.grant.id).await.unwrap().len(), 1);
+    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn plain_members_do_not_list_other_users_agents_grants() {
+    let s = store().await;
+    let alice = fixture(&s, "alice").await;
+    let bob = fixture(&s, "bob").await;
+    let on_alices = grant(&bob.agent.id, &alice.service.id, &alice.user.id);
+    s.create_grant(&on_alices).await.unwrap();
+    let listed = async |filter: &GrantListFilter| -> Vec<GrantId> {
+        let found = s.list_grants_for_user(&bob.user.id, filter).await.unwrap();
+        found.into_iter().map(|g| g.id).collect()
+    };
+    let by_agent = GrantListFilter {
+        agent_id: Some(alice.agent.id.clone()),
+        ..Default::default()
+    };
+    let by_service = GrantListFilter {
+        service_id: Some(alice.service.id.clone()),
+        ..Default::default()
+    };
+    let member = |role| VaultMember {
+        vault_id: alice.vault.id.clone(),
+        user_id: bob.user.id.clone(),
+        role,
+        added_by_user_id: None,
+        created_at: T0,
+        updated_at: T0,
+    };
+    s.upsert_vault_member(&member(VaultMemberRole::Member))
         .await
         .unwrap();
-    assert_eq!(s.list_policy_rules(&g.id).await.unwrap().len(), 1);
-    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 1);
+    // Only the Grant of Bob's own Agent.
+    assert_eq!(listed(&by_agent).await, []);
+    assert_eq!(listed(&by_service).await, vec![on_alices.id.clone()]);
+
+    s.upsert_vault_member(&member(VaultMemberRole::Editor))
+        .await
+        .unwrap();
+    assert_eq!(listed(&by_agent).await, vec![alice.grant.id.clone()]);
+    assert_eq!(listed(&by_service).await.len(), 2);
 }

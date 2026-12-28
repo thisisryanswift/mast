@@ -2,7 +2,7 @@ mod action_tokens;
 mod agents;
 mod approvals;
 mod audit;
-mod grants;
+pub(crate) mod grants;
 mod mfa;
 mod notifications;
 mod services;

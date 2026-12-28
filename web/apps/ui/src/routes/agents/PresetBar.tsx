@@ -6,17 +6,16 @@ import {
   effectCounts,
   fillUncovered,
   infoOf,
-  isGlob,
   isUncovered,
   lostRules,
   printable,
   replaceWithPreset,
-  rowsSignature,
   type RuleChange,
   type RuleRow,
   type ToolInfo,
 } from "@/lib/policy";
-import type { GrantPreset, ServiceDto, ServicePresetsResponse } from "@/lib/types";
+import type { GrantPreset, PolicyPreviewResponse, ServiceDto, ServicePresetsResponse, ToolAccess } from "@/lib/types";
+import { PolicyChanges } from "./PolicyChanges";
 
 export const PRESETS: { key: GrantPreset; label: string; about: string }[] = [
   { key: "read_only", label: "Read-Only", about: "Allow reads. Deny everything else." },
@@ -25,46 +24,54 @@ export const PRESETS: { key: GrantPreset; label: string; about: string }[] = [
 ];
 
 type Staged = { rows: RuleRow[]; replaced: boolean };
-type Review = Staged & { lost: RuleChange[]; allowGlobs: string[] };
+type Review = Staged & { lost: RuleChange[]; preview: PolicyPreviewResponse };
 
 /** Stages a Grant Preset into the draft. Nothing is saved until the User saves the policy. */
 export function PresetBar({
   service,
   presets,
-  error,
+  unavailable,
   info,
   rows,
-  savedRows,
+  access,
   unknownAsks,
+  evaluate,
   onStage,
 }: {
   service: ServiceDto;
   presets: ServicePresetsResponse | undefined;
-  error?: string | null;
+  /** Why presets cannot be applied now, if they cannot. */
+  unavailable?: string | null;
   info: ToolInfo;
   rows: RuleRow[];
-  savedRows: RuleRow[];
+  /** What the current draft does, or `null` until the server has evaluated it. */
+  access: ReadonlyMap<string, ToolAccess> | null;
   unknownAsks: boolean;
+  /** Evaluates rows under the preset's `deny` fallback. */
+  evaluate: ((rows: RuleRow[]) => Promise<PolicyPreviewResponse>) | undefined;
   onStage: (staged: Staged, summary: string) => void;
 }) {
   const [selected, setSelected] = useState<GrantPreset | null>(null);
   const [review, setReview] = useState<Review | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const isHttp = service.service_kind === "http_upstream";
   if (!isHttp && service.service_kind !== "mcp_remote") return null;
 
-  const noCatalog = !isHttp && !!presets && presets.tools.length === 0;
+  const usable = presets && !unavailable ? presets : undefined;
+  const noCatalog = presets?.service_kind === "mcp_remote" && presets.tools.length === 0;
   const preset = PRESETS.find((p) => p.key === selected);
-  const filled = selected ? fillUncovered(rows, info, selected) : rows;
+  const filled = selected && access ? fillUncovered(rows, info, access, selected) : rows;
   const fillCount = filled.filter((r, i) => r !== rows[i]).length;
-  // Coverage describes the saved globs. With other globs in the draft it would be a guess.
-  const globsEdited = rowsSignature(rows, "custom") !== rowsSignature(savedRows, "custom");
 
   const stage = (staged: Staged) => {
     const c = effectCounts(staged.rows.filter((r) => isHttp || r.kind === "tool"));
     const tools = staged.rows.map((r) => infoOf(info, r));
     const guessed = staged.rows.filter((r, i) => r.effect === "deny" && tools[i]?.source === "heuristic").length;
-    const flagged = tools.filter((t) => t?.flags.length).length;
-    const uncovered = staged.rows.filter((r, i) => isUncovered(r, tools[i])).length;
+    const flagged = new Set(tools.filter((t) => t?.flags.length)).size;
+    const uncovered = staged.replaced
+      ? 0
+      : staged.rows.filter((r) => !r.effect && isUncovered(access?.get(r.pattern))).length;
     const notes = [
       guessed && `${guessed} denied by name only`,
       flagged && `${flagged} flagged`,
@@ -77,15 +84,21 @@ export function PresetBar({
     setReview(null);
   };
 
-  const replace = () => {
-    if (!presets || !selected) return;
-    const next = replaceWithPreset(rows, presets, selected);
-    const lost = lostRules(rows, next);
-    const allowGlobs = next
-      .filter((r) => r.kind === "custom" && r.effect === "allow" && isGlob(r.pattern) && rows.some((x) => x.key === r.key))
-      .map((r) => r.pattern);
-    if (lost.length || allowGlobs.length) setReview({ rows: next, replaced: true, lost, allowGlobs });
-    else stage({ rows: next, replaced: true });
+  const replace = async () => {
+    if (!usable || !selected) return;
+    const next = { rows: replaceWithPreset(rows, usable, selected), replaced: true };
+    // Nothing to lose or to clash with. Saving still asks before allowing anything.
+    if (!rows.some((r) => r.effect)) return stage(next);
+    if (!evaluate) return;
+    setChecking(true);
+    setError(null);
+    try {
+      setReview({ ...next, lost: lostRules(rows, next.rows), preview: await evaluate(next.rows) });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "The preset could not be checked");
+    } finally {
+      setChecking(false);
+    }
   };
 
   return (
@@ -100,7 +113,7 @@ export function PresetBar({
               size="sm"
               variant={selected === p.key ? "primary" : "secondary"}
               aria-pressed={selected === p.key}
-              disabled={!presets || unsupported || noCatalog}
+              disabled={!usable || unsupported || noCatalog}
               title={
                 unsupported ? "HTTP Services do not support approvals yet" : noCatalog ? "Sync tools first" : p.about
               }
@@ -113,37 +126,41 @@ export function PresetBar({
         {noCatalog && <span className="text-xs text-muted">Sync tools first: this Service has no cached tools.</span>}
         {isHttp && <span className="text-xs text-muted">HTTP Services do not support approvals yet.</span>}
       </div>
-      {error && <p role="status" className="text-xs text-muted">Presets are unavailable: {error}</p>}
-      {!isHttp && presets && !noCatalog && !presets.has_annotations && (
+      {unavailable && (
+        <p role="status" className="text-xs text-muted">
+          Presets are unavailable: {unavailable}
+        </p>
+      )}
+      {usable?.service_kind === "mcp_remote" && !noCatalog && !usable.has_annotations && (
         <Alert title="No MCP annotations cached">
           Tools are classified by name alone. Click Sync Tools on the Service to refresh.
         </Alert>
       )}
-      {preset && presets && (
+      {preset && usable && (
         <div className="flex flex-wrap items-center gap-2">
           <p className="mr-auto text-xs text-muted">
-            {preset.about} {!isHttp && "Prompts and resources are not covered: add prompt: or resource: rules for those."}
+            {isHttp ? (
+              <>
+                Replaces every rule with <code className="font-mono">GET /**</code> and{" "}
+                <code className="font-mono">HEAD /**</code> = allow, and denies all other requests.
+              </>
+            ) : (
+              <>{preset.about} Prompts and resources are not covered: add prompt: or resource: rules for those.</>
+            )}
           </p>
           {!isHttp && (
             <Button
               size="sm"
-              disabled={!fillCount || globsEdited}
-              title={
-                globsEdited
-                  ? "Save your custom rule changes first, so MAST can tell which tools they cover"
-                  : "Adds rules only for tools no saved rule matches"
-              }
+              disabled={!fillCount}
+              title={access ? "Adds rules only for tools no rule matches" : "Checking which tools your rules cover"}
               onClick={() => stage({ rows: filled, replaced: false })}
             >
-              Apply preset to uncovered tools ({fillCount})
+              Apply preset to uncovered tools ({access ? fillCount : "…"})
             </Button>
           )}
-          <Button size="sm" onClick={replace}>
-            {isHttp ? "Apply preset" : "Replace discovered tool rules with preset"}
+          <Button size="sm" loading={checking} onClick={replace}>
+            {isHttp ? "Replace all rules with Read-Only" : "Replace discovered tool rules with preset"}
           </Button>
-          {globsEdited && !isHttp && (
-            <p className="w-full text-xs text-muted">Save your custom rule changes before filling uncovered tools.</p>
-          )}
           {unknownAsks && !isHttp && (
             <p className="w-full text-xs text-muted">
               Filling keeps the unknown tool action at <b>ask</b>; replacing sets it to <b>deny</b>.
@@ -151,6 +168,7 @@ export function PresetBar({
           )}
         </div>
       )}
+      {error && <Alert tone="danger">{error}</Alert>}
       <ConfirmDialog
         open={!!review}
         title={`Replace rules with ${preset?.label ?? "preset"}?`}
@@ -170,13 +188,10 @@ export function PresetBar({
             </ul>
           </>
         )}
-        {!!review?.allowGlobs.length && (
-          <Alert tone="warning" title="Custom Allow rules stay in force">
-            Allow beats Ask, so these keep allowing every tool they match, now and later:{" "}
-            <code className="break-all font-mono">{review.allowGlobs.join(", ")}</code>
-          </Alert>
-        )}
-        <p className="text-muted">Your other custom rules are kept. Nothing is saved until you save the policy.</p>
+        {review && <PolicyChanges preview={review.preview} />}
+        <p className="text-muted">
+          {!isHttp && "Your custom rules are kept. "}Nothing is saved until you save the policy.
+        </p>
       </ConfirmDialog>
     </section>
   );

@@ -2,10 +2,14 @@ import type {
   DiscoveredToolDto,
   GrantPreset,
   PolicyEffect,
+  PolicyPreviewResponse,
   PolicyRuleDto,
   PolicyRuleInput,
   ServicePresetsResponse,
+  ToolAccess,
   ToolPresetDto,
+  ToolReviewFlag,
+  UnknownToolAction,
 } from "./types";
 
 /**
@@ -23,9 +27,10 @@ export type RuleRow = {
   pattern: string;
   /** `null` saves no rule: other matching rules or `unknown_tool_action` decide. */
   effect: PolicyEffect | null;
+  /** JSON text throughout: parsing it would round large integers. */
   constraintsText: string;
-  /** Saved rule whose constraints are kept byte for byte. Cleared once the text is edited. */
-  constraintsFrom?: string;
+  /** The saved rule's constraints. Kept by reference while the text still says the same. */
+  saved?: { id: string; json: string };
   /** Kept as loaded, including 0. Absent on new rules, which get the server default. */
   priority?: number;
   /** Set when the tool has several saved rules, which only make sense together. */
@@ -37,31 +42,61 @@ export const EFFECTS: readonly PolicyEffect[] = ["allow", "ask", "deny"] as cons
 
 const CONSTRAINT_KEYS = ["arg_equals", "arg_prefix", "arg_allowed_values", "forbidden_keys"];
 
+const jsonTokens = (text: string) => text.match(/"(?:\\.|[^"\\])*"|[{}[\],:]|[^\s{}[\],:"]+|"/g) ?? [];
+
+/** JSON text without formatting. Works on the text, so numbers keep every digit. */
+export function minifyJson(text: string): string {
+  return jsonTokens(text).join("");
+}
+
+/** Indents JSON text without parsing it. */
+export function prettyJson(text: string): string {
+  const tokens = jsonTokens(text);
+  let depth = 0;
+  let out = "";
+  const line = () => `\n${"  ".repeat(depth)}`;
+  tokens.forEach((t, i) => {
+    if (t === "{" || t === "[") {
+      depth++;
+      out += tokens[i + 1] === "}" || tokens[i + 1] === "]" ? t : t + line();
+    } else if (t === "}" || t === "]") {
+      depth--;
+      out += tokens[i - 1] === "{" || tokens[i - 1] === "[" ? t : line() + t;
+    } else if (t === ",") out += t + line();
+    else out += t === ":" ? ": " : t;
+  });
+  return out;
+}
+
 const savedFields = (r: PolicyRuleDto) => {
-  const constrained = Object.keys(r.constraints).length > 0;
+  const constrained = minifyJson(r.constraints_json) !== "{}";
   return {
     pattern: r.capability,
     effect: r.effect,
-    constraintsText: constrained ? JSON.stringify(r.constraints, null, 2) : "",
-    constraintsFrom: constrained ? r.id : undefined,
+    constraintsText: constrained ? prettyJson(r.constraints_json) : "",
+    saved: constrained ? { id: r.id, json: r.constraints_json } : undefined,
     priority: r.priority,
   };
 };
 
+const keepsSavedConstraints = (r: RuleRow) =>
+  !!r.saved && minifyJson(r.constraintsText) === minifyJson(r.saved.json);
+
 /**
  * Merge a Service's discovered tools with a Grant's saved rules. A rule belongs to a tool
  * only if it is that tool's exact escaped capability; a raw `*` stays a custom glob even if
- * a tool is named `*`.
+ * a tool is named `*`. Tools MAST never calls get no row, and rules for their name stay
+ * custom, because they are really about the MCP prompt or resource of that name.
  */
 export function buildRuleRows(tools: DiscoveredToolDto[], rules: PolicyRuleDto[]): RuleRow[] {
-  const unclaimed = new Map<string, PolicyRuleDto[]>();
-  for (const r of rules) unclaimed.set(r.capability, [...(unclaimed.get(r.capability) ?? []), r]);
+  const byCapability = new Map<string, PolicyRuleDto[]>();
+  for (const r of rules) byCapability.set(r.capability, [...(byCapability.get(r.capability) ?? []), r]);
   const claimed = new Set<string>();
   const rows: RuleRow[] = [];
   for (const t of tools) {
-    if (claimed.has(t.capability)) continue;
+    if (!t.callable || claimed.has(t.capability)) continue;
     claimed.add(t.capability);
-    const saved = unclaimed.get(t.capability) ?? [];
+    const saved = byCapability.get(t.capability) ?? [];
     const base = { kind: "tool" as const, label: t.name, description: t.description };
     if (saved.length === 0) {
       rows.push({ ...base, key: `tool:${t.name}`, pattern: t.capability, effect: null, constraintsText: "" });
@@ -98,7 +133,7 @@ export function toggleEffect(rows: RuleRow[], key: string, effect: PolicyEffect)
 }
 
 export function setConstraints(rows: RuleRow[], key: string, constraintsText: string): RuleRow[] {
-  return rows.map((r) => (r.key === key ? { ...r, constraintsText, constraintsFrom: undefined } : r));
+  return rows.map((r) => (r.key === key ? { ...r, constraintsText } : r));
 }
 
 /** Bulk edits touch only plain tool rows: never globs, constrained rules or multi-rule tools. */
@@ -127,7 +162,8 @@ export class RuleValidationError extends Error {
   }
 }
 
-function parseConstraints(r: RuleRow): Record<string, unknown> {
+/** Catches mistakes early. The parsed value is only looked at, never sent. */
+function checkConstraints(r: RuleRow): void {
   let parsed: unknown;
   try {
     parsed = JSON.parse(r.constraintsText);
@@ -144,7 +180,6 @@ function parseConstraints(r: RuleRow): Record<string, unknown> {
       `Constraints for “${rowName(r)}” use “${unknown}”. Supported keys: ${CONSTRAINT_KEYS.join(", ")}.`,
     );
   }
-  return parsed as Record<string, unknown>;
 }
 
 /** Serialize rows with an explicit effect into PolicyRuleInput[]; validates constraint JSON. */
@@ -152,15 +187,21 @@ export function rowsToRuleInputs(rows: RuleRow[]): PolicyRuleInput[] {
   const out: PolicyRuleInput[] = [];
   for (const r of rows) {
     if (!r.effect) continue;
-    const rule: PolicyRuleInput = { capability: r.pattern, effect: r.effect };
-    if (r.constraintsText.trim()) {
-      const constraints = parseConstraints(r);
-      // JSON.parse rounds large integers, so unedited constraints go by reference.
-      if (r.constraintsFrom) rule.constraints_from = r.constraintsFrom;
-      else rule.constraints = constraints;
+    const rule = {
+      capability: r.pattern,
+      effect: r.effect,
+      ...(r.priority === undefined ? {} : { priority: r.priority }),
+    };
+    if (!r.constraintsText.trim()) {
+      out.push(rule);
+      continue;
     }
-    if (r.priority !== undefined) rule.priority = r.priority;
-    out.push(rule);
+    checkConstraints(r);
+    out.push(
+      keepsSavedConstraints(r)
+        ? { ...rule, constraints_from: r.saved!.id }
+        : { ...rule, constraints_json: r.constraintsText },
+    );
   }
   return out;
 }
@@ -171,7 +212,7 @@ export function effectCounts(rows: RuleRow[]): Record<PolicyEffect | "inherit", 
   return c;
 }
 
-/** What the server says about a row's tool, by wire capability. Custom rows have none. */
+/** Classification of discovered tools, by wire capability. Custom rows have none. */
 export type ToolInfo = ReadonlyMap<string, ToolPresetDto>;
 
 export function toolInfo(presets: ServicePresetsResponse | undefined): ToolInfo {
@@ -182,55 +223,120 @@ export function infoOf(info: ToolInfo, row: RuleRow): ToolPresetDto | undefined 
   return row.kind === "tool" ? info.get(row.pattern) : undefined;
 }
 
-/** The saved glob that decides this tool, as opposed to the tool's own rule. */
-export function decidingGlob(row: RuleRow, tool: ToolPresetDto | undefined) {
-  return tool?.decided_by && tool.decided_by.capability !== row.pattern ? tool.decided_by : null;
-}
-
-/** A callable tool with neither its own rule in the draft nor a saved glob matching it. */
-export function isUncovered(row: RuleRow, tool: ToolPresetDto | undefined): boolean {
-  return (
-    row.kind === "tool" && !row.effect && !decidingGlob(row, tool) && !tool?.flags.includes("reserved_namespace")
-  );
-}
-
 export function needsReview(tool: ToolPresetDto | undefined): boolean {
   return !!tool && (tool.category === "destructive" || tool.flags.length > 0);
 }
 
-/**
- * Give the preset's effect to tools without a rule. Coverage is the server's: only tools no
- * saved rule matches are filled, because an exact Allow beside an `ask` glob would win over it.
- */
-export function fillUncovered(rows: RuleRow[], info: ToolInfo, preset: GrantPreset): RuleRow[] {
-  return rows.map((r) => {
-    const tool = infoOf(info, r);
-    const effect = tool?.effects[preset];
-    return !effect || r.effect || !isBulkEditable(r) || tool.decided_by ? r : { ...r, effect };
-  });
+/** Identifies what saving `rows` would write, to tell a changed draft from an untouched one. */
+export function rowsSignature(rows: RuleRow[]): string {
+  return JSON.stringify(
+    rows
+      .filter((r) => r.effect)
+      .map((r) => [
+        r.pattern,
+        r.effect,
+        keepsSavedConstraints(r) ? { saved: r.saved!.id } : minifyJson(r.constraintsText),
+        r.priority ?? null,
+      ]),
+  );
 }
 
-/** Whether a pattern can match more than one capability, going by its unescaped characters. */
-export function isGlob(pattern: string): boolean {
-  return /[*?[\]{}!]/.test(pattern.replace(/\\./g, ""));
+/**
+ * The server's evaluation of a draft. It holds for a tool as long as nothing that can affect
+ * that tool has changed: its own rules, any custom rule, or the fallback.
+ */
+export type Evaluation = {
+  result: PolicyPreviewResponse;
+  unknown: UnknownToolAction;
+  custom: string;
+  own: ReadonlyMap<string, string>;
+  access: ReadonlyMap<string, ToolAccess>;
+};
+
+const customSignature = (rows: RuleRow[]) => rowsSignature(rows.filter((r) => r.kind === "custom"));
+
+function ownSignatures(rows: RuleRow[]): Map<string, string> {
+  const own = new Map<string, string>();
+  for (const r of rows) {
+    if (r.kind === "tool") own.set(r.pattern, (own.get(r.pattern) ?? "") + rowsSignature([r]));
+  }
+  return own;
+}
+
+/** `previous` lends its objects where nothing changed, so memoized rows stay as they are. */
+export function evaluationOf(
+  rows: RuleRow[],
+  unknown: UnknownToolAction,
+  result: PolicyPreviewResponse,
+  previous?: Evaluation | null,
+): Evaluation {
+  const access = new Map<string, ToolAccess>();
+  for (const { capability, after } of result.tools) {
+    const old = previous?.access.get(capability);
+    access.set(capability, old && JSON.stringify(old) === JSON.stringify(after) ? old : after);
+  }
+  return { result, unknown, custom: customSignature(rows), own: ownSignatures(rows), access };
+}
+
+/** What the draft does with each tool, leaving out tools `evaluation` no longer describes. */
+export function currentAccess(
+  rows: RuleRow[],
+  unknown: UnknownToolAction,
+  evaluation: Evaluation | null,
+): ReadonlyMap<string, ToolAccess> {
+  if (!evaluation || evaluation.unknown !== unknown || evaluation.custom !== customSignature(rows)) return new Map();
+  const own = ownSignatures(rows);
+  return new Map([...evaluation.access].filter(([c]) => own.get(c) === evaluation.own.get(c)));
+}
+
+export function isUncovered(access: ToolAccess | undefined): boolean {
+  return !!access && !access.covered && !access.refused;
+}
+
+/**
+ * Give the preset's effect to tools the evaluated draft leaves without any matching rule. An
+ * exact Allow beside an `ask` glob would win over it, so covered tools are left alone.
+ */
+export function fillUncovered(
+  rows: RuleRow[],
+  info: ToolInfo,
+  access: ReadonlyMap<string, ToolAccess>,
+  preset: GrantPreset,
+): RuleRow[] {
+  return rows.map((r) => {
+    const effect = infoOf(info, r)?.effects[preset];
+    return effect && !r.effect && isBulkEditable(r) && isUncovered(access.get(r.pattern)) ? { ...r, effect } : r;
+  });
 }
 
 /** Turn every tool that merely inherits `unknown_tool_action` into an explicit Deny. */
-export function denyRemaining(rows: RuleRow[], info: ToolInfo): RuleRow[] {
-  return rows.map((r) => {
-    const tool = infoOf(info, r);
-    return tool?.supported && isBulkEditable(r) && isUncovered(r, tool) ? { ...r, effect: "deny" } : r;
-  });
+export function denyRemaining(
+  rows: RuleRow[],
+  info: ToolInfo,
+  access: ReadonlyMap<string, ToolAccess>,
+): RuleRow[] {
+  return rows.map((r) =>
+    infoOf(info, r)?.supported && !r.effect && isBulkEditable(r) && isUncovered(access.get(r.pattern))
+      ? { ...r, effect: "deny" }
+      : r,
+  );
 }
 
-/** Replace every discovered tool's rules with the preset's. Custom rows stay as they are. */
+/**
+ * The draft a preset stands for. On MCP Services it replaces the rules of every tool it can
+ * name and keeps everything else. An HTTP preset is a complete policy: keeping other rules
+ * would leave writes allowed under a preset called Read-Only.
+ */
 export function replaceWithPreset(rows: RuleRow[], presets: ServicePresetsResponse, preset: GrantPreset): RuleRow[] {
+  if (presets.service_kind === "http_upstream") {
+    return presets.read_only.reduce<RuleRow[]>((out, r) => addCustomRow(out, r.capability, r.effect), []);
+  }
   const info = toolInfo(presets);
   const replaced = new Set<string>();
-  let out: RuleRow[] = [];
+  const out: RuleRow[] = [];
   for (const r of rows) {
     const tool = infoOf(info, r);
-    if (!tool) {
+    if (!tool?.supported) {
       out.push(r);
     } else if (!replaced.has(r.pattern)) {
       replaced.add(r.pattern);
@@ -245,12 +351,6 @@ export function replaceWithPreset(rows: RuleRow[], presets: ServicePresetsRespon
       });
     }
   }
-  // HTTP Services have fixed patterns instead of tools.
-  for (const rule of (preset === "read_only" && presets.read_only) || []) {
-    const plain = out.find((r) => r.pattern === rule.capability && !r.constraintsText.trim());
-    if (plain) out = out.map((r) => (r === plain ? { ...r, effect: rule.effect } : r));
-    else out = addCustomRow(out, rule.capability, rule.effect);
-  }
   return out;
 }
 
@@ -261,46 +361,82 @@ export type RuleChange = { label: string; before: string; after: string | null }
 /** Rules that `after` removes or changes. Newly added rules are not listed. */
 export function lostRules(before: RuleRow[], after: RuleRow[]): RuleChange[] {
   const group = (rows: RuleRow[]) => {
-    const m = new Map<string, { label: string; rules: string[] }>();
+    const m = new Map<string, { label: string; rules: string[]; signature: string }>();
     for (const r of rows) {
       const rule = savedRule(r);
       if (!rule) continue;
-      const entry = m.get(r.pattern) ?? { label: r.label, rules: [] };
+      const entry = m.get(r.pattern) ?? { label: r.label, rules: [], signature: "" };
       entry.rules.push(rule);
+      entry.signature += rowsSignature([{ ...r, priority: undefined }]);
       m.set(r.pattern, entry);
     }
     return m;
   };
   const now = group(after);
-  return [...group(before)].flatMap(([pattern, { label, rules }]) => {
-    const [was, is] = [rules.join(" + "), now.get(pattern)?.rules.join(" + ") ?? null];
-    return was === is ? [] : [{ label, before: was, after: is }];
+  return [...group(before)].flatMap(([pattern, { label, rules, signature }]) => {
+    const next = now.get(pattern);
+    return next?.signature === signature
+      ? []
+      : [{ label, before: rules.join(" + "), after: next?.rules.join(" + ") ?? null }];
   });
 }
 
-/** Identifies what saving `rows` would write, to tell a changed draft from an untouched one. */
-export function rowsSignature(rows: RuleRow[], kind?: RuleRow["kind"]): string {
-  return JSON.stringify(
-    rows
-      .filter((r) => r.effect && (!kind || r.kind === kind))
-      .map((r) => [r.pattern, r.effect, r.constraintsText.trim(), r.priority ?? null]),
-  );
-}
+/** Most pressing reason first. Many upstreams leave every write unspecified, so that is last. */
+export const FLAG_ORDER: readonly ToolReviewFlag[] = [
+  "annotation_conflict",
+  "sensitive_name",
+  "unsupported_name",
+  "reserved_namespace",
+  "destructive_unspecified",
+];
+
+const urgency = (tool: ToolPresetDto | undefined) =>
+  Math.min(FLAG_ORDER.length, ...(tool?.flags ?? []).map((f) => FLAG_ORDER.indexOf(f)));
 
 export type RuleFilter = {
   text: string;
   show: "all" | "uncovered" | "destructive" | "flagged";
+  /** Narrows `flagged`. */
+  reason: ToolReviewFlag | "any";
   effect: PolicyEffect | "inherit" | "any";
 };
 
-export const NO_FILTER: RuleFilter = { text: "", show: "all", effect: "any" };
+export const NO_FILTER: RuleFilter = { text: "", show: "all", reason: "any", effect: "any" };
 
-export function matchesFilter(row: RuleRow, tool: ToolPresetDto | undefined, f: RuleFilter): boolean {
+function matchesFilter(
+  row: RuleRow,
+  tool: ToolPresetDto | undefined,
+  access: ToolAccess | undefined,
+  f: RuleFilter,
+): boolean {
   const text = f.text.trim().toLowerCase();
   if (text && !`${row.label}\n${row.description ?? ""}`.toLowerCase().includes(text)) return false;
   if (f.effect !== "any" && (row.effect ?? "inherit") !== f.effect) return false;
-  if (f.show === "uncovered") return isUncovered(row, tool);
+  if (f.show === "uncovered") return row.kind === "tool" && isUncovered(access);
   if (f.show === "destructive") return tool?.category === "destructive";
-  if (f.show === "flagged") return !!tool?.flags.length;
+  if (f.show === "flagged") return f.reason === "any" ? !!tool?.flags.length : !!tool?.flags.includes(f.reason);
   return true;
+}
+
+/** Keys of the rows a filter shows, in display order, or `null` if it shows everything. */
+export function filterRows(
+  rows: RuleRow[],
+  info: ToolInfo,
+  access: ReadonlyMap<string, ToolAccess>,
+  f: RuleFilter,
+): string[] | null {
+  if (f.show === "all" && f.effect === "any" && !f.text.trim()) return null;
+  const shown = rows.filter((r) => matchesFilter(r, infoOf(info, r), access.get(r.pattern), f));
+  if (f.show === "flagged") shown.sort((a, b) => urgency(infoOf(info, a)) - urgency(infoOf(info, b)));
+  return shown.map((r) => r.key);
+}
+
+/** Tools, not rows: one tool with three rules counts once. */
+export function countTools(
+  rows: RuleRow[],
+  info: ToolInfo,
+  matches: (tool: ToolPresetDto) => boolean,
+): number {
+  const tools = rows.map((r) => infoOf(info, r)).filter((t) => t !== undefined);
+  return new Set(tools.filter(matches).map((t) => t.capability)).size;
 }

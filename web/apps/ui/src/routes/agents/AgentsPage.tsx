@@ -16,8 +16,8 @@ import { useResource } from "@/lib/hooks";
 import { ApiError, errorMessage } from "@/lib/api";
 import { relativeTime, slugify } from "@/lib/format";
 import { groupByVault, listAllServices } from "@/lib/services";
-import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto } from "@/lib/types";
-import { PolicyEditor, type PolicyDraft } from "./PolicyEditor";
+import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto, NewPolicyRuleInput } from "@/lib/types";
+import { PolicyEditor, type EvaluateDraft, type PolicyDraft } from "./PolicyEditor";
 
 export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | "grants" }) {
   const [tab, setTab] = useState<"agents" | "grants">(initialTab);
@@ -47,8 +47,8 @@ const DISCARD = "Discard your unsaved policy changes?";
 /** Asks before an unsaved policy draft is lost to a selection change, link or page unload. */
 function useDraftGuard() {
   const [dirty, setDirty] = useState(false);
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
+  /** The draft on screen right now, for requests that complete later. */
+  const live = useRef({ dirty: false, signature: "" });
   useEffect(() => {
     if (!dirty) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -69,12 +69,23 @@ function useDraftGuard() {
     };
   }, [dirty]);
   const mayDiscard = useCallback(() => {
-    if (dirtyRef.current && !confirm(DISCARD)) return false;
+    if (live.current.dirty && !confirm(DISCARD)) return false;
+    live.current = { dirty: false, signature: "" };
     setDirty(false);
     return true;
   }, []);
-  return { setDirty, mayDiscard };
+  const onDraftChange = useCallback((draft: { dirty: boolean; signature: string }) => {
+    live.current = draft;
+    setDirty(draft.dirty);
+  }, []);
+  return { live, onDraftChange, mayDiscard };
 }
+
+/** Shown with the Grant it is about, even if another one is selected by then. */
+type Notice = { target: string; label: string } & (
+  | { kind: "saved" | "conflict" }
+  | { kind: "error"; message: string }
+);
 
 function tokenState(t: AgentTokenDto): { tone: "allow" | "deny" | "ask"; label: string } {
   if (t.revoked_at) return { tone: "deny", label: "revoked" };
@@ -331,10 +342,12 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   }, []);
   const [agentId, setAgentId] = useState("");
   const [serviceId, setServiceId] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-  const [conflict, setConflict] = useState(false);
+  const target = `${agentId}/${serviceId}`;
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  /** Target whose save is under way. */
+  const [saving, setSaving] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   // Bumped to restart the editor from the latest Grant, discarding its draft.
   const [revision, setRevision] = useState(0);
 
@@ -342,9 +355,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     if ((agent === agentId && svc === serviceId) || !draft.mayDiscard()) return;
     setAgentId(agent);
     setServiceId(svc);
-    setSaved(false);
-    setError(null);
-    setConflict(false);
+    setNotice(null);
   };
 
   const service = useMemo(() => data.data?.services.find((s) => s.id === serviceId) ?? null, [data.data, serviceId]);
@@ -355,46 +366,87 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     [data.data, agentId, serviceId],
   );
 
-  // Tagged with what they were loaded for: a late response must not describe another Grant.
-  const presetsFor = `${serviceId}/${grant?.id ?? ""}/${revision}`;
+  // Tagged with what they were loaded for: a late response must not describe another Service.
+  const presetsFor = `${serviceId}/${revision}`;
   const hasPresets = service?.service_kind === "mcp_remote" || service?.service_kind === "http_upstream";
   const presets = useResource(async () => {
     if (!hasPresets) return null;
     try {
-      const value = await api.getServicePresets(serviceId, { grant_id: grant?.id });
-      return { key: presetsFor, value, error: null };
+      return { key: presetsFor, value: await api.getServicePresets(serviceId), error: null };
     } catch (e) {
       return { key: presetsFor, value: undefined, error: errorMessage(e) };
     }
   }, [presetsFor, hasPresets]);
-  const currentPresets = presets.data?.key === presetsFor ? presets.data : null;
+  const loaded = presets.data?.key === presetsFor ? presets.data : null;
+  // Rows come from `service`, so a classification of any other version of it is no use.
+  const outdated = !!loaded?.value && loaded.value.service_revision !== service?.service_revision;
+  const presetsUnavailable = outdated
+    ? "the tool catalog changed since this page loaded."
+    : service?.enabled === false
+      ? "this Service is disabled."
+      : (loaded?.error ?? null);
+
+  const grantId = grant?.id;
+  const evaluate = useCallback<EvaluateDraft>(
+    (unknown_tool_action, rules) => api.previewPolicy(serviceId, { grant_id: grantId, unknown_tool_action, rules }),
+    [api, serviceId, grantId],
+  );
+
+  const label = grant ? `${grant.agent_slug} → ${grant.vault_slug}/${grant.service_slug}` : "the new Grant";
+  const failed = (e: unknown): Notice =>
+    e instanceof ApiError && e.status === 409
+      ? { kind: "conflict", target, label }
+      : { kind: "error", message: errorMessage(e), target, label };
+  /** Starts the editor over from the latest Grant, if it still shows `target`. */
+  const restart = () => {
+    if (targetRef.current === target) setRevision((n) => n + 1);
+  };
 
   const upsert = (g: GrantDto) =>
     data.setData((d) => (d ? { ...d, grants: [...d.grants.filter((x) => x.id !== g.id), g] } : d));
 
-  const onSave = async ({ settings, rules, expected_rule_ids }: PolicyDraft) => {
-    setSaving(true);
-    setError(null);
-    setSaved(false);
-    setConflict(false);
+  // `target`, `grant` and `label` below are those of the render that started the request. By
+  // the time it completes, another Grant may be selected or the draft edited again.
+  const onSave = async (submitted: PolicyDraft) => {
+    const { settings, rules, expected_grant_revision, expected_service_revision } = submitted;
+    setSaving(target);
+    setNotice(null);
     try {
       const r = grant
-        ? await api.putGrantRules(grant.id, { ...settings, rules, expected_rule_ids })
-        : await api.createGrant({ agent_id: agentId, service_id: serviceId, ...settings, rules });
+        ? await api.putGrantRules(grant.id, {
+            ...settings,
+            rules,
+            expected_grant_revision,
+            expected_service_revision,
+          })
+        : await api.createGrant({
+            agent_id: agentId,
+            service_id: serviceId,
+            ...settings,
+            // A new Grant has no saved rules whose constraints could be kept.
+            rules: rules as NewPolicyRuleInput[],
+            expected_service_revision,
+          });
       upsert(r.grant);
-      setRevision((n) => n + 1);
-      setSaved(true);
+      const { dirty, signature } = draft.live.current;
+      if (targetRef.current !== target) return;
+      if (!dirty || signature === submitted.signature) {
+        restart();
+        setNotice({ kind: "saved", target, label });
+      } else {
+        // Edited since: keep that draft, which is now based on an old version.
+        setNotice({ kind: "conflict", target, label });
+      }
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) setConflict(true);
-      else setError(errorMessage(e));
+      setNotice(failed(e));
     } finally {
-      setSaving(false);
+      setSaving((s) => (s === target ? null : s));
     }
   };
 
   /** Replaces the draft with the server's current policy. A failed load keeps the draft. */
   const reloadGrant = async () => {
-    setError(null);
+    const before = draft.live.current.signature;
     try {
       const [{ grants }, fresh] = await Promise.all([
         api.listGrants({ agent_id: agentId, service_id: serviceId }),
@@ -409,29 +461,37 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
             }
           : d,
       );
-      setConflict(false);
-      setRevision((n) => n + 1);
+      // Whatever was typed while loading was not part of what the User agreed to discard.
+      if (targetRef.current !== target || draft.live.current.signature !== before) return;
+      restart();
+      setNotice(null);
     } catch (e) {
-      setError(errorMessage(e));
+      setNotice(failed(e));
     }
   };
 
-  const revokeGrant = async () => {
-    if (!grant || !confirm("Revoke this Grant? The Agent will lose all access to this Service.")) return;
-    try {
-      upsert((await api.patchGrant(grant.id, { revoked: true })).grant);
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
-
-  const restoreGrant = async () => {
+  /** Revokes or restores. The draft is kept if it has edits, and must then be reloaded. */
+  const setRevoked = async (revoked: boolean) => {
     if (!grant) return;
     try {
-      upsert((await api.patchGrant(grant.id, { revoked: false })).grant);
+      const r = await api.patchGrant(
+        grant.id,
+        revoked ? { revoked } : { revoked, expected_grant_revision: grant.grant_revision },
+      );
+      upsert(r.grant);
+      if (!draft.live.current.dirty) restart();
     } catch (e) {
-      setError(errorMessage(e));
+      setNotice(failed(e));
     }
+  };
+
+  const revokeGrant = () => {
+    if (confirm("Revoke this Grant? The Agent will lose all access to this Service.")) void setRevoked(true);
+  };
+
+  const restoreGrant = () => {
+    const rules = `${grant?.rules.length} ${grant?.rules.length === 1 ? "rule" : "rules"}`;
+    if (confirm(`Restore this Grant? Its ${rules} take effect again at once.`)) void setRevoked(false);
   };
 
   const deleteGrant = async () => {
@@ -439,9 +499,9 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     try {
       await api.deleteGrant(grant.id);
       data.setData((d) => (d ? { ...d, grants: d.grants.filter((x) => x.id !== grant.id) } : d));
-      setRevision((n) => n + 1);
+      restart();
     } catch (e) {
-      setError(errorMessage(e));
+      setNotice(failed(e));
     }
   };
 
@@ -451,6 +511,11 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   return (
     <div className="flex flex-col gap-6">
       {data.error && <Alert tone="danger">{data.error}</Alert>}
+      {notice && notice.target !== target && (
+        <Alert tone="danger" title={`The change to ${notice.label} was not saved`}>
+          {notice.kind === "error" ? notice.message : "The Grant or its Service changed in the meantime."}
+        </Alert>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Agent">
           {(id) => (
@@ -496,7 +561,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
                 {service.mcp_endpoint_path}
               </CardDescription>
             </div>
-            {grant && (
+            {grant?.manageable && (
               <div className="flex items-center gap-2">
                 {grant.revoked_at ? (
                   <>
@@ -523,20 +588,25 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
                 <b>ask</b> rules so every call needs your approval. Revoke at any time.
               </Alert>
             )}
-            {error && <Alert tone="danger" className="mb-3">{error}</Alert>}
-            {conflict && (
+            {notice?.target === target && notice.kind === "error" && (
+              <Alert tone="danger" className="mb-3">{notice.message}</Alert>
+            )}
+            {notice?.target === target && notice.kind === "conflict" && (
               <Alert tone="danger" title="This Grant changed while you were editing" className="mb-3">
                 <p>
-                  Nothing was saved. Another User edited it, or an approval was promoted to Allow. Your draft is still
-                  below; reloading replaces it with the current policy.
+                  Nothing on screen was saved. The Grant, its Service or its tools changed: another User edited them, or
+                  an approval was promoted to Allow. Your draft is still below; reloading replaces it with the current
+                  policy.
                 </p>
                 <Button size="sm" className="mt-2" onClick={reloadGrant}>
                   Discard draft and reload
                 </Button>
               </Alert>
             )}
-            {saved && <Alert tone="success" className="mb-3">Policy saved.</Alert>}
-            {currentPresets?.value && currentPresets.value.tools_synced_at !== service.tools_synced_at && (
+            {notice?.target === target && notice.kind === "saved" && (
+              <Alert tone="success" className="mb-3">Policy saved.</Alert>
+            )}
+            {outdated && (
               <Alert title="The tool catalog changed since this page loaded" className="mb-3">
                 <Button size="sm" onClick={() => draft.mayDiscard() && reloadGrant()}>
                   Reload tools
@@ -547,11 +617,13 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               key={`${agentId}/${serviceId}/${revision}`}
               service={service}
               grant={grant}
-              presets={currentPresets?.value}
-              presetsError={currentPresets?.error}
+              presets={outdated ? undefined : loaded?.value}
+              presetsUnavailable={presetsUnavailable}
+              evaluate={evaluate}
               onSave={onSave}
-              onDirtyChange={draft.setDirty}
-              saving={saving}
+              onStale={() => setNotice({ kind: "conflict", target, label })}
+              onDraftChange={draft.onDraftChange}
+              saving={saving === target}
             />
           </CardContent>
         </Card>
@@ -594,7 +666,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
                         </Badge>
                       )}
                       {cross && <Badge tone="ask">cross-user</Badge>}
-                      {g.revoked_at ? <Badge tone="deny">revoked</Badge> : <Badge>{g.rules.length} rules</Badge>}
+                      {g.status === "active" ? <Badge>{g.rules.length} rules</Badge> : <Badge tone="deny">{g.status}</Badge>}
                       <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>
                     </span>
                   </button>
@@ -657,7 +729,7 @@ function InboundGrants({ grants }: { grants: GrantDto[] }) {
                   <span className="text-muted">with</span>
                   <code className="font-mono text-xs">{g.agent_slug}</code>
                   <span className="ml-auto flex gap-1">
-                    {g.revoked_at ? <Badge tone="deny">revoked</Badge> : <Badge tone="allow">active</Badge>}
+                    <Badge tone={g.status === "active" ? "allow" : "deny"}>{g.status}</Badge>
                     <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>
                   </span>
                 </div>
