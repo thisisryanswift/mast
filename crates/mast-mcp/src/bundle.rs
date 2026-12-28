@@ -54,7 +54,8 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
         let agent = self
             .gateway
             .authenticate_agent(&req.headers, req.now_ms)
-            .await?;
+            .await?
+            .agent;
         if agent.id != req.agent.id {
             return Err(MastError::Unauthorized("Valid Agent token required".into()));
         }

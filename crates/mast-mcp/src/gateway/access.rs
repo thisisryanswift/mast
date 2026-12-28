@@ -1,13 +1,17 @@
 //! Who is calling, and which Service their Grant lets them use.
 
 use http::HeaderMap;
-use mast_access::agent::{authorize_service, bearer_token, verify_token};
+use mast_access::agent::{VerifiedAgent, authorize_service, bearer_token, verify_token};
 use mast_core::*;
+use mast_crypto::VaultKeyRing;
 use mast_store::Store;
 
 use super::{McpGateway, McpHttpRequest};
 
+#[derive(Clone)]
 pub(super) struct CallAccess {
+    /// The token the request was authenticated with.
+    pub(super) token_id: AgentTokenId,
     pub(super) agent: Agent,
     pub(super) service: Service,
     pub(super) vault: Vault,
@@ -19,12 +23,10 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         &self,
         headers: &HeaderMap,
         now_ms: i64,
-    ) -> MastResult<Agent> {
-        let unauthorized = || MastError::Unauthorized("Valid Agent token required".into());
+    ) -> MastResult<VerifiedAgent> {
         let token = bearer_token(headers).ok_or_else(unauthorized)?;
         verify_token(&*self.store, token.expose_secret(), now_ms)
             .await?
-            .map(|verified| verified.agent)
             .map_err(|_| unauthorized())
     }
 
@@ -47,7 +49,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         req: &McpHttpRequest,
         now_ms: i64,
     ) -> MastResult<CallAccess> {
-        let agent = self.authenticate_agent(&req.headers, now_ms).await?;
+        let VerifiedAgent { agent, token_id } =
+            self.authenticate_agent(&req.headers, now_ms).await?;
         let service = self
             .store
             .get_service_by_id(&req.service_id)
@@ -63,12 +66,65 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await?
             .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
         Ok(CallAccess {
+            token_id,
             agent,
             service,
             vault,
             grant,
         })
     }
+}
+
+fn unauthorized() -> MastError {
+    MastError::Unauthorized("Valid Agent token required".into())
+}
+
+impl CallAccess {
+    /// Fails unless everything this access was granted on still holds, for work that goes on
+    /// after the request was authorized. Returns the current rows.
+    ///
+    /// Never extends the Vault's idle timer: neither a refused check nor traffic that only
+    /// the upstream causes may keep a Vault unlocked.
+    pub(super) async fn recheck<S: Store + ?Sized>(
+        &self,
+        store: &S,
+        keyring: &VaultKeyRing,
+        now_ms: i64,
+    ) -> MastResult<(Service, Grant)> {
+        store
+            .list_tokens_for_agent(&self.agent.id)
+            .await?
+            .iter()
+            .find(|token| token.id == self.token_id)
+            .filter(|token| {
+                token.revoked_at.is_none() && token.expires_at.is_none_or(|expiry| expiry > now_ms)
+            })
+            .ok_or_else(unauthorized)?;
+        let (service, grant) = current_grant(store, &self.agent.id, &self.service.id, now_ms)
+            .await?
+            .filter(|(_, grant)| grant.id == self.grant.id)
+            .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
+        require_unchanged(&service, &self.service)?;
+        if !keyring.is_unlocked(&service.vault_id) {
+            return Err(MastError::VaultLocked(service.vault_id.to_string()));
+        }
+        Ok((service, grant))
+    }
+}
+
+/// Fails if requests prepared for `seen` may no longer be sent to the saved Service.
+pub(super) fn require_unchanged(current: &Service, seen: &Service) -> MastResult<()> {
+    if current.vault_id != seen.vault_id
+        || current.auth_mode != seen.auth_mode
+        || current.upstream_url != seen.upstream_url
+        // Holds the egress policy.
+        || current.config_json != seen.config_json
+    {
+        return Err(MastError::Conflict(
+            "Service configuration changed; retry".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn require_service(service: &Service) -> MastResult<()> {

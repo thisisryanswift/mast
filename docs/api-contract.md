@@ -554,8 +554,8 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   - `401`, `403` and `407` (after one refresh and retry for OAuth) → `502 upstream_auth_failed`; `3xx` → `502 internal_error`. Redirects are never followed.
   - Other `4xx` and `5xx` keep their status with a generic JSON error, including `404` for a lost session and `405` for an unsupported `GET` or `DELETE`. A `Retry-After` in seconds is kept on `429` and `503`.
   - MAST asks for `Accept-Encoding: identity` and refuses any other `Content-Encoding` with `502`.
-- **Event streams** (`GET`, Streamable HTTP and legacy SSE): tools, resources, resource templates and prompts the Agent may not use are removed from every message, using the Grant and Policy Rules in effect when it arrives. A batched or unreadable message ends the stream, and a `GET` answered with another content type is a `502`.
-- **Bundles** repeat a call in a new upstream session only after `404`, never after `400`, so a call cannot run twice.
+- **Event streams** (`GET`, Streamable HTTP and legacy SSE): tools, resources, resource templates and prompts the Agent may not use are removed from every message, using the Policy Rules in effect when it arrives. Before every message, MAST checks again that the token the stream was opened with is valid, that the Grant and Service are active and unchanged, and that the Vault is unlocked; otherwise the stream ends. Messages on a stream do not postpone the Vault's auto-lock. A batched or unreadable message ends the stream, and a `GET` answered with another content type is a `502`.
+- **Bundles** repeat a call in a new upstream session only after a `404` for a session the upstream issued, never after `400` or without a session, so a call cannot run twice.
 
 ---
 

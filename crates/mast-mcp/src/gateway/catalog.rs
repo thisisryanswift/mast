@@ -14,7 +14,7 @@ use super::access::{CallAccess, require_service};
 use super::audit::AuditOutcome;
 use super::rpc::Rpc;
 use super::transport::{
-    Handshake, PROTOCOL_HEADER, PostResult, RPC_TIMEOUT, Transport, internal_request,
+    Caller, Handshake, PROTOCOL_HEADER, PostResult, RPC_TIMEOUT, Transport, internal_request,
 };
 use super::{McpGateway, McpHttpRequest, McpHttpResponse};
 use crate::oauth::{service_endpoint, upstream};
@@ -180,7 +180,10 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .oauth
             .get_valid_upstream_auth_header(service, now)
             .await?;
-        match self.handshake(service, &transport, &auth, now).await? {
+        match self
+            .handshake(Caller::Sync(service), &transport, &auth, now)
+            .await?
+        {
             Handshake::Ready {
                 upstream_id,
                 protocol,
@@ -198,7 +201,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let mut catalog = Catalog::default();
         loop {
             req.body = catalog.request().to_string().into();
-            let response = self.send(&req, service, &transport, &auth).await?;
+            let response = self
+                .send(&req, Caller::Sync(service), &transport, &auth)
+                .await?;
             if !response.status().is_success() {
                 return Err(upstream("Upstream tools/list failed"));
             }
@@ -206,7 +211,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             if catalog.append(value)? {
                 if transport.upstream_id.is_some() {
                     req.method = Method::DELETE;
-                    let _ = self.send(&req, service, &transport, &auth).await;
+                    let _ = self
+                        .send(&req, Caller::Sync(service), &transport, &auth)
+                        .await;
                 }
                 return Ok(catalog.tools);
             }

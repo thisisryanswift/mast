@@ -11,29 +11,34 @@ use reqwest::Response;
 use serde_json::Value;
 
 use super::McpGateway;
-use super::access::{CallAccess, current_grant};
+use super::access::CallAccess;
 use super::catalog::{filter_catalogs, has_catalog};
 use crate::oauth::upstream;
 use crate::sse::{self, BodyStream, SseEvent};
 
-/// Checks each event against the access its Agent has when the event arrives. A stream can
-/// stay open for hours, so what was true when it was opened does not count.
+/// Checks each message against the access its Agent has when the message arrives. A stream
+/// can stay open for hours, so what was true when it was opened does not count.
 pub(super) struct EventFilter<S: Store + ?Sized> {
     store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
-    agent_id: AgentId,
-    service_id: ServiceId,
-    vault_id: VaultId,
-    grant_id: GrantId,
+    access: CallAccess,
 }
 
 impl<S: Store + ?Sized + 'static> EventFilter<S> {
+    /// The Grant the stream runs on, or the reason to end it.
+    pub(super) async fn recheck(&self, now_ms: i64) -> MastResult<Grant> {
+        let checked = self.access.recheck(&*self.store, &self.keyring, now_ms);
+        Ok(checked.await?.1)
+    }
+
     /// The event as the Agent may see it. Messages are written out again from the parsed
     /// value, so the Agent cannot read, say, duplicate keys differently than MAST did.
     pub(super) async fn apply(&self, event: SseEvent) -> MastResult<Bytes> {
         let Some(data) = event.data.as_deref() else {
             return Ok(event.into_raw());
         };
+        let now = now_ms();
+        let grant = self.recheck(now).await?;
         let mut value: Value =
             serde_json::from_str(data).map_err(|_| upstream("Invalid upstream MCP SSE message"))?;
         if value.is_array() {
@@ -41,14 +46,8 @@ impl<S: Store + ?Sized + 'static> EventFilter<S> {
         }
         // Recognized by shape: a replayed response has no request here to match it to.
         if has_catalog(&value) {
-            let now = now_ms();
-            let grant = current_grant(&*self.store, &self.agent_id, &self.service_id, now)
-                .await?
-                .map(|(_, grant)| grant)
-                .filter(|grant| grant.id == self.grant_id);
-            let rules = self.store.list_policy_rules(&self.grant_id).await?;
-            self.keyring.get(&self.vault_id)?;
-            filter_catalogs(&mut value, grant.as_ref(), &rules, now)?;
+            let rules = self.store.list_policy_rules(&grant.id).await?;
+            filter_catalogs(&mut value, Some(&grant), &rules, now)?;
         }
         Ok(event.with_data(&value.to_string()))
     }
@@ -59,10 +58,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Arc::new(EventFilter {
             store: self.store.clone(),
             keyring: self.keyring.clone(),
-            agent_id: access.agent.id.clone(),
-            service_id: access.service.id.clone(),
-            vault_id: access.vault.id.clone(),
-            grant_id: access.grant.id.clone(),
+            access: access.clone(),
         })
     }
 

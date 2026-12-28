@@ -300,6 +300,56 @@ async fn bundle_calls_answered_with_400_run_once_and_leave_the_session() {
     );
 }
 
+#[tokio::test]
+async fn bundle_calls_without_an_upstream_session_run_once_on_404() {
+    let f = Fixture::new().await;
+    f.mock.stateless.store(true, Ordering::SeqCst);
+    f.bundle(tool_call("state__echo")).await.unwrap();
+    // The session is pooled, although the upstream gave it no ID.
+    f.mock.calls.lock().await.clear();
+    f.bundle(tool_call("state__echo")).await.unwrap();
+    assert_eq!(f.upstream_methods("stateful").await, ["tools/call"]);
+
+    // Without a session to lose, 404 answers the call itself, which may have run.
+    f.mock.calls.lock().await.clear();
+    f.mock.missing_calls.store(true, Ordering::SeqCst);
+    let missing = f.bundle(tool_call("state__echo")).await.unwrap();
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(f.upstream_methods("stateful").await, ["tools/call"]);
+}
+
+#[tokio::test]
+async fn refused_bundle_sessions_are_never_kept() {
+    let f = Fixture::new().await;
+    let handshake = ["initialize", "notifications/initialized", "tools/call"];
+    let refusals = [
+        (&f.mock.reject_calls, StatusCode::BAD_REQUEST),
+        (&f.mock.missing_calls, StatusCode::NOT_FOUND),
+    ];
+    for (refuse, status) in refusals {
+        // The first call of a session is refused, so the next one starts another.
+        refuse.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            f.mock.calls.lock().await.clear();
+            let refused = f.bundle(tool_call("state__echo")).await.unwrap();
+            assert_eq!(refused.status, status);
+            assert_eq!(f.upstream_methods("stateful").await, handshake);
+        }
+        refuse.store(false, Ordering::SeqCst);
+    }
+
+    // The same goes for the repeated call after a lost session.
+    f.bundle(tool_call("state__echo")).await.unwrap();
+    f.mock.missing_calls.store(true, Ordering::SeqCst);
+    f.mock.calls.lock().await.clear();
+    f.bundle(tool_call("state__echo")).await.unwrap();
+    let repeated = [&["tools/call"][..], &handshake].concat();
+    assert_eq!(f.upstream_methods("stateful").await, repeated);
+    f.mock.calls.lock().await.clear();
+    f.bundle(tool_call("state__echo")).await.unwrap();
+    assert_eq!(f.upstream_methods("stateful").await, handshake);
+}
+
 fn rpc(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
 }
@@ -561,6 +611,10 @@ struct Mock {
     next_session: AtomicUsize,
     /// Answer every `tools/call` with 400.
     reject_calls: AtomicBool,
+    /// Answer every `tools/call` with 404.
+    missing_calls: AtomicBool,
+    /// Issue no session IDs and accept calls without one.
+    stateless: AtomicBool,
 }
 
 impl Mock {
@@ -596,9 +650,19 @@ async fn mock_upstream(
     if method == "tools/call" && mock.reject_calls.load(Ordering::SeqCst) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if method == "tools/call" && mock.missing_calls.load(Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let reply = |result: Value| {
         axum::Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":result})).into_response()
     };
+    if service == "stateful" && mock.stateless.load(Ordering::SeqCst) {
+        return match method.as_str() {
+            "initialize" => reply(json!({"protocolVersion":"2025-06-18"})),
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            _ => reply(json!({"content":[],"echo":rpc["params"]["name"]})),
+        };
+    }
     if service == "stateful" {
         return match method.as_str() {
             "initialize" => {

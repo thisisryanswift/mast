@@ -14,7 +14,7 @@ use super::catalog::Catalog;
 use super::rpc::{Rpc, parse_request};
 use super::sessions::{opaque_id, unknown_session};
 use super::transport::{
-    PostResult, Transport, initialize_request, initialized_notification, internal_request,
+    Caller, PostResult, Transport, initialize_request, initialized_notification, internal_request,
     proxy_response, response_headers,
 };
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
@@ -50,7 +50,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .oauth
             .get_valid_upstream_auth_header(&access.service, req.now_ms)
             .await?;
-        let response = self.send(&req, &access.service, &transport, &auth).await?;
+        let response = self
+            .send(&req, Caller::Agent(&access), &transport, &auth)
+            .await?;
         let headers = response_headers(&response);
         if !response.status().is_success() {
             return Ok(proxy_response(response, headers));
@@ -90,6 +92,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 let event = event?;
                 match (event.event.as_deref(), event.data.as_deref()) {
                     (Some("endpoint"), Some(data)) => {
+                        filter.recheck(now_ms()).await?;
                         let url = sse::legacy_endpoint(&endpoint, data)?;
                         let mut stored = session.endpoint.write().await;
                         if stored.as_ref().is_some_and(|previous| previous != &url) {
@@ -180,7 +183,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .oauth
             .get_valid_upstream_auth_header(service, now)
             .await?;
-        let response = self.send(&req, service, &transport, &auth).await?;
+        let response = self
+            .send(&req, Caller::Sync(service), &transport, &auth)
+            .await?;
         if !response.status().is_success() || !sse::is_sse(response.headers()) {
             return Err(upstream("Legacy MCP catalog connection failed"));
         }
@@ -224,7 +229,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         auth: &UpstreamAuthHeader,
     ) -> MastResult<()> {
         if !self
-            .send(req, service, transport, auth)
+            .send(req, Caller::Sync(service), transport, auth)
             .await?
             .status()
             .is_success()

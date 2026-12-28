@@ -33,7 +33,7 @@ use sessions::{
     HttpSession, PooledKey, PooledSession, SESSION_HEADER, SessionKey, session_header,
     set_session_header, unknown_session,
 };
-use transport::{PROTOCOL_HEADER, PostResult, Transport, proxy_response, response_headers};
+use transport::{Caller, PROTOCOL_HEADER, PostResult, Transport, proxy_response, response_headers};
 
 pub(crate) use rpc::{Rpc, parse_request};
 
@@ -180,7 +180,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .oauth
                 .get_valid_upstream_auth_header(&access.service, req.now_ms)
                 .await?;
-            let response = self.send(&req, &access.service, &transport, &auth).await?;
+            let response = self
+                .send(&req, Caller::Agent(&access), &transport, &auth)
+                .await?;
             if req.method == Method::DELETE
                 && (response.status().is_success() || response.status() == StatusCode::NOT_FOUND)
                 && let Some(key) = session_key

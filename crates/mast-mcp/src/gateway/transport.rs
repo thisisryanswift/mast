@@ -11,7 +11,7 @@ use reqwest::Response;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::access::{CallAccess, require_service};
+use super::access::{CallAccess, require_service, require_unchanged};
 use super::audit::AuditOutcome;
 use super::catalog::filter_catalogs;
 use super::policy::Inspection;
@@ -35,6 +35,23 @@ pub(super) struct Transport {
     /// Use the gateway-owned upstream session for this Agent and Service,
     /// initializing it lazily (Bundle dispatch has no downstream session).
     pub(super) pooled: bool,
+}
+
+/// On whose behalf MAST contacts an upstream.
+#[derive(Clone, Copy)]
+pub(super) enum Caller<'a> {
+    Agent(&'a CallAccess),
+    /// Tool discovery, started by a User or by MAST itself.
+    Sync(&'a Service),
+}
+
+impl<'a> Caller<'a> {
+    fn service(self) -> &'a Service {
+        match self {
+            Self::Agent(access) => &access.service,
+            Self::Sync(service) => service,
+        }
+    }
 }
 
 pub(super) enum Handshake {
@@ -116,14 +133,14 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     /// Runs `initialize` + `notifications/initialized` against a Streamable HTTP upstream.
     pub(super) async fn handshake(
         &self,
-        service: &Service,
+        caller: Caller<'_>,
         transport: &Transport,
         auth: &UpstreamAuthHeader,
         now: i64,
     ) -> MastResult<Handshake> {
-        let mut req = internal_request(service, Method::POST, now);
+        let mut req = internal_request(caller.service(), Method::POST, now);
         req.body = initialize_request().to_string().into();
-        let response = self.send(&req, service, transport, auth).await?;
+        let response = self.send(&req, caller, transport, auth).await?;
         if !response.status().is_success() {
             return Ok(Handshake::Refused(response.status()));
         }
@@ -144,7 +161,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             upstream_id: upstream_id.clone(),
             pooled: false,
         };
-        let response = self.send(&req, service, &session_transport, auth).await?;
+        let response = self.send(&req, caller, &session_transport, auth).await?;
         if !response.status().is_success() {
             return Err(upstream("Upstream MCP initialized notification failed"));
         }
@@ -162,10 +179,11 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     pub(super) async fn send(
         &self,
         req: &McpHttpRequest,
-        service: &Service,
+        caller: Caller<'_>,
         transport: &Transport,
         auth: &UpstreamAuthHeader,
     ) -> MastResult<Response> {
+        let service = caller.service();
         self.keyring.get(&service.vault_id)?;
         let response = self.send_once(req, service, transport, auth).await?;
         if response.status() == StatusCode::UNAUTHORIZED && service.auth_mode == AuthMode::Oauth21 {
@@ -174,8 +192,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .oauth
                 .refresh_after_unauthorized(service, auth, req.now_ms)
                 .await?;
-            // The refresh took a while, and the caller read the Service before the first send.
-            let current = self.reload_unchanged(service).await?;
+            let current = self
+                .recheck_for_retry(caller, &refreshed, req.now_ms)
+                .await?;
             self.keyring.get(&current.vault_id)?;
             let response = self.send_once(req, &current, transport, &refreshed).await?;
             return check_response(response);
@@ -183,24 +202,38 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         check_response(response)
     }
 
-    /// The saved Service, if requests prepared for `seen` may still be sent to it.
-    async fn reload_unchanged(&self, seen: &Service) -> MastResult<Service> {
-        let current = self
-            .store
-            .get_service_by_id(&seen.id)
-            .await?
-            .ok_or_else(|| MastError::NotFound("Service".into()))?;
-        require_service(&current)?;
-        if current.vault_id != seen.vault_id
-            || current.auth_mode != seen.auth_mode
-            || current.upstream_url != seen.upstream_url
-            // Holds the egress policy.
-            || current.config_json != seen.config_json
-        {
-            return Err(MastError::Conflict(
-                "Service configuration changed; retry".into(),
-            ));
-        }
+    /// The refresh took a while, and the caller was authorized before the first send. Returns
+    /// the saved Service if the request may still be sent to it with `refreshed`.
+    async fn recheck_for_retry(
+        &self,
+        caller: Caller<'_>,
+        refreshed: &UpstreamAuthHeader,
+        now: i64,
+    ) -> MastResult<Service> {
+        let seen = caller.service();
+        // Edits of the Service and its Credentials hold this lock too, so one that has begun
+        // is finished first, and the checks below see one state.
+        let guard = self.oauth.lock_service_credentials(&seen.id).await;
+        let current = match caller {
+            Caller::Agent(access) => {
+                let now = now_ms().max(now);
+                let checked = access.recheck(&*self.store, &self.keyring, now);
+                checked.await?.0
+            }
+            Caller::Sync(_) => {
+                let current = self
+                    .store
+                    .get_service_by_id(&seen.id)
+                    .await?
+                    .ok_or_else(|| MastError::NotFound("Service".into()))?;
+                require_service(&current)?;
+                require_unchanged(&current, seen)?;
+                current
+            }
+        };
+        self.oauth
+            .require_current_token(&guard, &current, refreshed)
+            .await?;
         Ok(current)
     }
 

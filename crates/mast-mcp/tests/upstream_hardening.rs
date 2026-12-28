@@ -217,6 +217,11 @@ impl Fixture {
             .await
     }
 
+    async fn token_id(&self) -> AgentTokenId {
+        let tokens = self.store.list_tokens_for_agent(&self.agent.id).await;
+        tokens.unwrap()[0].id.clone()
+    }
+
     fn requests(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
@@ -466,101 +471,210 @@ async fn unusable_upstream_credentials_are_not_agent_auth_failures() {
     assert!(matches!(result, Err(MastError::Unauthorized(_))));
 }
 
-/// The Service changes while the upstream is refusing the first attempt.
-#[tokio::test]
-async fn the_retry_after_a_refresh_uses_the_saved_service() {
-    type Change = fn(&mut Service);
-    type Saved = (Arc<SqliteStore>, Service);
-    let changes: [(&str, Change); 3] = [
-        ("egress", |service| {
-            // Still allows this upstream, so only the comparison can refuse it.
-            service.config_json = r#"{"allow_cidrs":["127.0.0.0/8"]}"#.into();
-        }),
-        ("disabled", |service| service.enabled = false),
-        ("unchanged", |_| {}),
-    ];
-    for (name, change) in changes {
-        let hook: Arc<Mutex<Option<Saved>>> = Arc::default();
-        let edit = hook.clone();
-        let mut f = Fixture::new(move |request| {
-            if request.raw.contains("grant_type=refresh_token") {
-                // The refresh has read the Service by now; the resend has not.
-                let (store, mut service) = edit.lock().unwrap().take().unwrap();
-                change(&mut service);
-                std::thread::spawn(move || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .unwrap()
-                        .block_on(store.update_service(&service))
-                        .unwrap();
-                })
-                .join()
-                .unwrap();
-                return axum::Json(json!({
-                    "access_token":"new", "refresh_token":"r2",
-                    "token_type":"Bearer", "expires_in":3600,
-                }))
-                .into_response();
-            }
-            if request.headers[AUTHORIZATION] == "Bearer new" {
-                return reply(request, json!({"content":[]}));
-            }
-            StatusCode::UNAUTHORIZED.into_response()
-        })
-        .await;
-        f.set_auth_mode(AuthMode::Oauth21).await;
-        *hook.lock().unwrap() = Some((f.store.clone(), f.service.clone()));
-        let base = f.service.upstream_url.clone().unwrap();
-        let client = OAuth21ClientSecretPayload {
-            client_id: "client".into(),
-            client_secret: None,
-            authorization_endpoint: format!("{base}/authorize"),
-            token_endpoint: format!("{base}/token"),
-            issuer: None,
-            scopes: vec![],
-            basic_auth: false,
-        };
-        let expires = now_ms() + 3_600_000;
-        let tokens = OAuth21TokenPayload {
-            access_token: "old".into(),
-            refresh_token: Some("r1".into()),
-            token_type: "Bearer".into(),
-            scope: None,
-            expires_at_ms: Some(expires),
-        };
-        let now = now_ms();
-        f.oauth
-            .store_credential(
-                &f.service,
-                CredentialKind::Oauth21Client,
-                &client,
-                None,
-                now,
-            )
-            .await
-            .unwrap();
-        let kind = CredentialKind::Oauth21Tokens;
-        f.oauth
-            .store_credential(&f.service, kind, &tokens, Some(expires), now)
-            .await
-            .unwrap();
+type Refresh = Arc<Mutex<Option<Box<dyn FnOnce() -> Response + Send>>>>;
 
-        let result = f.post(call_read()).await;
-        let calls = f.requests();
-        let calls = calls.iter().filter(|r| r.body["method"] == "tools/call");
-        if name == "unchanged" {
-            assert_eq!(result.unwrap().status, StatusCode::OK);
-            assert_eq!(calls.count(), 2);
-        } else {
-            let error = result.err().unwrap();
-            assert!(
-                matches!(error, MastError::Conflict(_) | MastError::NotFound(_)),
-                "{name}: {error:?}"
-            );
-            assert_eq!(calls.count(), 1, "{name}: the call was sent again");
+/// An OAuth Service whose upstream accepts only the token `new`, and a slot for what its
+/// token endpoint answers once.
+async fn oauth_fixture() -> (Fixture, Refresh) {
+    let refresh: Refresh = Arc::default();
+    let answer = refresh.clone();
+    let mut f = Fixture::new(move |request| {
+        if request.raw.contains("grant_type=refresh_token") {
+            return answer.lock().unwrap().take().expect("one refresh")();
         }
-        assert!(hook.lock().unwrap().is_none(), "{name}: no refresh");
+        if request.headers[AUTHORIZATION] != "Bearer new" {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        match request.body["method"].as_str() {
+            Some("initialize") => reply(request, json!({"protocolVersion":"2025-03-26"})),
+            Some("tools/list") => reply(request, json!({"tools":[]})),
+            _ => reply(request, json!({"content":[]})),
+        }
+    })
+    .await;
+    f.set_auth_mode(AuthMode::Oauth21).await;
+    let base = f.service.upstream_url.clone().unwrap();
+    let client = OAuth21ClientSecretPayload {
+        client_id: "client".into(),
+        client_secret: None,
+        authorization_endpoint: format!("{base}/authorize"),
+        token_endpoint: format!("{base}/token"),
+        issuer: None,
+        scopes: vec![],
+        basic_auth: false,
+    };
+    let kind = CredentialKind::Oauth21Client;
+    f.oauth
+        .store_credential(&f.service, kind, &client, None, now_ms())
+        .await
+        .unwrap();
+    let kind = CredentialKind::Oauth21Tokens;
+    let tokens = oauth_tokens("old");
+    f.oauth
+        .store_credential(&f.service, kind, &tokens, tokens.expires_at_ms, now_ms())
+        .await
+        .unwrap();
+    (f, refresh)
+}
+
+fn oauth_tokens(access: &str) -> OAuth21TokenPayload {
+    OAuth21TokenPayload {
+        access_token: access.into(),
+        refresh_token: Some("r1".into()),
+        token_type: "Bearer".into(),
+        scope: None,
+        expires_at_ms: Some(now_ms() + 3_600_000),
+    }
+}
+
+fn refreshed() -> Response {
+    axum::Json(json!({"access_token":"new","token_type":"Bearer","expires_in":3600}))
+        .into_response()
+}
+
+/// Access changes while the refresh is under way, after it has read the Service.
+#[tokio::test]
+async fn the_retry_after_a_refresh_needs_unchanged_access() {
+    for change in [
+        "nothing",
+        "egress",
+        "disabled",
+        "token",
+        "grant",
+        "credential",
+        "credential deleted",
+    ] {
+        for sync in [false, true] {
+            let (f, refresh) = oauth_fixture().await;
+            let (store, oauth) = (f.store.clone(), f.oauth.clone());
+            let (mut service, mut grant) = (f.service.clone(), f.grant.clone());
+            let token = f.token_id().await;
+            let (queued, waiting) = std::sync::mpsc::channel();
+            let edit = async move {
+                match change {
+                    "egress" => {
+                        // Still allows this upstream, so only the comparison can refuse it.
+                        service.config_json = r#"{"allow_cidrs":["127.0.0.0/8"]}"#.into();
+                        store.update_service(&service).await.unwrap();
+                    }
+                    "disabled" => {
+                        service.enabled = false;
+                        store.update_service(&service).await.unwrap();
+                    }
+                    "token" => {
+                        store.revoke_agent_token(&token, now_ms()).await.unwrap();
+                    }
+                    "grant" => {
+                        grant.revoked_at = Some(now_ms());
+                        store.update_grant(&grant).await.unwrap();
+                    }
+                    "credential" | "credential deleted" => {
+                        // The refresh holds this lock. Waiting for it puts the edit between
+                        // the refresh and the retry, which takes the lock again.
+                        let lock = oauth.lock_service_credentials(&service.id);
+                        futures::pin_mut!(lock);
+                        assert!(futures::poll!(&mut lock).is_pending());
+                        queued.send(()).unwrap();
+                        let guard = lock.await;
+                        if change == "credential deleted" {
+                            store
+                                .delete_credentials_for_service(&service.id)
+                                .await
+                                .unwrap();
+                            return;
+                        }
+                        let kind = CredentialKind::Oauth21Tokens;
+                        let other = oauth_tokens("other");
+                        let expires = other.expires_at_ms;
+                        oauth
+                            .store_credential_locked(
+                                &guard,
+                                &service,
+                                kind,
+                                &other,
+                                expires,
+                                now_ms(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+                // Dropping the sender is the signal for the edits that do not wait.
+                drop(queued);
+            };
+            *refresh.lock().unwrap() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build();
+                    runtime.unwrap().block_on(edit);
+                });
+                let _ = waiting.recv();
+                refreshed()
+            }));
+
+            let error = if sync {
+                let result = f.gateway.sync_service_tools(&f.service, now_ms()).await;
+                result.err()
+            } else {
+                f.post(call_read()).await.err()
+            };
+            let name = format!("{change}, sync {sync}");
+            let ok = match change {
+                "nothing" => error.is_none(),
+                // Discovery does not act for an Agent.
+                "token" | "grant" if sync => error.is_none(),
+                "token" => matches!(error, Some(MastError::Unauthorized(_))),
+                "grant" => matches!(error, Some(MastError::Forbidden(_))),
+                "disabled" if sync => matches!(error, Some(MastError::NotFound(_))),
+                "disabled" => matches!(error, Some(MastError::Forbidden(_))),
+                "credential deleted" => matches!(error, Some(MastError::UpstreamAuth(_))),
+                _ => matches!(error, Some(MastError::Conflict(_))),
+            };
+            assert!(ok, "{name}: {error:?}");
+            let resent = f.requests().iter().any(|request| {
+                request
+                    .headers
+                    .get(AUTHORIZATION)
+                    .is_some_and(|v| v == "Bearer new")
+            });
+            assert_eq!(resent, error.is_none(), "{name}");
+            assert!(refresh.lock().unwrap().is_none(), "{name}: no refresh");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_refresh_is_an_upstream_auth_failure() {
+    let json = |status: u16, body: Value| {
+        (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
+    };
+    let refusal = || json!({"error":"invalid_grant","error_description":SECRET});
+    for (answer, auth_failure) in [
+        (json(400, refusal()), true),
+        (json(401, json!({"error":"invalid_client"})), true),
+        (json(403, Value::Null), true),
+        (json(200, refusal()), true),
+        (json(200, json!({})), false),
+        (json(404, refusal()), false),
+        (json(429, refusal()), false),
+        (json(500, refusal()), false),
+        (json(302, refusal()), false),
+    ] {
+        let status = answer.status();
+        let (f, refresh) = oauth_fixture().await;
+        *refresh.lock().unwrap() = Some(Box::new(move || answer));
+        let error = f.post(call_read()).await.err().unwrap();
+        assert!(
+            match &error {
+                MastError::UpstreamAuth(_) => auth_failure,
+                MastError::Upstream(_) => !auth_failure,
+                _ => false,
+            },
+            "{status}: {error:?}"
+        );
+        assert!(!format!("{error:?}").contains(SECRET));
     }
 }
 
@@ -760,26 +874,109 @@ async fn both_event_streams_filter_every_catalog_an_upstream_sends() {
     }
 }
 
+/// Two messages that list nothing, so only the access check can hold back the second.
+const MESSAGES: &str = "data: {\"method\":\"notifications/message\"}\n\n\
+                        data: {\"method\":\"notifications/message\"}\n\n";
+
 #[tokio::test]
-async fn an_open_stream_follows_changes_of_access() {
+async fn an_open_stream_ends_when_access_does() {
+    let endpoints = "event: endpoint\ndata: /messages\n\n".repeat(2);
+    for change in [
+        "nothing", "token", "grant", "vault", "disabled", "url", "egress", "agent", "deleted",
+    ] {
+        for (legacy, text) in [
+            (false, MESSAGES),
+            (true, MESSAGES),
+            (true, endpoints.as_str()),
+        ] {
+            let text = text.to_owned();
+            let f = Fixture::new(move |_| open_stream(text.clone())).await;
+            let mut stream = if legacy {
+                f.connect_legacy().await.unwrap()
+            } else {
+                f.get().await.unwrap()
+            };
+            next(&mut stream).await.unwrap();
+            let mut service = f.service.clone();
+            match change {
+                "token" => {
+                    let id = f.token_id().await;
+                    f.store.revoke_agent_token(&id, now_ms()).await.unwrap();
+                }
+                "grant" => {
+                    let mut grant = f.grant.clone();
+                    grant.revoked_at = Some(now_ms());
+                    f.store.update_grant(&grant).await.unwrap();
+                }
+                "vault" => assert!(f.keyring.lock(&service.vault_id)),
+                "agent" => {
+                    f.store.delete_agent(&f.agent.id).await.unwrap();
+                }
+                "deleted" => {
+                    f.store.delete_service(&service.id).await.unwrap();
+                }
+                "disabled" => service.enabled = false,
+                "url" => service.upstream_url = Some("https://moved.example.test/".into()),
+                "egress" => service.config_json = "{}".into(),
+                _ => {}
+            }
+            if matches!(change, "disabled" | "url" | "egress") {
+                f.store.update_service(&service).await.unwrap();
+            }
+            let result = next(&mut stream).await;
+            assert!(
+                match change {
+                    "nothing" => result.is_ok(),
+                    "token" | "agent" => matches!(result, Err(MastError::Unauthorized(_))),
+                    "vault" => matches!(result, Err(MastError::VaultLocked(_))),
+                    "url" | "egress" => matches!(result, Err(MastError::Conflict(_))),
+                    _ => matches!(result, Err(MastError::Forbidden(_))),
+                },
+                "{change}, legacy {legacy}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_open_stream_ends_when_its_token_expires() {
+    let mut f = Fixture::new(|_| open_stream(MESSAGES)).await;
+    let generated = mast_crypto::generate_agent_token();
+    let now = now_ms();
+    let token = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: f.agent.id.clone(),
+        label: "short".into(),
+        token_prefix: generated.prefix,
+        token_hash: generated.hash,
+        expires_at: Some(now + 1_500),
+        revoked_at: None,
+        last_used_at: None,
+        created_at: now,
+    };
+    f.store.create_agent_token(&token).await.unwrap();
+    // The Agent's first token stays valid, but the stream does not belong to it.
+    f.token = generated.plaintext;
+    let mut stream = f.get().await.unwrap();
+    next(&mut stream).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    let result = next(&mut stream).await;
+    assert!(matches!(result, Err(MastError::Unauthorized(_))));
+}
+
+/// An upstream must not be able to keep a Vault unlocked by sending messages.
+#[tokio::test]
+async fn stream_messages_do_not_postpone_the_vault_auto_lock() {
     let event = format!("data: {}\n\n", catalogs());
-    let f = Fixture::new(move |_| open_stream(event.clone())).await;
-    let mut open = Vec::new();
-    for _ in 0..2 {
-        open.push(f.get().await.unwrap());
-        open.push(f.connect_legacy().await.unwrap());
+    let f = Fixture::new(move |_| open_stream(event.repeat(2))).await;
+    let mut streams = [f.get().await.unwrap(), f.connect_legacy().await.unwrap()];
+    f.keyring.set_auto_lock(&f.service.vault_id, Some(2));
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    for stream in &mut streams {
+        next(stream).await.unwrap();
     }
-    // Events are read lazily, so these are checked only after each change.
-    let mut grant = f.grant.clone();
-    grant.revoked_at = Some(now_ms());
-    f.store.update_grant(&grant).await.unwrap();
-    for stream in &mut open[..2] {
-        let event = next(stream).await.unwrap();
-        let empty = json!({"tools":[],"resources":[],"resourceTemplates":[],"prompts":[]});
-        assert_eq!(data_of(&event)["result"], empty);
-    }
-    f.keyring.lock(&f.service.vault_id);
-    for stream in &mut open[2..] {
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    for stream in &mut streams {
         let result = next(stream).await;
         assert!(matches!(result, Err(MastError::VaultLocked(_))));
     }

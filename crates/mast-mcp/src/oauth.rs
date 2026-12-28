@@ -3,6 +3,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use http::StatusCode;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use mast_core::*;
 use mast_crypto::{
@@ -12,7 +13,8 @@ use mast_crypto::{
 use mast_egress::{EgressClient, EgressClientPool, EgressPolicy, EgressTimeouts, GuardedRequest};
 use mast_store::Store;
 use reqwest::Response;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use url::Url;
@@ -167,9 +169,14 @@ impl UpstreamAuthHeader {
         Ok(Self {
             header: Some((name, value)),
             credential_id: Some(credential.id.clone()),
-            generation: Some(Sha256::digest(&credential.ciphertext).into()),
+            generation: Some(generation(credential)),
         })
     }
+}
+
+/// Changes with every write of the Credential.
+fn generation(credential: &Credential) -> [u8; 32] {
+    Sha256::digest(&credential.ciphertext).into()
 }
 
 /// Proof of holding [`OAuthManager::lock_service_credentials`] for one Service.
@@ -276,7 +283,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             _ => {
                 let response =
                     checked_send(client.get(resource.clone())?.timeout(OAUTH_TIMEOUT)).await?;
-                let advertised = (response.status() == http::StatusCode::UNAUTHORIZED)
+                let advertised = (response.status() == StatusCode::UNAUTHORIZED)
                     .then(|| {
                         response
                             .headers()
@@ -942,6 +949,32 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         self.refresh(service, now_ms, Some(generation), true).await
     }
 
+    /// Fails unless `auth` still is the Service's stored OAuth token. Replacing the OAuth
+    /// client deletes the token without changing the Service row.
+    pub(crate) async fn require_current_token(
+        &self,
+        guard: &ServiceCredentialGuard,
+        service: &Service,
+        auth: &UpstreamAuthHeader,
+    ) -> MastResult<()> {
+        if guard.service_id != service.id {
+            return Err(MastError::Internal("Wrong Service lock".into()));
+        }
+        let stored = self
+            .store
+            .get_credential_for_service(service, CredentialKind::Oauth21Tokens)
+            .await?
+            .ok_or_else(|| upstream_auth("Missing upstream Credential"))?;
+        if auth.credential_id.as_ref() != Some(&stored.id)
+            || auth.generation != Some(generation(&stored))
+        {
+            return Err(MastError::Conflict(
+                "Upstream Credential changed; retry".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn refresh(
         &self,
         service: &Service,
@@ -1028,11 +1061,15 @@ impl<S: Store + ?Sized> OAuthManager<S> {
     ) -> MastResult<OAuth21TokenPayload> {
         #[derive(Deserialize, ZeroizeOnDrop)]
         struct TokenResponse {
+            #[serde(default)]
             access_token: String,
             refresh_token: Option<String>,
+            #[serde(default)]
             token_type: String,
             scope: Option<String>,
             expires_in: Option<i64>,
+            #[zeroize(skip)]
+            error: Option<IgnoredAny>,
         }
         let client = &registration.client;
         let endpoint = endpoint_url(&client.token_endpoint)?;
@@ -1055,8 +1092,23 @@ impl<S: Store + ?Sized> OAuthManager<S> {
                 form.push(("client_secret", secret));
             }
         }
-        let mut response: TokenResponse =
-            read_json(checked_send(request.form(&form)).await?).await?;
+        let refused = || upstream_auth("Authorization server refused the OAuth grant or client");
+        let response = checked_send(request.form(&form)).await?;
+        // RFC 6749 section 5.2 uses 400 and 401. Other failures are not about the grant.
+        if matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err(refused());
+        }
+        let mut response: TokenResponse = read_json(response).await?;
+        // Some servers report the same errors with a 200.
+        if response.error.is_some() {
+            return Err(refused());
+        }
+        if response.access_token.is_empty() || response.token_type.is_empty() {
+            return Err(upstream("OAuth endpoint returned invalid JSON"));
+        }
         let payload = OAuth21TokenPayload {
             access_token: std::mem::take(&mut response.access_token),
             refresh_token: response.refresh_token.take().filter(|t| !t.is_empty()),
