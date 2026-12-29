@@ -6,8 +6,9 @@
 //! Only then is the Credential prepared, and only then a Lease spent and the call recorded.
 //!
 //! Preparing can take a while, too. So everything is checked again after it and before a Lease is
-//! spent. A Lease that is then claimed proves that the Policy Rules were not replaced since, as
-//! that revokes it. If there is none to claim, only what is read after that counts.
+//! spent. Only a Lease that was found before that check can be claimed: replacing the Policy Rules
+//! since would have revoked it. The claim itself checks the token and the Grant once more. If it
+//! fails, only what is read after that counts.
 //!
 //! Callers translate the [`CapabilityDecision`] into their wire format.
 
@@ -15,13 +16,13 @@ use std::fmt;
 
 use mast_access::agent::{authorize_service, verify_token};
 use mast_core::{
-    ActorKind, Agent, ApprovalRequestId, AuditDecision, AuditEventId, AuditRedactionMode, CallArgs,
-    CredentialId, EphemeralLease, Grant, LeaseId, MastError, MastResult, NewAuditEvent, PolicyRule,
-    PolicyRuleId, SecretString, Service, Vault,
+    ActorKind, Agent, AgentTokenId, ApprovalRequestId, AuditDecision, AuditEventId,
+    AuditRedactionMode, CallArgs, CredentialId, EphemeralLease, Grant, LeaseId, MastError,
+    MastResult, NewAuditEvent, PolicyRule, PolicyRuleId, SecretString, Service, Vault,
 };
 use mast_crypto::VaultKeyRing;
 use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy, safe_capability, scrub_arguments};
-use mast_store::Store;
+use mast_store::{LeaseClaim, LeaseRef, Store};
 use serde_json::{Value, json};
 
 use crate::coordinator::PendingApproval;
@@ -210,6 +211,8 @@ pub async fn decide_capability<S: Store + ?Sized, T>(
                 call.capability,
             )
             .unwrap_or_default(),
+        shown,
+        redaction: call.service.audit_redaction_mode,
         record: CallRecord::undecided(shown, call.service.audit_redaction_mode),
         credential_id: None,
     };
@@ -218,6 +221,13 @@ pub async fn decide_capability<S: Store + ?Sized, T>(
 
 trait Prepare<T>: Future<Output = Result<PreparedCredential<T>, Unprepared>> {}
 impl<T, F: Future<Output = Result<PreparedCredential<T>, Unprepared>>> Prepare<T> for F {}
+
+/// What a call is permitted by, apart from a Lease.
+struct Current {
+    policy: PolicyDecision,
+    access: Access,
+    token_id: AgentTokenId,
+}
 
 /// The rows a call is authorized by.
 struct Access {
@@ -247,6 +257,9 @@ struct Decision<'a, S: ?Sized> {
     keyring: &'a VaultKeyRing,
     call: &'a CapabilityCall<'a>,
     call_hash: Vec<u8>,
+    /// The arguments that `record` has scrubbed by `redaction`.
+    shown: &'a Value,
+    redaction: AuditRedactionMode,
     record: CallRecord,
     /// The one that `prepare` came up with.
     credential_id: Option<CredentialId>,
@@ -263,7 +276,8 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         let vault_locked = !self.keyring.is_unlocked(&call.vault.id);
         let rules = self.store.list_policy_rules(&call.grant.id).await?;
         let policy = self.evaluate(call.grant, &rules, None, self.now());
-        if self.lease_applies(&policy, &rules, vault_locked).await? {
+        let leases = self.usable_leases(&policy, &rules, vault_locked).await?;
+        if !leases.is_empty() {
             let payload = match self.prepare(prepare).await? {
                 Ok(payload) => payload,
                 Err(denied) => return Ok(denied),
@@ -272,20 +286,11 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 CredentialUse::Brokered => MissingRule::LeaseStandsIn,
                 CredentialUse::Disclosed => MissingRule::Refuses,
             };
-            if let Err(denied) = self.recheck(missing_rule).await? {
-                return Ok(denied);
-            }
-            let claimed = self
-                .store
-                .try_consume_matching_lease(
-                    &call.grant.id,
-                    call.capability,
-                    &self.call_hash,
-                    self.now(),
-                )
-                .await?;
-            if let Some(lease) = claimed {
-                self.record_lease(&lease).await?;
+            let token_id = match self.recheck(missing_rule).await? {
+                Ok(current) => current.token_id,
+                Err(denied) => return Ok(denied),
+            };
+            if self.claim(&leases, &token_id).await? {
                 return self.allow(payload).await;
             }
             // Another call used it up, or it expired or was revoked.
@@ -325,19 +330,19 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         }
     }
 
-    /// Whether there is a Lease to run this call on, without claiming it.
-    async fn lease_applies(
+    /// The Leases this call could run on, without claiming one.
+    async fn usable_leases(
         &self,
         policy: &PolicyDecision,
         rules: &[PolicyRule],
         vault_locked: bool,
-    ) -> MastResult<bool> {
+    ) -> MastResult<Vec<LeaseRef>> {
         let call = self.call;
         match call.credential_use {
             // An approver can unlock the Vault in the same step.
-            CredentialUse::Brokered if vault_locked => return Ok(false),
+            CredentialUse::Brokered if vault_locked => return Ok(Vec::new()),
             CredentialUse::Disclosed if !matches!(policy, PolicyDecision::Ask { .. }) => {
-                return Ok(false);
+                return Ok(Vec::new());
             }
             _ => {}
         }
@@ -347,12 +352,12 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             .list_active_leases(&call.grant.id, call.capability, now)
             .await?;
         Ok(leases
-            .iter()
+            .into_iter()
             .filter(|lease| {
                 let exact = lease.call_hash.as_ref();
                 exact.is_none_or(|call_hash| *call_hash == self.call_hash)
             })
-            .any(|lease| {
+            .filter(|lease| {
                 matches!(
                     self.evaluate(call.grant, rules, Some(lease), now),
                     PolicyDecision::Allow {
@@ -360,7 +365,39 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                         ..
                     }
                 )
-            }))
+            })
+            .map(|lease| LeaseRef {
+                lease_id: lease.id,
+                approval_id: lease.approval_request_id,
+            })
+            .collect())
+    }
+
+    /// Spends one of `leases`, which were found before the last [`Self::recheck`]. `false` if
+    /// none is left, or if the token or the Grant ended since.
+    async fn claim(&mut self, leases: &[LeaseRef], token_id: &AgentTokenId) -> MastResult<bool> {
+        let claimed = self
+            .store
+            .claim_lease(LeaseClaim {
+                leases,
+                token_id,
+                grant_id: &self.call.grant.id,
+                capability: self.call.capability,
+                call_hash: &self.call_hash,
+                now_ms: self.now(),
+            })
+            .await?;
+        let Some(lease) = claimed else {
+            return Ok(false);
+        };
+        self.record.lease = Some(lease.id);
+        self.record.approval = Some(lease.approval_request_id.clone());
+        if lease.remaining_uses == Some(0) {
+            self.store
+                .mark_approval_consumed(&lease.approval_request_id, self.now())
+                .await?;
+        }
+        Ok(true)
     }
 
     /// Never holds, as an approval would need a second `prepare` or a Credential kept meanwhile.
@@ -439,7 +476,6 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         lease: Option<LeaseId>,
         prepare: impl Prepare<T>,
     ) -> MastResult<CapabilityDecision<T>> {
-        let call = self.call;
         if let Err(denied) = self.recheck(MissingRule::Refuses).await? {
             return Ok(denied);
         }
@@ -447,25 +483,18 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             Ok(payload) => payload,
             Err(denied) => return Ok(denied),
         };
-        if let Err(denied) = self.recheck(MissingRule::Refuses).await? {
-            return Ok(denied);
-        }
+        let token_id = match self.recheck(MissingRule::Refuses).await? {
+            Ok(current) => current.token_id,
+            Err(denied) => return Ok(denied),
+        };
         // Everything still holds, so now the approval may be used up: its own Lease, never
         // another one that would match, too.
-        if let Some(lease) = &lease {
-            let claimed = self
-                .store
-                .try_consume_lease_by_id(
-                    lease,
-                    &approval,
-                    &call.grant.id,
-                    call.capability,
-                    &self.call_hash,
-                    self.now(),
-                )
-                .await?;
-            if let Some(lease) = claimed {
-                self.record_lease(&lease).await?;
+        if let Some(lease_id) = lease {
+            let lease = LeaseRef {
+                lease_id,
+                approval_id: approval,
+            };
+            if self.claim(&[lease], &token_id).await? {
                 return self.allow(payload).await;
             }
         }
@@ -481,12 +510,14 @@ impl<S: Store + ?Sized> Decision<'_, S> {
     async fn recheck<T>(
         &mut self,
         missing_rule: MissingRule,
-    ) -> MastResult<Result<(PolicyDecision, Access), CapabilityDecision<T>>> {
+    ) -> MastResult<Result<Current, CapabilityDecision<T>>> {
         let call = self.call;
         let now = self.now();
         let verified = verify_token(self.store, call.token.expose_secret(), now).await?;
-        let agent = match verified {
-            Ok(verified) if verified.agent.id == call.agent.id => verified.agent,
+        let (agent, token_id) = match verified {
+            Ok(verified) if verified.agent.id == call.agent.id => {
+                (verified.agent, verified.token_id)
+            }
             other => {
                 let reason = other.map_or_else(|denial| denial.reason, |_| "invalid agent token");
                 // On record like every other refused token.
@@ -521,13 +552,17 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 .await
                 .map(Err);
         }
-        Ok(Ok((policy, access)))
+        Ok(Ok(Current {
+            policy,
+            access,
+            token_id,
+        }))
     }
 
     /// Decides a call that has its Credential, but no Lease, by the Policy Rules as they are
     /// now. If they ask, the Credential is gone.
     async fn allow_by_rule<T>(&mut self, payload: T) -> MastResult<ByRule<T>> {
-        let (policy, access) = match self.recheck(MissingRule::Refuses).await? {
+        let Current { policy, access, .. } = match self.recheck(MissingRule::Refuses).await? {
             Ok(current) => current,
             Err(denied) => return Ok(ByRule::Decided(denied)),
         };
@@ -617,19 +652,8 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         };
     }
 
-    async fn record_lease(&mut self, lease: &EphemeralLease) -> MastResult<()> {
-        self.record.lease = Some(lease.id.clone());
-        self.record.approval = Some(lease.approval_request_id.clone());
-        if lease.remaining_uses == Some(0) {
-            self.store
-                .mark_approval_consumed(&lease.approval_request_id, self.now())
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Records the authorization before the caller can act on it.
-    async fn allow<T>(&self, payload: T) -> MastResult<CapabilityDecision<T>> {
+    async fn allow<T>(&mut self, payload: T) -> MastResult<CapabilityDecision<T>> {
         self.audit(AuditDecision::Allow, "Policy allowed").await?;
         Ok(CapabilityDecision::Allowed(AuthorizedCall {
             payload,
@@ -637,7 +661,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         }))
     }
 
-    async fn lease_gone<T>(&self) -> MastResult<CapabilityDecision<T>> {
+    async fn lease_gone<T>(&mut self) -> MastResult<CapabilityDecision<T>> {
         let denial = Denial::Approval {
             reason: "approved lease is no longer available".into(),
             cooldown_until: None,
@@ -645,22 +669,33 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         self.deny("Approval Lease unavailable", denial).await
     }
 
-    async fn deny<T>(&self, reason: &str, denial: Denial) -> MastResult<CapabilityDecision<T>> {
+    async fn deny<T>(&mut self, reason: &str, denial: Denial) -> MastResult<CapabilityDecision<T>> {
         self.audit(AuditDecision::Deny, reason).await?;
         Ok(CapabilityDecision::Denied(denial))
     }
 
-    async fn audit(&self, decision: AuditDecision, reason: &str) -> MastResult<()> {
+    async fn audit(&mut self, decision: AuditDecision, reason: &str) -> MastResult<()> {
         self.append(self.call.event_type, decision, reason).await
     }
 
     async fn append(
-        &self,
+        &mut self,
         event_type: &str,
         decision: AuditDecision,
         reason: &str,
     ) -> MastResult<()> {
         let call = self.call;
+        // What is kept follows the Service as it is now, not as it was before a hold.
+        let service = self
+            .store
+            .get_service_by_id_without_catalog(&call.service.id)
+            .await?;
+        if let Some(mode) = service.map(|service| service.audit_redaction_mode)
+            && mode != self.redaction
+        {
+            self.redaction = mode;
+            self.record.arguments = scrub_arguments(self.shown, mode);
+        }
         self.store
             .append_audit_event(NewAuditEvent {
                 id: AuditEventId::new(),

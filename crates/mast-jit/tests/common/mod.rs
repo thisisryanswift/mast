@@ -235,6 +235,48 @@ impl Harness {
         }
     }
 
+    /// Spends a Lease that covers the call, like a call that runs on it.
+    pub async fn claim(
+        &self,
+        capability: &str,
+        call_hash: &[u8],
+        now_ms: i64,
+    ) -> Option<EphemeralLease> {
+        let token_id = AgentTokenId::new();
+        let token = AgentToken {
+            id: token_id.clone(),
+            agent_id: self.agent.id.clone(),
+            label: "claims".into(),
+            token_prefix: token_id.to_string(),
+            token_hash: token_id.as_str().as_bytes().to_vec(),
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+            created_at: now_ms,
+        };
+        self.store.create_agent_token(&token).await.unwrap();
+        // As of 0, so that only the claim checks the expiry.
+        let leases = self.store.list_active_leases(&self.grant.id, capability, 0);
+        let leases: Vec<_> = leases
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|lease| LeaseRef {
+                lease_id: lease.id,
+                approval_id: lease.approval_request_id,
+            })
+            .collect();
+        let claim = LeaseClaim {
+            leases: &leases,
+            token_id: &token_id,
+            grant_id: &self.grant.id,
+            capability,
+            call_hash,
+            now_ms,
+        };
+        self.store.claim_lease(claim).await.unwrap()
+    }
+
     pub fn call_hash(&self, capability: &str, args: &serde_json::Value) -> Vec<u8> {
         compute_call_hash(
             self.agent.id.as_str(),

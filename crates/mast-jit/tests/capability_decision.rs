@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::pin::pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use common::{Harness, Options, harness};
@@ -117,6 +119,33 @@ impl World {
             .unwrap();
     }
 
+    /// Gives the Agent another token.
+    async fn renew_token(&mut self, expires_at: Option<i64>) {
+        let generated = mast_crypto::generate_agent_token();
+        self.token_id = AgentTokenId::new();
+        let token = AgentToken {
+            id: self.token_id.clone(),
+            agent_id: self.h.agent.id.clone(),
+            label: "renewed".into(),
+            token_prefix: generated.prefix,
+            token_hash: generated.hash,
+            expires_at,
+            revoked_at: None,
+            last_used_at: None,
+            created_at: now_ms(),
+        };
+        self.h.store.create_agent_token(&token).await.unwrap();
+        self.token = generated.plaintext;
+    }
+
+    async fn is_unspent(&self, lease: &EphemeralLease) -> bool {
+        let grant = &self.h.grant.id;
+        let made_at = lease.created_at;
+        let leases = self.h.store.list_active_leases(grant, CAPABILITY, made_at);
+        let leases = leases.await.unwrap();
+        leases.iter().any(|found| found.id == lease.id)
+    }
+
     async fn only_rule(&self) -> PolicyRuleId {
         let rules = self.h.store.list_policy_rules(&self.h.grant.id).await;
         let [rule] = rules.unwrap().try_into().unwrap();
@@ -127,12 +156,8 @@ impl World {
     async fn spend_lease(&self) {
         let h = &self.h;
         let hash = h.call_hash(CAPABILITY, &json!({"id": 7}));
-        let grant = &h.grant.id;
-        let claimed = h
-            .store
-            .try_consume_matching_lease(grant, CAPABILITY, &hash, now_ms())
-            .await;
-        assert!(claimed.unwrap().is_some());
+        let claimed = h.claim(CAPABILITY, &hash, now_ms()).await;
+        assert!(claimed.is_some());
     }
 
     async fn last_event(&self) -> AuditEvent {
@@ -484,6 +509,7 @@ enum During {
     EndpointChanged,
     ConfigChanged,
     VaultLocked,
+    KeysOnly,
 }
 
 impl During {
@@ -521,10 +547,14 @@ impl During {
             Self::EndpointChanged => service.upstream_url = Some("https://new.example.com".into()),
             Self::ConfigChanged => service.config_json = r#"{"allow_loopback":true}"#.into(),
             Self::VaultLocked => assert!(h.keyring.lock(&h.vault.id)),
+            Self::KeysOnly => service.audit_redaction_mode = AuditRedactionMode::KeysOnly,
         }
         match self {
             Self::GrantRevoked | Self::GrantExpired => h.store.update_grant(&grant).await.unwrap(),
-            Self::ServiceDisabled | Self::EndpointChanged | Self::ConfigChanged => {
+            Self::ServiceDisabled
+            | Self::EndpointChanged
+            | Self::ConfigChanged
+            | Self::KeysOnly => {
                 h.store.update_service(&service).await.unwrap();
             }
             _ => {}
@@ -975,6 +1005,269 @@ async fn access_that_is_withdrawn_during_the_preparation_spends_no_lease() {
                 let meta: Value = serde_json::from_str(&event.sanitized_meta_json).unwrap();
                 assert_eq!(meta["lease_id"], Value::Null, "{context}");
             }
+        }
+    }
+}
+
+/// Runs `call` until `prepared` is set and it was suspended `steps` more times, then `change`
+/// while it is suspended, and then the rest of it. The second result is `None` if the call was
+/// over before.
+async fn interleave<T, C>(
+    call: impl Future<Output = T>,
+    prepared: &AtomicBool,
+    mut steps: usize,
+    change: impl Future<Output = C>,
+) -> (T, Option<C>) {
+    let mut call = pin!(call);
+    loop {
+        if prepared.load(Ordering::SeqCst) {
+            if steps == 0 {
+                break;
+            }
+            steps -= 1;
+        }
+        let mut polled = false;
+        let done = std::future::poll_fn(|cx| {
+            if polled {
+                // Woken: the next step can begin.
+                return Poll::Ready(None);
+            }
+            polled = true;
+            call.as_mut().poll(cx).map(Some)
+        });
+        if let Some(result) = done.await {
+            return (result, None);
+        }
+    }
+    let changed = change.await;
+    (call.await, Some(changed))
+}
+
+/// The claim of a suspended call can hold the write lock. Then nothing can come before it, and
+/// this gives up.
+async fn unless_claiming<T>(change: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(Duration::from_millis(200), change)
+        .await
+        .ok()
+}
+
+/// More than any call takes.
+const MAX_STEPS: usize = 200;
+
+/// What happens at some point between the preparation and the end of a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    TokenRevoked,
+    TokenExpires,
+    GrantExpires,
+    /// An approval can leave a new Lease right after the Policy Rules were replaced. It matches
+    /// the call, but is newer than the rules that the call was checked against.
+    DenyThenNewLease,
+}
+
+/// Checking everything and claiming the Lease are separate steps. This lets `meanwhile` happen
+/// at each point where the call is suspended, one after the other, until the call is over.
+async fn at_every_step(credential_use: CredentialUse, path: Path, meanwhile: Meanwhile) {
+    let args = json!({"id": 7});
+    let mut world = World::new(&[PolicyEffect::Ask]).await;
+    let (mut step, mut refused, mut token_ttl) = (0, 0, 80);
+    loop {
+        assert!(step < MAX_STEPS, "the call never ended");
+        // As if nothing had happened. New rules revoke the Leases, too.
+        world.rules(&[PolicyEffect::Ask]).await;
+        world.h.store.update_grant(&world.h.grant).await.unwrap();
+        let expires_at = now_ms() + token_ttl;
+        let expires = meanwhile == Meanwhile::TokenExpires;
+        world.renew_token(expires.then_some(expires_at)).await;
+
+        let matching = match path {
+            Path::MatchingLease => Some(world.lease(Some(&args)).await),
+            _ => None,
+        };
+        let jit = Approver::new(&world, During::Nothing);
+        let (check, prepared) = (Check::new(true), AtomicBool::new(false));
+        let prepare = async {
+            prepared.store(true, Ordering::SeqCst);
+            check.prepare().await
+        };
+        let call = world.decide_with(credential_use, &jit, args.clone(), None, prepare);
+        // The new Lease, if there is one, and whether the old one was unspent by then.
+        let change = async {
+            let mut new = None;
+            match meanwhile {
+                Meanwhile::TokenRevoked => {
+                    unless_claiming(During::TokenRevoked.happen(&world)).await?;
+                }
+                Meanwhile::GrantExpires => {
+                    unless_claiming(During::GrantExpired.happen(&world)).await?;
+                }
+                Meanwhile::TokenExpires => {
+                    let left = u64::try_from(expires_at - now_ms()).unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(left + 5)).await;
+                    // Any write tells whether the claim has begun.
+                    let unchanged = world.h.store.update_grant(&world.h.grant);
+                    unless_claiming(unchanged).await?.unwrap();
+                }
+                Meanwhile::DenyThenNewLease => {
+                    let deny_then_lease = async {
+                        world.rules(&[PolicyEffect::Deny]).await;
+                        world.lease(Some(&args)).await
+                    };
+                    new = Some(unless_claiming(deny_then_lease).await?);
+                }
+            }
+            let old = matching.clone().unwrap_or_else(|| jit.lease());
+            Some((new, world.is_unspent(&old).await))
+        };
+        let (decision, changed) = interleave(call, &prepared, step, change).await;
+        let context = format!("{credential_use:?} {path:?} {meanwhile:?} {step}: {decision:?}");
+        let allowed = matches!(decision, CapabilityDecision::Allowed(_));
+        let Some(changed) = changed else {
+            if allowed {
+                // It ended before this step, so there are no more.
+                break;
+            }
+            assert!(expires, "{context}");
+            // The token did not last until this step.
+            token_ttl *= 2;
+            continue;
+        };
+        let old = matching.unwrap_or_else(|| jit.lease());
+        if allowed {
+            assert_eq!(metadata(decision)["lease_id"], old.id.as_str(), "{context}");
+        } else {
+            let denial = denial(decision);
+            let expected = match meanwhile {
+                Meanwhile::TokenRevoked | Meanwhile::TokenExpires => {
+                    matches!(denial, Denial::TokenLapsed)
+                }
+                Meanwhile::GrantExpires => matches!(denial, Denial::AccessWithdrawn),
+                Meanwhile::DenyThenNewLease => matches!(denial, Denial::Policy { .. }),
+            };
+            assert!(expected, "{context}");
+            let audited = world.last_event().await.decision;
+            assert_eq!(audited, AuditDecision::Deny, "{context}");
+            refused += 1;
+        }
+        match changed {
+            Some((Some(new), _)) => assert!(world.is_unspent(&new).await, "{context}"),
+            Some((None, unspent)) => {
+                assert_eq!(allowed, !unspent, "{context}");
+                assert_eq!(world.is_unspent(&old).await, unspent, "{context}");
+            }
+            // It came while the claim held the write lock, and may still come later.
+            None => world = World::new(&[PolicyEffect::Ask]).await,
+        }
+        step += 1;
+    }
+    // Preparing, checking again and claiming take more than one step.
+    assert!(refused > 1, "{credential_use:?} {path:?} {meanwhile:?}");
+}
+
+async fn on_every_path(meanwhile: Meanwhile) {
+    use CredentialUse::*;
+    tokio::join!(
+        at_every_step(Brokered, Path::MatchingLease, meanwhile),
+        at_every_step(Brokered, Path::NamedLease, meanwhile),
+        at_every_step(Disclosed, Path::MatchingLease, meanwhile),
+        at_every_step(Disclosed, Path::NamedLease, meanwhile),
+    );
+}
+
+#[tokio::test]
+async fn a_token_revoked_before_the_claim_spends_no_lease() {
+    on_every_path(Meanwhile::TokenRevoked).await;
+}
+
+#[tokio::test]
+async fn a_token_that_expires_before_the_claim_spends_no_lease() {
+    on_every_path(Meanwhile::TokenExpires).await;
+}
+
+#[tokio::test]
+async fn a_grant_that_expires_before_the_claim_spends_no_lease() {
+    on_every_path(Meanwhile::GrantExpires).await;
+}
+
+#[tokio::test]
+async fn a_lease_newer_than_the_checked_rules_is_never_spent() {
+    on_every_path(Meanwhile::DenyThenNewLease).await;
+}
+
+/// The Service was set to `keys_only` meanwhile. Under the mode before, `limit` was kept.
+#[tokio::test]
+async fn what_is_kept_follows_the_redaction_mode_at_that_time() {
+    let args = json!({"limit": 50});
+    let redacted = json!({"limit": "[REDACTED]"});
+    let kept = async |world: &World| {
+        let event = world.last_event().await;
+        assert_eq!(event.event_type, EVENT);
+        let meta: Value = serde_json::from_str(&event.sanitized_meta_json).unwrap();
+        (event.decision, meta["arguments"].clone())
+    };
+
+    // Without a change, to be sure that there is something to redact.
+    let world = World::new(&[PolicyEffect::Allow]).await;
+    world.decide(&RejectAskJitHook, args.clone()).await;
+    assert_eq!(kept(&world).await, (AuditDecision::Allow, args.clone()));
+
+    // During a hold, whatever comes of it.
+    let world = World::new(&[PolicyEffect::Ask]).await;
+    let jit = Approver::new(&world, During::KeysOnly);
+    let meta = metadata(world.decide(&jit, args.clone()).await);
+    assert_eq!(meta["arguments"], redacted);
+    assert_eq!(kept(&world).await, (AuditDecision::Allow, redacted.clone()));
+    let pending = JitResolution::Pending(PendingApproval {
+        approval_id: "ticket".into(),
+        review_path: "/approve/ticket".into(),
+        expires_at: 12,
+        retry_hint: "later".into(),
+    });
+    let denied = JitResolution::Denied {
+        reason: "no".into(),
+        cooldown_until: None,
+        approval_id: None,
+    };
+    for (resolution, decision) in [(pending, AuditDecision::Ask), (denied, AuditDecision::Deny)] {
+        let world = World::new(&[PolicyEffect::Ask]).await;
+        let jit = Script::new(resolution, || During::KeysOnly.happen(&world));
+        // A summary that stands in for the arguments is no exception.
+        let summary = json!({"reason_length": 21});
+        world
+            .decide_showing(&jit, args.clone(), Some(&summary))
+            .await;
+        let expected = json!({"reason_length": "[REDACTED]"});
+        assert_eq!(kept(&world).await, (decision, expected));
+    }
+
+    // During the preparation, if that fails and if the call then needs a ticket.
+    for ready in [false, true] {
+        let world = World::new(&[PolicyEffect::Allow]).await;
+        let h = &world.h;
+        let check = Check::new(ready);
+        let prepare = async {
+            During::KeysOnly.happen(&world).await;
+            world.rules(&[PolicyEffect::Ask]).await;
+            check.prepare().await
+        };
+        let brokered = CredentialUse::Brokered;
+        let decision = world
+            .decide_with(brokered, &*h.coordinator, args.clone(), None, prepare)
+            .await;
+        if ready {
+            let CapabilityDecision::PendingApproval(ticket) = decision else {
+                panic!("{decision:?}");
+            };
+            assert_eq!(kept(&world).await, (AuditDecision::Ask, redacted.clone()));
+            let request = h.store.get_approval_request(&ticket.approval_id).await;
+            let request = request.unwrap().unwrap();
+            assert_eq!(request.sanitized_args_json, redacted.to_string());
+            // Approvers still read the exact arguments.
+            let exact = open_call(&h.channel_key, &request).unwrap().unwrap();
+            assert_eq!(exact.args.value(), &args);
+        } else {
+            denial(decision);
+            assert_eq!(kept(&world).await, (AuditDecision::Deny, redacted.clone()));
         }
     }
 }

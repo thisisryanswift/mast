@@ -58,12 +58,7 @@ async fn inline_approval_within_hold_window_names_its_unspent_lease() {
 
     // Whoever runs the call spends the Lease, after rechecking what may have changed.
     let hash = h.call_hash("delete_dns", &args);
-    let claim = async || {
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
-            .await
-            .unwrap()
-    };
+    let claim = async || h.claim("delete_dns", &hash, now_ms()).await;
     assert_eq!(claim().await.map(|lease| lease.id), decided.lease_id);
     assert!(claim().await.is_none());
 }
@@ -117,29 +112,15 @@ async fn hold_window_expiry_returns_pending_ticket_and_later_approval_allows_exa
 
     let hash = h.call_hash("delete_dns", &args);
     let tampered = h.call_hash("delete_dns", &json!({"zone": "example.com", "record": "*"}));
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "delete_dns", &tampered, now_ms())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(h.claim("delete_dns", &tampered, now_ms()).await.is_none());
     let lease = h
-        .store
-        .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
+        .claim("delete_dns", &hash, now_ms())
         .await
-        .unwrap()
         .expect("first retry succeeds");
     assert_eq!(lease.id, lease_id);
     assert_eq!(lease.remaining_uses, Some(0));
     assert!(lease.expires_at <= now_ms() + ONCE_LEASE_WINDOW_MS);
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(h.claim("delete_dns", &hash, now_ms()).await.is_none());
 }
 
 #[tokio::test]
@@ -179,32 +160,18 @@ async fn ttl_lease_allows_repeated_calls_until_expiry() {
     for zone in ["a.example", "b.example", "c.example"] {
         let hash = h.call_hash("list_records", &json!({"zone": zone}));
         let lease = h
-            .store
-            .try_consume_matching_lease(&h.grant.id, "list_records", &hash, now + 1_000)
+            .claim("list_records", &hash, now + 1_000)
             .await
-            .unwrap()
             .expect("lease reusable");
         assert_eq!(lease.remaining_uses, None);
         assert_eq!(Some(lease.id), out.lease_id);
     }
     // Other capabilities are not covered.
     let other = h.call_hash("delete_dns", &json!({}));
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "delete_dns", &other, now + 1_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(h.claim("delete_dns", &other, now + 1_000).await.is_none());
     // Expired after ttl.
     let hash = h.call_hash("list_records", &json!({"zone": "a.example"}));
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "list_records", &hash, now + 60_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(h.claim("list_records", &hash, now + 60_000).await.is_none());
 }
 
 #[tokio::test]
@@ -1331,11 +1298,7 @@ async fn an_approval_for_one_zero_does_not_cover_another() {
             .unwrap();
         let claim = async |zero: &str| {
             let hash = h.call_hash("scroll", &args(zero));
-            h.store
-                .try_consume_matching_lease(&h.grant.id, "scroll", &hash, now_ms())
-                .await
-                .unwrap()
-                .is_some()
+            h.claim("scroll", &hash, now_ms()).await.is_some()
         };
         for other in zeros.into_iter().filter(|zero| *zero != approved) {
             assert!(!claim(other).await, "{approved} covered {other}");
@@ -1442,11 +1405,7 @@ async fn the_exact_capability_exists_only_in_the_sealed_call() {
             .unwrap();
         let claim = async |capability: &str| {
             let hash = h.call_hash(capability, &args);
-            h.store
-                .try_consume_matching_lease(&h.grant.id, capability, &hash, now_ms())
-                .await
-                .unwrap()
-                .is_some()
+            h.claim(capability, &hash, now_ms()).await.is_some()
         };
         assert!(!claim(other).await);
         assert!(!claim(&stored.capability).await);

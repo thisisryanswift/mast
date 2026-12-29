@@ -301,3 +301,52 @@ pub fn deny(request: &ApprovalRequest, by: &UserId, now_ms: i64) -> ApprovalDeci
         now_ms,
     }
 }
+
+pub async fn new_token(s: &SqliteStore, agent: &AgentId, expires_at: Option<i64>) -> AgentTokenId {
+    let id = AgentTokenId::new();
+    s.create_agent_token(&AgentToken {
+        id: id.clone(),
+        agent_id: agent.clone(),
+        label: "claims".into(),
+        token_prefix: id.to_string(),
+        token_hash: id.as_str().as_bytes().to_vec(),
+        expires_at,
+        revoked_at: None,
+        last_used_at: None,
+        created_at: T0,
+    })
+    .await
+    .unwrap();
+    id
+}
+
+pub fn lease_ref(lease: &EphemeralLease) -> LeaseRef {
+    LeaseRef {
+        lease_id: lease.id.clone(),
+        approval_id: lease.approval_request_id.clone(),
+    }
+}
+
+/// Claims any Lease that covers the call, with a new token of the Agent.
+pub async fn claim_any(
+    s: &SqliteStore,
+    grant: &Grant,
+    capability: &str,
+    call_hash: &[u8],
+    now_ms: i64,
+) -> Option<EphemeralLease> {
+    let token_id = new_token(s, &grant.agent_id, None).await;
+    // As of 0, so that only the claim checks the expiry.
+    let leases = s.list_active_leases(&grant.id, capability, 0).await;
+    let leases: Vec<_> = leases.unwrap().iter().map(lease_ref).collect();
+    s.claim_lease(LeaseClaim {
+        leases: &leases,
+        token_id: &token_id,
+        grant_id: &grant.id,
+        capability,
+        call_hash,
+        now_ms,
+    })
+    .await
+    .unwrap()
+}

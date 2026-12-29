@@ -11,7 +11,7 @@ use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
     ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
-    PendingOverview,
+    LeaseClaim, PendingOverview,
 };
 
 /// Selects everything but the sealed arguments, of which it only tells the size. SQLite reads
@@ -106,62 +106,6 @@ async fn promote_rule(conn: &mut SqliteConnection, rule: &PolicyRule) -> MastRes
         insert_policy_rule(conn, rule).await?;
     }
     Ok(())
-}
-
-impl SqliteStore {
-    /// Claims one use of the best Lease for a call, or of `only` that one.
-    async fn consume_lease(
-        &self,
-        only: Option<(&LeaseId, &ApprovalRequestId)>,
-        grant_id: &GrantId,
-        capability: &str,
-        call_hash: &[u8],
-        now_ms: i64,
-    ) -> MastResult<Option<EphemeralLease>> {
-        let mut tx = self.begin_immediate().await?;
-        // Waiting for the write lock can outlast the Lease.
-        let now_ms = mast_core::now_ms().max(now_ms);
-        let candidate = sqlx::query(
-            "SELECT * FROM ephemeral_leases WHERE grant_id = ?1 AND capability = ?2 \
-             AND revoked_at IS NULL AND expires_at > ?3 \
-             AND (remaining_uses IS NULL OR remaining_uses > 0) \
-             AND (call_hash IS NULL OR call_hash = ?4) \
-             AND (?5 IS NULL OR (id = ?5 AND approval_request_id = ?6)) \
-             ORDER BY (call_hash IS NULL), expires_at, id LIMIT 1",
-        )
-        .bind(grant_id.as_str())
-        .bind(lease_capability_key(grant_id.as_str(), capability))
-        .bind(now_ms)
-        .bind(call_hash)
-        .bind(only.map(|(lease_id, _)| lease_id.as_str()))
-        .bind(only.map(|(_, approval_id)| approval_id.as_str()))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let Some(row) = candidate else {
-            return Ok(None);
-        };
-        let mut lease = rows::lease(&row)?;
-        lease.capability = capability.to_owned();
-        if let Some(uses) = lease.remaining_uses {
-            // Guarded decrement: even outside IMMEDIATE this cannot go below zero.
-            let n = affected(
-                sqlx::query(
-                    "UPDATE ephemeral_leases SET remaining_uses = remaining_uses - 1 \
-                     WHERE id = ? AND remaining_uses > 0",
-                )
-                .bind(lease.id.as_str())
-                .execute(&mut *tx)
-                .await,
-            )?;
-            if n != 1 {
-                return Ok(None);
-            }
-            lease.remaining_uses = Some(uses - 1);
-        }
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(Some(lease))
-    }
 }
 
 #[async_trait]
@@ -498,29 +442,73 @@ impl ApprovalRepo for SqliteStore {
         Ok(leases)
     }
 
-    async fn try_consume_matching_lease(
-        &self,
-        grant_id: &GrantId,
-        capability: &str,
-        call_hash: &[u8],
-        now_ms: i64,
-    ) -> MastResult<Option<EphemeralLease>> {
-        self.consume_lease(None, grant_id, capability, call_hash, now_ms)
-            .await
-    }
-
-    async fn try_consume_lease_by_id(
-        &self,
-        lease_id: &LeaseId,
-        approval_id: &ApprovalRequestId,
-        grant_id: &GrantId,
-        capability: &str,
-        call_hash: &[u8],
-        now_ms: i64,
-    ) -> MastResult<Option<EphemeralLease>> {
-        let only = Some((lease_id, approval_id));
-        self.consume_lease(only, grant_id, capability, call_hash, now_ms)
-            .await
+    async fn claim_lease(&self, claim: LeaseClaim<'_>) -> MastResult<Option<EphemeralLease>> {
+        let LeaseClaim {
+            leases,
+            token_id,
+            grant_id,
+            capability,
+            call_hash,
+            now_ms,
+        } = claim;
+        let candidates: Vec<_> = leases
+            .iter()
+            .map(|lease| [lease.lease_id.as_str(), lease.approval_id.as_str()])
+            .collect();
+        let candidates = serde_json::json!(candidates).to_string();
+        let mut tx = self.begin_immediate().await?;
+        // Waiting for the write lock can outlast the Lease, the token and the Grant.
+        let now_ms = mast_core::now_ms().max(now_ms);
+        let claimable = sqlx::query(
+            "SELECT l.* FROM ephemeral_leases l \
+             JOIN grants g ON g.id = l.grant_id \
+             JOIN agents a ON a.id = g.agent_id \
+             JOIN agent_tokens t ON t.agent_id = a.id \
+             WHERE l.grant_id = ?1 AND l.capability = ?2 \
+             AND l.revoked_at IS NULL AND l.expires_at > ?3 \
+             AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
+             AND (l.call_hash IS NULL OR l.call_hash = ?4) \
+             AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?3) \
+             AND a.disabled_at IS NULL \
+             AND t.id = ?5 AND t.revoked_at IS NULL \
+             AND (t.expires_at IS NULL OR t.expires_at > ?3) \
+             AND EXISTS (SELECT 1 FROM json_each(?6) c \
+                 WHERE json_extract(c.value, '$[0]') = l.id \
+                 AND json_extract(c.value, '$[1]') = l.approval_request_id) \
+             ORDER BY (l.call_hash IS NULL), l.expires_at, l.id LIMIT 1",
+        )
+        .bind(grant_id.as_str())
+        .bind(lease_capability_key(grant_id.as_str(), capability))
+        .bind(now_ms)
+        .bind(call_hash)
+        .bind(token_id.as_str())
+        .bind(candidates)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(row) = claimable else {
+            return Ok(None);
+        };
+        let mut lease = rows::lease(&row)?;
+        lease.capability = capability.to_owned();
+        if let Some(uses) = lease.remaining_uses {
+            // Guarded decrement: even outside IMMEDIATE this cannot go below zero.
+            let n = affected(
+                sqlx::query(
+                    "UPDATE ephemeral_leases SET remaining_uses = remaining_uses - 1 \
+                     WHERE id = ? AND remaining_uses > 0",
+                )
+                .bind(lease.id.as_str())
+                .execute(&mut *tx)
+                .await,
+            )?;
+            if n != 1 {
+                return Ok(None);
+            }
+            lease.remaining_uses = Some(uses - 1);
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(lease))
     }
 
     async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64> {
