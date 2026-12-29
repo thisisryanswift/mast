@@ -32,8 +32,7 @@ pub async fn ca_pubkey(
 ) -> ApiResult<Json<Value>> {
     let service = if has_bearer(&headers) {
         let now = now_ms();
-        let path = format!("/api/v1/services/{id}/ssh/ca-pubkey");
-        let agent = authenticate_agent(&state, &headers, &path, now).await?;
+        let agent = authenticate_agent(&state, &headers, AgentRoute::SshCaPublicKey, now).await?;
         granted_service_by_id(&state, &agent, &id, now).await?.1
     } else {
         let auth = authenticate(&headers, &state)
@@ -66,8 +65,7 @@ pub async fn sign(
     ApiJson(mut body): ApiJson<SshSignRequest>,
 ) -> ApiResult<Json<Value>> {
     let now = now_ms();
-    let path = format!("/api/v1/services/{id}/ssh/sign");
-    let agent = authenticate_agent(&state, &headers, &path, now).await?;
+    let agent = authenticate_agent(&state, &headers, AgentRoute::SshSign, now).await?;
     let (vault, service, grant) = granted_service_by_id(&state, &agent, &id, now).await?;
     body.ttl_seconds = Some(
         body.ttl_seconds
@@ -100,8 +98,7 @@ pub async fn checkout(
     ApiJson(body): ApiJson<CheckoutBody>,
 ) -> ApiResult<Response> {
     let now = now_ms();
-    let path = format!("/api/v1/services/{id}/secret/checkout");
-    let agent = authenticate_agent(&state, &headers, &path, now).await?;
+    let agent = authenticate_agent(&state, &headers, AgentRoute::SecretCheckout, now).await?;
     let (vault, service, grant) = granted_service_by_id(&state, &agent, &id, now).await?;
     let request = CheckoutRequest {
         token: &bearer_token(&headers).ok_or_else(ApiError::agent_unauthorized)?,

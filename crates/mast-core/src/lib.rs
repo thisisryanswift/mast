@@ -13,9 +13,9 @@ mod scrubber_tests;
 pub mod secret;
 
 pub use audit::{
-    AuditRecord, CallOutcome, CallRecord, CallTarget, CapabilityKind, CatalogChanges, GrantEdit,
-    LoginFactor, LoginMethod, MfaFailure, MfaVerification, NotificationFailure, OAuthCallback,
-    RecoveryCodeUse, RotatedCredential, StepUpMethod,
+    AgentRoute, AuditRecord, CallOutcome, CallRecord, CallTarget, CapabilityKind, CatalogChanges,
+    GrantEdit, LoginFactor, LoginMethod, MfaFailure, MfaVerification, NotificationFailure,
+    OAuthCallback, RecoveryCodeUse, RotatedCredential, StepUpMethod,
 };
 pub use call_args::{
     CallArgs, CallArgsLimit, MAX_CALL_ARGS_BYTES, MAX_CALL_ARGS_DEPTH, MAX_CALL_ARGS_NODES,

@@ -173,7 +173,7 @@ impl<S: Store> SshCaBroker<S> {
                 AuditRecord::SshCertSigned {
                     target: access.target(),
                     credential: credential_id.as_ref(),
-                    principals: principals_valid.then_some(&req.principals[..]),
+                    principals: &req.principals,
                     ttl_seconds: ttl,
                     serial: audited(&outcome).map(|signed| signed.serial),
                 }

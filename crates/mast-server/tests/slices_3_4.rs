@@ -921,6 +921,16 @@ async fn inbound_oauth_authorization_server_with_pkce() {
 
     let audit = h.audit_text().await;
     assert!(audit.contains("oauth.inbound_token_issued"));
+    // Generated IDs and ordinary names stay as they are.
+    assert!(audit.contains("Desktop MCP Client"));
+    let registered = json!({
+        "client_name": "App ghp_s3ntinel", "redirect_uris": ["http://127.0.0.1:51004/cb"],
+    });
+    let registered = h.post_oauth2("register", registered).await;
+    assert_eq!(registered.body["client_name"], "App ghp_s3ntinel");
+    let audit = h.audit_text().await;
+    assert!(audit.contains(registered.body["client_id"].as_str().unwrap()));
+    assert!(!audit.contains("s3ntinel"));
     assert!(!audit.contains(&access_token));
     h.assert_audit_valid().await;
 }
@@ -1192,7 +1202,12 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     let agents = h.get("/agents").await;
     let tokens = agents.body["agents"][0]["tokens"].as_array().unwrap();
     assert!(tokens.iter().any(|t| t["label"] == "oauth:Desktop <App>"));
-    assert!(h.audit_text().await.contains(&client_id));
+    // The document's path is the client's business. Audit Events only name its host.
+    let audit = h.audit_text().await;
+    let origin = client_id.strip_suffix("/oauth/client.json").unwrap();
+    assert!(audit.contains(&format!("{origin}/[redacted]")));
+    assert!(audit.contains("Desktop <App>"));
+    assert!(!audit.contains(&client_id));
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@
 //! be either: flags, small counts, HTTP methods and DNS zones, each under a well-known name.
 //! Everything else is described by type and size. Approvers read the exact arguments elsewhere.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -35,6 +36,7 @@ const HTTP_METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH
 const COUNT_FIELDS: &[&str] = &[
     "count", "depth", "index", "issue_number", "limit", "max_results", "number", "offset", "page",
     "page_size", "per_page", "port", "priority", "pull_number", "reason_length", "ttl",
+    "ttl_seconds",
 ];
 
 /// Other well-known fields. Their names are shown, and their values if they are flags.
@@ -51,8 +53,9 @@ const NAMED_FIELDS: &[&str] = &[
     "label_id", "labels", "language", "locale", "location", "markdown", "message", "message_id",
     "messages", "metadata", "mode", "name", "namespace", "note", "notes", "options", "order",
     "order_by", "org", "organization", "owner", "page_token", "parameters", "params", "password",
-    "patch", "path", "payload", "phone", "private", "private_key", "project", "project_id",
-    "prompt", "properties", "proxied", "q", "query", "query_type", "range", "reason", "recipient",
+    "patch", "path", "payload", "phone", "principals", "private", "private_key", "project",
+    "project_id", "prompt", "properties", "proxied", "q", "query", "query_type", "range", "reason",
+    "recipient",
     "recipients", "record_id", "records", "recursive", "ref", "refresh_token", "region", "reply",
     "repo", "repository", "resource_id", "rows", "schema", "script", "search", "secret", "service",
     "sha", "sheet_id", "slug", "snippet", "sort", "sort_by", "source", "spreadsheet_id", "sql",
@@ -338,6 +341,27 @@ pub fn rescrub_capability(stored: &str) -> String {
         stored.to_owned()
     } else {
         safe_capability(stored)
+    }
+}
+
+/// The form of a short text for Audit Events that someone chose for people to read, such as a
+/// label. It stays as it is unless it looks like a credential.
+pub fn safe_text(text: &str) -> &str {
+    if SECRET_VALUE.is_match(text) {
+        REDACTED
+    } else {
+        text
+    }
+}
+
+/// The form of an inbound OAuth client's ID for Audit Events. Those that MAST generated stay as
+/// they are. The URL of a metadata document only shows its host, like a resource.
+pub fn safe_client_id(client_id: &str) -> Cow<'_, str> {
+    // Generated ones are unpadded base64url after a prefix, so have no colon.
+    if client_id.contains(':') {
+        safe_uri(client_id).into()
+    } else {
+        client_id.into()
     }
 }
 

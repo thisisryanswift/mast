@@ -33,7 +33,7 @@ pub fn has_bearer(headers: &HeaderMap) -> bool {
 pub async fn authenticate_agent(
     state: &AppState,
     headers: &HeaderMap,
-    path: &str,
+    route: AgentRoute,
     now: i64,
 ) -> ApiResult<Agent> {
     let verified = match bearer_token(headers) {
@@ -67,7 +67,7 @@ pub async fn authenticate_agent(
             AuditRecord::AgentTokenDenied {
                 agent: agent_id.as_ref(),
                 owner: owner.as_ref(),
-                path,
+                route,
                 reason,
             }
             .at(now),
@@ -110,8 +110,8 @@ impl AgentEndpoint {
         self.username.is_some()
     }
 
-    /// The address without a transport suffix or upstream path. Audit Events name it, and
-    /// MCP clients are told to use it.
+    /// The address without a transport suffix or upstream path, which MCP clients are told to
+    /// use.
     pub fn path(&self) -> String {
         let plane = match self.plane {
             Plane::Mcp => "mcp",
@@ -124,6 +124,15 @@ impl AgentEndpoint {
         }
     }
 
+    fn route(&self) -> AgentRoute {
+        match (self.plane, self.names_user()) {
+            (Plane::Mcp, false) => AgentRoute::McpService,
+            (Plane::Mcp, true) => AgentRoute::UserMcpService,
+            (Plane::Proxy, false) => AgentRoute::ProxyService,
+            (Plane::Proxy, true) => AgentRoute::UserProxyService,
+        }
+    }
+
     /// Authenticates the caller, then finds the Service this address means to that Agent.
     /// Nothing is looked up for a caller without a valid token.
     pub async fn admit(
@@ -132,7 +141,7 @@ impl AgentEndpoint {
         headers: &HeaderMap,
         now: i64,
     ) -> ApiResult<(Agent, Service)> {
-        let agent = authenticate_agent(state, headers, &self.path(), now).await?;
+        let agent = authenticate_agent(state, headers, self.route(), now).await?;
         let service = resolve(state, &agent, self, now).await?;
         Ok((agent, service))
     }

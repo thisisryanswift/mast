@@ -545,6 +545,95 @@ async fn ssh_issues_a_short_lived_signed_user_certificate() {
     ));
 }
 
+/// The Agent chooses the principals and the TTL, so they are recorded like any other arguments.
+#[tokio::test]
+async fn ssh_signing_is_audited_as_the_redaction_mode_of_the_service_says() {
+    for (mode, principals, ttl) in [
+        (
+            AuditRedactionMode::TruncatedScrubbed,
+            "[array: 1 item]",
+            json!(300),
+        ),
+        (
+            AuditRedactionMode::KeysOnly,
+            "[REDACTED]",
+            json!("[REDACTED]"),
+        ),
+    ] {
+        let mut fixture = Fixture::new(
+            ServiceKind::SshTarget,
+            AuthMode::SshCa,
+            json!({}),
+            None,
+            false,
+        )
+        .await;
+        fixture.service.audit_redaction_mode = mode;
+        fixture
+            .store
+            .update_service(&fixture.service)
+            .await
+            .unwrap();
+        let only = json!({"arg_equals": {"principals": ["s3ntinel"]}});
+        fixture
+            .set_rule("ssh:sign", PolicyEffect::Allow, only)
+            .await;
+        let broker = SshCaBroker::new(fixture.store.clone(), fixture.slots.clone());
+        broker
+            .generate_and_store_ca(
+                &fixture.slots.lock(&fixture.service.id).await,
+                &fixture.service,
+                NOW,
+            )
+            .await
+            .unwrap();
+        let user_key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
+        let sign = async |principal: &str| {
+            let request = SshSignRequest {
+                public_key: user_key.public_key().to_openssh().unwrap(),
+                principals: vec![principal.into()],
+                ttl_seconds: Some(300),
+                force_command: None,
+                source_address: None,
+            };
+            broker
+                .sign_user_certificate(
+                    &fixture.agent,
+                    &fixture.vault,
+                    &fixture.service,
+                    &fixture.grant,
+                    request,
+                    NOW,
+                )
+                .await
+        };
+        let signed = sign("s3ntinel").await.unwrap();
+        // By Policy Rule, and because it is malformed.
+        assert!(sign("other-s3ntinel").await.is_err());
+        assert!(sign("s3ntinel key").await.is_err());
+
+        let events = fixture.store.list_all_audit_events_ordered().await.unwrap();
+        let recorded: Vec<_> = events
+            .iter()
+            .map(|event| {
+                let meta: serde_json::Value =
+                    serde_json::from_str(&event.sanitized_meta_json).unwrap();
+                (event.decision, meta)
+            })
+            .collect();
+        let expected = |serial: Option<u64>| json!({"principals": principals, "ttl_seconds": ttl, "serial": serial});
+        assert_eq!(
+            recorded,
+            [
+                (AuditDecision::Allow, expected(Some(signed.serial))),
+                (AuditDecision::Deny, expected(None)),
+                (AuditDecision::Deny, expected(None)),
+            ]
+        );
+        assert!(!format!("{events:?}").contains("s3ntinel"));
+    }
+}
+
 #[tokio::test]
 async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
     let mut fixture = Fixture::new(

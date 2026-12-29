@@ -64,7 +64,11 @@ impl Harness {
     }
 
     async fn start_login(&self) -> Login {
-        let body = json!({ "code_challenge": code_challenge(VERIFIER), "label": "test laptop" });
+        self.start_login_as("test laptop").await
+    }
+
+    async fn start_login_as(&self, label: &str) -> Login {
+        let body = json!({ "code_challenge": code_challenge(VERIFIER), "label": label });
         let reply = self.post_as("/auth/cli/start", body, None).await;
         assert_eq!(reply.status, StatusCode::OK);
         Login {
@@ -242,6 +246,23 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
     assert!(event.contains("test laptop"));
     for secret in [VERIFIER, &cookie[13..], &login.id, &login.code] {
         assert!(!event.contains(secret), "a secret is in the Audit Event");
+    }
+}
+
+#[tokio::test]
+async fn a_label_that_looks_like_a_credential_is_shown_but_not_audited() {
+    let server = start().await;
+    for verb in ["approve", "deny"] {
+        let login = server.start_login_as("laptop mast_ag_s3ntinel").await;
+        let shown = server.inspect(&login, Some(server.browser_cookie())).await;
+        assert_eq!(shown.body["label"], "laptop mast_ag_s3ntinel");
+        let decided = server.decide_login(verb, &login).await;
+        assert_eq!(decided.status, StatusCode::OK, "{verb}");
+    }
+    for event_type in ["cli_login_approved", "cli_login_denied"] {
+        let events = server.audit_events(event_type).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["sanitized_meta"]["label"], "[REDACTED]");
     }
 }
 

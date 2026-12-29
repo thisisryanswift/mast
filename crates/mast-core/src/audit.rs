@@ -25,7 +25,7 @@
 //! record.arguments = args.value().clone();
 //! ```
 //!
-//! Capabilities and tool names inside other objects, such as Policy Rules, are scrubbed here.
+//! Capabilities, tool names, labels and the like inside other objects are scrubbed here.
 //! Reasons are `&'static str`, so they cannot quote a request. Objects with secret fields, such as
 //! an [`AgentToken`], are taken whole, and only their harmless fields are read. `Debug` shows what
 //! would be stored and nothing else.
@@ -48,7 +48,10 @@ use crate::crypto_types::{CryptoSuiteId, WrapperKind};
 use crate::domain::*;
 use crate::error::MastError;
 use crate::id::*;
-use crate::scrubber::{Scrubbed, rescrub_capability, safe_capability, safe_rule_capability};
+use crate::scrubber::{
+    Scrubbed, rescrub_capability, safe_capability, safe_client_id, safe_rule_capability, safe_text,
+    scrub_arguments,
+};
 
 /// Of User keypairs and Recovery Kits.
 const PQ_SUITE: CryptoSuiteId = CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1;
@@ -143,6 +146,39 @@ pub enum LoginMethod {
 pub enum StepUpMethod {
     Password,
     Totp,
+}
+
+/// A route of the Agent plane. Audit Events name the route and not the path that was requested:
+/// before the token is verified, a path can hold anything, such as a misplaced token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentRoute {
+    McpService,
+    /// With the username of the Vault's owner, as in all `UserX`.
+    UserMcpService,
+    McpBundle,
+    UserMcpBundle,
+    ProxyService,
+    UserProxyService,
+    SshCaPublicKey,
+    SshSign,
+    SecretCheckout,
+}
+
+impl AgentRoute {
+    /// Without a transport suffix or upstream path.
+    pub fn template(self) -> &'static str {
+        match self {
+            Self::McpService => "/mcp/{vault}/{service}",
+            Self::UserMcpService => "/mcp/u/{username}/{vault}/{service}",
+            Self::McpBundle => "/mcp/bundles/{bundle}",
+            Self::UserMcpBundle => "/mcp/u/{username}/bundles/{bundle}",
+            Self::ProxyService => "/proxy/{vault}/{service}",
+            Self::UserProxyService => "/proxy/u/{username}/{vault}/{service}",
+            Self::SshCaPublicKey => "/api/v1/services/{id}/ssh/ca-pubkey",
+            Self::SshSign => "/api/v1/services/{id}/ssh/sign",
+            Self::SecretCheckout => "/api/v1/services/{id}/secret/checkout",
+        }
+    }
 }
 
 /// The second factor of a login, unless it was a recovery code.
@@ -316,8 +352,7 @@ pub enum AuditRecord<'a> {
         /// If the token was recognized.
         agent: Option<&'a AgentId>,
         owner: Option<&'a UserId>,
-        /// The route, without a query.
-        path: &'a str,
+        route: AgentRoute,
         reason: &'static str,
     },
     /// With an authenticator app. Other ways to step up are not recorded.
@@ -719,8 +754,8 @@ pub enum AuditRecord<'a> {
     SshCertSigned {
         target: CallTarget<'a>,
         credential: Option<&'a CredentialId>,
-        /// `None` if they are malformed, so could be anything.
-        principals: Option<&'a [String]>,
+        /// As requested, like `ttl_seconds`. The redaction mode of the Service applies.
+        principals: &'a [String],
         ttl_seconds: u64,
         /// Of the certificate.
         serial: Result<u64, &'static str>,
@@ -835,7 +870,7 @@ impl AuditRecord<'_> {
             Self::AgentTokenDenied {
                 agent,
                 owner,
-                path,
+                route,
                 reason,
             } => Row {
                 event_type: AUTH_DENIED,
@@ -846,7 +881,7 @@ impl AuditRecord<'_> {
                     owner,
                     ..Scope::unknown(ActorKind::Agent)
                 },
-                meta: json!({ "path": path }),
+                meta: json!({ "path": route.template() }),
             },
             Self::StepUpVerified { user } => Row {
                 event_type: "auth.step_up",
@@ -892,7 +927,7 @@ impl AuditRecord<'_> {
                 scope: Scope::user(&passkey.user_id),
                 meta: json!({
                     "passkey_id": passkey.id,
-                    "label": passkey.label,
+                    "label": safe_text(&passkey.label),
                     "cose_alg": passkey.cose_alg,
                 }),
             },
@@ -915,7 +950,7 @@ impl AuditRecord<'_> {
                 scope: Scope::user(user),
                 meta: json!({
                     "session_id": session,
-                    "label": label,
+                    "label": label.map(safe_text),
                     "step_up_method": step_up_method,
                 }),
             },
@@ -924,7 +959,7 @@ impl AuditRecord<'_> {
                 decision: Deny,
                 reason: "CLI login denied in the browser",
                 scope: Scope::user(user),
-                meta: json!({ "label": label }),
+                meta: json!({ "label": label.map(safe_text) }),
             },
 
             Self::MfaEnrolled {
@@ -1562,7 +1597,10 @@ impl AuditRecord<'_> {
                 decision: Info,
                 reason: "inbound OAuth client registered",
                 scope: Scope::unknown(ActorKind::System),
-                meta: json!({ "client_id": client.client_id, "client_name": client.client_name }),
+                meta: json!({
+                    "client_id": safe_client_id(&client.client_id),
+                    "client_name": safe_text(&client.client_name),
+                }),
             },
             Self::InboundClientAuthorized { code, client_kind } => Row {
                 event_type: "oauth.inbound_authorized",
@@ -1570,15 +1608,15 @@ impl AuditRecord<'_> {
                 reason: "inbound OAuth client authorized for Agent",
                 scope: Scope::user(&code.user_id),
                 meta: json!({
-                    "client_id": code.client_id,
-                    "client_name": code.client_name,
+                    "client_id": safe_client_id(&code.client_id),
+                    "client_name": safe_text(&code.client_name),
                     "client_kind": client_kind.as_str(),
                     "agent_id": code.agent_id,
                 }),
             },
             Self::InboundTokenIssued { code, token } => {
                 let mut meta = token_meta(token);
-                meta["client_id"] = code.client_id.as_str().into();
+                meta["client_id"] = safe_client_id(&code.client_id).into();
                 Row {
                     event_type: "oauth.inbound_token_issued",
                     decision: Info,
@@ -1848,6 +1886,9 @@ impl AuditRecord<'_> {
                 serial,
             } => {
                 let (decision, reason) = brokered(serial.map(|_| ()));
+                let requested = json!({ "principals": principals, "ttl_seconds": ttl_seconds });
+                let mut meta = scrub_arguments(&requested, target.service.audit_redaction_mode);
+                meta["serial"] = serial.ok().into();
                 Row {
                     event_type: "ssh.cert_signed",
                     decision,
@@ -1855,11 +1896,7 @@ impl AuditRecord<'_> {
                     scope: Scope::call(target)
                         .credential(credential)
                         .capability("ssh:sign"),
-                    meta: json!({
-                        "principals": principals,
-                        "ttl_seconds": ttl_seconds,
-                        "serial": serial.ok(),
-                    }),
+                    meta,
                 }
             }
         }

@@ -139,11 +139,11 @@ async fn dispatch_bundle(
     body: Bytes,
 ) -> ApiResult<McpHttpResponse> {
     let now = now_ms();
-    let path = match username {
-        Some(user) => format!("/mcp/u/{user}/bundles/{slug}"),
-        None => format!("/mcp/bundles/{slug}"),
+    let route = match username {
+        Some(_) => AgentRoute::UserMcpBundle,
+        None => AgentRoute::McpBundle,
     };
-    let agent = authenticate_agent(state, &headers, &path, now).await?;
+    let agent = authenticate_agent(state, &headers, route, now).await?;
     let not_found = || ApiError::not_found("MCP bundle not found");
     // Bundle slugs are unique per owner. `/mcp/u/{username}/bundles/{slug}` pins the
     // owner; `/mcp/bundles/{slug}` resolves the Agent owner's own Bundle first, then a

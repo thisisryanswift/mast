@@ -547,7 +547,7 @@ fn users(w: &World, seen: &mut BTreeSet<&'static str>) {
             AuditRecord::AgentTokenDenied {
                 agent,
                 owner: agent.map(|_| id),
-                path: "/mcp/personal/dns",
+                route: AgentRoute::McpService,
                 reason: "token expired",
             },
             (
@@ -555,7 +555,7 @@ fn users(w: &World, seen: &mut BTreeSet<&'static str>) {
                 Deny,
                 "token expired",
                 scope,
-                json!({ "path": "/mcp/personal/dns" }),
+                json!({ "path": "/mcp/{vault}/{service}" }),
             ),
         );
     }
@@ -1977,20 +1977,18 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
         ),
     );
     let principals = ["deploy".to_owned()];
-    for (principals, outcome, decision, reason, meta) in [
+    for (outcome, decision, reason, meta) in [
         (
-            Some(&principals[..]),
             Ok(7),
             Allow,
             "allowed",
-            json!({ "principals": ["deploy"], "ttl_seconds": 300, "serial": 7 }),
+            json!({ "principals": "[array: 1 item]", "ttl_seconds": 300, "serial": 7 }),
         ),
         (
-            None,
             Err("validation_error"),
             Deny,
             "validation_error",
-            json!({ "principals": null, "ttl_seconds": 300, "serial": null }),
+            json!({ "principals": "[array: 1 item]", "ttl_seconds": 300, "serial": null }),
         ),
     ] {
         check(
@@ -1998,7 +1996,7 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
             AuditRecord::SshCertSigned {
                 target,
                 credential,
-                principals,
+                principals: &principals,
                 ttl_seconds: 300,
                 serial: outcome,
             },
@@ -2238,5 +2236,147 @@ fn a_delivery_failure_keeps_only_what_kind_of_error_it_was() {
             failure: NotificationFailure::from_error(&error),
         });
         assert_eq!(meta(&event)["detail"], detail);
+    }
+}
+
+#[test]
+fn ssh_signing_requests_are_recorded_as_the_service_says() {
+    let w = world();
+    let principals = [SECRET.to_owned(), "deploy".to_owned()];
+    for (mode, principals_shown, ttl_shown) in [
+        (
+            AuditRedactionMode::TruncatedScrubbed,
+            "[array: 2 items]",
+            json!(300),
+        ),
+        (
+            AuditRedactionMode::KeysOnly,
+            "[REDACTED]",
+            json!("[REDACTED]"),
+        ),
+    ] {
+        let service = Service {
+            audit_redaction_mode: mode,
+            ..w.service.clone()
+        };
+        for serial in [Ok(7), Err("forbidden")] {
+            let record = AuditRecord::SshCertSigned {
+                target: CallTarget {
+                    service: &service,
+                    ..target(&w)
+                },
+                credential: None,
+                principals: &principals,
+                ttl_seconds: 300,
+                serial,
+            };
+            // Debug shows the same metadata.
+            let shown = format!("{record:?}");
+            assert_eq!(shown.contains("300"), mode != AuditRedactionMode::KeysOnly);
+            assert!(!shown.contains("deploy"));
+            assert_eq!(
+                meta(&stored(record)),
+                json!({
+                    "principals": principals_shown, "ttl_seconds": ttl_shown, "serial": serial.ok(),
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn labels_and_client_names_that_look_like_credentials_are_not_recorded() {
+    let w = world();
+    let user = &w.user.id;
+    for (text, recorded) in [
+        ("Desktop <App> 2.0", "Desktop <App> 2.0"),
+        ("Alice\u{2019}s task-runner", "Alice\u{2019}s task-runner"),
+        (&format!("mast_ag_{SECRET}"), "[REDACTED]"),
+        (&format!("laptop ghp_{SECRET}"), "[REDACTED]"),
+        (&format!("Bearer {SECRET}"), "[REDACTED]"),
+    ] {
+        let passkey = UserPasskey {
+            label: text.into(),
+            ..w.passkey.clone()
+        };
+        let client = InboundOAuthClient {
+            client_name: text.into(),
+            ..w.client.clone()
+        };
+        let code = InboundOAuthCode {
+            client_name: text.into(),
+            ..w.code.clone()
+        };
+        let label = Some(text);
+        for (record, field) in [
+            (
+                AuditRecord::PasskeyRegistered { passkey: &passkey },
+                "label",
+            ),
+            (
+                AuditRecord::CliLoginApproved {
+                    user,
+                    session: &w.session,
+                    label,
+                    step_up_method: None,
+                },
+                "label",
+            ),
+            (AuditRecord::CliLoginDenied { user, label }, "label"),
+            (
+                AuditRecord::InboundClientRegistered { client: &client },
+                "client_name",
+            ),
+            (
+                AuditRecord::InboundClientAuthorized {
+                    code: &code,
+                    client_kind: InboundOAuthClientKind::Dcr,
+                },
+                "client_name",
+            ),
+        ] {
+            assert!(format!("{record:?}").contains(recorded), "{record:?}");
+            assert_eq!(meta(&stored(record))[field], recorded);
+        }
+    }
+}
+
+#[test]
+fn a_client_id_is_recorded_whole_only_if_it_is_not_a_url() {
+    let w = world();
+    let url = format!("https://client.example.com:8443/{SECRET}/client.json?key={SECRET}");
+    // Generated IDs are random, so may well contain what looks like the start of a token.
+    let generated = "mast_oc_AAAAAAAAAAAAAAAAAAAAA-sk-AAAAAAA";
+    for (client_id, recorded) in [
+        (generated, generated),
+        (&url, "https://client.example.com:8443/[redacted]"),
+        (
+            &format!("HTTP://user:{SECRET}@client.example.com?{SECRET}"),
+            "HTTP://client.example.com/[redacted]",
+        ),
+        (&format!("https://{SECRET} x/#{SECRET}"), "https:[redacted]"),
+    ] {
+        let client = InboundOAuthClient {
+            client_id: client_id.into(),
+            ..w.client.clone()
+        };
+        let code = InboundOAuthCode {
+            client_id: client_id.into(),
+            ..w.code.clone()
+        };
+        for record in [
+            AuditRecord::InboundClientRegistered { client: &client },
+            AuditRecord::InboundClientAuthorized {
+                code: &code,
+                client_kind: InboundOAuthClientKind::Cimd,
+            },
+            AuditRecord::InboundTokenIssued {
+                code: &code,
+                token: &w.token,
+            },
+        ] {
+            assert!(format!("{record:?}").contains(recorded), "{record:?}");
+            assert_eq!(meta(&stored(record))["client_id"], recorded);
+        }
     }
 }
