@@ -11,6 +11,7 @@
 //!   unless a method documents that it filters them.
 
 use async_trait::async_trait;
+pub use mast_core::MfaFactor;
 use mast_core::*;
 
 /// Input for [`UserRepo::update_user_password_and_pq_key`].
@@ -27,22 +28,6 @@ pub struct PasswordChange {
     pub keep_session: SessionId,
     pub audit_event: NewAuditEvent,
     pub now_ms: i64,
-}
-
-/// A second factor that is a code the User types in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MfaFactor {
-    Totp,
-    RecoveryCode,
-}
-
-impl MfaFactor {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Totp => "totp",
-            Self::RecoveryCode => "recovery_code",
-        }
-    }
 }
 
 /// A verified Passkey assertion, and what it changes on the stored Passkey.

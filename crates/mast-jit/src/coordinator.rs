@@ -9,9 +9,9 @@ use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
     ActorKind, Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest,
     ApprovalRequestId, ApprovalStatus, AuditDecision, AuditEventId, CallArgs, DecisionScope,
-    EphemeralLease, Grant, LeaseId, MastError, MastResult, NewAuditEvent, PolicyEffect, PolicyRule,
-    PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId, Vault, VaultId,
-    VaultLockPolicy, canonical_json_string,
+    DecisionVia, EphemeralLease, Grant, LeaseId, MastError, MastResult, NewAuditEvent,
+    PolicyEffect, PolicyRule, PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId,
+    Vault, VaultId, VaultLockPolicy, canonical_json_string,
 };
 use mast_crypto::Key256;
 use mast_store::{ApprovalDecision, ApprovalOutcome, ReviewedCall, Store};
@@ -153,24 +153,6 @@ pub enum DecisionAction {
     ApproveLease { ttl_seconds: i64 },
     PromoteAllow,
     Deny,
-}
-
-/// How the deciding User was authenticated, recorded in the audit trail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecisionVia {
-    /// A browser session with step-up.
-    Session,
-    /// A single-use notification button token.
-    QuickAction,
-}
-
-impl DecisionVia {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Session => "session",
-            Self::QuickAction => "quick_action",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

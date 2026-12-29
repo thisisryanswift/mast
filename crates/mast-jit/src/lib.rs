@@ -13,12 +13,13 @@ pub use capability::{
 };
 pub use coordinator::{
     ApprovalBroadcastEvent, ApprovalStreamAction, ApprovalStreamEvent, DEFAULT_HOLD_WINDOW,
-    DEFAULT_REQUEST_TTL, DecideInput, DecideOutput, DecisionAction, DecisionVia, JitConfig,
-    JitCoordinator, JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS, ONCE_LEASE_WINDOW_MS,
-    PendingApproval, review_path,
+    DEFAULT_REQUEST_TTL, DecideInput, DecideOutput, DecisionAction, JitConfig, JitCoordinator,
+    JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS, ONCE_LEASE_WINDOW_MS, PendingApproval,
+    review_path,
 };
 pub use full_args::{ExactCall, open_call, seal_call};
 pub use hook::{JitApprovalHook, JitCallContext, JitResolution, RejectAskJitHook};
+pub use mast_core::DecisionVia;
 pub use notify::{
     ApprovalAlert, ChannelConfig, ChannelEgress, DeliveryResult, HttpNotificationDispatcher,
     NotificationDispatcher, QuickActionTokens, SIGNATURE_HEADER, decrypt_channel_config,

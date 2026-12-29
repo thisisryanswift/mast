@@ -1,0 +1,1998 @@
+//! The stored form of every typed Audit Event. The expected rows are literals on purpose: they
+//! are what clients filter on and what the hash chain of existing installations contains.
+
+use std::collections::BTreeSet;
+
+use mast_core::*;
+use serde_json::{Value, json};
+
+const NOW: i64 = 1_700_000_000_000;
+/// Planted in every field that must never be stored.
+const SECRET: &str = "s3ntinel-must-never-be-stored";
+
+struct World {
+    user: User,
+    target: UserId,
+    vault: Vault,
+    service: Service,
+    agent: Agent,
+    token: AgentToken,
+    grant: Grant,
+    rule: PolicyRule,
+    credential: CredentialId,
+    lease: LeaseId,
+    approval: ApprovalRequest,
+    action_token: ApprovalActionToken,
+    bundle: Bundle,
+    passkey: UserPasskey,
+    channel: NotificationChannel,
+    member: VaultMember,
+    invite: UserInvite,
+    client: InboundOAuthClient,
+    code: InboundOAuthCode,
+    session: SessionId,
+    record: CallRecord,
+    capability: Scrubbed<String>,
+    changes: CatalogChanges,
+}
+
+fn secret_bytes() -> Vec<u8> {
+    SECRET.as_bytes().to_vec()
+}
+
+fn world() -> World {
+    let user = UserId::from("user-1");
+    let vault = VaultId::from("vault-1");
+    let service = ServiceId::from("service-1");
+    let agent = AgentId::from("agent-1");
+    let grant = GrantId::from("grant-1");
+    let approval = ApprovalRequestId::from("approval-1");
+    World {
+        user: User {
+            id: user.clone(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            email: Some(SECRET.into()),
+            password_hash: Some(SECRET.into()),
+            role: UserRole::Admin,
+            require_strong_auth: false,
+            disabled_at: None,
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        target: UserId::from("user-2"),
+        vault: Vault {
+            id: vault.clone(),
+            owner_user_id: UserId::from("owner-1"),
+            slug: "personal".into(),
+            display_name: "Personal".into(),
+            lock_policy: VaultLockPolicy::RamLocked,
+            auto_lock_seconds: Some(900),
+            kek_version: 1,
+            unmatched_host_policy: UnmatchedHostPolicy::Deny,
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        service: Service {
+            id: service.clone(),
+            vault_id: vault.clone(),
+            slug: "dns".into(),
+            display_name: "DNS".into(),
+            service_kind: ServiceKind::McpRemote,
+            upstream_url: Some(format!("https://example.com/{SECRET}")),
+            mcp_transport: None,
+            auth_mode: AuthMode::StaticBearer,
+            config_json: json!({ "header": SECRET }).to_string(),
+            audit_redaction_mode: AuditRedactionMode::TruncatedScrubbed,
+            discovered_tools_json: Some(SECRET.into()),
+            tools_synced_at: None,
+            enabled: true,
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        agent: Agent {
+            id: agent.clone(),
+            owner_user_id: user.clone(),
+            slug: "harness".into(),
+            display_name: "Harness".into(),
+            description: SECRET.into(),
+            disabled_at: None,
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        token: AgentToken {
+            id: AgentTokenId::from("token-1"),
+            agent_id: agent.clone(),
+            label: "laptop".into(),
+            token_prefix: "mast_ag_abcd".into(),
+            token_hash: secret_bytes(),
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+            created_at: NOW,
+        },
+        grant: Grant {
+            id: grant.clone(),
+            agent_id: agent.clone(),
+            service_id: service.clone(),
+            unknown_tool_action: UnknownToolAction::Ask,
+            max_pending_approvals: 5,
+            deny_cooldown_seconds: 60,
+            granted_by_user_id: user.clone(),
+            expires_at: None,
+            revoked_at: None,
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        rule: PolicyRule {
+            id: PolicyRuleId::from("rule-1"),
+            grant_id: grant.clone(),
+            capability: "list_*".into(),
+            effect: PolicyEffect::Allow,
+            constraints_json: json!({ "equals": SECRET }).to_string(),
+            priority: 0,
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        credential: CredentialId::from("credential-1"),
+        lease: LeaseId::from("lease-1"),
+        approval: ApprovalRequest {
+            id: approval.clone(),
+            grant_id: grant,
+            agent_id: agent.clone(),
+            service_id: service,
+            approver_user_id: UserId::from("owner-1"),
+            capability: "delete_zone".into(),
+            call_hash: vec![0xab, 0x01],
+            sanitized_args_json: "{}".into(),
+            full_args_enc: Some(SecretBytes::new(secret_bytes())),
+            status: ApprovalStatus::Pending,
+            decision_scope: None,
+            decided_by_user_id: None,
+            decided_at: None,
+            consumed_at: None,
+            expires_at: NOW + 1,
+            created_at: NOW,
+        },
+        action_token: ApprovalActionToken {
+            id: ApprovalActionTokenId::from("action-1"),
+            token_hash: secret_bytes(),
+            approval_request_id: approval,
+            user_id: user.clone(),
+            action: QuickDecisionAction::ApproveOnce,
+            call_hash: secret_bytes(),
+            expires_at: NOW,
+            used_at: None,
+            created_at: NOW,
+        },
+        bundle: Bundle {
+            id: BundleId::from("bundle-1"),
+            owner_user_id: user.clone(),
+            slug: "ops".into(),
+            display_name: "Ops".into(),
+            description: SECRET.into(),
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        passkey: UserPasskey {
+            id: PasskeyId::from("passkey-1"),
+            user_id: user.clone(),
+            label: "phone".into(),
+            credential_id: secret_bytes(),
+            cose_alg: -7,
+            passkey_json: SECRET.into(),
+            last_used_at: None,
+            created_at: NOW,
+        },
+        channel: NotificationChannel {
+            id: NotificationChannelId::from("channel-1"),
+            user_id: user.clone(),
+            kind: NotificationChannelKind::Ntfy,
+            display_name: SECRET.into(),
+            config_enc: secret_bytes(),
+            enabled: true,
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        member: VaultMember {
+            vault_id: vault,
+            user_id: UserId::from("user-2"),
+            role: VaultMemberRole::Editor,
+            added_by_user_id: None,
+            created_at: NOW,
+            updated_at: NOW,
+        },
+        invite: UserInvite {
+            id: UserInviteId::from("invite-1"),
+            email: Some(SECRET.into()),
+            role: UserRole::Member,
+            token_hash: secret_bytes(),
+            created_by_user_id: user.clone(),
+            accepted_by_user_id: None,
+            expires_at: NOW + 2,
+            accepted_at: None,
+            created_at: NOW,
+        },
+        client: InboundOAuthClient {
+            id: InboundOAuthClientId::from("row-1"),
+            client_id: "client-1".into(),
+            client_name: "Editor".into(),
+            redirect_uris_json: SECRET.into(),
+            client_kind: InboundOAuthClientKind::Dcr,
+            cached_until: None,
+            created_at: NOW,
+        },
+        code: InboundOAuthCode {
+            code_hash: secret_bytes(),
+            client_id: "client-1".into(),
+            client_name: "Editor".into(),
+            agent_id: agent,
+            user_id: user,
+            redirect_uri: SECRET.into(),
+            code_challenge: SECRET.into(),
+            expires_at: NOW,
+            created_at: NOW,
+        },
+        session: SessionId::from("session-1"),
+        record: CallRecord {
+            capability: Scrubbed::by_policy("list_zones".into()),
+            arguments: Scrubbed::by_policy(json!({ "limit": 5 })),
+            matched_rule: Some(PolicyRuleId::from("rule-1")),
+            lease: None,
+            approval: None,
+            credential_error: None,
+        },
+        capability: Scrubbed::by_policy("delete_zone".into()),
+        changes: CatalogChanges {
+            added: vec!["a".into()],
+            removed: vec![],
+            changed: vec!["b".into()],
+            truncated: false,
+        },
+    }
+}
+
+/// Who an Audit Event is attributed to and what it is about.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Scope {
+    actor: Option<(&'static str, Option<&'static str>)>,
+    owner: Option<&'static str>,
+    vault: Option<&'static str>,
+    service: Option<&'static str>,
+    credential: Option<&'static str>,
+    capability: Option<&'static str>,
+}
+
+/// A User acting for themselves.
+fn user() -> Scope {
+    Scope {
+        actor: Some(("user", Some("user-1"))),
+        owner: Some("user-1"),
+        ..Scope::default()
+    }
+}
+
+/// An Agent calling the Service, which belongs to the Vault owner.
+fn agent() -> Scope {
+    Scope {
+        actor: Some(("agent", Some("agent-1"))),
+        owner: Some("owner-1"),
+        vault: Some("vault-1"),
+        service: Some("service-1"),
+        ..Scope::default()
+    }
+}
+
+/// A User deciding an Approval Request on a Vault that may be someone else's.
+fn approver() -> Scope {
+    Scope {
+        actor: Some(("user", Some("user-1"))),
+        capability: Some("delete_zone"),
+        ..agent()
+    }
+}
+
+impl Scope {
+    fn vault(self) -> Self {
+        Self {
+            vault: Some("vault-1"),
+            ..self
+        }
+    }
+
+    fn service(self) -> Self {
+        Self {
+            service: Some("service-1"),
+            ..self.vault()
+        }
+    }
+
+    fn credential(self) -> Self {
+        Self {
+            credential: Some("credential-1"),
+            ..self
+        }
+    }
+
+    fn capability(self, capability: &'static str) -> Self {
+        Self {
+            capability: Some(capability),
+            ..self
+        }
+    }
+}
+
+type Row = (&'static str, AuditDecision, &'static str, Scope, Value);
+
+#[track_caller]
+fn assert_row(record: AuditRecord<'_>, (event_type, decision, reason, scope, meta): Row) {
+    let shown = format!("{record:?}");
+    assert!(!shown.contains(SECRET), "{shown}");
+    let event = record.at(NOW);
+    assert_eq!(event.event_type, event_type);
+    assert_eq!(event.occurred_at, NOW);
+    assert_eq!(event.decision, decision, "{event_type}");
+    assert_eq!(event.reason, reason, "{event_type}");
+    let (kind, actor) = scope.actor.expect("every row names an actor kind");
+    assert_eq!(event.actor_kind.as_str(), kind, "{event_type}");
+    assert_eq!(event.actor_id.as_deref(), actor, "{event_type}");
+    let id = |id: Option<&str>| id.map(str::to_owned);
+    assert_eq!(
+        [
+            event.owner_user_id.as_ref().map(ToString::to_string),
+            event.vault_id.as_ref().map(ToString::to_string),
+            event.service_id.as_ref().map(ToString::to_string),
+            event.credential_id.as_ref().map(ToString::to_string),
+            event.capability.clone(),
+        ],
+        [
+            id(scope.owner),
+            id(scope.vault),
+            id(scope.service),
+            id(scope.credential),
+            id(scope.capability),
+        ],
+        "{event_type}"
+    );
+    let stored: Value = serde_json::from_str(&event.sanitized_meta_json).unwrap();
+    assert_eq!(stored, meta, "{event_type}");
+    assert_eq!(
+        event.sanitized_meta_json,
+        canonical_json_string(&meta),
+        "{event_type} is not rendered deterministically"
+    );
+    assert!(!format!("{event:?}").contains(SECRET), "{event_type}");
+}
+
+/// Names every variant, and fails to compile if one is missing.
+macro_rules! variants {
+    ($($variant:ident)*) => {
+        const VARIANTS: &[&str] = &[$(stringify!($variant)),*];
+
+        fn variant(record: &AuditRecord<'_>) -> &'static str {
+            match record {
+                $(AuditRecord::$variant { .. } => stringify!($variant),)*
+            }
+        }
+    };
+}
+
+variants! {
+    SetupCompleted UserPqKeyCreated LoggedIn OidcLoggedIn PasswordLoginDenied
+    PasswordOnlyLoginDenied OidcLoginDenied AgentTokenDenied StepUpVerified StepUpFailed
+    PasswordChanged PasswordChangeFailed PasskeyRegistered PasskeyDeleted CliLoginApproved
+    CliLoginDenied MfaEnrolled MfaDisabled MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
+    RecoveryCodeUsed RecoveryCodesRegenerated InviteCreated InviteDeleted UserRegistered
+    AgentCreated AgentDeleted AgentTokenCreated AgentTokenRevoked VaultCreated VaultUpdated
+    VaultDeleted VaultLocked VaultUnlocked VaultUnlockFailed VaultUnlockedForApproval
+    VaultUnlockFailedForApproval VaultPanicLocked VaultKeyRotated RecoveryKitExported
+    VaultMemberAdded VaultMemberUpdated VaultMemberRemoved ServiceCreated ServiceUpdated
+    ServiceDeleted ServiceOAuthConnected ServiceToolsSynced CredentialRotated GrantCreated
+    GrantEdited GrantDeleted BundleCreated BundleUpdated BundleDeleted ChannelCreated
+    ChannelDeleted ChannelDeliveryFailed InboundClientRegistered InboundClientAuthorized
+    InboundTokenIssued ApprovalRequested ApprovalArgsTooLarge ApprovalCooldownBlocked
+    ApprovalRateLimited ApprovalDecided QuickDecisionDenied CapabilityDecided CallTokenDenied
+    CheckoutRefused McpToolsListed McpResourcesListed McpPromptsListed BundleToolsListed
+    BundleCallDenied HttpProxyCalled HttpProxyServiceDisabled HttpProxyPassedThrough
+    SshCertSigned
+}
+
+fn check(seen: &mut BTreeSet<&'static str>, record: AuditRecord<'_>, row: Row) {
+    seen.insert(variant(&record));
+    assert_row(record, row);
+}
+
+use AuditDecision::{Allow, Ask, Deny, Error, Info};
+
+#[test]
+fn every_variant_is_stored_under_its_canonical_name_decision_and_metadata() {
+    let w = world();
+    let mut seen = BTreeSet::new();
+    let seen = &mut seen;
+    users(&w, seen);
+    second_factors(&w, seen);
+    management(&w, seen);
+    vaults(&w, seen);
+    services_and_grants(&w, seen);
+    approvals(&w, seen);
+    calls(&w, seen);
+    let missing: Vec<_> = VARIANTS.iter().filter(|v| !seen.contains(*v)).collect();
+    assert!(missing.is_empty(), "no expected row for {missing:?}");
+}
+
+fn users(w: &World, seen: &mut BTreeSet<&'static str>) {
+    let id = &w.user.id;
+    check(
+        seen,
+        AuditRecord::SetupCompleted {
+            admin: &w.user,
+            vault: &w.vault,
+        },
+        (
+            "auth.setup",
+            Info,
+            "initial admin user created",
+            user().vault(),
+            json!({ "username": "alice", "default_vault": "personal" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::UserPqKeyCreated { user: id },
+        (
+            "auth.pq_key_created",
+            Info,
+            "hybrid ML-KEM-768 + X25519 user keypair created",
+            user(),
+            json!({ "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str() }),
+        ),
+    );
+    for (method, reason, stored) in [
+        (LoginMethod::Password, "password login", "password"),
+        (LoginMethod::Passkey, "passkey login", "passkey"),
+        (
+            LoginMethod::PasswordAndCode(MfaFactor::Totp),
+            "password + MFA login",
+            "password+totp",
+        ),
+        (
+            LoginMethod::PasswordAndCode(MfaFactor::RecoveryCode),
+            "password + MFA login",
+            "password+recovery_code",
+        ),
+        (
+            LoginMethod::PasswordAndPasskey,
+            "password + Passkey login",
+            "password+passkey",
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::LoggedIn { user: id, method },
+            (
+                "auth.login",
+                Info,
+                reason,
+                user(),
+                json!({ "method": stored }),
+            ),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::OidcLoggedIn {
+            user: id,
+            provider: "corp",
+        },
+        (
+            "auth.oidc_login",
+            Info,
+            "OIDC SSO login",
+            user(),
+            json!({ "method": "oidc", "provider": "corp" }),
+        ),
+    );
+    let nobody = |kind| Scope {
+        actor: Some((kind, None)),
+        ..Scope::default()
+    };
+    for (known, scope) in [(Some(id), user()), (None, nobody("user"))] {
+        check(
+            seen,
+            AuditRecord::PasswordLoginDenied { user: known },
+            (
+                "auth.denied",
+                Deny,
+                "invalid username or password",
+                scope,
+                json!({ "method": "password" }),
+            ),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::PasswordOnlyLoginDenied { user: id },
+        (
+            "auth.denied",
+            Deny,
+            "password-only login disabled by account policy",
+            user(),
+            json!({ "method": "password", "reason": "require_strong_auth" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::OidcLoginDenied {
+            provider: "corp",
+            reason: "OIDC code exchange failed",
+        },
+        (
+            "auth.denied",
+            Deny,
+            "OIDC code exchange failed",
+            nobody("user"),
+            json!({ "method": "oidc", "provider": "corp" }),
+        ),
+    );
+    let known_agent = Scope {
+        actor: Some(("agent", Some("agent-1"))),
+        owner: Some("user-1"),
+        ..Scope::default()
+    };
+    for (agent, scope) in [(Some(&w.agent.id), known_agent), (None, nobody("agent"))] {
+        check(
+            seen,
+            AuditRecord::AgentTokenDenied {
+                agent,
+                owner: agent.map(|_| id),
+                path: "/mcp/personal/dns",
+                reason: "token expired",
+            },
+            (
+                "auth.denied",
+                Deny,
+                "token expired",
+                scope,
+                json!({ "path": "/mcp/personal/dns" }),
+            ),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::StepUpVerified { user: id },
+        (
+            "auth.step_up",
+            Info,
+            "TOTP step-up verified",
+            user(),
+            json!({ "method": "totp" }),
+        ),
+    );
+    for (method, reason, stored) in [
+        (
+            StepUpMethod::Password,
+            "password step-up failed",
+            "password",
+        ),
+        (StepUpMethod::Totp, "TOTP step-up failed", "totp"),
+    ] {
+        check(
+            seen,
+            AuditRecord::StepUpFailed { user: id, method },
+            (
+                "auth.step_up_failed",
+                Deny,
+                reason,
+                user(),
+                json!({ "method": stored }),
+            ),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::PasswordChanged {
+            user: id,
+            pq_key_created: true,
+        },
+        (
+            "auth.password_changed",
+            Info,
+            "account password changed; other sessions revoked",
+            user(),
+            json!({ "pq_key_created": true }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::PasswordChangeFailed { user: id },
+        (
+            "auth.password_change_failed",
+            Deny,
+            "current password was wrong",
+            user(),
+            json!({}),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::PasskeyRegistered {
+            passkey: &w.passkey,
+        },
+        (
+            "auth.passkey_registered",
+            Info,
+            "passkey registered",
+            user(),
+            json!({ "passkey_id": "passkey-1", "label": "phone", "cose_alg": -7 }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::PasskeyDeleted {
+            user: id,
+            passkey: &w.passkey.id,
+        },
+        (
+            "auth.passkey_deleted",
+            Info,
+            "passkey deleted",
+            user(),
+            json!({ "passkey_id": "passkey-1" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::CliLoginApproved {
+            user: id,
+            session: &w.session,
+            label: Some("laptop"),
+            step_up_method: Some("totp"),
+        },
+        (
+            "cli_login_approved",
+            Allow,
+            "CLI login approved in the browser",
+            user(),
+            json!({ "session_id": "session-1", "label": "laptop", "step_up_method": "totp" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::CliLoginDenied {
+            user: id,
+            label: None,
+        },
+        (
+            "cli_login_denied",
+            Deny,
+            "CLI login denied in the browser",
+            user(),
+            json!({ "label": null }),
+        ),
+    );
+}
+
+fn second_factors(w: &World, seen: &mut BTreeSet<&'static str>) {
+    let id = &w.user.id;
+    check(
+        seen,
+        AuditRecord::MfaEnrolled {
+            user: id,
+            recovery_codes_issued: 10,
+        },
+        (
+            "mfa.enrolled",
+            Info,
+            "TOTP 2FA enabled, recovery codes issued, and other sessions revoked",
+            user(),
+            json!({ "recovery_codes_issued": 10 }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::MfaDisabled {
+            user: id,
+            verified_by: MfaFactor::RecoveryCode,
+        },
+        (
+            "mfa.disabled",
+            Info,
+            "TOTP 2FA disabled and recovery codes revoked",
+            user(),
+            json!({ "verified_by": "recovery_code" }),
+        ),
+    );
+    for (by, reason, meta) in [
+        (
+            MfaVerification::Totp {
+                recovery_codes_remaining: 9,
+            },
+            "TOTP code verified at login",
+            json!({ "factor": "totp", "recovery_codes_remaining": 9 }),
+        ),
+        (
+            MfaVerification::Passkey,
+            "Passkey verified as second factor at login",
+            json!({ "factor": "passkey" }),
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::MfaVerified { user: id, by },
+            ("mfa.verified", Info, reason, user(), meta),
+        );
+    }
+    for (spent_on, reason, meta) in [
+        (
+            RecoveryCodeUse::Login {
+                recovery_codes_remaining: 8,
+            },
+            "single-use MFA recovery code consumed at login",
+            json!({ "factor": "recovery_code", "recovery_codes_remaining": 8 }),
+        ),
+        (
+            RecoveryCodeUse::DisableMfa,
+            "single-use MFA recovery code consumed to disable 2FA",
+            json!({ "flow": "disable" }),
+        ),
+        (
+            RecoveryCodeUse::RegenerateCodes,
+            "single-use MFA recovery code consumed to regenerate recovery codes",
+            json!({ "flow": "regenerate_recovery_codes" }),
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::RecoveryCodeUsed { user: id, spent_on },
+            ("mfa.recovery_code_used", Info, reason, user(), meta),
+        );
+    }
+    let refused = |passkey| MfaFailure::LoginRefused {
+        reason: "invalid MFA verification code",
+        attempts_remaining: 4,
+        passkey,
+    };
+    for (failure, reason, meta) in [
+        (
+            refused(false),
+            "invalid MFA verification code",
+            json!({ "flow": "login", "challenge_attempts_remaining": 4 }),
+        ),
+        (
+            refused(true),
+            "invalid MFA verification code",
+            json!({
+                "flow": "login", "challenge_attempts_remaining": 4, "method": "passkey",
+            }),
+        ),
+        (
+            MfaFailure::LoginLockedOut,
+            "MFA login blocked by temporary lockout",
+            json!({ "flow": "login", "locked_out": true }),
+        ),
+        (
+            MfaFailure::Enroll,
+            "invalid TOTP code during enrollment confirmation",
+            json!({ "flow": "enroll" }),
+        ),
+        (
+            MfaFailure::Disable,
+            "invalid MFA code while disabling 2FA",
+            json!({ "flow": "disable" }),
+        ),
+        (
+            MfaFailure::RegenerateCodes,
+            "invalid MFA code while regenerating recovery codes",
+            json!({ "flow": "regenerate_recovery_codes" }),
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::MfaFailed { user: id, failure },
+            ("mfa.failed", Deny, reason, user(), meta),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::MfaLockedOut {
+            user: id,
+            failed_attempts: 5,
+            locked_until: NOW,
+        },
+        (
+            "mfa.lockout",
+            Deny,
+            "TOTP/recovery verification temporarily locked after repeated failures",
+            user(),
+            json!({ "failed_attempts": 5, "locked_until": NOW }),
+        ),
+    );
+    for (required, reason) in [
+        (true, "password-only login disabled; strong auth required"),
+        (false, "password-only login policy disabled"),
+    ] {
+        check(
+            seen,
+            AuditRecord::MfaPolicyUpdated {
+                user: id,
+                require_strong_auth: required,
+            },
+            (
+                "mfa.policy_updated",
+                Info,
+                reason,
+                user(),
+                json!({ "require_strong_auth": required }),
+            ),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::RecoveryCodesRegenerated {
+            user: id,
+            recovery_codes_issued: 10,
+            verified_by: MfaFactor::Totp,
+        },
+        (
+            "mfa.recovery_codes_regenerated",
+            Info,
+            "MFA recovery codes regenerated",
+            user(),
+            json!({ "recovery_codes_issued": 10, "verified_by": "totp" }),
+        ),
+    );
+}
+
+fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
+    let actor = &w.user.id;
+    check(
+        seen,
+        AuditRecord::InviteCreated { invite: &w.invite },
+        (
+            "user.invite_created",
+            Info,
+            "user invite created",
+            user(),
+            json!({ "invite_id": "invite-1", "role": "member", "expires_at": NOW + 2 }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::InviteDeleted {
+            actor,
+            invite: &w.invite.id,
+        },
+        (
+            "user.invite_deleted",
+            Info,
+            "user invite deleted",
+            user(),
+            json!({ "invite_id": "invite-1" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::UserRegistered {
+            user: &w.user,
+            vault: &w.vault.id,
+            invite: &w.invite.id,
+        },
+        (
+            "user.registered",
+            Info,
+            "user registered via invite",
+            user().vault(),
+            json!({ "invite_id": "invite-1", "username": "alice", "role": "admin" }),
+        ),
+    );
+    let (agent, token) = (&w.agent, &w.token);
+    let slug = json!({ "agent_id": "agent-1", "slug": "harness" });
+    check(
+        seen,
+        AuditRecord::AgentCreated { actor, agent },
+        ("agent.created", Info, "agent created", user(), slug.clone()),
+    );
+    check(
+        seen,
+        AuditRecord::AgentDeleted { actor, agent },
+        ("agent.deleted", Info, "agent deleted", user(), slug),
+    );
+    let minted = json!({
+        "agent_id": "agent-1", "token_id": "token-1", "token_prefix": "mast_ag_abcd",
+    });
+    check(
+        seen,
+        AuditRecord::AgentTokenCreated { actor, token },
+        (
+            "agent.token_created",
+            Info,
+            "agent token minted",
+            user(),
+            minted.clone(),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::AgentTokenRevoked { actor, token },
+        (
+            "agent.token_revoked",
+            Info,
+            "agent token revoked",
+            user(),
+            minted,
+        ),
+    );
+    let bundle = &w.bundle;
+    check(
+        seen,
+        AuditRecord::BundleCreated {
+            bundle,
+            service_count: 2,
+        },
+        (
+            "bundle.created",
+            Info,
+            "bundle created",
+            user(),
+            json!({ "bundle_id": "bundle-1", "slug": "ops", "service_count": 2 }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::BundleUpdated {
+            bundle,
+            services_replaced: true,
+        },
+        (
+            "bundle.updated",
+            Info,
+            "bundle updated",
+            user(),
+            json!({ "bundle_id": "bundle-1", "services_replaced": true }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::BundleDeleted { bundle },
+        (
+            "bundle.deleted",
+            Info,
+            "bundle deleted",
+            user(),
+            json!({ "bundle_id": "bundle-1", "slug": "ops" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::ChannelCreated {
+            channel: &w.channel,
+            target_preview: "ntfy https://ntfy.example/abc…",
+            allow_quick_actions: true,
+            allowed_cidrs: &["192.0.2.0/24".into()],
+            allow_loopback: false,
+        },
+        (
+            "notification.channel_created",
+            Info,
+            "notification channel created",
+            user(),
+            json!({
+                "channel_id": "channel-1",
+                "kind": "ntfy",
+                "target": "ntfy https://ntfy.example/abc…",
+                "allow_quick_actions": true,
+                "allowed_cidrs": ["192.0.2.0/24"],
+                "allow_loopback": false,
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::ChannelDeleted {
+            channel: &w.channel,
+        },
+        (
+            "notification.channel_deleted",
+            Info,
+            "notification channel deleted",
+            user(),
+            json!({ "channel_id": "channel-1" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::ChannelDeliveryFailed {
+            recipient: actor,
+            channel: &w.channel.id,
+            approval: &w.approval.id,
+            detail: "HTTP 500",
+        },
+        (
+            "notification.delivery_failed",
+            Error,
+            "approval alert delivery failed",
+            Scope {
+                actor: Some(("system", None)),
+                ..user()
+            },
+            json!({
+                "channel_id": "channel-1", "approval_id": "approval-1", "detail": "HTTP 500",
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::InboundClientRegistered { client: &w.client },
+        (
+            "oauth.inbound_client_registered",
+            Info,
+            "inbound OAuth client registered",
+            Scope {
+                actor: Some(("system", None)),
+                ..Scope::default()
+            },
+            json!({ "client_id": "client-1", "client_name": "Editor" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::InboundClientAuthorized {
+            code: &w.code,
+            client_kind: InboundOAuthClientKind::Cimd,
+        },
+        (
+            "oauth.inbound_authorized",
+            Info,
+            "inbound OAuth client authorized for Agent",
+            user(),
+            json!({
+                "client_id": "client-1",
+                "client_name": "Editor",
+                "client_kind": "cimd",
+                "agent_id": "agent-1",
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::InboundTokenIssued {
+            code: &w.code,
+            token,
+        },
+        (
+            "oauth.inbound_token_issued",
+            Info,
+            "inbound OAuth Agent token issued",
+            user(),
+            json!({
+                "client_id": "client-1",
+                "agent_id": "agent-1",
+                "token_id": "token-1",
+                "token_prefix": "mast_ag_abcd",
+            }),
+        ),
+    );
+}
+
+fn vaults(w: &World, seen: &mut BTreeSet<&'static str>) {
+    let (actor, vault) = (&w.user.id, &w.vault);
+    let slug = json!({ "slug": "personal" });
+    let on_vault = || user().vault();
+    check(
+        seen,
+        AuditRecord::VaultCreated {
+            actor,
+            vault,
+            member_pq_wrapped: true,
+        },
+        (
+            "vault.created",
+            Info,
+            "vault created",
+            on_vault(),
+            json!({
+                "slug": "personal",
+                "lock_policy": "ram_locked",
+                "unmatched_host_policy": "deny",
+                "member_pq_wrapped": true,
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultUpdated { actor, vault },
+        (
+            "vault.updated",
+            Info,
+            "vault settings updated",
+            on_vault(),
+            json!({ "auto_lock_seconds": 900, "unmatched_host_policy": "deny" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultDeleted { actor, vault },
+        (
+            "vault.deleted",
+            Info,
+            "vault deleted",
+            on_vault(),
+            slug.clone(),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultLocked { actor, vault },
+        (
+            "vault.locked",
+            Info,
+            "vault locked by user",
+            on_vault(),
+            slug.clone(),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultUnlocked { actor, vault },
+        (
+            "vault.unlocked",
+            Info,
+            "vault unlocked by user",
+            on_vault(),
+            json!({ "slug": "personal", "lock_policy": "ram_locked" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultUnlockFailed { actor, vault },
+        (
+            "vault.unlock_failed",
+            Deny,
+            "vault unlock failed",
+            on_vault(),
+            slug,
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultPanicLocked {
+            actor,
+            locked: std::slice::from_ref(&vault.id),
+        },
+        (
+            "vault.panic_lock",
+            Info,
+            "panic lock",
+            user(),
+            json!({ "locked_vault_ids": ["vault-1"] }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultKeyRotated {
+            actor,
+            vault: &vault.id,
+            kek_version: 2,
+            reencrypted_credentials: 3,
+            wrapper_count: 4,
+        },
+        (
+            "vault.key_rotated",
+            Info,
+            "vault key rotated",
+            on_vault(),
+            json!({ "kek_version": 2, "reencrypted_credentials": 3, "wrapper_count": 4 }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::RecoveryKitExported {
+            actor,
+            vault: &vault.id,
+            generated_keypair: false,
+        },
+        (
+            "vault.recovery_kit_exported",
+            Info,
+            "hybrid ML-KEM-768 + X25519 recovery kit exported",
+            on_vault(),
+            json!({
+                "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str(),
+                "generated_keypair": false,
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultMemberAdded {
+            actor,
+            member: &w.member,
+            pq_wrapped: true,
+        },
+        (
+            "vault.member_added",
+            Info,
+            "vault member added",
+            on_vault(),
+            json!({ "user_id": "user-2", "role": "editor", "pq_wrapped": true }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultMemberUpdated {
+            actor,
+            member: &w.member,
+            previous: VaultMemberRole::Member,
+        },
+        (
+            "vault.member_updated",
+            Info,
+            "vault member role changed",
+            on_vault(),
+            json!({ "user_id": "user-2", "from": "member", "role": "editor" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultMemberRemoved {
+            actor,
+            vault: &vault.id,
+            member: &w.target,
+        },
+        (
+            "vault.member_removed",
+            Info,
+            "vault member removed",
+            on_vault(),
+            json!({ "user_id": "user-2" }),
+        ),
+    );
+}
+
+fn services_and_grants(w: &World, seen: &mut BTreeSet<&'static str>) {
+    let (actor, service, grant) = (&w.user.id, &w.service, &w.grant);
+    let on_service = || user().service();
+    check(
+        seen,
+        AuditRecord::ServiceCreated {
+            actor,
+            service,
+            ssh_ca_generated: false,
+        },
+        (
+            "service.created",
+            Info,
+            "service created",
+            on_service(),
+            json!({
+                "slug": "dns",
+                "service_kind": "mcp_remote",
+                "auth_mode": "static_bearer",
+                "ssh_ca_generated": false,
+            }),
+        ),
+    );
+    for (invalidated, reason) in [
+        (false, "service updated"),
+        (
+            true,
+            "service endpoint or OAuth client changed; bound credentials invalidated",
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::ServiceUpdated {
+                actor,
+                service,
+                credentials_invalidated: invalidated,
+                proxy_config_updated: true,
+                oauth_client_updated: false,
+            },
+            (
+                "service.updated",
+                Info,
+                reason,
+                on_service(),
+                json!({
+                    "enabled": true,
+                    "credentials_invalidated": invalidated,
+                    "proxy_config_updated": true,
+                    "oauth_client_updated": false,
+                }),
+            ),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::ServiceDeleted { actor, service },
+        (
+            "service.deleted",
+            Info,
+            "service deleted",
+            on_service(),
+            json!({ "slug": "dns" }),
+        ),
+    );
+    for (via, reason) in [
+        (
+            OAuthCallback::PasteRedirect,
+            "upstream OAuth 2.1 connected (paste redirect)",
+        ),
+        (
+            OAuthCallback::Server,
+            "upstream OAuth 2.1 connected (server callback)",
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::ServiceOAuthConnected {
+                actor,
+                service,
+                credential: &w.credential,
+                tools_discovered: 7,
+                via,
+            },
+            (
+                "service.oauth_connected",
+                Info,
+                reason,
+                on_service(),
+                json!({ "credential_id": "credential-1", "tools_discovered": 7 }),
+            ),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::ServiceToolsSynced {
+            actor,
+            service,
+            tool_count: 3,
+            changes: &w.changes,
+        },
+        (
+            "service.tools_synced",
+            Info,
+            "upstream tool catalog synced",
+            on_service(),
+            json!({
+                "tool_count": 3,
+                "changes": {
+                    "added": ["a"], "removed": [], "changed": ["b"], "truncated": false,
+                },
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::CredentialRotated {
+            actor,
+            service,
+            rotated: &[
+                RotatedCredential::StaticSecret,
+                RotatedCredential::GenericLogin,
+                RotatedCredential::SshCa,
+            ],
+        },
+        (
+            "credential.rotated",
+            Info,
+            "service credential rotated",
+            on_service(),
+            json!({ "rotated": ["static_secret", "generic_login", "ssh_ca"] }),
+        ),
+    );
+    let rules = std::slice::from_ref(&w.rule);
+    let policy = json!({
+        "grant_id": "grant-1",
+        "agent_id": "agent-1",
+        "unknown_tool_action": "ask",
+        "max_pending_approvals": 5,
+        "deny_cooldown_seconds": 60,
+        "revoked": false,
+    });
+    let with = |extra: Value| {
+        let mut meta = policy.clone();
+        let extra = extra.as_object().unwrap().clone();
+        meta.as_object_mut().unwrap().extend(extra);
+        meta
+    };
+    let audited = json!([{ "capability": "list_*", "effect": "allow" }]);
+    check(
+        seen,
+        AuditRecord::GrantCreated {
+            grant,
+            vault: &w.vault.id,
+            cross_user: true,
+            rules,
+        },
+        (
+            "grant.created",
+            Info,
+            "grant created",
+            on_service(),
+            with(json!({ "cross_user": true, "rule_count": 1, "rules": audited })),
+        ),
+    );
+    let revoked = Grant {
+        revoked_at: Some(NOW),
+        ..grant.clone()
+    };
+    let is_revoked = with(json!({ "revoked": true }));
+    for (edit, before, after, new_rules, event_type, reason, meta) in [
+        (
+            GrantEdit::Settings,
+            grant,
+            grant,
+            None,
+            "grant.updated",
+            "grant updated",
+            policy.clone(),
+        ),
+        (
+            GrantEdit::Settings,
+            grant,
+            &revoked,
+            None,
+            "grant.updated",
+            "grant revoked",
+            is_revoked,
+        ),
+        (
+            GrantEdit::Rules,
+            &revoked,
+            grant,
+            None,
+            "grant.rules_replaced",
+            "grant restored",
+            policy.clone(),
+        ),
+        (
+            GrantEdit::Rules,
+            grant,
+            grant,
+            Some(rules),
+            "grant.rules_replaced",
+            "policy rules replaced",
+            with(json!({ "rules": audited })),
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::GrantEdited {
+                actor,
+                edit,
+                before,
+                after,
+                vault: &w.vault.id,
+                new_rules,
+            },
+            (event_type, Info, reason, on_service(), meta),
+        );
+    }
+    for (vault, scope) in [
+        (Some(&w.vault.id), on_service()),
+        (
+            None,
+            Scope {
+                vault: None,
+                ..on_service()
+            },
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::GrantDeleted {
+                actor,
+                grant,
+                vault,
+            },
+            (
+                "grant.deleted",
+                Info,
+                "grant deleted",
+                scope,
+                json!({ "grant_id": "grant-1" }),
+            ),
+        );
+    }
+}
+
+fn target(w: &World) -> CallTarget<'_> {
+    CallTarget {
+        agent: &w.agent,
+        vault: &w.vault,
+        service: &w.service,
+    }
+}
+
+fn approvals(w: &World, seen: &mut BTreeSet<&'static str>) {
+    let (target, capability, grant) = (target(w), &w.capability, &w.grant);
+    let (approval, vault) = (&w.approval, &w.vault);
+    let by = &w.user.id;
+    let asked = || agent().capability("delete_zone");
+    check(
+        seen,
+        AuditRecord::ApprovalRequested { target, approval },
+        (
+            "approval.requested",
+            Ask,
+            "approval required",
+            asked(),
+            json!({
+                "approval_id": "approval-1",
+                "grant_id": "grant-1",
+                "call_hash": "ab01",
+                "expires_at": NOW + 1,
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::ApprovalArgsTooLarge {
+            target,
+            capability,
+            grant: &grant.id,
+            limit: CallArgsLimit::Depth,
+        },
+        (
+            "approval.args_too_large",
+            Deny,
+            "arguments are too large for approval",
+            asked(),
+            json!({ "grant_id": "grant-1", "limit": "nested deeper than 64 levels" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::ApprovalCooldownBlocked {
+            target,
+            capability,
+            denied: approval,
+            cooldown_until: NOW + 3,
+        },
+        (
+            "approval.cooldown_blocked",
+            Deny,
+            "identical call denied during cooldown",
+            asked(),
+            json!({
+                "grant_id": "grant-1",
+                "denied_approval_id": "approval-1",
+                "call_hash": "ab01",
+                "cooldown_until": NOW + 3,
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::ApprovalRateLimited {
+            target,
+            capability,
+            grant,
+            pending: 5,
+        },
+        (
+            "approval.rate_limited",
+            Deny,
+            "too many pending approval requests for grant",
+            asked(),
+            json!({ "grant_id": "grant-1", "pending": 5, "max_pending_approvals": 5 }),
+        ),
+    );
+    for (approved, via, decision, reason, meta) in [
+        (
+            Some((DecisionScope::Lease, &w.lease)),
+            DecisionVia::Session,
+            Allow,
+            "approved by vault approver",
+            json!({
+                "approval_id": "approval-1",
+                "grant_id": "grant-1",
+                "status": "approved",
+                "decision_scope": "lease",
+                "lease_id": "lease-1",
+                "vault_unlocked": true,
+                "via": "session",
+            }),
+        ),
+        (
+            None,
+            DecisionVia::QuickAction,
+            Deny,
+            "denied by vault approver",
+            json!({
+                "approval_id": "approval-1",
+                "grant_id": "grant-1",
+                "status": "denied",
+                "decision_scope": null,
+                "lease_id": null,
+                "vault_unlocked": false,
+                "via": "quick_action",
+            }),
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::ApprovalDecided {
+                by,
+                vault,
+                approval,
+                approved,
+                vault_unlocked: approved.is_some(),
+                via,
+            },
+            ("approval.decided", decision, reason, approver(), meta),
+        );
+    }
+    let about = json!({ "approval_id": "approval-1" });
+    check(
+        seen,
+        AuditRecord::VaultUnlockedForApproval {
+            by,
+            vault,
+            approval,
+        },
+        (
+            "vault.unlocked",
+            Info,
+            "vault unlocked with password during approval",
+            approver(),
+            about.clone(),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultUnlockFailedForApproval {
+            by,
+            vault,
+            approval,
+        },
+        (
+            "vault.unlock_failed",
+            Deny,
+            "password unlock failed during approval",
+            approver(),
+            about,
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::QuickDecisionDenied {
+            token: Some(&w.action_token),
+            reason: "user is disabled",
+        },
+        (
+            "approval.quick_decide_denied",
+            Deny,
+            "user is disabled",
+            user(),
+            json!({
+                "via": "quick_action", "approval_id": "approval-1", "action": "approve_once",
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::QuickDecisionDenied {
+            token: None,
+            reason: "missing or malformed action token",
+        },
+        (
+            "approval.quick_decide_denied",
+            Deny,
+            "missing or malformed action token",
+            Scope {
+                actor: Some(("user", None)),
+                ..Scope::default()
+            },
+            json!({ "via": "quick_action", "approval_id": null, "action": null }),
+        ),
+    );
+}
+
+fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
+    let target = target(w);
+    let credential = Some(&w.credential);
+    let called = || agent().credential().capability("list_zones");
+    let meta = json!({
+        "arguments": { "limit": 5 },
+        "matched_rule_id": "rule-1",
+        "lease_id": null,
+        "approval_id": null,
+    });
+    for (kind, event_type) in [
+        (CapabilityKind::McpTool, "mcp.tool_call"),
+        (CapabilityKind::McpPrompt, "mcp.prompts_get"),
+        (CapabilityKind::McpResource, "mcp.resources_read"),
+        (
+            CapabilityKind::SecretCheckout,
+            "secret.break_glass_checkout",
+        ),
+    ] {
+        for (outcome, decision, reason) in [
+            (CallOutcome::Allowed, Allow, "Policy allowed"),
+            (CallOutcome::Pending, Ask, "Approval pending"),
+            (CallOutcome::Denied("Vault locked"), Deny, "Vault locked"),
+        ] {
+            check(
+                seen,
+                AuditRecord::CapabilityDecided {
+                    kind,
+                    target,
+                    credential,
+                    outcome,
+                    record: &w.record,
+                },
+                (event_type, decision, reason, called(), meta.clone()),
+            );
+        }
+    }
+    let failed = CallRecord {
+        lease: Some(w.lease.clone()),
+        approval: Some(w.approval.id.clone()),
+        credential_error: Some("vault_locked"),
+        ..w.record.clone()
+    };
+    check(
+        seen,
+        AuditRecord::CallTokenDenied {
+            target,
+            credential,
+            reason: "token revoked",
+            record: &failed,
+        },
+        (
+            "auth.denied",
+            Deny,
+            "token revoked",
+            called(),
+            json!({
+                "arguments": { "limit": 5 },
+                "matched_rule_id": "rule-1",
+                "lease_id": "lease-1",
+                "approval_id": "approval-1",
+                "credential_error": "vault_locked",
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::CheckoutRefused {
+            target,
+            code: "forbidden",
+            record: &w.record,
+        },
+        (
+            "secret.break_glass_checkout",
+            Deny,
+            "forbidden",
+            agent().capability("list_zones"),
+            json!({
+                "arguments": { "limit": 5 },
+                "matched_rule_id": "rule-1",
+                "lease_id": null,
+                "approval_id": null,
+                "reason": "[REDACTED]",
+            }),
+        ),
+    );
+    let listed = || agent().credential();
+    check(
+        seen,
+        AuditRecord::McpToolsListed { target, credential },
+        (
+            "mcp.tools_list",
+            Allow,
+            "Filtered tool catalog",
+            listed(),
+            json!({}),
+        ),
+    );
+    for (templates, supported, reason, method) in [
+        (false, true, "Resource catalog forwarded", "resources/list"),
+        (
+            true,
+            false,
+            "Upstream has no resources",
+            "resources/templates/list",
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::McpResourcesListed {
+                target,
+                credential,
+                templates,
+                supported,
+            },
+            (
+                "mcp.resources_list",
+                Allow,
+                reason,
+                listed(),
+                json!({ "method": method }),
+            ),
+        );
+    }
+    for (supported, reason) in [
+        (true, "Prompt catalog forwarded"),
+        (false, "Upstream has no prompts"),
+    ] {
+        check(
+            seen,
+            AuditRecord::McpPromptsListed {
+                target,
+                credential,
+                supported,
+            },
+            (
+                "mcp.prompts_list",
+                Allow,
+                reason,
+                listed(),
+                json!({ "method": "prompts/list" }),
+            ),
+        );
+    }
+    let in_bundle = || Scope {
+        owner: Some("user-1"),
+        vault: None,
+        service: None,
+        ..agent()
+    };
+    check(
+        seen,
+        AuditRecord::BundleToolsListed {
+            agent: &w.agent.id,
+            bundle: &w.bundle,
+            tool_count: 4,
+        },
+        (
+            "mcp.bundle_tools_list",
+            Allow,
+            "Filtered Bundle tool catalog",
+            in_bundle(),
+            json!({ "bundle_id": "bundle-1", "tool_count": 4 }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::BundleCallDenied {
+            agent: &w.agent.id,
+            bundle: &w.bundle,
+            reason: "Bundle tool not found",
+        },
+        (
+            "mcp.bundle_tool_call",
+            Deny,
+            "Bundle tool not found",
+            in_bundle(),
+            json!({ "bundle_id": "bundle-1" }),
+        ),
+    );
+    let proxied = || agent().capability("http:proxy");
+    for (outcome, decision, reason) in [
+        (Ok(()), Allow, "allowed"),
+        (Err("conflict"), Deny, "conflict"),
+    ] {
+        check(
+            seen,
+            AuditRecord::HttpProxyCalled {
+                target,
+                credential,
+                outcome,
+            },
+            (
+                "http.proxy_call",
+                decision,
+                reason,
+                proxied().credential(),
+                json!({}),
+            ),
+        );
+    }
+    check(
+        seen,
+        AuditRecord::HttpProxyServiceDisabled { target },
+        (
+            "http.proxy_call",
+            Deny,
+            "forbidden",
+            proxied(),
+            json!({ "code": "service_disabled" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::HttpProxyPassedThrough {
+            agent: &w.agent.id,
+            vault: &w.vault,
+        },
+        (
+            "http.proxy_passthrough",
+            Allow,
+            "allowed",
+            Scope {
+                service: None,
+                ..proxied()
+            },
+            json!({}),
+        ),
+    );
+    let principals = ["deploy".to_owned()];
+    for (principals, outcome, decision, reason, meta) in [
+        (
+            Some(&principals[..]),
+            Ok(7),
+            Allow,
+            "allowed",
+            json!({ "principals": ["deploy"], "ttl_seconds": 300, "serial": 7 }),
+        ),
+        (
+            None,
+            Err("validation_error"),
+            Deny,
+            "validation_error",
+            json!({ "principals": null, "ttl_seconds": 300, "serial": null }),
+        ),
+    ] {
+        check(
+            seen,
+            AuditRecord::SshCertSigned {
+                target,
+                credential,
+                principals,
+                ttl_seconds: 300,
+                serial: outcome,
+            },
+            (
+                "ssh.cert_signed",
+                decision,
+                reason,
+                agent().credential().capability("ssh:sign"),
+                meta,
+            ),
+        );
+    }
+}
+
+/// `event_hash` of two linked events, computed outside this code base from the formula in
+/// docs/architecture.md §2.3.
+#[test]
+fn typed_records_keep_the_documented_hash_chain() {
+    let w = world();
+    let mut locked = AuditRecord::VaultLocked {
+        actor: &w.user.id,
+        vault: &w.vault,
+    }
+    .at(NOW);
+    locked.id = AuditEventId::from("event-1");
+    let mut decided = AuditRecord::CapabilityDecided {
+        kind: CapabilityKind::McpTool,
+        target: target(&w),
+        credential: None,
+        outcome: CallOutcome::Denied("Vault locked"),
+        record: &w.record,
+    }
+    .at(NOW + 1);
+    decided.id = AuditEventId::from("event-2");
+
+    let hex = |hash: &[u8]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let first = compute_audit_event_hash(1, &AUDIT_GENESIS_PREV_HASH, &locked);
+    assert_eq!(hex(&first), FIRST_HASH);
+    let second = compute_audit_event_hash(2, &first, &decided);
+    assert_eq!(hex(&second), SECOND_HASH);
+}
+
+const FIRST_HASH: &str = "b86f997f42ef6162fd39a824a8bf37677e1f23cacafd2b34fde6ac2dcf0ad71d044330ea897c307c45438749bead8a8f06072718a03e47453f5f5a5aca4bc25e";
+const SECOND_HASH: &str = "a328f0f8e7a0bf8983d01c16e8679ad0c598ce70869aec62ac63dd3f85397760aa437051e40971e9c3cef1ee8d4dad107aab94948f9a3ce89ad69a3365dbeb48";
+
+#[test]
+fn every_record_is_a_new_event() {
+    let w = world();
+    let locked = || AuditRecord::VaultLocked {
+        actor: &w.user.id,
+        vault: &w.vault,
+    };
+    assert_ne!(locked().at(NOW).id, locked().at(NOW).id);
+}

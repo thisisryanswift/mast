@@ -702,6 +702,24 @@ impl std::fmt::Debug for ApprovalActionToken {
     }
 }
 
+/// How the deciding User was authenticated, recorded in the audit trail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionVia {
+    /// A browser session with step-up.
+    Session,
+    /// A single-use notification button token.
+    QuickAction,
+}
+
+impl DecisionVia {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::QuickAction => "quick_action",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationChannelKind {
@@ -837,6 +855,22 @@ impl std::fmt::Debug for UserTotp {
             .field("created_at", &self.created_at)
             .field("enabled_at", &self.enabled_at)
             .finish()
+    }
+}
+
+/// A second factor that is a code the User types in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MfaFactor {
+    Totp,
+    RecoveryCode,
+}
+
+impl MfaFactor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Totp => "totp",
+            Self::RecoveryCode => "recovery_code",
+        }
     }
 }
 

@@ -1,0 +1,1898 @@
+//! Every Audit Event that MAST's server, gateway, brokers and approvals record.
+//!
+//! An [`AuditRecord`] variant names something that happened and borrows the domain objects it
+//! happened to. What is stored about it is decided only here: the event name, the decision, whom
+//! it is attributed to, and which fields of those objects become metadata. A caller can neither
+//! misspell an event nor add metadata of its own.
+//!
+//! Keeping secrets out follows from that. No variant takes a [`SecretString`], a
+//! [`CallArgs`] or free-form JSON:
+//!
+//! ```compile_fail,E0308
+//! # use mast_core::{AuditRecord, SecretString, UserId};
+//! let (user, password) = (UserId::new(), SecretString::from("hunter2"));
+//! AuditRecord::CliLoginDenied { user: &user, label: Some(&password) };
+//! ```
+//!
+//! What an Agent chose, such as the arguments of a call, has to be [`Scrubbed`] first. Reasons
+//! are `&'static str`, so they cannot quote a request. Objects with secret fields, such as an
+//! [`AgentToken`], are taken whole, and only their harmless fields are read. `Debug` shows what
+//! would be stored and nothing else.
+//!
+//! [`AuditRecord::at`] renders the row that `AuditRepo` links into the `SHA-512` hash chain. The
+//! chain covers all of it, so the names, reasons and metadata keys here are a stored format:
+//! clients filter on them, and older events keep the ones they have.
+//!
+//! [`SecretString`]: crate::SecretString
+//! [`CallArgs`]: crate::CallArgs
+
+use std::fmt;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::call_args::CallArgsLimit;
+use crate::crypto_types::CryptoSuiteId;
+use crate::domain::*;
+use crate::id::*;
+
+/// Of User keypairs and Recovery Kits.
+const PQ_SUITE: CryptoSuiteId = CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1;
+
+/// Something an Agent chose, reduced to what may be kept for good.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scrubbed<T>(T);
+
+impl<T> Scrubbed<T> {
+    /// `value` must come from `mast_policy::scrub_arguments` or `mast_policy::safe_capability`.
+    /// This crate cannot call them, so each use of this is a promise to have done so.
+    pub fn by_policy(value: T) -> Self {
+        Self(value)
+    }
+
+    pub fn get(&self) -> &T {
+        &self.0
+    }
+}
+
+/// What Audit Events say about a call: its scrubbed form and what decided it.
+#[derive(Clone, Debug)]
+pub struct CallRecord {
+    pub capability: Scrubbed<String>,
+    pub arguments: Scrubbed<Value>,
+    pub matched_rule: Option<PolicyRuleId>,
+    pub lease: Option<LeaseId>,
+    pub approval: Option<ApprovalRequestId>,
+    /// The [`MastError::api_code`](crate::MastError::api_code) of why there is no Credential.
+    pub credential_error: Option<&'static str>,
+}
+
+impl CallRecord {
+    /// For a call that nothing has been decided about.
+    pub fn undecided(capability: Scrubbed<String>, arguments: Scrubbed<Value>) -> Self {
+        Self {
+            capability,
+            arguments,
+            matched_rule: None,
+            lease: None,
+            approval: None,
+            credential_error: None,
+        }
+    }
+
+    pub fn metadata(&self) -> Value {
+        let mut metadata = json!({
+            "arguments": self.arguments.get(),
+            "matched_rule_id": self.matched_rule,
+            "lease_id": self.lease,
+            "approval_id": self.approval,
+        });
+        if let Some(code) = self.credential_error {
+            metadata["credential_error"] = code.into();
+        }
+        metadata
+    }
+}
+
+/// Who calls what. Such events belong to the owner of the Vault, not of the Agent.
+#[derive(Clone, Copy)]
+pub struct CallTarget<'a> {
+    pub agent: &'a Agent,
+    pub vault: &'a Vault,
+    /// In `vault`.
+    pub service: &'a Service,
+}
+
+/// The kinds of calls that Policy Rules, Leases and approvers decide about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapabilityKind {
+    McpTool,
+    McpPrompt,
+    McpResource,
+    SecretCheckout,
+}
+
+impl CapabilityKind {
+    pub fn event_type(self) -> &'static str {
+        match self {
+            Self::McpTool => "mcp.tool_call",
+            Self::McpPrompt => "mcp.prompts_get",
+            Self::McpResource => "mcp.resources_read",
+            Self::SecretCheckout => CHECKOUT,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallOutcome {
+    Allowed,
+    /// Nobody has decided yet.
+    Pending,
+    /// With the reason.
+    Denied(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginMethod {
+    Password,
+    Passkey,
+    PasswordAndCode(MfaFactor),
+    PasswordAndPasskey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepUpMethod {
+    Password,
+    Totp,
+}
+
+/// The second factor of a login, unless it was a recovery code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MfaVerification {
+    Totp { recovery_codes_remaining: i64 },
+    Passkey,
+}
+
+/// What a recovery code was spent on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryCodeUse {
+    Login { recovery_codes_remaining: i64 },
+    DisableMfa,
+    RegenerateCodes,
+}
+
+/// What a second factor was refused for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MfaFailure {
+    LoginRefused {
+        reason: &'static str,
+        /// Before the login has to start over.
+        attempts_remaining: u8,
+        /// Whether the factor was a Passkey rather than a code.
+        passkey: bool,
+    },
+    LoginLockedOut,
+    Enroll,
+    Disable,
+    RegenerateCodes,
+}
+
+/// How the User got the upstream's OAuth 2.1 authorization back to MAST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OAuthCallback {
+    PasteRedirect,
+    Server,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotatedCredential {
+    StaticSecret,
+    GenericLogin,
+    SshCa,
+}
+
+/// Names of tools that a catalog sync found different.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CatalogChanges {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+    /// Whether a list was cut.
+    pub truncated: bool,
+}
+
+/// What a User asked to edit about a Grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantEdit {
+    Settings,
+    Rules,
+}
+
+/// Something to record in an Audit Event.
+///
+/// `actor` is the User who did it. Variants without one take it from the object they are about.
+/// `code` and the `Err` of an outcome are a [`MastError::api_code`](crate::MastError::api_code).
+#[derive(Clone, Copy)]
+pub enum AuditRecord<'a> {
+    // Users, sessions and login
+    SetupCompleted {
+        admin: &'a User,
+        vault: &'a Vault,
+    },
+    UserPqKeyCreated {
+        user: &'a UserId,
+    },
+    LoggedIn {
+        user: &'a UserId,
+        method: LoginMethod,
+    },
+    OidcLoggedIn {
+        user: &'a UserId,
+        /// The configured ID of the identity provider.
+        provider: &'a str,
+    },
+    PasswordLoginDenied {
+        /// `None` if there is no User with that name, which is not recorded.
+        user: Option<&'a UserId>,
+    },
+    /// The password was right, but the account does not accept it alone.
+    PasswordOnlyLoginDenied {
+        user: &'a UserId,
+    },
+    OidcLoginDenied {
+        provider: &'a str,
+        reason: &'static str,
+    },
+    AgentTokenDenied {
+        /// If the token was recognized.
+        agent: Option<&'a AgentId>,
+        owner: Option<&'a UserId>,
+        /// The route, without a query.
+        path: &'a str,
+        reason: &'static str,
+    },
+    /// With an authenticator app. Other ways to step up are not recorded.
+    StepUpVerified {
+        user: &'a UserId,
+    },
+    StepUpFailed {
+        user: &'a UserId,
+        method: StepUpMethod,
+    },
+    PasswordChanged {
+        user: &'a UserId,
+        /// Whether the User had no keypair to seal again.
+        pq_key_created: bool,
+    },
+    PasswordChangeFailed {
+        user: &'a UserId,
+    },
+    PasskeyRegistered {
+        passkey: &'a UserPasskey,
+    },
+    PasskeyDeleted {
+        user: &'a UserId,
+        passkey: &'a PasskeyId,
+    },
+    CliLoginApproved {
+        user: &'a UserId,
+        session: &'a SessionId,
+        /// As shown to the User who approved it.
+        label: Option<&'a str>,
+        step_up_method: Option<&'a str>,
+    },
+    CliLoginDenied {
+        user: &'a UserId,
+        label: Option<&'a str>,
+    },
+
+    // Second factors
+    MfaEnrolled {
+        user: &'a UserId,
+        recovery_codes_issued: usize,
+    },
+    MfaDisabled {
+        user: &'a UserId,
+        verified_by: MfaFactor,
+    },
+    MfaVerified {
+        user: &'a UserId,
+        by: MfaVerification,
+    },
+    MfaFailed {
+        user: &'a UserId,
+        failure: MfaFailure,
+    },
+    MfaLockedOut {
+        user: &'a UserId,
+        failed_attempts: i64,
+        locked_until: i64,
+    },
+    MfaPolicyUpdated {
+        user: &'a UserId,
+        require_strong_auth: bool,
+    },
+    RecoveryCodeUsed {
+        user: &'a UserId,
+        spent_on: RecoveryCodeUse,
+    },
+    RecoveryCodesRegenerated {
+        user: &'a UserId,
+        recovery_codes_issued: usize,
+        verified_by: MfaFactor,
+    },
+
+    // Invites, Agents and Bundles
+    InviteCreated {
+        invite: &'a UserInvite,
+    },
+    InviteDeleted {
+        actor: &'a UserId,
+        invite: &'a UserInviteId,
+    },
+    UserRegistered {
+        user: &'a User,
+        /// The new User's default Vault.
+        vault: &'a VaultId,
+        invite: &'a UserInviteId,
+    },
+    AgentCreated {
+        actor: &'a UserId,
+        agent: &'a Agent,
+    },
+    AgentDeleted {
+        actor: &'a UserId,
+        agent: &'a Agent,
+    },
+    AgentTokenCreated {
+        actor: &'a UserId,
+        token: &'a AgentToken,
+    },
+    AgentTokenRevoked {
+        actor: &'a UserId,
+        token: &'a AgentToken,
+    },
+    BundleCreated {
+        bundle: &'a Bundle,
+        service_count: usize,
+    },
+    BundleUpdated {
+        bundle: &'a Bundle,
+        services_replaced: bool,
+    },
+    BundleDeleted {
+        bundle: &'a Bundle,
+    },
+
+    // Vaults
+    VaultCreated {
+        actor: &'a UserId,
+        vault: &'a Vault,
+        /// Whether the Vault Key is wrapped for the creator's keypair.
+        member_pq_wrapped: bool,
+    },
+    VaultUpdated {
+        actor: &'a UserId,
+        vault: &'a Vault,
+    },
+    VaultDeleted {
+        actor: &'a UserId,
+        vault: &'a Vault,
+    },
+    VaultLocked {
+        actor: &'a UserId,
+        vault: &'a Vault,
+    },
+    VaultUnlocked {
+        actor: &'a UserId,
+        vault: &'a Vault,
+    },
+    VaultUnlockFailed {
+        actor: &'a UserId,
+        vault: &'a Vault,
+    },
+    /// Unlocked in the same step as `approval` was approved.
+    VaultUnlockedForApproval {
+        by: &'a UserId,
+        vault: &'a Vault,
+        approval: &'a ApprovalRequest,
+    },
+    VaultUnlockFailedForApproval {
+        by: &'a UserId,
+        vault: &'a Vault,
+        approval: &'a ApprovalRequest,
+    },
+    VaultPanicLocked {
+        actor: &'a UserId,
+        /// Those that were unlocked.
+        locked: &'a [VaultId],
+    },
+    VaultKeyRotated {
+        actor: &'a UserId,
+        vault: &'a VaultId,
+        kek_version: i64,
+        reencrypted_credentials: usize,
+        wrapper_count: usize,
+    },
+    RecoveryKitExported {
+        actor: &'a UserId,
+        vault: &'a VaultId,
+        /// Whether MAST made the keypair, and so showed its secret half once.
+        generated_keypair: bool,
+    },
+    VaultMemberAdded {
+        actor: &'a UserId,
+        member: &'a VaultMember,
+        pq_wrapped: bool,
+    },
+    VaultMemberUpdated {
+        actor: &'a UserId,
+        member: &'a VaultMember,
+        previous: VaultMemberRole,
+    },
+    VaultMemberRemoved {
+        actor: &'a UserId,
+        vault: &'a VaultId,
+        member: &'a UserId,
+    },
+
+    // Services, Credentials and Grants
+    ServiceCreated {
+        actor: &'a UserId,
+        service: &'a Service,
+        ssh_ca_generated: bool,
+    },
+    ServiceUpdated {
+        actor: &'a UserId,
+        service: &'a Service,
+        credentials_invalidated: bool,
+        proxy_config_updated: bool,
+        oauth_client_updated: bool,
+    },
+    ServiceDeleted {
+        actor: &'a UserId,
+        service: &'a Service,
+    },
+    ServiceOAuthConnected {
+        actor: &'a UserId,
+        service: &'a Service,
+        credential: &'a CredentialId,
+        tools_discovered: usize,
+        via: OAuthCallback,
+    },
+    ServiceToolsSynced {
+        actor: &'a UserId,
+        service: &'a Service,
+        tool_count: usize,
+        changes: &'a CatalogChanges,
+    },
+    CredentialRotated {
+        actor: &'a UserId,
+        service: &'a Service,
+        rotated: &'a [RotatedCredential],
+    },
+    /// By the User who granted it.
+    GrantCreated {
+        grant: &'a Grant,
+        vault: &'a VaultId,
+        /// Whether the Agent is another User's.
+        cross_user: bool,
+        rules: &'a [PolicyRule],
+    },
+    GrantEdited {
+        actor: &'a UserId,
+        edit: GrantEdit,
+        before: &'a Grant,
+        after: &'a Grant,
+        vault: &'a VaultId,
+        /// If they are not the same as before.
+        new_rules: Option<&'a [PolicyRule]>,
+    },
+    GrantDeleted {
+        actor: &'a UserId,
+        grant: &'a Grant,
+        /// `None` if the Service is gone already.
+        vault: Option<&'a VaultId>,
+    },
+
+    // Notifications
+    ChannelCreated {
+        channel: &'a NotificationChannel,
+        /// Where alerts go, without topics, tokens and paths.
+        target_preview: &'a str,
+        allow_quick_actions: bool,
+        allowed_cidrs: &'a [String],
+        allow_loopback: bool,
+    },
+    ChannelDeleted {
+        channel: &'a NotificationChannel,
+    },
+    ChannelDeliveryFailed {
+        recipient: &'a UserId,
+        channel: &'a NotificationChannelId,
+        approval: &'a ApprovalRequestId,
+        /// From the dispatcher, which leaves out URLs and secrets.
+        detail: &'a str,
+    },
+
+    // Inbound OAuth 2.1
+    InboundClientRegistered {
+        client: &'a InboundOAuthClient,
+    },
+    InboundClientAuthorized {
+        code: &'a InboundOAuthCode,
+        client_kind: InboundOAuthClientKind,
+    },
+    InboundTokenIssued {
+        code: &'a InboundOAuthCode,
+        token: &'a AgentToken,
+    },
+
+    // Approval Requests
+    ApprovalRequested {
+        target: CallTarget<'a>,
+        approval: &'a ApprovalRequest,
+    },
+    ApprovalArgsTooLarge {
+        target: CallTarget<'a>,
+        capability: &'a Scrubbed<String>,
+        grant: &'a GrantId,
+        limit: CallArgsLimit,
+    },
+    ApprovalCooldownBlocked {
+        target: CallTarget<'a>,
+        capability: &'a Scrubbed<String>,
+        /// The denied request for the same call.
+        denied: &'a ApprovalRequest,
+        cooldown_until: i64,
+    },
+    ApprovalRateLimited {
+        target: CallTarget<'a>,
+        capability: &'a Scrubbed<String>,
+        grant: &'a Grant,
+        pending: i64,
+    },
+    ApprovalDecided {
+        by: &'a UserId,
+        vault: &'a Vault,
+        approval: &'a ApprovalRequest,
+        /// `None` if it was denied.
+        approved: Option<(DecisionScope, &'a LeaseId)>,
+        vault_unlocked: bool,
+        via: DecisionVia,
+    },
+    QuickDecisionDenied {
+        /// `None` if it was not recognized.
+        token: Option<&'a ApprovalActionToken>,
+        reason: &'static str,
+    },
+
+    // Calls of Agents
+    CapabilityDecided {
+        kind: CapabilityKind,
+        target: CallTarget<'a>,
+        credential: Option<&'a CredentialId>,
+        outcome: CallOutcome,
+        record: &'a CallRecord,
+    },
+    /// The Agent's token stopped being valid while its call was held.
+    CallTokenDenied {
+        target: CallTarget<'a>,
+        credential: Option<&'a CredentialId>,
+        reason: &'static str,
+        record: &'a CallRecord,
+    },
+    /// A checkout that never got to a decision.
+    CheckoutRefused {
+        target: CallTarget<'a>,
+        code: &'static str,
+        record: &'a CallRecord,
+    },
+    McpToolsListed {
+        target: CallTarget<'a>,
+        credential: Option<&'a CredentialId>,
+    },
+    McpResourcesListed {
+        target: CallTarget<'a>,
+        credential: Option<&'a CredentialId>,
+        /// Whether templates were asked for rather than resources.
+        templates: bool,
+        /// By the upstream. Otherwise the Agent got an empty catalog.
+        supported: bool,
+    },
+    McpPromptsListed {
+        target: CallTarget<'a>,
+        credential: Option<&'a CredentialId>,
+        supported: bool,
+    },
+    BundleToolsListed {
+        agent: &'a AgentId,
+        bundle: &'a Bundle,
+        tool_count: usize,
+    },
+    BundleCallDenied {
+        agent: &'a AgentId,
+        bundle: &'a Bundle,
+        reason: &'static str,
+    },
+    /// Without anything from the request: path, query, headers and body can all hold Credential
+    /// material.
+    HttpProxyCalled {
+        target: CallTarget<'a>,
+        credential: Option<&'a CredentialId>,
+        outcome: Result<(), &'static str>,
+    },
+    HttpProxyServiceDisabled {
+        target: CallTarget<'a>,
+    },
+    /// To a host that no Service covers.
+    HttpProxyPassedThrough {
+        agent: &'a AgentId,
+        vault: &'a Vault,
+    },
+    SshCertSigned {
+        target: CallTarget<'a>,
+        credential: Option<&'a CredentialId>,
+        /// `None` if they are malformed, so could be anything.
+        principals: Option<&'a [String]>,
+        ttl_seconds: u64,
+        /// Of the certificate.
+        serial: Result<u64, &'static str>,
+    },
+}
+
+// Names that more than one kind of record is stored under.
+const AUTH_DENIED: &str = "auth.denied";
+const CHECKOUT: &str = "secret.break_glass_checkout";
+const HTTP_PROXY_CALL: &str = "http.proxy_call";
+const VAULT_UNLOCKED: &str = "vault.unlocked";
+const VAULT_UNLOCK_FAILED: &str = "vault.unlock_failed";
+
+const HTTP_PROXY: &str = "http:proxy";
+
+use AuditDecision::{Allow, Ask, Deny, Error, Info};
+
+impl AuditRecord<'_> {
+    /// The new Audit Event for this, as of `occurred_at` (Unix milliseconds).
+    pub fn at(self, occurred_at: i64) -> NewAuditEvent {
+        let Row {
+            event_type,
+            decision,
+            reason,
+            scope,
+            meta,
+        } = self.row();
+        NewAuditEvent {
+            id: AuditEventId::new(),
+            occurred_at,
+            event_type: event_type.to_owned(),
+            actor_kind: scope.actor_kind,
+            actor_id: scope.actor_id.map(str::to_owned),
+            owner_user_id: scope.owner.cloned(),
+            vault_id: scope.vault.cloned(),
+            service_id: scope.service.cloned(),
+            credential_id: scope.credential.cloned(),
+            capability: scope.capability.map(str::to_owned),
+            decision,
+            reason: reason.to_owned(),
+            sanitized_meta_json: meta.to_string(),
+        }
+    }
+
+    fn row(&self) -> Row<'_> {
+        match *self {
+            Self::SetupCompleted { admin, vault } => Row {
+                event_type: "auth.setup",
+                decision: Info,
+                reason: "initial admin user created",
+                scope: Scope::user(&admin.id).vault(&vault.id),
+                meta: json!({ "username": admin.username, "default_vault": vault.slug }),
+            },
+            Self::UserPqKeyCreated { user } => Row {
+                event_type: "auth.pq_key_created",
+                decision: Info,
+                reason: "hybrid ML-KEM-768 + X25519 user keypair created",
+                scope: Scope::user(user),
+                meta: json!({ "suite_id": PQ_SUITE.as_str() }),
+            },
+            Self::LoggedIn { user, method } => {
+                let (reason, method) = match method {
+                    LoginMethod::Password => ("password login", "password"),
+                    LoginMethod::Passkey => ("passkey login", "passkey"),
+                    LoginMethod::PasswordAndCode(MfaFactor::Totp) => {
+                        ("password + MFA login", "password+totp")
+                    }
+                    LoginMethod::PasswordAndCode(MfaFactor::RecoveryCode) => {
+                        ("password + MFA login", "password+recovery_code")
+                    }
+                    LoginMethod::PasswordAndPasskey => {
+                        ("password + Passkey login", "password+passkey")
+                    }
+                };
+                Row {
+                    event_type: "auth.login",
+                    decision: Info,
+                    reason,
+                    scope: Scope::user(user),
+                    meta: json!({ "method": method }),
+                }
+            }
+            Self::OidcLoggedIn { user, provider } => Row {
+                event_type: "auth.oidc_login",
+                decision: Info,
+                reason: "OIDC SSO login",
+                scope: Scope::user(user),
+                meta: json!({ "method": "oidc", "provider": provider }),
+            },
+            Self::PasswordLoginDenied { user } => Row {
+                event_type: AUTH_DENIED,
+                decision: Deny,
+                reason: "invalid username or password",
+                scope: user.map_or(Scope::unknown(ActorKind::User), Scope::user),
+                meta: json!({ "method": "password" }),
+            },
+            Self::PasswordOnlyLoginDenied { user } => Row {
+                event_type: AUTH_DENIED,
+                decision: Deny,
+                reason: "password-only login disabled by account policy",
+                scope: Scope::user(user),
+                meta: json!({ "method": "password", "reason": "require_strong_auth" }),
+            },
+            Self::OidcLoginDenied { provider, reason } => Row {
+                event_type: AUTH_DENIED,
+                decision: Deny,
+                reason,
+                scope: Scope::unknown(ActorKind::User),
+                meta: json!({ "method": "oidc", "provider": provider }),
+            },
+            Self::AgentTokenDenied {
+                agent,
+                owner,
+                path,
+                reason,
+            } => Row {
+                event_type: AUTH_DENIED,
+                decision: Deny,
+                reason,
+                scope: Scope {
+                    actor_id: agent.map(AgentId::as_str),
+                    owner,
+                    ..Scope::unknown(ActorKind::Agent)
+                },
+                meta: json!({ "path": path }),
+            },
+            Self::StepUpVerified { user } => Row {
+                event_type: "auth.step_up",
+                decision: Info,
+                reason: "TOTP step-up verified",
+                scope: Scope::user(user),
+                meta: json!({ "method": "totp" }),
+            },
+            Self::StepUpFailed { user, method } => {
+                let (reason, method) = match method {
+                    StepUpMethod::Password => ("password step-up failed", "password"),
+                    StepUpMethod::Totp => ("TOTP step-up failed", "totp"),
+                };
+                Row {
+                    event_type: "auth.step_up_failed",
+                    decision: Deny,
+                    reason,
+                    scope: Scope::user(user),
+                    meta: json!({ "method": method }),
+                }
+            }
+            Self::PasswordChanged {
+                user,
+                pq_key_created,
+            } => Row {
+                event_type: "auth.password_changed",
+                decision: Info,
+                reason: "account password changed; other sessions revoked",
+                scope: Scope::user(user),
+                meta: json!({ "pq_key_created": pq_key_created }),
+            },
+            Self::PasswordChangeFailed { user } => Row {
+                event_type: "auth.password_change_failed",
+                decision: Deny,
+                reason: "current password was wrong",
+                scope: Scope::user(user),
+                meta: json!({}),
+            },
+            Self::PasskeyRegistered { passkey } => Row {
+                event_type: "auth.passkey_registered",
+                decision: Info,
+                reason: "passkey registered",
+                scope: Scope::user(&passkey.user_id),
+                meta: json!({
+                    "passkey_id": passkey.id,
+                    "label": passkey.label,
+                    "cose_alg": passkey.cose_alg,
+                }),
+            },
+            Self::PasskeyDeleted { user, passkey } => Row {
+                event_type: "auth.passkey_deleted",
+                decision: Info,
+                reason: "passkey deleted",
+                scope: Scope::user(user),
+                meta: json!({ "passkey_id": passkey }),
+            },
+            Self::CliLoginApproved {
+                user,
+                session,
+                label,
+                step_up_method,
+            } => Row {
+                event_type: "cli_login_approved",
+                decision: Allow,
+                reason: "CLI login approved in the browser",
+                scope: Scope::user(user),
+                meta: json!({
+                    "session_id": session,
+                    "label": label,
+                    "step_up_method": step_up_method,
+                }),
+            },
+            Self::CliLoginDenied { user, label } => Row {
+                event_type: "cli_login_denied",
+                decision: Deny,
+                reason: "CLI login denied in the browser",
+                scope: Scope::user(user),
+                meta: json!({ "label": label }),
+            },
+
+            Self::MfaEnrolled {
+                user,
+                recovery_codes_issued,
+            } => Row {
+                event_type: "mfa.enrolled",
+                decision: Info,
+                reason: "TOTP 2FA enabled, recovery codes issued, and other sessions revoked",
+                scope: Scope::user(user),
+                meta: json!({ "recovery_codes_issued": recovery_codes_issued }),
+            },
+            Self::MfaDisabled { user, verified_by } => Row {
+                event_type: "mfa.disabled",
+                decision: Info,
+                reason: "TOTP 2FA disabled and recovery codes revoked",
+                scope: Scope::user(user),
+                meta: json!({ "verified_by": verified_by.as_str() }),
+            },
+            Self::MfaVerified { user, by } => {
+                let (reason, meta) = match by {
+                    MfaVerification::Totp {
+                        recovery_codes_remaining,
+                    } => (
+                        "TOTP code verified at login",
+                        json!({
+                            "factor": MfaFactor::Totp.as_str(),
+                            "recovery_codes_remaining": recovery_codes_remaining,
+                        }),
+                    ),
+                    MfaVerification::Passkey => (
+                        "Passkey verified as second factor at login",
+                        json!({ "factor": "passkey" }),
+                    ),
+                };
+                Row {
+                    event_type: "mfa.verified",
+                    decision: Info,
+                    reason,
+                    scope: Scope::user(user),
+                    meta,
+                }
+            }
+            Self::MfaFailed { user, failure } => {
+                let (reason, meta) = match failure {
+                    MfaFailure::LoginRefused {
+                        reason,
+                        attempts_remaining,
+                        passkey,
+                    } => {
+                        let mut meta = json!({
+                            "flow": "login",
+                            "challenge_attempts_remaining": attempts_remaining,
+                        });
+                        if passkey {
+                            meta["method"] = "passkey".into();
+                        }
+                        (reason, meta)
+                    }
+                    MfaFailure::LoginLockedOut => (
+                        "MFA login blocked by temporary lockout",
+                        json!({ "flow": "login", "locked_out": true }),
+                    ),
+                    MfaFailure::Enroll => (
+                        "invalid TOTP code during enrollment confirmation",
+                        json!({ "flow": "enroll" }),
+                    ),
+                    MfaFailure::Disable => (
+                        "invalid MFA code while disabling 2FA",
+                        json!({ "flow": "disable" }),
+                    ),
+                    MfaFailure::RegenerateCodes => (
+                        "invalid MFA code while regenerating recovery codes",
+                        json!({ "flow": "regenerate_recovery_codes" }),
+                    ),
+                };
+                Row {
+                    event_type: "mfa.failed",
+                    decision: Deny,
+                    reason,
+                    scope: Scope::user(user),
+                    meta,
+                }
+            }
+            Self::MfaLockedOut {
+                user,
+                failed_attempts,
+                locked_until,
+            } => Row {
+                event_type: "mfa.lockout",
+                decision: Deny,
+                reason: "TOTP/recovery verification temporarily locked after repeated failures",
+                scope: Scope::user(user),
+                meta: json!({ "failed_attempts": failed_attempts, "locked_until": locked_until }),
+            },
+            Self::MfaPolicyUpdated {
+                user,
+                require_strong_auth,
+            } => Row {
+                event_type: "mfa.policy_updated",
+                decision: Info,
+                reason: if require_strong_auth {
+                    "password-only login disabled; strong auth required"
+                } else {
+                    "password-only login policy disabled"
+                },
+                scope: Scope::user(user),
+                meta: json!({ "require_strong_auth": require_strong_auth }),
+            },
+            Self::RecoveryCodeUsed { user, spent_on } => {
+                let (reason, meta) = match spent_on {
+                    RecoveryCodeUse::Login {
+                        recovery_codes_remaining,
+                    } => (
+                        "single-use MFA recovery code consumed at login",
+                        json!({
+                            "factor": MfaFactor::RecoveryCode.as_str(),
+                            "recovery_codes_remaining": recovery_codes_remaining,
+                        }),
+                    ),
+                    RecoveryCodeUse::DisableMfa => (
+                        "single-use MFA recovery code consumed to disable 2FA",
+                        json!({ "flow": "disable" }),
+                    ),
+                    RecoveryCodeUse::RegenerateCodes => (
+                        "single-use MFA recovery code consumed to regenerate recovery codes",
+                        json!({ "flow": "regenerate_recovery_codes" }),
+                    ),
+                };
+                Row {
+                    event_type: "mfa.recovery_code_used",
+                    decision: Info,
+                    reason,
+                    scope: Scope::user(user),
+                    meta,
+                }
+            }
+            Self::RecoveryCodesRegenerated {
+                user,
+                recovery_codes_issued,
+                verified_by,
+            } => Row {
+                event_type: "mfa.recovery_codes_regenerated",
+                decision: Info,
+                reason: "MFA recovery codes regenerated",
+                scope: Scope::user(user),
+                meta: json!({
+                    "recovery_codes_issued": recovery_codes_issued,
+                    "verified_by": verified_by.as_str(),
+                }),
+            },
+
+            Self::InviteCreated { invite } => Row {
+                event_type: "user.invite_created",
+                decision: Info,
+                reason: "user invite created",
+                scope: Scope::user(&invite.created_by_user_id),
+                meta: json!({
+                    "invite_id": invite.id,
+                    "role": invite.role.as_str(),
+                    "expires_at": invite.expires_at,
+                }),
+            },
+            Self::InviteDeleted { actor, invite } => Row {
+                event_type: "user.invite_deleted",
+                decision: Info,
+                reason: "user invite deleted",
+                scope: Scope::user(actor),
+                meta: json!({ "invite_id": invite }),
+            },
+            Self::UserRegistered {
+                user,
+                vault,
+                invite,
+            } => Row {
+                event_type: "user.registered",
+                decision: Info,
+                reason: "user registered via invite",
+                scope: Scope::user(&user.id).vault(vault),
+                meta: json!({
+                    "invite_id": invite,
+                    "username": user.username,
+                    "role": user.role.as_str(),
+                }),
+            },
+            Self::AgentCreated { actor, agent } => Row {
+                event_type: "agent.created",
+                decision: Info,
+                reason: "agent created",
+                scope: Scope::user(actor),
+                meta: json!({ "agent_id": agent.id, "slug": agent.slug }),
+            },
+            Self::AgentDeleted { actor, agent } => Row {
+                event_type: "agent.deleted",
+                decision: Info,
+                reason: "agent deleted",
+                scope: Scope::user(actor),
+                meta: json!({ "agent_id": agent.id, "slug": agent.slug }),
+            },
+            Self::AgentTokenCreated { actor, token } => Row {
+                event_type: "agent.token_created",
+                decision: Info,
+                reason: "agent token minted",
+                scope: Scope::user(actor),
+                meta: token_meta(token),
+            },
+            Self::AgentTokenRevoked { actor, token } => Row {
+                event_type: "agent.token_revoked",
+                decision: Info,
+                reason: "agent token revoked",
+                scope: Scope::user(actor),
+                meta: token_meta(token),
+            },
+            Self::BundleCreated {
+                bundle,
+                service_count,
+            } => Row {
+                event_type: "bundle.created",
+                decision: Info,
+                reason: "bundle created",
+                scope: Scope::user(&bundle.owner_user_id),
+                meta: json!({
+                    "bundle_id": bundle.id,
+                    "slug": bundle.slug,
+                    "service_count": service_count,
+                }),
+            },
+            Self::BundleUpdated {
+                bundle,
+                services_replaced,
+            } => Row {
+                event_type: "bundle.updated",
+                decision: Info,
+                reason: "bundle updated",
+                scope: Scope::user(&bundle.owner_user_id),
+                meta: json!({ "bundle_id": bundle.id, "services_replaced": services_replaced }),
+            },
+            Self::BundleDeleted { bundle } => Row {
+                event_type: "bundle.deleted",
+                decision: Info,
+                reason: "bundle deleted",
+                scope: Scope::user(&bundle.owner_user_id),
+                meta: json!({ "bundle_id": bundle.id, "slug": bundle.slug }),
+            },
+
+            Self::VaultCreated {
+                actor,
+                vault,
+                member_pq_wrapped,
+            } => Row {
+                event_type: "vault.created",
+                decision: Info,
+                reason: "vault created",
+                scope: Scope::user(actor).vault(&vault.id),
+                meta: json!({
+                    "slug": vault.slug,
+                    "lock_policy": vault.lock_policy.as_str(),
+                    "unmatched_host_policy": vault.unmatched_host_policy.as_str(),
+                    "member_pq_wrapped": member_pq_wrapped,
+                }),
+            },
+            Self::VaultUpdated { actor, vault } => Row {
+                event_type: "vault.updated",
+                decision: Info,
+                reason: "vault settings updated",
+                scope: Scope::user(actor).vault(&vault.id),
+                meta: json!({
+                    "auto_lock_seconds": vault.auto_lock_seconds,
+                    "unmatched_host_policy": vault.unmatched_host_policy.as_str(),
+                }),
+            },
+            Self::VaultDeleted { actor, vault } => Row {
+                event_type: "vault.deleted",
+                decision: Info,
+                reason: "vault deleted",
+                scope: Scope::user(actor).vault(&vault.id),
+                meta: json!({ "slug": vault.slug }),
+            },
+            Self::VaultLocked { actor, vault } => Row {
+                event_type: "vault.locked",
+                decision: Info,
+                reason: "vault locked by user",
+                scope: Scope::user(actor).vault(&vault.id),
+                meta: json!({ "slug": vault.slug }),
+            },
+            Self::VaultUnlocked { actor, vault } => Row {
+                event_type: VAULT_UNLOCKED,
+                decision: Info,
+                reason: "vault unlocked by user",
+                scope: Scope::user(actor).vault(&vault.id),
+                meta: json!({ "slug": vault.slug, "lock_policy": vault.lock_policy.as_str() }),
+            },
+            Self::VaultUnlockFailed { actor, vault } => Row {
+                event_type: VAULT_UNLOCK_FAILED,
+                decision: Deny,
+                reason: "vault unlock failed",
+                scope: Scope::user(actor).vault(&vault.id),
+                meta: json!({ "slug": vault.slug }),
+            },
+            Self::VaultUnlockedForApproval {
+                by,
+                vault,
+                approval,
+            } => Row {
+                event_type: VAULT_UNLOCKED,
+                decision: Info,
+                reason: "vault unlocked with password during approval",
+                scope: Scope::approver(by, vault, approval),
+                meta: json!({ "approval_id": approval.id }),
+            },
+            Self::VaultUnlockFailedForApproval {
+                by,
+                vault,
+                approval,
+            } => Row {
+                event_type: VAULT_UNLOCK_FAILED,
+                decision: Deny,
+                reason: "password unlock failed during approval",
+                scope: Scope::approver(by, vault, approval),
+                meta: json!({ "approval_id": approval.id }),
+            },
+            Self::VaultPanicLocked { actor, locked } => Row {
+                event_type: "vault.panic_lock",
+                decision: Info,
+                reason: "panic lock",
+                scope: Scope::user(actor),
+                meta: json!({ "locked_vault_ids": locked }),
+            },
+            Self::VaultKeyRotated {
+                actor,
+                vault,
+                kek_version,
+                reencrypted_credentials,
+                wrapper_count,
+            } => Row {
+                event_type: "vault.key_rotated",
+                decision: Info,
+                reason: "vault key rotated",
+                scope: Scope::user(actor).vault(vault),
+                meta: json!({
+                    "kek_version": kek_version,
+                    "reencrypted_credentials": reencrypted_credentials,
+                    "wrapper_count": wrapper_count,
+                }),
+            },
+            Self::RecoveryKitExported {
+                actor,
+                vault,
+                generated_keypair,
+            } => Row {
+                event_type: "vault.recovery_kit_exported",
+                decision: Info,
+                reason: "hybrid ML-KEM-768 + X25519 recovery kit exported",
+                scope: Scope::user(actor).vault(vault),
+                meta: json!({
+                    "suite_id": PQ_SUITE.as_str(),
+                    "generated_keypair": generated_keypair,
+                }),
+            },
+            Self::VaultMemberAdded {
+                actor,
+                member,
+                pq_wrapped,
+            } => Row {
+                event_type: "vault.member_added",
+                decision: Info,
+                reason: "vault member added",
+                scope: Scope::user(actor).vault(&member.vault_id),
+                meta: json!({
+                    "user_id": member.user_id,
+                    "role": member.role.as_str(),
+                    "pq_wrapped": pq_wrapped,
+                }),
+            },
+            Self::VaultMemberUpdated {
+                actor,
+                member,
+                previous,
+            } => Row {
+                event_type: "vault.member_updated",
+                decision: Info,
+                reason: "vault member role changed",
+                scope: Scope::user(actor).vault(&member.vault_id),
+                meta: json!({
+                    "user_id": member.user_id,
+                    "from": previous.as_str(),
+                    "role": member.role.as_str(),
+                }),
+            },
+            Self::VaultMemberRemoved {
+                actor,
+                vault,
+                member,
+            } => Row {
+                event_type: "vault.member_removed",
+                decision: Info,
+                reason: "vault member removed",
+                scope: Scope::user(actor).vault(vault),
+                meta: json!({ "user_id": member }),
+            },
+
+            Self::ServiceCreated {
+                actor,
+                service,
+                ssh_ca_generated,
+            } => Row {
+                event_type: "service.created",
+                decision: Info,
+                reason: "service created",
+                scope: Scope::user(actor).service(service),
+                meta: json!({
+                    "slug": service.slug,
+                    "service_kind": service.service_kind.as_str(),
+                    "auth_mode": service.auth_mode.as_str(),
+                    "ssh_ca_generated": ssh_ca_generated,
+                }),
+            },
+            Self::ServiceUpdated {
+                actor,
+                service,
+                credentials_invalidated,
+                proxy_config_updated,
+                oauth_client_updated,
+            } => Row {
+                event_type: "service.updated",
+                decision: Info,
+                reason: if credentials_invalidated {
+                    "service endpoint or OAuth client changed; bound credentials invalidated"
+                } else {
+                    "service updated"
+                },
+                scope: Scope::user(actor).service(service),
+                meta: json!({
+                    "enabled": service.enabled,
+                    "credentials_invalidated": credentials_invalidated,
+                    "proxy_config_updated": proxy_config_updated,
+                    "oauth_client_updated": oauth_client_updated,
+                }),
+            },
+            Self::ServiceDeleted { actor, service } => Row {
+                event_type: "service.deleted",
+                decision: Info,
+                reason: "service deleted",
+                scope: Scope::user(actor).service(service),
+                meta: json!({ "slug": service.slug }),
+            },
+            Self::ServiceOAuthConnected {
+                actor,
+                service,
+                credential,
+                tools_discovered,
+                via,
+            } => Row {
+                event_type: "service.oauth_connected",
+                decision: Info,
+                reason: match via {
+                    OAuthCallback::PasteRedirect => "upstream OAuth 2.1 connected (paste redirect)",
+                    OAuthCallback::Server => "upstream OAuth 2.1 connected (server callback)",
+                },
+                scope: Scope::user(actor).service(service),
+                meta: json!({ "credential_id": credential, "tools_discovered": tools_discovered }),
+            },
+            Self::ServiceToolsSynced {
+                actor,
+                service,
+                tool_count,
+                changes,
+            } => Row {
+                event_type: "service.tools_synced",
+                decision: Info,
+                reason: "upstream tool catalog synced",
+                scope: Scope::user(actor).service(service),
+                meta: json!({ "tool_count": tool_count, "changes": changes }),
+            },
+            Self::CredentialRotated {
+                actor,
+                service,
+                rotated,
+            } => {
+                let name = |rotated: &RotatedCredential| match rotated {
+                    RotatedCredential::StaticSecret => "static_secret",
+                    RotatedCredential::GenericLogin => "generic_login",
+                    RotatedCredential::SshCa => "ssh_ca",
+                };
+                let rotated: Vec<_> = rotated.iter().map(name).collect();
+                Row {
+                    event_type: "credential.rotated",
+                    decision: Info,
+                    reason: "service credential rotated",
+                    scope: Scope::user(actor).service(service),
+                    meta: json!({ "rotated": rotated }),
+                }
+            }
+            Self::GrantCreated {
+                grant,
+                vault,
+                cross_user,
+                rules,
+            } => {
+                let mut meta = grant_meta(grant);
+                meta["cross_user"] = cross_user.into();
+                meta["rule_count"] = rules.len().into();
+                meta["rules"] = rules_meta(rules);
+                Row {
+                    event_type: "grant.created",
+                    decision: Info,
+                    reason: "grant created",
+                    scope: Scope::grant(&grant.granted_by_user_id, grant, Some(vault)),
+                    meta,
+                }
+            }
+            Self::GrantEdited {
+                actor,
+                edit,
+                before,
+                after,
+                vault,
+                new_rules,
+            } => {
+                let mut meta = grant_meta(after);
+                if let Some(rules) = new_rules {
+                    meta["rules"] = rules_meta(rules);
+                }
+                Row {
+                    event_type: match edit {
+                        GrantEdit::Settings => "grant.updated",
+                        GrantEdit::Rules => "grant.rules_replaced",
+                    },
+                    decision: Info,
+                    reason: match (before.revoked_at, after.revoked_at) {
+                        (None, Some(_)) => "grant revoked",
+                        (Some(_), None) => "grant restored",
+                        _ if new_rules.is_some() => "policy rules replaced",
+                        _ => "grant updated",
+                    },
+                    scope: Scope::grant(actor, after, Some(vault)),
+                    meta,
+                }
+            }
+            Self::GrantDeleted {
+                actor,
+                grant,
+                vault,
+            } => Row {
+                event_type: "grant.deleted",
+                decision: Info,
+                reason: "grant deleted",
+                scope: Scope::grant(actor, grant, vault),
+                meta: json!({ "grant_id": grant.id }),
+            },
+
+            Self::ChannelCreated {
+                channel,
+                target_preview,
+                allow_quick_actions,
+                allowed_cidrs,
+                allow_loopback,
+            } => Row {
+                event_type: "notification.channel_created",
+                decision: Info,
+                reason: "notification channel created",
+                scope: Scope::user(&channel.user_id),
+                meta: json!({
+                    "channel_id": channel.id,
+                    "kind": channel.kind.as_str(),
+                    "target": target_preview,
+                    "allow_quick_actions": allow_quick_actions,
+                    "allowed_cidrs": allowed_cidrs,
+                    "allow_loopback": allow_loopback,
+                }),
+            },
+            Self::ChannelDeleted { channel } => Row {
+                event_type: "notification.channel_deleted",
+                decision: Info,
+                reason: "notification channel deleted",
+                scope: Scope::user(&channel.user_id),
+                meta: json!({ "channel_id": channel.id }),
+            },
+            Self::ChannelDeliveryFailed {
+                recipient,
+                channel,
+                approval,
+                detail,
+            } => Row {
+                event_type: "notification.delivery_failed",
+                decision: Error,
+                reason: "approval alert delivery failed",
+                scope: Scope {
+                    owner: Some(recipient),
+                    ..Scope::unknown(ActorKind::System)
+                },
+                meta: json!({ "channel_id": channel, "approval_id": approval, "detail": detail }),
+            },
+
+            Self::InboundClientRegistered { client } => Row {
+                event_type: "oauth.inbound_client_registered",
+                decision: Info,
+                reason: "inbound OAuth client registered",
+                scope: Scope::unknown(ActorKind::System),
+                meta: json!({ "client_id": client.client_id, "client_name": client.client_name }),
+            },
+            Self::InboundClientAuthorized { code, client_kind } => Row {
+                event_type: "oauth.inbound_authorized",
+                decision: Info,
+                reason: "inbound OAuth client authorized for Agent",
+                scope: Scope::user(&code.user_id),
+                meta: json!({
+                    "client_id": code.client_id,
+                    "client_name": code.client_name,
+                    "client_kind": client_kind.as_str(),
+                    "agent_id": code.agent_id,
+                }),
+            },
+            Self::InboundTokenIssued { code, token } => {
+                let mut meta = token_meta(token);
+                meta["client_id"] = code.client_id.as_str().into();
+                Row {
+                    event_type: "oauth.inbound_token_issued",
+                    decision: Info,
+                    reason: "inbound OAuth Agent token issued",
+                    scope: Scope::user(&code.user_id),
+                    meta,
+                }
+            }
+
+            Self::ApprovalRequested { target, approval } => Row {
+                event_type: "approval.requested",
+                decision: Ask,
+                reason: "approval required",
+                scope: Scope::call(target).capability(&approval.capability),
+                meta: json!({
+                    "approval_id": approval.id,
+                    "grant_id": approval.grant_id,
+                    "call_hash": hex(&approval.call_hash),
+                    "expires_at": approval.expires_at,
+                }),
+            },
+            Self::ApprovalArgsTooLarge {
+                target,
+                capability,
+                grant,
+                limit,
+            } => Row {
+                event_type: "approval.args_too_large",
+                decision: Deny,
+                reason: "arguments are too large for approval",
+                scope: Scope::call(target).capability(capability.get()),
+                meta: json!({ "grant_id": grant, "limit": limit.to_string() }),
+            },
+            Self::ApprovalCooldownBlocked {
+                target,
+                capability,
+                denied,
+                cooldown_until,
+            } => Row {
+                event_type: "approval.cooldown_blocked",
+                decision: Deny,
+                reason: "identical call denied during cooldown",
+                scope: Scope::call(target).capability(capability.get()),
+                meta: json!({
+                    "grant_id": denied.grant_id,
+                    "denied_approval_id": denied.id,
+                    "call_hash": hex(&denied.call_hash),
+                    "cooldown_until": cooldown_until,
+                }),
+            },
+            Self::ApprovalRateLimited {
+                target,
+                capability,
+                grant,
+                pending,
+            } => Row {
+                event_type: "approval.rate_limited",
+                decision: Deny,
+                reason: "too many pending approval requests for grant",
+                scope: Scope::call(target).capability(capability.get()),
+                meta: json!({
+                    "grant_id": grant.id,
+                    "pending": pending,
+                    "max_pending_approvals": grant.max_pending_approvals,
+                }),
+            },
+            Self::ApprovalDecided {
+                by,
+                vault,
+                approval,
+                approved,
+                vault_unlocked,
+                via,
+            } => {
+                let (decision, reason, status) = match approved {
+                    Some(_) => (
+                        Allow,
+                        "approved by vault approver",
+                        ApprovalStatus::Approved,
+                    ),
+                    None => (Deny, "denied by vault approver", ApprovalStatus::Denied),
+                };
+                Row {
+                    event_type: "approval.decided",
+                    decision,
+                    reason,
+                    scope: Scope::approver(by, vault, approval),
+                    meta: json!({
+                        "approval_id": approval.id,
+                        "grant_id": approval.grant_id,
+                        "status": status.as_str(),
+                        "decision_scope": approved.map(|(scope, _)| scope.as_str()),
+                        "lease_id": approved.map(|(_, lease)| lease),
+                        "vault_unlocked": vault_unlocked,
+                        "via": via.as_str(),
+                    }),
+                }
+            }
+            Self::QuickDecisionDenied { token, reason } => Row {
+                event_type: "approval.quick_decide_denied",
+                decision: Deny,
+                reason,
+                scope: token.map_or(Scope::unknown(ActorKind::User), |token| {
+                    Scope::user(&token.user_id)
+                }),
+                meta: json!({
+                    "via": DecisionVia::QuickAction.as_str(),
+                    "approval_id": token.map(|token| &token.approval_request_id),
+                    "action": token.map(|token| token.action.as_str()),
+                }),
+            },
+
+            Self::CapabilityDecided {
+                kind,
+                target,
+                credential,
+                outcome,
+                record,
+            } => {
+                let (decision, reason) = match outcome {
+                    CallOutcome::Allowed => (Allow, "Policy allowed"),
+                    CallOutcome::Pending => (Ask, "Approval pending"),
+                    CallOutcome::Denied(reason) => (Deny, reason),
+                };
+                Row {
+                    event_type: kind.event_type(),
+                    decision,
+                    reason,
+                    scope: Scope::call(target)
+                        .credential(credential)
+                        .capability(record.capability.get()),
+                    meta: record.metadata(),
+                }
+            }
+            Self::CallTokenDenied {
+                target,
+                credential,
+                reason,
+                record,
+            } => Row {
+                event_type: AUTH_DENIED,
+                decision: Deny,
+                reason,
+                scope: Scope::call(target)
+                    .credential(credential)
+                    .capability(record.capability.get()),
+                meta: record.metadata(),
+            },
+            Self::CheckoutRefused {
+                target,
+                code,
+                record,
+            } => {
+                let mut meta = record.metadata();
+                // The Agent's own words, which can contain Credential material.
+                meta["reason"] = "[REDACTED]".into();
+                Row {
+                    event_type: CHECKOUT,
+                    decision: Deny,
+                    reason: code,
+                    scope: Scope::call(target).capability(record.capability.get()),
+                    meta,
+                }
+            }
+            Self::McpToolsListed { target, credential } => Row {
+                event_type: "mcp.tools_list",
+                decision: Allow,
+                reason: "Filtered tool catalog",
+                scope: Scope::call(target).credential(credential),
+                meta: json!({}),
+            },
+            Self::McpResourcesListed {
+                target,
+                credential,
+                templates,
+                supported,
+            } => Row {
+                event_type: "mcp.resources_list",
+                decision: Allow,
+                reason: if supported {
+                    "Resource catalog forwarded"
+                } else {
+                    "Upstream has no resources"
+                },
+                scope: Scope::call(target).credential(credential),
+                meta: json!({
+                    "method": if templates { "resources/templates/list" } else { "resources/list" },
+                }),
+            },
+            Self::McpPromptsListed {
+                target,
+                credential,
+                supported,
+            } => Row {
+                event_type: "mcp.prompts_list",
+                decision: Allow,
+                reason: if supported {
+                    "Prompt catalog forwarded"
+                } else {
+                    "Upstream has no prompts"
+                },
+                scope: Scope::call(target).credential(credential),
+                meta: json!({ "method": "prompts/list" }),
+            },
+            Self::BundleToolsListed {
+                agent,
+                bundle,
+                tool_count,
+            } => Row {
+                event_type: "mcp.bundle_tools_list",
+                decision: Allow,
+                reason: "Filtered Bundle tool catalog",
+                scope: Scope::agent(agent, &bundle.owner_user_id),
+                meta: json!({ "bundle_id": bundle.id, "tool_count": tool_count }),
+            },
+            Self::BundleCallDenied {
+                agent,
+                bundle,
+                reason,
+            } => Row {
+                event_type: "mcp.bundle_tool_call",
+                decision: Deny,
+                reason,
+                scope: Scope::agent(agent, &bundle.owner_user_id),
+                meta: json!({ "bundle_id": bundle.id }),
+            },
+            Self::HttpProxyCalled {
+                target,
+                credential,
+                outcome,
+            } => {
+                let (decision, reason) = brokered(outcome);
+                Row {
+                    event_type: HTTP_PROXY_CALL,
+                    decision,
+                    reason,
+                    scope: Scope::call(target)
+                        .credential(credential)
+                        .capability(HTTP_PROXY),
+                    meta: json!({}),
+                }
+            }
+            Self::HttpProxyServiceDisabled { target } => Row {
+                event_type: HTTP_PROXY_CALL,
+                decision: Deny,
+                reason: "forbidden",
+                scope: Scope::call(target).capability(HTTP_PROXY),
+                meta: json!({ "code": "service_disabled" }),
+            },
+            Self::HttpProxyPassedThrough { agent, vault } => {
+                let (decision, reason) = brokered(Ok(()));
+                Row {
+                    event_type: "http.proxy_passthrough",
+                    decision,
+                    reason,
+                    scope: Scope::agent(agent, &vault.owner_user_id)
+                        .vault(&vault.id)
+                        .capability(HTTP_PROXY),
+                    meta: json!({}),
+                }
+            }
+            Self::SshCertSigned {
+                target,
+                credential,
+                principals,
+                ttl_seconds,
+                serial,
+            } => {
+                let (decision, reason) = brokered(serial.map(|_| ()));
+                Row {
+                    event_type: "ssh.cert_signed",
+                    decision,
+                    reason,
+                    scope: Scope::call(target)
+                        .credential(credential)
+                        .capability("ssh:sign"),
+                    meta: json!({
+                        "principals": principals,
+                        "ttl_seconds": ttl_seconds,
+                        "serial": serial.ok(),
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// Shows what would be stored. The borrowed objects can hold hashes and sealed Credentials.
+impl fmt::Debug for AuditRecord<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let row = self.row();
+        f.debug_struct("AuditRecord")
+            .field("event_type", &row.event_type)
+            .field("decision", &row.decision)
+            .field("reason", &row.reason)
+            .field("actor_id", &row.scope.actor_id)
+            .field("meta", &row.meta)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An Audit Event but for its ID and time.
+struct Row<'a> {
+    event_type: &'static str,
+    decision: AuditDecision,
+    reason: &'static str,
+    scope: Scope<'a>,
+    meta: Value,
+}
+
+/// Who did something, whose it is, and what it was done to.
+struct Scope<'a> {
+    actor_kind: ActorKind,
+    actor_id: Option<&'a str>,
+    /// Sees the event in their audit log.
+    owner: Option<&'a UserId>,
+    vault: Option<&'a VaultId>,
+    service: Option<&'a ServiceId>,
+    credential: Option<&'a CredentialId>,
+    capability: Option<&'a str>,
+}
+
+impl<'a> Scope<'a> {
+    /// Nobody in particular, such as whoever guessed a password.
+    fn unknown(actor_kind: ActorKind) -> Self {
+        Self {
+            actor_kind,
+            actor_id: None,
+            owner: None,
+            vault: None,
+            service: None,
+            credential: None,
+            capability: None,
+        }
+    }
+
+    fn user(id: &'a UserId) -> Self {
+        Self {
+            actor_id: Some(id.as_str()),
+            owner: Some(id),
+            ..Self::unknown(ActorKind::User)
+        }
+    }
+
+    fn agent(id: &'a AgentId, owner: &'a UserId) -> Self {
+        Self {
+            actor_id: Some(id.as_str()),
+            owner: Some(owner),
+            ..Self::unknown(ActorKind::Agent)
+        }
+    }
+
+    fn call(target: CallTarget<'a>) -> Self {
+        Self {
+            service: Some(&target.service.id),
+            ..Self::agent(&target.agent.id, &target.vault.owner_user_id).vault(&target.vault.id)
+        }
+    }
+
+    /// The owner of the Vault sees who decided, if it was another member.
+    fn approver(by: &'a UserId, vault: &'a Vault, approval: &'a ApprovalRequest) -> Self {
+        Self {
+            owner: Some(&vault.owner_user_id),
+            service: Some(&approval.service_id),
+            ..Self::user(by)
+                .vault(&vault.id)
+                .capability(&approval.capability)
+        }
+    }
+
+    fn grant(actor: &'a UserId, grant: &'a Grant, vault: Option<&'a VaultId>) -> Self {
+        Self {
+            vault,
+            service: Some(&grant.service_id),
+            ..Self::user(actor)
+        }
+    }
+
+    fn vault(self, id: &'a VaultId) -> Self {
+        Self {
+            vault: Some(id),
+            ..self
+        }
+    }
+
+    fn service(self, service: &'a Service) -> Self {
+        Self {
+            service: Some(&service.id),
+            ..self.vault(&service.vault_id)
+        }
+    }
+
+    fn credential(self, credential: Option<&'a CredentialId>) -> Self {
+        Self { credential, ..self }
+    }
+
+    fn capability(self, capability: &'a str) -> Self {
+        Self {
+            capability: Some(capability),
+            ..self
+        }
+    }
+}
+
+fn brokered(outcome: Result<(), &'static str>) -> (AuditDecision, &'static str) {
+    match outcome {
+        Ok(()) => (Allow, "allowed"),
+        Err(code) => (Deny, code),
+    }
+}
+
+/// The prefix is what the User is shown to tell tokens apart.
+fn token_meta(token: &AgentToken) -> Value {
+    json!({
+        "agent_id": token.agent_id,
+        "token_id": token.id,
+        "token_prefix": token.token_prefix,
+    })
+}
+
+fn grant_meta(grant: &Grant) -> Value {
+    json!({
+        "grant_id": grant.id,
+        "agent_id": grant.agent_id,
+        "unknown_tool_action": grant.unknown_tool_action.as_str(),
+        "max_pending_approvals": grant.max_pending_approvals,
+        "deny_cooldown_seconds": grant.deny_cooldown_seconds,
+        "revoked": grant.revoked_at.is_some(),
+    })
+}
+
+/// Without constraints: Users write argument values into them.
+fn rules_meta(rules: &[PolicyRule]) -> Value {
+    rules
+        .iter()
+        .map(|rule| json!({ "capability": rule.capability, "effect": rule.effect.as_str() }))
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
