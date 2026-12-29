@@ -9,11 +9,8 @@ use http::StatusCode;
 use mast_access::credential::CredentialGuard;
 use mast_broker::GenericLoginPayload;
 use mast_core::*;
-use mast_mcp::{
-    ClientMetadataDocument, OAuth21ClientSecretPayload, OAuthCallbackMode, OAuthFlowOptions,
-    StaticSecretPayload, service_egress_policy, static_client_scopes,
-};
-use mast_store::{CredentialInvalidation, OAuthFlowRepo, ServicePatch, ServiceRepo, UserRepo};
+use mast_mcp::{ClientMetadataDocument, OAuthCallbackMode, OAuthFlowOptions, StaticSecretPayload};
+use mast_store::{OAuthFlowRepo, ServiceRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -25,10 +22,11 @@ use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{discovered_tools, service_dto, tool_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::service_config::{
-    self, InjectionDefaults, ProxyConfigBody, is_loopback, require_egress_admin,
-    require_loopback_admin,
+    self, InjectionDefaults, ProxyConfigBody, is_loopback, parse_upstream_url,
 };
+use crate::service_edit::{self, EditBody, EditImpact};
 use crate::state::AppState;
+use crate::static_oauth_client::OAuthClientBody;
 use crate::vault_keys::{audit_user, validate_slug};
 
 pub async fn list(
@@ -51,64 +49,6 @@ pub struct StaticSecretBody {
     /// Separate encrypted cookie value (`http_upstream` only) injected under
     /// `proxy_config.cookie_name` alongside a header/placeholder secret.
     cookie_value: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct OAuthClientBody {
-    client_id: String,
-    client_secret: Option<String>,
-    /// On PATCH, when `client_secret` is omitted and `preserve_client_secret` is true,
-    /// carry forward the currently stored `Oauth21Client` secret instead of clearing it.
-    #[serde(default)]
-    preserve_client_secret: bool,
-    #[serde(default)]
-    scopes: Vec<String>,
-    authorize_url: Option<String>,
-    token_url: Option<String>,
-    issuer: Option<String>,
-    token_auth_method: Option<String>,
-}
-
-impl OAuthClientBody {
-    /// Whether this names exactly the saved endpoints, so that using it neither runs
-    /// discovery nor contacts anything new.
-    fn keeps_endpoints(&self, saved: &OAuth21ClientSecretPayload) -> bool {
-        let same = |raw: &Option<String>, saved: Option<&str>| {
-            let raw = raw.as_deref().map(str::trim).filter(|raw| !raw.is_empty());
-            let normalized = raw.and_then(|raw| Url::parse(raw).ok()).map(String::from);
-            raw.is_some() == normalized.is_some()
-                && (normalized.as_deref() == saved || raw == saved)
-        };
-        same(&self.authorize_url, Some(&saved.authorization_endpoint))
-            && same(&self.token_url, Some(&saved.token_endpoint))
-            && same(&self.issuer, saved.issuer.as_deref())
-    }
-}
-
-fn parse_oauth_token_auth_method(raw: Option<&str>) -> ApiResult<bool> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        None | Some("post") | Some("client_secret_post") => Ok(false),
-        Some("basic") | Some("client_secret_basic") => Ok(true),
-        Some(_) => Err(ApiError::validation(
-            "oauth_client.token_auth_method must be 'post' or 'basic'",
-        )),
-    }
-}
-
-fn validate_oauth_url(field: &str, raw: &str) -> ApiResult<String> {
-    let url = Url::parse(raw.trim())
-        .map_err(|_| ApiError::validation(format!("{field} is not a valid URL")))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ApiError::validation(format!(
-            "{field} must be an http(s) URL without credentials or fragment"
-        )));
-    }
-    Ok(url.to_string())
 }
 
 /// Generic login item. Moved straight into a zeroizing [`GenericLoginPayload`].
@@ -207,26 +147,6 @@ fn supported_auth_mode(kind: ServiceKind, mode: AuthMode) -> bool {
         ServiceKind::SshTarget => matches!(mode, AuthMode::SshCa | AuthMode::None),
         ServiceKind::GenericSecret => matches!(mode, AuthMode::HttpBasic | AuthMode::None),
     }
-}
-
-fn parse_upstream_url(raw: &str) -> ApiResult<String> {
-    let url = Url::parse(raw.trim())
-        .map_err(|_| ApiError::validation("upstream_url is not a valid URL"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(ApiError::validation(
-            "upstream_url must be an https URL (or http on loopback) without credentials",
-        ));
-    }
-    if url.scheme() == "http" && !is_loopback(&url) {
-        return Err(ApiError::validation(
-            "non-loopback upstream_url must use https",
-        ));
-    }
-    Ok(url.to_string())
 }
 
 pub async fn create(
@@ -546,88 +466,6 @@ async fn store_static_secret(
     Ok(())
 }
 
-async fn prepare_oauth_client(
-    state: &AppState,
-    service: &Service,
-    client: OAuthClientBody,
-    existing_client: Option<&OAuth21ClientSecretPayload>,
-) -> ApiResult<OAuth21ClientSecretPayload> {
-    if service.auth_mode != AuthMode::Oauth21 {
-        return Err(ApiError::validation(
-            "oauth_client is only supported for auth_mode = oauth21",
-        ));
-    }
-    let client_id = client.client_id.trim().to_owned();
-    if client_id.is_empty() {
-        return Err(ApiError::validation("oauth_client.client_id is required"));
-    }
-    let scopes = static_client_scopes(&client.scopes)?;
-    let basic_auth = parse_oauth_token_auth_method(client.token_auth_method.as_deref())?;
-    let explicit_authorize = match client.authorize_url.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => {
-            Some(validate_oauth_url("oauth_client.authorize_url", raw)?)
-        }
-        _ => None,
-    };
-    let explicit_token = match client.token_url.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => Some(validate_oauth_url("oauth_client.token_url", raw)?),
-        _ => None,
-    };
-    let explicit_issuer = match client.issuer.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => Some(validate_oauth_url("oauth_client.issuer", raw)?),
-        _ => None,
-    };
-    let (authorization_endpoint, token_endpoint, issuer) =
-        match (explicit_authorize, explicit_token) {
-            (Some(authorize), Some(token)) => (authorize, token, explicit_issuer),
-            (authorize_opt, token_opt) => {
-                let upstream = service.upstream_url.as_deref().ok_or_else(|| {
-                    ApiError::validation("upstream_url is required for OAuth discovery")
-                })?;
-                let metadata = state
-                    .upstream_oauth
-                    .discover(upstream, &service_egress_policy(service)?)
-                    .await?;
-                (
-                    authorize_opt.unwrap_or(metadata.authorization_endpoint.clone()),
-                    token_opt.unwrap_or(metadata.token_endpoint.clone()),
-                    explicit_issuer.or(Some(metadata.issuer.clone())),
-                )
-            }
-        };
-    let client_secret = match client.client_secret.filter(|s| !s.is_empty()) {
-        Some(secret) => Some(secret),
-        None if client.preserve_client_secret => {
-            let Some(prev) = existing_client else {
-                return Err(ApiError::validation(
-                    "Cannot preserve client_secret without an existing static OAuth client on the same upstream",
-                ));
-            };
-            if prev.client_id != client_id || prev.token_endpoint != token_endpoint {
-                return Err(ApiError::validation(
-                    "Cannot preserve existing client_secret when client_id or token_url changes; provide a new client_secret or omit preserve_client_secret",
-                ));
-            }
-            prev.client_secret.clone()
-        }
-        None => None,
-    };
-    if basic_auth && client_secret.is_none() {
-        return Err(ApiError::validation(
-            "oauth_client.token_auth_method 'basic' requires client_secret",
-        ));
-    }
-    Ok(OAuth21ClientSecretPayload {
-        client_id,
-        client_secret,
-        authorization_endpoint,
-        token_endpoint,
-        issuer,
-        scopes,
-        basic_auth,
-    })
-}
-
 async fn store_oauth_client(
     state: &AppState,
     guard: &CredentialGuard,
@@ -635,7 +473,7 @@ async fn store_oauth_client(
     client: OAuthClientBody,
     now: i64,
 ) -> ApiResult<()> {
-    let payload = prepare_oauth_client(state, service, client, None).await?;
+    let payload = client.check(service, None)?.resolve(state, service).await?;
     state
         .credentials
         .store(
@@ -661,150 +499,34 @@ pub async fn get(
     ))
 }
 
-#[derive(Deserialize)]
-pub struct PatchBody {
-    display_name: Option<String>,
-    upstream_url: Option<String>,
-    mcp_transport: Option<String>,
-    audit_redaction_mode: Option<String>,
-    enabled: Option<bool>,
-    proxy_config: Option<ProxyConfigBody>,
-    oauth_client: Option<OAuthClientBody>,
-}
-
 pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<PatchBody>,
+    ApiJson(body): ApiJson<EditBody>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     // Authorize first so strangers cannot hold the lock, then re-read under it.
     let (_, service) = editable_service(&state, &auth, &id).await?;
     let guard = state.credentials.lock(&service.id).await;
-    let (vault, mut service) = editable_service(&state, &auth, &id).await?;
-    // The Admin opened private addresses for these endpoints, not for any an editor picks.
-    // Judged by the saved settings, before this request changes or contacts anything.
-    let endpoints_locked = auth.user.role != UserRole::Admin
-        && service_egress_policy(&service).map_or(true, |policy| policy.has_overrides());
-    if endpoints_locked && let Some(client) = &body.oauth_client {
-        let saved = state.oauth.read_oauth_client(&service).await?;
-        require_egress_admin(
-            &auth,
-            !saved.is_some_and(|saved| client.keeps_endpoints(&saved)),
-        )?;
-    }
-    if let Some(name) = body.display_name {
-        if name.trim().is_empty() {
-            return Err(ApiError::validation("display_name cannot be empty"));
-        }
-        service.display_name = name.trim().to_owned();
-    }
-    let mut url_changed = false;
-    if let Some(url) = body.upstream_url {
-        let parsed = parse_upstream_url(&url)?;
-        require_loopback_admin(&auth, Some(&parsed))?;
-        if service.upstream_url.as_deref() != Some(parsed.as_str()) {
-            require_egress_admin(&auth, endpoints_locked)?;
-            url_changed = true;
-            service.upstream_url = Some(parsed);
-        }
-    }
-    if let Some(raw) = body.mcp_transport {
-        service.mcp_transport = Some(
-            McpTransport::parse(&raw)
-                .ok_or_else(|| ApiError::validation("unsupported mcp_transport"))?,
-        );
-    }
-    if let Some(raw) = body.audit_redaction_mode {
-        service.audit_redaction_mode = AuditRedactionMode::parse(&raw)
-            .ok_or_else(|| ApiError::validation("unsupported audit_redaction_mode"))?;
-    }
-    if let Some(enabled) = body.enabled {
-        service.enabled = enabled;
-    }
-    let proxy_config_updated = body.proxy_config.is_some();
-    let mut hosts_widened = false;
-    if let Some(proxy_patch) = body.proxy_config {
-        let patched = service_config::patched(&auth, &service, proxy_patch)?;
-        service.config_json = patched.config_json;
-        // New egress targets: tokens and static secrets bound to the old ones must not reach
-        // them. A static OAuth client registration survives unless the upstream URL changed.
-        hosts_widened = patched.hosts_widened;
-    }
-    let now = now_ms();
-    let replacement_credential = match body.oauth_client {
-        Some(client) => {
-            state.keyring.get(&vault.id)?;
-            let existing_client = if !url_changed
-                && client.preserve_client_secret
-                && client.client_secret.as_deref().is_none_or(str::is_empty)
-            {
-                state.oauth.read_oauth_client(&service).await?
-            } else {
-                None
-            };
-            let payload =
-                prepare_oauth_client(&state, &service, client, existing_client.as_ref()).await?;
-            Some(state.credentials.seal(
-                &guard,
-                &service,
-                CredentialKind::Oauth21Client,
-                &payload,
-                None,
-                now,
-            )?)
-        }
-        None => None,
-    };
-    let oauth_client_updated = replacement_credential.is_some();
-    let invalidation = if url_changed {
-        CredentialInvalidation::All
-    } else if hosts_widened || oauth_client_updated {
-        CredentialInvalidation::TokensOnly
-    } else {
-        CredentialInvalidation::None
-    };
-    let endpoint_changed = invalidation != CredentialInvalidation::None;
-    service.updated_at = now;
-    if endpoint_changed {
-        service.discovered_tools_json = None;
-        service.tools_synced_at = None;
-    }
-    state
-        .store
-        .apply_service_patch(ServicePatch {
-            service: service.clone(),
-            invalidation,
-            clear_oauth_flows: endpoint_changed,
-            expire_approvals_and_leases: url_changed || hosts_widened,
-            clear_discovered_tools: endpoint_changed,
-            replacement_credential,
-        })
-        .await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "service.updated",
-        AuditDecision::Info,
-        if endpoint_changed {
-            "service endpoint or OAuth client changed; bound credentials invalidated"
-        } else {
-            "service updated"
-        },
-        Some(&vault.id),
-        Some(&service.id),
-        json!({
-            "enabled": service.enabled,
-            "credentials_invalidated": endpoint_changed,
-            "proxy_config_updated": proxy_config_updated,
-            "oauth_client_updated": oauth_client_updated,
-        }),
-    )
-    .await?;
+    let (vault, service) = editable_service(&state, &auth, &id).await?;
+    let plan = service_edit::plan(&state, &auth, service, body).await?;
+    let service = plan.save(&state, &auth, &guard).await?;
     Ok(Json(
         json!({ "service": service_dto(&state, &vault, &service).await? }),
     ))
+}
+
+/// What [`patch`] would do with the same body. Read-only, so it needs no step-up.
+pub async fn edit_preview(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<EditBody>,
+) -> ApiResult<Json<EditImpact>> {
+    let (_, service) = editable_service(&state, &auth, &id).await?;
+    let plan = service_edit::plan(&state, &auth, service, body).await?;
+    Ok(Json(plan.impact(&state).await?))
 }
 
 pub async fn delete(

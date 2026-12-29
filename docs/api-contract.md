@@ -163,6 +163,27 @@ type VaultDto = {
   - Storing any initial Credential (`static_secret`, `oauth_client`, `generic_login`, `generate_ssh_ca`) requires an unlocked Vault (`423 vault_locked`).
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
 - `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean`, `has_refresh_token?: boolean` (for unlocked OAuth 2.1 Services with stored tokens), and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
+  - `expected_service_revision?: string`: `409 conflict`, and nothing is saved, unless it is still the Service's `service_revision`. Send the one `edit-preview` returned, so that an edit reviewed for one endpoint is never applied to another.
+- `POST /api/v1/services/:id/edit-preview` → `ServiceEditPreviewResponse`
+  Body: the body of `PATCH /api/v1/services/:id`
+  ```ts
+  {
+    service_revision: string;           // of the Service as it is
+    hosts_widened: boolean;             // it could reach a host it cannot reach now
+    credentials_invalidated: boolean;   // a stored Credential would be deleted, and not replaced
+    oauth_client_cleared: boolean;      // the static OAuth client is among them
+    oauth_flows_cleared: boolean;       // OAuth enrollments under way would have to start again
+    discovered_tools_cleared: boolean;  // there is a cached tool catalog, and it would be dropped
+    active_leases_revoked: number;      // Leases that could still be used
+    pending_approvals_expired: number;  // Approval Requests that could still be decided
+  }
+  ```
+  - What `PATCH` would cost if it were sent now. Both use the same decision, so the preview needs the same Vault `owner` or `editor` role (`403` for a plain `member`, `404` for others) and the same Admin rights for private and loopback egress, and refuses the same bodies with the same error (`409`, `422`, and `423` for an `oauth_client` while the Vault is locked).
+  - Saves nothing, writes no Audit Event, contacts no upstream and needs no step-up. `PATCH` discovers `oauth_client` endpoints that were left out, so it can still fail with `502`, or with `422` if a preserved secret belongs to another `token_url`.
+  - Clients need not send a new client secret to a preview, and SHOULD NOT: `oauth_client.client_secret_withheld: true` says that the `PATCH` will have a `client_secret`. Creating or changing a Service with it is refused with `422`.
+  - An `allowed_hosts` entry counts as widening unless the same entry, or the implied `upstream_url` host, was there before, even if a wildcard already covered it.
+  - `service_revision` does not cover the counts: Leases and Approval Requests created after the preview are revoked and expired too.
+  - Clients MUST take the cost of an edit from here, never work it out from the fields that changed, and MUST NOT save as if there were none when a preview fails.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
 - `GET /api/v1/services/:id/oauth/metadata` → `OAuthMetadataResponse`
   ```ts
@@ -400,7 +421,7 @@ type ServiceDto = {
 - All three writes check, under the database write lock, the caller's current Vault role and Agent ownership and every expectation sent. They write one Audit Event describing the committed state, and revoke every active Lease on the Grant. A write that changes nothing keeps rule IDs and Leases and is not audited.
 - Expectations (`409 conflict` on mismatch, and nothing is saved). Clients that read, edit and write back SHOULD send both revisions, and reload on `409`:
   - `expected_grant_revision`: `GrantDto.grant_revision`. Covers settings, revocation, expiry and rules, including an empty rule set.
-  - `expected_service_revision`: from `ServiceDto`, the presets or the preview.
+  - `expected_service_revision`: from `ServiceDto`, the presets or the policy preview.
   - `expected_rule_ids`: the rule IDs the edit started from, in any order. Kept for compatibility; it misses changed settings.
 - Rule limits (`422 validation_error`; for a single rule, naming it and setting `details.rule_index`): at most 2000 rules, and 1 MiB (1048576 bytes) of capabilities and constraints in total, counting every copy made by `constraints_from`; `capability` 1-256 bytes with no surrounding whitespace; `priority` within ±(2^53 - 1); constraints may only use `arg_equals`, `arg_prefix`, `arg_allowed_values` and `forbidden_keys`, and only exactly comparable numbers (below). `max_pending_approvals` is 1-100 (default 3) and `deny_cooldown_seconds` 0-86400 (default 300).
 - **Numbers in constraints.** Numbers written without a fraction or exponent are 64-bit integers and compare exactly (`-0` is refused with `422` because JSON decoders represent it as float `-0.0`; write `0` or `-0.0` explicitly). All others are double-precision and must be below 2^53 in magnitude, where neighbouring integers would start to share one value. `9007199254740993.0`, `9007199254740993e0` and integers beyond 64 bits are refused with `422`, naming the field (`arg_equals.id`), instead of being rounded to a different identifier. Other fractions round to the nearest double, in the rule and in the call alike. An integer and a decimal are different values: a rule for `1` does not match a call sending `1.0`, so guard identifiers with an Allow for the expected values rather than a Deny for one.
@@ -872,6 +893,7 @@ type VaultMemberDto = {
   - For `http_upstream` Services, OAuth 2.1 flows omit the MCP-specific RFC 8707 `resource` parameter, preserve non-reserved query parameters on `authorize_url` (e.g. `?access_type=offline&prompt=consent`), and accept unsolicited RFC 9207 `iss` callback parameters when `oauth_client.issuer` is omitted (strict equality still applies whenever `issuer` is set or discovered via DCR).
   - `PATCH /api/v1/services/:id` accepts optional `proxy_config` (partial merge for `http_upstream` Services, and the egress settings of `mcp_remote` Services; private CIDRs / loopback still require Admin) and `oauth_client` (for `auth_mode = oauth21`, requiring an unlocked Vault).
   - `mast apply` and `mast service add` support `allowed_hosts` (`--allowed-host`) and static OAuth client fields (`oauth_client_id_env`, `oauth_client_secret_env`, `oauth_scopes`, `oauth_authorize_url`, `oauth_token_url`, `oauth_issuer`, `oauth_token_auth_method`).
+  - `mast apply` asks `edit-preview` about every existing Service it would change before it saves anything, and stops if one cannot be previewed. It warns about what the edits cost, and on a terminal asks first unless `--yes` is given; without a terminal it warns and goes on. Each edit is saved with the previewed `expected_service_revision`. `--dry-run` prints which Services would be created or changed, with the impact of each change, and saves nothing; with `--json`: `{ "dry_run": true, "services": { "service": string, "action": "create" | "update" | "none", "changes"?: string[], "impact"?: ServiceEditPreviewResponse }[] }`.
 
 ---
 

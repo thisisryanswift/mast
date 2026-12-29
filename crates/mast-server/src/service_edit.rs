@@ -1,0 +1,277 @@
+//! Editing a Service: whether an edit is allowed, what it changes, and what it costs.
+//!
+//! [`plan`] is the only place that decides this. `PATCH /services/:id` carries its plan out
+//! with [`EditPlan::save`], and `POST /services/:id/edit-preview` describes it with
+//! [`EditPlan::impact`], so a client never has to work out the cost of an edit by itself.
+
+use mast_access::credential::CredentialGuard;
+use mast_core::*;
+use mast_mcp::service_egress_policy;
+use mast_store::{CredentialInvalidation, ServicePatch, ServiceRepo};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::auth::AuthUser;
+use crate::error::{ApiError, ApiResult};
+use crate::service_config::{
+    self, ProxyConfigBody, parse_upstream_url, require_egress_admin, require_loopback_admin,
+};
+use crate::state::AppState;
+use crate::static_oauth_client::{CheckedClient, OAuthClientBody};
+use crate::vault_keys::audit_user;
+
+/// An edit as requested. Fields left out keep their value.
+#[derive(Deserialize)]
+pub struct EditBody {
+    display_name: Option<String>,
+    upstream_url: Option<String>,
+    mcp_transport: Option<String>,
+    audit_redaction_mode: Option<String>,
+    enabled: Option<bool>,
+    proxy_config: Option<ProxyConfigBody>,
+    oauth_client: Option<OAuthClientBody>,
+    /// [`service_revision`] the edit was reviewed against.
+    expected_service_revision: Option<String>,
+}
+
+/// An allowed edit that has not been saved.
+pub struct EditPlan {
+    before: Service,
+    after: Service,
+    oauth_client: Option<CheckedClient>,
+    proxy_config_updated: bool,
+    effects: Effects,
+}
+
+/// What saving does besides updating the Service, whether or not there is anything to lose.
+#[derive(Clone, Copy)]
+struct Effects {
+    /// The Service can reach a host it could not reach before.
+    hosts_widened: bool,
+    invalidation: CredentialInvalidation,
+    /// Approvers decided on calls to the hosts the Service had until now.
+    ends_approvals: bool,
+}
+
+impl Effects {
+    fn of(before: &Service, after: &Service, replaces_oauth_client: bool) -> Self {
+        let moved = before.upstream_url != after.upstream_url;
+        let reachable = service_config::effective_hosts(before);
+        let hosts_widened = service_config::effective_hosts(after)
+            .iter()
+            .any(|host| !reachable.contains(host));
+        Self {
+            hosts_widened,
+            // Tokens and static secrets bound to the old targets must not reach new ones. A
+            // static OAuth client registration survives unless the upstream URL changed.
+            invalidation: if moved {
+                CredentialInvalidation::All
+            } else if hosts_widened || replaces_oauth_client {
+                CredentialInvalidation::TokensOnly
+            } else {
+                CredentialInvalidation::None
+            },
+            ends_approvals: moved || hosts_widened,
+        }
+    }
+
+    /// Enrollments under way and the tool catalog belong to the previous binding.
+    fn resets_binding(self) -> bool {
+        self.invalidation != CredentialInvalidation::None
+    }
+}
+
+/// What an edit would cost if it were saved now. Never says anything about a secret but
+/// whether one is lost.
+#[derive(Serialize)]
+pub struct EditImpact {
+    /// Of the Service as it is, to send as `expected_service_revision` when saving.
+    service_revision: String,
+    hosts_widened: bool,
+    /// At least one stored Credential would be deleted, and not replaced.
+    credentials_invalidated: bool,
+    /// The static OAuth client is among them.
+    oauth_client_cleared: bool,
+    oauth_flows_cleared: bool,
+    discovered_tools_cleared: bool,
+    active_leases_revoked: i64,
+    pending_approvals_expired: i64,
+}
+
+/// Decides on `body` for `service`, which the caller may edit. Writes nothing, contacts no
+/// upstream, and does not restart the Vault's idle timer.
+pub async fn plan(
+    state: &AppState,
+    auth: &AuthUser,
+    service: Service,
+    body: EditBody,
+) -> ApiResult<EditPlan> {
+    let before = service;
+    if body
+        .expected_service_revision
+        .is_some_and(|expected| expected != service_revision(&before))
+    {
+        return Err(ApiError::conflict(
+            "the Service changed since this edit was reviewed; review it again",
+        ));
+    }
+    // The Admin opened private addresses for these endpoints, not for any an editor picks.
+    // Judged by the saved settings, before this request changes or contacts anything.
+    let endpoints_locked = auth.user.role != UserRole::Admin
+        && service_egress_policy(&before).map_or(true, |policy| policy.has_overrides());
+    if endpoints_locked && let Some(client) = &body.oauth_client {
+        let saved = state.oauth.read_oauth_client(&before).await?;
+        require_egress_admin(
+            auth,
+            !saved.is_some_and(|saved| client.keeps_endpoints(&saved)),
+        )?;
+    }
+    let mut after = before.clone();
+    if let Some(name) = body.display_name {
+        if name.trim().is_empty() {
+            return Err(ApiError::validation("display_name cannot be empty"));
+        }
+        after.display_name = name.trim().to_owned();
+    }
+    if let Some(url) = body.upstream_url {
+        let parsed = parse_upstream_url(&url)?;
+        require_loopback_admin(auth, Some(&parsed))?;
+        if before.upstream_url.as_deref() != Some(parsed.as_str()) {
+            require_egress_admin(auth, endpoints_locked)?;
+            after.upstream_url = Some(parsed);
+        }
+    }
+    if let Some(raw) = body.mcp_transport {
+        after.mcp_transport = Some(
+            McpTransport::parse(&raw)
+                .ok_or_else(|| ApiError::validation("unsupported mcp_transport"))?,
+        );
+    }
+    if let Some(raw) = body.audit_redaction_mode {
+        after.audit_redaction_mode = AuditRedactionMode::parse(&raw)
+            .ok_or_else(|| ApiError::validation("unsupported audit_redaction_mode"))?;
+    }
+    if let Some(enabled) = body.enabled {
+        after.enabled = enabled;
+    }
+    let proxy_config_updated = body.proxy_config.is_some();
+    if let Some(proxy_patch) = body.proxy_config {
+        after.config_json = service_config::patched(auth, &after, proxy_patch)?;
+    }
+    let oauth_client = match body.oauth_client {
+        Some(client) => {
+            state.keyring.peek(&after.vault_id)?;
+            // A secret given for one upstream is never carried over to another.
+            let existing = if client.keeps_secret() && before.upstream_url == after.upstream_url {
+                state.oauth.read_oauth_client(&before).await?
+            } else {
+                None
+            };
+            Some(client.check(&after, existing.as_ref())?)
+        }
+        None => None,
+    };
+    let effects = Effects::of(&before, &after, oauth_client.is_some());
+    Ok(EditPlan {
+        before,
+        after,
+        oauth_client,
+        proxy_config_updated,
+        effects,
+    })
+}
+
+impl EditPlan {
+    /// What there is to lose right now, and would be lost by saving.
+    pub async fn impact(&self, state: &AppState) -> ApiResult<EditImpact> {
+        let stored = state
+            .store
+            .count_service_bindings(&self.before.id, now_ms())
+            .await?;
+        let Effects {
+            hosts_widened,
+            invalidation,
+            ends_approvals,
+        } = self.effects;
+        let resets = self.effects.resets_binding();
+        let oauth_client_cleared = invalidation == CredentialInvalidation::All
+            && self.oauth_client.is_none()
+            && stored.oauth_clients > 0;
+        let ended = |count: i64| if ends_approvals { count } else { 0 };
+        Ok(EditImpact {
+            service_revision: service_revision(&self.before),
+            hosts_widened,
+            credentials_invalidated: oauth_client_cleared
+                || (resets && stored.other_credentials > 0),
+            oauth_client_cleared,
+            oauth_flows_cleared: resets && stored.pending_oauth_flows > 0,
+            discovered_tools_cleared: resets && self.before.discovered_tools_json.is_some(),
+            active_leases_revoked: ended(stored.active_leases),
+            pending_approvals_expired: ended(stored.pending_approvals),
+        })
+    }
+
+    /// Carries the edit out and audits it. `guard` must have been held since before the
+    /// Service was read. Returns the Service as saved.
+    pub async fn save(
+        self,
+        state: &AppState,
+        auth: &AuthUser,
+        guard: &CredentialGuard,
+    ) -> ApiResult<Service> {
+        let mut service = self.after;
+        let replacement_credential = match self.oauth_client {
+            Some(client) => {
+                let payload = client.resolve(state, &service).await?;
+                Some(state.credentials.seal(
+                    guard,
+                    &service,
+                    CredentialKind::Oauth21Client,
+                    &payload,
+                    None,
+                    now_ms(),
+                )?)
+            }
+            None => None,
+        };
+        let oauth_client_updated = replacement_credential.is_some();
+        let resets = self.effects.resets_binding();
+        service.updated_at = now_ms();
+        if resets {
+            service.discovered_tools_json = None;
+            service.tools_synced_at = None;
+        }
+        state
+            .store
+            .apply_service_patch(ServicePatch {
+                service: service.clone(),
+                invalidation: self.effects.invalidation,
+                clear_oauth_flows: resets,
+                expire_approvals_and_leases: self.effects.ends_approvals,
+                clear_discovered_tools: resets,
+                replacement_credential,
+            })
+            .await?;
+        audit_user(
+            &*state.store,
+            &auth.user.id,
+            "service.updated",
+            AuditDecision::Info,
+            if resets {
+                "service endpoint or OAuth client changed; bound credentials invalidated"
+            } else {
+                "service updated"
+            },
+            Some(&service.vault_id),
+            Some(&service.id),
+            json!({
+                "enabled": service.enabled,
+                "credentials_invalidated": resets,
+                "proxy_config_updated": self.proxy_config_updated,
+                "oauth_client_updated": oauth_client_updated,
+            }),
+        )
+        .await?;
+        Ok(service)
+    }
+}

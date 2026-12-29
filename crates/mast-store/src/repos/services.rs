@@ -7,7 +7,8 @@ use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
-    CredentialInvalidation, CredentialRepo, OAuthFlowRepo, ServicePatch, ServiceRepo,
+    CredentialInvalidation, CredentialRepo, OAuthFlowRepo, ServiceBindings, ServicePatch,
+    ServiceRepo,
 };
 
 #[async_trait]
@@ -311,6 +312,47 @@ impl ServiceRepo for SqliteStore {
             .map_err(map_sqlx)?;
         }
         tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn count_service_bindings(
+        &self,
+        id: &ServiceId,
+        now_ms: i64,
+    ) -> MastResult<ServiceBindings> {
+        let (
+            oauth_clients,
+            other_credentials,
+            pending_oauth_flows,
+            pending_approvals,
+            active_leases,
+        ) = sqlx::query_as(
+            "SELECT \
+                 (SELECT COUNT(*) FROM credentials \
+                     WHERE service_id = ?1 AND credential_kind = ?2), \
+                 (SELECT COUNT(*) FROM credentials \
+                     WHERE service_id = ?1 AND credential_kind <> ?2), \
+                 (SELECT COUNT(*) FROM oauth_pending_flows \
+                     WHERE service_id = ?1 AND expires_at > ?3), \
+                 (SELECT COUNT(*) FROM approval_requests \
+                     WHERE service_id = ?1 AND status = 'pending' AND expires_at > ?3), \
+                 (SELECT COUNT(*) FROM ephemeral_leases \
+                     WHERE grant_id IN (SELECT id FROM grants WHERE service_id = ?1) \
+                     AND revoked_at IS NULL AND expires_at > ?3 \
+                     AND (remaining_uses IS NULL OR remaining_uses > 0))",
+        )
+        .bind(id.as_str())
+        .bind(CredentialKind::Oauth21Client.as_str())
+        .bind(now_ms)
+        .fetch_one(self.pool())
+        .await
+        .map_err(map_sqlx)?;
+        Ok(ServiceBindings {
+            oauth_clients,
+            other_credentials,
+            pending_oauth_flows,
+            pending_approvals,
+            active_leases,
+        })
     }
 
     async fn update_service_discovered_tools(

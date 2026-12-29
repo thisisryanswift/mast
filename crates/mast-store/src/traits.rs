@@ -309,6 +309,19 @@ pub struct ServicePatch {
     pub replacement_credential: Option<Credential>,
 }
 
+/// What is bound to a Service at one moment, as [`ServiceRepo::count_service_bindings`] found it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceBindings {
+    pub oauth_clients: i64,
+    /// Credentials other than the static `oauth21_client`.
+    pub other_credentials: i64,
+    pub pending_oauth_flows: i64,
+    /// Neither decided nor past their expiry.
+    pub pending_approvals: i64,
+    /// Neither revoked, expired nor used up.
+    pub active_leases: i64,
+}
+
 #[async_trait]
 pub trait ServiceRepo: Send + Sync {
     async fn create_service(&self, service: &Service) -> MastResult<()>;
@@ -334,6 +347,13 @@ pub trait ServiceRepo: Send + Sync {
     /// Atomically applies a Service patch together with credential invalidation/replacement,
     /// pending OAuth flow cleanup, discovered-tool reset, and approval/lease revocation.
     async fn apply_service_patch(&self, patch: ServicePatch) -> MastResult<()>;
+    /// Read-only: counts what [`Self::apply_service_patch`] can take away from a Service, all of
+    /// it in one statement and so at one moment.
+    async fn count_service_bindings(
+        &self,
+        id: &ServiceId,
+        now_ms: i64,
+    ) -> MastResult<ServiceBindings>;
     /// Stores a catalog fetched from `synced`, the Service as it was when the sync began.
     /// `Conflict` if its configuration changed meanwhile, when the tools may be another
     /// endpoint's, or if another sync finished meanwhile, when they may be older.

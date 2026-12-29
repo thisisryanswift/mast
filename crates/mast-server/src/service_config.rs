@@ -81,41 +81,19 @@ pub fn initial(
     }
 }
 
-/// The result of [`patched`].
-pub struct PatchedConfig {
-    pub config_json: String,
-    /// The Service can now reach a host it could not reach before.
-    pub hosts_widened: bool,
-}
-
 /// Applies `patch` to the settings of `service`, whose `upstream_url` is already the new one.
 /// Fields the patch leaves out keep their value.
-pub fn patched(
-    auth: &AuthUser,
-    service: &Service,
-    patch: ProxyConfigBody,
-) -> ApiResult<PatchedConfig> {
+pub fn patched(auth: &AuthUser, service: &Service, patch: ProxyConfigBody) -> ApiResult<String> {
     match service.service_kind {
         ServiceKind::McpRemote => {
             let merged = McpEgressConfig::from_service(service)?.merge(patch)?;
             require_egress_admin(auth, merged.has_overrides())?;
-            Ok(PatchedConfig {
-                config_json: to_json(&merged)?,
-                hosts_widened: false,
-            })
+            to_json(&merged)
         }
         ServiceKind::HttpUpstream => {
-            let existing: HttpServiceConfig =
-                serde_json::from_str(&service.config_json).unwrap_or_default();
-            let upstream_url = service.upstream_url.as_deref();
-            let before = effective_hosts(&existing, upstream_url);
-            let merged = merge_http_config(existing, patch)?;
+            let merged = merge_http_config(http_config(service), patch)?;
             require_egress_admin(auth, http_overrides_egress(&merged))?;
-            let after = effective_hosts(&merged, upstream_url);
-            Ok(PatchedConfig {
-                config_json: to_json(&merged)?,
-                hosts_widened: after.iter().any(|host| !before.contains(host)),
-            })
+            to_json(&merged)
         }
         ServiceKind::SshTarget | ServiceKind::GenericSecret => Err(ApiError::validation(
             "proxy_config is only supported for http_upstream and mcp_remote services",
@@ -127,14 +105,25 @@ fn to_json(config: &impl Serialize) -> ApiResult<String> {
     serde_json::to_string(config).map_err(|_| ApiError::internal())
 }
 
-/// The hosts an `http_upstream` Service may be used for: those it lists, or else the one of
-/// its upstream URL.
-fn effective_hosts(config: &HttpServiceConfig, upstream_url: Option<&str>) -> Vec<String> {
-    if !config.allowed_hosts.is_empty() {
-        let listed = config.allowed_hosts.iter();
-        return listed.map(|h| h.trim().to_ascii_lowercase()).collect();
+fn http_config(service: &Service) -> HttpServiceConfig {
+    serde_json::from_str(&service.config_json).unwrap_or_default()
+}
+
+/// The hosts a Service may be used for: those an `http_upstream` Service lists, or else the one
+/// of its upstream URL.
+pub fn effective_hosts(service: &Service) -> Vec<String> {
+    if service.service_kind == ServiceKind::HttpUpstream {
+        let listed = http_config(service).allowed_hosts;
+        if !listed.is_empty() {
+            return listed
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect();
+        }
     }
-    upstream_url
+    service
+        .upstream_url
+        .as_deref()
         .and_then(|raw| Url::parse(raw).ok())
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
         .into_iter()
@@ -374,6 +363,27 @@ pub fn require_egress_admin(auth: &AuthUser, has_overrides: bool) -> ApiResult<(
         ));
     }
     Ok(())
+}
+
+/// The normalized `upstream_url` of anything but an SSH host group.
+pub fn parse_upstream_url(raw: &str) -> ApiResult<String> {
+    let url = Url::parse(raw.trim())
+        .map_err(|_| ApiError::validation("upstream_url is not a valid URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ApiError::validation(
+            "upstream_url must be an https URL (or http on loopback) without credentials",
+        ));
+    }
+    if url.scheme() == "http" && !is_loopback(&url) {
+        return Err(ApiError::validation(
+            "non-loopback upstream_url must use https",
+        ));
+    }
+    Ok(url.to_string())
 }
 
 pub fn is_loopback(url: &Url) -> bool {

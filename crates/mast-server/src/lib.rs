@@ -10,8 +10,10 @@ pub mod error;
 pub mod mfa_login;
 pub mod routes;
 pub mod service_config;
+pub mod service_edit;
 pub mod spa;
 pub mod state;
+pub mod static_oauth_client;
 pub mod vault_keys;
 
 use axum::Router;
@@ -136,6 +138,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/services/{id}/tools/sync", post(services::tools_sync))
         .route("/services/{id}/presets", get(presets::get))
         .route("/services/{id}/policy-preview", post(presets::preview))
+        .route("/services/{id}/edit-preview", post(services::edit_preview))
         .route(
             "/services/{id}/credential",
             put(services::rotate_credential),

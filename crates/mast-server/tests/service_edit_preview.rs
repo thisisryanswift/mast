@@ -1,0 +1,641 @@
+//! `POST /services/:id/edit-preview`: it says what the same `PATCH` then does, refuses what
+//! that would refuse, and changes nothing.
+
+use mast_core::*;
+use mast_store::{ApprovalRepo, CredentialRepo, GrantRepo, OAuthFlowRepo, ServiceRepo};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+mod common;
+use common::{Cookie, Harness, Reply, id_of};
+
+const SECRET: &str = "client-secret-never-returned";
+const AUTHORIZE: &str = "https://auth.example.test/authorize";
+const TOKEN: &str = "https://auth.example.test/token";
+
+/// A static OAuth client with `changes` applied to it.
+fn client(changes: Value) -> Value {
+    let mut client = json!({
+        "client_id": "cid", "client_secret": SECRET, "scopes": ["read"],
+        "authorize_url": AUTHORIZE, "token_url": TOKEN,
+    });
+    for (name, value) in changes.as_object().unwrap() {
+        client[name] = value.clone();
+    }
+    client
+}
+
+/// What a Service is created with. All of them reach `api.example.test` only.
+fn service(slug: &str, kind: &str) -> Value {
+    let mut service = json!({
+        "slug": slug, "display_name": "API", "service_kind": "http_upstream",
+        "upstream_url": "https://api.example.test/v1",
+    });
+    let more = match kind {
+        "http_static" => json!({
+            "auth_mode": "static_header",
+            "static_secret": { "header_name": "X-Api-Key", "value": "bound-secret" },
+        }),
+        "http_open" => json!({ "auth_mode": "none" }),
+        "http_oauth" => json!({ "auth_mode": "oauth21", "oauth_client": client(json!({})) }),
+        "mcp_oauth" => json!({
+            "service_kind": "mcp_remote", "auth_mode": "oauth21",
+            "oauth_client": client(json!({})),
+        }),
+        other => panic!("{other}"),
+    };
+    for (name, value) in more.as_object().unwrap() {
+        service[name] = value.clone();
+    }
+    service
+}
+
+/// Creates a Service that has everything an edit can cost it: tokens if it uses OAuth, a
+/// pending OAuth flow, a tool catalog, three live Approval Requests and an expired one, and two
+/// usable Leases, an expired one and one that is used up.
+async fn seeded(h: &mut Harness, vault_id: &str, slug: &str, kind: &str) -> String {
+    let created = h.create_service(vault_id, service(slug, kind)).await;
+    let id = id_of(&created);
+    let agent = h.create_agent(slug).await;
+    let grant = h.grant(&agent, &id, json!([])).await;
+    let store = h.state.store.clone();
+    let grant_id = GrantId::from(id_of(&grant).as_str());
+    let grant = store.get_grant_by_id(&grant_id).await.unwrap().unwrap();
+    let stored = stored_service(h, &id).await;
+    let now = now_ms();
+
+    if kind.ends_with("oauth") {
+        let guard = h.state.credentials.lock(&stored.id).await;
+        let tokens = json!({ "access_token": "bound-token" });
+        let slot = CredentialKind::Oauth21Tokens;
+        h.state
+            .credentials
+            .store(&guard, &stored, slot, &tokens, None, now)
+            .await
+            .unwrap();
+    }
+    let flow = OAuthPendingFlow {
+        state: format!("flow-{slug}"),
+        service_id: stored.id.clone(),
+        initiated_by_user: grant.granted_by_user_id.clone(),
+        pkce_verifier_enc: vec![1],
+        redirect_uri: "https://mast.example.test/oauth/callback".into(),
+        issuer: None,
+        token_endpoint: TOKEN.into(),
+        client_id: "cid".into(),
+        client_secret_enc: None,
+        expires_at: now + 600_000,
+        created_at: now,
+    };
+    store.create_oauth_flow(&flow).await.unwrap();
+    let tools = r#"[{"name":"get_thing","description":null}]"#;
+    store
+        .update_service_discovered_tools(&stored, Some(tools), now)
+        .await
+        .unwrap();
+    let url = stored.upstream_url.as_deref();
+    for (n, (expires_at, remaining_uses)) in [
+        (now + 600_000, None),
+        (now + 600_000, Some(1)),
+        (now - 1, None),
+        (now + 600_000, Some(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = ApprovalRequest {
+            id: ApprovalRequestId::new(),
+            grant_id: grant.id.clone(),
+            agent_id: grant.agent_id.clone(),
+            service_id: stored.id.clone(),
+            approver_user_id: grant.granted_by_user_id.clone(),
+            capability: "get_thing".into(),
+            call_hash: vec![n as u8; 64],
+            sanitized_args_json: "{}".into(),
+            full_args_enc: None,
+            status: ApprovalStatus::Pending,
+            decision_scope: None,
+            decided_by_user_id: None,
+            decided_at: None,
+            consumed_at: None,
+            expires_at,
+            created_at: now,
+        };
+        store.create_approval_request(&request, url).await.unwrap();
+        let lease = EphemeralLease {
+            id: LeaseId::new(),
+            approval_request_id: request.id,
+            grant_id: grant.id.clone(),
+            capability: "get_thing".into(),
+            call_hash: None,
+            remaining_uses,
+            expires_at,
+            revoked_at: None,
+            created_at: now,
+        };
+        store.create_lease(&lease, url).await.unwrap();
+    }
+    id
+}
+
+async fn stored_service(h: &Harness, id: &str) -> Service {
+    let found = h.state.store.get_service_by_id(&ServiceId::from(id)).await;
+    found.unwrap().unwrap()
+}
+
+/// Everything an edit can touch, read back without the preview.
+#[derive(PartialEq)]
+struct Observed {
+    service: Value,
+    updated_at: i64,
+    credentials: Vec<(CredentialKind, Vec<u8>)>,
+    flow: bool,
+    pending_approvals: usize,
+    active_leases: usize,
+    audit: String,
+}
+
+impl Observed {
+    async fn of(h: &mut Harness, id: &str, slug: &str) -> Self {
+        let store = h.state.store.clone();
+        let stored = stored_service(h, id).await;
+        let filter = mast_store::GrantListFilter {
+            service_id: Some(stored.id.clone()),
+            ..Default::default()
+        };
+        let me = h.get("/auth/me").await.expect_status(StatusCode::OK);
+        let me = UserId::from(id_of(&me["user"]).as_str());
+        let grants = store.list_grants_for_user(&me, &filter).await.unwrap();
+        let mut active_leases = 0;
+        for grant in &grants {
+            let leases = store.list_active_leases(&grant.id, "get_thing", now_ms());
+            active_leases += leases.await.unwrap().len();
+        }
+        let pending = h.get("/approvals?status=pending").await;
+        let pending = pending.expect_status(StatusCode::OK);
+        let pending = pending["approvals"].as_array().unwrap().iter();
+        let credentials = store.list_credentials_for_service(&stored.id).await;
+        let service = h.get(&format!("/services/{id}")).await;
+        Self {
+            service: service.expect_status(StatusCode::OK),
+            updated_at: stored.updated_at,
+            credentials: credentials
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.credential_kind, c.ciphertext))
+                .collect(),
+            flow: {
+                let flow = store.get_oauth_flow(&format!("flow-{slug}")).await;
+                flow.unwrap().is_some()
+            },
+            pending_approvals: pending.filter(|a| a["service_slug"] == slug).count(),
+            active_leases,
+            audit: h.audit_text().await,
+        }
+    }
+
+    fn has(&self, kind: CredentialKind) -> bool {
+        self.credentials.iter().any(|(k, _)| *k == kind)
+    }
+
+    fn tools(&self) -> usize {
+        let tools = self.service["service"]["discovered_tools"].as_array();
+        tools.unwrap().len()
+    }
+
+    /// What was lost on the way to `after`, in the words of the preview.
+    fn cost(&self, after: &Self) -> Value {
+        let client = CredentialKind::Oauth21Client;
+        json!({
+            "credentials_invalidated":
+                self.credentials.iter().any(|(kind, _)| !after.has(*kind)),
+            "oauth_client_cleared": self.has(client) && !after.has(client),
+            "oauth_flows_cleared": self.flow && !after.flow,
+            "discovered_tools_cleared": self.tools() > 0 && after.tools() == 0,
+            "active_leases_revoked": self.active_leases - after.active_leases,
+            "pending_approvals_expired": self.pending_approvals - after.pending_approvals,
+        })
+    }
+}
+
+async fn preview(h: &mut Harness, id: &str, edit: &Value) -> Reply {
+    let path = format!("/services/{id}/edit-preview");
+    h.post(&path, edit.clone()).await
+}
+
+/// The contract's response, but for `service_revision`.
+fn impact(hosts: bool, credentials: bool, client: bool, reset: bool, ends: bool) -> Value {
+    json!({
+        "hosts_widened": hosts,
+        "credentials_invalidated": credentials,
+        "oauth_client_cleared": client,
+        "oauth_flows_cleared": reset,
+        "discovered_tools_cleared": reset,
+        "active_leases_revoked": if ends { 2 } else { 0 },
+        "pending_approvals_expired": if ends { 3 } else { 0 },
+    })
+}
+
+#[tokio::test]
+async fn a_preview_changes_nothing_and_says_what_the_patch_then_does() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let hosts = |hosts: Value| json!({ "proxy_config": { "allowed_hosts": hosts } });
+    let nothing = impact(false, false, false, false, false);
+    let widened = impact(true, true, false, true, true);
+
+    for (n, (what, kind, edit, expected)) in [
+        ("no change", "http_oauth", json!({}), nothing.clone()),
+        (
+            "settings that bind nothing",
+            "http_static",
+            json!({ "display_name": "New", "enabled": false, "audit_redaction_mode": "keys_only",
+                    "proxy_config": { "path_prefix": "/v1", "header_prefix": "Token " } }),
+            nothing.clone(),
+        ),
+        (
+            "a transport",
+            "mcp_oauth",
+            json!({ "mcp_transport": "legacy_sse" }),
+            nothing.clone(),
+        ),
+        (
+            "the same URL",
+            "http_static",
+            json!({ "upstream_url": " https://API.example.test/v1 " }),
+            nothing.clone(),
+        ),
+        (
+            "the implied host spelled out",
+            "http_static",
+            hosts(json!(["API.example.test"])),
+            nothing.clone(),
+        ),
+        (
+            "one more host",
+            "http_static",
+            hosts(json!(["api.example.test", "*.example.test"])),
+            widened.clone(),
+        ),
+        (
+            "one more host, keeping the OAuth client",
+            "http_oauth",
+            hosts(json!(["api.example.test", "other.example.test"])),
+            widened,
+        ),
+        (
+            "one more host without any Credential to lose",
+            "http_open",
+            hosts(json!(["other.example.test"])),
+            impact(true, false, false, true, true),
+        ),
+        (
+            "another path on the same host",
+            "http_oauth",
+            json!({ "upstream_url": "https://api.example.test/v2" }),
+            impact(false, true, true, true, true),
+        ),
+        (
+            "another host",
+            "mcp_oauth",
+            json!({ "upstream_url": "https://mcp.example.test/v1" }),
+            impact(true, true, true, true, true),
+        ),
+        (
+            "another host for a static secret",
+            "http_static",
+            json!({ "upstream_url": "https://new.example.test/" }),
+            impact(true, true, false, true, true),
+        ),
+        (
+            "a changed OAuth client",
+            "http_oauth",
+            json!({ "oauth_client": client(json!({ "client_id": "other" })) }),
+            impact(false, true, false, true, false),
+        ),
+        (
+            "the stored client secret kept",
+            "mcp_oauth",
+            json!({ "oauth_client": client(json!({
+                "client_secret": null, "preserve_client_secret": true, "scopes": ["write"],
+            })) }),
+            impact(false, true, false, true, false),
+        ),
+        (
+            "another host along with its OAuth client",
+            "http_oauth",
+            json!({ "upstream_url": "https://new.example.test/",
+                    "oauth_client": client(json!({ "client_id": "other" })) }),
+            impact(true, true, false, true, true),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slug = format!("s{n}");
+        let id = seeded(&mut h, &vault_id, &slug, kind).await;
+        let before = Observed::of(&mut h, &id, &slug).await;
+        assert_eq!((before.pending_approvals, before.active_leases), (3, 2));
+
+        let mut previewed = preview(&mut h, &id, &edit).await;
+        assert_eq!(
+            previewed.status,
+            StatusCode::OK,
+            "{what}: {}",
+            previewed.body
+        );
+        assert!(!previewed.body.to_string().contains(SECRET), "{what}");
+        let revision = previewed.body.as_object_mut().unwrap();
+        let revision = revision.remove("service_revision").unwrap();
+        assert_eq!(revision, before.service["service"]["service_revision"]);
+        assert_eq!(previewed.body, expected, "{what}");
+        let after_preview = Observed::of(&mut h, &id, &slug).await;
+        assert!(
+            before == after_preview,
+            "{what}: the preview changed something"
+        );
+
+        let mut reviewed = edit.clone();
+        reviewed["expected_service_revision"] = revision;
+        let patched = h.patch(&format!("/services/{id}"), reviewed).await;
+        assert_eq!(patched.status, StatusCode::OK, "{what}: {}", patched.body);
+        let after = Observed::of(&mut h, &id, &slug).await;
+        assert!(after.audit != before.audit, "{what}: PATCH is audited");
+        let mut told = previewed.body;
+        told.as_object_mut().unwrap().remove("hosts_widened");
+        assert_eq!(told, before.cost(&after), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn narrowing_the_hosts_costs_nothing_and_going_back_to_the_implied_one_does() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let mut listed = service("listed", "http_static");
+    listed["proxy_config"] = json!({ "allowed_hosts": ["a.example.test", "b.example.test"] });
+    let id = id_of(&h.create_service(&vault_id, listed).await);
+    for (hosts, widened) in [
+        (json!(["b.example.test"]), false),
+        (json!(["B.example.test", "a.example.test"]), false),
+        (json!([]), true),
+    ] {
+        let edit = json!({ "proxy_config": { "allowed_hosts": hosts } });
+        let told = preview(&mut h, &id, &edit).await;
+        let told = told.expect_status(StatusCode::OK);
+        assert_eq!(told["hosts_widened"], widened, "{hosts}");
+        assert_eq!(told["credentials_invalidated"], widened, "{hosts}");
+    }
+}
+
+/// Sends `edit` to both endpoints and asserts the same refusal.
+async fn both_refuse(h: &mut Harness, id: &str, edit: &Value, status: StatusCode) -> Value {
+    let previewed = preview(h, id, edit).await;
+    let patched = h.patch(&format!("/services/{id}"), edit.clone()).await;
+    assert_eq!(previewed.status, status, "{edit}: {}", previewed.body);
+    assert_eq!(patched.status, status, "{edit}: {}", patched.body);
+    assert_eq!(previewed.body, patched.body, "{edit}");
+    assert!(!previewed.body.to_string().contains(SECRET), "{edit}");
+    previewed.body["error"].clone()
+}
+
+#[tokio::test]
+async fn a_preview_refuses_every_edit_the_patch_refuses() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let id = seeded(&mut h, &vault_id, "oauth", "http_oauth").await;
+    let mcp = seeded(&mut h, &vault_id, "mcp", "mcp_oauth").await;
+    let plain = seeded(&mut h, &vault_id, "plain", "http_static").await;
+    let before = Observed::of(&mut h, &id, "oauth").await;
+    let with_client = |changes: Value| json!({ "oauth_client": client(changes) });
+    for (service, edit) in [
+        (&id, json!({ "display_name": " " })),
+        (&id, json!({ "display_name": 7 })),
+        (&id, json!({ "upstream_url": "not a url" })),
+        (&id, json!({ "upstream_url": "http://api.example.test" })),
+        (
+            &id,
+            json!({ "upstream_url": "https://user:pw@api.example.test" }),
+        ),
+        (&id, json!({ "mcp_transport": "carrier_pigeon" })),
+        (&id, json!({ "audit_redaction_mode": "none" })),
+        (&id, json!({ "proxy_config": { "allowed_hosts": ["*"] } })),
+        (
+            &id,
+            json!({ "proxy_config": { "allowed_cidrs": ["nonsense"] } }),
+        ),
+        (&id, json!({ "proxy_config": { "path_prefix": "/../x" } })),
+        (&id, json!({ "proxy_config": { "unknown": true } })),
+        (
+            &mcp,
+            json!({ "proxy_config": { "allowed_hosts": ["a.example.test"] } }),
+        ),
+        (&plain, with_client(json!({}))),
+        (&id, with_client(json!({ "client_id": " " }))),
+        (&id, with_client(json!({ "scopes": [""] }))),
+        (&id, with_client(json!({ "token_auth_method": "other" }))),
+        (
+            &id,
+            with_client(json!({ "token_url": "ftp://auth.example.test" })),
+        ),
+        (
+            &id,
+            with_client(json!({ "client_secret": "", "token_auth_method": "basic" })),
+        ),
+        (
+            &id,
+            with_client(
+                json!({ "client_secret": null, "preserve_client_secret": true,
+                                "client_id": "other" }),
+            ),
+        ),
+        (
+            &id,
+            with_client(
+                json!({ "client_secret": null, "preserve_client_secret": true,
+                                "token_url": "https://other.example.test/token" }),
+            ),
+        ),
+    ] {
+        let error = both_refuse(&mut h, service, &edit, StatusCode::UNPROCESSABLE_ENTITY).await;
+        assert_eq!(error["code"], "validation_error", "{edit}");
+    }
+    let stale = json!({ "display_name": "New", "expected_service_revision": "stale" });
+    let error = both_refuse(&mut h, &id, &stale, StatusCode::CONFLICT).await;
+    assert_eq!(error["code"], "conflict");
+    let after = Observed::of(&mut h, &id, "oauth").await;
+    assert!(before == after, "a refused edit changed something");
+}
+
+#[tokio::test]
+async fn a_preview_is_for_those_who_may_edit() {
+    let mut h = Harness::start().await;
+    let (_, personal) = h.setup_admin().await;
+    let vault = h
+        .create_vault(
+            json!({ "slug": "shared", "display_name": "Shared", "lock_policy": "auto_unlock" }),
+        )
+        .await;
+    let vault_id = id_of(&vault);
+    let id = id_of(
+        &h.create_service(&vault_id, service("api", "http_static"))
+            .await,
+    );
+    let mut private = service("private", "http_oauth");
+    private["proxy_config"] = json!({ "allowed_cidrs": ["10.0.0.0/8"] });
+    let private = id_of(&h.create_service(&vault_id, private).await);
+    let other = id_of(
+        &h.create_service(&personal, service("other", "http_static"))
+            .await,
+    );
+
+    let mut cookies: Vec<Cookie> = Vec::new();
+    for (name, role) in [
+        ("ed", Some("editor")),
+        ("mem", Some("member")),
+        ("out", None),
+    ] {
+        let (cookie, user_id, _) = h.invite_user(name, common::PASSWORD).await;
+        if let Some(role) = role {
+            h.add_member(&vault_id, &user_id, role).await;
+        }
+        cookies.push(cookie);
+    }
+    let admin = h.cookie.clone();
+    let [editor, member, outsider] = cookies.try_into().ok().unwrap();
+    let rename = json!({ "display_name": "New" });
+    let moved = json!({ "upstream_url": "https://new.example.test/" });
+
+    // Requests that say nothing about the Service, not even whether it exists.
+    for (cookie, id, status) in [
+        (None, &id, StatusCode::UNAUTHORIZED),
+        (member, &id, StatusCode::FORBIDDEN),
+        (outsider.clone(), &id, StatusCode::NOT_FOUND),
+        (outsider, &"missing".to_owned(), StatusCode::NOT_FOUND),
+        (editor.clone(), &other, StatusCode::NOT_FOUND),
+    ] {
+        h.cookie = cookie;
+        both_refuse(&mut h, id, &rename, status).await;
+    }
+
+    // Only an Admin opens private or loopback addresses, or moves what may reach them.
+    h.cookie = editor;
+    for (id, edit) in [
+        (
+            &id,
+            json!({ "proxy_config": { "allowed_cidrs": ["10.0.0.0/8"] } }),
+        ),
+        (&id, json!({ "proxy_config": { "allow_loopback": true } })),
+        (&id, json!({ "upstream_url": "http://127.0.0.1:9" })),
+        (&private, moved.clone()),
+        (
+            &private,
+            json!({ "oauth_client": client(json!({ "token_url": "https://new.example.test/" })) }),
+        ),
+    ] {
+        both_refuse(&mut h, id, &edit, StatusCode::FORBIDDEN).await;
+    }
+    for id in [&id, &private] {
+        let allowed = preview(&mut h, id, &rename).await;
+        assert_eq!(allowed.status, StatusCode::OK);
+    }
+
+    h.cookie = admin;
+    assert_eq!(
+        preview(&mut h, &private, &moved).await.status,
+        StatusCode::OK
+    );
+    let path = format!("/api/v1/services/{id}/edit-preview");
+    let forged = h.browser(Method::POST, &path).json(&moved);
+    assert_eq!(h.send(forged).await.status, StatusCode::FORBIDDEN);
+}
+
+/// Looking is not acting: only saving needs a recent step-up.
+#[tokio::test]
+async fn a_preview_needs_no_step_up() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let id = id_of(
+        &h.create_service(&vault_id, service("api", "http_static"))
+            .await,
+    );
+    h.set_step_up_age(24 * 3_600_000).await;
+    let edit = json!({ "upstream_url": "https://new.example.test/" });
+    let told = preview(&mut h, &id, &edit)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(told["credentials_invalidated"], true);
+    let refused = h.patch(&format!("/services/{id}"), edit).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.body["error"]["code"], "step_up_required");
+}
+
+#[tokio::test]
+async fn a_locked_vault_refuses_only_what_needs_its_key() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let vault = h
+        .create_vault(json!({ "slug": "ram", "display_name": "RAM", "lock_policy": "ram_locked" }))
+        .await;
+    let vault_id = id_of(&vault);
+    let id = id_of(
+        &h.create_service(&vault_id, service("api", "http_oauth"))
+            .await,
+    );
+    let locked = h.post(&format!("/vaults/{vault_id}/lock"), json!({})).await;
+    assert_eq!(locked.status, StatusCode::OK);
+
+    let edit = json!({ "oauth_client": client(json!({ "client_id": "other" })) });
+    both_refuse(&mut h, &id, &edit, StatusCode::LOCKED).await;
+    let moved = json!({ "upstream_url": "https://new.example.test/" });
+    let told = preview(&mut h, &id, &moved)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(told["oauth_client_cleared"], true);
+}
+
+/// A client can leave the secret out of a preview by saying that the `PATCH` will have one.
+#[tokio::test]
+async fn a_withheld_client_secret_is_for_previews_only() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let id = seeded(&mut h, &vault_id, "api", "http_oauth").await;
+    let mut replacement = client(json!({
+        "client_id": "other", "token_auth_method": "basic", "client_secret_withheld": true,
+    }));
+    replacement.as_object_mut().unwrap().remove("client_secret");
+    let edit = json!({ "oauth_client": replacement });
+    let told = preview(&mut h, &id, &edit)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(told["credentials_invalidated"], true);
+
+    let before = Observed::of(&mut h, &id, "api").await;
+    let refused = h.patch(&format!("/services/{id}"), edit.clone()).await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut created = service("new", "http_oauth");
+    created["oauth_client"] = edit["oauth_client"].clone();
+    let refused = h
+        .post(&format!("/vaults/{vault_id}/services"), created)
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(before == Observed::of(&mut h, &id, "api").await);
+}
+
+/// Endpoints left out of an OAuth client are discovered when it is saved, not before.
+#[tokio::test]
+async fn a_preview_contacts_no_upstream() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let mut local = service("local", "mcp_oauth");
+    local["upstream_url"] = format!("http://{}/mcp", upstream.local_addr().unwrap()).into();
+    let id = id_of(&h.create_service(&vault_id, local).await);
+    let edit = json!({ "oauth_client": { "client_id": "other" } });
+    let told = preview(&mut h, &id, &edit)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(told["oauth_client_cleared"], false);
+    let contacted = upstream.accept().unwrap_err();
+    assert_eq!(contacted.kind(), std::io::ErrorKind::WouldBlock);
+}
