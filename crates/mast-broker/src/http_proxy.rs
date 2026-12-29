@@ -5,6 +5,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
 use hyper::body::Frame;
+use mast_access::credential::{CredentialGuard, CredentialSlots};
 use mast_core::*;
 use mast_crypto::{VaultKeyRing, install_pq_crypto_provider};
 use mast_store::Store;
@@ -223,15 +224,18 @@ pub trait HttpOAuthTokenProvider: Send + Sync {
 pub struct HttpBroker<S> {
     pub(crate) store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
+    slots: Arc<CredentialSlots<S>>,
     oauth_provider: Option<Arc<dyn HttpOAuthTokenProvider>>,
     upstream_timeout: Duration,
 }
 
 impl<S: Store> HttpBroker<S> {
-    pub fn new(store: Arc<S>, keyring: Arc<VaultKeyRing>) -> Self {
+    /// `slots` must be the instance every other user of these Services' Credentials has.
+    pub fn new(store: Arc<S>, keyring: Arc<VaultKeyRing>, slots: Arc<CredentialSlots<S>>) -> Self {
         Self {
             store,
             keyring,
+            slots,
             oauth_provider: None,
             upstream_timeout: DEFAULT_PROXY_TIMEOUT,
         }
@@ -253,6 +257,7 @@ impl<S: Store> HttpBroker<S> {
 
     pub async fn store_static_secret(
         &self,
+        guard: &CredentialGuard,
         service: &Service,
         payload: &StaticSecretPayload,
         now_ms: i64,
@@ -260,15 +265,12 @@ impl<S: Store> HttpBroker<S> {
         if payload.value.is_empty() {
             return Err(MastError::Validation("empty static Credential".into()));
         }
-        credentials::write(
-            &*self.store,
-            &self.keyring,
-            service,
-            CredentialKind::StaticSecret,
-            payload,
-            now_ms,
-        )
-        .await
+        let kind = CredentialKind::StaticSecret;
+        let stored = self
+            .slots
+            .store(guard, service, kind, payload, None, now_ms)
+            .await?;
+        Ok(stored.id)
     }
 
     pub async fn broker_http_request(
@@ -577,11 +579,11 @@ impl<S: Store> HttpBroker<S> {
                 ));
             }
         };
-        let row = credentials::find(&*self.store, service, kind).await?;
+        let row = credentials::find(&self.slots, service, kind).await?;
         *credential_id = Some(row.id.clone());
         let (value, default_header, default_prefix) = match kind {
             CredentialKind::GenericLogin => {
-                let login: GenericLoginPayload = credentials::read(&self.keyring, row, now_ms)?;
+                let login: GenericLoginPayload = credentials::read(&self.slots, &row, now_ms)?;
                 if login.password.is_empty()
                     || (service.auth_mode == AuthMode::HttpBasic && login.username.contains(':'))
                 {
@@ -600,8 +602,7 @@ impl<S: Store> HttpBroker<S> {
                 }
             }
             _ => {
-                let mut secret: StaticSecretPayload =
-                    credentials::read(&self.keyring, row, now_ms)?;
+                let mut secret: StaticSecretPayload = credentials::read(&self.slots, &row, now_ms)?;
                 cookie_value = secret.cookie_value.take().map(Zeroizing::new);
                 if service.auth_mode == AuthMode::StaticBearer {
                     (

@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{Router, body::Bytes, extract::Request, routing::any};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use mast_access::credential::CredentialSlots;
 use mast_broker::*;
 use mast_core::*;
 use mast_crypto::{
@@ -29,6 +30,7 @@ const UPSTREAM_SECRET: &str = "fixture-upstream-credential";
 struct Fixture {
     store: Arc<SqliteStore>,
     keys: Arc<VaultKeyRing>,
+    slots: Arc<CredentialSlots<SqliteStore>>,
     agent: Agent,
     vault: Vault,
     service: Service,
@@ -109,6 +111,7 @@ impl Fixture {
         };
         store.create_grant(&grant).await.unwrap();
         Self {
+            slots: Arc::new(CredentialSlots::new(store.clone(), keys.clone())),
             store,
             keys,
             agent,
@@ -205,9 +208,14 @@ impl Fixture {
     }
 
     async fn http_broker(&self) -> Arc<HttpBroker<SqliteStore>> {
-        let broker = Arc::new(HttpBroker::new(self.store.clone(), self.keys.clone()));
+        let broker = Arc::new(HttpBroker::new(
+            self.store.clone(),
+            self.keys.clone(),
+            self.slots.clone(),
+        ));
         broker
             .store_static_secret(
+                &self.slots.lock(&self.service.id).await,
                 &self.service,
                 &StaticSecretPayload {
                     header_name: None,
@@ -451,9 +459,13 @@ async fn ssh_issues_a_short_lived_signed_user_certificate() {
     )
     .await;
     fixture.set_rule("ssh:sign", PolicyEffect::Allow, json!({"arg_equals": {"principals": ["deploy"], "force_command": "git status", "ttl_seconds": 300}})).await;
-    let broker = SshCaBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let broker = SshCaBroker::new(fixture.store.clone(), fixture.slots.clone());
     let ca = broker
-        .generate_and_store_ca(&fixture.service, NOW)
+        .generate_and_store_ca(
+            &fixture.slots.lock(&fixture.service.id).await,
+            &fixture.service,
+            NOW,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -546,7 +558,11 @@ async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
     fixture
         .set_rule("secret:checkout", PolicyEffect::Allow, json!({}))
         .await;
-    let broker = GenericSecretBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let broker = GenericSecretBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    );
     let mut payload = GenericLoginPayload {
         username: "deploy".into(),
         password: "fixture-password".into(),
@@ -556,7 +572,12 @@ async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
         allow_break_glass_checkout: true,
     };
     let credential_id = broker
-        .store_generic_login(&fixture.service, &payload, NOW)
+        .store_generic_login(
+            &fixture.slots.lock(&fixture.service.id).await,
+            &fixture.service,
+            &payload,
+            NOW,
+        )
         .await
         .unwrap();
     let token = fixture.token().await.plaintext;
@@ -579,7 +600,12 @@ async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
     payload.allow_break_glass_checkout = false;
     assert_eq!(
         broker
-            .store_generic_login(&fixture.service, &payload, NOW + 1)
+            .store_generic_login(
+                &fixture.slots.lock(&fixture.service.id).await,
+                &fixture.service,
+                &payload,
+                NOW + 1
+            )
             .await
             .unwrap(),
         credential_id
@@ -590,7 +616,12 @@ async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
     ));
     payload.allow_break_glass_checkout = true;
     broker
-        .store_generic_login(&fixture.service, &payload, NOW + 2)
+        .store_generic_login(
+            &fixture.slots.lock(&fixture.service.id).await,
+            &fixture.service,
+            &payload,
+            NOW + 2,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -699,9 +730,14 @@ async fn http_basic_uses_the_generic_login_and_keeps_redirects_at_the_broker() {
     fixture
         .set_rule("GET /start", PolicyEffect::Allow, json!({}))
         .await;
-    let generic = GenericSecretBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let generic = GenericSecretBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    );
     generic
         .store_generic_login(
+            &fixture.slots.lock(&fixture.service.id).await,
             &fixture.service,
             &GenericLoginPayload {
                 username: "user".into(),
@@ -715,7 +751,11 @@ async fn http_basic_uses_the_generic_login_and_keeps_redirects_at_the_broker() {
         )
         .await
         .unwrap();
-    let broker = HttpBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let broker = HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    );
     let mut headers = client_headers();
     headers.insert("x-http-method-override", HeaderValue::from_static("POST"));
     let response = broker
@@ -802,9 +842,14 @@ async fn restarted_ca_serves_tls_and_proxy_routes_by_longest_literal_prefix() {
     fixture
         .set_rule("GET /items/specific", PolicyEffect::Allow, json!({}))
         .await;
-    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let broker = Arc::new(HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    ));
     broker
         .store_static_secret(
+            &fixture.slots.lock(&fixture.service.id).await,
             &fixture.service,
             &StaticSecretPayload {
                 header_name: None,
@@ -906,7 +951,11 @@ async fn unmatched_connect_requires_vault_opt_in_and_validated_egress() {
         false,
     )
     .await;
-    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let broker = Arc::new(HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    ));
     let token = fixture.token().await;
     let ca = Arc::new(MitmCa::generate().unwrap());
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1100,7 +1149,11 @@ async fn oauth_http_service_requires_provider_and_injects_its_access_token() {
     fixture
         .set_rule("GET /oauth", PolicyEffect::Allow, json!({}))
         .await;
-    let broker = HttpBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let broker = HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    );
     let request = || BrokerHttpRequest {
         agent_id: fixture.agent.id.clone(),
         service_id: fixture.service.id.clone(),
@@ -1140,7 +1193,11 @@ async fn proxy_listener_survives_accept_errors() {
         false,
     )
     .await;
-    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let broker = Arc::new(HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    ));
     let ca = Arc::new(MitmCa::generate().unwrap());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1189,7 +1246,11 @@ async fn slow_plain_http_upstreams_outlive_the_handshake_timeout() {
     fixture
         .set_rule("GET /slow", PolicyEffect::Allow, json!({}))
         .await;
-    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let broker = Arc::new(HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    ));
     let token = fixture.token().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1230,13 +1291,18 @@ async fn an_approved_checkout_does_not_cover_a_replaced_endpoint() {
     fixture
         .set_rule("secret:checkout", PolicyEffect::Ask, json!({}))
         .await;
-    let broker = GenericSecretBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let broker = GenericSecretBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    );
     let token = fixture.token().await.plaintext;
     let mut moved = fixture.service.clone();
     moved.upstream_url = Some("https://new.example.test/".into());
     let hook = MovingHook {
         store: fixture.store.clone(),
         keys: fixture.keys.clone(),
+        slots: fixture.slots.clone(),
         moved: moved.clone(),
     };
     let checkout = async |service: &Service| {
@@ -1326,7 +1392,8 @@ async fn a_checkout_that_cannot_be_served_keeps_its_lease_for_a_retry() {
             .set_rule("secret:checkout", PolicyEffect::Ask, json!({}))
             .await;
         let (store, service) = (&fixture.store, &fixture.service);
-        let broker = GenericSecretBroker::new(store.clone(), fixture.keys.clone());
+        let broker =
+            GenericSecretBroker::new(store.clone(), fixture.keys.clone(), fixture.slots.clone());
         let login = |allow_break_glass_checkout| GenericLoginPayload {
             username: "user".into(),
             password: UPSTREAM_SECRET.into(),
@@ -1337,7 +1404,12 @@ async fn a_checkout_that_cannot_be_served_keeps_its_lease_for_a_retry() {
         };
         let opted_in = !matches!(unready, Unready::NotOptedIn);
         broker
-            .store_generic_login(service, &login(opted_in), NOW)
+            .store_generic_login(
+                &fixture.slots.lock(&service.id).await,
+                service,
+                &login(opted_in),
+                NOW,
+            )
             .await
             .unwrap();
         match unready {
@@ -1404,7 +1476,12 @@ async fn a_checkout_that_cannot_be_served_keeps_its_lease_for_a_retry() {
             fixture.keys.unlock(&fixture.vault, Key256::generate());
         }
         broker
-            .store_generic_login(service, &login(true), NOW + 1)
+            .store_generic_login(
+                &fixture.slots.lock(&service.id).await,
+                service,
+                &login(true),
+                NOW + 1,
+            )
             .await
             .unwrap();
         assert_eq!(checkout().await.unwrap().password, UPSTREAM_SECRET);
@@ -1422,6 +1499,7 @@ async fn a_checkout_that_cannot_be_served_keeps_its_lease_for_a_retry() {
 struct MovingHook {
     store: Arc<SqliteStore>,
     keys: Arc<VaultKeyRing>,
+    slots: Arc<CredentialSlots<SqliteStore>>,
     moved: Service,
 }
 
@@ -1437,8 +1515,13 @@ impl JitApprovalHook for MovingHook {
             custom_fields: BTreeMap::new(),
             allow_break_glass_checkout: true,
         };
-        GenericSecretBroker::new(self.store.clone(), self.keys.clone())
-            .store_generic_login(&self.moved, &login, NOW)
+        GenericSecretBroker::new(self.store.clone(), self.keys.clone(), self.slots.clone())
+            .store_generic_login(
+                &self.slots.lock(&self.moved.id).await,
+                &self.moved,
+                &login,
+                NOW,
+            )
             .await?;
         let lease = approve_once(&self.store, &ctx, &self.moved).await;
         Ok(JitResolution::Approved {
@@ -1499,7 +1582,11 @@ async fn slow_body_request(during: DuringBody, tunnel: bool, passthrough: bool) 
             .add(CertificateDer::from_pem_slice(ca.cert_pem().as_bytes()).unwrap())
             .unwrap();
     }
-    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let broker = Arc::new(HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = MitmProxyServer::new(broker, ca).with_passthrough_egress_policy(EgressPolicy {
@@ -1717,11 +1804,16 @@ async fn streaming_http_proxy_delivers_chunks_incrementally_and_aborts_on_split_
         .set_rule("GET /*", PolicyEffect::Allow, json!({}))
         .await;
     let broker = Arc::new(
-        HttpBroker::new(fixture.store.clone(), fixture.keys.clone())
-            .with_upstream_timeout(Duration::from_secs(10)),
+        HttpBroker::new(
+            fixture.store.clone(),
+            fixture.keys.clone(),
+            fixture.slots.clone(),
+        )
+        .with_upstream_timeout(Duration::from_secs(10)),
     );
     broker
         .store_static_secret(
+            &fixture.slots.lock(&fixture.service.id).await,
             &fixture.service,
             &StaticSecretPayload {
                 header_name: None,
@@ -1874,10 +1966,15 @@ async fn path_placeholder_substitutes_after_policy_and_rejects_unsafe_secrets() 
             json!({}),
         )
         .await;
-    let broker = HttpBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let broker = HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    );
     let bot_token = "123456789:AAHdqTcvCH1vGWJxf_Seof-SAs0";
     broker
         .store_static_secret(
+            &fixture.slots.lock(&fixture.service.id).await,
             &fixture.service,
             &StaticSecretPayload {
                 header_name: None,
@@ -1914,6 +2011,7 @@ async fn path_placeholder_substitutes_after_policy_and_rejects_unsafe_secrets() 
     // Secrets containing path-breaking characters must be rejected before hitting upstream.
     broker
         .store_static_secret(
+            &fixture.slots.lock(&fixture.service.id).await,
             &fixture.service,
             &StaticSecretPayload {
                 header_name: None,
@@ -2026,9 +2124,14 @@ async fn exact_host_match_beats_wildcard_host_in_mitm_routing() {
         .await
         .unwrap();
 
-    let broker = Arc::new(HttpBroker::new(fixture.store.clone(), fixture.keys.clone()));
+    let broker = Arc::new(HttpBroker::new(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        fixture.slots.clone(),
+    ));
     broker
         .store_static_secret(
+            &fixture.slots.lock(&fixture.service.id).await,
             &fixture.service,
             &StaticSecretPayload {
                 header_name: None,
@@ -2041,6 +2144,7 @@ async fn exact_host_match_beats_wildcard_host_in_mitm_routing() {
         .unwrap();
     broker
         .store_static_secret(
+            &fixture.slots.lock(&exact_service.id).await,
             &exact_service,
             &StaticSecretPayload {
                 header_name: None,

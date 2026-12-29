@@ -17,7 +17,7 @@ use super::transport::{
     Caller, Handshake, PROTOCOL_HEADER, PostResult, RPC_TIMEOUT, Transport, internal_request,
 };
 use super::{McpGateway, McpHttpRequest, McpHttpResponse};
-use crate::oauth::{service_endpoint, upstream};
+use crate::endpoint::{service_endpoint, upstream};
 use crate::sse;
 
 pub(super) const METHOD_NOT_FOUND: i64 = -32601;
@@ -176,10 +176,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             pooled: false,
         };
         let mut req = internal_request(service, Method::POST, now);
-        let auth = self
-            .oauth
-            .get_valid_upstream_auth_header(service, now)
-            .await?;
+        let auth = self.upstream_auth(service, now).await?;
         match self
             .handshake(Caller::Sync(service), &transport, &auth, now)
             .await?
@@ -254,10 +251,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         legacy: bool,
         kind: CatalogKind,
     ) -> MastResult<PostResult> {
-        let auth = self
-            .oauth
-            .get_valid_upstream_auth_header(&access.service, req.now_ms)
-            .await?;
+        let auth = self.upstream_auth(&access.service, req.now_ms).await?;
         let response = self.send_post(req, access, transport, &auth).await?;
         if !response.status().is_success() {
             return Ok(PostResult::Upstream(response));

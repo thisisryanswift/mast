@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Server, TestHook, create_agent, grant_for, json_body};
+use common::{Server, TestHook, Wiring, create_agent, grant_for, json_body};
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,7 +40,7 @@ struct Fixture {
     _server: Server,
     store: Arc<SqliteStore>,
     keyring: Arc<VaultKeyRing>,
-    oauth: Arc<OAuthManager<SqliteStore>>,
+    wiring: Arc<Wiring>,
     gateway: Arc<McpGateway<SqliteStore>>,
     service: Service,
     agent: Agent,
@@ -75,13 +75,8 @@ impl Fixture {
 
         let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
         let keyring = Arc::new(VaultKeyRing::new());
-        let oauth = Arc::new(OAuthManager::new(store.clone(), keyring.clone()).unwrap());
-        let gateway = Arc::new(McpGateway::new(
-            store.clone(),
-            keyring.clone(),
-            oauth.clone(),
-            TestHook::new(&store),
-        ));
+        let wiring = Arc::new(Wiring::new(&store, &keyring));
+        let gateway = Arc::new(wiring.gateway(TestHook::new(&store)));
         let now = now_ms();
         let user = User {
             id: UserId::new(),
@@ -150,7 +145,7 @@ impl Fixture {
             _server: server,
             store,
             keyring,
-            oauth,
+            wiring,
             gateway,
             service,
             agent,
@@ -163,8 +158,8 @@ impl Fixture {
     }
 
     async fn set_static(&self, header_name: Option<&str>, expires_at: Option<i64>) {
-        self.oauth
-            .store_credential(
+        self.wiring
+            .put(
                 &self.service,
                 CredentialKind::StaticSecret,
                 &StaticSecretPayload {
@@ -445,8 +440,8 @@ async fn unusable_upstream_credentials_are_not_agent_auth_failures() {
     f.set_auth_mode(AuthMode::Oauth21).await;
     refused(&f, "not enrolled").await;
     let expired = now_ms() - 1;
-    f.oauth
-        .store_credential(
+    f.wiring
+        .put(
             &f.service,
             CredentialKind::Oauth21Tokens,
             &OAuth21TokenPayload {
@@ -469,6 +464,37 @@ async fn unusable_upstream_credentials_are_not_agent_auth_failures() {
     request.headers.remove(AUTHORIZATION);
     let result = f.gateway.handle_streamable_http(request).await;
     assert!(matches!(result, Err(MastError::Unauthorized(_))));
+}
+
+/// The OAuth slots of the same Service hold nothing that OAuth code could read.
+#[tokio::test]
+async fn a_static_secret_works_whatever_is_in_the_oauth_slots() {
+    let mut f = Fixture::new(|request| reply(request, json!({"content":[]}))).await;
+    let url = f.service.upstream_url.clone();
+    for kind in [CredentialKind::Oauth21Client, CredentialKind::Oauth21Tokens] {
+        let junk = f.wiring.put(&f.service, kind, &"junk", Some(1), now_ms());
+        let mut junk = junk.await.unwrap();
+        junk.ciphertext = b"unreadable".to_vec();
+        let stored = f.store.upsert_credential(&junk, url.as_deref()).await;
+        stored.unwrap();
+    }
+    for (mode, header) in [
+        (AuthMode::StaticBearer, None),
+        (AuthMode::StaticHeader, Some("x-api-key")),
+    ] {
+        f.set_auth_mode(mode).await;
+        f.set_static(header, None).await;
+        json_body(f.post(call_read()).await.unwrap()).await;
+        let request = f.requests().pop().unwrap();
+        let sent = match header {
+            Some(name) => (&request.headers[name], SECRET.to_owned()),
+            None => (&request.headers[AUTHORIZATION], format!("Bearer {SECRET}")),
+        };
+        assert_eq!(sent.0, sent.1.as_str());
+    }
+    let requests = f.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.body["method"] == "tools/call"));
 }
 
 type Refresh = Arc<Mutex<Option<Box<dyn FnOnce() -> Response + Send>>>>;
@@ -504,14 +530,14 @@ async fn oauth_fixture() -> (Fixture, Refresh) {
         basic_auth: false,
     };
     let kind = CredentialKind::Oauth21Client;
-    f.oauth
-        .store_credential(&f.service, kind, &client, None, now_ms())
+    f.wiring
+        .put(&f.service, kind, &client, None, now_ms())
         .await
         .unwrap();
     let kind = CredentialKind::Oauth21Tokens;
     let tokens = oauth_tokens("old");
-    f.oauth
-        .store_credential(&f.service, kind, &tokens, tokens.expires_at_ms, now_ms())
+    f.wiring
+        .put(&f.service, kind, &tokens, tokens.expires_at_ms, now_ms())
         .await
         .unwrap();
     (f, refresh)
@@ -546,7 +572,7 @@ async fn the_retry_after_a_refresh_needs_unchanged_access() {
     ] {
         for sync in [false, true] {
             let (f, refresh) = oauth_fixture().await;
-            let (store, oauth) = (f.store.clone(), f.oauth.clone());
+            let (store, slots) = (f.store.clone(), f.wiring.slots.clone());
             let (mut service, mut grant) = (f.service.clone(), f.grant.clone());
             let token = f.token_id().await;
             let (queued, waiting) = std::sync::mpsc::channel();
@@ -571,7 +597,7 @@ async fn the_retry_after_a_refresh_needs_unchanged_access() {
                     "credential" | "credential deleted" => {
                         // The refresh holds this lock. Waiting for it puts the edit between
                         // the refresh and the retry, which takes the lock again.
-                        let lock = oauth.lock_service_credentials(&service.id);
+                        let lock = slots.lock(&service.id);
                         futures::pin_mut!(lock);
                         assert!(futures::poll!(&mut lock).is_pending());
                         queued.send(()).unwrap();
@@ -586,15 +612,8 @@ async fn the_retry_after_a_refresh_needs_unchanged_access() {
                         let kind = CredentialKind::Oauth21Tokens;
                         let other = oauth_tokens("other");
                         let expires = other.expires_at_ms;
-                        oauth
-                            .store_credential_locked(
-                                &guard,
-                                &service,
-                                kind,
-                                &other,
-                                expires,
-                                now_ms(),
-                            )
+                        slots
+                            .store(&guard, &service, kind, &other, expires, now_ms())
                             .await
                             .unwrap();
                     }

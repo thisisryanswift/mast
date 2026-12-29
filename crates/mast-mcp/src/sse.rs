@@ -4,7 +4,7 @@ use mast_core::{MastError, MastResult};
 use serde_json::Value;
 use std::pin::Pin;
 
-use crate::oauth::upstream;
+use crate::endpoint::upstream;
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
@@ -215,7 +215,7 @@ pub(crate) fn legacy_endpoint(base: &url::Url, data: &str) -> MastResult<url::Ur
     let joined = base
         .join(data)
         .map_err(|_| upstream("Invalid legacy SSE endpoint"))?;
-    let endpoint = crate::oauth::endpoint_url(joined.as_str())?;
+    let endpoint = crate::endpoint::endpoint_url(joined.as_str())?;
     if endpoint.origin() != base.origin() {
         return Err(upstream("Legacy SSE endpoint has a different origin"));
     }

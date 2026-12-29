@@ -5,12 +5,73 @@ use std::sync::atomic::Ordering;
 
 use futures::StreamExt;
 use http::StatusCode;
+use mast_access::credential::CredentialSlots;
 use mast_core::*;
-use mast_crypto::generate_agent_token;
+use mast_crypto::{VaultKeyRing, generate_agent_token};
+use mast_egress::EgressClientPool;
 use mast_mcp::*;
 use mast_store::*;
 use serde_json::Value;
 use tokio::sync::Mutex;
+
+/// What a gateway shares with the rest of MAST, wired as the server does it.
+pub struct Wiring {
+    pub store: Arc<SqliteStore>,
+    pub keyring: Arc<VaultKeyRing>,
+    pub slots: Arc<CredentialSlots<SqliteStore>>,
+    pub client: Arc<UpstreamOAuthClient>,
+    pub oauth: Arc<OAuthConnections<SqliteStore>>,
+    pub egress: Arc<EgressClientPool>,
+}
+
+impl Wiring {
+    pub fn new(store: &Arc<SqliteStore>, keyring: &Arc<VaultKeyRing>) -> Self {
+        let (store, keyring) = (store.clone(), keyring.clone());
+        let slots = Arc::new(CredentialSlots::new(store.clone(), keyring.clone()));
+        let egress = Arc::new(EgressClientPool::default());
+        let client = Arc::new(UpstreamOAuthClient::new(egress.clone()));
+        let oauth = Arc::new(OAuthConnections::new(
+            store.clone(),
+            keyring.clone(),
+            slots.clone(),
+            client.clone(),
+        ));
+        Self {
+            store,
+            keyring,
+            slots,
+            client,
+            oauth,
+            egress,
+        }
+    }
+
+    pub fn gateway(&self, hook: Arc<dyn JitApprovalHook>) -> McpGateway<SqliteStore> {
+        McpGateway::new(
+            self.store.clone(),
+            self.keyring.clone(),
+            self.slots.clone(),
+            self.oauth.clone(),
+            self.egress.clone(),
+            hook,
+        )
+    }
+
+    /// Stores a Credential the way the HTTP API does.
+    pub async fn put(
+        &self,
+        service: &Service,
+        kind: CredentialKind,
+        payload: &impl serde::Serialize,
+        expires_at: Option<i64>,
+        now: i64,
+    ) -> MastResult<Credential> {
+        let guard = self.slots.lock(&service.id).await;
+        self.slots
+            .store(&guard, service, kind, payload, expires_at, now)
+            .await
+    }
+}
 
 pub async fn create_agent(store: &SqliteStore, user: &User, slug: &str) -> (Agent, SecretString) {
     let now = now_ms();
@@ -167,6 +228,16 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// Serves `app` on a loopback port. Returns its base URL.
+pub async fn serve(app: axum::Router) -> (String, Server) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = Server(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    }));
+    (base, server)
 }
 
 pub async fn json_body(response: McpHttpResponse) -> Value {

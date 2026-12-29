@@ -1325,8 +1325,9 @@ async fn service_dto_reports_has_refresh_token_without_exposing_tokens_or_extend
     // 1. Expired access token WITH refresh_token but NO static/dynamic client -> has_refresh_token = false
     let expired_at = now_ms() - 60_000;
     h.state
-        .oauth
-        .store_credential(
+        .credentials
+        .store(
+            &h.state.credentials.lock(&svc.id).await,
             &svc,
             CredentialKind::Oauth21Tokens,
             &OAuth21TokenPayload {
@@ -1351,8 +1352,9 @@ async fn service_dto_reports_has_refresh_token_without_exposing_tokens_or_extend
 
     // 2. Store static Oauth21Client alongside refresh_token -> has_refresh_token = true (never leaks tokens)
     h.state
-        .oauth
-        .store_credential(
+        .credentials
+        .store(
+            &h.state.credentials.lock(&svc.id).await,
             &svc,
             CredentialKind::Oauth21Client,
             &OAuth21ClientSecretPayload {

@@ -6,6 +6,7 @@ use bytes::Bytes;
 use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use mast_core::*;
+use mast_egress::EgressTimeouts;
 use mast_store::Store;
 use reqwest::Response;
 use serde_json::{Value, json};
@@ -18,10 +19,10 @@ use super::policy::Inspection;
 use super::rpc::Rpc;
 use super::sessions::{SESSION_HEADER, response_session};
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
-use crate::oauth::{
-    UpstreamAuthHeader, send_error, service_egress_policy, upstream, upstream_auth,
-};
+use crate::endpoint::{send_error, service_egress_policy, upstream, upstream_auth};
 use crate::sse::{self, BodyStream};
+use crate::static_secret;
+use crate::upstream_auth::UpstreamAuthHeader;
 
 pub(super) const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 
@@ -68,6 +69,23 @@ pub(super) enum PostResult {
 }
 
 impl<S: Store + ?Sized + 'static> McpGateway<S> {
+    /// What MAST authenticates with at the upstream of `service`, ready to send at `now`.
+    pub(super) async fn upstream_auth(
+        &self,
+        service: &Service,
+        now: i64,
+    ) -> MastResult<UpstreamAuthHeader> {
+        self.keyring.get(&service.vault_id)?;
+        match service.auth_mode {
+            AuthMode::Oauth21 => self.oauth.auth_header(service, now).await,
+            AuthMode::StaticBearer | AuthMode::StaticHeader => {
+                static_secret::auth_header(&self.slots, service, now).await
+            }
+            AuthMode::None => Ok(UpstreamAuthHeader::none()),
+            _ => Err(upstream_auth("Unsupported MCP authentication mode")),
+        }
+    }
+
     pub(super) async fn forward_post(
         &self,
         req: &McpHttpRequest,
@@ -101,10 +119,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             Inspection::List(rules) => Some(rules),
             Inspection::Forward => None,
         };
-        let auth = self
-            .oauth
-            .get_valid_upstream_auth_header(&access.service, req.now_ms)
-            .await?;
+        let auth = self.upstream_auth(&access.service, req.now_ms).await?;
         let response = self.send_post(req, access, transport, &auth).await?;
         let Some(rules) = rules.filter(|_| response.status().is_success()) else {
             return Ok(PostResult::Upstream(response));
@@ -213,7 +228,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let seen = caller.service();
         // Edits of the Service and its Credentials hold this lock too, so one that has begun
         // is finished first, and the checks below see one state.
-        let guard = self.oauth.lock_service_credentials(&seen.id).await;
+        let guard = self.slots.lock(&seen.id).await;
         let current = match caller {
             Caller::Agent(access) => {
                 let now = now_ms().max(now);
@@ -249,8 +264,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         // Forward only the transport fields understood by MCP. In particular, downstream
         // Authorization, cookies, upstream session IDs and hop-by-hop headers stay local.
         let mut request = self
-            .oauth
-            .client(&service_egress_policy(service)?)?
+            .egress
+            .client(&service_egress_policy(service)?, EgressTimeouts::default())?
             .request(req.method.clone(), transport.endpoint.clone())?
             .header(
                 ACCEPT,

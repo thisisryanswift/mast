@@ -18,8 +18,9 @@ use super::transport::{
     proxy_response, response_headers,
 };
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
-use crate::oauth::{UpstreamAuthHeader, service_endpoint, upstream};
+use crate::endpoint::{service_endpoint, upstream};
 use crate::sse;
+use crate::upstream_auth::UpstreamAuthHeader;
 
 pub(super) struct LegacySession {
     /// What the stream was opened for. `endpoint` came from this Service URL and must not
@@ -46,10 +47,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             upstream_id: None,
             pooled: false,
         };
-        let auth = self
-            .oauth
-            .get_valid_upstream_auth_header(&access.service, req.now_ms)
-            .await?;
+        let auth = self.upstream_auth(&access.service, req.now_ms).await?;
         let response = self
             .send(&req, Caller::Agent(&access), &transport, &auth)
             .await?;
@@ -179,10 +177,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             pooled: false,
         };
         let mut req = internal_request(service, Method::GET, now);
-        let auth = self
-            .oauth
-            .get_valid_upstream_auth_header(service, now)
-            .await?;
+        let auth = self.upstream_auth(service, now).await?;
         let response = self
             .send(&req, Caller::Sync(service), &transport, &auth)
             .await?;

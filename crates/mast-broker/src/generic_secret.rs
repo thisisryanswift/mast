@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
+use mast_access::credential::{CredentialGuard, CredentialSlots};
 use mast_core::*;
 use mast_crypto::VaultKeyRing;
 use mast_jit::{
@@ -89,15 +90,22 @@ fn wipe_fields(fields: &mut BTreeMap<String, String>) {
 pub struct GenericSecretBroker<S> {
     store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
+    slots: Arc<CredentialSlots<S>>,
 }
 
 impl<S: Store> GenericSecretBroker<S> {
-    pub fn new(store: Arc<S>, keyring: Arc<VaultKeyRing>) -> Self {
-        Self { store, keyring }
+    /// `slots` must be the instance every other user of these Services' Credentials has.
+    pub fn new(store: Arc<S>, keyring: Arc<VaultKeyRing>, slots: Arc<CredentialSlots<S>>) -> Self {
+        Self {
+            store,
+            keyring,
+            slots,
+        }
     }
 
     pub async fn store_generic_login(
         &self,
+        guard: &CredentialGuard,
         service: &Service,
         payload: &GenericLoginPayload,
         now_ms: i64,
@@ -105,15 +113,12 @@ impl<S: Store> GenericSecretBroker<S> {
         if payload.password.is_empty() {
             return Err(MastError::Validation("password required".into()));
         }
-        credentials::write(
-            &*self.store,
-            &self.keyring,
-            service,
-            CredentialKind::GenericLogin,
-            payload,
-            now_ms,
-        )
-        .await
+        let kind = CredentialKind::GenericLogin;
+        let stored = self
+            .slots
+            .store(guard, service, kind, payload, None, now_ms)
+            .await?;
+        Ok(stored.id)
     }
 
     /// Both the Service and the encrypted Credential must opt into checkout. On an `ask` Policy
@@ -194,10 +199,10 @@ impl<S: Store> GenericSecretBroker<S> {
         service: &Service,
         asked_at: i64,
     ) -> Result<PreparedCredential<GenericLoginCheckout>, Unprepared> {
-        let row = credentials::find(&*self.store, service, CredentialKind::GenericLogin).await?;
+        let row = credentials::find(&self.slots, service, CredentialKind::GenericLogin).await?;
         let credential_id = Some(row.id.clone());
         let now_ms = mast_core::now_ms().max(asked_at);
-        let login = credentials::read(&self.keyring, row, now_ms).and_then(
+        let login = credentials::read(&self.slots, &row, now_ms).and_then(
             |mut login: GenericLoginPayload| {
                 if !login.allow_break_glass_checkout || login.password.is_empty() {
                     return Err(forbidden());

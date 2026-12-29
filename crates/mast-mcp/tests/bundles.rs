@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Server, TestHook, create_agent, grant_for, json_body};
+use common::{Server, TestHook, Wiring, create_agent, grant_for, json_body};
 
 use std::sync::{Arc, atomic::Ordering};
 
@@ -369,14 +369,9 @@ impl Fixture {
         }));
         let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
         let keyring = Arc::new(VaultKeyRing::new());
-        let oauth = Arc::new(OAuthManager::new(store.clone(), keyring.clone()).unwrap());
+        let wiring = Arc::new(Wiring::new(&store, &keyring));
         let hook = TestHook::new(&store);
-        let gateway = Arc::new(McpGateway::new(
-            store.clone(),
-            keyring.clone(),
-            oauth.clone(),
-            hook.clone(),
-        ));
+        let gateway = Arc::new(wiring.gateway(hook.clone()));
         let bundle_gateway = BundleGateway::new(gateway.clone(), store.clone());
         let alice = user(&store, "alice").await;
         let bob = user(&store, "bob").await;
@@ -437,8 +432,8 @@ impl Fixture {
                 updated_at: now,
             };
             store.create_service(&service).await.unwrap();
-            oauth
-                .store_credential(
+            wiring
+                .put(
                     &service,
                     CredentialKind::Oauth21Tokens,
                     &OAuth21TokenPayload {

@@ -12,7 +12,8 @@ use url::Url;
 use super::access::CallAccess;
 use super::transport::{Caller, Handshake, PROTOCOL_HEADER, Transport};
 use super::{McpGateway, McpHttpRequest};
-use crate::oauth::{UpstreamAuthHeader, service_endpoint, upstream};
+use crate::endpoint::{service_endpoint, upstream};
+use crate::upstream_auth::UpstreamAuthHeader;
 
 pub(super) const SESSION_HEADER: &str = "mcp-session-id";
 

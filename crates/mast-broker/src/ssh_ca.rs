@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use mast_access::credential::{CredentialGuard, CredentialSlots};
 use mast_core::*;
-use mast_crypto::VaultKeyRing;
 use mast_store::Store;
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
@@ -47,16 +47,18 @@ pub struct SshSignResponse {
 
 pub struct SshCaBroker<S> {
     store: Arc<S>,
-    keyring: Arc<VaultKeyRing>,
+    slots: Arc<CredentialSlots<S>>,
 }
 
 impl<S: Store> SshCaBroker<S> {
-    pub fn new(store: Arc<S>, keyring: Arc<VaultKeyRing>) -> Self {
-        Self { store, keyring }
+    /// `slots` must be the instance every other user of these Services' Credentials has.
+    pub fn new(store: Arc<S>, slots: Arc<CredentialSlots<S>>) -> Self {
+        Self { store, slots }
     }
 
     pub async fn generate_and_store_ca(
         &self,
+        guard: &CredentialGuard,
         service: &Service,
         now_ms: i64,
     ) -> MastResult<String> {
@@ -71,23 +73,18 @@ impl<S: Store> SshCaBroker<S> {
                 .to_string(),
             public_key_openssh: public.clone(),
         };
-        credentials::write(
-            &*self.store,
-            &self.keyring,
-            service,
-            CredentialKind::SshCaKey,
-            &payload,
-            now_ms,
-        )
-        .await?;
+        let kind = CredentialKind::SshCaKey;
+        self.slots
+            .store(guard, service, kind, &payload, None, now_ms)
+            .await?;
         Ok(public)
     }
 
     pub async fn get_ca_public_key(&self, service: &Service) -> MastResult<String> {
         require_ssh_service(service)?;
-        let row = credentials::find(&*self.store, service, CredentialKind::SshCaKey).await?;
+        let row = credentials::find(&self.slots, service, CredentialKind::SshCaKey).await?;
         let mut payload: SshCaSecretPayload =
-            credentials::read(&self.keyring, row, credentials::now_ms())?;
+            credentials::read(&self.slots, &row, credentials::now_ms())?;
         Ok(std::mem::take(&mut payload.public_key_openssh))
     }
 
@@ -145,9 +142,9 @@ impl<S: Store> SshCaBroker<S> {
             require_allow(access.policy(&*self.store, &grant, "ssh:sign", &args).await?)?;
             let public_key = PublicKey::from_openssh(&req.public_key)
                 .map_err(|_| MastError::Validation("invalid OpenSSH public key".into()))?;
-            let row = credentials::find(&*self.store, service, CredentialKind::SshCaKey).await?;
+            let row = credentials::find(&self.slots, service, CredentialKind::SshCaKey).await?;
             credential_id = Some(row.id.clone());
-            let payload: SshCaSecretPayload = credentials::read(&self.keyring, row, now_ms)?;
+            let payload: SshCaSecretPayload = credentials::read(&self.slots, &row, now_ms)?;
             let key = PrivateKey::from_openssh(&payload.private_key_openssh).map_err(ssh_crypto_error)?;
             let valid_after = u64::try_from(now_ms).map_err(|_| MastError::Validation("invalid certificate time".into()))? / 1000;
             let valid_before = valid_after + ttl;

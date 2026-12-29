@@ -15,7 +15,7 @@ use super::audit::AuditOutcome;
 use super::catalog::CatalogKind;
 use super::rpc::{Rpc, capability_call};
 use super::{McpGateway, McpHttpRequest, McpHttpResponse};
-use crate::oauth::UpstreamAuthHeader;
+use crate::upstream_auth::UpstreamAuthHeader;
 
 pub(super) enum Inspection {
     Forward,
@@ -79,10 +79,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         };
         let prepare = async {
             let now = now_ms().max(req.now_ms);
-            let auth = self
-                .oauth
-                .get_valid_upstream_auth_header(&access.service, now)
-                .await?;
+            let auth = self.upstream_auth(&access.service, now).await?;
             Ok(PreparedCredential {
                 credential_id: auth.credential_id.clone(),
                 payload: auth,

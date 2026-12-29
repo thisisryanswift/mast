@@ -1092,8 +1092,9 @@ async fn an_in_flight_token_refresh_cannot_outlive_an_upstream_url_change() {
     let service = h.state.store.get_service_by_id(&id).await.unwrap().unwrap();
     let expired = now_ms() - 1;
     h.state
-        .oauth
-        .store_credential(
+        .credentials
+        .store(
+            &h.state.credentials.lock(&service.id).await,
             &service,
             CredentialKind::Oauth21Tokens,
             &OAuth21TokenPayload {
@@ -1180,7 +1181,7 @@ async fn service_edits_never_write_back_a_stale_row() {
     let path = format!("/services/{id}");
 
     // Whichever edit goes first, neither may revert the other's field.
-    let guard = h.state.oauth.lock_service_credentials(&id).await;
+    let guard = h.state.credentials.lock(&id).await;
     let moving = park(
         &h,
         Method::PATCH,
@@ -1204,7 +1205,7 @@ async fn service_edits_never_write_back_a_stale_row() {
 
     // Credential rotation also rewrites the row (`inject_header`), so it has to queue as
     // well. The secret was entered for the endpoint that is replaced while it waits.
-    let guard = h.state.oauth.lock_service_credentials(&id).await;
+    let guard = h.state.credentials.lock(&id).await;
     let rotating = park(
         &h,
         Method::PUT,

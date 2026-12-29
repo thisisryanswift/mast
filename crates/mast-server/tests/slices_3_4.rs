@@ -3099,11 +3099,13 @@ async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete()
         };
         let kind = mast_core::CredentialKind::Oauth21Client;
         let now = mast_core::now_ms();
-        let oauth = &h.state.oauth;
-        oauth
-            .store_credential(&service, kind, &payload, None, now)
+        let credentials = &h.state.credentials;
+        let guard = credentials.lock(&service.id).await;
+        credentials
+            .store(&guard, &service, kind, &payload, None, now)
             .await
             .unwrap();
+        drop(guard);
         let metadata = h.get(&format!("{path}/oauth/metadata")).await;
         assert_eq!(metadata.body["configured_scopes"], json!(shown));
         assert_eq!(metadata.body["configured_scopes_truncated"], truncated);

@@ -6,11 +6,12 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use http::StatusCode;
+use mast_access::credential::CredentialGuard;
 use mast_broker::GenericLoginPayload;
 use mast_core::*;
 use mast_mcp::{
     ClientMetadataDocument, OAuth21ClientSecretPayload, OAuthCallbackMode, OAuthFlowOptions,
-    ServiceCredentialGuard, StaticSecretPayload, service_egress_policy, static_client_scopes,
+    StaticSecretPayload, service_egress_policy, static_client_scopes,
 };
 use mast_store::{CredentialInvalidation, OAuthFlowRepo, ServicePatch, ServiceRepo, UserRepo};
 use serde::Deserialize;
@@ -444,24 +445,26 @@ async fn store_initial_credentials(
     creds: InitialCredentials,
 ) -> ApiResult<Option<String>> {
     let now = now_ms();
+    let guard = state.credentials.lock(&service.id).await;
     if let Some(secret) = creds.static_secret {
-        let guard = state.oauth.lock_service_credentials(&service.id).await;
         store_static_secret(state, &guard, service, secret, now).await?;
     }
     if let Some(login) = creds.generic_login {
         let payload = login.into_payload(creds.allow_break_glass)?;
         state
             .secret_broker
-            .store_generic_login(service, &payload, now)
+            .store_generic_login(&guard, service, &payload, now)
             .await?;
     }
     if let Some(client) = creds.oauth_client {
-        let guard = state.oauth.lock_service_credentials(&service.id).await;
         store_oauth_client(state, &guard, service, client, now).await?;
     }
     if creds.generate_ssh_ca {
         return Ok(Some(
-            state.ssh_broker.generate_and_store_ca(service, now).await?,
+            state
+                .ssh_broker
+                .generate_and_store_ca(&guard, service, now)
+                .await?,
         ));
     }
     Ok(None)
@@ -469,7 +472,7 @@ async fn store_initial_credentials(
 
 async fn store_static_secret(
     state: &AppState,
-    guard: &ServiceCredentialGuard,
+    guard: &CredentialGuard,
     service: &Service,
     secret: StaticSecretBody,
     now: i64,
@@ -502,8 +505,8 @@ async fn store_static_secret(
                 ));
             }
             state
-                .oauth
-                .store_credential_locked(
+                .credentials
+                .store(
                     guard,
                     service,
                     CredentialKind::StaticSecret,
@@ -523,6 +526,7 @@ async fn store_static_secret(
             state
                 .http_broker
                 .store_static_secret(
+                    guard,
                     service,
                     &mast_broker::StaticSecretPayload {
                         header_name,
@@ -581,8 +585,8 @@ async fn prepare_oauth_client(
                     ApiError::validation("upstream_url is required for OAuth discovery")
                 })?;
                 let metadata = state
-                    .oauth
-                    .discover_metadata(upstream, &service_egress_policy(service)?)
+                    .upstream_oauth
+                    .discover(upstream, &service_egress_policy(service)?)
                     .await?;
                 (
                     authorize_opt.unwrap_or(metadata.authorization_endpoint.clone()),
@@ -626,15 +630,15 @@ async fn prepare_oauth_client(
 
 async fn store_oauth_client(
     state: &AppState,
-    guard: &ServiceCredentialGuard,
+    guard: &CredentialGuard,
     service: &Service,
     client: OAuthClientBody,
     now: i64,
 ) -> ApiResult<()> {
     let payload = prepare_oauth_client(state, service, client, None).await?;
     state
-        .oauth
-        .store_credential_locked(
+        .credentials
+        .store(
             guard,
             service,
             CredentialKind::Oauth21Client,
@@ -677,17 +681,14 @@ pub async fn patch(
     require_step_up(&auth, state.step_up_window_ms)?;
     // Authorize first so strangers cannot hold the lock, then re-read under it.
     let (_, service) = editable_service(&state, &auth, &id).await?;
-    let guard = state.oauth.lock_service_credentials(&service.id).await;
+    let guard = state.credentials.lock(&service.id).await;
     let (vault, mut service) = editable_service(&state, &auth, &id).await?;
     // The Admin opened private addresses for these endpoints, not for any an editor picks.
     // Judged by the saved settings, before this request changes or contacts anything.
     let endpoints_locked = auth.user.role != UserRole::Admin
         && service_egress_policy(&service).map_or(true, |policy| policy.has_overrides());
     if endpoints_locked && let Some(client) = &body.oauth_client {
-        let saved = state
-            .oauth
-            .read_oauth_client_locked(&guard, &service)
-            .await?;
+        let saved = state.oauth.read_oauth_client(&service).await?;
         require_egress_admin(
             &auth,
             !saved.is_some_and(|saved| client.keeps_endpoints(&saved)),
@@ -739,16 +740,13 @@ pub async fn patch(
                 && client.preserve_client_secret
                 && client.client_secret.as_deref().is_none_or(str::is_empty)
             {
-                state
-                    .oauth
-                    .read_oauth_client_locked(&guard, &service)
-                    .await?
+                state.oauth.read_oauth_client(&service).await?
             } else {
                 None
             };
             let payload =
                 prepare_oauth_client(&state, &service, client, existing_client.as_ref()).await?;
-            Some(state.oauth.seal_credential_locked(
+            Some(state.credentials.seal(
                 &guard,
                 &service,
                 CredentialKind::Oauth21Client,
@@ -1193,7 +1191,7 @@ pub async fn rotate_credential(
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let (_, requested) = editable_service(&state, &auth, &id).await?;
-    let guard = state.oauth.lock_service_credentials(&requested.id).await;
+    let guard = state.credentials.lock(&requested.id).await;
     let (vault, mut service) = editable_service(&state, &auth, &id).await?;
     if service.upstream_url != requested.upstream_url {
         // The caller entered this secret for the previous endpoint.
@@ -1266,7 +1264,7 @@ pub async fn rotate_credential(
         let payload = login.into_payload(allow)?;
         state
             .secret_broker
-            .store_generic_login(&service, &payload, now)
+            .store_generic_login(&guard, &service, &payload, now)
             .await?;
         rotated.push("generic_login");
     }
@@ -1275,7 +1273,7 @@ pub async fn rotate_credential(
         Some(
             state
                 .ssh_broker
-                .generate_and_store_ca(&service, now)
+                .generate_and_store_ca(&guard, &service, now)
                 .await?,
         )
     } else {

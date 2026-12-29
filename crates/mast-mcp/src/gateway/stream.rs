@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::McpGateway;
 use super::access::CallAccess;
 use super::catalog::{filter_catalogs, has_catalog};
-use crate::oauth::upstream;
+use crate::endpoint::upstream;
 use crate::sse::{self, BodyStream, SseEvent};
 
 /// Checks each message against the access its Agent has when the message arrives. A stream

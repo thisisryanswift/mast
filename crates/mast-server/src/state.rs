@@ -1,18 +1,19 @@
-//! Shared application state: store, keyring, OAuth manager, JIT coordinator, MCP
-//! gateway, WebAuthn relying party, and short-lived WebAuthn challenges.
+//! Shared application state: store, keyring, Credential slots, upstream OAuth, JIT coordinator,
+//! MCP gateway, WebAuthn relying party, and short-lived WebAuthn challenges.
 
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use mast_access::credential::CredentialSlots;
 use mast_access::vault::VaultUnlocker;
 use mast_broker::{GenericSecretBroker, HttpBroker, HttpOAuthTokenProvider, MitmCa, SshCaBroker};
 use mast_core::*;
 use mast_crypto::{Key256, VaultKeyRing};
 use mast_egress::EgressClientPool;
 use mast_jit::{HttpNotificationDispatcher, JitConfig, JitCoordinator, NotificationDispatcher};
-use mast_mcp::{BundleGateway, McpGateway, OAuthManager};
+use mast_mcp::{BundleGateway, McpGateway, OAuthConnections, UpstreamOAuthClient};
 use mast_store::{
     ApprovalActionTokenRepo, ApprovalRepo, InboundOAuthRepo, OAuthFlowRepo, SqliteStore, UserRepo,
     VaultRepo,
@@ -403,7 +404,10 @@ pub struct AppInner {
     pub store: Arc<SqliteStore>,
     pub keyring: Arc<VaultKeyRing>,
     pub host_key: Key256,
-    pub oauth: Arc<OAuthManager<SqliteStore>>,
+    /// The only instance: its locks cover every use of a Service's Credentials.
+    pub credentials: Arc<CredentialSlots<SqliteStore>>,
+    pub upstream_oauth: Arc<UpstreamOAuthClient>,
+    pub oauth: Arc<OAuthConnections<SqliteStore>>,
     pub jit: Arc<JitCoordinator<SqliteStore>>,
     pub gateway: Arc<McpGateway<SqliteStore>>,
     pub http_broker: Arc<HttpBroker<SqliteStore>>,
@@ -474,7 +478,15 @@ impl AppState {
         let (webauthn, allowed_origins, browser_url) = build_webauthn(&public)?;
 
         let keyring = Arc::new(VaultKeyRing::new());
-        let oauth = Arc::new(OAuthManager::new(store.clone(), keyring.clone())?);
+        let credentials = Arc::new(CredentialSlots::new(store.clone(), keyring.clone()));
+        let egress = Arc::new(EgressClientPool::default());
+        let upstream_oauth = Arc::new(UpstreamOAuthClient::new(egress.clone()));
+        let oauth = Arc::new(OAuthConnections::new(
+            store.clone(),
+            keyring.clone(),
+            credentials.clone(),
+            upstream_oauth.clone(),
+        ));
         let dispatcher: Arc<dyn NotificationDispatcher> =
             Arc::new(HttpNotificationDispatcher::new()?);
         let mut jit_config = JitConfig::new(config.public_base_url.clone(), host_key.clone());
@@ -496,21 +508,29 @@ impl AppState {
         let gateway = Arc::new(McpGateway::new(
             store.clone(),
             keyring.clone(),
+            credentials.clone(),
             oauth.clone(),
+            egress,
             jit.clone(),
         ));
         let http_broker = Arc::new(
-            HttpBroker::new(store.clone(), keyring.clone())
+            HttpBroker::new(store.clone(), keyring.clone(), credentials.clone())
                 .with_oauth_provider(Arc::new(GatewayOAuthProvider(gateway.clone())))
                 .with_upstream_timeout(config.proxy_timeout),
         );
-        let ssh_broker = Arc::new(SshCaBroker::new(store.clone(), keyring.clone()));
-        let secret_broker = Arc::new(GenericSecretBroker::new(store.clone(), keyring.clone()));
+        let ssh_broker = Arc::new(SshCaBroker::new(store.clone(), credentials.clone()));
+        let secret_broker = Arc::new(GenericSecretBroker::new(
+            store.clone(),
+            keyring.clone(),
+            credentials.clone(),
+        ));
         let bundle_gateway = Arc::new(BundleGateway::new(gateway.clone(), store.clone()));
         Ok(Self(Arc::new(AppInner {
             store,
             keyring,
             host_key,
+            credentials,
+            upstream_oauth,
             oauth,
             jit,
             gateway,

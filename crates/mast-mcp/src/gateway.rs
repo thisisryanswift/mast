@@ -18,15 +18,18 @@ use bytes::Bytes;
 use futures::Stream;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use mast_access::credential::CredentialSlots;
 use mast_core::*;
 use mast_crypto::VaultKeyRing;
+use mast_egress::EgressClientPool;
 use mast_store::Store;
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
+use crate::endpoint::{service_endpoint, upstream};
 use crate::jit_hook::JitApprovalHook;
-use crate::oauth::{OAuthManager, service_endpoint, upstream};
+use crate::oauth::OAuthConnections;
 use crate::sse;
 use legacy::LegacySession;
 use sessions::{
@@ -82,7 +85,9 @@ pub enum McpResponseBody {
 pub struct McpGateway<S: Store + ?Sized> {
     store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
-    oauth: Arc<OAuthManager<S>>,
+    slots: Arc<CredentialSlots<S>>,
+    oauth: Arc<OAuthConnections<S>>,
+    egress: Arc<EgressClientPool>,
     jit: Arc<dyn JitApprovalHook>,
     sessions: RwLock<HashMap<SessionKey, HttpSession>>,
     legacy_sessions: Mutex<HashMap<SessionKey, Weak<LegacySession>>>,
@@ -90,16 +95,22 @@ pub struct McpGateway<S: Store + ?Sized> {
 }
 
 impl<S: Store + ?Sized + 'static> McpGateway<S> {
+    /// `slots` and `egress` are the ones `oauth` uses, so that both see the same locks and
+    /// share connections.
     pub fn new(
         store: Arc<S>,
         keyring: Arc<VaultKeyRing>,
-        oauth: Arc<OAuthManager<S>>,
+        slots: Arc<CredentialSlots<S>>,
+        oauth: Arc<OAuthConnections<S>>,
+        egress: Arc<EgressClientPool>,
         jit: Arc<dyn JitApprovalHook>,
     ) -> Self {
         Self {
             store,
             keyring,
+            slots,
             oauth,
+            egress,
             jit,
             sessions: RwLock::default(),
             legacy_sessions: Mutex::default(),
@@ -176,10 +187,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 upstream_id,
                 pooled: false,
             };
-            let auth = self
-                .oauth
-                .get_valid_upstream_auth_header(&access.service, req.now_ms)
-                .await?;
+            let auth = self.upstream_auth(&access.service, req.now_ms).await?;
             let response = self
                 .send(&req, Caller::Agent(&access), &transport, &auth)
                 .await?;
