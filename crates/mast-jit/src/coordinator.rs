@@ -9,8 +9,8 @@ use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
     ActorKind, Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest,
     ApprovalRequestId, ApprovalStatus, AuditDecision, AuditEventId, CallArgs, DecisionScope,
-    EphemeralLease, Grant, GrantId, LeaseId, MastError, MastResult, NewAuditEvent, PolicyEffect,
-    PolicyRule, PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId, Vault, VaultId,
+    EphemeralLease, Grant, LeaseId, MastError, MastResult, NewAuditEvent, PolicyEffect, PolicyRule,
+    PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId, Vault, VaultId,
     VaultLockPolicy, canonical_json_string,
 };
 use mast_crypto::Key256;
@@ -107,24 +107,33 @@ impl fmt::Debug for JitRequestInput {
             .field("agent", &self.agent.id)
             .field("service", &self.service.id)
             .field("vault", &self.vault.id)
-            .field("capability", &self.capability)
+            .field(
+                "capability",
+                &mast_policy::safe_capability(&self.capability),
+            )
             .field("args", &self.args)
             .finish_non_exhaustive()
     }
 }
 
+/// The ticket an Agent gets for a call nobody has decided about yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub approval_id: ApprovalRequestId,
+    pub review_path: String,
+    pub expires_at: i64,
+    pub retry_hint: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JitOutcome {
+    /// Approved, with a Lease that is still to be claimed. There may be none left if the
+    /// approval also added an `allow` Policy Rule.
     ApprovedInline {
         approval_id: ApprovalRequestId,
         lease_id: Option<LeaseId>,
     },
-    PendingTicket {
-        approval_id: ApprovalRequestId,
-        review_path: String,
-        expires_at: i64,
-        retry_hint: String,
-    },
+    PendingTicket(PendingApproval),
     Denied {
         reason: String,
         cooldown_until: Option<i64>,
@@ -598,10 +607,16 @@ impl<S: Store + 'static> JitCoordinator<S> {
             };
             return Ok(match status {
                 ApprovalStatus::Approved => {
-                    let at = now_ms + elapsed_ms(started);
-                    let lease = self
-                        .consume_approved_call(&grant.id, &capability, &call_hash, at)
+                    // Only named here. Whoever runs the call spends it, after rechecking what
+                    // may have changed during the hold.
+                    let at = mast_core::now_ms().max(now_ms);
+                    let leases = self
+                        .store
+                        .list_active_leases(&grant.id, &capability, at)
                         .await?;
+                    let lease = leases
+                        .into_iter()
+                        .find(|lease| lease.approval_request_id == approval.id);
                     if lease.is_none() && scope != Some(DecisionScope::PromoteAllow) {
                         denied("approved lease is no longer available", None)
                     } else {
@@ -629,36 +644,12 @@ impl<S: Store + 'static> JitCoordinator<S> {
              argument requires a new approval.",
             self.config.review_url(&approval.id)
         );
-        Ok(JitOutcome::PendingTicket {
+        Ok(JitOutcome::PendingTicket(PendingApproval {
             approval_id: approval.id,
             review_path,
             expires_at: approval.expires_at,
             retry_hint,
-        })
-    }
-
-    /// Atomically claims one use of a Lease matching this exact call (used for the
-    /// inline path and for idempotent retries after a `PendingTicket`). When a
-    /// single-use Lease is exhausted its Approval Request is marked `consumed`.
-    pub async fn consume_approved_call(
-        &self,
-        grant_id: &GrantId,
-        capability: &str,
-        call_hash: &[u8],
-        now_ms: i64,
-    ) -> MastResult<Option<EphemeralLease>> {
-        let lease = self
-            .store
-            .try_consume_matching_lease(grant_id, capability, call_hash, now_ms)
-            .await?;
-        if let Some(lease) = &lease
-            && lease.remaining_uses == Some(0)
-        {
-            self.store
-                .mark_approval_consumed(&lease.approval_request_id, now_ms)
-                .await?;
-        }
-        Ok(lease)
+        }))
     }
 
     /// Applies an authenticated User's decision to a pending Approval Request.
@@ -1197,10 +1188,6 @@ fn args_preview(sanitized: &Value) -> String {
         preview.push('…');
     }
     preview
-}
-
-fn elapsed_ms(started: Instant) -> i64 {
-    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
 fn delivery_failed_event(

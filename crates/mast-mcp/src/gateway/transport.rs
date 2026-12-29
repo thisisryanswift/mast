@@ -84,12 +84,21 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 capability,
                 record,
                 auth,
+                now_ms,
             } => {
                 let (allow, reason) = (AuditDecision::Allow, "Policy allowed");
                 let mut outcome = AuditOutcome::tool(event, &capability, &record, allow, reason);
                 outcome.credential = auth.credential_id.clone();
                 // Record the authorization before any upstream side effect.
-                self.audit(access, req.now_ms, outcome).await?;
+                self.audit(access, now_ms, outcome).await?;
+                let req = &McpHttpRequest {
+                    method: req.method.clone(),
+                    service_id: req.service_id.clone(),
+                    endpoint_path: req.endpoint_path.clone(),
+                    headers: req.headers.clone(),
+                    body: req.body.clone(),
+                    now_ms,
+                };
                 return Ok(PostResult::Upstream(
                     self.send_post(req, access, transport, &auth).await?,
                 ));

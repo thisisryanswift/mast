@@ -6,6 +6,7 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::Harness;
 use futures::future::join_all;
@@ -14,6 +15,7 @@ use mast_jit::{DecideInput, DecisionAction, DecisionVia, open_call};
 use mast_store::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 
 const LOGIN_PASSWORD: &str = "break-glass-pa55word-value";
 
@@ -61,6 +63,7 @@ impl World {
                 "slug": "target", "display_name": "Target", "service_kind": "generic_secret",
                 "auth_mode": "http_basic",
                 "generic_login": {"username": "dbadmin", "password": LOGIN_PASSWORD,
+                                  "custom_fields": {"region": "eu"},
                                   "allow_break_glass_checkout": true},
             }),
         };
@@ -125,7 +128,7 @@ impl World {
             .unwrap();
     }
 
-    fn call(&self, reason: &str) -> tokio::task::JoinHandle<Answer> {
+    fn call(&self, reason: &str) -> JoinHandle<Answer> {
         let (path, body) = match self.caller {
             Caller::Mcp => (
                 "/mcp/personal/target".to_owned(),
@@ -163,7 +166,9 @@ impl World {
                 }
                 Caller::Checkout => match status {
                     StatusCode::OK => {
-                        assert_eq!(body["password"], LOGIN_PASSWORD);
+                        let login = json!({"username": "dbadmin", "password": LOGIN_PASSWORD,
+                                           "url": null, "custom_fields": {"region": "eu"}});
+                        assert_eq!(body, login);
                         executed.fetch_add(1, Ordering::SeqCst);
                         Answer::Executed
                     }
@@ -201,17 +206,33 @@ impl World {
         found.unwrap()
     }
 
-    async fn wait_for_request(&self) -> ApprovalRequest {
-        for _ in 0..200 {
-            if let Some(approval) = self.approvals().await.pop() {
-                return approval;
+    /// The Approval Request that one of `calls` is held for. Fails once they all returned.
+    async fn wait_for_request(&self, calls: &[&JoinHandle<Answer>]) -> ApprovalRequest {
+        for _ in 0..250 {
+            let last = self.approvals().await.pop();
+            if let Some(last) = last.filter(|last| last.status == ApprovalStatus::Pending) {
+                return last;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let returned = calls.iter().all(|call| call.is_finished());
+            assert!(!returned, "{:?} asked nobody", self.caller);
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("no Approval Request");
+        panic!("{:?}: no Approval Request", self.caller);
     }
 
-    async fn decide(&self, approval: &ApprovalRequestId, decision: DecisionAction) {
+    /// How a call is refused by the Policy Rules.
+    fn denied(&self) -> Answer {
+        match self.caller {
+            Caller::Mcp => Answer::Refused(StatusCode::OK, "policy_denied".into()),
+            Caller::Checkout => Answer::Refused(StatusCode::FORBIDDEN, "forbidden".into()),
+        }
+    }
+
+    async fn decide(
+        &self,
+        approval: &ApprovalRequestId,
+        decision: DecisionAction,
+    ) -> Option<LeaseId> {
         let input = DecideInput {
             approval_id: approval.clone(),
             approver_user_id: self.owner.clone(),
@@ -220,7 +241,7 @@ impl World {
             vault_master_password: None,
         };
         let decided = self.h.state.jit.decide_approval(input, now_ms()).await;
-        decided.unwrap();
+        decided.unwrap().lease_id
     }
 
     /// A Lease as an approval leaves it behind, without anyone waiting for it.
@@ -327,11 +348,11 @@ async fn an_explicit_deny_beats_a_lease_and_leaves_it_unused() {
         world.rules(&[PolicyEffect::Ask, PolicyEffect::Deny]).await;
         for exact in [Some("incident"), None] {
             let lease = world.lease(exact).await;
-            let denied = match caller {
-                Caller::Mcp => Answer::Refused(StatusCode::OK, "policy_denied".into()),
-                Caller::Checkout => Answer::Refused(StatusCode::FORBIDDEN, "forbidden".into()),
-            };
-            assert_eq!(world.call("incident").await.unwrap(), denied, "{caller:?}");
+            assert_eq!(
+                world.call("incident").await.unwrap(),
+                world.denied(),
+                "{caller:?}"
+            );
             let left = world.active_leases().await;
             assert!(left.iter().any(|left| left.id == lease.id), "{caller:?}");
             let approval = world.approval(&lease.approval_request_id).await;
@@ -369,7 +390,7 @@ async fn a_single_use_lease_runs_exactly_one_of_two_racing_calls() {
         let lease = world.lease(Some("incident")).await;
         let (a, b) = (world.call("incident"), world.call("incident"));
         // The loser asks for an approval of its own.
-        let request = world.wait_for_request().await;
+        let request = world.wait_for_request(&[&a, &b]).await;
         world.decide(&request.id, DecisionAction::Deny).await;
         let answers = [a.await.unwrap(), b.await.unwrap()];
         let executed = answers.iter().filter(|a| **a == Answer::Executed).count();
@@ -393,7 +414,7 @@ async fn an_approval_covers_exactly_the_call_that_was_held() {
         let world = World::new(caller).await;
         world.rules(&[PolicyEffect::Ask]).await;
         let held = world.call("incident 42");
-        let request = world.wait_for_request().await;
+        let request = world.wait_for_request(&[&held]).await;
         let args = world.args("incident 42");
         let (agent, service) = (world.agent.as_str(), world.service.as_str());
         let expected = compute_call_hash(agent, service, world.capability(), &args);
@@ -406,21 +427,19 @@ async fn an_approval_covers_exactly_the_call_that_was_held() {
         if caller == Caller::Checkout {
             assert_eq!(request.sanitized_args_json, r#"{"reason_length":11}"#);
         }
-        world.decide(&request.id, DecisionAction::ApproveOnce).await;
+        let lease = world.decide(&request.id, DecisionAction::ApproveOnce).await;
         assert_eq!(held.await.unwrap(), Answer::Executed, "{caller:?}");
+        let (decision, meta) = world.call_events().await.pop().unwrap();
+        assert_eq!(decision, AuditDecision::Allow, "{caller:?}");
+        assert_eq!(meta["approval_id"], request.id.as_str(), "{caller:?}");
+        assert_eq!(meta["lease_id"], lease.unwrap().as_str(), "{caller:?}");
         let stored = world.approval(&request.id).await;
         assert_eq!(stored.status, ApprovalStatus::Consumed, "{caller:?}");
 
         // Used up, and never good for other arguments.
         for reason in ["incident 42", "incident 43"] {
             let again = world.call(reason);
-            let next = loop {
-                let last = world.approvals().await.pop().unwrap();
-                if last.status == ApprovalStatus::Pending {
-                    break last;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            };
+            let next = world.wait_for_request(&[&again]).await;
             world.decide(&next.id, DecisionAction::Deny).await;
             assert!(matches!(again.await.unwrap(), Answer::Refused(..)));
         }
@@ -465,7 +484,7 @@ async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
     let world = World::new(caller).await;
     world.rules(&[PolicyEffect::Ask]).await;
     let held = world.call("incident");
-    let request = world.wait_for_request().await;
+    let request = world.wait_for_request(&[&held]).await;
     let store = world.store();
     match change {
         ExplicitDeny => world.rules(&[PolicyEffect::Ask, PolicyEffect::Deny]).await,
@@ -488,7 +507,7 @@ async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
             store.update_service(&service).await.unwrap();
         }
     }
-    world.decide(&request.id, DecisionAction::ApproveOnce).await;
+    let lease = world.decide(&request.id, DecisionAction::ApproveOnce).await;
     let answer = held.await.unwrap();
     let context = format!("{caller:?} {change:?}: {answer:?}");
     assert_eq!(world.executions(), 0, "{context}");
@@ -511,4 +530,110 @@ async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
         last.sanitized_meta_json.contains(request.id.as_str()),
         "{context}: {last:?}"
     );
+    // The refused call has not used up its approval.
+    let left = world.active_leases().await;
+    assert_eq!(left.len(), 1, "{context}");
+    assert_eq!(Some(&left[0].id), lease.as_ref(), "{context}");
+    assert_eq!(left[0].remaining_uses, Some(1), "{context}");
+    let approval = world.approval(&request.id).await;
+    assert_eq!(approval.status, ApprovalStatus::Approved, "{context}");
+
+    // So an identical retry is decided by the policy as it is now, see
+    // `a_lease_without_a_policy_rule_is_good_for_brokered_calls_only`.
+    if matches!(change, ExplicitDeny | RuleRemoved) {
+        let runs = matches!((change, caller), (RuleRemoved, Caller::Mcp));
+        let expected = if runs {
+            Answer::Executed
+        } else {
+            world.denied()
+        };
+        assert_eq!(world.call("incident").await.unwrap(), expected, "{context}");
+        let left = world.active_leases().await.len();
+        assert_eq!(left, usize::from(!runs), "{context}");
+    }
+}
+
+/// Architecture §4.3 lets a Lease stand in for a missing Policy Rule. That is for calls MAST
+/// runs itself, never for handing out a Credential.
+#[tokio::test]
+async fn a_lease_without_a_policy_rule_is_good_for_brokered_calls_only() {
+    join_all(CALLERS.map(async |caller| {
+        let world = World::new(caller).await;
+        for exact in [Some("incident"), None] {
+            world.rules(&[]).await;
+            let lease = world.lease(exact).await;
+            let answer = world.call("incident").await.unwrap();
+            let left = world.active_leases().await;
+            match caller {
+                Caller::Mcp => {
+                    assert_eq!(answer, Answer::Executed);
+                    assert_eq!(left.len(), usize::from(exact.is_none()));
+                }
+                Caller::Checkout => {
+                    assert_eq!(answer, world.denied());
+                    assert_eq!(left.len(), 1);
+                    assert_eq!(left[0].remaining_uses, lease.remaining_uses);
+                }
+            }
+        }
+        assert!(world.approvals().await.is_empty(), "{caller:?}");
+    }))
+    .await;
+}
+
+/// Whoever may check out already was approved, so nobody is asked again. An MCP call still
+/// asks, which lets the approver unlock the Vault in the same step.
+#[tokio::test]
+async fn a_locked_vault_keeps_the_lease() {
+    join_all(CALLERS.map(async |caller| {
+        for exact in [Some("incident"), None] {
+            let world = World::new(caller).await;
+            world.rules(&[PolicyEffect::Ask]).await;
+            let lease = world.lease(exact).await;
+            assert!(world.h.state.keyring.lock(&world.vault));
+            let call = world.call("incident");
+            match caller {
+                Caller::Mcp => {
+                    world.wait_for_request(&[&call]).await;
+                    call.abort();
+                }
+                Caller::Checkout => {
+                    let locked = Answer::Refused(StatusCode::LOCKED, "vault_locked".into());
+                    assert_eq!(call.await.unwrap(), locked);
+                    assert!(world.approvals().await.is_empty());
+                }
+            }
+            let left = world.active_leases().await;
+            assert_eq!(left.len(), 1, "{caller:?}");
+            assert_eq!(left[0].id, lease.id, "{caller:?}");
+            assert_eq!(left[0].remaining_uses, lease.remaining_uses, "{caller:?}");
+            assert_eq!(world.executions(), 0, "{caller:?}");
+        }
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_checkout_without_a_credential_can_be_retried_on_the_same_lease() {
+    let world = World::new(Caller::Checkout).await;
+    world.rules(&[PolicyEffect::Ask]).await;
+    let lease = world.lease(Some("incident")).await;
+    let store = world.store();
+    let service = world.stored_service().await;
+    let kind = CredentialKind::GenericLogin;
+    let login = store.get_credential_for_service(&service, kind).await;
+    let login = login.unwrap().unwrap();
+    let deleted = store.delete_credentials_for_service(&world.service).await;
+    assert_eq!(deleted.unwrap(), 1);
+    let missing = Answer::Refused(StatusCode::NOT_FOUND, "not_found".into());
+    assert_eq!(world.call("incident").await.unwrap(), missing);
+    assert_eq!(world.active_leases().await[0].remaining_uses, Some(1));
+
+    let url = service.upstream_url.as_deref();
+    store.upsert_credential(&login, url).await.unwrap();
+    assert_eq!(world.call("incident").await.unwrap(), Answer::Executed);
+    let (_, meta) = world.call_events().await.pop().unwrap();
+    assert_eq!(meta["lease_id"], lease.id.as_str());
+    assert!(world.active_leases().await.is_empty());
+    assert!(world.approvals().await.is_empty());
 }

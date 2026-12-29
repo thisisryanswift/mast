@@ -8,13 +8,14 @@ pub mod hook;
 pub mod notify;
 
 pub use capability::{
-    CallRecord, CapabilityCall, CapabilityDecision, Denial, PendingApproval, decide_capability,
+    CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, DisclosureCheck,
+    decide_capability,
 };
 pub use coordinator::{
     ApprovalBroadcastEvent, ApprovalStreamAction, ApprovalStreamEvent, DEFAULT_HOLD_WINDOW,
     DEFAULT_REQUEST_TTL, DecideInput, DecideOutput, DecisionAction, DecisionVia, JitConfig,
     JitCoordinator, JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS, ONCE_LEASE_WINDOW_MS,
-    review_path,
+    PendingApproval, review_path,
 };
 pub use full_args::{ExactCall, open_call, seal_call};
 pub use hook::{JitApprovalHook, JitCallContext, JitResolution, RejectAskJitHook};

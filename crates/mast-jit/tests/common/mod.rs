@@ -489,7 +489,7 @@ impl Harness {
             .await
             .unwrap()
         {
-            JitOutcome::PendingTicket { approval_id, .. } => approval_id,
+            JitOutcome::PendingTicket(PendingApproval { approval_id, .. }) => approval_id,
             other => panic!("expected PendingTicket, got {other:?}"),
         }
     }

@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use mast_core::*;
 use mast_crypto::VaultKeyRing;
 use mast_jit::{
-    CallRecord, CapabilityCall, CapabilityDecision, Denial, JitApprovalHook, PendingApproval,
-    decide_capability,
+    CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, DisclosureCheck,
+    JitApprovalHook, PendingApproval, decide_capability,
 };
 use mast_store::Store;
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,12 @@ impl<S: Store> GenericSecretBroker<S> {
                 return refused;
             }
         };
+        let login = StoredLogin {
+            store: &*self.store,
+            keyring: &self.keyring,
+            service: &service,
+            asked_at: now_ms,
+        };
         let call = CapabilityCall {
             token: request.token,
             agent: &agent,
@@ -158,28 +164,26 @@ impl<S: Store> GenericSecretBroker<S> {
             capability: CAPABILITY,
             args: &CallArgs::new(json!({ "reason": reason })),
             summary_args: Some(&summary),
+            credential_use: CredentialUse::Disclosed(&login),
             event_type: EVENT,
             now_ms,
         };
-        let record = match decide_capability(&*self.store, &self.keyring, jit, &call).await {
-            Ok(CapabilityDecision::Allowed(record)) => record,
+        let decision = decide_capability(&*self.store, &self.keyring, jit, &call).await;
+        // A hold may have passed since.
+        let access = Access {
+            now_ms: login.now_ms(),
+            ..access
+        };
+        let (record, released) = match decision {
+            Ok(CapabilityDecision::Allowed(record)) => (record, login.release().await),
+            Ok(CapabilityDecision::NotReady { error, record }) => (record, Err(error)),
             Ok(CapabilityDecision::PendingApproval(approval)) => {
                 return Ok(Checkout::PendingApproval(approval));
             }
             Ok(CapabilityDecision::Denied(denial)) => return Err(refusal(denial)),
-            Err(error) => {
-                let refused = Err(error);
-                self.audit(&access, None, &undecided, &refused).await?;
-                return refused;
-            }
+            Err(error) => (undecided, Err(error)),
         };
-        // A hold may have passed since.
-        let access = Access {
-            now_ms: mast_core::now_ms().max(now_ms),
-            ..access
-        };
-        let mut credential_id = None;
-        let released = self.release(&access, &mut credential_id).await;
+        let credential_id = login.find().await.ok().map(|row| row.id);
         self.audit(&access, credential_id, &record, &released)
             .await?;
         released
@@ -205,28 +209,6 @@ impl<S: Store> GenericSecretBroker<S> {
         Ok(grant)
     }
 
-    /// Only for a call that was decided to be allowed.
-    async fn release(
-        &self,
-        access: &Access<'_>,
-        credential_id: &mut Option<CredentialId>,
-    ) -> MastResult<Checkout> {
-        let row =
-            credentials::find(&*self.store, access.service, CredentialKind::GenericLogin).await?;
-        *credential_id = Some(row.id.clone());
-        let mut payload: GenericLoginPayload =
-            credentials::read(&self.keyring, row, access.now_ms)?;
-        if !payload.allow_break_glass_checkout || payload.password.is_empty() {
-            return Err(forbidden());
-        }
-        Ok(Checkout::Released(GenericLoginCheckout {
-            username: std::mem::take(&mut payload.username),
-            password: std::mem::take(&mut payload.password),
-            url: payload.url.take(),
-            custom_fields: std::mem::take(&mut payload.custom_fields),
-        }))
-    }
-
     async fn audit(
         &self,
         access: &Access<'_>,
@@ -246,6 +228,51 @@ impl<S: Store> GenericSecretBroker<S> {
                 meta,
             )
             .await
+    }
+}
+
+/// The generic login of a Service, which is only disclosed if it opts into that.
+struct StoredLogin<'a, S> {
+    store: &'a S,
+    keyring: &'a VaultKeyRing,
+    service: &'a Service,
+    asked_at: i64,
+}
+
+impl<S: Store> StoredLogin<'_, S> {
+    fn now_ms(&self) -> i64 {
+        mast_core::now_ms().max(self.asked_at)
+    }
+
+    async fn find(&self) -> MastResult<Credential> {
+        credentials::find(self.store, self.service, CredentialKind::GenericLogin).await
+    }
+
+    async fn read(&self) -> MastResult<GenericLoginPayload> {
+        let row = self.find().await?;
+        let payload: GenericLoginPayload = credentials::read(self.keyring, row, self.now_ms())?;
+        if !payload.allow_break_glass_checkout || payload.password.is_empty() {
+            return Err(forbidden());
+        }
+        Ok(payload)
+    }
+
+    /// Only for a call that was decided to be allowed.
+    async fn release(&self) -> MastResult<Checkout> {
+        let mut payload = self.read().await?;
+        Ok(Checkout::Released(GenericLoginCheckout {
+            username: std::mem::take(&mut payload.username),
+            password: std::mem::take(&mut payload.password),
+            url: payload.url.take(),
+            custom_fields: std::mem::take(&mut payload.custom_fields),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: Store> DisclosureCheck for StoredLogin<'_, S> {
+    async fn ready(&self) -> MastResult<()> {
+        self.read().await.map(drop)
     }
 }
 

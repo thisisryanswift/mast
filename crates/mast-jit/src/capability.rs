@@ -3,19 +3,21 @@
 //! Whether an Agent calls an MCP tool or checks out a login, the order is the same and lives
 //! only here: explicit `deny`, then a Lease, then the other Policy Rules, then a human, then
 //! everything the call was authorized on once more, because the human may have taken a minute.
+//! Only then is the Lease of the approval spent.
 //! Callers translate the [`CapabilityDecision`] into their wire format.
 
 use mast_access::agent::{authorize_service, verify_token};
 use mast_core::{
     ActorKind, Agent, ApprovalRequestId, AuditDecision, AuditEventId, AuditRedactionMode, CallArgs,
-    EphemeralLease, Grant, LeaseId, MastResult, NewAuditEvent, PolicyRuleId, SecretString, Service,
-    Vault,
+    EphemeralLease, Grant, LeaseId, MastError, MastResult, NewAuditEvent, PolicyRule, PolicyRuleId,
+    SecretString, Service, Vault,
 };
 use mast_crypto::VaultKeyRing;
 use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy, safe_capability, scrub_arguments};
 use mast_store::Store;
 use serde_json::{Value, json};
 
+use crate::coordinator::PendingApproval;
 use crate::hook::{JitApprovalHook, JitCallContext, JitResolution};
 
 /// A call of an Agent that was authenticated and holds an active Grant, as of `now_ms`.
@@ -31,9 +33,27 @@ pub struct CapabilityCall<'a> {
     pub args: &'a CallArgs,
     /// Scrubbed and kept in place of `args`, if even scrubbed `args` would say too much.
     pub summary_args: Option<&'a Value>,
+    pub credential_use: CredentialUse<'a>,
     /// The type of Audit Event that records this call.
     pub event_type: &'a str,
     pub now_ms: i64,
+}
+
+/// Who gets to see the Credential behind a call.
+#[derive(Clone, Copy)]
+pub enum CredentialUse<'a> {
+    /// Only MAST, which runs the call. A Lease also covers what no Policy Rule mentions.
+    Brokered,
+    /// The Agent. A Lease only ever answers an `ask`, and none is spent before the check says
+    /// that there is something to disclose.
+    Disclosed(&'a dyn DisclosureCheck),
+}
+
+#[async_trait::async_trait]
+pub trait DisclosureCheck: Send + Sync {
+    /// Whether the Credential could be disclosed right now, including that its Vault is
+    /// unlocked. Runs only for a call that is permitted apart from that.
+    async fn ready(&self) -> MastResult<()>;
 }
 
 #[derive(Debug)]
@@ -45,13 +65,20 @@ pub enum CapabilityDecision {
     Denied(Denial),
     /// Nobody has decided yet. Already audited.
     PendingApproval(PendingApproval),
+    /// Permitted, but the [`DisclosureCheck`] failed. No Lease was spent, so the same call can
+    /// be retried. Nothing has been audited yet.
+    NotReady {
+        error: MastError,
+        record: CallRecord,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Denial {
-    /// By the Policy Rules, or because no Lease covers the call after all.
+    /// By the Policy Rules.
     Policy { reason: String },
-    /// By an approver, or because nobody may be asked about this call.
+    /// By an approver, because nobody may be asked about this call, or because the Lease of
+    /// its approval is gone.
     Approval {
         reason: String,
         cooldown_until: Option<i64>,
@@ -66,14 +93,6 @@ pub enum Denial {
     ServiceChanged,
     /// During the hold, the Vault was locked.
     VaultLocked,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingApproval {
-    pub approval_id: ApprovalRequestId,
-    pub review_path: String,
-    pub expires_at: i64,
-    pub retry_hint: String,
 }
 
 /// What Audit Events say about a call: its scrubbed arguments and what decided it.
@@ -109,9 +128,9 @@ impl CallRecord {
 /// Decides `call`, claiming a Lease or asking a human through `jit` where that is needed.
 ///
 /// - An explicit `deny` beats every Lease and leaves it unused, and so does a locked Vault.
-/// - One use of a claimed Lease authorizes one call.
+/// - One use of a claimed Lease authorizes one call. [`CredentialUse`] says what a Lease covers.
 /// - An approval authorizes only the exact `args`, and only if after the hold the token, Agent,
-///   Grant, Service, Vault and Policy Rules still permit it.
+///   Grant, Service, Vault and Policy Rules still permit it. Until then its Lease is not spent.
 /// - Errors are failures to decide. They never authorize anything and are not audited here.
 pub async fn decide_capability<S: Store + ?Sized>(
     store: &S,
@@ -150,28 +169,80 @@ struct Decision<'a, S: ?Sized> {
 impl<S: Store + ?Sized> Decision<'_, S> {
     async fn run(&mut self, jit: &dyn JitApprovalHook) -> MastResult<CapabilityDecision> {
         let call = self.call;
-        let now = call.now_ms;
         let vault_locked = !self.keyring.is_unlocked(&call.vault.id);
-        match self.evaluate(vault_locked).await? {
+        let rules = self.store.list_policy_rules(&call.grant.id).await?;
+        let mut policy = self.evaluate(call.grant, &rules, None, call.now_ms);
+        let lease_may_help = match (&policy, call.credential_use) {
+            (
+                PolicyDecision::Deny {
+                    matched_rule_id: Some(_),
+                    ..
+                },
+                _,
+            ) => false,
+            (_, CredentialUse::Brokered) => !vault_locked,
+            // Even while the Vault is locked: whoever holds a Lease was already approved, so
+            // nobody is asked again.
+            (PolicyDecision::Ask { .. }, CredentialUse::Disclosed(_)) => {
+                self.has_matching_lease().await?
+            }
+            (_, CredentialUse::Disclosed(_)) => false,
+        };
+        if lease_may_help {
+            if let Err(error) = self.ready().await {
+                return Ok(self.not_ready(error));
+            }
+            let claimed = self
+                .store
+                .try_consume_matching_lease(
+                    &call.grant.id,
+                    call.capability,
+                    &self.call_hash,
+                    call.now_ms,
+                )
+                .await?;
+            if let Some(mut lease) = claimed {
+                self.record_lease(&lease, call.now_ms).await?;
+                // The Store returns the count after the claim. Evaluate the claimed use.
+                if lease.remaining_uses == Some(0) {
+                    lease.remaining_uses = Some(1);
+                }
+                policy = self.evaluate(call.grant, &rules, Some(&lease), call.now_ms);
+            }
+        }
+        match policy {
             PolicyDecision::Allow {
                 matched_rule_id, ..
             } => {
                 self.record.matched_rule = matched_rule_id;
-                return Ok(CapabilityDecision::Allowed(self.record.clone()));
+                if !lease_may_help && let Err(error) = self.ready().await {
+                    return Ok(self.not_ready(error));
+                }
+                Ok(CapabilityDecision::Allowed(self.record.clone()))
             }
             PolicyDecision::Deny {
                 reason,
                 matched_rule_id,
             } => {
                 self.record.matched_rule = matched_rule_id;
-                return self
-                    .deny(now, "Policy denied", Denial::Policy { reason })
-                    .await;
+                let denial = Denial::Policy { reason };
+                self.deny(call.now_ms, "Policy denied", denial).await
             }
             PolicyDecision::Ask {
                 matched_rule_id, ..
-            } => self.record.matched_rule = matched_rule_id,
+            } => {
+                self.record.matched_rule = matched_rule_id;
+                self.ask(jit, vault_locked).await
+            }
         }
+    }
+
+    async fn ask(
+        &mut self,
+        jit: &dyn JitApprovalHook,
+        vault_locked: bool,
+    ) -> MastResult<CapabilityDecision> {
+        let call = self.call;
         let context = JitCallContext {
             grant: call.grant.clone(),
             agent: call.agent.clone(),
@@ -182,26 +253,18 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             summary_args: call.summary_args.cloned(),
             vault_locked,
         };
-        match jit.handle_ask(context).await? {
+        let resolution = jit.handle_ask(context).await?;
+        let now = mast_core::now_ms().max(call.now_ms);
+        match resolution {
             JitResolution::Approved {
                 approval_id,
                 lease_id,
-            } => self.after_hold(approval_id, lease_id).await,
-            JitResolution::Pending {
-                approval_id,
-                review_path,
-                expires_at,
-                retry_hint,
-            } => {
-                self.record.approval = Some(approval_id.clone());
+            } => self.after_hold(approval_id, lease_id, now).await,
+            JitResolution::Pending(approval) => {
+                self.record.approval = Some(approval.approval_id.clone());
                 self.audit(now, AuditDecision::Ask, "Approval pending")
                     .await?;
-                Ok(CapabilityDecision::PendingApproval(PendingApproval {
-                    approval_id,
-                    review_path,
-                    expires_at,
-                    retry_hint,
-                }))
+                Ok(CapabilityDecision::PendingApproval(approval))
             }
             JitResolution::Denied {
                 reason,
@@ -220,52 +283,14 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         }
     }
 
-    /// Policy Rules and Leases, before anyone is asked.
-    async fn evaluate(&mut self, vault_locked: bool) -> MastResult<PolicyDecision> {
-        let call = self.call;
-        let rules = self.store.list_policy_rules(&call.grant.id).await?;
-        let input = PolicyInput {
-            grant: Some(call.grant),
-            rules: &rules,
-            active_lease: None,
-            capability: call.capability,
-            args: call.args.value(),
-            now_ms: call.now_ms,
-        };
-        let without_lease = evaluate_policy(PolicyInput { ..input });
-        // Neither an explicitly denied call nor one that cannot run may use up a Lease.
-        let explicitly_denied = matches!(
-            without_lease,
-            PolicyDecision::Deny {
-                matched_rule_id: Some(_),
-                ..
-            }
-        );
-        if explicitly_denied || vault_locked {
-            return Ok(without_lease);
-        }
-        let Some(mut lease) = self.claim_lease(call.now_ms).await? else {
-            return Ok(without_lease);
-        };
-        self.record_lease(&lease, call.now_ms).await?;
-        // The Store returns the count after the claim. Evaluate the use this call has claimed.
-        if lease.remaining_uses == Some(0) {
-            lease.remaining_uses = Some(1);
-        }
-        Ok(evaluate_policy(PolicyInput {
-            active_lease: Some(&lease),
-            ..input
-        }))
-    }
-
     /// The hold can last a minute, and the approver decided about the call as it was before.
     async fn after_hold(
         &mut self,
         approval: ApprovalRequestId,
         lease: Option<LeaseId>,
+        now: i64,
     ) -> MastResult<CapabilityDecision> {
         let call = self.call;
-        let now = mast_core::now_ms().max(call.now_ms);
         self.record.approval = Some(approval.clone());
 
         let verified = verify_token(self.store, call.token.expose_secret(), now).await?;
@@ -288,43 +313,99 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             return self.deny(now, reason, Denial::ServiceChanged).await;
         }
         let rules = self.store.list_policy_rules(&grant.id).await?;
-        // Someone narrowed the policy if nothing asks or allows anymore: that refuses the call,
-        // too, not only an explicit `deny`.
-        if let PolicyDecision::Deny {
-            reason,
-            matched_rule_id,
-        } = evaluate_policy(PolicyInput {
-            grant: Some(&grant),
-            rules: &rules,
-            active_lease: None,
-            capability: call.capability,
-            args: call.args.value(),
-            now_ms: now,
-        }) {
-            self.record.matched_rule = matched_rule_id;
-            let denial = Denial::Policy { reason };
-            return self
-                .deny(now, "Denied by updated Policy Rule", denial)
-                .await;
-        }
+        let allowed_by_rule = match self.evaluate(&grant, &rules, None, now) {
+            // Someone narrowed the policy if nothing asks or allows anymore: that refuses the
+            // call, too, not only an explicit `deny`.
+            PolicyDecision::Deny {
+                reason,
+                matched_rule_id,
+            } => {
+                self.record.matched_rule = matched_rule_id;
+                let why = "Denied by updated Policy Rule";
+                return self.deny(now, why, Denial::Policy { reason }).await;
+            }
+            PolicyDecision::Allow { .. } => true,
+            PolicyDecision::Ask { .. } => false,
+        };
         if !self.keyring.is_unlocked(&call.vault.id) {
             return self.deny(now, "Vault locked", Denial::VaultLocked).await;
         }
-        if let Some(expected) = lease {
-            let claimed = self
-                .claim_lease(now)
-                .await?
-                .filter(|lease| lease.id == expected && lease.approval_request_id == approval);
-            let Some(claimed) = claimed else {
-                let reason = "Approval Lease unavailable";
-                let denial = Denial::Policy {
-                    reason: reason.into(),
+        if let Err(error) = self.ready().await {
+            return Ok(self.not_ready(error));
+        }
+        // Everything still holds, so now the approval may be used up: its own Lease, never
+        // another one that would match, too.
+        let claimed = match &lease {
+            Some(lease) => {
+                self.store
+                    .try_consume_lease_by_id(
+                        lease,
+                        &approval,
+                        &grant.id,
+                        call.capability,
+                        &self.call_hash,
+                        now,
+                    )
+                    .await?
+            }
+            None => None,
+        };
+        match claimed {
+            Some(lease) => self.record_lease(&lease, now).await?,
+            None if allowed_by_rule => {}
+            None => {
+                let denial = Denial::Approval {
+                    reason: "approved lease is no longer available".into(),
+                    cooldown_until: None,
                 };
-                return self.deny(now, reason, denial).await;
-            };
-            self.record_lease(&claimed, now).await?;
+                return self.deny(now, "Approval Lease unavailable", denial).await;
+            }
         }
         Ok(CapabilityDecision::Allowed(self.record.clone()))
+    }
+
+    fn evaluate(
+        &self,
+        grant: &Grant,
+        rules: &[PolicyRule],
+        active_lease: Option<&EphemeralLease>,
+        now_ms: i64,
+    ) -> PolicyDecision {
+        evaluate_policy(PolicyInput {
+            grant: Some(grant),
+            rules,
+            active_lease,
+            capability: self.call.capability,
+            args: self.call.args.value(),
+            now_ms,
+        })
+    }
+
+    /// Without claiming it.
+    async fn has_matching_lease(&self) -> MastResult<bool> {
+        let call = self.call;
+        let leases = self
+            .store
+            .list_active_leases(&call.grant.id, call.capability, call.now_ms)
+            .await?;
+        Ok(leases.iter().any(|lease| {
+            let exact = lease.call_hash.as_ref();
+            exact.is_none_or(|call_hash| *call_hash == self.call_hash)
+        }))
+    }
+
+    async fn ready(&self) -> MastResult<()> {
+        match self.call.credential_use {
+            CredentialUse::Brokered => Ok(()),
+            CredentialUse::Disclosed(check) => check.ready().await,
+        }
+    }
+
+    fn not_ready(&self, error: MastError) -> CapabilityDecision {
+        CapabilityDecision::NotReady {
+            error,
+            record: self.record.clone(),
+        }
     }
 
     /// The Service as it is now, if the Agent still holds the same Grant to use it.
@@ -339,13 +420,6 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         Ok(grant
             .filter(|grant| grant.id == self.call.grant.id)
             .map(|grant| (service, grant)))
-    }
-
-    async fn claim_lease(&self, now: i64) -> MastResult<Option<EphemeralLease>> {
-        let (grant, capability) = (&self.call.grant.id, self.call.capability);
-        self.store
-            .try_consume_matching_lease(grant, capability, &self.call_hash, now)
-            .await
     }
 
     async fn record_lease(&mut self, lease: &EphemeralLease, now: i64) -> MastResult<()> {

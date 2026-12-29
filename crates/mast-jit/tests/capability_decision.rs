@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{Harness, Options, harness};
@@ -126,6 +127,24 @@ impl World {
         args: Value,
         summary_args: Option<&Value>,
     ) -> CapabilityDecision {
+        self.decide_as(CredentialUse::Brokered, jit, args, summary_args)
+            .await
+    }
+
+    /// A call that hands the Credential to the Agent.
+    async fn disclose(&self, check: &Check, jit: &dyn JitApprovalHook) -> CapabilityDecision {
+        let credential_use = CredentialUse::Disclosed(check);
+        self.decide_as(credential_use, jit, json!({"id": 7}), None)
+            .await
+    }
+
+    async fn decide_as(
+        &self,
+        credential_use: CredentialUse<'_>,
+        jit: &dyn JitApprovalHook,
+        args: Value,
+        summary_args: Option<&Value>,
+    ) -> CapabilityDecision {
         let h = &self.h;
         let call = CapabilityCall {
             token: &self.token,
@@ -136,6 +155,7 @@ impl World {
             capability: CAPABILITY,
             args: &CallArgs::new(args),
             summary_args,
+            credential_use,
             event_type: EVENT,
             now_ms: now_ms(),
         };
@@ -203,6 +223,36 @@ impl World {
                 (event.event_type, event.decision, meta)
             })
             .collect()
+    }
+}
+
+/// Says whether there is a Credential to disclose, and counts how often it was asked.
+struct Check {
+    ready: AtomicBool,
+    runs: AtomicUsize,
+}
+
+impl Check {
+    fn new(ready: bool) -> Self {
+        Self {
+            ready: ready.into(),
+            runs: 0.into(),
+        }
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl DisclosureCheck for Check {
+    async fn ready(&self) -> MastResult<()> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let ready = self.ready.load(Ordering::SeqCst);
+        ready
+            .then_some(())
+            .ok_or_else(|| MastError::UpstreamAuth("nothing to disclose".into()))
     }
 }
 
@@ -313,12 +363,12 @@ async fn a_locked_vault_asks_instead_of_using_a_lease() {
     let world = World::new(&[PolicyEffect::Ask]).await;
     world.lease(None).await;
     world.h.keyring.lock(&world.h.vault.id);
-    let pending = JitResolution::Pending {
+    let pending = JitResolution::Pending(PendingApproval {
         approval_id: "ticket".into(),
         review_path: "/approve/ticket".into(),
         expires_at: 12,
         retry_hint: "later".into(),
-    };
+    });
     let jit = Script::new(pending, async || {});
     let decision = world.decide(&jit, json!({})).await;
     let CapabilityDecision::PendingApproval(ticket) = decision else {
@@ -339,9 +389,10 @@ async fn a_locked_vault_asks_instead_of_using_a_lease() {
     assert_eq!(events[0].2["approval_id"], "ticket");
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum During {
     Nothing,
+    RuleAllows,
     ExplicitDeny,
     RuleRemoved,
     GrantRevoked,
@@ -356,11 +407,20 @@ enum During {
 }
 
 impl During {
+    /// Whether it ends every earlier Lease, and none can be made afterwards.
+    fn takes_leases_along(self) -> bool {
+        matches!(
+            self,
+            Self::AgentDeleted | Self::ServiceDeleted | Self::EndpointChanged
+        )
+    }
+
     async fn happen(self, world: &World) {
         let h = &world.h;
         let (mut service, mut grant) = (h.service.clone(), h.grant.clone());
         match self {
             Self::Nothing => {}
+            Self::RuleAllows => world.rules(&[PolicyEffect::Allow]).await,
             Self::ExplicitDeny => world.rules(&[PolicyEffect::Ask, PolicyEffect::Deny]).await,
             Self::RuleRemoved => world.rules(&[]).await,
             Self::GrantRevoked => grant.revoked_at = Some(now_ms()),
@@ -412,15 +472,27 @@ async fn an_approval_is_rechecked_against_everything_that_changed_during_the_hol
         (During::VaultLocked, Some(Denial::VaultLocked)),
     ] {
         let world = World::new(&[PolicyEffect::Ask]).await;
-        let jit = Script::new(approved(None), || during.happen(&world));
+        let jit = Approver::new(&world, during);
         let decision = world.decide(&jit, json!({"id": 7})).await;
-        assert_eq!(jit.asked(), 1, "{during:?}");
+        let lease = jit.lease();
         let events = world.events().await;
         let Some(expected) = expected else {
-            assert_eq!(metadata(decision)["approval_id"], "approval");
+            let meta = metadata(decision);
+            assert_eq!(meta["approval_id"], lease.approval_request_id.as_str());
+            assert_eq!(meta["lease_id"], lease.id.as_str());
+            assert_eq!(world.unused_leases().await, 0);
             assert!(events.is_empty());
             continue;
         };
+        if !during.takes_leases_along() {
+            assert_eq!(world.unused_leases().await, 1, "{during:?}");
+            let request = world
+                .h
+                .store
+                .get_approval_request(&lease.approval_request_id);
+            let request = request.await.unwrap().unwrap();
+            assert_eq!(request.status, ApprovalStatus::Approved, "{during:?}");
+        }
         assert_eq!(denial(decision), expected, "{during:?}");
         // On record with the approval that was not enough.
         assert_eq!(events.len(), 1, "{during:?}");
@@ -429,50 +501,191 @@ async fn an_approval_is_rechecked_against_everything_that_changed_during_the_hol
         let expected_type = if token_lapsed { "auth.denied" } else { EVENT };
         assert_eq!(event_type, expected_type, "{during:?}");
         assert_eq!(*audited, AuditDecision::Deny, "{during:?}");
-        assert_eq!(meta["approval_id"], "approval", "{during:?}");
+        let approval = lease.approval_request_id.as_str();
+        assert_eq!(meta["approval_id"], approval, "{during:?}");
+    }
+}
+
+/// What an approval says about the Lease that it left for the held call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Names {
+    Own,
+    Unknown,
+    Nothing,
+}
+
+/// Approves the call with a Lease for exactly it, after something else happened.
+struct Approver<'a> {
+    world: &'a World,
+    during: During,
+    names: Names,
+    made: Mutex<Option<EphemeralLease>>,
+}
+
+impl<'a> Approver<'a> {
+    fn new(world: &'a World, during: During) -> Self {
+        Self {
+            world,
+            during,
+            names: Names::Own,
+            made: Mutex::default(),
+        }
+    }
+
+    /// The one it made.
+    fn lease(&self) -> EphemeralLease {
+        self.made.lock().unwrap().clone().expect("asked")
+    }
+}
+
+#[async_trait::async_trait]
+impl JitApprovalHook for Approver<'_> {
+    async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
+        let early = self.during.takes_leases_along();
+        if !early {
+            self.during.happen(self.world).await;
+        }
+        let lease = self.world.lease(Some(ctx.args.value())).await;
+        if early {
+            self.during.happen(self.world).await;
+        }
+        *self.made.lock().unwrap() = Some(lease.clone());
+        Ok(JitResolution::Approved {
+            approval_id: lease.approval_request_id,
+            lease_id: match self.names {
+                Names::Own => Some(lease.id),
+                Names::Unknown => Some(LeaseId::new()),
+                Names::Nothing => None,
+            },
+        })
     }
 }
 
 #[tokio::test]
-async fn a_lease_named_by_the_approval_has_to_be_claimable() {
-    for named_correctly in [true, false] {
-        let world = World::new(&[PolicyEffect::Ask]).await;
-        let args = json!({"id": 7});
-        let jit = LeasingHook {
-            world: &world,
-            args: &args,
-            named_correctly,
-        };
-        let decision = world.decide(&jit, args.clone()).await;
-        if named_correctly {
-            assert!(metadata(decision)["lease_id"].is_string());
-            assert_eq!(world.unused_leases().await, 0);
-        } else {
-            assert!(matches!(denial(decision), Denial::Policy { .. }));
+async fn an_approval_never_spends_a_lease_it_does_not_name() {
+    for names in [Names::Unknown, Names::Nothing] {
+        for promoted in [false, true] {
+            let world = World::new(&[PolicyEffect::Ask]).await;
+            let jit = Approver {
+                names,
+                ..Approver::new(
+                    &world,
+                    if promoted {
+                        During::RuleAllows
+                    } else {
+                        During::Nothing
+                    },
+                )
+            };
+            let decision = world.decide(&jit, json!({"id": 7})).await;
+            if promoted {
+                // Runs on the new rule, not on the approval.
+                assert_eq!(metadata(decision)["lease_id"], Value::Null);
+            } else {
+                assert!(matches!(denial(decision), Denial::Approval { .. }));
+            }
+            // It would have matched the call.
+            assert_eq!(world.unused_leases().await, 1, "{names:?} {promoted}");
         }
     }
 }
 
-/// Approves with a Lease made during the hold, or names one that does not exist.
-struct LeasingHook<'a> {
-    world: &'a World,
-    args: &'a Value,
-    named_correctly: bool,
+#[tokio::test]
+async fn a_disclosure_that_is_not_ready_spends_no_lease() {
+    let world = World::new(&[PolicyEffect::Ask]).await;
+    let lease = world.lease(Some(&json!({"id": 7}))).await;
+    let check = Check::new(false);
+    let jit = Script::new(approved(None), async || {});
+    for locked in [false, true] {
+        if locked {
+            world.h.keyring.lock(&world.h.vault.id);
+        }
+        let decision = world.disclose(&check, &jit).await;
+        assert!(
+            matches!(
+                &decision,
+                CapabilityDecision::NotReady {
+                    error: MastError::UpstreamAuth(_),
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+        assert_eq!((world.unused_leases().await, jit.asked()), (1, 0));
+    }
+    world
+        .h
+        .keyring
+        .unlock(&world.h.vault, mast_crypto::Key256::generate());
+    check.ready.store(true, Ordering::SeqCst);
+    let meta = metadata(world.disclose(&check, &jit).await);
+    assert_eq!(meta["lease_id"], lease.id.as_str());
+    assert_eq!((world.unused_leases().await, jit.asked()), (0, 0));
 }
 
-#[async_trait::async_trait]
-impl JitApprovalHook for LeasingHook<'_> {
-    async fn handle_ask(&self, _: JitCallContext) -> MastResult<JitResolution> {
-        let lease = self.world.lease(Some(self.args)).await;
-        let named = if self.named_correctly {
-            lease.id
+#[tokio::test]
+async fn a_disclosure_that_is_not_ready_after_its_approval_can_be_retried() {
+    let world = World::new(&[PolicyEffect::Ask]).await;
+    let check = Check::new(false);
+    let jit = Approver::new(&world, During::Nothing);
+    let decision = world.disclose(&check, &jit).await;
+    let lease = jit.lease();
+    let CapabilityDecision::NotReady { record, .. } = decision else {
+        panic!("{decision:?}");
+    };
+    let approval = lease.approval_request_id.as_str();
+    assert_eq!(record.metadata()["approval_id"], approval);
+    check.ready.store(true, Ordering::SeqCst);
+    let retried = world.disclose(&check, &RejectAskJitHook).await;
+    assert_eq!(metadata(retried)["lease_id"], lease.id.as_str());
+}
+
+#[tokio::test]
+async fn a_lease_only_answers_an_ask_for_a_disclosure() {
+    for (effects, permitted) in [(vec![], false), (vec![PolicyEffect::Allow], true)] {
+        let world = World::new(&effects).await;
+        world.lease(Some(&json!({"id": 7}))).await;
+        world.lease(None).await;
+        let check = Check::new(true);
+        let decision = world.disclose(&check, &RejectAskJitHook).await;
+        if permitted {
+            assert_eq!(metadata(decision)["lease_id"], Value::Null);
         } else {
-            LeaseId::new()
-        };
-        Ok(JitResolution::Approved {
-            approval_id: lease.approval_request_id,
-            lease_id: Some(named),
-        })
+            assert!(matches!(denial(decision), Denial::Policy { .. }));
+        }
+        assert_eq!(check.runs(), usize::from(permitted));
+        assert_eq!(world.unused_leases().await, 2);
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_never_show_the_resource_of_a_call() {
+    const URI: &str = "resource:https://docs.example.com/private/salaries.pdf?key=hunter2-value";
+    let world = World::new(&[PolicyEffect::Ask]).await;
+    let h = &world.h;
+    let args = json!({"uri": URI});
+    let context = JitCallContext {
+        grant: h.grant.clone(),
+        agent: h.agent.clone(),
+        service: h.service.clone(),
+        vault: h.vault.clone(),
+        capability: URI.into(),
+        args: CallArgs::new(args.clone()),
+        summary_args: Some(args.clone()),
+        vault_locked: false,
+    };
+    for shown in [
+        format!("{context:?}"),
+        format!("{context:#?}"),
+        format!("{:?}", h.input(URI, args)),
+    ] {
+        for secret in ["private", "salaries", "key=", "hunter2"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(
+            shown.contains("resource:https://docs.example.com/"),
+            "{shown}"
+        );
     }
 }
 

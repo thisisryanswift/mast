@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use futures::StreamExt;
@@ -84,29 +85,78 @@ pub async fn grant_for(
     grant
 }
 
-#[derive(Default)]
 pub struct TestHook {
+    pub store: Arc<SqliteStore>,
     pub calls: Mutex<Vec<JitCallContext>>,
     pub approve: std::sync::atomic::AtomicBool,
+}
+
+impl TestHook {
+    pub fn new(store: &Arc<SqliteStore>) -> Arc<Self> {
+        Arc::new(Self {
+            store: store.clone(),
+            calls: Mutex::default(),
+            approve: false.into(),
+        })
+    }
+}
+
+/// Approves the exact call `ctx` once, the way an approver would.
+pub async fn approve_once(store: &SqliteStore, ctx: &JitCallContext) -> JitResolution {
+    let (agent, service) = (ctx.agent.id.as_str(), ctx.service.id.as_str());
+    let call_hash = ctx.args.hash(agent, service, &ctx.capability).unwrap();
+    let now = now_ms();
+    let approval = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        grant_id: ctx.grant.id.clone(),
+        agent_id: ctx.agent.id.clone(),
+        service_id: ctx.service.id.clone(),
+        approver_user_id: ctx.vault.owner_user_id.clone(),
+        capability: mast_policy::safe_capability(&ctx.capability),
+        call_hash: call_hash.clone(),
+        sanitized_args_json: "{}".into(),
+        full_args_enc: None,
+        status: ApprovalStatus::Approved,
+        decision_scope: Some(DecisionScope::Once),
+        decided_by_user_id: Some(ctx.vault.owner_user_id.clone()),
+        decided_at: Some(now),
+        consumed_at: None,
+        expires_at: now + 60_000,
+        created_at: now,
+    };
+    let url = ctx.service.upstream_url.as_deref();
+    store.create_approval_request(&approval, url).await.unwrap();
+    let lease = EphemeralLease {
+        id: LeaseId::new(),
+        approval_request_id: approval.id.clone(),
+        grant_id: ctx.grant.id.clone(),
+        capability: ctx.capability.clone(),
+        call_hash: Some(call_hash),
+        remaining_uses: Some(1),
+        expires_at: now + 60_000,
+        revoked_at: None,
+        created_at: now,
+    };
+    store.create_lease(&lease, url).await.unwrap();
+    JitResolution::Approved {
+        approval_id: approval.id,
+        lease_id: Some(lease.id),
+    }
 }
 
 #[async_trait::async_trait]
 impl JitApprovalHook for TestHook {
     async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
-        self.calls.lock().await.push(ctx);
-        let approval_id = ApprovalRequestId::from_string("approval-from-hook");
+        self.calls.lock().await.push(ctx.clone());
         Ok(if self.approve.load(Ordering::SeqCst) {
-            JitResolution::Approved {
-                approval_id,
-                lease_id: None,
-            }
+            approve_once(&self.store, &ctx).await
         } else {
-            JitResolution::Pending {
-                approval_id,
+            JitResolution::Pending(PendingApproval {
+                approval_id: ApprovalRequestId::from_string("approval-from-hook"),
                 review_path: "/approvals/approval-from-hook".into(),
                 expires_at: 12345,
                 retry_hint: "retry after approval".into(),
-            }
+            })
         })
     }
 }

@@ -3,7 +3,8 @@
 use mast_access::agent::bearer_token;
 use mast_core::*;
 use mast_jit::{
-    CallRecord, CapabilityCall, CapabilityDecision, Denial, PendingApproval, decide_capability,
+    CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, PendingApproval,
+    decide_capability,
 };
 use mast_policy::is_reserved_tool_name;
 use mast_store::Store;
@@ -25,6 +26,8 @@ pub(super) enum Inspection {
         capability: String,
         record: CallRecord,
         auth: UpstreamAuthHeader,
+        /// When the call was cleared to run, which can be long after it was made.
+        now_ms: i64,
     },
     Refusal(McpHttpResponse),
 }
@@ -76,6 +79,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             capability: &capability,
             args: &CallArgs::new(args),
             summary_args: None,
+            credential_use: CredentialUse::Brokered,
             event_type: event,
             now_ms: req.now_ms,
         };
@@ -88,10 +92,13 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             CapabilityDecision::PendingApproval(approval) => {
                 return Ok(Inspection::Refusal(rpc.refuse(pending(approval))));
             }
+            CapabilityDecision::NotReady { error, .. } => return Err(error),
         };
+        // The Credential may have expired while the call was held.
+        let now_ms = now_ms().max(req.now_ms);
         let auth = self
             .oauth
-            .get_valid_upstream_auth_header(&access.service, req.now_ms)
+            .get_valid_upstream_auth_header(&access.service, now_ms)
             .await;
         let (reason, error) = match auth {
             Ok(auth) => {
@@ -100,13 +107,14 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                     capability,
                     record,
                     auth,
+                    now_ms,
                 });
             }
             Err(error @ MastError::VaultLocked(_)) => ("Vault locked", error),
             Err(error) => ("Upstream Credential unavailable", error),
         };
         let outcome = AuditOutcome::tool(event, &capability, &record, AuditDecision::Deny, reason);
-        self.audit(access, req.now_ms, outcome).await?;
+        self.audit(access, now_ms, outcome).await?;
         match error {
             MastError::VaultLocked(_) => {
                 Ok(Inspection::Refusal(rpc.refuse(denied(Denial::VaultLocked))))

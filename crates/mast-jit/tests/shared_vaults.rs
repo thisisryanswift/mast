@@ -295,7 +295,7 @@ async fn hold_until_clears_when_the_hold_window_times_out() {
 
     let outcome = waiter.await.unwrap().unwrap();
     assert!(
-        matches!(outcome, JitOutcome::PendingTicket { .. }),
+        matches!(outcome, JitOutcome::PendingTicket(_)),
         "{outcome:?}"
     );
     assert_eq!(h.coordinator.hold_until_ms(&created.approval_id), None);

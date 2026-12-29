@@ -9,7 +9,7 @@ use mast_store::*;
 use serde_json::json;
 
 #[tokio::test]
-async fn inline_approval_within_hold_window_returns_approved_and_consumes_single_use_lease() {
+async fn inline_approval_within_hold_window_names_its_unspent_lease() {
     let h = harness(Options {
         hold_window: Duration::from_millis(500),
         ..Default::default()
@@ -56,25 +56,16 @@ async fn inline_approval_within_hold_window_returns_approved_and_consumes_single
         other => panic!("expected ApprovedInline, got {other:?}"),
     }
 
-    // Replay of the exact same call must not find a usable lease.
+    // Whoever runs the call spends the Lease, after rechecking what may have changed.
     let hash = h.call_hash("delete_dns", &args);
-    assert!(
+    let claim = async || {
         h.store
             .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
             .await
             .unwrap()
-            .is_none()
-    );
-    let stored = h
-        .store
-        .get_approval_request(&decided.approval.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.status, ApprovalStatus::Consumed);
-
-    let types = h.audit_types().await;
-    assert_eq!(types, vec!["approval.requested", "approval.decided"]);
+    };
+    assert_eq!(claim().await.map(|lease| lease.id), decided.lease_id);
+    assert!(claim().await.is_none());
 }
 
 #[tokio::test]
@@ -89,12 +80,12 @@ async fn hold_window_expiry_returns_pending_ticket_and_later_approval_allows_exa
         .await
         .unwrap();
     assert!(started.elapsed() >= Duration::from_millis(50));
-    let JitOutcome::PendingTicket {
+    let JitOutcome::PendingTicket(PendingApproval {
         approval_id,
         review_path,
         expires_at,
         retry_hint,
-    } = outcome
+    }) = outcome
     else {
         panic!("expected PendingTicket, got {outcome:?}");
     };
@@ -134,8 +125,8 @@ async fn hold_window_expiry_returns_pending_ticket_and_later_approval_allows_exa
             .is_none()
     );
     let lease = h
-        .coordinator
-        .consume_approved_call(&h.grant.id, "delete_dns", &hash, now_ms())
+        .store
+        .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
         .await
         .unwrap()
         .expect("first retry succeeds");
@@ -148,15 +139,6 @@ async fn hold_window_expiry_returns_pending_ticket_and_later_approval_allows_exa
             .await
             .unwrap()
             .is_none()
-    );
-    assert_eq!(
-        h.store
-            .get_approval_request(&approval_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        ApprovalStatus::Consumed
     );
 }
 
@@ -399,10 +381,7 @@ async fn denial_blocks_identical_call_during_cooldown_without_dispatching() {
         .request_approval(h.input("delete_dns", args), denied_at + 300_001)
         .await
         .unwrap();
-    assert!(
-        matches!(later, JitOutcome::PendingTicket { .. }),
-        "{later:?}"
-    );
+    assert!(matches!(later, JitOutcome::PendingTicket(_)), "{later:?}");
 }
 
 #[tokio::test]
@@ -693,7 +672,9 @@ async fn concurrent_identical_calls_share_one_ticket_and_one_alert() {
     let mut tickets = std::collections::HashSet::new();
     for call in calls {
         match call.await.unwrap().unwrap() {
-            JitOutcome::PendingTicket { approval_id, .. } => tickets.insert(approval_id),
+            JitOutcome::PendingTicket(PendingApproval { approval_id, .. }) => {
+                tickets.insert(approval_id)
+            }
             other => panic!("expected PendingTicket, got {other:?}"),
         };
     }
@@ -1023,7 +1004,7 @@ async fn summary_arguments_replace_the_exact_ones_everywhere_but_for_approvers()
     let mut input = h.input("secret:checkout", args.clone());
     input.summary_args = Some(json!({ "reason_length": 17 }));
     assert!(!format!("{input:?}").contains("pager"));
-    let JitOutcome::PendingTicket { approval_id, .. } = h
+    let JitOutcome::PendingTicket(PendingApproval { approval_id, .. }) = h
         .coordinator
         .request_approval(input, now_ms())
         .await
@@ -1350,8 +1331,8 @@ async fn an_approval_for_one_zero_does_not_cover_another() {
             .unwrap();
         let claim = async |zero: &str| {
             let hash = h.call_hash("scroll", &args(zero));
-            h.coordinator
-                .consume_approved_call(&h.grant.id, "scroll", &hash, now_ms())
+            h.store
+                .try_consume_matching_lease(&h.grant.id, "scroll", &hash, now_ms())
                 .await
                 .unwrap()
                 .is_some()
@@ -1461,8 +1442,8 @@ async fn the_exact_capability_exists_only_in_the_sealed_call() {
             .unwrap();
         let claim = async |capability: &str| {
             let hash = h.call_hash(capability, &args);
-            h.coordinator
-                .consume_approved_call(&h.grant.id, capability, &hash, now_ms())
+            h.store
+                .try_consume_matching_lease(&h.grant.id, capability, &hash, now_ms())
                 .await
                 .unwrap()
                 .is_some()

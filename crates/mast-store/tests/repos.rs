@@ -853,6 +853,77 @@ async fn leases_prefer_exact_call_and_respect_ttl_and_revocation() {
 }
 
 #[tokio::test]
+async fn a_lease_claimed_by_id_is_that_one_or_none() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let url = f.service.upstream_url.as_deref();
+    let hash = vec![1; 64];
+    let mut leases = Vec::new();
+    for (remaining_uses, expires_at) in [(Some(1), T0 + 500), (Some(1), T0 + 1000)] {
+        let req = approval(&f.grant, &f.user.id, hash.clone());
+        s.create_approval_request(&req, url).await.unwrap();
+        let lease = EphemeralLease {
+            id: LeaseId::new(),
+            approval_request_id: req.id,
+            grant_id: f.grant.id.clone(),
+            capability: "delete_dns".to_string(),
+            call_hash: Some(hash.clone()),
+            remaining_uses,
+            expires_at,
+            revoked_at: None,
+            created_at: T0,
+        };
+        s.create_lease(&lease, url).await.unwrap();
+        leases.push(lease);
+    }
+    let [other, wanted] = leases.try_into().unwrap();
+    let grant = &f.grant.id;
+    let unused = async || {
+        let active = s.list_active_leases(grant, "delete_dns", T0).await.unwrap();
+        active.len()
+    };
+    // Every part has to match. The other Lease would match the call, but is not the one named.
+    let (id, req) = (&wanted.id, &wanted.approval_request_id);
+    for (id, req, grant, capability, hash, now) in [
+        (&LeaseId::new(), req, grant, "delete_dns", &hash, T0),
+        (
+            id,
+            &other.approval_request_id,
+            grant,
+            "delete_dns",
+            &hash,
+            T0,
+        ),
+        (id, req, &GrantId::new(), "delete_dns", &hash, T0),
+        (id, req, grant, "other_tool", &hash, T0),
+        (id, req, grant, "delete_dns", &vec![9; 64], T0),
+        (id, req, grant, "delete_dns", &hash, T0 + 1000),
+    ] {
+        let claimed = s
+            .try_consume_lease_by_id(id, req, grant, capability, hash, now)
+            .await;
+        assert!(claimed.unwrap().is_none());
+        assert_eq!(unused().await, 2);
+    }
+
+    let claim = async || {
+        s.try_consume_lease_by_id(id, req, grant, "delete_dns", &hash, T0)
+            .await
+            .unwrap()
+    };
+    let claimed = claim().await.unwrap();
+    assert_eq!((&claimed.id, claimed.remaining_uses), (id, Some(0)));
+    assert!(claim().await.is_none(), "used up");
+    let left = s.list_active_leases(grant, "delete_dns", T0).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, other.id);
+    s.revoke_leases_for_grant(grant, T0).await.unwrap();
+    let (id, req) = (&other.id, &other.approval_request_id);
+    let revoked = s.try_consume_lease_by_id(id, req, grant, "delete_dns", &hash, T0);
+    assert!(revoked.await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn exact_lease_does_not_match_a_different_call() {
     let s = store().await;
     let f = fixture(&s, "alice").await;

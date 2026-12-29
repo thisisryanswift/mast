@@ -7,10 +7,11 @@ use std::fmt;
 use mast_core::{
     Agent, ApprovalRequestId, CallArgs, Grant, LeaseId, MastResult, Service, Vault, now_ms,
 };
+use mast_policy::safe_capability;
 use mast_store::Store;
 use serde_json::Value;
 
-use crate::coordinator::{JitCoordinator, JitOutcome, JitRequestInput};
+use crate::coordinator::{JitCoordinator, JitOutcome, JitRequestInput, PendingApproval};
 
 #[derive(Clone)]
 pub struct JitCallContext {
@@ -18,6 +19,7 @@ pub struct JitCallContext {
     pub agent: Agent,
     pub service: Service,
     pub vault: Vault,
+    /// The exact capability, which can hold a whole resource URI. Never log it.
     pub capability: String,
     /// The exact arguments.
     pub args: CallArgs,
@@ -34,7 +36,7 @@ impl fmt::Debug for JitCallContext {
             .field("agent", &self.agent.id)
             .field("service", &self.service.id)
             .field("vault", &self.vault.id)
-            .field("capability", &self.capability)
+            .field("capability", &safe_capability(&self.capability))
             .field("args", &self.args)
             .field("vault_locked", &self.vault_locked)
             .finish_non_exhaustive()
@@ -43,17 +45,13 @@ impl fmt::Debug for JitCallContext {
 
 #[derive(Clone, Debug)]
 pub enum JitResolution {
-    /// Authorizes this call. If a Lease is supplied, the caller must atomically claim it.
+    /// By itself this authorizes nothing: the call runs on the unclaimed Lease the approval
+    /// left, or without one only if a Policy Rule allows it by now.
     Approved {
         approval_id: ApprovalRequestId,
         lease_id: Option<LeaseId>,
     },
-    Pending {
-        approval_id: ApprovalRequestId,
-        review_path: String,
-        expires_at: i64,
-        retry_hint: String,
-    },
+    Pending(PendingApproval),
     Denied {
         reason: String,
         cooldown_until: Option<i64>,
@@ -96,22 +94,14 @@ impl<S: Store + 'static> JitApprovalHook for JitCoordinator<S> {
             summary_args: ctx.summary_args,
         };
         Ok(match self.request_approval(input, now_ms()).await? {
-            // The coordinator already claimed the Lease use, so there is none left to claim.
-            JitOutcome::ApprovedInline { approval_id, .. } => JitResolution::Approved {
+            JitOutcome::ApprovedInline {
                 approval_id,
-                lease_id: None,
+                lease_id,
+            } => JitResolution::Approved {
+                approval_id,
+                lease_id,
             },
-            JitOutcome::PendingTicket {
-                approval_id,
-                review_path,
-                expires_at,
-                retry_hint,
-            } => JitResolution::Pending {
-                approval_id,
-                review_path,
-                expires_at,
-                retry_hint,
-            },
+            JitOutcome::PendingTicket(approval) => JitResolution::Pending(approval),
             JitOutcome::Denied {
                 reason,
                 cooldown_until,

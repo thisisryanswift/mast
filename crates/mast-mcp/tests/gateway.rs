@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Server, TestHook, create_agent, grant_for, json_body};
+use common::{Server, TestHook, approve_once, create_agent, grant_for, json_body};
 
 use mast_core::*;
 use mast_mcp::*;
@@ -75,7 +75,7 @@ impl Fixture {
         let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
         let keyring = Arc::new(VaultKeyRing::new());
         let oauth = Arc::new(OAuthManager::new(store.clone(), keyring.clone()).unwrap());
-        let hook = Arc::new(TestHook::default());
+        let hook = TestHook::new(&store);
         let gateway = McpGateway::new(store.clone(), keyring.clone(), oauth.clone(), hook.clone());
         let now = now_ms();
         let user = User {
@@ -1432,6 +1432,70 @@ async fn http_upstream_oauth_services_get_singleflight_refreshed_bearer_tokens()
     ));
 }
 
+/// Approves every call, but only once the Credential has expired or is about to.
+struct SlowHook {
+    store: Arc<SqliteStore>,
+    until: i64,
+}
+
+#[async_trait::async_trait]
+impl JitApprovalHook for SlowHook {
+    async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
+        let left = u64::try_from(self.until - now_ms()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(left + 5)).await;
+        Ok(approve_once(&self.store, &ctx).await)
+    }
+}
+
+#[tokio::test]
+async fn a_static_credential_is_checked_and_audited_as_of_the_end_of_the_hold() {
+    for expires in [true, false] {
+        let mut fixture = Fixture::new().await;
+        fixture.service.auth_mode = AuthMode::StaticBearer;
+        let service = &fixture.service;
+        fixture.store.update_service(service).await.unwrap();
+        let until = now_ms() + 300;
+        let expires_at = if expires { until } else { until + 60_000 };
+        let secret = StaticSecretPayload {
+            header_name: None,
+            value: "primary-access".into(),
+        };
+        let kind = CredentialKind::StaticSecret;
+        fixture
+            .oauth
+            .store_credential(service, kind, &secret, Some(expires_at), now_ms())
+            .await
+            .unwrap();
+        let gateway = McpGateway::new(
+            fixture.store.clone(),
+            fixture.keyring.clone(),
+            fixture.oauth.clone(),
+            Arc::new(SlowHook {
+                store: fixture.store.clone(),
+                until,
+            }),
+        );
+        let request = fixture.request(Method::POST, tool_call("review"));
+        assert!(request.now_ms < until, "valid when the call was made");
+        let reply = gateway.handle_streamable_http(request).await;
+        let calls = fixture.mock.calls.load(Ordering::SeqCst);
+        let events = fixture.store.list_all_audit_events_ordered().await.unwrap();
+        let event = events.last().unwrap();
+        assert_eq!(event.event_type, "mcp.tool_call");
+        assert!(event.occurred_at >= until, "recorded when it was decided");
+        if expires {
+            assert!(matches!(reply, Err(MastError::UpstreamAuth(_))));
+            assert_eq!((calls, event.decision), (0, AuditDecision::Deny));
+        } else {
+            assert_eq!(
+                json_body(reply.unwrap()).await["result"]["account"],
+                "primary"
+            );
+            assert_eq!((calls, event.decision), (1, AuditDecision::Allow));
+        }
+    }
+}
+
 /// Approves every call, but only after withdrawing the Agent's access mid-hold.
 struct WithdrawingHook {
     store: Arc<SqliteStore>,
@@ -1494,8 +1558,9 @@ async fn access_withdrawn_while_a_call_is_held_blocks_the_approved_call() {
         )
         .await;
         assert_eq!(
-            reply["result"]["structuredContent"]["mast_error"], "policy_denied",
-            "revoke_token={revoke}: {reply}"
+            reply["result"]["structuredContent"],
+            json!({"mast_error": "policy_denied", "reason": "Grant is no longer active"}),
+            "revoke_token={revoke}"
         );
         assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
     }
@@ -1687,8 +1752,8 @@ async fn a_held_call_never_sends_new_credentials_to_the_previous_endpoint() {
     .await;
     assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0, "{reply}");
     assert_eq!(
-        reply["result"]["structuredContent"]["mast_error"], "policy_denied",
-        "{reply}"
+        reply["result"]["structuredContent"],
+        json!({"mast_error": "policy_denied", "reason": "Service endpoint changed"})
     );
 
     // The same holds for any request that loaded the Service before it moved.
@@ -2162,8 +2227,8 @@ async fn a_held_call_is_refused_if_egress_was_narrowed_meanwhile() {
     let request = fixture.request(Method::POST, tool_call("review"));
     let reply = json_body(gateway.handle_streamable_http(request).await.unwrap()).await;
     assert_eq!(
-        reply["result"]["structuredContent"]["mast_error"], "policy_denied",
-        "{reply}"
+        reply["result"]["structuredContent"],
+        json!({"mast_error": "policy_denied", "reason": "Service endpoint changed"})
     );
     assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
 }

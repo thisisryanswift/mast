@@ -118,10 +118,8 @@ pub async fn checkout(
         .await
         .map_err(broker_error)?;
     Ok(match checkout {
-        Checkout::Released(login) => {
-            let login = serde_json::to_value(&login).map_err(|_| ApiError::internal())?;
-            (StatusCode::OK, Json(login)).into_response()
-        }
+        // Serialized directly: a `Value` would leave copies of the secrets in memory.
+        Checkout::Released(login) => (StatusCode::OK, Json(login)).into_response(),
         Checkout::PendingApproval(approval) => (
             StatusCode::ACCEPTED,
             Json(json!({

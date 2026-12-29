@@ -652,6 +652,17 @@ pub trait ApprovalRepo: Send + Sync {
         call_hash: &[u8],
         now_ms: i64,
     ) -> MastResult<Option<EphemeralLease>>;
+    /// Like [`Self::try_consume_matching_lease`], but only ever claims the Lease `lease_id`
+    /// that `approval_id` left. If that one does not match the call, no Lease is spent.
+    async fn try_consume_lease_by_id(
+        &self,
+        lease_id: &LeaseId,
+        approval_id: &ApprovalRequestId,
+        grant_id: &GrantId,
+        capability: &str,
+        call_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<EphemeralLease>>;
     /// Revokes all unrevoked leases on `grant_id`.
     async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64>;
     /// Revokes all unrevoked leases on any Grant targeting a Service in `vault_id`.
