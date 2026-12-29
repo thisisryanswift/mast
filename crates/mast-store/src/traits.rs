@@ -318,9 +318,12 @@ pub struct ServicePatch {
     pub replacement_credential: Option<Credential>,
 }
 
-/// What is bound to a Service at one moment, as [`ServiceRepo::count_service_bindings`] found it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ServiceBindings {
+/// A Service and what is bound to it, all at one moment.
+#[derive(Clone, Debug)]
+pub struct ServiceEditSnapshot {
+    pub service: Service,
+    /// The static `oauth21_client`, still sealed.
+    pub oauth_client: Option<Credential>,
     /// The kinds of the stored Credentials, each once, sorted by name.
     pub credential_kinds: Vec<CredentialKind>,
     pub pending_oauth_flows: i64,
@@ -357,13 +360,13 @@ pub trait ServiceRepo: Send + Sync {
     /// `Forbidden` if the actor lost the authority to make it, and `Conflict` if the Service is
     /// no longer the one expected. Nothing changes on error.
     async fn apply_service_patch(&self, patch: ServicePatch) -> MastResult<()>;
-    /// Read-only: counts what [`Self::apply_service_patch`] can take away from a Service, all of
-    /// it in one statement and so at one moment.
-    async fn count_service_bindings(
+    /// Read-only: a Service with everything [`Self::apply_service_patch`] can take away from it.
+    /// One read transaction, so a concurrent edit is either in all of it or in none.
+    async fn service_edit_snapshot(
         &self,
         id: &ServiceId,
         now_ms: i64,
-    ) -> MastResult<ServiceBindings>;
+    ) -> MastResult<Option<ServiceEditSnapshot>>;
     /// Stores a catalog fetched from `synced`, the Service as it was when the sync began.
     /// `Conflict` if its configuration changed meanwhile, when the tools may be another
     /// endpoint's, or if another sync finished meanwhile, when they may be older.

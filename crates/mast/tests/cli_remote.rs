@@ -2151,6 +2151,69 @@ mod sessions {
                 assert!(!text.contains(leak), "{args:?}: {text}");
             }
         }
+        // Creating a Service, with every secret it can have at once.
+        let (base, _) = mock(|path, body| {
+            let sent = serde_json::from_str::<Value>(body).unwrap_or_default();
+            let secrets = [
+                &sent["static_secret"]["value"],
+                &sent["static_secret"]["cookie_value"],
+                &sent["generic_login"]["password"],
+                &sent["oauth_client"]["client_secret"],
+            ];
+            // Each one alone, so that hiding the message because of another proves nothing.
+            let repeated = secrets.map(|s| s.as_str().unwrap_or("missing").to_owned());
+            let asked = sent["slug"].as_str().unwrap_or("0").parse().unwrap_or(0);
+            let message = format!("refused {}", repeated[asked]);
+            let vaults = r#"{"vaults":[{"id":"v1","slug":"v"}]}"#;
+            Some(match path {
+                "/auth/me" => reply(200, me()),
+                "/vaults" => reply(200, vaults),
+                // `apply` lists the Services first.
+                "/vaults/v1/services" if body.is_empty() => reply(200, r#"{"services":[]}"#),
+                "/vaults/v1/services" => reply(
+                    422,
+                    json!({ "error": { "code": "validation_error", "message": message } })
+                        .to_string(),
+                ),
+                _ => reply(500, "{}"),
+            })
+        })
+        .await;
+        let m = Machine::with_cached_session(&base).await;
+        let env = [
+            ("VALUE", "static-value"),
+            ("COOKIE", "cookie-value"),
+            ("LOGIN", "login-password"),
+            ("CLIENT_ID", "cid"),
+            ("CLIENT_SECRET", "oauth-secret"),
+        ];
+        for which in 0..4 {
+            let wanted = json!({ "services": [{
+                "vault": "v", "slug": which.to_string(), "display_name": "S",
+                "service_kind": "http_upstream", "auth_mode": "oauth21",
+                "upstream_url": "https://api.example.test", "secret_env": "VALUE",
+                "cookie_value_env": "COOKIE", "login_username": "user",
+                "login_password_env": "LOGIN", "oauth_client_id_env": "CLIENT_ID",
+                "oauth_client_secret_env": "CLIENT_SECRET",
+            }] });
+            let manifest = m.dir.join("services.json");
+            std::fs::write(&manifest, wanted.to_string()).unwrap();
+            let add = format!(
+                "service add --vault v --slug {which} --name S --kind http_upstream \
+                 --auth-mode oauth21 --upstream-url https://api.example.test \
+                 --secret-env VALUE --cookie-value-env COOKIE --login-username user \
+                 --login-password-env LOGIN --oauth-client-id-env CLIENT_ID \
+                 --oauth-client-secret-env CLIENT_SECRET"
+            );
+            let add: Vec<_> = add.split_whitespace().collect();
+            for args in [&add[..], &["apply", "-f", manifest.to_str().unwrap()]] {
+                let error = m.err(args, &env).await;
+                assert!(error.contains("repeated a secret"), "{args:?}: {error}");
+                for (name, secret) in env.iter().filter(|(name, _)| *name != "CLIENT_ID") {
+                    assert!(!error.contains(secret), "{name} was printed");
+                }
+            }
+        }
         for url in [
             "https://user:url-secret@mast.example.test:bad",
             "https://user:url-secret@mast.example.test",

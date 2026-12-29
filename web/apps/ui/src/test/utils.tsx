@@ -39,6 +39,15 @@ export function stubApi(impl: Partial<Record<keyof ApiClient, (...args: never[])
   }) as unknown as ApiClient;
 }
 
+/** A promise that settles when the test says so. */
+export function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
 export function renderWithApi(ui: ReactElement, api: ApiClient, route = "/") {
   return render(
     <ApiProvider client={api}>

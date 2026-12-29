@@ -98,23 +98,24 @@ function EditServicePanel({
     issuer: initialOAuth?.issuer ?? "",
   });
 
-  /** Counts what is typed or chosen, so that a save can tell whether its draft is still the one shown. */
-  const inputs = useRef(0);
+  // A save is for the draft it was started with: every input and every way out takes it back.
+  const saving = useRef<AbortController | null>(null);
   const input = (change: Partial<typeof f>) => {
-    inputs.current += 1;
+    saving.current?.abort();
     setF((s) => ({ ...s, ...change }));
   };
-  // Set on every way out: Cancel, Escape, the close button, and leaving the page.
   const closed = useRef(false);
   useEffect(() => {
     closed.current = false;
     return () => {
       closed.current = true;
+      saving.current?.abort();
     };
   }, []);
 
   const close = () => {
     closed.current = true;
+    saving.current?.abort();
     setF((s) => ({ ...s, client_secret: "" }));
     onClose();
   };
@@ -201,19 +202,29 @@ function EditServicePanel({
   const save = useAction(async () => {
     if (incomplete) throw incomplete;
     if (!edit) return close();
-    const draft = inputs.current;
-    await preview.review();
-    if (closed.current) return;
-    if (inputs.current !== draft) {
-      throw new Error("Nothing was saved, because the form changed while its impact was checked. Save again.");
-    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    saving.current?.abort();
+    saving.current = controller;
+    let sent = false;
     try {
+      await preview.review();
+      signal.throwIfAborted();
+      sent = true;
       const body = { ...edit, expected_service_revision: service.service_revision };
-      onSaved((await api.patchService(service.id, body)).service);
+      const saved = await api.patchService(service.id, body, signal);
+      signal.throwIfAborted();
+      onSaved(saved.service);
     } catch (e) {
-      throw preview.refused(e);
+      if (!signal.aborted) throw preview.refused(e);
+      if (closed.current) return;
+      throw new Error(
+        sent
+          ? "This save was stopped, because the form changed. If it had reached the server already, the earlier values may be saved."
+          : "Nothing was saved, because the form changed while its impact was checked. Save again.",
+      );
     }
-    if (!closed.current) close();
+    close();
   });
 
   const reload = async () => {
@@ -346,7 +357,7 @@ function EditServicePanel({
             )}
           </div>
         )}
-        {preview.stale ? <StaleServiceAlert onReload={reload} /> : <EditImpactAlert answer={preview.answer} />}
+        {preview.stale ? <StaleServiceAlert onReload={reload} /> : <EditImpactAlert answer={preview.answer} checking={preview.checking} />}
         <Field label="Audit redaction">
           {(id) => (
             <Select id={id} value={f.audit_redaction_mode} onChange={(e) => input({ audit_redaction_mode: e.target.value as AuditRedactionMode })}>

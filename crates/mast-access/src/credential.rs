@@ -127,11 +127,17 @@ impl<S: Store + ?Sized> CredentialSlots<S> {
         let Some(credential) = self.find(service, kind).await? else {
             return Ok(None);
         };
+        let payload = self.peek_sealed(&credential)?;
+        Ok(Some((credential, payload)))
+    }
+
+    /// [`Self::open`] without restarting the Vault's idle timer, for a management view that has
+    /// already read the Credential together with what it belongs to.
+    pub fn peek_sealed<T: DeserializeOwned>(&self, credential: &Credential) -> MastResult<T> {
         let key = self
             .keyring
             .peek_version(&credential.vault_id, credential.key_version)?;
-        let payload = unseal(&key, &credential)?;
-        Ok(Some((credential, payload)))
+        unseal(&key, credential)
     }
 
     /// Seals a Credential without storing it, for a caller that writes it together with the

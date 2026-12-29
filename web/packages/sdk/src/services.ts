@@ -6,8 +6,13 @@ import type {
   ServiceEditPreviewResponse,
 } from "./types.js";
 
-/** The body of `POST /services/:id/edit-preview` for an edit, without its `client_secret`. */
-export function serviceEditPreviewRequest(edit: PatchServiceRequest): ServiceEditPreviewRequest {
+/**
+ * The body of `POST /services/:id/edit-preview` for an edit, without its `client_secret`. Leaves a
+ * body that is one already as it is.
+ */
+export function serviceEditPreviewRequest(
+  edit: PatchServiceRequest | ServiceEditPreviewRequest,
+): ServiceEditPreviewRequest {
   const { oauth_client, ...rest } = edit;
   if (!oauth_client) return rest;
   const { client_secret, ...client } = oauth_client;

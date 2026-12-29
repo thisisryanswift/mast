@@ -1,6 +1,6 @@
 import { MastAdminClient, MastSdkError } from "@mast/sdk";
 import { describe, expect, it, vi } from "vitest";
-import { editImpact } from "@/test/utils";
+import { deferred, editImpact } from "@/test/utils";
 import { ApiError, createApiClient } from "./api";
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -204,6 +204,38 @@ describe("api client", () => {
     expect(onStepUpRequired).not.toHaveBeenCalled();
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(onUnauthorized).toHaveBeenCalledTimes(signedOut);
+  });
+
+  it.each([true, false])("does not repeat a request aborted during step-up (verified: %s)", async (verified) => {
+    const fetch = vi.fn(async (..._args: unknown[]) =>
+      jsonResponse(403, { error: { code: "step_up_required", message: "Step-up required" } }),
+    );
+    const { promise, resolve } = deferred<boolean>();
+    const onStepUpRequired = vi.fn(() => promise);
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch, onStepUpRequired });
+    const controller = new AbortController();
+    const patched = api.patchService("s1", { enabled: false }, controller.signal);
+    const refused = expect(patched).rejects.toMatchObject({ name: "AbortError" });
+    await vi.waitFor(() => expect(onStepUpRequired).toHaveBeenCalled());
+    controller.abort();
+    resolve(verified);
+    await refused;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((fetch.mock.calls[0]![1] as RequestInit).signal).toBe(controller.signal);
+  });
+
+  it("does not ask for a step-up for a request that was aborted already", async () => {
+    const controller = new AbortController();
+    const fetch = vi.fn(async () => {
+      controller.abort();
+      return jsonResponse(403, { error: { code: "step_up_required", message: "Step-up required" } });
+    });
+    const onStepUpRequired = vi.fn(async () => true);
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch, onStepUpRequired });
+    const patched = api.patchService("s1", { enabled: false }, controller.signal);
+    await expect(patched).rejects.toMatchObject({ name: "AbortError" });
+    expect(onStepUpRequired).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("surfaces step_up_required when the User cancels step-up", async () => {

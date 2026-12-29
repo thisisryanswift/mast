@@ -92,8 +92,8 @@ impl OAuthClientBody {
         service: &Service,
         existing: Option<&OAuth21ClientSecretPayload>,
     ) -> ApiResult<CheckedClient> {
-        let has_secret = self.client_secret.as_ref().is_some_and(|s| !s.is_empty());
-        if self.client_secret_withheld && has_secret {
+        // An empty one too: it says that there is no secret, and the flag that there is.
+        if self.client_secret_withheld && self.client_secret.is_some() {
             return Err(ApiError::validation(
                 "oauth_client.client_secret and client_secret_withheld exclude each other",
             ));

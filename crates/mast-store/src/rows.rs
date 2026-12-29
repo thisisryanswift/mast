@@ -174,6 +174,29 @@ pub(crate) fn credential(row: &SqliteRow) -> MastResult<Credential> {
     })
 }
 
+/// The static OAuth client that a query joined to its Service as `client_*` columns, if any.
+pub(crate) fn joined_oauth_client(
+    row: &SqliteRow,
+    service: &Service,
+) -> MastResult<Option<Credential>> {
+    let Some(id) = opt_id(row, "client_id")? else {
+        return Ok(None);
+    };
+    Ok(Some(Credential {
+        id,
+        vault_id: self::id(row, "client_vault_id")?,
+        service_id: service.id.clone(),
+        credential_kind: CredentialKind::Oauth21Client,
+        suite_id: parse_enum(row, "client_suite_id", CryptoSuiteId::parse)?,
+        key_version: get(row, "client_key_version")?,
+        wrapped_dek: get(row, "client_wrapped_dek")?,
+        ciphertext: get(row, "client_ciphertext")?,
+        expires_at: get(row, "client_expires_at")?,
+        created_at: get(row, "client_created_at")?,
+        updated_at: get(row, "client_updated_at")?,
+    }))
+}
+
 pub(crate) fn oauth_flow(row: &SqliteRow) -> MastResult<OAuthPendingFlow> {
     Ok(OAuthPendingFlow {
         state: get(row, "state")?,

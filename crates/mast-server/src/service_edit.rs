@@ -6,8 +6,8 @@
 
 use mast_access::credential::CredentialGuard;
 use mast_core::*;
-use mast_mcp::service_egress_policy;
-use mast_store::{CredentialInvalidation, ServicePatch, ServiceRepo};
+use mast_mcp::{OAuth21ClientSecretPayload, service_egress_policy};
+use mast_store::{CredentialInvalidation, ServiceEditSnapshot, ServicePatch, ServiceRepo};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -47,7 +47,7 @@ impl EditBody {
 
 /// An allowed edit that has not been saved.
 pub struct EditPlan {
-    before: Service,
+    before: ServiceEditSnapshot,
     after: Service,
     oauth_client: Option<CheckedClient>,
     proxy_config_updated: bool,
@@ -113,19 +113,42 @@ pub struct EditImpact {
     pending_approvals_expired: i64,
 }
 
-/// Decides on `body` for `service`, which the caller may edit. Writes nothing, contacts no
-/// upstream, and does not restart the Vault's idle timer.
-pub async fn plan(
+/// The Service `id` and everything an edit can cost it, as they are at one moment. A plan and
+/// its impact know nothing else, so they never mix two states of the Service.
+pub async fn snapshot(state: &AppState, id: &ServiceId) -> ApiResult<ServiceEditSnapshot> {
+    let found = state.store.service_edit_snapshot(id, now_ms()).await?;
+    found.ok_or_else(|| ApiError::not_found("Service not found"))
+}
+
+/// The static OAuth client in `snapshot`. A locked Vault is reported even if there is none.
+/// Does not restart the Vault's idle timer.
+fn stored_client(
+    state: &AppState,
+    snapshot: &ServiceEditSnapshot,
+) -> MastResult<Option<OAuth21ClientSecretPayload>> {
+    state.keyring.peek(&snapshot.service.vault_id)?;
+    let Some(sealed) = &snapshot.oauth_client else {
+        return Ok(None);
+    };
+    if sealed.vault_id != snapshot.service.vault_id {
+        return Err(MastError::Crypto("Credential binding mismatch".into()));
+    }
+    state.credentials.peek_sealed(sealed).map(Some)
+}
+
+/// Decides on `body` for the Service in `snapshot`, which the caller may edit. Writes nothing,
+/// contacts no upstream, and does not restart the Vault's idle timer.
+pub fn plan(
     state: &AppState,
     auth: &AuthUser,
-    service: Service,
+    snapshot: ServiceEditSnapshot,
     body: EditBody,
 ) -> ApiResult<EditPlan> {
-    let before = service;
+    let before = &snapshot.service;
     if body
         .expected_service_revision
         .as_ref()
-        .is_some_and(|expected| *expected != service_revision(&before))
+        .is_some_and(|expected| *expected != service_revision(before))
     {
         return Err(ApiError::conflict(
             "the Service changed since this edit was reviewed; review it again",
@@ -134,10 +157,10 @@ pub async fn plan(
     // The Admin opened private addresses for these endpoints, not for any an editor picks.
     // Judged by the saved settings, before this request changes or contacts anything.
     let endpoints_locked =
-        service_egress_policy(&before).map_or(true, |policy| policy.has_overrides());
+        service_egress_policy(before).map_or(true, |policy| policy.has_overrides());
     let mut requires_admin = false;
     if endpoints_locked && let Some(client) = &body.oauth_client {
-        requires_admin = match state.oauth.read_oauth_client(&before).await {
+        requires_admin = match stored_client(state, &snapshot) {
             Ok(saved) => !saved.is_some_and(|saved| client.keeps_endpoints(&saved)),
             // An Admin may replace a client that cannot be read.
             Err(_) if auth.user.role == UserRole::Admin => true,
@@ -186,7 +209,7 @@ pub async fn plan(
             state.keyring.peek(&after.vault_id)?;
             // A secret given for one upstream is never carried over to another.
             let existing = if client.keeps_secret() && before.upstream_url == after.upstream_url {
-                state.oauth.read_oauth_client(&before).await?
+                stored_client(state, &snapshot)?
             } else {
                 None
             };
@@ -194,9 +217,9 @@ pub async fn plan(
         }
         None => None,
     };
-    let effects = Effects::of(&before, &after, oauth_client.is_some());
+    let effects = Effects::of(before, &after, oauth_client.is_some());
     Ok(EditPlan {
-        before,
+        before: snapshot,
         after,
         oauth_client,
         proxy_config_updated,
@@ -207,12 +230,9 @@ pub async fn plan(
 }
 
 impl EditPlan {
-    /// What there is to lose right now, and would be lost by saving.
-    pub async fn impact(&self, state: &AppState) -> ApiResult<EditImpact> {
-        let stored = state
-            .store
-            .count_service_bindings(&self.before.id, now_ms())
-            .await?;
+    /// What there was to lose when the snapshot was taken, and would be lost by saving.
+    pub fn impact(&self, state: &AppState) -> ApiResult<EditImpact> {
+        let stored = &self.before;
         let Effects {
             hosts_widened,
             invalidation,
@@ -220,7 +240,7 @@ impl EditPlan {
         } = self.effects;
         let resets = self.effects.resets_binding();
         let client = CredentialKind::Oauth21Client;
-        let mut invalidated_credential_kinds = stored.credential_kinds;
+        let mut invalidated_credential_kinds = stored.credential_kinds.clone();
         invalidated_credential_kinds.retain(|kind| match invalidation {
             CredentialInvalidation::None => false,
             CredentialInvalidation::TokensOnly => *kind != client,
@@ -229,21 +249,21 @@ impl EditPlan {
         });
         let ended = |count: i64| if ends_approvals { count } else { 0 };
         Ok(EditImpact {
-            service_revision: service_revision(&self.before),
+            service_revision: service_revision(&stored.service),
             hosts_widened,
             credentials_invalidated: !invalidated_credential_kinds.is_empty(),
             oauth_client_cleared: invalidated_credential_kinds.contains(&client),
             invalidated_credential_kinds,
-            oauth_client_secret_cleared: self.drops_client_secret(state).await?,
+            oauth_client_secret_cleared: self.drops_client_secret(state)?,
             oauth_flows_cleared: resets && stored.pending_oauth_flows > 0,
-            discovered_tools_cleared: resets && self.before.discovered_tools_json.is_some(),
+            discovered_tools_cleared: resets && stored.service.discovered_tools_json.is_some(),
             active_leases_revoked: ended(stored.active_leases),
             pending_approvals_expired: ended(stored.pending_approvals),
         })
     }
 
     /// Whether the stored OAuth client has a secret that its replacement does without.
-    async fn drops_client_secret(&self, state: &AppState) -> ApiResult<bool> {
+    fn drops_client_secret(&self, state: &AppState) -> ApiResult<bool> {
         if self
             .oauth_client
             .as_ref()
@@ -251,7 +271,7 @@ impl EditPlan {
         {
             return Ok(false);
         }
-        match state.oauth.read_oauth_client(&self.before).await {
+        match stored_client(state, &self.before) {
             Ok(stored) => Ok(stored
                 .and_then(|stored| stored.client_secret.as_ref().map(|s| !s.is_empty()))
                 .unwrap_or(false)),

@@ -17,7 +17,7 @@ type RequestDiffers = {
   [M in Shared]: Same<Parameters<ApiClient[M]>, Parameters<MastAdminClient[M]>> extends true ? never : M;
 }[Shared];
 /** Signatures that differ on purpose: separate arguments, an optional body, an `AbortSignal`. */
-type OwnSignature = "login" | "mintToken" | "createInvite" | "oauthMetadata";
+type OwnSignature = "login" | "mintToken" | "createInvite" | "oauthMetadata" | "patchService";
 
 const none = <T extends never>(): T[] => [];
 export const answers = none<Exclude<AnswerDiffers, "me">>();

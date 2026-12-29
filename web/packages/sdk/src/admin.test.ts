@@ -178,6 +178,8 @@ describe("MastAdminClient", () => {
       { proxy_config: { allowed_hosts: ["a.example.com"] } },
       { oauth_client: { client_id: "c" } },
       { oauth_client: { client_id: "c", preserve_client_secret: true as const } },
+      // A preview request already.
+      { oauth_client: { client_id: "c", client_secret_withheld: true as const } },
     ];
     for (const edit of edits) await c.previewServiceEdit("s1", edit);
     expect(fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string))).toEqual(edits);

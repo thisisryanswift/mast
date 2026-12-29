@@ -514,7 +514,8 @@ pub async fn patch(
     body.require_savable()?;
     let guard = state.credentials.lock(&service.id).await;
     let (vault, service) = editable_service(&state, &auth, &id).await?;
-    let plan = service_edit::plan(&state, &auth, service, body).await?;
+    let snapshot = service_edit::snapshot(&state, &service.id).await?;
+    let plan = service_edit::plan(&state, &auth, snapshot, body)?;
     let service = plan.save(&state, &auth, &guard).await?;
     Ok(Json(
         json!({ "service": service_dto(&state, &vault, &service).await? }),
@@ -529,8 +530,9 @@ pub async fn edit_preview(
     ApiJson(body): ApiJson<EditBody>,
 ) -> ApiResult<Json<EditImpact>> {
     let (_, service) = editable_service(&state, &auth, &id).await?;
-    let plan = service_edit::plan(&state, &auth, service, body).await?;
-    Ok(Json(plan.impact(&state).await?))
+    let snapshot = service_edit::snapshot(&state, &service.id).await?;
+    let plan = service_edit::plan(&state, &auth, snapshot, body)?;
+    Ok(Json(plan.impact(&state)?))
 }
 
 pub async fn delete(

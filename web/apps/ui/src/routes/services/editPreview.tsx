@@ -54,22 +54,23 @@ export function useEditPreview(service: ServiceDto, edit: PatchServiceRequest | 
   const { id, service_revision } = service;
   const [stale, setStale] = useState(false);
   const [answer, setAnswer] = useState<Answer | null>(null);
-  // Identifies the edit without holding its client secret.
-  const current = edit && JSON.stringify(serviceEditPreviewRequest(edit));
-  const latest = useRef({ edit, current });
-  latest.current = { edit, current };
+  // Only what a preview is told is kept here, never a typed client secret.
+  const request = edit && serviceEditPreviewRequest(edit);
+  const current = request && JSON.stringify(request);
+  const latest = useRef({ request, current });
+  latest.current = { request, current };
   // Requests are numbered; one that was overtaken by a later one's answer says nothing anymore.
   const issued = useRef(0);
   const settled = useRef(0);
 
   /** Asks about the edit as it is now, and shows the answer unless it comes too late. */
   const ask = useCallback(async (): Promise<Answer> => {
-    const { edit, current } = latest.current;
-    if (!edit || !current) throw new Error("There is nothing to save.");
+    const { request, current } = latest.current;
+    if (!request || !current) throw new Error("There is nothing to save.");
     const mine = ++issued.current;
     let result: Answer;
     try {
-      const impact = await api.previewServiceEdit(id, { ...edit, expected_service_revision: service_revision });
+      const impact = await api.previewServiceEdit(id, { ...request, expected_service_revision: service_revision });
       if (impact.service_revision !== service_revision) throw new ApiError(409, "conflict", STALE);
       result = { edit: current, impact, effects: effectsOf(impact) };
     } catch (e) {
@@ -94,10 +95,13 @@ export function useEditPreview(service: ServiceDto, edit: PatchServiceRequest | 
     return () => clearTimeout(t);
   }, [current, stale, ask]);
 
+  // An answer about anything but the edit in the form now would be a wrong one.
+  const shown = answer && answer.edit === current ? answer : null;
+
   /** Resolves once the impact of the edit is known and has been shown. Throws otherwise. */
   const review = async (): Promise<void> => {
     if (stale) throw new Error(STALE);
-    if (answer?.edit === current && "impact" in answer) return;
+    if (shown && "impact" in shown) return;
     const result = await ask();
     // Why is shown with the impact.
     if ("error" in result) throw new Error("Nothing was saved, because the impact of this change is unknown.");
@@ -111,8 +115,7 @@ export function useEditPreview(service: ServiceDto, edit: PatchServiceRequest | 
     return new Error(STALE);
   };
 
-  // The previous answer stays until the next one, so that a warning does not flicker.
-  return { answer: current && !stale ? answer : null, stale, review, refused };
+  return { answer: stale ? null : shown, checking: Boolean(current && !stale && !shown), stale, review, refused };
 }
 
 /** Offers the only way on from a stale form. */
@@ -132,7 +135,14 @@ export function StaleServiceAlert({ onReload }: { onReload: () => Promise<void> 
   );
 }
 
-export function EditImpactAlert({ answer }: { answer: Answer | null }) {
+export function EditImpactAlert({ answer, checking }: { answer: Answer | null; checking: boolean }) {
+  if (checking) {
+    return (
+      <p role="status" className="text-xs text-muted">
+        Checking what this change affects…
+      </p>
+    );
+  }
   if (!answer) return null;
   if ("error" in answer) {
     return (

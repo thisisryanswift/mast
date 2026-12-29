@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Route, Routes } from "react-router-dom";
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { editImpact, renderWithApi, service, stubApi, vault } from "@/test/utils";
+import { deferred, editImpact, renderWithApi, service, stubApi, vault } from "@/test/utils";
 import { ApiError, createApiClient, type ApiClient } from "@/lib/api";
 import type { PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse } from "@/lib/types";
+import { EditServiceDialog } from "./ServiceDialogs";
 import { ServicesPage } from "./ServicesPage";
 
 const proxySvc = service({
@@ -124,7 +125,7 @@ describe("ServicesPage — management", () => {
     expect(api.patchService).toHaveBeenCalledWith("http1", {
       upstream_url: "https://api.other.test",
       expected_service_revision: "s1",
-    });
+    }, expect.any(AbortSignal));
   });
 
   it("edits HTTP proxy allowed_hosts/path_prefix and OAuth client credentials from Edit Service", async () => {
@@ -168,7 +169,7 @@ describe("ServicesPage — management", () => {
         authorize_url: "https://app.todoist.com/oauth/authorize",
         token_url: "https://api.todoist.com/oauth/access_token",
       },
-    });
+    }, expect.any(AbortSignal));
   });
 
   it("warns when replacing OAuth client or widening allowed_hosts on a connected Service", async () => {
@@ -286,7 +287,7 @@ describe("ServicesPage — management", () => {
         authorize_url: "https://app.todoist.com/oauth/authorize",
         token_url: "https://api.todoist.com/oauth/access_token",
       },
-    });
+    }, expect.any(AbortSignal));
   });
 
   it("switches a stored client to HTTP Basic without asking for its secret again", async () => {
@@ -322,7 +323,7 @@ describe("ServicesPage — management", () => {
         token_url: "https://api.todoist.com/oauth/access_token",
         token_auth_method: "basic",
       },
-    });
+    }, expect.any(AbortSignal));
   });
 
   it("never sends preserve_client_secret when token_url changes on an existing static OAuth client", async () => {
@@ -368,7 +369,7 @@ describe("ServicesPage — management", () => {
         authorize_url: "https://app.todoist.com/oauth/authorize",
         token_url: "https://other.example.com/oauth/token",
       },
-    });
+    }, expect.any(AbortSignal));
   });
 
   /** Opens the dialog of `proxySvc` and moves it to another host. */
@@ -566,7 +567,7 @@ describe("ServicesPage — management", () => {
     expect(api.patchService).toHaveBeenCalledWith("cs1", {
       oauth_client: { client_id: "cid", client_secret: "dummy2" },
       expected_service_revision: "s1",
-    });
+    }, expect.any(AbortSignal));
   });
 
   it("does not save when the preview turns out to be about another revision", async () => {
@@ -599,6 +600,76 @@ describe("ServicesPage — management", () => {
     await waitFor(() => expect(screen.queryByText("This Service changed since you opened it")).not.toBeInTheDocument());
     const reloaded = within(screen.getByRole("dialog", { name: "Edit OpenAI" }));
     expect(reloaded.getByLabelText("Upstream URL")).toHaveValue("https://moved.example.com");
+  });
+
+  const ways: [string, (dialog: ReturnType<typeof within>, unmount: () => void) => unknown][] = [
+    ["Cancel", (dialog) => userEvent.click(dialog.getByRole("button", { name: "Cancel" }))],
+    ["the close button", (dialog) => userEvent.click(dialog.getByRole("button", { name: "Close" }))],
+    ["Escape", () => userEvent.keyboard("{Escape}")],
+    ["an input", (dialog) => userEvent.type(dialog.getByLabelText("Display name"), "!")],
+    ["unmounting", (_dialog, unmount) => unmount()],
+  ];
+  it.each(ways.flatMap(([way, act]) => (["step-up", "response"] as const).map((during) => [way, during, act] as const)))(
+    "takes a save back on %s during its %s",
+    async (_way, during, interrupt) => {
+      const patches: RequestInit[] = [];
+      const stepUp = deferred<boolean>();
+      const late = deferred<Response>();
+      const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+      const fetch = async (_url: string, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return json(200, editImpact());
+        patches.push(init);
+        if (during === "response") return late.promise;
+        return patches.length === 1
+          ? json(403, { error: { code: "step_up_required", message: "Step-up required" } })
+          : json(200, { service: proxySvc });
+      };
+      const onStepUpRequired = vi.fn(() => stepUp.promise);
+      const api = createApiClient({ fetch: fetch as typeof globalThis.fetch, onStepUpRequired });
+      const onSaved = vi.fn();
+      const onClose = vi.fn();
+      const { unmount } = renderWithApi(
+        <EditServiceDialog service={proxySvc} onClose={onClose} onSaved={onSaved} onReloaded={vi.fn()} />,
+        api,
+      );
+      const dialog = within(screen.getByRole("dialog", { name: "Edit OpenAI" }));
+      await userEvent.type(dialog.getByLabelText("Display name"), " 2");
+      await userEvent.click(dialog.getByRole("button", { name: /save changes/i }));
+      await waitFor(() => expect(patches).toHaveLength(1));
+      if (during === "step-up") await waitFor(() => expect(onStepUpRequired).toHaveBeenCalled());
+
+      await interrupt(dialog, unmount);
+      expect(patches[0]!.signal!.aborted).toBe(true);
+      const closes = onClose.mock.calls.length;
+      await act(async () => {
+        stepUp.resolve(true);
+        late.resolve(json(200, { service: proxySvc }));
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(patches).toHaveLength(1);
+      expect(onSaved).not.toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalledTimes(closes);
+    },
+  );
+
+  it("drops a warning as soon as it is about another edit", async () => {
+    const later = deferred<ServiceEditPreviewResponse>();
+    const { dialog } = await moveOpenAi({
+      previewServiceEdit: async (_id: string, edit: PatchServiceRequest) =>
+        edit.upstream_url ? editImpact({ hosts_widened: true }) : later.promise,
+    });
+    const warning = "Lets this Service reach a host it cannot reach now.";
+    expect(await dialog.findByText(warning)).toBeInTheDocument();
+    await userEvent.type(dialog.getByLabelText("Display name"), " 2");
+    await userEvent.clear(dialog.getByLabelText("Upstream URL"));
+    await userEvent.type(dialog.getByLabelText("Upstream URL"), "https://api.openai.com");
+    // Only the name differs now, and what that costs is not known yet.
+    expect(dialog.queryByText(warning)).not.toBeInTheDocument();
+    expect(dialog.getByRole("status")).toHaveTextContent("Checking what this change affects");
+    await waitFor(() => expect(dialog.queryByText(warning)).not.toBeInTheDocument());
+    await act(async () => later.resolve(editImpact()));
+    await waitFor(() => expect(dialog.queryByRole("status")).not.toBeInTheDocument());
+    expect(dialog.queryByText(warning)).not.toBeInTheDocument();
   });
 
   it("asks before a static OAuth client loses its secret", async () => {

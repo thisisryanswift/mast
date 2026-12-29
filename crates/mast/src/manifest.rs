@@ -9,8 +9,8 @@ use serde_json::{Map, Value, json};
 
 use crate::grant_plan::ask_to_apply;
 use crate::remote::{
-    GrantSave, OAuthClient, ServiceAddArgs, VaultCreateArgs, build_service_payload,
-    build_vault_payload, deny, find_grant, oauth_client, save_grant,
+    GrantSave, OAuthClient, ServiceAddArgs, VaultCreateArgs, build_vault_payload, deny, find_grant,
+    new_service, oauth_client, save_grant,
 };
 use crate::session::{RemoteConfig, Session, StepUp, id_of, with_session};
 use crate::terminal::{emit_json, printable};
@@ -190,12 +190,8 @@ impl ServicePatch {
 
     /// What the server's messages must not repeat.
     fn secrets(&self) -> Vec<&str> {
-        let Some(client) = &self.oauth_client else {
-            return Vec::new();
-        };
-        let id = client.fields.get("client_id").and_then(Value::as_str);
-        let secret = client.secret.as_ref().map(|s| s.expose_secret());
-        id.into_iter().chain(secret).collect()
+        let client = self.oauth_client.iter();
+        client.flat_map(OAuthClient::secrets).collect()
     }
 }
 
@@ -615,11 +611,8 @@ async fn apply_services(
         let pending = match plan {
             ServicePlan::Create => {
                 let v = session.resolve_vault(&ms.vault).await?;
-                let path = format!("/vaults/{}/services", id_of(&v, "vault")?);
-                let payload = build_service_payload(ms)?;
-                let created = session
-                    .call_json(Method::POST, &path, Some(&payload))
-                    .await?;
+                let service = new_service(ms)?;
+                let created = service.create(session, id_of(&v, "vault")?).await?;
                 summary.services_created += 1;
                 needs_enrollment(&created["service"])
             }

@@ -8,7 +8,7 @@ use crate::error::{corrupt, endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
-    CredentialInvalidation, CredentialRepo, OAuthFlowRepo, ServiceBindings, ServicePatch,
+    CredentialInvalidation, CredentialRepo, OAuthFlowRepo, ServiceEditSnapshot, ServicePatch,
     ServiceRepo,
 };
 
@@ -353,30 +353,44 @@ impl ServiceRepo for SqliteStore {
         tx.commit().await.map_err(map_sqlx)
     }
 
-    async fn count_service_bindings(
+    async fn service_edit_snapshot(
         &self,
         id: &ServiceId,
         now_ms: i64,
-    ) -> MastResult<ServiceBindings> {
-        let (kinds, pending_oauth_flows, pending_approvals, active_leases) =
-            sqlx::query_as::<_, (Option<String>, i64, i64, i64)>(
-                "SELECT \
-                 (SELECT group_concat(DISTINCT credential_kind) FROM credentials \
-                     WHERE service_id = ?1), \
-                 (SELECT COUNT(*) FROM oauth_pending_flows \
-                     WHERE service_id = ?1 AND expires_at > ?2), \
-                 (SELECT COUNT(*) FROM approval_requests \
-                     WHERE service_id = ?1 AND status = 'pending' AND expires_at > ?2), \
-                 (SELECT COUNT(*) FROM ephemeral_leases \
-                     WHERE grant_id IN (SELECT id FROM grants WHERE service_id = ?1) \
-                     AND revoked_at IS NULL AND expires_at > ?2 \
-                     AND (remaining_uses IS NULL OR remaining_uses > 0))",
-            )
-            .bind(id.as_str())
-            .bind(now_ms)
-            .fetch_one(self.pool())
-            .await
-            .map_err(map_sqlx)?;
+    ) -> MastResult<Option<ServiceEditSnapshot>> {
+        // One statement is one read transaction, and has nothing to clean up if the caller is
+        // dropped halfway.
+        let row = sqlx::query(
+            "SELECT s.*, \
+             c.id AS client_id, c.vault_id AS client_vault_id, c.suite_id AS client_suite_id, \
+             c.key_version AS client_key_version, c.wrapped_dek AS client_wrapped_dek, \
+             c.ciphertext AS client_ciphertext, c.expires_at AS client_expires_at, \
+             c.created_at AS client_created_at, c.updated_at AS client_updated_at, \
+             (SELECT group_concat(DISTINCT credential_kind) FROM credentials \
+                 WHERE service_id = s.id) AS credential_kinds, \
+             (SELECT COUNT(*) FROM oauth_pending_flows \
+                 WHERE service_id = s.id AND expires_at > ?1) AS pending_oauth_flows, \
+             (SELECT COUNT(*) FROM approval_requests \
+                 WHERE service_id = s.id AND status = 'pending' AND expires_at > ?1) \
+                 AS pending_approvals, \
+             (SELECT COUNT(*) FROM ephemeral_leases \
+                 WHERE grant_id IN (SELECT id FROM grants WHERE service_id = s.id) \
+                 AND revoked_at IS NULL AND expires_at > ?1 \
+                 AND (remaining_uses IS NULL OR remaining_uses > 0)) AS active_leases \
+             FROM services s LEFT JOIN credentials c \
+                 ON c.service_id = s.id AND c.credential_kind = ?2 \
+             WHERE s.id = ?3",
+        )
+        .bind(now_ms)
+        .bind(CredentialKind::Oauth21Client.as_str())
+        .bind(id.as_str())
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let kinds: Option<String> = row.try_get("credential_kinds").map_err(map_sqlx)?;
         let mut credential_kinds = kinds
             .iter()
             .flat_map(|kinds| kinds.split(','))
@@ -386,12 +400,16 @@ impl ServiceRepo for SqliteStore {
             })
             .collect::<MastResult<Vec<_>>>()?;
         credential_kinds.sort_unstable_by_key(CredentialKind::as_str);
-        Ok(ServiceBindings {
+        let count = |column: &str| row.try_get::<i64, _>(column).map_err(map_sqlx);
+        let service = rows::service(&row)?;
+        Ok(Some(ServiceEditSnapshot {
+            oauth_client: rows::joined_oauth_client(&row, &service)?,
             credential_kinds,
-            pending_oauth_flows,
-            pending_approvals,
-            active_leases,
-        })
+            pending_oauth_flows: count("pending_oauth_flows")?,
+            pending_approvals: count("pending_approvals")?,
+            active_leases: count("active_leases")?,
+            service,
+        }))
     }
 
     async fn update_service_discovered_tools(

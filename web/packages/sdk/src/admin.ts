@@ -118,7 +118,10 @@ export class MastAdminClient {
     return this.#get<T.ServiceResponse>(`/services/${enc(id)}`);
   }
   /** What `patchService` would cost with the same edit. Saves nothing and leaves out the client secret. */
-  async previewServiceEdit(id: string, edit: T.PatchServiceRequest): Promise<T.ServiceEditPreviewResponse> {
+  async previewServiceEdit(
+    id: string,
+    edit: T.PatchServiceRequest | T.ServiceEditPreviewRequest,
+  ): Promise<T.ServiceEditPreviewResponse> {
     const body = serviceEditPreviewRequest(edit);
     return parseServiceEditPreview(await this.#post<unknown>(`/services/${enc(id)}/edit-preview`, body));
   }

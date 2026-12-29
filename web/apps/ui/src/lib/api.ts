@@ -87,7 +87,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     if (!res.ok) {
       const err = await toApiError(res);
       if (err.isStepUpRequired && stepUpHandler) {
+        // The User can take the request back before or while proving who they are.
+        signal?.throwIfAborted();
         const ok = await stepUpHandler();
+        signal?.throwIfAborted();
         if (!ok) throw err;
         res = await send(method, path, body, signal);
         if (!res.ok) fail(path, await toApiError(res));
@@ -102,7 +105,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
 
   const get = <R>(p: string, signal?: AbortSignal) => request<R>("GET", p, undefined, signal);
   const post = <R>(p: string, b?: unknown) => request<R>("POST", p, b ?? {});
-  const patch = <R>(p: string, b: unknown) => request<R>("PATCH", p, b);
+  const patch = <R>(p: string, b: unknown, signal?: AbortSignal) => request<R>("PATCH", p, b, signal);
   const put = <R>(p: string, b: unknown) => request<R>("PUT", p, b);
   const del = (p: string) => request<void>("DELETE", p);
 
@@ -186,10 +189,14 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     createService: (vaultId: string, b: T.CreateServiceRequest) =>
       post<T.CreateServiceResponse>(`/vaults/${enc(vaultId)}/services`, b),
     getService: (id: string) => get<T.ServiceResponse>(`/services/${enc(id)}`),
-    patchService: (id: string, b: T.PatchServiceRequest) =>
-      patch<T.ServiceResponse>(`/services/${enc(id)}`, b),
+    /** Aborting `signal` also prevents the repetition after a step-up. */
+    patchService: (id: string, b: T.PatchServiceRequest, signal?: AbortSignal) =>
+      patch<T.ServiceResponse>(`/services/${enc(id)}`, b, signal),
     /** What `patchService` would cost with the same edit. Saves nothing and leaves out the client secret. */
-    previewServiceEdit: async (id: string, edit: T.PatchServiceRequest): Promise<T.ServiceEditPreviewResponse> =>
+    previewServiceEdit: async (
+      id: string,
+      edit: T.PatchServiceRequest | T.ServiceEditPreviewRequest,
+    ): Promise<T.ServiceEditPreviewResponse> =>
       parseServiceEditPreview(await post<unknown>(`/services/${enc(id)}/edit-preview`, serviceEditPreviewRequest(edit))),
     deleteService: (id: string) => del(`/services/${enc(id)}`),
     /** Contacts the provider, so pass a `signal` to give up on it. */

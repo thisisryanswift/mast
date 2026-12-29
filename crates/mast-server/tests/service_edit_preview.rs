@@ -753,15 +753,20 @@ async fn a_withheld_client_secret_is_for_previews_only() {
         .expect_status(StatusCode::OK);
     assert_eq!(told["credentials_invalidated"], true);
 
-    // Together with a secret it contradicts itself, and is refused everywhere.
-    let mut both = edit.clone();
-    both["oauth_client"]["client_secret"] = SECRET.into();
-    let refused = preview(&mut h, &id, &both).await;
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(!refused.body.to_string().contains(SECRET));
+    // Together with a secret, even an empty one, it contradicts itself and is refused.
+    let [both, empty] = [SECRET, ""].map(|secret| {
+        let mut both = edit.clone();
+        both["oauth_client"]["client_secret"] = secret.into();
+        both
+    });
+    for contradiction in [&both, &empty] {
+        let refused = preview(&mut h, &id, contradiction).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!refused.body.to_string().contains(SECRET));
+    }
 
     let before = Observed::of(&mut h, &id, "api").await;
-    for edit in [edit, both] {
+    for edit in [edit, both, empty] {
         let mut created = service("new", "http_oauth");
         created["oauth_client"] = edit["oauth_client"].clone();
         let patched = h.patch(&format!("/services/{id}"), edit).await;
@@ -930,4 +935,53 @@ async fn an_edit_is_checked_again_after_slow_discovery() {
             assert!(interrupted == after, "{meanwhile:?}: the edit was saved");
         }
     }
+}
+
+/// A preview is about the state it read, even if the Service moves before it answers: the old
+/// revision with everything that was bound to it, never with what the move left behind.
+#[tokio::test]
+async fn a_preview_overtaken_by_a_move_still_describes_one_state() {
+    use mast_server::{auth::AuthUser, service_edit};
+    let mut h = Harness::start().await;
+    let (user_id, vault_id) = h.setup_admin().await;
+    let id = seeded(&mut h, &vault_id, "api", "http_oauth").await;
+    let auth = AuthUser {
+        user: {
+            use mast_store::UserRepo;
+            let user = h.state.store.get_user_by_id(&user_id).await;
+            user.unwrap().unwrap()
+        },
+        session: h.session(h.cookie.as_deref().unwrap()).await,
+    };
+    // Needs the bindings and the stored client's secret.
+    let edit = json!({ "upstream_url": "https://new.example.test/",
+                       "oauth_client": client(json!({ "client_secret": null })) });
+    let expected = preview(&mut h, &id, &edit)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(expected["oauth_client_secret_cleared"], true);
+    assert_eq!(expected["active_leases_revoked"], 2);
+
+    let snapshot = service_edit::snapshot(&h.state, &ServiceId::from(id.as_str())).await;
+    let moved = json!({ "upstream_url": "https://elsewhere.example.test/" });
+    let moved = h.patch(&format!("/services/{id}"), moved).await;
+    let moved = moved.expect_status(StatusCode::OK);
+    let body = serde_json::from_value(edit.clone()).unwrap();
+    let plan = service_edit::plan(&h.state, &auth, snapshot.unwrap(), body).unwrap();
+    let told = serde_json::to_value(plan.impact(&h.state).unwrap()).unwrap();
+    assert_eq!(told, expected);
+    assert_ne!(
+        told["service_revision"],
+        moved["service"]["service_revision"]
+    );
+
+    let now = preview(&mut h, &id, &edit)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(
+        now["service_revision"],
+        moved["service"]["service_revision"]
+    );
+    assert_eq!(now["credentials_invalidated"], false);
+    assert_eq!(now["active_leases_revoked"], 0);
 }

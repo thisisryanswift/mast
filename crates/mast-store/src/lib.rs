@@ -24,8 +24,8 @@ pub use traits::{
     GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, InboundOAuthRepo, InviteRepo,
     LoginProof, MAX_POLICY_BYTES, MfaFactor, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo,
     OidcRepo, PasskeyUse, PasswordChange, PendingOverview, ReencryptedCredential, ReviewedCall,
-    RuleConstraints, RuleDraft, ServiceBindings, ServicePatch, ServiceRepo, Store, UserPqKeyRepo,
-    UserRepo, VaultMemberRepo, VaultRepo,
+    RuleConstraints, RuleDraft, ServiceEditSnapshot, ServicePatch, ServiceRepo, Store,
+    UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
 };
 #[cfg(feature = "test-support")]
 pub use traits::{HeldWrite, MfaTestSupport, UserChange, UserTestSupport};

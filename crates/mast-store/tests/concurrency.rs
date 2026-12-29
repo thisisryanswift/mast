@@ -223,3 +223,82 @@ async fn abandoned_writes_release_the_lock_on_file_backed_wal() {
     let db = TempDb::new();
     abandoned_writes_release_the_lock(SqliteStore::connect(&db.url()).await.unwrap()).await;
 }
+
+/// An edit that moves a Service deletes what is bound to it. A snapshot has the Service before
+/// that with all of it, or the Service after that with nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_snapshot_never_mixes_two_states_of_a_service() {
+    const MOVED: &str = "https://moved.example.com/mcp";
+    let db = TempDb::new();
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
+    let f = fixture(&s, "alice").await;
+    let (mut before, mut after) = (0, 0);
+    for round in 0..40 {
+        let service = service(&f.service.vault_id, &format!("s{round}"));
+        s.create_service(&service).await.unwrap();
+        for kind in [CredentialKind::Oauth21Client, CredentialKind::Oauth21Tokens] {
+            let stored = Credential {
+                id: CredentialId::new(),
+                vault_id: service.vault_id.clone(),
+                service_id: service.id.clone(),
+                credential_kind: kind,
+                suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+                key_version: 1,
+                wrapped_dek: vec![1],
+                ciphertext: vec![2],
+                expires_at: None,
+                created_at: T0,
+                updated_at: T0,
+            };
+            let url = service.upstream_url.as_deref();
+            s.upsert_credential(&stored, url).await.unwrap();
+        }
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (s, id) = (s.clone(), service.id.clone());
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    loop {
+                        let found = s.service_edit_snapshot(&id, now_ms()).await;
+                        let found = found.unwrap().unwrap();
+                        let moved = found.service.upstream_url.as_deref() == Some(MOVED);
+                        seen.push((
+                            moved,
+                            found.credential_kinds.len(),
+                            found.oauth_client.is_some(),
+                        ));
+                        if moved {
+                            return seen;
+                        }
+                    }
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        let mut moved = service.clone();
+        moved.upstream_url = Some(MOVED.into());
+        s.apply_service_patch(ServicePatch {
+            actor: f.user.id.clone(),
+            requires_admin: false,
+            expected_service_revision: Some(service_revision(&service)),
+            service: moved,
+            invalidation: CredentialInvalidation::All,
+            clear_oauth_flows: true,
+            expire_approvals_and_leases: true,
+            clear_discovered_tools: true,
+            replacement_credential: None,
+        })
+        .await
+        .unwrap();
+        for reader in readers {
+            for seen in reader.await.unwrap() {
+                match seen {
+                    (false, 2, true) => before += 1,
+                    (true, 0, false) => after += 1,
+                    mixed => panic!("(moved, kinds, client) = {mixed:?}"),
+                }
+            }
+        }
+    }
+    assert!(before > 0 && after > 0, "{before} before, {after} after");
+}

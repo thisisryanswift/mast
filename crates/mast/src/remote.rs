@@ -6,7 +6,7 @@
 use mast_core::{SecretString, now_ms};
 use mast_policy::GrantPreset;
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::grant_plan::{self, PlanInput};
@@ -241,7 +241,98 @@ fn keys_only() -> String {
     "keys_only".into()
 }
 
-pub(crate) fn build_service_payload(args: &ServiceAddArgs) -> Result<Value, String> {
+/// The body that creates a Service. Its secrets stay in their [`SecretString`]s, and are only
+/// written out into the request itself.
+#[derive(Serialize)]
+pub(crate) struct NewService {
+    #[serde(flatten)]
+    fields: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    static_secret: Option<StaticSecret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generic_login: Option<GenericLogin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oauth_client: Option<OAuthClient>,
+}
+
+#[derive(Serialize)]
+struct StaticSecret {
+    #[serde(serialize_with = "exposed")]
+    value: SecretString,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    header_name: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "exposed_option"
+    )]
+    cookie_value: Option<SecretString>,
+}
+
+#[derive(Serialize)]
+struct GenericLogin {
+    username: String,
+    #[serde(serialize_with = "exposed")]
+    password: SecretString,
+    allow_break_glass_checkout: bool,
+}
+
+/// A static OAuth client as configured. The secret stays apart from what may be copied.
+#[derive(Serialize)]
+pub(crate) struct OAuthClient {
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+    #[serde(
+        rename = "client_secret",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "exposed_option"
+    )]
+    pub secret: Option<SecretString>,
+}
+
+fn exposed<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret.expose_secret())
+}
+
+fn exposed_option<S: Serializer>(
+    secret: &Option<SecretString>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let secret = secret.as_ref().map(SecretString::expose_secret);
+    secret.serialize(serializer)
+}
+
+impl OAuthClient {
+    /// What the server's messages must not repeat.
+    pub fn secrets(&self) -> impl Iterator<Item = &str> {
+        let id = self.fields.get("client_id").and_then(Value::as_str);
+        let secret = self.secret.as_ref().map(SecretString::expose_secret);
+        id.into_iter().chain(secret)
+    }
+}
+
+impl NewService {
+    /// Creates the Service in the Vault `vault_id`. Returns the server's answer.
+    pub async fn create(&self, session: &Session, vault_id: &str) -> Result<Value, String> {
+        let path = format!("/vaults/{vault_id}/services");
+        session
+            .call_with_secrets(Method::POST, &path, self, &self.secrets())
+            .await
+    }
+
+    /// What the server's messages must not repeat.
+    fn secrets(&self) -> Vec<&str> {
+        let own = self.static_secret.iter().flat_map(|s| {
+            let cookie = s.cookie_value.as_ref();
+            std::iter::once(&s.value).chain(cookie)
+        });
+        own.chain(self.generic_login.iter().map(|login| &login.password))
+            .map(SecretString::expose_secret)
+            .chain(self.oauth_client.iter().flat_map(OAuthClient::secrets))
+            .collect()
+    }
+}
+
+pub(crate) fn new_service(args: &ServiceAddArgs) -> Result<NewService, String> {
     let mut payload = json!({
         "slug": args.slug,
         "display_name": args.display_name,
@@ -258,34 +349,27 @@ pub(crate) fn build_service_payload(args: &ServiceAddArgs) -> Result<Value, Stri
         payload["mcp_transport"] = json!("streamable_http");
     }
 
-    if let Some(env_name) = &args.secret_env {
-        let value = read_secret_env(env_name)?;
-        let mut static_secret = Map::new();
-        static_secret.insert("value".into(), json!(value.expose_secret()));
-        if let Some(h) = &args.header_name {
-            static_secret.insert("header_name".into(), json!(h));
+    let optional = |env: &Option<String>| env.as_deref().map(read_secret_env).transpose();
+    let static_secret = match optional(&args.secret_env)? {
+        Some(value) => Some(StaticSecret {
+            value,
+            header_name: args.header_name.clone(),
+            cookie_value: optional(&args.cookie_value_env)?,
+        }),
+        None if args.cookie_value_env.is_some() => {
+            return Err("--cookie-value-env requires --secret-env".into());
         }
-        if let Some(cookie_env) = &args.cookie_value_env {
-            let cv = read_secret_env(cookie_env)?;
-            static_secret.insert("cookie_value".into(), json!(cv.expose_secret()));
-        }
-        payload["static_secret"] = Value::Object(static_secret);
-    } else if args.cookie_value_env.is_some() {
-        return Err("--cookie-value-env requires --secret-env".into());
-    }
-
-    if let Some(username) = &args.login_username {
-        let pw_env = args
-            .login_password_env
-            .as_deref()
-            .ok_or("--login-username requires --login-password-env")?;
-        let pw = read_secret_env(pw_env)?;
-        payload["generic_login"] = json!({
-            "username": username,
-            "password": pw.expose_secret(),
-            "allow_break_glass_checkout": args.allow_break_glass,
-        });
-    }
+        None => None,
+    };
+    let generic_login = match &args.login_username {
+        Some(username) => Some(GenericLogin {
+            username: username.clone(),
+            password: optional(&args.login_password_env)?
+                .ok_or("--login-username requires --login-password-env")?,
+            allow_break_glass_checkout: args.allow_break_glass,
+        }),
+        None => None,
+    };
 
     let mut proxy_cfg = Map::new();
     if let Some(prefix) = &args.header_prefix {
@@ -310,23 +394,15 @@ pub(crate) fn build_service_payload(args: &ServiceAddArgs) -> Result<Value, Stri
         payload["proxy_config"] = Value::Object(proxy_cfg);
     }
 
-    if let Some(OAuthClient { mut fields, secret }) = oauth_client(args)? {
-        if let Some(secret) = secret {
-            fields.insert("client_secret".into(), json!(secret.expose_secret()));
-        }
-        payload["oauth_client"] = Value::Object(fields);
-    }
-
     if args.generate_ssh_ca {
         payload["generate_ssh_ca"] = json!(true);
     }
-    Ok(payload)
-}
-
-/// A static OAuth client as configured. The secret stays apart from what may be copied.
-pub(crate) struct OAuthClient {
-    pub fields: Map<String, Value>,
-    pub secret: Option<SecretString>,
+    Ok(NewService {
+        fields: payload,
+        static_secret,
+        generic_login,
+        oauth_client: oauth_client(args)?,
+    })
 }
 
 pub(crate) fn oauth_client(args: &ServiceAddArgs) -> Result<Option<OAuthClient>, String> {
@@ -374,14 +450,7 @@ pub async fn service_add(cfg: &RemoteConfig, args: ServiceAddArgs) -> Result<(),
     with_session(cfg, StepUp::First, async |session| {
         let v = session.resolve_vault(&args.vault).await?;
         let vid = id_of(&v, "vault")?;
-        let payload = build_service_payload(&args)?;
-        let body = session
-            .call_json(
-                Method::POST,
-                &format!("/vaults/{vid}/services"),
-                Some(&payload),
-            )
-            .await?;
+        let body = new_service(&args)?.create(session, vid).await?;
         if cfg.json {
             return emit_json(&body);
         }

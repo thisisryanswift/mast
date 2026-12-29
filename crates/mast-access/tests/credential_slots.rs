@@ -176,6 +176,10 @@ async fn a_locked_vault_refuses_every_use_even_of_an_empty_slot() {
             .seal(&guard, &f.service, KIND, &payload, None, now_ms());
         drop(guard);
         let peeked = f.slots.peek::<Value>(&f.service, KIND).await;
+        if let Some(sealed) = f.slots.find(&f.service, KIND).await.unwrap() {
+            let opened = f.slots.peek_sealed::<Value>(&sealed);
+            assert!(matches!(opened, Err(MastError::VaultLocked(_))));
+        }
         let errors = [
             f.load().await.err(),
             peeked.err(),
@@ -288,18 +292,31 @@ async fn the_lock_excludes_only_the_same_service() {
 
 #[tokio::test]
 async fn only_peeking_leaves_the_idle_timer_running() {
-    for (peek, stays_unlocked) in [(true, false), (false, true)] {
+    for (way, stays_unlocked) in [
+        ("peek", false),
+        ("peek_sealed", false),
+        ("load", true),
+        ("open", true),
+    ] {
         let f = Fixture::with_auto_lock(Some(1)).await;
-        f.put(&json!({"value": SECRET})).await.unwrap();
-        for _ in 0..2 {
+        let payload = json!({"value": SECRET});
+        let sealed = f.put(&payload).await.unwrap();
+        for turn in 0..2 {
             tokio::time::sleep(Duration::from_millis(600)).await;
-            let _ = if peek {
-                f.slots.peek::<Value>(&f.service, KIND).await
-            } else {
-                f.load().await
+            let read = match way {
+                "peek" => f.slots.peek(&f.service, KIND).await.map(|r| r.unwrap().1),
+                "peek_sealed" => f.slots.peek_sealed(&sealed),
+                "load" => f.load().await.map(|r| r.unwrap().1),
+                _ => f.slots.open(&sealed),
             };
+            // By the second turn, a Vault that nothing kept awake is locked.
+            if turn == 0 || stays_unlocked {
+                assert_eq!(read.unwrap(), payload, "{way}");
+            } else {
+                assert!(matches!(read, Err(MastError::VaultLocked(_))), "{way}");
+            }
         }
-        assert_eq!(f.keyring.is_unlocked(&f.vault.id), stays_unlocked, "{peek}");
+        assert_eq!(f.keyring.is_unlocked(&f.vault.id), stays_unlocked, "{way}");
     }
 }
 
