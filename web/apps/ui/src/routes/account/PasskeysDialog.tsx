@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Fingerprint, Plus, Trash2 } from "lucide-react";
+import { NotLoaded } from "@/components/Loaded";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -45,12 +46,22 @@ export function PasskeysSection({
     onDirtyChange?.(busy);
   }, [busy, onDirtyChange]);
 
-  const register = async (e: FormEvent) => {
-    e.preventDefault();
+  const attempt = async (change: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
+      await change();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const register = (e: FormEvent) => {
+    e.preventDefault();
+    void attempt(async () => {
       const l = label.trim() || "Passkey";
       const start = await api.passkeyRegisterStart(l, authType);
       const credential = await createPasskey(start.publicKey);
@@ -58,46 +69,23 @@ export function PasskeysSection({
       me.setData((d) => (d ? { ...d, passkeys: [...d.passkeys, r.passkey] } : d));
       setNotice(`“${r.passkey.label}” can now be used for sign-in and step-up approvals.`);
       setLabel("");
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const remove = async (p: PasskeyDto) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
+  const remove = (p: PasskeyDto) =>
+    attempt(async () => {
       await api.deletePasskey(p.id);
       me.setData((d) => (d ? { ...d, passkeys: d.passkeys.filter((x) => x.id !== p.id) } : d));
       setDeleting(null);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   return (
     <div className="flex flex-col gap-4">
       {error && <Alert tone="danger">{error}</Alert>}
       {notice && <Alert tone="success" title="Passkey registered">{notice}</Alert>}
 
-      {me.loading && !me.data ? (
-        <p className="text-sm text-muted">Loading Passkeys…</p>
-      ) : me.error && !me.data ? (
-        <div className="flex flex-col gap-3">
-          <Alert tone="danger" title="Could not load Passkeys">
-            {me.error}
-          </Alert>
-          <div className="flex justify-end">
-            <Button variant="secondary" onClick={me.reload}>
-              Retry
-            </Button>
-          </div>
-        </div>
+      {!me.data ? (
+        <NotLoaded what="Passkeys" resource={me} />
       ) : passkeys.length === 0 ? (
         <Alert tone="warning" title="No Passkeys registered">
           Register one so step-up approvals don’t require your master password.
