@@ -5,7 +5,7 @@ use std::time::Duration;
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 
-use super::{Harness, Reply, id_of};
+use super::{Harness, Reply, id_of, respond};
 
 /// Agents and Grants, managed by the signed-in User.
 impl Harness {
@@ -31,14 +31,17 @@ impl Harness {
         (agent_id, token)
     }
 
-    /// Returns the Grant's DTO. Tools without a Policy Rule are denied, as by default.
+    /// Returns the Grant's DTO. Tools without a Policy Rule are denied.
     pub async fn grant(&mut self, agent_id: &str, service_id: &str, rules: Value) -> Value {
         let grant = self.try_grant(agent_id, service_id, rules).await;
         grant.expect_status(StatusCode::CREATED)["grant"].take()
     }
 
     pub async fn try_grant(&mut self, agent_id: &str, service_id: &str, rules: Value) -> Reply {
-        let grant = json!({ "agent_id": agent_id, "service_id": service_id, "rules": rules });
+        let grant = json!({
+            "agent_id": agent_id, "service_id": service_id,
+            "unknown_tool_action": "deny", "rules": rules,
+        });
         self.post("/grants", grant).await
     }
 }
@@ -56,13 +59,13 @@ impl Harness {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        Reply::read(request.send().await.unwrap()).await
+        Reply::read(respond(request).await).await
     }
 
     /// One JSON-RPC message to an MCP endpoint.
     pub async fn mcp(&self, path: &str, token: &str, rpc: Value, session: Option<&str>) -> Reply {
         let request = self.mcp_request(path, token, rpc, session);
-        Reply::read(request.send().await.unwrap()).await
+        Reply::read(respond(request).await).await
     }
 
     /// Initializes an MCP session and returns its ID.

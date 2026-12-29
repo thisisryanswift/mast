@@ -26,7 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod common;
 use common::agents::{initialize, rpc, tool_call};
 use common::upstreams::{demo_servers, loopback, serve};
-use common::{Harness, PASSWORD, Reply, extract_session_cookie, id_of, session_cookie, spawn};
+use common::{
+    Harness, PASSWORD, Reply, extract_session_cookie, id_of, respond, session_cookie, spawn,
+};
 
 /// A throwaway OpenSSH user *public* key (no private material) used for signing tests.
 const AGENT_SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyoQOmbsFI4Oym0wkeuL70/J2ECo90BRdVL agent@example.test";
@@ -564,7 +566,10 @@ async fn generic_login_break_glass_checkout_with_jit() {
     let inline = agent_task.await.unwrap();
     assert_eq!(inline.status, StatusCode::OK, "{:?}", inline.body);
     assert_eq!(inline.body["username"], "dbadmin");
-    assert_eq!(inline.body["password"], LOGIN_PASSWORD);
+    assert!(
+        inline.body["password"] == LOGIN_PASSWORD,
+        "the checkout has another password"
+    );
     assert_eq!(inline.body["url"], "https://db.example.test");
 
     // No human response within the hold window → 202 pending_approval ticket.
@@ -597,7 +602,10 @@ async fn generic_login_break_glass_checkout_with_jit() {
         )
         .await
         .expect_status(StatusCode::OK);
-    assert_eq!(retried["password"], LOGIN_PASSWORD);
+    assert!(
+        retried["password"] == LOGIN_PASSWORD,
+        "the checkout has another password"
+    );
 
     // Ungranted Agents get a silent 404.
     let (_, stranger) = h.agent_with_token("stranger").await;
@@ -712,7 +720,7 @@ async fn exchange_code(
     verifier: &str,
 ) -> Reply {
     let request = token_request(h, client_id, redirect_uri, code, verifier, &[]);
-    Reply::read(request.send().await.unwrap()).await
+    Reply::read(respond(request).await).await
 }
 
 fn token_request(
@@ -1072,7 +1080,7 @@ async fn submit_consent(h: &Harness, fields: &Value, agent_id: &str) -> Reply {
     let mut fields = fields.clone();
     fields["agent_id"] = agent_id.into();
     let request = h.browser(Method::POST, "/oauth2/authorize").form(&fields);
-    Reply::read(request.send().await.unwrap()).await
+    Reply::read(respond(request).await).await
 }
 
 #[tokio::test]
@@ -1407,7 +1415,7 @@ async fn the_token_endpoint_refuses_client_authentication() {
         request(&[]).basic_auth(&client_id, Some("x")),
         request(&[]).bearer_auth("x"),
     ] {
-        let refused = Reply::read(request.send().await.unwrap()).await;
+        let refused = Reply::read(respond(request).await).await;
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
         assert_eq!(refused.body["error"], "invalid_client");
         assert!(refused.headers.contains_key("www-authenticate"));
@@ -1757,14 +1765,12 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
                     email_verified: verified,
                 },
             );
-            client
+            let callback = client
                 .get(format!(
                     "{base}/api/v1/auth/oidc/callback?code={code}&state={state}"
                 ))
-                .header(COOKIE, oidc_cookie)
-                .send()
-                .await
-                .unwrap()
+                .header(COOKIE, oidc_cookie);
+            respond(callback).await
         }
     };
 
@@ -2358,10 +2364,8 @@ async fn oidc_exchange_never_connects_to_a_private_provider_without_opt_in() {
             .client
             .get(format!("{browser}/api/v1/auth/oidc/callback"))
             .query(&[("code", "abc"), ("state", state.as_str())])
-            .header(COOKIE, cookie)
-            .send()
-            .await
-            .unwrap();
+            .header(COOKIE, cookie);
+        let callback = respond(callback).await;
         assert_eq!(callback.headers()[LOCATION], "/login?oidc=error", "{id}");
     }
     assert!(
@@ -2809,7 +2813,10 @@ async fn oauth_metadata_failures_are_reported_without_upstream_content() {
         );
         let text = reply.to_string();
         assert!(!text.contains("upstream-private-detail"), "{text}");
-        assert!(!text.contains("client-secret-value"), "{text}");
+        assert!(
+            !text.contains("client-secret-value"),
+            "client secret leaked"
+        );
     }
 
     // The Service's egress policy applies: nothing is sent to a blocked address.

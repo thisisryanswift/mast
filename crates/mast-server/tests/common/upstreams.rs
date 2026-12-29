@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 use reqwest::header::LOCATION;
 use serde_json::json;
 
-use super::{Harness, id_of};
+use super::{Harness, id_of, respond};
 
 /// Serves `app` on a loopback port until the test ends. Returns its base URL.
 pub async fn serve(app: axum::Router) -> String {
@@ -44,18 +44,21 @@ impl Harness {
         let callback = self
             .authorize(started["authorize_url"].as_str().unwrap())
             .await;
-        let done = self.client.get(&callback).send().await.unwrap();
+        let done = respond(self.client.get(&callback)).await;
         assert_eq!(done.status(), StatusCode::SEE_OTHER);
         let location = done.headers()[LOCATION].to_str().unwrap();
         let connected = format!("/services?oauth=connected&service={slug}");
-        assert!(location.ends_with(&connected), "{location}");
+        assert!(
+            location.ends_with(&connected),
+            "the OAuth callback did not report this Service as connected"
+        );
         id
     }
 
     /// Consents at the demo authorization server and returns where it redirects to.
     pub async fn authorize(&self, authorize_url: &str) -> String {
         let url = format!("{authorize_url}&auto_approve=1");
-        let response = self.client.get(url).send().await.unwrap();
+        let response = respond(self.client.get(url)).await;
         let status = response.status();
         assert!(status.is_redirection(), "authorize returned {status}");
         response.headers()[LOCATION].to_str().unwrap().to_owned()

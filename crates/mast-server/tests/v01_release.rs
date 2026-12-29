@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 mod common;
 use common::agents::{initialize, rpc, tool_call};
 use common::upstreams::{demo_servers, serve};
-use common::{Harness, PASSWORD, Reply, id_of, spawn};
+use common::{Harness, PASSWORD, Reply, id_of, respond, spawn};
 
 const BOB_PASSWORD: &str = "bob's own account password";
 const CAROL_PASSWORD: &str = "carol's own account password";
@@ -27,6 +27,12 @@ const AGENT_SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyo
 
 fn dns_record(name: &str) -> Value {
     json!({"zone": "example.com", "type": "TXT", "name": name, "content": "v01"})
+}
+
+/// The ID of the User that the browser's session belongs to.
+async fn signed_in_user(h: &mut Harness) -> UserId {
+    let me = h.get("/auth/me").await.expect_status(StatusCode::OK);
+    UserId::from(id_of(&me["user"]).as_str())
 }
 
 fn find<'a>(list: &'a Value, key: &str, field: &str, value: &str) -> &'a Value {
@@ -46,8 +52,10 @@ fn find<'a>(list: &'a Value, key: &str, field: &str, value: &str) -> &'a Value {
 async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let (alice_id, _) = h.setup_admin().await;
+    let (setup_id, _) = h.setup_admin().await;
     let alice = h.cookie.clone();
+    let alice_id = signed_in_user(&mut h).await;
+    assert_eq!(alice_id, setup_id);
     let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let (carol, carol_id, _) = h.invite_user("carol", CAROL_PASSWORD).await;
 
@@ -811,8 +819,10 @@ async fn wave4_shared_vault_security_regressions() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
     let upstream = echo_upstream().await;
-    let (alice_id, _) = h.setup_admin().await;
+    let (setup_id, _) = h.setup_admin().await;
     let alice = h.cookie.clone();
+    let alice_id = signed_in_user(&mut h).await;
+    assert_eq!(alice_id, setup_id);
     let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let (carol, carol_id, _) = h.invite_user("carol", CAROL_PASSWORD).await;
 
@@ -1137,7 +1147,7 @@ async fn an_in_flight_token_refresh_cannot_outlive_an_upstream_url_change() {
 
 /// Sends `request` in the background. Finishes as soon as the response starts, with its status.
 fn spawn_until_headers(request: reqwest::RequestBuilder) -> tokio::task::JoinHandle<StatusCode> {
-    tokio::spawn(async move { request.send().await.unwrap().status() })
+    tokio::spawn(async move { respond(request).await.status() })
 }
 
 /// Starts a management request without waiting for it, then gives it time to park.
@@ -1265,7 +1275,11 @@ async fn a_lease_approved_for_one_endpoint_does_not_release_the_next_ones_secret
     )
     .await
     .expect_status(StatusCode::OK);
-    assert_eq!(first.await.unwrap().body["password"], "old-password");
+    let first = first.await.unwrap();
+    assert!(
+        first.body["password"] == "old-password",
+        "the checkout has another password"
+    );
 
     let path = format!("/services/{id}");
     h.patch(&path, json!({"upstream_url": "https://new.example.test/"}))
@@ -1503,6 +1517,14 @@ fn button_token(actions: &str, label: &str) -> Option<String> {
 
 const QUICK_DECIDE: &str = "/api/v1/approvals/quick-decide";
 
+impl Harness {
+    /// Redeems the token of a notification button. It stands for a User, not for an Agent.
+    async fn quick_decide(&self, token: &str) -> Reply {
+        let request = self.client.post(self.url(QUICK_DECIDE)).bearer_auth(token);
+        Reply::read(respond(request).await).await
+    }
+}
+
 #[tokio::test]
 async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     let mut h = Harness::start().await;
@@ -1568,16 +1590,13 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     let approve = button_token(&actions, "Approve Once").unwrap();
     let deny = button_token(&actions, "Deny").unwrap();
     for bad in [&token, "mast_act_short", &format!("{approve}x")] {
-        h.as_agent(Method::POST, QUICK_DECIDE, bad, None)
+        h.quick_decide(bad)
             .await
             .expect_status(StatusCode::UNAUTHORIZED);
     }
     let missing = h.anonymous(Method::POST, QUICK_DECIDE, None).await;
     assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
-    let decided = h
-        .as_agent(Method::POST, QUICK_DECIDE, &approve, None)
-        .await
-        .expect_status(StatusCode::OK);
+    let decided = h.quick_decide(&approve).await.expect_status(StatusCode::OK);
     assert!(decided["lease_id"].is_string());
     assert_eq!(decided["approval"]["decision_scope"], "once");
     assert_eq!(decided["approval"]["status"], "approved");
@@ -1587,7 +1606,7 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     let result = call.await.unwrap();
     assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
     for spent in [&approve, &deny] {
-        h.as_agent(Method::POST, QUICK_DECIDE, spent, None)
+        h.quick_decide(spent)
             .await
             .expect_status(StatusCode::UNAUTHORIZED);
     }
@@ -1607,7 +1626,7 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
         .expect_status(StatusCode::OK);
     assert_eq!(call.await.unwrap().body["result"]["isError"], true);
     let late = button_token(&actions, "Approve Once").unwrap();
-    h.as_agent(Method::POST, QUICK_DECIDE, &late, None)
+    h.quick_decide(&late)
         .await
         .expect_status(StatusCode::UNAUTHORIZED);
 
@@ -1624,14 +1643,11 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     let actions = nth_actions(&seen, 3).await.unwrap();
     h.post(&format!("/vaults/{secure}/lock"), json!({})).await;
     let approve = button_token(&actions, "Approve Once").unwrap();
-    h.as_agent(Method::POST, QUICK_DECIDE, &approve, None)
+    h.quick_decide(&approve)
         .await
         .expect_status(StatusCode::LOCKED);
     let deny = button_token(&actions, "Deny").unwrap();
-    let decided = h
-        .as_agent(Method::POST, QUICK_DECIDE, &deny, None)
-        .await
-        .expect_status(StatusCode::OK);
+    let decided = h.quick_decide(&deny).await.expect_status(StatusCode::OK);
     assert_eq!(decided["approval"]["status"], "denied");
     assert!(decided.get("lease_id").is_none());
     assert_eq!(call.await.unwrap().body["result"]["isError"], true);
@@ -1644,12 +1660,10 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
         Some(&session),
     ));
     let actions = nth_actions(&seen, 4).await.unwrap();
-    assert_eq!(button_token(&actions, "Approve Once"), None);
-    assert!(actions.contains("view, Unlock & Approve, "), "{actions}");
+    assert!(button_token(&actions, "Approve Once").is_none());
+    assert!(actions.contains("view, Unlock & Approve, "));
     let deny = button_token(&actions, "Deny").unwrap();
-    h.as_agent(Method::POST, QUICK_DECIDE, &deny, None)
-        .await
-        .expect_status(StatusCode::OK);
+    h.quick_decide(&deny).await.expect_status(StatusCode::OK);
     call.await.unwrap();
 
     let audit = h.get("/audit?limit=500").await;
@@ -1675,8 +1689,10 @@ async fn password_change_keeps_pq_wrapped_vaults_and_revokes_other_sessions() {
     let login = |password: &str| json!({"username": "alice", "password": password});
 
     let mut h = Harness::start().await;
-    let (user_id, _) = h.setup_admin().await;
+    let (setup_id, _) = h.setup_admin().await;
     let mine = h.cookie.clone();
+    let user_id = signed_in_user(&mut h).await;
+    assert_eq!(user_id, setup_id);
     let vault = h
         .post(
             "/vaults",
@@ -2273,7 +2289,7 @@ async fn a_request_whose_arguments_cannot_be_verified_can_only_be_denied() {
 
         // Not even with a notification button made for it.
         let token = quick_token(&h, request, QuickDecisionAction::ApproveOnce).await;
-        h.as_agent(Method::POST, QUICK_DECIDE, &token, None)
+        h.quick_decide(&token)
             .await
             .expect_status(StatusCode::CONFLICT);
 
@@ -2333,10 +2349,7 @@ async fn redeeming_a_button_says_nothing_about_the_call() {
         })
         .await;
         let token = quick_token(&h, &request, action).await;
-        let decided = h
-            .as_agent(Method::POST, QUICK_DECIDE, &token, None)
-            .await
-            .expect_status(StatusCode::OK);
+        let decided = h.quick_decide(&token).await.expect_status(StatusCode::OK);
         assert_eq!(decided["approval"]["status"], status);
         assert_eq!(decided["approval"]["id"], request.id.as_str());
         assert_eq!(decided["lease_id"].is_string(), status == "approved");
@@ -2385,7 +2398,7 @@ async fn a_vault_locked_by_hand_after_the_alert_is_not_approved_by_its_button() 
     assert_eq!(locked.body["vault"]["unlocked"], false);
     assert_eq!(locked.body["vault"]["lock_policy"], "auto_unlock");
 
-    h.as_agent(Method::POST, QUICK_DECIDE, &approve, None)
+    h.quick_decide(&approve)
         .await
         .expect_status(StatusCode::LOCKED);
     let approval = h.wait_for_pending("dns").await;
@@ -2404,11 +2417,9 @@ async fn a_vault_locked_by_hand_after_the_alert_is_not_approved_by_its_button() 
         Some(&session),
     ));
     let actions = nth_actions(&seen, 1).await.unwrap();
-    assert_eq!(button_token(&actions, "Approve Once"), None);
+    assert!(button_token(&actions, "Approve Once").is_none());
     let deny = button_token(&actions, "Deny").unwrap();
-    h.as_agent(Method::POST, QUICK_DECIDE, &deny, None)
-        .await
-        .expect_status(StatusCode::OK);
+    h.quick_decide(&deny).await.expect_status(StatusCode::OK);
     other.await.unwrap();
 
     // Unlocking first makes it an ordinary approval.
@@ -2546,7 +2557,7 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     assert!(!text.contains("Bearer"), "{text}");
     assert!(text.contains("[REDACTED]"), "{text}");
     assert!(text.contains("[Preview truncated"), "{text}");
-    assert_eq!(button_token(&actions, "Approve Once"), None);
+    assert!(button_token(&actions, "Approve Once").is_none());
     assert!(button_token(&actions, "Deny").is_some());
 
     // And in every Audit Event, including the one of the call that was then made.

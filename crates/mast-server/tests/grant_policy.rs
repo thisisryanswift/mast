@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use mast_core::*;
 use mast_store::{ApprovalRepo, AuditRepo, GrantRepo, ServiceRepo};
-use reqwest::header::CONTENT_TYPE;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -16,15 +15,22 @@ use common::{Harness, PASSWORD, Reply, id_of, spawn};
 
 impl Harness {
     async fn put_rules(&mut self, grant: &Value, body: Value) -> Reply {
-        self.put_rules_text(grant, body.to_string()).await
+        let path = format!("/grants/{}/rules", id_of(grant));
+        self.put(&path, body).await
     }
 
-    /// Sends `body` exactly as written, for numbers that a parser would round.
+    /// Sends `body` exactly as written, for numbers that a parser would round. It has no
+    /// `Content-Type`, and is refused for what it says all the same.
     async fn put_rules_text(&mut self, grant: &Value, body: String) -> Reply {
         let path = format!("/grants/{}/rules", id_of(grant));
-        let request = self.api(Method::PUT, &path);
-        self.send(request.header(CONTENT_TYPE, "application/json").body(body))
-            .await
+        self.send(self.api(Method::PUT, &path).body(body)).await
+    }
+
+    /// A Grant that leaves everything but its rules to the defaults.
+    async fn default_grant(&mut self, agent: &str, service: &str, rules: Value) -> Value {
+        let grant = json!({"agent_id": agent, "service_id": service, "rules": rules});
+        let created = self.post("/grants", grant).await;
+        created.expect_status(StatusCode::CREATED)["grant"].take()
     }
 
     /// An `mcp_remote` Service whose cached catalog is `tools` (never contacted).
@@ -122,7 +128,7 @@ async fn saving_rules_is_atomic_and_refuses_a_stale_draft() {
     assert_eq!(body["service"]["discovered_tools"][0]["capability"], "\\*");
 
     let grant = h
-        .grant(
+        .default_grant(
             &agent,
             &service,
             json!([{"capability": "send", "effect": "ask", "priority": 0}]),
@@ -198,7 +204,7 @@ async fn invalid_rules_and_settings_are_refused_whole() {
     let service = h.mcp_service(&vault, "tools", json!([])).await;
     let agent = h.create_agent("bot").await;
     let grant = h
-        .grant(
+        .default_grant(
             &agent,
             &service,
             json!([{"capability": "keep", "effect": "deny"}]),
@@ -259,7 +265,7 @@ async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
     // Not representable as a JavaScript number.
     let constraints = json!({"arg_equals": {"account": 9007199254740993_u64}});
     let grant = h
-        .grant(
+        .default_grant(
             &agent,
             &service,
             json!([{"capability": "send", "effect": "deny", "constraints": constraints}]),
@@ -354,7 +360,7 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
     let service = h.mcp_service(&vault, "tools", json!([])).await;
     let agent = h.create_agent("bot").await;
     let grant = h
-        .grant(
+        .default_grant(
             &agent,
             &service,
             json!([{"capability": "send", "effect": "allow"}]),
@@ -437,7 +443,7 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
         .mcp_service(&vault, "zero-tools", json!([{"name": "get_a"}]))
         .await;
     let zero_grant = h
-        .grant(
+        .default_grant(
             &agent,
             &zero_service,
             json!([
@@ -472,7 +478,7 @@ async fn copied_constraints_cannot_multiply_past_the_policy_size_limit() {
     let agent = h.create_agent("bot").await;
     let large = json!({"arg_equals": {"note": "x".repeat(2000)}});
     let grant = h
-        .grant(
+        .default_grant(
             &agent,
             &service,
             json!([{"capability": "a", "effect": "deny", "constraints": large}]),
@@ -507,7 +513,7 @@ async fn restoring_and_filling_are_bound_to_the_grant_that_was_reviewed() {
     let (_, vault) = h.setup_admin().await;
     let service = h.mcp_service(&vault, "tools", json!([])).await;
     let agent = h.create_agent("bot").await;
-    let grant = h.grant(&agent, &service, json!([])).await;
+    let grant = h.default_grant(&agent, &service, json!([])).await;
     assert_eq!(grant["status"], "active");
     assert_eq!(grant["manageable"], true);
     let path = format!("/grants/{}", id_of(&grant));
@@ -642,7 +648,7 @@ async fn a_policy_reviewed_for_one_endpoint_is_not_saved_for_another() {
     h.post("/grants", new_grant)
         .await
         .expect_status(StatusCode::CONFLICT);
-    let grant = h.grant(&agent, &service, json!([])).await;
+    let grant = h.default_grant(&agent, &service, json!([])).await;
     let stale =
         json!({"rules": [], "max_pending_approvals": 9, "expected_service_revision": reviewed});
     assert_eq!(
@@ -667,7 +673,7 @@ async fn previewing_a_draft_reports_effective_changes() {
         .await;
     let agent = h.create_agent("bot").await;
     let ask = json!({"capability": "*", "effect": "ask"});
-    let grant = h.grant(&agent, &service, json!([ask])).await;
+    let grant = h.default_grant(&agent, &service, json!([ask])).await;
     let draft = |rules: Value| json!({"grant_id": grant["id"], "rules": rules});
     let preview = h
         .preview(
@@ -784,7 +790,7 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
     // With a Grant, each tool says what the saved policy does with it.
     let agent = h.create_agent("bot").await;
     let grant = h
-        .grant(
+        .default_grant(
             &agent,
             &service,
             json!([
@@ -908,12 +914,12 @@ async fn the_http_read_only_preset_allows_nested_reads_and_nothing_else() {
     let agent = h.create_agent("bot").await;
     let token = h.mint_token(&agent).await;
     let grant = h
-        .grant(&agent, &service, presets["read_only"].clone())
+        .default_grant(&agent, &service, presets["read_only"].clone())
         .await;
 
     // A Grant ID is checked the same way for either kind of Service.
     let mcp = h.mcp_service(&vault, "mcp", json!([])).await;
-    let mcp_grant = h.grant(&agent, &mcp, json!([])).await;
+    let mcp_grant = h.default_grant(&agent, &mcp, json!([])).await;
     for (target, id, expected) in [
         (&service, id_of(&grant), StatusCode::OK),
         (&mcp, id_of(&mcp_grant), StatusCode::OK),
@@ -969,7 +975,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
         .await;
     let agent = h.create_agent("bot").await;
     let grant = h
-        .grant(
+        .default_grant(
             &agent,
             &service,
             json!([{"capability": "get_*", "effect": "allow"}]),
@@ -992,7 +998,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
     let alice = std::mem::replace(&mut h.cookie, bob.clone());
     let bobs_agent = h.create_agent("bob-bot").await;
     h.cookie = alice.clone();
-    let shared = h.grant(&bobs_agent, &service, json!([])).await;
+    let shared = h.default_grant(&bobs_agent, &service, json!([])).await;
     assert_eq!(shared["unreviewed_tool_count"], 4);
     h.cookie = bob.clone();
     let inbound = h.listed_grant(&id_of(&shared)).await;
@@ -1027,7 +1033,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
     let api = h
         .http_service(&vault, "api", "https://api.example.test")
         .await;
-    let api_grant = h.grant(&bobs_agent, &api, json!([])).await;
+    let api_grant = h.default_grant(&bobs_agent, &api, json!([])).await;
     h.cookie = bob;
     h.get(&format!(
         "/services/{api}/presets?grant_id={}",
@@ -1055,7 +1061,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
 
     // Without a catalog, "no gaps" would be a guess.
     let never_synced = h.mcp_service(&vault, "other", json!("unreadable")).await;
-    let unknown = h.grant(&agent, &never_synced, json!([])).await;
+    let unknown = h.default_grant(&agent, &never_synced, json!([])).await;
     assert!(unknown.get("unreviewed_tool_count").is_none());
 }
 
@@ -1186,7 +1192,7 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
     // A rule for the prompt `x` authorizes that prompt, never a tool posing as it.
     let agent = h.create_agent("bot").await;
     let token = h.mint_token(&agent).await;
-    h.grant(
+    h.default_grant(
         &agent,
         &service,
         json!([{"capability": "prompt:x", "effect": "allow"}]),
@@ -1292,7 +1298,7 @@ async fn a_slow_sync_never_replaces_the_result_of_a_newer_one() {
         let slow = if via_bundle {
             let agent = h.create_agent("bundle-bot").await;
             let token = h.mint_token(&agent).await;
-            h.grant(
+            h.default_grant(
                 &agent,
                 &service,
                 json!([{"capability": "sweep", "effect": "allow"}]),

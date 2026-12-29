@@ -59,7 +59,8 @@ impl Reply {
     pub async fn read(response: reqwest::Response) -> Self {
         let status = response.status();
         let headers = response.headers().clone();
-        let text = response.text().await.unwrap();
+        let text = response.text().await;
+        let text = text.map_err(reqwest::Error::without_url).unwrap();
         let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
         Self {
             status,
@@ -156,7 +157,7 @@ impl Harness {
     ) -> Reply {
         let request = self.api_as(method.clone(), path, cookie);
         let request = with_default_body(request, &method, body);
-        Reply::read(request.send().await.unwrap()).await
+        Reply::read(respond(request).await).await
     }
 
     /// A request without any credential. `path` is complete.
@@ -165,12 +166,12 @@ impl Harness {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        Reply::read(request.send().await.unwrap()).await
+        Reply::read(respond(request).await).await
     }
 
     /// Sends a request and keeps the session it starts or ends, as a browser does.
     pub async fn send(&mut self, request: RequestBuilder) -> Reply {
-        let response = request.send().await.unwrap();
+        let response = respond(request).await;
         if let Some(cookie) = session_cookie(response.headers()) {
             self.cookie = (cookie != "mast_session=").then(|| cookie.to_owned());
         }
@@ -338,9 +339,16 @@ pub fn extract_session_cookie(headers: &reqwest::header::HeaderMap) -> Cookie {
         .map(str::to_owned)
 }
 
+/// Sends `request` and returns once the response starts. A failure does not name the URL, which
+/// may hold an authorization code.
+pub async fn respond(request: RequestBuilder) -> reqwest::Response {
+    let response = request.send().await;
+    response.map_err(reqwest::Error::without_url).unwrap()
+}
+
 /// Sends `request` in the background, for one that is held until something else happens.
 pub fn spawn(request: RequestBuilder) -> tokio::task::JoinHandle<Reply> {
-    tokio::spawn(async move { Reply::read(request.send().await.unwrap()).await })
+    tokio::spawn(async move { Reply::read(respond(request).await).await })
 }
 
 fn with_cookie(request: RequestBuilder, cookie: Option<&str>) -> RequestBuilder {

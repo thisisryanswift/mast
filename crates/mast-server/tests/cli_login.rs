@@ -176,14 +176,15 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
     };
     assert_eq!(login.code.len(), 9);
     assert_eq!(&login.code[4..5], "-");
-    assert_eq!(
-        started.body["authorize_url"],
-        format!(
-            "{}/cli-login?id={}&code={}",
-            server.base.replace("127.0.0.1", "localhost"),
-            login.id,
-            login.code
-        )
+    let authorize_url = format!(
+        "{}/cli-login?id={}&code={}",
+        server.base.replace("127.0.0.1", "localhost"),
+        login.id,
+        login.code
+    );
+    assert!(
+        started.body["authorize_url"] == authorize_url,
+        "the login has another authorize_url"
     );
 
     let pending = server.poll(&login, VERIFIER).await;
@@ -211,7 +212,10 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
     assert_eq!(collected.body["user"]["role"], "admin");
     assert!(collected.body["expires_at"].as_i64().unwrap() > now_ms());
     let cookie = collected.cookie().unwrap();
-    assert_ne!(cookie, server.browser_cookie());
+    assert!(
+        cookie != server.browser_cookie(),
+        "the CLI got the browser's session"
+    );
     assert!(
         !collected
             .body
@@ -230,7 +234,7 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
     let event = events[0].to_string();
     assert!(event.contains("test laptop"), "{event}");
     for secret in [VERIFIER, &cookie[13..], &login.id, &login.code] {
-        assert!(!event.contains(secret), "{event}");
+        assert!(!event.contains(secret), "a secret is in the Audit Event");
     }
 }
 

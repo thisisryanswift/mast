@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 mod common;
 use common::agents::{initialize, rpc, tool_call};
 use common::upstreams::demo_servers;
-use common::{Harness, PASSWORD, Reply, id_of, spawn};
+use common::{Harness, PASSWORD, Reply, id_of, respond, spawn};
 
 const VAULT_PASSWORD: &str = "vault master password 42";
 
@@ -281,9 +281,9 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
     let callback = h.authorize(start["authorize_url"].as_str().unwrap()).await;
     assert!(
         callback.starts_with(&format!("{}/oauth/callback?", h.base)),
-        "{callback}"
+        "the OAuth callback is not at MAST"
     );
-    let done = h.client.get(&callback).send().await.unwrap();
+    let done = respond(h.client.get(&callback)).await;
     assert_eq!(done.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         done.headers()[LOCATION].to_str().unwrap(),
@@ -334,7 +334,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
     let redirect = h.authorize(start["authorize_url"].as_str().unwrap()).await;
     assert!(
         redirect.starts_with("http://127.0.0.1:4545/callback?"),
-        "{redirect}"
+        "the redirect is not to the custom URI"
     );
     let pasted = h
         .post(
@@ -367,7 +367,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         .authorize(start.body["authorize_url"].as_str().unwrap())
         .await;
     assert_eq!(
-        h.client.get(&callback).send().await.unwrap().status(),
+        respond(h.client.get(&callback)).await.status(),
         StatusCode::SEE_OTHER
     );
     let service = h.get(&format!("/services/{legacy_id}")).await;
