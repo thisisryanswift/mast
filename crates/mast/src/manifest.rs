@@ -6,12 +6,13 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::grant_plan::ask_to_apply;
 use crate::remote::{
     GrantSave, ServiceAddArgs, VaultCreateArgs, build_oauth_client_payload, build_service_payload,
     build_vault_payload, deny, find_grant, save_grant,
 };
 use crate::session::{RemoteConfig, Session, StepUp, id_of, with_session};
-use crate::terminal::emit_json;
+use crate::terminal::{emit_json, printable};
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -84,9 +85,55 @@ struct Summary {
     bundles_upserted: u32,
     /// `<vault>/<service>` of Services that still need an upstream login.
     oauth_pending: Vec<String>,
+    service_edits: Vec<ServiceEdit>,
 }
 
-pub async fn apply(cfg: &RemoteConfig, file: &Path, restore_revoked: bool) -> Result<(), String> {
+/// What the server says an edit costs. A server that leaves any of it out is not believed.
+#[derive(Clone, Deserialize, Serialize)]
+struct EditImpact {
+    service_revision: String,
+    hosts_widened: bool,
+    credentials_invalidated: bool,
+    oauth_client_cleared: bool,
+    oauth_flows_cleared: bool,
+    discovered_tools_cleared: bool,
+    active_leases_revoked: u64,
+    pending_approvals_expired: u64,
+}
+
+/// An edit of an existing Service, as `--json` prints it.
+#[derive(Clone, Serialize)]
+struct ServiceEdit {
+    /// `<vault>/<service>`.
+    service: String,
+    changes: Vec<&'static str>,
+    impact: EditImpact,
+}
+
+/// What the manifest means for one Service, decided before anything is saved.
+enum ServicePlan {
+    Create,
+    Keep {
+        /// `ServiceDto`.
+        service: Value,
+    },
+    Edit {
+        service: Value,
+        /// The body of the `PATCH`. May hold a client secret.
+        patch: Value,
+        edit: ServiceEdit,
+    },
+}
+
+pub struct ApplyArgs {
+    pub restore_revoked: bool,
+    /// Only show what would happen to the Services.
+    pub dry_run: bool,
+    /// Do not ask before an edit that costs something.
+    pub yes: bool,
+}
+
+pub async fn apply(cfg: &RemoteConfig, file: &Path, args: ApplyArgs) -> Result<(), String> {
     let raw = if file == Path::new("-") {
         use std::io::Read;
         let mut buf = String::new();
@@ -106,12 +153,29 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path, restore_revoked: bool) -> Re
         )
     })?;
 
-    with_session(cfg, StepUp::First, async |session| {
+    // Looking needs no step-up.
+    let step_up = if args.dry_run {
+        StepUp::NotYet
+    } else {
+        StepUp::First
+    };
+    with_session(cfg, step_up, async |session| {
+        let plans = plan_services(session, &manifest).await?;
+        if args.dry_run {
+            return show_plans(cfg, &manifest.services, &plans);
+        }
+        accept_edits(&plans, args.yes)?;
         let mut summary = Summary::default();
         apply_vaults(session, &manifest.vaults, &mut summary).await?;
-        apply_services(session, &manifest.services, &mut summary).await?;
+        apply_services(session, &manifest.services, plans, &mut summary).await?;
         apply_agents(session, &manifest.agents, &mut summary).await?;
-        apply_grants(session, &manifest.grants, restore_revoked, &mut summary).await?;
+        apply_grants(
+            session,
+            &manifest.grants,
+            args.restore_revoked,
+            &mut summary,
+        )
+        .await?;
         apply_bundles(session, &manifest.bundles, &mut summary).await?;
 
         if cfg.json {
@@ -179,17 +243,35 @@ async fn apply_vaults(
     Ok(())
 }
 
-/// Creates missing Services, and updates the hosts and path prefix of existing ones.
-///
-/// An existing OAuth Service that has no upstream tokens yet also gets the manifest's OAuth
-/// client, which replaces one registered earlier. No other secret in the manifest is sent for a
-/// Service that exists, but the server drops tokens and static secrets if its hosts widen.
-async fn apply_services(
-    session: &Session,
-    wanted: &[ServiceAddArgs],
-    summary: &mut Summary,
-) -> Result<(), String> {
-    for ms in wanted {
+fn service_name(wanted: &ServiceAddArgs) -> String {
+    format!("{}/{}", wanted.vault, wanted.slug)
+}
+
+/// Decides what to do about every Service, and asks the server what each edit costs. Saves
+/// nothing.
+async fn plan_services(session: &Session, manifest: &Manifest) -> Result<Vec<ServicePlan>, String> {
+    let mut plans = Vec::with_capacity(manifest.services.len());
+    if manifest.services.is_empty() {
+        return Ok(plans);
+    }
+    let vaults = session.call_json(Method::GET, "/vaults", None).await?;
+    let vault_exists = |slug: &str| {
+        let mut vaults = vaults["vaults"].as_array().into_iter().flatten();
+        vaults.any(|v| v["slug"] == slug)
+    };
+    let mut names = std::collections::HashSet::new();
+    for ms in &manifest.services {
+        if !names.insert((&ms.vault, &ms.slug)) {
+            return Err(format!(
+                "the manifest lists the Service {} more than once",
+                printable(&service_name(ms))
+            ));
+        }
+        let new_vault = manifest.vaults.iter().any(|v| v.slug == ms.vault);
+        if new_vault && !vault_exists(&ms.vault) {
+            plans.push(ServicePlan::Create);
+            continue;
+        }
         let v = session.resolve_vault(&ms.vault).await?;
         let vid = id_of(&v, "vault")?;
         let listed = session
@@ -198,80 +280,256 @@ async fn apply_services(
         let existing = listed["services"]
             .as_array()
             .and_then(|arr| arr.iter().find(|s| s["slug"] == ms.slug));
-        if let Some(svc) = existing {
-            let sid = id_of(svc, "service")?;
-            let mut patch = Map::new();
-            if ms.service_kind == "http_upstream" {
-                let mut proxy_patch = Map::new();
-                if !ms.allowed_hosts.is_empty() {
-                    let current_hosts: Vec<String> = svc["allowed_hosts"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let desired_hosts: Vec<String> = ms
-                        .allowed_hosts
-                        .iter()
-                        .map(|h| h.trim().to_ascii_lowercase())
-                        .collect();
-                    if current_hosts != desired_hosts {
-                        proxy_patch.insert("allowed_hosts".into(), json!(ms.allowed_hosts));
-                    }
-                }
-                if let Some(prefix) = &ms.path_prefix
-                    && svc["path_prefix"].as_str() != Some(prefix.as_str())
-                {
-                    proxy_patch.insert("path_prefix".into(), json!(prefix));
-                }
-                if !proxy_patch.is_empty() {
-                    patch.insert("proxy_config".into(), Value::Object(proxy_patch));
-                }
+        plans.push(match existing {
+            Some(service) => plan_edit(session, ms, service.clone()).await?,
+            None => ServicePlan::Create,
+        });
+    }
+    Ok(plans)
+}
+
+/// The hosts and path prefix of an existing Service follow the manifest.
+///
+/// An existing OAuth Service that has no upstream tokens yet also gets the manifest's OAuth
+/// client, which replaces one registered earlier. No other secret in the manifest is sent for a
+/// Service that exists.
+async fn plan_edit(
+    session: &Session,
+    ms: &ServiceAddArgs,
+    service: Value,
+) -> Result<ServicePlan, String> {
+    let mut patch = Map::new();
+    let mut changes = Vec::new();
+    if ms.service_kind == "http_upstream" {
+        let mut proxy_patch = Map::new();
+        if !ms.allowed_hosts.is_empty() {
+            let current_hosts: Vec<&str> = service["allowed_hosts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let desired_hosts: Vec<String> = ms
+                .allowed_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect();
+            if current_hosts != desired_hosts {
+                proxy_patch.insert("allowed_hosts".into(), json!(ms.allowed_hosts));
+                changes.push("allowed_hosts");
             }
-            if svc["auth_mode"] == "oauth21"
-                && !svc["has_credential"].as_bool().unwrap_or(false)
-                && ms.oauth_client_id_env.is_some()
-                && let Some(oauth_client) = build_oauth_client_payload(ms)?
-            {
-                patch.insert("oauth_client".into(), oauth_client);
+        }
+        if let Some(prefix) = &ms.path_prefix
+            && service["path_prefix"].as_str() != Some(prefix.as_str())
+        {
+            proxy_patch.insert("path_prefix".into(), json!(prefix));
+            changes.push("path_prefix");
+        }
+        if !proxy_patch.is_empty() {
+            patch.insert("proxy_config".into(), Value::Object(proxy_patch));
+        }
+    }
+    if needs_enrollment(&service)
+        && ms.oauth_client_id_env.is_some()
+        && let Some(oauth_client) = build_oauth_client_payload(ms)?
+    {
+        patch.insert("oauth_client".into(), oauth_client);
+        changes.push("oauth_client");
+    }
+    if patch.is_empty() {
+        return Ok(ServicePlan::Keep { service });
+    }
+    let mut patch = Value::Object(patch);
+    let sid = id_of(&service, "service")?;
+    let preview = session
+        .call_json(
+            Method::POST,
+            &format!("/services/{sid}/edit-preview"),
+            Some(&without_client_secret(&patch)),
+        )
+        .await?;
+    let impact: EditImpact = serde_json::from_value(preview).map_err(|_| {
+        format!(
+            "the server did not say what editing {} costs; nothing was saved",
+            printable(&service_name(ms))
+        )
+    })?;
+    patch["expected_service_revision"] = json!(impact.service_revision);
+    Ok(ServicePlan::Edit {
+        service,
+        patch,
+        edit: ServiceEdit {
+            service: service_name(ms),
+            changes,
+            impact,
+        },
+    })
+}
+
+/// `patch` as a preview gets it, which only has to know whether there is a client secret.
+fn without_client_secret(patch: &Value) -> Value {
+    let mut preview = patch.clone();
+    let client = preview.get_mut("oauth_client");
+    if let Some(client) = client.and_then(Value::as_object_mut)
+        && client.remove("client_secret").is_some()
+    {
+        client.insert("client_secret_withheld".into(), json!(true));
+    }
+    preview
+}
+
+fn needs_enrollment(service: &Value) -> bool {
+    service["auth_mode"] == "oauth21" && !service["has_credential"].as_bool().unwrap_or(false)
+}
+
+impl EditImpact {
+    /// What saving takes away, if anything.
+    fn losses(&self) -> Vec<String> {
+        let count = |n: u64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let mut losses = Vec::new();
+        if self.oauth_client_cleared {
+            losses.push("deletes its stored Credentials, including the static OAuth client".into());
+        } else if self.credentials_invalidated {
+            losses.push("deletes its stored Credential, which has to be set up again".into());
+        }
+        if self.active_leases_revoked > 0 {
+            let leases = count(self.active_leases_revoked, "active Lease");
+            losses.push(format!("revokes {leases}"));
+        }
+        if self.pending_approvals_expired > 0 {
+            let requests = count(self.pending_approvals_expired, "pending Approval Request");
+            losses.push(format!("expires {requests}"));
+        }
+        if self.oauth_flows_cleared {
+            losses.push("cancels the OAuth 2.1 enrollment in progress".into());
+        }
+        if self.discovered_tools_cleared {
+            losses.push("clears its discovered tools until they are synced again".into());
+        }
+        losses
+    }
+}
+
+impl ServiceEdit {
+    fn describe(&self) -> String {
+        let name = printable(&self.service);
+        let mut out = format!("update {name} ({})", self.changes.join(", "));
+        if self.impact.hosts_widened {
+            out.push_str("\n  - lets it reach a host it cannot reach now");
+        }
+        for loss in self.impact.losses() {
+            out.push_str("\n  - ");
+            out.push_str(&loss);
+        }
+        out
+    }
+}
+
+fn show_plans(
+    cfg: &RemoteConfig,
+    wanted: &[ServiceAddArgs],
+    plans: &[ServicePlan],
+) -> Result<(), String> {
+    if cfg.json {
+        let services: Vec<Value> = wanted
+            .iter()
+            .zip(plans)
+            .map(|(ms, plan)| match plan {
+                ServicePlan::Create => json!({ "service": service_name(ms), "action": "create" }),
+                ServicePlan::Keep { .. } => {
+                    json!({ "service": service_name(ms), "action": "none" })
+                }
+                ServicePlan::Edit { edit, .. } => {
+                    let mut edit = json!(edit);
+                    edit["action"] = json!("update");
+                    edit
+                }
+            })
+            .collect();
+        return emit_json(&json!({ "dry_run": true, "services": services }));
+    }
+    for (ms, plan) in wanted.iter().zip(plans) {
+        let name = printable(&service_name(ms));
+        match plan {
+            ServicePlan::Create => println!("create {name}"),
+            ServicePlan::Keep { .. } => println!("keep {name}"),
+            ServicePlan::Edit { edit, .. } => println!("{}", edit.describe()),
+        }
+    }
+    println!("Dry run: nothing was saved. Only the manifest's Services were checked.");
+    Ok(())
+}
+
+/// Warns about every edit that takes something away, and asks on a terminal. Without one, the
+/// manifest is applied as written.
+fn accept_edits(plans: &[ServicePlan], yes: bool) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let costly: Vec<_> = plans
+        .iter()
+        .filter_map(|plan| match plan {
+            ServicePlan::Edit { edit, .. } if !edit.impact.losses().is_empty() => Some(edit),
+            _ => None,
+        })
+        .collect();
+    if costly.is_empty() {
+        return Ok(());
+    }
+    for edit in costly {
+        eprintln!("warning: {}", edit.describe());
+    }
+    if yes || !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Ok(());
+    }
+    let accepted = ask_to_apply(&mut std::io::stdin().lock(), &mut std::io::stderr())
+        .map_err(|e| format!("could not read an answer: {e}"))?;
+    if accepted {
+        Ok(())
+    } else {
+        Err("nothing was saved".into())
+    }
+}
+
+/// Creates missing Services and saves the planned edits, each only if the Service is still the
+/// one that was planned for.
+async fn apply_services(
+    session: &Session,
+    wanted: &[ServiceAddArgs],
+    plans: Vec<ServicePlan>,
+    summary: &mut Summary,
+) -> Result<(), String> {
+    for (ms, plan) in wanted.iter().zip(plans) {
+        let pending = match plan {
+            ServicePlan::Create => {
+                let v = session.resolve_vault(&ms.vault).await?;
+                let path = format!("/vaults/{}/services", id_of(&v, "vault")?);
+                let payload = build_service_payload(ms)?;
+                let created = session
+                    .call_json(Method::POST, &path, Some(&payload))
+                    .await?;
+                summary.services_created += 1;
+                needs_enrollment(&created["service"])
             }
-            if !patch.is_empty() {
-                session
-                    .call_json(
-                        Method::PATCH,
-                        &format!("/services/{sid}"),
-                        Some(&Value::Object(patch)),
-                    )
+            ServicePlan::Keep { service } => {
+                summary.services_existing += 1;
+                needs_enrollment(&service)
+            }
+            ServicePlan::Edit {
+                service,
+                patch,
+                edit,
+            } => {
+                let path = format!("/services/{}", id_of(&service, "service")?);
+                let saved = session
+                    .call_json(Method::PATCH, &path, Some(&patch))
                     .await?;
                 summary.services_updated += 1;
+                summary.services_existing += 1;
+                summary.service_edits.push(edit);
+                needs_enrollment(&saved["service"])
             }
-            summary.services_existing += 1;
-            if svc["auth_mode"] == "oauth21" && !svc["has_credential"].as_bool().unwrap_or(false) {
-                summary
-                    .oauth_pending
-                    .push(format!("{}/{}", ms.vault, ms.slug));
-            }
-        } else {
-            let payload = build_service_payload(ms)?;
-            let created = session
-                .call_json(
-                    Method::POST,
-                    &format!("/vaults/{vid}/services"),
-                    Some(&payload),
-                )
-                .await?;
-            summary.services_created += 1;
-            if created["service"]["auth_mode"] == "oauth21"
-                && !created["service"]["has_credential"]
-                    .as_bool()
-                    .unwrap_or(false)
-            {
-                summary
-                    .oauth_pending
-                    .push(format!("{}/{}", ms.vault, ms.slug));
-            }
+        };
+        if pending {
+            summary.oauth_pending.push(service_name(ms));
         }
     }
     Ok(())

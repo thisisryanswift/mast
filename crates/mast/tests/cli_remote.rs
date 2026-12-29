@@ -615,10 +615,14 @@ where
     (url, writes)
 }
 
-/// A manifest granting `bot` on `personal/api` a new policy.
+/// A manifest granting `bot` on `personal/api`, which it leaves as it is, a new policy.
 fn manifest_file() -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("mast-race-{}.json", mast_core::VaultId::new()));
-    let manifest = json!({"grants": [{
+    let manifest = json!({"services": [{
+        "vault": "personal", "slug": "api", "display_name": "API",
+        "service_kind": "http_upstream", "auth_mode": "none",
+        "upstream_url": "https://api.example.test"
+    }], "grants": [{
         "agent": "bot", "vault": "personal", "service": "api",
         "rules": [{"capability": "POST /**", "effect": "allow"}]
     }]});
@@ -981,6 +985,150 @@ async fn add_lease(store: &SqliteStore) -> mast_core::EphemeralLease {
     };
     store.create_lease(&lease, url).await.unwrap();
     lease
+}
+
+/// A manifest for the Service of [`granted_http_service`], reaching `hosts`.
+fn hosts_manifest(hosts: &[&str]) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("mast-hosts-{}.json", mast_core::VaultId::new()));
+    let manifest = json!({"services": [{
+        "vault": "personal", "slug": "api", "display_name": "API",
+        "service_kind": "http_upstream", "auth_mode": "static_bearer",
+        "upstream_url": "https://api.example.test", "secret_env": "UNSET_TEST_KEY",
+        "allowed_hosts": hosts,
+    }]});
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    path
+}
+
+/// Runs `mast` on a terminal of its own, where the User types `answer` once asked. Returns
+/// whether it succeeded and what the terminal showed.
+#[cfg(unix)]
+async fn run_mast_on_terminal(base: &str, args: &[&str], answer: &'static str) -> (bool, String) {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    let null = std::ptr::null_mut::<libc::c_void>();
+    // SAFETY: `openpty` writes two new descriptors, which the `File`s then own.
+    let (mut master, slave) = unsafe {
+        let made = libc::openpty(
+            &mut master,
+            &mut slave,
+            null.cast(),
+            null.cast(),
+            null.cast(),
+        );
+        assert_eq!(made, 0);
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut command = mast_command(base, args);
+    command
+        .env("MAST_USERNAME", ADMIN_USER)
+        .env("MAST_PASSWORD", ADMIN_PASS)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(std::process::Stdio::null())
+        .stderr(slave);
+    let mut child = command.spawn().unwrap();
+    // Closes this process's copies of the terminal, so that reading ends with the child.
+    drop(command);
+    let user = tokio::task::spawn_blocking(move || {
+        let (mut seen, mut buffer, mut answered) = (Vec::new(), [0; 1024], false);
+        while let Ok(n @ 1..) = master.read(&mut buffer) {
+            seen.extend_from_slice(&buffer[..n]);
+            if !answered && seen.ends_with(b"[y/N] ") {
+                master.write_all(answer.as_bytes()).unwrap();
+                answered = true;
+            }
+        }
+        String::from_utf8(seen).unwrap()
+    });
+    let status = child.wait().await.unwrap();
+    (status.success(), user.await.unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_says_what_an_edit_costs_before_saving_it() {
+    let (base, _server, store) = start_server_with_store().await;
+    granted_http_service(&base).await;
+    add_lease(&store).await;
+    let api = async || {
+        run_mast_json(&base, &["service", "list", "--vault", "personal"], &[]).await["services"][0]
+            .clone()
+    };
+    let before = api().await;
+    let wider = hosts_manifest(&["api.example.test", "more.example.test"]);
+    let apply = ["apply", "-f", wider.to_str().unwrap()];
+    let dry_run = [&apply[..], &["--dry-run"]].concat();
+
+    let plan = run_mast_json(&base, &dry_run, &[]).await;
+    let impact = json!({
+        "service_revision": before["service_revision"],
+        "hosts_widened": true,
+        "credentials_invalidated": false,
+        "oauth_client_cleared": false,
+        "oauth_flows_cleared": false,
+        "discovered_tools_cleared": false,
+        "active_leases_revoked": 1,
+        "pending_approvals_expired": 1,
+    });
+    let edit = json!({"service": "personal/api", "changes": ["allowed_hosts"], "impact": impact});
+    let mut planned = edit.clone();
+    planned["action"] = json!("update");
+    assert_eq!(plan, json!({"dry_run": true, "services": [planned]}));
+    let (shown, _) = run_mast(&base, &dry_run, &[]).await;
+    let costs = [
+        "update personal/api (allowed_hosts)",
+        "lets it reach a host it cannot reach now",
+        "revokes 1 active Lease",
+        "expires 1 pending Approval Request",
+    ];
+    assert!(costs.iter().all(|cost| shown.contains(cost)), "{shown}");
+    assert!(shown.contains("nothing was saved"), "{shown}");
+
+    let (saved, seen) = run_mast_on_terminal(&base, &apply, "n\n").await;
+    assert!(!saved, "{seen}");
+    assert!(costs.iter().all(|cost| seen.contains(cost)), "{seen}");
+    assert!(seen.contains("nothing was saved"), "{seen}");
+    assert_eq!(api().await, before, "neither looking nor declining saves");
+
+    let (saved, seen) = run_mast_on_terminal(&base, &apply, "y\n").await;
+    assert!(saved, "{seen}");
+    let after = api().await;
+    let hosts = json!(["api.example.test", "more.example.test"]);
+    assert_eq!(after["allowed_hosts"], hosts);
+
+    // Applied again there is nothing to do, and narrowing costs nothing, so nobody is asked.
+    let plan = run_mast_json(&base, &dry_run, &[]).await;
+    assert_eq!(plan["services"][0]["action"], "none");
+    let narrower = hosts_manifest(&["api.example.test"]);
+    let apply = ["apply", "-f", narrower.to_str().unwrap()];
+    let (saved, seen) = run_mast_on_terminal(&base, &apply, "n\n").await;
+    assert!(saved, "{seen}");
+    assert!(!seen.contains("warning"), "{seen}");
+
+    // `--yes`, and running without a terminal, warn without asking.
+    add_lease(&store).await;
+    let apply = ["apply", "-f", wider.to_str().unwrap(), "--yes"];
+    let (saved, seen) = run_mast_on_terminal(&base, &apply, "").await;
+    assert!(saved, "{seen}");
+    assert!(seen.contains("revokes 1 active Lease"), "{seen}");
+    assert!(!seen.contains("[y/N]"), "{seen}");
+    run_mast(&base, &["apply", "-f", narrower.to_str().unwrap()], &[]).await;
+    add_lease(&store).await;
+    let apply = ["apply", "-f", wider.to_str().unwrap(), "--json"];
+    let (stdout, stderr) = run_mast(&base, &apply, &[]).await;
+    let summary: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        summary["service_edits"][0]["impact"]["active_leases_revoked"],
+        1
+    );
+    assert!(stderr.contains("revokes 1 active Lease"), "{stderr}");
+    for file in [wider, narrower] {
+        std::fs::remove_file(file).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1740,6 +1888,69 @@ mod sessions {
     }
 
     #[tokio::test]
+    async fn apply_saves_nothing_if_an_edit_cannot_be_previewed_and_keeps_its_secret_back() {
+        const SECRET: &str = "client-secret-never-previewed";
+        let incomplete = json!({ "service_revision": "r", "credentials_invalidated": false });
+        for (status, answer) in [
+            (
+                404,
+                r#"{"error":{"code":"not_found","message":"Route not found"}}"#.to_owned(),
+            ),
+            (200, incomplete.to_string()),
+        ] {
+            let previews = Requests::default();
+            let seen = previews.clone();
+            let (base, requests) = mock(move |path, body| {
+                let vault = json!({ "id": "v1", "slug": "ops", "display_name": "Old",
+                                    "unmatched_host_policy": "deny" });
+                let service = json!({ "id": "s1", "slug": "api", "auth_mode": "oauth21",
+                                      "has_credential": false });
+                Some(match path {
+                    "/auth/me" => reply(200, me()),
+                    "/vaults" => reply(200, json!({ "vaults": [vault] }).to_string()),
+                    "/vaults/v1/services" => {
+                        reply(200, json!({ "services": [service] }).to_string())
+                    }
+                    "/services/s1/edit-preview" => {
+                        seen.lock().unwrap().push(body.to_owned());
+                        reply(status, answer.clone())
+                    }
+                    _ => reply(500, "{}"),
+                })
+            })
+            .await;
+            let m = Machine::with_cached_session(&base).await;
+            let manifest = m.dir.join("manifest.json");
+            let wanted = json!({
+                "vaults": [{ "slug": "ops", "display_name": "New" }],
+                "services": [{
+                    "vault": "ops", "slug": "api", "display_name": "API",
+                    "service_kind": "http_upstream", "auth_mode": "oauth21",
+                    "upstream_url": "https://api.example.test",
+                    "oauth_client_id_env": "CLIENT_ID", "oauth_client_secret_env": "CLIENT_SECRET",
+                    "oauth_token_auth_method": "basic",
+                }],
+            });
+            std::fs::write(&manifest, wanted.to_string()).unwrap();
+            let env = [("CLIENT_ID", "cid"), ("CLIENT_SECRET", SECRET)];
+            let args = ["apply", "-f", manifest.to_str().unwrap(), "--yes"];
+            let error = m.err(&args, &env).await;
+            assert!(!error.contains(SECRET), "the client secret was printed");
+            let last = requests.lock().unwrap().last().cloned();
+            // Not even the Vault, which the manifest renames.
+            assert_eq!(
+                last.as_deref(),
+                Some("/services/s1/edit-preview"),
+                "{error}"
+            );
+            let sent: Value = serde_json::from_str(&previews.lock().unwrap()[0]).unwrap();
+            let client = json!({ "client_id": "cid", "client_secret_withheld": true,
+                                 "token_auth_method": "basic" });
+            assert_eq!(sent, json!({ "oauth_client": client }));
+        }
+    }
+
+    #[tokio::test]
     async fn errors_repeat_neither_secrets_nor_control_characters() {
         let (base, _) = mock(|path, body| {
             let message = format!("{CACHED} {body} \u{1b}[2J");
@@ -1875,7 +2086,10 @@ mod sessions {
         ]
         .into_iter()
         .map(|(command, step_up)| (command.split(' ').collect(), step_up))
-        .chain([(vec!["apply", "-f", manifest], true)])
+        .chain([
+            (vec!["apply", "-f", manifest], true),
+            (vec!["apply", "-f", manifest, "--dry-run"], false),
+        ])
         .collect()
     }
 
