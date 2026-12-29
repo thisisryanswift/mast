@@ -1844,6 +1844,104 @@ mod sessions {
         }
     }
 
+    /// Every command that acts on a server, and whether it needs a recent step-up before it
+    /// asks for anything else.
+    fn remote_commands(manifest: &str) -> Vec<(Vec<&str>, bool)> {
+        [
+            ("vault list", false),
+            ("vault create --slug v --name V", true),
+            ("vault unlock v", false),
+            ("vault lock v", false),
+            ("vault panic-lock", false),
+            ("service list --vault v", false),
+            ("service add --vault v --slug s --name S", true),
+            ("service delete --vault v s", true),
+            ("service oauth-start --vault v s", true),
+            (
+                "service oauth-paste --vault v s --state x --redirect-url http://localhost/",
+                true,
+            ),
+            ("service sync-tools --vault v s", false),
+            ("agent list", false),
+            ("agent create --slug a --name A", false),
+            ("agent mint-token a --label l", true),
+            ("grant list", false),
+            // Plans first, and asks for a step-up only to save.
+            ("grant set --agent a --vault v --service s", false),
+            ("grant revoke --agent a --vault v --service s", true),
+            ("bundle list", false),
+            ("bundle create --slug b --name B --entry v/s=p", true),
+        ]
+        .into_iter()
+        .map(|(command, step_up)| (command.split(' ').collect(), step_up))
+        .chain([(vec!["apply", "-f", manifest], true)])
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn every_command_ends_exactly_the_session_it_started() {
+        let cookie = format!("mast_session={NEW}; Path=/; Max-Age=3600");
+        let (base, requests) = mock(move |path, _| {
+            Some(match path {
+                "/auth/login" => with_cookie(reply(200, "{}"), &cookie),
+                "/auth/logout" => reply(204, ""),
+                "/auth/me" => reply(200, me()),
+                _ => reply(
+                    500,
+                    r#"{"error":{"code":"internal_error","message":"broken"}}"#,
+                ),
+            })
+        })
+        .await;
+        let m = Machine::with_cached_session(&base).await;
+        let manifest = manifest_file();
+        for (args, _) in remote_commands(manifest.to_str().unwrap()) {
+            requests.lock().unwrap().clear();
+            let error = m.err(&args, &[]).await;
+            assert!(error.contains("broken"), "{args:?}: {error}");
+            let seen = requests.lock().unwrap().split_off(0);
+            assert_eq!(seen[0], "/auth/me", "{args:?}");
+            assert!(!seen.iter().any(|path| path == "/auth/logout"), "{seen:?}");
+
+            let mut fresh = args.clone();
+            fresh.push("--fresh-login");
+            let error = m.err(&fresh, &PASSWORD_LOGIN).await;
+            assert!(error.contains("broken"), "{args:?}: {error}");
+            let seen = requests.lock().unwrap().split_off(0);
+            assert_eq!(seen[0], "/auth/login", "{args:?}");
+            assert_eq!(seen.last().unwrap(), "/auth/logout", "{args:?}");
+        }
+        std::fs::remove_file(manifest).unwrap();
+        assert_eq!(m.token().as_deref(), Some(CACHED));
+    }
+
+    #[tokio::test]
+    async fn commands_that_need_a_step_up_ask_for_nothing_before_they_have_it() {
+        let (base, requests) = mock(|path, _| {
+            let mut me: Value = serde_json::from_str(&me()).unwrap();
+            me["step_up_valid_until"] = Value::Null;
+            Some(match path {
+                "/auth/me" => reply(200, me.to_string()),
+                _ => reply(500, "{}"),
+            })
+        })
+        .await;
+        let m = Machine::with_cached_session(&base).await;
+        let manifest = manifest_file();
+        for (args, step_up) in remote_commands(manifest.to_str().unwrap()) {
+            requests.lock().unwrap().clear();
+            let error = m.err(&args, &[]).await;
+            let seen = requests.lock().unwrap().split_off(0);
+            assert_eq!(
+                error.contains("recent step-up"),
+                step_up,
+                "{args:?}: {error}"
+            );
+            assert_eq!(seen == ["/auth/me"], step_up, "{args:?}: {seen:?}");
+        }
+        std::fs::remove_file(manifest).unwrap();
+    }
+
     #[tokio::test]
     async fn a_server_that_hangs_blocks_neither_logout_nor_the_end_of_a_login() {
         let endless = || {

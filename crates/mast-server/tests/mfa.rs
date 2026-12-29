@@ -3,137 +3,25 @@
 //! progressive lockout, session revocation on enrollment, seed-swap protection, strong-auth
 //! login policy, TOTP step-up, OAuth client PATCH safety, and audit verification).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use mast_core::{
-    CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserId, UserSession, now_ms,
-};
-use mast_crypto::{Key256, totp_code_for_step};
+use mast_core::{CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserSession, now_ms};
+use mast_crypto::totp_code_for_step;
 use mast_mcp::{OAuth21ClientSecretPayload, OAuth21TokenPayload};
-use mast_server::{AppState, ServerConfig};
-use mast_store::{MfaRepo, OAuthFlowRepo, ServiceRepo, SqliteStore, UserRepo};
-use reqwest::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
+use mast_store::{MfaRepo, OAuthFlowRepo, ServiceRepo, UserRepo};
+use reqwest::header::CACHE_CONTROL;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const PASSWORD: &str = "correct horse battery staple";
+mod common;
+use common::{Harness, PASSWORD, extract_session_cookie};
+
 const NEW_PASSWORD: &str = "another very strong passphrase 99";
-
-struct Harness {
-    base: String,
-    state: AppState,
-    client: reqwest::Client,
-    cookie: Option<String>,
-    _server: tokio::task::JoinHandle<()>,
-}
-
-struct Reply {
-    status: StatusCode,
-    headers: reqwest::header::HeaderMap,
-    body: Value,
-}
-
-impl Harness {
-    async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
-        let mut config = ServerConfig::new(base.clone());
-        config.jit_hold = Duration::from_secs(5);
-        let state = AppState::new(store, Key256::generate(), config).unwrap();
-        let server_state = state.clone();
-        let server = tokio::spawn(async move {
-            mast_server::serve(listener, server_state).await.unwrap();
-        });
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        Self {
-            base,
-            state,
-            client,
-            cookie: None,
-            _server: server,
-        }
-    }
-
-    async fn req(&mut self, method: Method, path: &str, body: Option<Value>) -> Reply {
-        let cookie = self.cookie.clone();
-        let reply = self
-            .req_with_cookie(method, path, body, cookie.as_deref())
-            .await;
-        if let Some(new_cookie) = extract_session_cookie(&reply.headers) {
-            self.cookie = Some(new_cookie);
-        }
-        reply
-    }
-
-    async fn req_with_cookie(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-        cookie: Option<&str>,
-    ) -> Reply {
-        let mut req = self
-            .client
-            .request(method.clone(), format!("{}/api/v1{path}", self.base));
-        if let Some(cookie) = cookie {
-            req = req.header(COOKIE, cookie);
-        }
-        if method != Method::GET {
-            req = req.header("X-MAST-CSRF", "1");
-            req = req.json(&body.unwrap_or_else(|| json!({})));
-        }
-        let resp = req.send().await.unwrap();
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let text = resp.text().await.unwrap_or_default();
-        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Reply {
-            status,
-            headers,
-            body,
-        }
-    }
-
-    async fn setup_admin(&mut self) -> (UserId, String) {
-        let r = self
-            .req(
-                Method::POST,
-                "/auth/setup",
-                Some(json!({
-                    "username": "alice",
-                    "display_name": "Alice",
-                    "password": PASSWORD,
-                })),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED);
-        (
-            UserId::from(r.body["user"]["id"].as_str().unwrap()),
-            r.body["default_vault"]["id"].as_str().unwrap().to_owned(),
-        )
-    }
-}
-
-fn extract_session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("mast_session="))
-        .and_then(|v| v.split(';').next())
-        .filter(|v| *v != "mast_session=")
-        .map(str::to_owned)
-}
 
 fn base32_decode(input: &str) -> Vec<u8> {
     const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -1500,4 +1388,169 @@ async fn service_dto_reports_has_refresh_token_without_exposing_tokens_or_extend
             .is_none(),
         "ram_locked Vault with 1s auto-lock must auto-lock despite Service metadata listings"
     );
+}
+
+/// Registers `passkey` for the signed-in User, enables TOTP and signs out.
+async fn enroll_both_factors(h: &mut Harness, passkey: &SoftEs256Passkey) {
+    let start = h
+        .req(
+            Method::POST,
+            "/auth/passkeys/register/start",
+            Some(json!({ "label": "Security Key" })),
+        )
+        .await;
+    let challenge = start.body["publicKey"]["challenge"].as_str().unwrap();
+    let registered = h
+        .req(
+            Method::POST,
+            "/auth/passkeys/register/finish",
+            Some(json!({
+                "challenge_id": start.body["challenge_id"],
+                "credential": passkey.register_response(challenge),
+            })),
+        )
+        .await;
+    assert_eq!(registered.status, StatusCode::CREATED);
+    let setup = h.req(Method::POST, "/auth/mfa/totp/setup", None).await;
+    let secret = base32_decode(setup.body["secret_base32"].as_str().unwrap());
+    let code = totp_code_for_step(&secret, now_ms().div_euclid(30_000));
+    let confirmed = h
+        .req(
+            Method::POST,
+            "/auth/mfa/totp/confirm",
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_eq!(confirmed.status, StatusCode::OK);
+}
+
+async fn password_login_challenge(h: &mut Harness) -> String {
+    let login = h
+        .req(
+            Method::POST,
+            "/auth/login",
+            Some(json!({ "username": "alice", "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(login.body["mfa_required"], true, "{:?}", login.body);
+    login.body["mfa_challenge_id"].as_str().unwrap().to_owned()
+}
+
+/// Both ways to redeem a login challenge, each with a proof that cannot be right.
+fn wrong_proofs(challenge_id: &str, passkey: &mut SoftEs256Passkey) -> [(&'static str, Value); 2] {
+    [
+        (
+            "/auth/mfa/verify",
+            json!({ "challenge_id": challenge_id, "code": "not-a-code" }),
+        ),
+        (
+            "/auth/mfa/passkey/finish",
+            json!({
+                "challenge_id": challenge_id,
+                "webauthn_challenge_id": "unknown",
+                "credential": passkey.assert_response("AAAA", false),
+            }),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn codes_and_passkeys_spend_the_same_attempts_on_a_login_challenge() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let mut passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+    let signed_in = h.cookie.take();
+
+    let challenge_id = password_login_challenge(&mut h).await;
+    let [code, assertion] = wrong_proofs(&challenge_id, &mut passkey);
+    let messages = [
+        "Invalid authentication code",
+        "Unknown or expired passkey challenge",
+        "Invalid authentication code",
+        "Unknown or expired passkey challenge",
+        "Too many failed verification attempts; please sign in again",
+        "MFA challenge expired or invalid; please sign in again",
+    ];
+    for (n, message) in messages.into_iter().enumerate() {
+        let (path, body) = [&code, &assertion][n % 2];
+        let refused = h.req(Method::POST, path, Some(body.clone())).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.body["error"]["message"], message, "attempt {n}");
+        // Only a challenge that is over sends the User back to the sign-in form.
+        let expired = &refused.body["error"]["details"]["challenge_expired"];
+        assert_eq!(expired == &json!(true), n >= 4, "attempt {n}");
+    }
+    assert!(h.cookie.is_none());
+
+    h.cookie = signed_in;
+    let audit = h.req(Method::GET, "/audit", None).await;
+    let mut failures: Vec<_> = audit.body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["event_type"] == "mfa.failed")
+        .map(|event| {
+            assert_eq!(event["decision"], "deny");
+            assert_eq!(event["sanitized_meta"]["flow"], "login");
+            (
+                event["sanitized_meta"]["challenge_attempts_remaining"].as_u64(),
+                event["sanitized_meta"]["method"].as_str(),
+            )
+        })
+        .collect();
+    failures.sort_unstable();
+    assert_eq!(
+        failures,
+        [
+            (Some(0), None),
+            (Some(1), Some("passkey")),
+            (Some(2), None),
+            (Some(3), Some("passkey")),
+            (Some(4), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_password_change_ends_login_challenges_for_every_factor() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let mut passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+    let signed_in = h.cookie.take();
+    let mut challenges = Vec::new();
+    for _ in 0..3 {
+        challenges.push(password_login_challenge(&mut h).await);
+    }
+    h.cookie = signed_in;
+    let changed = h
+        .req(
+            Method::POST,
+            "/auth/change-password",
+            Some(json!({ "current_password": PASSWORD, "new_password": NEW_PASSWORD })),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK);
+    h.cookie = None;
+
+    let [code, _] = wrong_proofs(&challenges[0], &mut passkey);
+    let [_, assertion] = wrong_proofs(&challenges[1], &mut passkey);
+    let start = (
+        "/auth/mfa/passkey/start",
+        json!({ "challenge_id": challenges[2] }),
+    );
+    for (path, body) in [code, assertion, start] {
+        for message in [
+            "Credentials changed; please sign in again",
+            // The first refusal used the challenge up.
+            "MFA challenge expired or invalid; please sign in again",
+        ] {
+            let refused = h.req(Method::POST, path, Some(body.clone())).await;
+            assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(refused.body["error"]["message"], message, "{path}");
+            assert_eq!(refused.body["error"]["details"]["challenge_expired"], true);
+        }
+    }
+    assert!(h.cookie.is_none());
 }
