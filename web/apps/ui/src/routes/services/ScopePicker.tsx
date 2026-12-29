@@ -195,7 +195,7 @@ export function useScopeSelection(service: ServiceDto, onReload: (service: Servi
   };
 }
 
-export type ScopeSelection = ReturnType<typeof useScopeSelection>;
+type ScopeSelection = ReturnType<typeof useScopeSelection>;
 
 const MODES: { key: Mode; label: string }[] = [
   { key: "default", label: "Provider default" },

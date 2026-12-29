@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Fingerprint, KeyRound, ShieldCheck } from "lucide-react";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -7,9 +7,6 @@ import { Alert } from "@/components/ui/alert";
 import { errorMessage } from "@/lib/api";
 import { getPasskeyAssertion, isWebAuthnAvailable } from "@/lib/webauthn";
 import { useApi } from "./ApiContext";
-
-type StepUpCtx = { requestStepUp: () => Promise<boolean> };
-const Ctx = createContext<StepUpCtx | null>(null);
 
 /**
  * Installs the API client's `step_up_required` handler: any 403 step_up_required
@@ -38,7 +35,7 @@ export function StepUpProvider({ children, onStepUp }: { children: ReactNode; on
   }, [api, requestStepUp]);
 
   return (
-    <Ctx.Provider value={{ requestStepUp }}>
+    <>
       {children}
       <StepUpDialog
         open={open}
@@ -48,14 +45,8 @@ export function StepUpProvider({ children, onStepUp }: { children: ReactNode; on
           settle(true);
         }}
       />
-    </Ctx.Provider>
+    </>
   );
-}
-
-export function useStepUp(): StepUpCtx {
-  const c = useContext(Ctx);
-  if (!c) throw new Error("useStepUp must be used inside <StepUpProvider>");
-  return c;
 }
 
 function StepUpDialog({

@@ -21,7 +21,7 @@ import type {
 import { SshCaKeyPanel } from "./SshCaKey";
 
 type McpAuthChoice = "oauth_dcr" | "oauth_static" | "static_bearer" | "static_header";
-export type HttpAuthChoice = "static_bearer" | "static_header" | "http_basic" | "oauth21";
+type HttpAuthChoice = "static_bearer" | "static_header" | "http_basic" | "oauth21";
 
 const MCP_AUTH_CHOICES: { value: McpAuthChoice; label: string }[] = [
   { value: "oauth_dcr", label: "OAuth 2.1 — Dynamic Client Registration (recommended)" },
@@ -30,7 +30,7 @@ const MCP_AUTH_CHOICES: { value: McpAuthChoice; label: string }[] = [
   { value: "static_header", label: "Static header API key" },
 ];
 
-export const SERVICE_KINDS: { value: ServiceKind; label: string; hint: string; icon: typeof Plug }[] = [
+const SERVICE_KINDS: { value: ServiceKind; label: string; hint: string; icon: typeof Plug }[] = [
   { value: "mcp_remote", label: "Remote MCP server", hint: "/mcp/<vault>/<service>", icon: Plug },
   { value: "http_upstream", label: "HTTP API (proxy)", hint: "/proxy/<vault>/<service>/…", icon: Globe },
   { value: "ssh_target", label: "SSH target (CA)", hint: "Short-lived OpenSSH certs", icon: Terminal },
@@ -73,7 +73,7 @@ export const blankServiceForm = {
   notes: "",
   allow_break_glass_checkout: false,
 };
-export type ServiceForm = typeof blankServiceForm;
+type ServiceForm = typeof blankServiceForm;
 
 const list = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 const opt = <K extends string>(k: K, v: string) => (v.trim() ? ({ [k]: v.trim() } as Record<K, string>) : {});

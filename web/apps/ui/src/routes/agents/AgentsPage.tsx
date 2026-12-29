@@ -716,7 +716,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
 }
 
 /** Agent-plane endpoints for an inbound cross-User Grant (`/mcp/u/<owner>/…`, `/proxy/u/<owner>/…`). */
-export function inboundEndpoints(g: GrantDto): { mcp?: string; proxy?: string } {
+function inboundEndpoints(g: GrantDto): { mcp?: string; proxy?: string } {
   if (g.mcp_endpoint_path === "") {
     return {};
   }

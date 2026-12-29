@@ -135,7 +135,7 @@ export function VaultsPage() {
   );
 }
 
-export function VaultCard({
+function VaultCard({
   vault: v,
   onChange,
   onUnlockRequest,
@@ -297,7 +297,7 @@ export function VaultCard({
   );
 }
 
-export function UnlockVaultDialog({
+function UnlockVaultDialog({
   vault,
   onClose,
   onUnlocked,
@@ -466,7 +466,7 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
   );
 }
 
-export function EditVaultDialog({
+function EditVaultDialog({
   vault,
   onClose,
   onSaved,

@@ -16,7 +16,7 @@ import { errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
 import type { UserInviteDto, UserRole } from "@/lib/types";
 
-export function inviteLink(token: string): string {
+function inviteLink(token: string): string {
   const origin = typeof window === "undefined" ? "" : window.location.origin;
   return `${origin}/register?token=${encodeURIComponent(token)}`;
 }

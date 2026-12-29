@@ -16,7 +16,7 @@ import { groupByVault, listAllServices } from "@/lib/services";
 import type { BundleDto, BundleServiceInput, ServiceDto } from "@/lib/types";
 import { mcpEndpointUrl } from "@/routes/services/ServicesPage";
 
-export const TOOL_PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const TOOL_PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 /** Default `<tool_prefix>`: the Service slug, trimmed to the prefix grammar. */
 export function defaultToolPrefix(slug: string): string {

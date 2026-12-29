@@ -21,7 +21,7 @@ import { BreakGlassToggle } from "./AddService";
 import { SshCaKeyPanel } from "./SshCaKey";
 
 /** Which credential shape `PUT /services/:id/credential` expects for this Service. */
-export type RotationKind = "ssh_ca" | "generic_login" | "static_secret" | null;
+type RotationKind = "ssh_ca" | "generic_login" | "static_secret" | null;
 
 export function rotationKind(s: ServiceDto): RotationKind {
   if (s.service_kind === "ssh_target" || s.auth_mode === "ssh_ca") return "ssh_ca";

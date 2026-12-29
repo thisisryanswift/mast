@@ -34,7 +34,7 @@ import { ConnectOAuthDialog } from "./ConnectOAuth";
 import { EditServiceDialog, RotateCredentialDialog, rotationKind } from "./ServiceDialogs";
 import { SshCaKeyPanel } from "./SshCaKey";
 
-export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
+const AUTH_MODE_LABEL: Record<AuthMode, string> = {
   oauth21: "OAuth 2.1",
   static_bearer: "Static Bearer",
   static_header: "Static header",
@@ -43,7 +43,7 @@ export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
   none: "No auth",
 };
 
-export const SERVICE_KIND_LABEL: Record<ServiceKind, string> = {
+const SERVICE_KIND_LABEL: Record<ServiceKind, string> = {
   mcp_remote: "MCP",
   http_upstream: "HTTP proxy",
   ssh_target: "SSH CA",
@@ -55,7 +55,7 @@ export function mcpEndpointUrl(path: string): string {
 }
 
 /** Agent-plane URL prefix for an `http_upstream` Service. */
-export function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
+function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
   return `/proxy/${encodeURIComponent(s.vault_slug)}/${encodeURIComponent(s.slug)}/`;
 }
 

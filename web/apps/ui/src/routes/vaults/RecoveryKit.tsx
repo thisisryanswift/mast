@@ -74,7 +74,7 @@ export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; 
             </div>
           </div>
           <Field label="Recipient public key (optional)" hint="Leave blank and MAST will generate a fresh hybrid keypair and show its secret key once.">
-            {(id) => <Textarea id={id} value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="age1pq1…" />}
+            {(id) => <Textarea id={id} value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="mast-pq1-pub-…" />}
           </Field>
           <div className="flex justify-end">
             <Button type="submit" variant="primary" loading={busy}>

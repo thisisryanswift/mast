@@ -13,7 +13,7 @@ import { createPasskey, isWebAuthnAvailable } from "@/lib/webauthn";
 import { cn } from "@/lib/cn";
 import type { MeResponse, PasskeyAuthenticatorType, PasskeyDto } from "@/lib/types";
 
-export const AUTHENTICATOR_TYPES: { value: PasskeyAuthenticatorType; label: string; hint: string }[] = [
+const AUTHENTICATOR_TYPES: { value: PasskeyAuthenticatorType; label: string; hint: string }[] = [
   { value: "any", label: "Any Passkey", hint: "Synced password managers, device biometrics, or keys" },
   { value: "security_key", label: "Security Key (YubiKey)", hint: "Hardware key; password-manager extensions step aside" },
   { value: "platform", label: "This Device", hint: "Built-in Touch ID, Windows Hello, or device authenticator" },
@@ -21,7 +21,7 @@ export const AUTHENTICATOR_TYPES: { value: PasskeyAuthenticatorType; label: stri
 
 /** COSE algorithm identifiers (RFC 9053 / IANA) → human label. */
 const COSE_ALG: Record<number, string> = { [-7]: "ES256", [-8]: "EdDSA", [-35]: "ES384", [-36]: "ES512", [-257]: "RS256" };
-export const coseAlgLabel = (alg: number) => COSE_ALG[alg] ?? `COSE ${alg}`;
+const coseAlgLabel = (alg: number) => COSE_ALG[alg] ?? `COSE ${alg}`;
 
 /** Inline Passkeys management section used on `/account` and inside `PasskeysDialog`. */
 export function PasskeysSection({

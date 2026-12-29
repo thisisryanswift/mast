@@ -50,7 +50,7 @@ import { PolicyChanges } from "./PolicyChanges";
 import { PresetBar } from "./PresetBar";
 import { FLAGS, RuleRowItem } from "./RuleRowItem";
 
-export type GrantSettings = {
+type GrantSettings = {
   unknown_tool_action: UnknownToolAction;
   max_pending_approvals: number;
   deny_cooldown_seconds: number;

@@ -4,7 +4,7 @@ import { Alert } from "@/components/ui/alert";
 import { minifyJson, printable } from "@/lib/policy";
 import type { GrantDto, ServiceDto } from "@/lib/types";
 
-export type ReviewedRestore = { grant: GrantDto; service: ServiceDto };
+type ReviewedRestore = { grant: GrantDto; service: ServiceDto };
 
 /**
  * Shows the saved policy a revoked Grant would come back with, and where its calls would go.

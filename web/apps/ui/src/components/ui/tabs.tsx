@@ -1,7 +1,7 @@
 import { useId, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 
-export type TabItem<K extends string> = { key: K; label: ReactNode; count?: number };
+type TabItem<K extends string> = { key: K; label: ReactNode; count?: number };
 
 /** WAI-ARIA tablist with arrow-key navigation. Render panels with <TabPanel>. */
 export function Tabs<K extends string>({
