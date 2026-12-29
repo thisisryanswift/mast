@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use mast_core::*;
 use mast_crypto::{
-    Argon2KdfParams, Key256, PqRecoveryKeypair, SealedRecord, VaultKeyRing, decrypt_record,
-    seal_recovery_kit, unseal_recovery_kit, verify_audit_chain, wrap_vault_key_with_host_key,
-    wrap_vault_key_with_password,
+    Argon2KdfParams, EnvelopeAad, Key256, PqRecoveryKeypair, SealedRecord, VaultKeyRing,
+    decrypt_record, seal_recovery_kit, unseal_recovery_kit, verify_audit_chain,
+    wrap_vault_key_with_host_key, wrap_vault_key_with_password,
 };
 use mast_server::vault_keys::{self, AdminBootstrap};
 use mast_store::{
@@ -322,7 +322,7 @@ pub async fn recovery_restore(args: RestoreArgs) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?
         {
-            let aad = mast_mcp::credential_envelope_aad(&credential).map_err(|e| e.to_string())?;
+            let aad = EnvelopeAad::for_credential(&credential).map_err(|e| e.to_string())?;
             let sealed = SealedRecord {
                 wrapped_dek: credential.wrapped_dek.clone(),
                 ciphertext: credential.ciphertext.clone(),

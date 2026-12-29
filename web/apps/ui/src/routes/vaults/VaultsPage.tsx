@@ -1,6 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ChevronRight, FileKey2, Lock, LockOpen, Pencil, Plus, Trash2, Users } from "lucide-react";
+import { ActionForm } from "@/components/ActionForm";
+import { LoadedList } from "@/components/Loaded";
+import { NameSlugFields } from "@/components/NameSlugFields";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
@@ -11,10 +14,8 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
-import { useResource } from "@/lib/hooks";
-import { errorMessage } from "@/lib/api";
+import { useAction, useResource } from "@/lib/hooks";
 import { VAULTS_CHANGED, emitVaultsChanged } from "@/lib/events";
-import { slugify } from "@/lib/format";
 import { canManageVault, vaultRole } from "@/lib/roles";
 import type { LockPolicy, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
 import { RecoveryKitDialog } from "./RecoveryKit";
@@ -73,29 +74,30 @@ export function VaultsPage() {
         </Alert>
       )}
       {vaults.error && <Alert tone="danger" className="mb-4">{vaults.error}</Alert>}
-      {vaults.loading && !vaults.data ? (
-        <p className="text-sm text-muted">Loading Vaults…</p>
-      ) : vaults.data?.length === 0 ? (
-        <EmptyState plate="lock" title="No Vaults yet">
-          Create a Vault to start adding MCP Services and Credentials.
-        </EmptyState>
-      ) : (
-        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
-          {vaults.data?.map((v) => (
-            <li key={v.id}>
-              <VaultCard
-                vault={v}
-                onChange={replace}
-                onUnlockRequest={() => setUnlocking(v)}
-                onRecovery={() => setRecovery(v)}
-                onEdit={canManageVault(v) ? () => setEditing(v) : undefined}
-                onDelete={canManageVault(v) ? () => setDeleting(v) : undefined}
-                onMembers={() => setMembersVaultId(v.id)}
-              />
-            </li>
-          ))}
-        </ul>
-      )}
+      <LoadedList
+        what="Vaults"
+        loading={vaults.loading && !vaults.data}
+        items={vaults.data}
+        empty={
+          <EmptyState plate="lock" title="No Vaults yet">
+            Create a Vault to start adding MCP Services and Credentials.
+          </EmptyState>
+        }
+      >
+        {(v) => (
+          <li key={v.id}>
+            <VaultCard
+              vault={v}
+              onChange={replace}
+              onUnlockRequest={() => setUnlocking(v)}
+              onRecovery={() => setRecovery(v)}
+              onEdit={canManageVault(v) ? () => setEditing(v) : undefined}
+              onDelete={canManageVault(v) ? () => setDeleting(v) : undefined}
+              onMembers={() => setMembersVaultId(v.id)}
+            />
+          </li>
+        )}
+      </LoadedList>
 
       <CreateVaultDialog
         open={creating}
@@ -135,7 +137,7 @@ export function VaultsPage() {
   );
 }
 
-export function VaultCard({
+function VaultCard({
   vault: v,
   onChange,
   onUnlockRequest,
@@ -153,22 +155,10 @@ export function VaultCard({
   onMembers?: () => void;
 }) {
   const api = useApi();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const toggle = async () => {
-    if (!v.unlocked && v.lock_policy === "ram_locked") return onUnlockRequest();
-    setBusy(true);
-    setError(null);
-    try {
-      const r = v.unlocked ? await api.lockVault(v.id) : await api.unlockVault(v.id);
-      onChange(r.vault);
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const toggle = useAction(async () => {
+    const r = v.unlocked ? await api.lockVault(v.id) : await api.unlockVault(v.id);
+    onChange(r.vault);
+  });
 
   const showSlug = v.slug !== v.display_name.trim().toLowerCase();
   const servicesUrl = `/vaults/${encodeURIComponent(v.slug)}/services?vault_id=${encodeURIComponent(v.id)}`;
@@ -219,7 +209,7 @@ export function VaultCard({
             </>
           ) : null}
         </div>
-        {error && <Alert tone="danger" className="mt-2">{error}</Alert>}
+        {toggle.error && <Alert tone="danger" className="mt-2">{toggle.error}</Alert>}
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-1">
@@ -227,8 +217,8 @@ export function VaultCard({
           size="sm"
           variant={v.unlocked ? "secondary" : "success"}
           className="mr-1"
-          onClick={toggle}
-          loading={busy}
+          onClick={!v.unlocked && v.lock_policy === "ram_locked" ? onUnlockRequest : toggle.run}
+          loading={toggle.pending}
         >
           {v.unlocked ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
           {v.unlocked ? "Lock" : "Unlock"}
@@ -297,7 +287,7 @@ export function VaultCard({
   );
 }
 
-export function UnlockVaultDialog({
+function UnlockVaultDialog({
   vault,
   onClose,
   onUnlocked,
@@ -308,30 +298,22 @@ export function UnlockVaultDialog({
 }) {
   const api = useApi();
   const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const unlock = useAction(async () => {
+    if (!vault) return;
+    const r = await api.unlockVault(vault.id, password);
+    onUnlocked(r.vault);
+    close();
+  });
 
   const close = () => {
     setPassword("");
-    setError(null);
+    unlock.setError(null);
     onClose();
   };
 
-  const submit = async (e: FormEvent) => {
+  const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!vault) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.unlockVault(vault.id, password);
-      setPassword("");
-      onUnlocked(r.vault);
-      close();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    void unlock.run();
   };
 
   return (
@@ -343,13 +325,13 @@ export function UnlockVaultDialog({
       description="This Vault is RAM-Locked. Enter your account password (PQ-wrapped Vault Key) or the vault's master password to unseal it into memory."
     >
       <form onSubmit={submit} className="flex flex-col gap-4">
-        {error && <Alert tone="danger">{error}</Alert>}
+        {unlock.error && <Alert tone="danger">{unlock.error}</Alert>}
         <Field label="Account password (or master password)">
           {(id) => (
             <Input id={id} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
           )}
         </Field>
-        <Button type="submit" variant="success" loading={busy} disabled={!password}>
+        <Button type="submit" variant="success" loading={unlock.pending} disabled={!password}>
           <LockOpen className="h-4 w-4" /> Unlock Vault
         </Button>
       </form>
@@ -368,70 +350,35 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
     unmatched_host_policy: "deny" as UnmatchedHostPolicy,
   };
   const [f, setF] = useState(blank);
-  const [slugTouched, setSlugTouched] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const create = useAction(async () => {
+    const mins = Number(f.auto_lock_minutes);
+    const trimmedMaster = f.master_password.trim();
+    const r = await api.createVault({
+      slug: f.slug,
+      display_name: f.display_name.trim(),
+      lock_policy: f.lock_policy,
+      auto_lock_seconds: f.auto_lock_minutes && mins > 0 ? Math.round(mins * 60) : null,
+      master_password: f.lock_policy === "ram_locked" && trimmedMaster ? trimmedMaster : undefined,
+      unmatched_host_policy: f.unmatched_host_policy,
+    });
+    onCreated(r.vault);
+    close();
+  });
 
   const close = () => {
     setF(blank);
-    setSlugTouched(false);
-    setError(null);
+    create.setError(null);
     onClose();
-  };
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const mins = Number(f.auto_lock_minutes);
-      const trimmedMaster = f.master_password.trim();
-      const r = await api.createVault({
-        slug: f.slug,
-        display_name: f.display_name.trim(),
-        lock_policy: f.lock_policy,
-        auto_lock_seconds: f.auto_lock_minutes && mins > 0 ? Math.round(mins * 60) : null,
-        master_password: f.lock_policy === "ram_locked" && trimmedMaster ? trimmedMaster : undefined,
-        unmatched_host_policy: f.unmatched_host_policy,
-      });
-      onCreated(r.vault);
-      close();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
   };
 
   return (
     <Dialog open={open} onClose={close} title="Create Vault" description="A new lock boundary with its own Vault Key.">
-      <form onSubmit={submit} className="flex flex-col gap-4">
-        {error && <Alert tone="danger">{error}</Alert>}
-        <Field label="Display name">
-          {(id) => (
-            <Input
-              id={id}
-              value={f.display_name}
-              required
-              onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value, slug: slugTouched ? s.slug : slugify(e.target.value) }))}
-            />
-          )}
-        </Field>
-        <Field label="Slug" hint="Used in MCP endpoint URLs: /mcp/<vault>/<service>">
-          {(id) => (
-            <Input
-              id={id}
-              className="font-mono"
-              value={f.slug}
-              required
-              pattern="[a-z0-9][a-z0-9-]{0,62}"
-              onChange={(e) => {
-                setSlugTouched(true);
-                setF((s) => ({ ...s, slug: e.target.value }));
-              }}
-            />
-          )}
-        </Field>
+      <ActionForm action={create} submit="Create Vault">
+        <NameSlugFields
+          value={f}
+          onChange={(change) => setF((s) => ({ ...s, ...change }))}
+          slugHint="Used in MCP endpoint URLs: /mcp/<vault>/<service>"
+        />
         <Field label="Vault Lock Policy">
           {(id) => (
             <Select id={id} value={f.lock_policy} onChange={(e) => setF((s) => ({ ...s, lock_policy: e.target.value as LockPolicy }))}>
@@ -456,17 +403,12 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
             <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />
           )}
         </Field>
-        <div className="flex justify-end">
-          <Button type="submit" variant="primary" loading={busy}>
-            Create Vault
-          </Button>
-        </div>
-      </form>
+      </ActionForm>
     </Dialog>
   );
 }
 
-export function EditVaultDialog({
+function EditVaultDialog({
   vault,
   onClose,
   onSaved,
@@ -477,8 +419,20 @@ export function EditVaultDialog({
 }) {
   const api = useApi();
   const [f, setF] = useState({ display_name: "", auto_lock_minutes: "", unmatched_host_policy: "deny" as UnmatchedHostPolicy });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const save = useAction(async () => {
+    if (!vault) return;
+    const mins = Number(f.auto_lock_minutes);
+    const r = await api.patchVault(vault.id, {
+      display_name: f.display_name.trim(),
+      auto_lock_seconds: f.auto_lock_minutes.trim() && mins > 0 ? Math.round(mins * 60) : null,
+      ...(f.unmatched_host_policy !== (vault.unmatched_host_policy ?? "deny")
+        ? { unmatched_host_policy: f.unmatched_host_policy }
+        : {}),
+    });
+    onSaved(r.vault);
+    onClose();
+  });
+  const { setError } = save;
 
   useEffect(() => {
     if (!vault) return;
@@ -488,37 +442,13 @@ export function EditVaultDialog({
       unmatched_host_policy: vault.unmatched_host_policy ?? "deny",
     });
     setError(null);
-  }, [vault]);
+  }, [vault, setError]);
 
   if (!vault) return null;
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    const mins = Number(f.auto_lock_minutes);
-    const auto_lock_seconds = f.auto_lock_minutes.trim() && mins > 0 ? Math.round(mins * 60) : null;
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.patchVault(vault.id, {
-        display_name: f.display_name.trim(),
-        auto_lock_seconds,
-        ...(f.unmatched_host_policy !== (vault.unmatched_host_policy ?? "deny")
-          ? { unmatched_host_policy: f.unmatched_host_policy }
-          : {}),
-      });
-      onSaved(r.vault);
-      onClose();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <Dialog open onClose={onClose} size="sm" title={`Edit ${vault.display_name}`} description={<code className="font-mono">{vault.slug}</code>}>
-      <form onSubmit={submit} className="flex flex-col gap-4">
-        {error && <Alert tone="danger">{error}</Alert>}
+      <ActionForm action={save} submit="Save" onCancel={onClose}>
         <Field label="Display name">
           {(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}
         </Field>
@@ -539,11 +469,7 @@ export function EditVaultDialog({
           )}
         </Field>
         <UnmatchedHostPolicyField value={f.unmatched_host_policy} onChange={(p) => setF((s) => ({ ...s, unmatched_host_policy: p }))} />
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" loading={busy}>Save</Button>
-        </div>
-      </form>
+      </ActionForm>
     </Dialog>
   );
 }

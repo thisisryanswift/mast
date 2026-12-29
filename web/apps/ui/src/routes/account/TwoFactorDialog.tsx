@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { RefreshCw, ShieldCheck, ShieldOff } from "lucide-react";
+import { NotLoaded } from "@/components/Loaded";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -8,9 +9,9 @@ import { Field, Input } from "@/components/ui/input";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
 import { useResource, type Resource } from "@/lib/hooks";
-import { errorMessage } from "@/lib/api";
 import { encodeQrMatrix } from "@/lib/qrcode";
 import type { MeResponse, TotpSetupResponse } from "@/lib/types";
+import { useAccountChange } from "./useAccountChange";
 
 function QrSvg({ value }: { value: string }) {
   const matrix = useMemo(() => {
@@ -48,6 +49,61 @@ function QrSvg({ value }: { value: string }) {
   );
 }
 
+/** Asks for a current code before a change to 2FA. `children` say what the change does. */
+function FactorCodeForm({
+  code,
+  onCode,
+  busy,
+  submitLabel,
+  variant,
+  onSubmit,
+  onCancel,
+  children,
+}: {
+  code: string;
+  onCode: (code: string) => void;
+  busy: boolean;
+  submitLabel: string;
+  variant: "primary" | "danger";
+  onSubmit: () => void;
+  onCancel: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit();
+      }}
+      className="flex flex-col gap-3 border-t border-border pt-4"
+    >
+      <Alert tone="warning">{children}</Alert>
+      <Field label="Authenticator or recovery code">
+        {(id) => (
+          <Input
+            id={id}
+            autoComplete="one-time-code"
+            placeholder="123456 or XXXX-XXXX-XXXX"
+            className="font-mono"
+            value={code}
+            onChange={(e) => onCode(e.target.value)}
+            autoFocus
+            required
+          />
+        )}
+      </Field>
+      <div className="flex justify-end gap-2">
+        <Button variant="ghost" onClick={onCancel} disabled={busy}>
+          Cancel
+        </Button>
+        <Button type="submit" variant={variant} loading={busy} disabled={!code.trim()}>
+          {submitLabel}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 /** Inline 2FA / MFA management section used on `/account` and inside `TwoFactorDialog`. */
 export function TwoFactorSection({
   me,
@@ -67,12 +123,10 @@ export function TwoFactorSection({
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [ackCodes, setAckCodes] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
-  const [regenerateCode, setRegenerateCode] = useState("");
   const [disabling, setDisabling] = useState(false);
-  const [disableCode, setDisableCode] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  /** Typed for whichever of the two is open. */
+  const [factorCode, setFactorCode] = useState("");
+  const { busy, error, notice, setError, setNotice, attempt } = useAccountChange();
 
   const mfa = me.data?.mfa;
   const enabled = mfa?.totp_enabled ?? false;
@@ -106,137 +160,79 @@ export function TwoFactorSection({
     onDoneRecovery?.();
   };
 
-  const startSetup = async () => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      setSetup(await api.totpSetup());
-      setCode("");
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+  const updateMfa = (change: Partial<NonNullable<MeResponse["mfa"]>>) =>
+    me.setData((d) =>
+      d
+        ? {
+            ...d,
+            mfa: {
+              totp_enabled: false,
+              recovery_codes_remaining: 0,
+              require_strong_auth: false,
+              ...d.mfa,
+              ...change,
+            },
+          }
+        : d,
+    );
+
+  const showRecoveryCodes = (codes: string[]) => {
+    setRecoveryCodes(codes);
+    setAckCodes(false);
+    updateMfa({ totp_enabled: true, recovery_codes_remaining: codes.length });
   };
 
-  const confirmSetup = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
+  /** Opens the form that asks for a code before `flow`, or neither. */
+  const confirmFlow = (flow: "regenerate" | "disable" | null) => {
+    setRegenerating(flow === "regenerate");
+    setDisabling(flow === "disable");
+    setFactorCode("");
     setError(null);
-    try {
+  };
+
+  const startSetup = () =>
+    attempt(async () => {
+      setSetup(await api.totpSetup());
+      setCode("");
+    });
+
+  const confirmSetup = (e: FormEvent) => {
+    e.preventDefault();
+    void attempt(async () => {
       const r = await api.totpConfirm(code.trim());
       setSetup(null);
       setCode("");
-      setRecoveryCodes(r.recovery_codes);
-      setAckCodes(false);
-      me.setData((d) =>
-        d
-          ? {
-              ...d,
-              mfa: {
-                totp_enabled: true,
-                recovery_codes_remaining: r.recovery_codes.length,
-                require_strong_auth: d.mfa?.require_strong_auth ?? false,
-              },
-            }
-          : d,
-      );
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+      showRecoveryCodes(r.recovery_codes);
+    });
   };
 
-  const regenerate = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const r = await api.regenerateRecoveryCodes(regenerateCode.trim());
+  const regenerate = () =>
+    attempt(async () => {
+      const r = await api.regenerateRecoveryCodes(factorCode.trim());
       setRegenerating(false);
-      setRegenerateCode("");
-      setRecoveryCodes(r.recovery_codes);
-      setAckCodes(false);
-      me.setData((d) =>
-        d
-          ? {
-              ...d,
-              mfa: {
-                totp_enabled: true,
-                recovery_codes_remaining: r.recovery_codes.length,
-                require_strong_auth: d.mfa?.require_strong_auth ?? false,
-              },
-            }
-          : d,
-      );
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+      setFactorCode("");
+      showRecoveryCodes(r.recovery_codes);
+    });
 
-  const disable = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await api.totpDisable(disableCode.trim());
+  const disable = () =>
+    attempt(async () => {
+      await api.totpDisable(factorCode.trim());
       setDisabling(false);
-      setDisableCode("");
+      setFactorCode("");
       setNotice("Two-factor authentication has been disabled.");
-      me.setData((d) =>
-        d
-          ? {
-              ...d,
-              mfa: {
-                totp_enabled: false,
-                recovery_codes_remaining: 0,
-                require_strong_auth: d.mfa?.require_strong_auth ?? false,
-              },
-            }
-          : d,
-      );
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+      updateMfa({ totp_enabled: false, recovery_codes_remaining: 0 });
+    });
 
-  const toggleStrongAuth = async (next: boolean) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await api.updateMfaPolicy(next);
-      me.setData((d) =>
-        d
-          ? {
-              ...d,
-              mfa: {
-                totp_enabled: d.mfa?.totp_enabled ?? false,
-                recovery_codes_remaining: d.mfa?.recovery_codes_remaining ?? 0,
-                require_strong_auth: res.require_strong_auth,
-              },
-            }
-          : d,
-      );
+  const toggleStrongAuth = (next: boolean) =>
+    attempt(async () => {
+      const { require_strong_auth } = await api.updateMfaPolicy(next);
+      updateMfa({ require_strong_auth });
       setNotice(
-        res.require_strong_auth
+        require_strong_auth
           ? "Password-only login is now disabled for your account."
           : "Password-only login policy has been turned off.",
       );
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   if (recoveryCodes) {
     const joined = recoveryCodes.join("\n");
@@ -299,19 +295,8 @@ export function TwoFactorSection({
       {error && <Alert tone="danger">{error}</Alert>}
       {notice && <Alert tone="success">{notice}</Alert>}
 
-      {me.loading && !me.data ? (
-          <p className="text-sm text-muted">Loading 2FA status…</p>
-        ) : me.error && !me.data ? (
-          <div className="flex flex-col gap-3">
-            <Alert tone="danger" title="Could not load 2FA status">
-              {me.error}
-            </Alert>
-            <div className="flex justify-end">
-              <Button variant="secondary" onClick={me.reload}>
-                Retry
-              </Button>
-            </div>
-          </div>
+      {!me.data ? (
+          <NotLoaded what="2FA status" resource={me} />
         ) : setup ? (
           <form onSubmit={confirmSetup} className="flex flex-col gap-4">
             <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
@@ -378,12 +363,7 @@ export function TwoFactorSection({
                 <Button
                   variant="secondary"
                   disabled={busy || disabling}
-                  onClick={() => {
-                    setDisabling(false);
-                    setDisableCode("");
-                    setRegenerating(true);
-                    setError(null);
-                  }}
+                  onClick={() => confirmFlow("regenerate")}
                 >
                   <RefreshCw className="h-4 w-4" /> Regenerate recovery codes
                 </Button>
@@ -393,92 +373,39 @@ export function TwoFactorSection({
                   variant="ghost"
                   className="text-deny-ink hover:bg-deny-fill hover:text-on-deny-fill"
                   disabled={busy || regenerating}
-                  onClick={() => {
-                    setRegenerating(false);
-                    setRegenerateCode("");
-                    setDisabling(true);
-                    setError(null);
-                  }}
+                  onClick={() => confirmFlow("disable")}
                 >
                   <ShieldOff className="h-4 w-4" /> Disable 2FA
                 </Button>
               )}
             </div>
             {regenerating && (
-              <form onSubmit={regenerate} className="flex flex-col gap-3 border-t border-border pt-4">
-                <Alert tone="warning">
-                  Generating new recovery codes immediately invalidates all existing recovery codes. Enter a current
-                  6-digit authenticator code (or recovery code) to confirm.
-                </Alert>
-                <Field label="Authenticator or recovery code">
-                  {(id) => (
-                    <Input
-                      id={id}
-                      autoComplete="one-time-code"
-                      placeholder="123456 or XXXX-XXXX-XXXX"
-                      className="font-mono"
-                      value={regenerateCode}
-                      onChange={(e) => setRegenerateCode(e.target.value)}
-                      autoFocus
-                      required
-                    />
-                  )}
-                </Field>
-                <div className="flex justify-end gap-2">
-                  <Button
-                    variant="ghost"
-                    onClick={() => {
-                      setRegenerating(false);
-                      setRegenerateCode("");
-                      setError(null);
-                    }}
-                    disabled={busy}
-                  >
-                    Cancel
-                  </Button>
-                  <Button type="submit" variant="primary" loading={busy} disabled={!regenerateCode.trim()}>
-                    Confirm regenerate codes
-                  </Button>
-                </div>
-              </form>
+              <FactorCodeForm
+                code={factorCode}
+                onCode={setFactorCode}
+                busy={busy}
+                submitLabel="Confirm regenerate codes"
+                variant="primary"
+                onSubmit={regenerate}
+                onCancel={() => confirmFlow(null)}
+              >
+                Generating new recovery codes immediately invalidates all existing recovery codes. Enter a current
+                6-digit authenticator code (or recovery code) to confirm.
+              </FactorCodeForm>
             )}
             {disabling && (
-              <form onSubmit={disable} className="flex flex-col gap-3 border-t border-border pt-4">
-                <Alert tone="warning">
-                  Enter a current 6-digit authenticator code (or a recovery code) to disable 2FA and revoke all recovery
-                  codes.
-                </Alert>
-                <Field label="Authenticator or recovery code">
-                  {(id) => (
-                    <Input
-                      id={id}
-                      autoComplete="one-time-code"
-                      placeholder="123456 or XXXX-XXXX-XXXX"
-                      className="font-mono"
-                      value={disableCode}
-                      onChange={(e) => setDisableCode(e.target.value)}
-                      autoFocus
-                      required
-                    />
-                  )}
-                </Field>
-                <div className="flex justify-end gap-2">
-                  <Button
-                    variant="ghost"
-                    onClick={() => {
-                      setDisabling(false);
-                      setDisableCode("");
-                      setError(null);
-                    }}
-                    disabled={busy}
-                  >
-                    Cancel
-                  </Button>
-                  <Button type="submit" variant="danger" loading={busy} disabled={!disableCode.trim()}>
-                    Confirm disable 2FA
-                  </Button>
-                </div>
-              </form>
+              <FactorCodeForm
+                code={factorCode}
+                onCode={setFactorCode}
+                busy={busy}
+                submitLabel="Confirm disable 2FA"
+                variant="danger"
+                onSubmit={disable}
+                onCancel={() => confirmFlow(null)}
+              >
+                Enter a current 6-digit authenticator code (or a recovery code) to disable 2FA and revoke all recovery
+                codes.
+              </FactorCodeForm>
             )}
           </>
         ) : (

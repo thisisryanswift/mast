@@ -713,20 +713,15 @@ fn reencrypt_credential(
         wrapped_dek: std::mem::take(&mut credential.wrapped_dek),
         ciphertext: std::mem::take(&mut credential.ciphertext),
     };
-    let plaintext = decrypt_record(old_vk, &credential_aad(&credential)?, &sealed)?;
+    let plaintext = decrypt_record(old_vk, &EnvelopeAad::for_credential(&credential)?, &sealed)?;
     credential.key_version = new_kek_version;
     let resealed = encrypt_record(
         new_vk,
-        &credential_aad(&credential)?,
+        &EnvelopeAad::for_credential(&credential)?,
         plaintext.expose_secret(),
     )?;
     credential.wrapped_dek = resealed.wrapped_dek;
     credential.ciphertext = resealed.ciphertext;
     credential.updated_at = now;
     Ok(credential)
-}
-
-/// Same stable slot AAD as `mast_mcp::credential_envelope_aad` / the brokers.
-fn credential_aad(credential: &Credential) -> ApiResult<EnvelopeAad<'_>> {
-    Ok(mast_mcp::credential_envelope_aad(credential)?)
 }

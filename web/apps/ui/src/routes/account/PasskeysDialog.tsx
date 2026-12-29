@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Fingerprint, Plus, Trash2 } from "lucide-react";
+import { NotLoaded } from "@/components/Loaded";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -7,13 +8,13 @@ import { Alert } from "@/components/ui/alert";
 import { Field, Input } from "@/components/ui/input";
 import { useApi } from "@/app/ApiContext";
 import { useResource, type Resource } from "@/lib/hooks";
-import { errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
 import { createPasskey, isWebAuthnAvailable } from "@/lib/webauthn";
 import { cn } from "@/lib/cn";
 import type { MeResponse, PasskeyAuthenticatorType, PasskeyDto } from "@/lib/types";
+import { useAccountChange } from "./useAccountChange";
 
-export const AUTHENTICATOR_TYPES: { value: PasskeyAuthenticatorType; label: string; hint: string }[] = [
+const AUTHENTICATOR_TYPES: { value: PasskeyAuthenticatorType; label: string; hint: string }[] = [
   { value: "any", label: "Any Passkey", hint: "Synced password managers, device biometrics, or keys" },
   { value: "security_key", label: "Security Key (YubiKey)", hint: "Hardware key; password-manager extensions step aside" },
   { value: "platform", label: "This Device", hint: "Built-in Touch ID, Windows Hello, or device authenticator" },
@@ -21,7 +22,7 @@ export const AUTHENTICATOR_TYPES: { value: PasskeyAuthenticatorType; label: stri
 
 /** COSE algorithm identifiers (RFC 9053 / IANA) → human label. */
 const COSE_ALG: Record<number, string> = { [-7]: "ES256", [-8]: "EdDSA", [-35]: "ES384", [-36]: "ES512", [-257]: "RS256" };
-export const coseAlgLabel = (alg: number) => COSE_ALG[alg] ?? `COSE ${alg}`;
+const coseAlgLabel = (alg: number) => COSE_ALG[alg] ?? `COSE ${alg}`;
 
 /** Inline Passkeys management section used on `/account` and inside `PasskeysDialog`. */
 export function PasskeysSection({
@@ -34,9 +35,7 @@ export function PasskeysSection({
   const api = useApi();
   const [label, setLabel] = useState("");
   const [authType, setAuthType] = useState<PasskeyAuthenticatorType>("any");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { busy, error, notice, setNotice, attempt } = useAccountChange();
   const [deleting, setDeleting] = useState<PasskeyDto | null>(null);
   const webauthn = isWebAuthnAvailable();
   const passkeys = me.data?.passkeys ?? [];
@@ -45,12 +44,9 @@ export function PasskeysSection({
     onDirtyChange?.(busy);
   }, [busy, onDirtyChange]);
 
-  const register = async (e: FormEvent) => {
+  const register = (e: FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
+    void attempt(async () => {
       const l = label.trim() || "Passkey";
       const start = await api.passkeyRegisterStart(l, authType);
       const credential = await createPasskey(start.publicKey);
@@ -58,46 +54,23 @@ export function PasskeysSection({
       me.setData((d) => (d ? { ...d, passkeys: [...d.passkeys, r.passkey] } : d));
       setNotice(`“${r.passkey.label}” can now be used for sign-in and step-up approvals.`);
       setLabel("");
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const remove = async (p: PasskeyDto) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
+  const remove = (p: PasskeyDto) =>
+    attempt(async () => {
       await api.deletePasskey(p.id);
       me.setData((d) => (d ? { ...d, passkeys: d.passkeys.filter((x) => x.id !== p.id) } : d));
       setDeleting(null);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   return (
     <div className="flex flex-col gap-4">
       {error && <Alert tone="danger">{error}</Alert>}
       {notice && <Alert tone="success" title="Passkey registered">{notice}</Alert>}
 
-      {me.loading && !me.data ? (
-        <p className="text-sm text-muted">Loading Passkeys…</p>
-      ) : me.error && !me.data ? (
-        <div className="flex flex-col gap-3">
-          <Alert tone="danger" title="Could not load Passkeys">
-            {me.error}
-          </Alert>
-          <div className="flex justify-end">
-            <Button variant="secondary" onClick={me.reload}>
-              Retry
-            </Button>
-          </div>
-        </div>
+      {!me.data ? (
+        <NotLoaded what="Passkeys" resource={me} />
       ) : passkeys.length === 0 ? (
         <Alert tone="warning" title="No Passkeys registered">
           Register one so step-up approvals don’t require your master password.

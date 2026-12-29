@@ -72,7 +72,7 @@ pub struct OidcProviderConfig {
     pub client_id: String,
     #[serde(default, deserialize_with = "deserialize_optional_secret")]
     pub client_secret: Option<SecretString>,
-    #[serde(default = "default_oidc_scopes")]
+    #[serde(default = "OidcProviderConfig::default_scopes")]
     pub scopes: Vec<String>,
     /// Permit plain-HTTP loopback endpoints (local testing only). HTTPS otherwise.
     #[serde(default)]
@@ -81,10 +81,6 @@ pub struct OidcProviderConfig {
     /// existing local accounts. Defaults to `false` (require pre-linked `oidc_identities`).
     #[serde(default)]
     pub allow_email_linking: bool,
-}
-
-fn default_oidc_scopes() -> Vec<String> {
-    vec!["openid".into(), "profile".into(), "email".into()]
 }
 
 fn deserialize_optional_secret<'de, D: Deserializer<'de>>(
@@ -97,7 +93,7 @@ fn deserialize_optional_secret<'de, D: Deserializer<'de>>(
 
 impl OidcProviderConfig {
     pub fn default_scopes() -> Vec<String> {
-        default_oidc_scopes()
+        vec!["openid".into(), "profile".into(), "email".into()]
     }
 }
 

@@ -171,10 +171,6 @@ impl VaultKeyRing {
         self.evict(|entry| entry.policy == VaultLockPolicy::RamLocked)
     }
 
-    pub fn panic_lock_all(&self) -> Vec<VaultId> {
-        self.evict(|_| true)
-    }
-
     pub fn sweep_expired(&self) -> Vec<VaultId> {
         let mut keys = self.write();
         let now = self.now_ms();

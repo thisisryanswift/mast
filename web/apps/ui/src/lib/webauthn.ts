@@ -58,7 +58,7 @@ export function decodeRequestOptions(json: Record<string, unknown>): PublicKeyCr
   };
 }
 
-export type RegistrationCredentialJson = {
+type RegistrationCredentialJson = {
   id: string;
   rawId: string;
   type: string;
@@ -67,7 +67,7 @@ export type RegistrationCredentialJson = {
   authenticatorAttachment?: string | null;
 };
 
-export type AssertionCredentialJson = {
+type AssertionCredentialJson = {
   id: string;
   rawId: string;
   type: string;
@@ -81,7 +81,7 @@ export type AssertionCredentialJson = {
   authenticatorAttachment?: string | null;
 };
 
-export function encodeRegistration(cred: PublicKeyCredential): RegistrationCredentialJson {
+function encodeRegistration(cred: PublicKeyCredential): RegistrationCredentialJson {
   const r = cred.response as AuthenticatorAttestationResponse;
   return {
     id: cred.id,
@@ -97,7 +97,7 @@ export function encodeRegistration(cred: PublicKeyCredential): RegistrationCrede
   };
 }
 
-export function encodeAssertion(cred: PublicKeyCredential): AssertionCredentialJson {
+function encodeAssertion(cred: PublicKeyCredential): AssertionCredentialJson {
   const r = cred.response as AuthenticatorAssertionResponse;
   return {
     id: cred.id,

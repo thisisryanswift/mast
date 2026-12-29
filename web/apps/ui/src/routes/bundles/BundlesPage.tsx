@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link2, Pencil, Plus, Trash2 } from "lucide-react";
+import { ActionForm } from "@/components/ActionForm";
+import { LoadedList } from "@/components/Loaded";
+import { NameSlugFields } from "@/components/NameSlugFields";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -9,14 +12,12 @@ import { Dialog } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
-import { useResource } from "@/lib/hooks";
-import { errorMessage } from "@/lib/api";
-import { slugify } from "@/lib/format";
+import { useAction, useResource } from "@/lib/hooks";
 import { groupByVault, listAllServices } from "@/lib/services";
 import type { BundleDto, BundleServiceInput, ServiceDto } from "@/lib/types";
 import { mcpEndpointUrl } from "@/routes/services/ServicesPage";
 
-export const TOOL_PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const TOOL_PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 /** Default `<tool_prefix>`: the Service slug, trimmed to the prefix grammar. */
 export function defaultToolPrefix(slug: string): string {
@@ -61,51 +62,52 @@ export function BundlesPage() {
         }
       />
       {data.error && <Alert tone="danger" className="mb-4">{data.error}</Alert>}
-      {data.loading && !data.data ? (
-        <p className="text-sm text-muted">Loading Bundles…</p>
-      ) : bundles.length === 0 ? (
-        <EmptyState plate="lantern" title="No Bundles yet">
-          Combine Services into one MCP endpoint for harnesses that prefer a single server.
-        </EmptyState>
-      ) : (
-        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
-          {bundles.map((b) => (
-            <li key={b.id}>
-              <div aria-label={`Bundle ${b.display_name}`} className="flex flex-col gap-3 px-5 py-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h3 className="text-[17px] font-semibold leading-snug text-fg">{b.display_name}</h3>
-                    {b.description && <p className="mt-0.5 text-[13px] text-muted">{b.description}</p>}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <Button size="sm" variant="ghost" onClick={() => setEditing(b)}>
-                      <Pencil className="h-3.5 w-3.5" /> Edit
-                    </Button>
-                    <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${b.display_name}`} onClick={() => setDeleting(b)}>
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
+      <LoadedList
+        what="Bundles"
+        loading={data.loading && !data.data}
+        items={bundles}
+        empty={
+          <EmptyState plate="lantern" title="No Bundles yet">
+            Combine Services into one MCP endpoint for harnesses that prefer a single server.
+          </EmptyState>
+        }
+      >
+        {(b) => (
+          <li key={b.id}>
+            <div aria-label={`Bundle ${b.display_name}`} className="flex flex-col gap-3 px-5 py-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-[17px] font-semibold leading-snug text-fg">{b.display_name}</h3>
+                  {b.description && <p className="mt-0.5 text-[13px] text-muted">{b.description}</p>}
                 </div>
-                <div className="flex items-center gap-2.5 rounded-sm bg-bg/70 px-3 py-2">
-                  <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
-                  <code className="min-w-0 flex-1 truncate font-mono text-[13px]">{b.mcp_endpoint_path}</code>
-                  <CopyButton value={mcpEndpointUrl(b.mcp_endpoint_path)} label="Copy URL" />
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button size="sm" variant="ghost" onClick={() => setEditing(b)}>
+                    <Pencil className="h-3.5 w-3.5" /> Edit
+                  </Button>
+                  <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${b.display_name}`} onClick={() => setDeleting(b)}>
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
                 </div>
-                <ul aria-label={`${b.display_name} Services`} className="flex flex-wrap gap-1.5">
-                  {b.services.map((s) => (
-                    <li key={s.service_id}>
-                      <Badge title={`${s.vault_slug}/${s.service_slug}`}>
-                        <span className="font-mono">{s.tool_prefix}__*</span>
-                        <span className="text-muted">← {s.vault_slug}/{s.service_slug}</span>
-                      </Badge>
-                    </li>
-                  ))}
-                </ul>
               </div>
-            </li>
-          ))}
-        </ul>
-      )}
+              <div className="flex items-center gap-2.5 rounded-sm bg-bg/70 px-3 py-2">
+                <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                <code className="min-w-0 flex-1 truncate font-mono text-[13px]">{b.mcp_endpoint_path}</code>
+                <CopyButton value={mcpEndpointUrl(b.mcp_endpoint_path)} label="Copy URL" />
+              </div>
+              <ul aria-label={`${b.display_name} Services`} className="flex flex-wrap gap-1.5">
+                {b.services.map((s) => (
+                  <li key={s.service_id}>
+                    <Badge title={`${s.vault_slug}/${s.service_slug}`}>
+                      <span className="font-mono">{s.tool_prefix}__*</span>
+                      <span className="text-muted">← {s.vault_slug}/{s.service_slug}</span>
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </li>
+        )}
+      </LoadedList>
 
       {data.data && (
         <BundleDialog
@@ -149,20 +151,33 @@ function BundleDialog({
   const api = useApi();
   const existing = bundle && bundle !== "new" ? bundle : null;
   const [f, setF] = useState({ display_name: "", slug: "", description: "" });
-  const [slugTouched, setSlugTouched] = useState(false);
   /** service_id → tool_prefix for selected Services (insertion order preserved). */
   const [selected, setSelected] = useState<Map<string, string>>(new Map());
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const save = useAction(async () => {
+    const sel = [...selected.entries()].map(([service_id, tool_prefix]) => ({ service_id, tool_prefix: tool_prefix.trim() }));
+    const invalid = validateBundleServices(sel);
+    if (invalid) throw new Error(invalid);
+    const description = f.description.trim();
+    const r = existing
+      ? await api.patchBundle(existing.id, { display_name: f.display_name.trim(), description, services: sel })
+      : await api.createBundle({
+          slug: f.slug,
+          display_name: f.display_name.trim(),
+          ...(description ? { description } : {}),
+          services: sel,
+        });
+    onSaved(r.bundle);
+    onClose();
+  });
+  const { setError } = save;
   const groups = useMemo(() => groupByVault(services.filter((s) => s.service_kind === "mcp_remote")), [services]);
 
   useEffect(() => {
     if (!bundle) return;
     setF(existing ? { display_name: existing.display_name, slug: existing.slug, description: existing.description } : { display_name: "", slug: "", description: "" });
     setSelected(new Map(existing?.services.map((s) => [s.service_id, s.tool_prefix]) ?? []));
-    setSlugTouched(!!existing);
     setError(null);
-  }, [bundle, existing]);
+  }, [bundle, existing, setError]);
 
   if (!bundle) return null;
 
@@ -174,46 +189,20 @@ function BundleDialog({
       return next;
     });
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    const sel = [...selected.entries()].map(([service_id, tool_prefix]) => ({ service_id, tool_prefix: tool_prefix.trim() }));
-    const invalid = validateBundleServices(sel);
-    if (invalid) return setError(invalid);
-    setBusy(true);
-    setError(null);
-    try {
-      const description = f.description.trim();
-      const r = existing
-        ? await api.patchBundle(existing.id, { display_name: f.display_name.trim(), description, services: sel })
-        : await api.createBundle({
-            slug: f.slug,
-            display_name: f.display_name.trim(),
-            ...(description ? { description } : {}),
-            services: sel,
-          });
-      onSaved(r.bundle);
-      onClose();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <Dialog open onClose={onClose} size="lg" title={existing ? `Edit ${existing.display_name}` : "New Bundle"}>
-      <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
-        {error && <Alert tone="danger" className="sm:col-span-2">{error}</Alert>}
-        <Field label="Display name">
-          {(id) => (
-            <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value, slug: slugTouched ? s.slug : slugify(e.target.value) }))} />
-          )}
-        </Field>
-        <Field label="Slug" hint={`/mcp/bundles/${f.slug || "<bundle>"}`}>
-          {(id) => (
-            <Input id={id} className="font-mono" required disabled={!!existing} pattern="[a-z0-9][a-z0-9-]{0,62}" value={f.slug} onChange={(e) => { setSlugTouched(true); setF((s) => ({ ...s, slug: e.target.value })); }} />
-          )}
-        </Field>
+      <ActionForm
+        action={save}
+        submit={existing ? "Save Bundle" : "Create Bundle"}
+        onCancel={onClose}
+        className="grid sm:grid-cols-2"
+      >
+        <NameSlugFields
+          value={f}
+          onChange={(change) => setF((s) => ({ ...s, ...change }))}
+          slugHint={`/mcp/bundles/${f.slug || "<bundle>"}`}
+          slugFixed={!!existing}
+        />
         <Field label="Description (optional)" className="sm:col-span-2">
           {(id) => <Input id={id} value={f.description} onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))} />}
         </Field>
@@ -256,12 +245,7 @@ function BundleDialog({
             ))
           )}
         </fieldset>
-
-        <div className="flex justify-end gap-2 sm:col-span-2">
-          <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" loading={busy}>{existing ? "Save Bundle" : "Create Bundle"}</Button>
-        </div>
-      </form>
+      </ActionForm>
     </Dialog>
   );
 }

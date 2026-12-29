@@ -37,6 +37,7 @@ describe("AccountPage & Dialog dismissal protection", () => {
     expect(screen.getByRole("heading", { name: "Passkeys" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Change Password" })).toBeInTheDocument();
     // Single shared /auth/me fetch for both 2FA and Passkeys sections
+    expect(await screen.findByText(/no passkeys/i)).toBeInTheDocument();
     expect(api.me).toHaveBeenCalledTimes(1);
   });
 

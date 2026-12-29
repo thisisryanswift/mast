@@ -16,6 +16,7 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
+import { LoadedList } from "@/components/Loaded";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge, UnmatchedHostPolicyBadge } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
@@ -34,7 +35,7 @@ import { ConnectOAuthDialog } from "./ConnectOAuth";
 import { EditServiceDialog, RotateCredentialDialog, rotationKind } from "./ServiceDialogs";
 import { SshCaKeyPanel } from "./SshCaKey";
 
-export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
+const AUTH_MODE_LABEL: Record<AuthMode, string> = {
   oauth21: "OAuth 2.1",
   static_bearer: "Static Bearer",
   static_header: "Static header",
@@ -43,7 +44,7 @@ export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
   none: "No auth",
 };
 
-export const SERVICE_KIND_LABEL: Record<ServiceKind, string> = {
+const SERVICE_KIND_LABEL: Record<ServiceKind, string> = {
   mcp_remote: "MCP",
   http_upstream: "HTTP proxy",
   ssh_target: "SSH CA",
@@ -55,7 +56,7 @@ export function mcpEndpointUrl(path: string): string {
 }
 
 /** Agent-plane URL prefix for an `http_upstream` Service. */
-export function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
+function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
   return `/proxy/${encodeURIComponent(s.vault_slug)}/${encodeURIComponent(s.slug)}/`;
 }
 
@@ -120,6 +121,7 @@ export function ServicesPage() {
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
   const vault = data.data?.vault;
   const services = data.data?.services ?? [];
+  const loading = data.loading && !data.data;
   // `member`s view Services and grant their own Agents; only owners/editors change Services.
   const editable = vault ? canEditServices(vault) : false;
 
@@ -177,19 +179,22 @@ export function ServicesPage() {
         </Alert>
       )}
       {data.error && <Alert tone="danger" className="mb-4">{data.error}</Alert>}
-      {data.loading && !data.data ? (
-        <p className="text-sm text-muted">Loading Services…</p>
-      ) : !vault ? (
+      {!loading && !vault ? (
         <EmptyState plate="compass" title="Vault not found">
           No Vault with slug <code className="font-mono">{slug}</code>.
         </EmptyState>
-      ) : services.length === 0 ? (
-        <EmptyState plate="mast" title="No Services yet">
-          Add a remote MCP server, HTTP API, SSH target, or login item to broker it to Agents through MAST’s policy-enforced gateway.
-        </EmptyState>
       ) : (
-        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
-          {services.map((s) => (
+        <LoadedList
+          what="Services"
+          loading={loading}
+          items={services}
+          empty={
+            <EmptyState plate="mast" title="No Services yet">
+              Add a remote MCP server, HTTP API, SSH target, or login item to broker it to Agents through MAST’s policy-enforced gateway.
+            </EmptyState>
+          }
+        >
+          {(s) => (
             <li key={s.id}>
               <ServiceCard
                 service={s}
@@ -200,8 +205,8 @@ export function ServicesPage() {
                 onDelete={editable ? () => setDeleting(s) : undefined}
               />
             </li>
-          ))}
-        </ul>
+          )}
+        </LoadedList>
       )}
 
       {vault && (

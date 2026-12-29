@@ -28,6 +28,50 @@ pub use secret::{
 };
 
 /// Current UTC timestamp in Unix milliseconds.
+///
+/// # Panics
+///
+/// If the system clock is before 1970 or beyond `i64` milliseconds. Expiry checks compare
+/// against this value, so carrying on with a wrong one could accept expired records.
 pub fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    unix_millis(std::time::SystemTime::now()).expect("system clock is outside the supported range")
+}
+
+/// Whole milliseconds from the Unix epoch to `time`, or `None` if `time` is before the epoch
+/// or the count does not fit.
+fn unix_millis(time: std::time::SystemTime) -> Option<i64> {
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::unix_millis;
+
+    #[test]
+    fn a_clock_before_the_epoch_has_no_timestamp() {
+        assert_eq!(unix_millis(UNIX_EPOCH - Duration::from_nanos(1)), None);
+        assert_eq!(unix_millis(UNIX_EPOCH - Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn the_epoch_is_zero() {
+        assert_eq!(unix_millis(UNIX_EPOCH), Some(0));
+    }
+
+    #[test]
+    fn later_times_count_whole_milliseconds() {
+        // 2001-09-09T01:46:40.123999Z
+        let time = UNIX_EPOCH + Duration::new(1_000_000_000, 123_999_000);
+        assert_eq!(unix_millis(time), Some(1_000_000_000_123));
+    }
+
+    #[test]
+    fn a_clock_beyond_i64_milliseconds_has_no_timestamp() {
+        let last = UNIX_EPOCH + Duration::from_millis(9_223_372_036_854_775_807);
+        assert_eq!(unix_millis(last), Some(i64::MAX));
+        assert_eq!(unix_millis(last + Duration::from_millis(1)), None);
+    }
 }

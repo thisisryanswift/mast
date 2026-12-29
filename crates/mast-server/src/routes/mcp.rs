@@ -16,222 +16,79 @@ use mast_core::*;
 use mast_mcp::{BundleHttpRequest, McpHttpRequest, McpHttpResponse, McpResponseBody};
 use mast_store::{BundleRepo, UserRepo};
 
-use super::agent_auth::{AgentTarget, authenticate_agent, resolve_agent_target};
+use super::agent_auth::{AgentEndpoint, Plane, authenticate_agent};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
-#[derive(Clone, Copy)]
 enum Transport {
     Streamable,
     SseConnect,
-    SseMessage,
+    /// With the `session` the client sent, if any.
+    SseMessage(Option<String>),
 }
 
-struct Target {
-    username: Option<String>,
-    vault: String,
-    service: String,
-}
+type Params = Path<HashMap<String, String>>;
 
-impl Target {
-    fn endpoint_path(&self) -> String {
-        match &self.username {
-            Some(user) => format!("/mcp/u/{user}/{}/{}", self.vault, self.service),
-            None => format!("/mcp/{}/{}", self.vault, self.service),
-        }
-    }
-}
-
+/// `/mcp/{vault}/{service}` and `/mcp/u/{username}/{vault}/{service}`.
 pub async fn streamable(
     State(state): State<AppState>,
-    Path((vault, service)): Path<(String, String)>,
+    Path(params): Params,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let target = Target {
-        username: None,
-        vault,
-        service,
-    };
-    handle(
-        state,
-        target,
-        Transport::Streamable,
-        method,
-        headers,
-        body,
-        None,
+    respond(
+        dispatch(
+            &state,
+            &params,
+            Transport::Streamable,
+            method,
+            headers,
+            body,
+        )
+        .await,
     )
-    .await
 }
 
-pub async fn streamable_user(
-    State(state): State<AppState>,
-    Path((username, vault, service)): Path<(String, String, String)>,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let target = Target {
-        username: Some(username),
-        vault,
-        service,
-    };
-    handle(
-        state,
-        target,
-        Transport::Streamable,
-        method,
-        headers,
-        body,
-        None,
-    )
-    .await
-}
-
+/// `GET .../sse`.
 pub async fn sse(
     State(state): State<AppState>,
-    Path((vault, service)): Path<(String, String)>,
+    Path(params): Params,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    let target = Target {
-        username: None,
-        vault,
-        service,
-    };
-    handle(
-        state,
-        target,
-        Transport::SseConnect,
-        method,
-        headers,
-        Bytes::new(),
-        None,
-    )
-    .await
+    let transport = Transport::SseConnect;
+    respond(dispatch(&state, &params, transport, method, headers, Bytes::new()).await)
 }
 
-pub async fn sse_user(
-    State(state): State<AppState>,
-    Path((username, vault, service)): Path<(String, String, String)>,
-    method: Method,
-    headers: HeaderMap,
-) -> Response {
-    let target = Target {
-        username: Some(username),
-        vault,
-        service,
-    };
-    handle(
-        state,
-        target,
-        Transport::SseConnect,
-        method,
-        headers,
-        Bytes::new(),
-        None,
-    )
-    .await
-}
-
+/// `POST .../messages?session=...`.
 pub async fn messages(
     State(state): State<AppState>,
-    Path((vault, service)): Path<(String, String)>,
-    Query(query): Query<HashMap<String, String>>,
+    Path(params): Params,
+    Query(mut query): Query<HashMap<String, String>>,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let target = Target {
-        username: None,
-        vault,
-        service,
-    };
-    let session = query.get("session").cloned();
-    handle(
-        state,
-        target,
-        Transport::SseMessage,
-        method,
-        headers,
-        body,
-        session,
-    )
-    .await
-}
-
-pub async fn messages_user(
-    State(state): State<AppState>,
-    Path((username, vault, service)): Path<(String, String, String)>,
-    Query(query): Query<HashMap<String, String>>,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let target = Target {
-        username: Some(username),
-        vault,
-        service,
-    };
-    let session = query.get("session").cloned();
-    handle(
-        state,
-        target,
-        Transport::SseMessage,
-        method,
-        headers,
-        body,
-        session,
-    )
-    .await
-}
-
-async fn handle(
-    state: AppState,
-    target: Target,
-    transport: Transport,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
-    session: Option<String>,
-) -> Response {
-    match dispatch(&state, &target, transport, method, headers, body, session).await {
-        Ok(response) => into_axum(response),
-        Err(error) => error.into_response(),
-    }
+    let transport = Transport::SseMessage(query.remove("session"));
+    respond(dispatch(&state, &params, transport, method, headers, body).await)
 }
 
 async fn dispatch(
     state: &AppState,
-    target: &Target,
+    params: &HashMap<String, String>,
     transport: Transport,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
-    session: Option<String>,
 ) -> ApiResult<McpHttpResponse> {
     let now = now_ms();
-    let agent = authenticate_agent(state, &headers, &target.endpoint_path(), now).await?;
-    // Cross-user targets require an active opt-in Grant and are otherwise
-    // indistinguishable from missing ones.
-    let (_vault, service) = resolve_agent_target(
-        state,
-        &agent,
-        &AgentTarget {
-            username: target.username.as_deref(),
-            vault: &target.vault,
-            service: &target.service,
-        },
-        "MCP service not found",
-        now,
-    )
-    .await?;
+    let endpoint = AgentEndpoint::from_params(Plane::Mcp, params)?;
+    let (_, service) = endpoint.admit(state, &headers, now).await?;
     let request = McpHttpRequest {
         method,
-        service_id: service.id.clone(),
-        endpoint_path: target.endpoint_path(),
+        service_id: service.id,
+        endpoint_path: endpoint.path(),
         headers,
         body,
         now_ms: now,
@@ -239,7 +96,7 @@ async fn dispatch(
     let result = match transport {
         Transport::Streamable => state.gateway.handle_streamable_http(request).await,
         Transport::SseConnect => state.gateway.handle_legacy_sse_connect(request).await,
-        Transport::SseMessage => {
+        Transport::SseMessage(session) => {
             let session = session
                 .ok_or_else(|| ApiError::validation("session query parameter is required"))?;
             state
@@ -259,10 +116,7 @@ pub async fn bundle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match dispatch_bundle(&state, None, &slug, method, headers, body).await {
-        Ok(response) => into_axum(response),
-        Err(error) => error.into_response(),
-    }
+    respond(dispatch_bundle(&state, None, &slug, method, headers, body).await)
 }
 
 /// `POST /mcp/u/{username}/bundles/{bundle}`: Bundle pinned to its owner.
@@ -273,10 +127,7 @@ pub async fn bundle_user(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match dispatch_bundle(&state, Some(&username), &slug, method, headers, body).await {
-        Ok(response) => into_axum(response),
-        Err(error) => error.into_response(),
-    }
+    respond(dispatch_bundle(&state, Some(&username), &slug, method, headers, body).await)
 }
 
 async fn dispatch_bundle(
@@ -369,7 +220,11 @@ async fn agent_has_bundle_grant(
     Ok(false)
 }
 
-fn into_axum(response: McpHttpResponse) -> Response {
+fn respond(result: ApiResult<McpHttpResponse>) -> Response {
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => return error.into_response(),
+    };
     let body = match response.body {
         McpResponseBody::Bytes(bytes) => Body::from(bytes),
         McpResponseBody::Stream(stream) => Body::from_stream(

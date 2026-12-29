@@ -532,15 +532,6 @@ impl OAuthFlowRepo for SqliteStore {
         Ok(flow.filter(|f| f.expires_at > now_ms()))
     }
 
-    async fn delete_oauth_flows_for_service(&self, service_id: &ServiceId) -> MastResult<u64> {
-        affected(
-            sqlx::query("DELETE FROM oauth_pending_flows WHERE service_id = ?")
-                .bind(service_id.as_str())
-                .execute(self.pool())
-                .await,
-        )
-    }
-
     async fn purge_expired_oauth_flows(&self, now_ms: i64) -> MastResult<u64> {
         affected(
             sqlx::query("DELETE FROM oauth_pending_flows WHERE expires_at <= ?")

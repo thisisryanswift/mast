@@ -13,7 +13,7 @@ const effectStyles: Record<PolicyEffect, string> = {
   deny: "aria-pressed:bg-deny/20 aria-pressed:text-deny-ink aria-pressed:border-deny/50",
 };
 
-export function EffectToggle({
+function EffectToggle({
   capability,
   value,
   onToggle,

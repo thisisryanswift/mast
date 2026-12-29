@@ -1,9 +1,10 @@
-//! Secrets typed on the terminal, and untrusted text printed to it.
+//! Secrets typed on the terminal, and untrusted text and JSON printed to it.
 
 use std::fs::File;
 use std::io::{Read, Write};
 
 use mast_core::SecretString;
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::read_secret_env;
@@ -18,6 +19,28 @@ pub fn printable(text: &str) -> String {
         .map(mast_policy::printable_name)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub(crate) fn emit_json(value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    println!("{}", escape_json_text(&text));
+    Ok(())
+}
+
+/// JSON may carry C1 control and bidi characters unescaped, which a terminal would act on.
+/// Outside strings pretty-printed JSON has only ASCII, so escaping them keeps it equivalent.
+fn escape_json_text(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c != '\n' && mast_policy::is_unprintable(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Turns terminal echo off until dropped.

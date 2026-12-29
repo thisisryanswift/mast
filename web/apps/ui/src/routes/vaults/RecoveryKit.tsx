@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { FileKey2 } from "lucide-react";
+import { ActionForm } from "@/components/ActionForm";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
@@ -8,38 +9,25 @@ import { PqBadge } from "@/components/badges";
 import { DitherPlate } from "@/components/DitherPlate";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
-import { errorMessage } from "@/lib/api";
 import { formatTime } from "@/lib/format";
+import { useAction } from "@/lib/hooks";
 import type { RecoveryKitResponse, VaultDto } from "@/lib/types";
 
 export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; onClose: () => void }) {
   const api = useApi();
   const [recipient, setRecipient] = useState("");
   const [kit, setKit] = useState<RecoveryKitResponse | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const generate = useAction(async () => {
+    if (vault) setKit(await api.exportRecoveryKit(vault.id, recipient.trim() || undefined));
+  });
   const [acknowledged, setAcknowledged] = useState(false);
 
   const close = () => {
     setKit(null); // drop the one-time secret from memory
     setRecipient("");
-    setError(null);
+    generate.setError(null);
     setAcknowledged(false);
     onClose();
-  };
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!vault) return;
-    setBusy(true);
-    setError(null);
-    try {
-      setKit(await api.exportRecoveryKit(vault.id, recipient.trim() || undefined));
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
   };
 
   const holdsSecret = !!kit?.recovery_secret_key;
@@ -63,8 +51,7 @@ export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; 
       ) : undefined}
     >
       {!kit ? (
-        <form onSubmit={submit} className="flex flex-col gap-4">
-          {error && <Alert tone="danger">{error}</Alert>}
+        <ActionForm action={generate} submit="Generate Recovery Kit">
           <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
             <DitherPlate variant="seal" />
             <div className="flex flex-wrap gap-1.5">
@@ -74,14 +61,9 @@ export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; 
             </div>
           </div>
           <Field label="Recipient public key (optional)" hint="Leave blank and MAST will generate a fresh hybrid keypair and show its secret key once.">
-            {(id) => <Textarea id={id} value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="age1pq1…" />}
+            {(id) => <Textarea id={id} value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="mast-pq1-pub-…" />}
           </Field>
-          <div className="flex justify-end">
-            <Button type="submit" variant="primary" loading={busy}>
-              Generate Recovery Kit
-            </Button>
-          </div>
-        </form>
+        </ActionForm>
       ) : (
         <div className="flex flex-col gap-4">
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted">

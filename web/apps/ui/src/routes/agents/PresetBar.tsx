@@ -18,7 +18,7 @@ import {
 import type { GrantPreset, PolicyPreviewResponse, ServiceDto, ServicePresetsResponse } from "@/lib/types";
 import { PolicyChanges } from "./PolicyChanges";
 
-export const PRESETS: { key: GrantPreset; label: string; about: string }[] = [
+const PRESETS: { key: GrantPreset; label: string; about: string }[] = [
   { key: "read_only", label: "Read-Only", about: "Allow reads. Deny everything else." },
   { key: "read_ask", label: "Read + Ask-to-Act", about: "Allow reads, ask before writes, deny destructive tools." },
   { key: "ask_all", label: "Ask Everything", about: "Ask before every call." },

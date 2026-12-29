@@ -100,7 +100,7 @@ fn audit_chain_checks_the_start_linkage_sequence_and_payload() {
 
 #[test]
 fn tls_config_and_installed_provider_offer_hybrid_key_exchange() {
-    let config = pq_tls_client_config().unwrap();
+    let config = pq_tls_client_config_with_roots(rustls::RootCertStore::empty()).unwrap();
     assert!(
         config
             .crypto_provider()

@@ -393,3 +393,18 @@ impl MfaRepo for SqliteStore {
         Ok(removed > 0 || cleared_policy > 0)
     }
 }
+
+#[cfg(feature = "test-support")]
+#[async_trait]
+impl crate::traits::MfaTestSupport for SqliteStore {
+    async fn overwrite_totp_suite_id(&self, user_id: &UserId, suite_id: &str) -> MastResult<()> {
+        super::require_one(
+            sqlx::query("UPDATE user_totp SET suite_id = ? WHERE user_id = ?")
+                .bind(suite_id)
+                .bind(user_id.as_str())
+                .execute(self.pool())
+                .await,
+            "TOTP secret",
+        )
+    }
+}

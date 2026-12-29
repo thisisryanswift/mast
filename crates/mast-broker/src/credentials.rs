@@ -4,19 +4,6 @@ use mast_store::Store;
 use serde::{Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-fn aad(credential: &Credential) -> MastResult<EnvelopeAad<'_>> {
-    // Match mast-mcp's stable Credential slot identity, including existing static Credentials.
-    Ok(EnvelopeAad {
-        schema_v: 1,
-        suite_id: credential.suite_id.clone(),
-        vault_id: credential.vault_id.as_str(),
-        record_id: credential.service_id.as_str(),
-        key_version: u32::try_from(credential.key_version)
-            .map_err(|_| MastError::Crypto("invalid Credential key version".into()))?,
-        field: credential.credential_kind.as_str(),
-    })
-}
-
 pub(crate) async fn write(
     store: &impl Store,
     keyring: &VaultKeyRing,
@@ -43,7 +30,7 @@ pub(crate) async fn write(
         serde_json::to_vec(payload)
             .map_err(|_| MastError::Crypto("Credential encoding failed".into()))?,
     );
-    let sealed = encrypt_record(&key, &aad(&credential)?, &plaintext)?;
+    let sealed = encrypt_record(&key, &EnvelopeAad::for_credential(&credential)?, &plaintext)?;
     credential.wrapped_dek = sealed.wrapped_dek;
     credential.ciphertext = sealed.ciphertext;
     Ok(store
@@ -81,7 +68,7 @@ pub(crate) fn read<T: DeserializeOwned>(
         wrapped_dek: std::mem::take(&mut credential.wrapped_dek),
         ciphertext: std::mem::take(&mut credential.ciphertext),
     };
-    let plaintext = decrypt_record(&key, &aad(&credential)?, &envelope)?;
+    let plaintext = decrypt_record(&key, &EnvelopeAad::for_credential(&credential)?, &envelope)?;
     serde_json::from_slice(plaintext.expose_secret())
         .map_err(|_| MastError::Crypto("invalid Credential payload".into()))
 }

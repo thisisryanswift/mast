@@ -543,17 +543,4 @@ impl OidcRepo for SqliteStore {
             rows::oidc_identity,
         )
     }
-
-    async fn list_oidc_identities_for_user(
-        &self,
-        user_id: &UserId,
-    ) -> MastResult<Vec<OidcIdentity>> {
-        map_all(
-            sqlx::query("SELECT * FROM oidc_identities WHERE user_id = ? ORDER BY provider_id")
-                .bind(user_id.as_str())
-                .fetch_all(self.pool())
-                .await,
-            rows::oidc_identity,
-        )
-    }
 }

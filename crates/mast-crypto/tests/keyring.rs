@@ -41,8 +41,6 @@ fn locks_vaults_manually_on_idle_and_during_panic() {
     assert_eq!(ring.panic_lock(), vec![ram.clone()]);
     assert!(!ring.is_unlocked(&ram));
     assert!(ring.is_unlocked(&auto));
-    assert_eq!(ring.panic_lock_all(), vec![auto.clone()]);
-    assert!(!ring.is_unlocked(&auto));
 }
 
 #[test]

@@ -332,7 +332,6 @@ pub trait OAuthFlowRepo: Send + Sync {
     ///
     /// An expired flow is still deleted but yields `Ok(None)`.
     async fn consume_oauth_flow(&self, state: &str) -> MastResult<Option<OAuthPendingFlow>>;
-    async fn delete_oauth_flows_for_service(&self, service_id: &ServiceId) -> MastResult<u64>;
     async fn purge_expired_oauth_flows(&self, now_ms: i64) -> MastResult<u64>;
 }
 
@@ -798,10 +797,6 @@ pub trait OidcRepo: Send + Sync {
         provider_id: &str,
         subject: &str,
     ) -> MastResult<Option<OidcIdentity>>;
-    async fn list_oidc_identities_for_user(
-        &self,
-        user_id: &UserId,
-    ) -> MastResult<Vec<OidcIdentity>>;
 }
 
 #[async_trait]
@@ -900,6 +895,16 @@ pub trait MfaRepo: Send + Sync {
         expected_secret_enc: Option<&[u8]>,
         enforce_strong_auth_policy: bool,
     ) -> MastResult<bool>;
+}
+
+/// Damage that no other trait can do to a stored TOTP secret, for testing that callers fail
+/// closed. Never part of a production build.
+#[cfg(feature = "test-support")]
+#[async_trait]
+pub trait MfaTestSupport: Send + Sync {
+    /// Stores any text as the `suite_id` of the User's TOTP secret. Reading the secret fails
+    /// until it is a known suite again. `NotFound` if the User has none.
+    async fn overwrite_totp_suite_id(&self, user_id: &UserId, suite_id: &str) -> MastResult<()>;
 }
 
 /// Every repository, for callers that want a single `Arc<dyn Store>`.

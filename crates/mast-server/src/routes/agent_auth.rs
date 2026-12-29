@@ -7,6 +7,8 @@
 //! Grant issued by the Vault owner, and are otherwise indistinguishable from a
 //! missing Service (`404`, no notifications, no metadata).
 
+use std::collections::HashMap;
+
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
 use mast_access::agent::{
@@ -81,29 +83,90 @@ pub async fn authenticate_agent(
     Err(ApiError::agent_unauthorized())
 }
 
-/// A `/mcp/...` or `/proxy/...` target: optional owner username, Vault slug, Service slug.
-pub struct AgentTarget<'a> {
-    pub username: Option<&'a str>,
-    pub vault: &'a str,
-    pub service: &'a str,
+/// The part of the Agent plane an endpoint belongs to.
+#[derive(Clone, Copy)]
+pub enum Plane {
+    Mcp,
+    Proxy,
 }
 
-/// Resolves a Vault + Service for an authenticated Agent.
-///
-/// - `/u/{username}/{vault}/{service}`: the named User's Vault.
-/// - `/{vault}/{service}`: the Agent owner's Vault first, else a globally unique slug.
+/// The address of a Service for Agents: `/{plane}/{vault}/{service}`, or
+/// `/{plane}/u/{username}/{vault}/{service}` for one in the named User's Vault.
+pub struct AgentEndpoint {
+    plane: Plane,
+    username: Option<String>,
+    vault: String,
+    service: String,
+}
+
+impl AgentEndpoint {
+    /// From the parameters of a matched route: `vault`, `service` and optionally `username`.
+    pub fn from_params(plane: Plane, params: &HashMap<String, String>) -> ApiResult<Self> {
+        let (Some(vault), Some(service)) = (params.get("vault"), params.get("service")) else {
+            return Err(plane.not_found());
+        };
+        Ok(Self {
+            plane,
+            username: params.get("username").cloned(),
+            vault: vault.clone(),
+            service: service.clone(),
+        })
+    }
+
+    pub fn names_user(&self) -> bool {
+        self.username.is_some()
+    }
+
+    /// The address without a transport suffix or upstream path. Audit Events name it, and
+    /// MCP clients are told to use it.
+    pub fn path(&self) -> String {
+        let plane = match self.plane {
+            Plane::Mcp => "mcp",
+            Plane::Proxy => "proxy",
+        };
+        let (vault, service) = (&self.vault, &self.service);
+        match &self.username {
+            Some(user) => format!("/{plane}/u/{user}/{vault}/{service}"),
+            None => format!("/{plane}/{vault}/{service}"),
+        }
+    }
+
+    /// Authenticates the caller, then finds the Service this address means to that Agent.
+    /// Nothing is looked up for a caller without a valid token.
+    pub async fn admit(
+        &self,
+        state: &AppState,
+        headers: &HeaderMap,
+        now: i64,
+    ) -> ApiResult<(Agent, Service)> {
+        let agent = authenticate_agent(state, headers, &self.path(), now).await?;
+        let service = resolve(state, &agent, self, now).await?;
+        Ok((agent, service))
+    }
+}
+
+impl Plane {
+    fn not_found(self) -> ApiError {
+        ApiError::not_found(match self {
+            Self::Mcp => "MCP service not found",
+            Self::Proxy => "Proxy service not found",
+        })
+    }
+}
+
+/// Without a username, the Agent owner's own Vault comes first, else a Service the Agent
+/// holds a Grant for, if only one matches.
 ///
 /// A Service in another User's Vault resolves only with an active opt-in Grant;
 /// otherwise the result is a silent `404` identical to a missing Service.
-pub async fn resolve_agent_target(
+async fn resolve(
     state: &AppState,
     agent: &Agent,
-    target: &AgentTarget<'_>,
-    not_found_message: &'static str,
+    target: &AgentEndpoint,
     now: i64,
-) -> ApiResult<(Vault, Service)> {
-    let not_found = || ApiError::not_found(not_found_message);
-    let (vault, service) = match target.username {
+) -> ApiResult<Service> {
+    let not_found = || target.plane.not_found();
+    let (vault, service) = match target.username.as_deref() {
         Some(username) => {
             let user = state
                 .store
@@ -113,12 +176,12 @@ pub async fn resolve_agent_target(
                 .ok_or_else(not_found)?;
             let vault = state
                 .store
-                .get_vault_by_owner_slug(&user.id, target.vault)
+                .get_vault_by_owner_slug(&user.id, &target.vault)
                 .await?
                 .ok_or_else(not_found)?;
             let service = state
                 .store
-                .get_service_by_vault_slug(&vault.id, target.service)
+                .get_service_by_vault_slug(&vault.id, &target.service)
                 .await?
                 .ok_or_else(not_found)?;
             (vault, service)
@@ -127,12 +190,12 @@ pub async fn resolve_agent_target(
             // Try the Agent owner's own Vault first.
             let owned_match = match state
                 .store
-                .get_vault_by_owner_slug(&agent.owner_user_id, target.vault)
+                .get_vault_by_owner_slug(&agent.owner_user_id, &target.vault)
                 .await?
             {
                 Some(vault) => state
                     .store
-                    .get_service_by_vault_slug(&vault.id, target.service)
+                    .get_service_by_vault_slug(&vault.id, &target.service)
                     .await?
                     .map(|service| (vault, service)),
                 None => None,
@@ -187,7 +250,7 @@ pub async fn resolve_agent_target(
     {
         return Err(not_found());
     }
-    Ok((vault, service))
+    Ok(service)
 }
 
 /// Resolves a Service by ID for an Agent that must hold an active Grant on it

@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
+import { ActionForm } from "@/components/ActionForm";
+import { LoadedList } from "@/components/Loaded";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
+import { ShownOnceDialog } from "@/components/ShownOnceDialog";
 import { EffectChip } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
@@ -13,7 +16,7 @@ import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
 import { Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
-import { useResource } from "@/lib/hooks";
+import { useAction, useResource } from "@/lib/hooks";
 import { ApiError, errorMessage } from "@/lib/api";
 import { relativeTime, slugify } from "@/lib/format";
 import { groupByVault, listAllServices } from "@/lib/services";
@@ -147,65 +150,66 @@ function AgentsTab() {
         </Button>
       </div>
       {(agents.error || error) && <Alert tone="danger" className="mb-4">{agents.error ?? error}</Alert>}
-      {agents.loading && !agents.data ? (
-        <p className="text-sm text-muted">Loading Agents…</p>
-      ) : agents.data?.length === 0 ? (
-        <EmptyState plate="compass" title="No Agents yet">
-          Register an Agent (e.g. a coding harness) and mint it a token.
-        </EmptyState>
-      ) : (
-        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
-          {agents.data?.map((a) => (
-            <li key={a.id} className="px-5 py-4">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-[17px] font-semibold leading-snug text-fg">{a.display_name}</h3>
-                    {a.slug !== a.display_name.trim().toLowerCase() && (
-                      <span className="font-mono text-xs text-muted">{a.slug}</span>
-                    )}
-                    {a.disabled_at && <Badge tone="deny">disabled</Badge>}
-                  </div>
-                  {a.description && <p className="mt-0.5 text-[13px] text-muted">{a.description}</p>}
+      <LoadedList
+        what="Agents"
+        loading={agents.loading && !agents.data}
+        items={agents.data}
+        empty={
+          <EmptyState plate="compass" title="No Agents yet">
+            Register an Agent (e.g. a coding harness) and mint it a token.
+          </EmptyState>
+        }
+      >
+        {(a) => (
+          <li key={a.id} className="px-5 py-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-[17px] font-semibold leading-snug text-fg">{a.display_name}</h3>
+                  {a.slug !== a.display_name.trim().toLowerCase() && (
+                    <span className="font-mono text-xs text-muted">{a.slug}</span>
+                  )}
+                  {a.disabled_at && <Badge tone="deny">disabled</Badge>}
                 </div>
-                <div className="flex items-center gap-1">
-                  <Button size="sm" onClick={() => setMinting(a)}>
-                    <KeyRound className="h-3.5 w-3.5" /> Mint token
-                  </Button>
-                  <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${a.display_name}`} onClick={() => remove(a)}>
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                </div>
+                {a.description && <p className="mt-0.5 text-[13px] text-muted">{a.description}</p>}
               </div>
-              {a.tokens.length === 0 ? (
-                <p className="mt-2.5 text-[13px] text-muted">No tokens minted yet.</p>
-              ) : (
-                <ul className="mt-3 divide-y divide-border/60 border-t border-border/60">
-                  {a.tokens.map((t) => {
-                    const st = tokenState(t);
-                    return (
-                      <li key={t.id} className="flex flex-wrap items-center gap-2.5 py-2 text-sm">
-                        <code className="font-mono text-[13px]">{t.token_prefix}…</code>
-                        <span className="text-muted">{t.label}</span>
-                        <Badge tone={st.tone}>{st.label}</Badge>
-                        <span className="ml-auto text-xs text-muted">
-                          used {relativeTime(t.last_used_at)}
-                          {t.expires_at ? ` · expires ${relativeTime(t.expires_at)}` : ""}
-                        </span>
-                        {!t.revoked_at && (
-                          <Button size="sm" variant="ghost" className="text-deny-ink" onClick={() => revoke(a, t)}>
-                            <XCircle className="h-3.5 w-3.5" /> Revoke
-                          </Button>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
+              <div className="flex items-center gap-1">
+                <Button size="sm" onClick={() => setMinting(a)}>
+                  <KeyRound className="h-3.5 w-3.5" /> Mint token
+                </Button>
+                <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${a.display_name}`} onClick={() => remove(a)}>
+                  <Trash2 className="h-4 w-4" />
+                </Button>
+              </div>
+            </div>
+            {a.tokens.length === 0 ? (
+              <p className="mt-2.5 text-[13px] text-muted">No tokens minted yet.</p>
+            ) : (
+              <ul className="mt-3 divide-y divide-border/60 border-t border-border/60">
+                {a.tokens.map((t) => {
+                  const st = tokenState(t);
+                  return (
+                    <li key={t.id} className="flex flex-wrap items-center gap-2.5 py-2 text-sm">
+                      <code className="font-mono text-[13px]">{t.token_prefix}…</code>
+                      <span className="text-muted">{t.label}</span>
+                      <Badge tone={st.tone}>{st.label}</Badge>
+                      <span className="ml-auto text-xs text-muted">
+                        used {relativeTime(t.last_used_at)}
+                        {t.expires_at ? ` · expires ${relativeTime(t.expires_at)}` : ""}
+                      </span>
+                      {!t.revoked_at && (
+                        <Button size="sm" variant="ghost" className="text-deny-ink" onClick={() => revoke(a, t)}>
+                          <XCircle className="h-3.5 w-3.5" /> Revoke
+                        </Button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </li>
+        )}
+      </LoadedList>
       <CreateAgentDialog open={creating} onClose={() => setCreating(false)} onCreated={(a) => agents.setData((l) => [...(l ?? []), a])} />
       <MintTokenDialog agent={minting} onClose={() => setMinting(null)} onMinted={() => void agents.reload()} />
     </>
@@ -215,43 +219,27 @@ function AgentsTab() {
 function CreateAgentDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (a: AgentDto) => void }) {
   const api = useApi();
   const [f, setF] = useState({ display_name: "", slug: "", description: "" });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const create = useAction(async () => {
+    const r = await api.createAgent({ slug: f.slug || slugify(f.display_name), display_name: f.display_name.trim(), description: f.description.trim() || undefined });
+    onCreated(r.agent);
+    close();
+  });
 
   const close = () => {
     setF({ display_name: "", slug: "", description: "" });
-    setError(null);
+    create.setError(null);
     onClose();
-  };
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.createAgent({ slug: f.slug || slugify(f.display_name), display_name: f.display_name.trim(), description: f.description.trim() || undefined });
-      onCreated(r.agent);
-      close();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
   };
 
   return (
     <Dialog open={open} onClose={close} title="New Agent">
-      <form onSubmit={submit} className="flex flex-col gap-4">
-        {error && <Alert tone="danger">{error}</Alert>}
+      <ActionForm action={create} submit="Create Agent">
         <Field label="Display name">{(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}</Field>
         <Field label="Slug">
           {(id) => <Input id={id} className="font-mono" placeholder={slugify(f.display_name) || "claude-code-laptop"} value={f.slug} onChange={(e) => setF((s) => ({ ...s, slug: e.target.value }))} />}
         </Field>
         <Field label="Description (optional)">{(id) => <Input id={id} value={f.description} onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))} />}</Field>
-        <div className="flex justify-end">
-          <Button type="submit" variant="primary" loading={busy}>Create Agent</Button>
-        </div>
-      </form>
+      </ActionForm>
     </Dialog>
   );
 }
@@ -268,76 +256,54 @@ function MintTokenDialog({ agent, onClose, onMinted }: { agent: AgentDto | null;
   const [label, setLabel] = useState("");
   const [days, setDays] = useState(90);
   const [plaintext, setPlaintext] = useState<string | null>(null);
-  const [ack, setAck] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const mint = useAction(async () => {
+    if (!agent) return;
+    const r = await api.mintToken(agent.id, {
+      label: label.trim() || "default",
+      expires_at: days ? Date.now() + days * 86_400_000 : null,
+    });
+    setPlaintext(r.plaintext_token);
+    onMinted();
+  });
 
   const close = () => {
     setPlaintext(null); // drop the one-time token
     setLabel("");
-    setAck(false);
-    setError(null);
+    mint.setError(null);
     onClose();
   };
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!agent) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.mintToken(agent.id, {
-        label: label.trim() || "default",
-        expires_at: days ? Date.now() + days * 86_400_000 : null,
-      });
-      setPlaintext(r.plaintext_token);
-      onMinted();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
-    <Dialog
+    <ShownOnceDialog
       open={!!agent}
       onClose={close}
-      dismissible={!plaintext || ack}
-      title={plaintext ? "Copy your Agent token now" : `Mint token for ${agent?.display_name ?? ""}`}
-      footer={plaintext ? <Button variant="primary" disabled={!ack} onClick={close}>Done</Button> : undefined}
+      title={`Mint token for ${agent?.display_name ?? ""}`}
+      secret={
+        plaintext === null ? null : {
+          title: "Copy your Agent token now",
+          warning: (
+            <Alert tone="danger" title="This token will never be shown again">
+              MAST stores only a hash. Configure your Agent with it now, e.g. <code className="font-mono">Authorization: Bearer …</code>
+            </Alert>
+          ),
+          label: "Plaintext token",
+          value: plaintext,
+          copyLabel: "Copy token",
+          acknowledgement: "I have copied the token somewhere safe.",
+        }
+      }
     >
-      {plaintext ? (
-        <div className="flex flex-col gap-4">
-          <Alert tone="danger" title="This token will never be shown again">
-            MAST stores only a hash. Configure your Agent with it now, e.g. <code className="font-mono">Authorization: Bearer …</code>
-          </Alert>
-          <div className="flex items-center gap-2 rounded-sm border border-ask/40 bg-ask/5 p-3">
-            <code aria-label="Plaintext token" className="min-w-0 flex-1 break-all font-mono text-xs">{plaintext}</code>
-            <CopyButton value={plaintext} label="Copy token" />
-          </div>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
-            I have copied the token somewhere safe.
-          </label>
-        </div>
-      ) : (
-        <form onSubmit={submit} className="flex flex-col gap-4">
-          {error && <Alert tone="danger">{error}</Alert>}
-          <Field label="Label">{(id) => <Input id={id} placeholder="e.g. laptop" value={label} onChange={(e) => setLabel(e.target.value)} />}</Field>
-          <Field label="Expires">
-            {(id) => (
-              <Select id={id} value={days} onChange={(e) => setDays(Number(e.target.value))}>
-                {EXPIRY_OPTIONS.map((o) => <option key={o.days} value={o.days}>{o.label}</option>)}
-              </Select>
-            )}
-          </Field>
-          <div className="flex justify-end">
-            <Button type="submit" variant="primary" loading={busy}><KeyRound className="h-4 w-4" /> Mint token</Button>
-          </div>
-        </form>
-      )}
-    </Dialog>
+      <ActionForm action={mint} submit={<><KeyRound className="h-4 w-4" /> Mint token</>}>
+        <Field label="Label">{(id) => <Input id={id} placeholder="e.g. laptop" value={label} onChange={(e) => setLabel(e.target.value)} />}</Field>
+        <Field label="Expires">
+          {(id) => (
+            <Select id={id} value={days} onChange={(e) => setDays(Number(e.target.value))}>
+              {EXPIRY_OPTIONS.map((o) => <option key={o.days} value={o.days}>{o.label}</option>)}
+            </Select>
+          )}
+        </Field>
+      </ActionForm>
+    </ShownOnceDialog>
   );
 }
 
@@ -716,7 +682,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
 }
 
 /** Agent-plane endpoints for an inbound cross-User Grant (`/mcp/u/<owner>/…`, `/proxy/u/<owner>/…`). */
-export function inboundEndpoints(g: GrantDto): { mcp?: string; proxy?: string } {
+function inboundEndpoints(g: GrantDto): { mcp?: string; proxy?: string } {
   if (g.mcp_endpoint_path === "") {
     return {};
   }

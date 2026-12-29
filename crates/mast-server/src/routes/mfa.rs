@@ -17,13 +17,10 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::ApiJson;
-use crate::auth::{
-    AuthUser, create_session_after_mfa, require_step_up, require_strong_local_step_up,
-    set_cookie_headers,
-};
-use crate::dto::user_dto;
+use crate::auth::{AuthUser, needs_strong_factor, require_step_up, require_strong_local_step_up};
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, MfaChallengeBeginError};
+use crate::mfa_login::{LoginAttempt, SecondFactor};
+use crate::state::AppState;
 use crate::vault_keys::audit_user;
 
 const TOTP_ISSUER: &str = "MAST";
@@ -58,26 +55,9 @@ impl MfaFactor {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BadCodeStatus {
-    /// Unauthenticated login challenge completion (`/auth/mfa/verify`).
-    Unauthorized,
-    /// Authenticated mutation/step-up (`/auth/mfa/totp/disable`, `/auth/step-up/totp`, etc.)
-    /// so clients do not treat a mistyped code as an expired session cookie.
-    Forbidden,
-}
-
-impl BadCodeStatus {
-    fn err(self, message: impl Into<String>) -> ApiError {
-        match self {
-            Self::Unauthorized => ApiError::unauthorized(message),
-            Self::Forbidden => ApiError::forbidden(message),
-        }
-    }
-}
-
 enum VerifyFactorError {
-    BadCode(ApiError),
+    /// The message; whether it is a `401` or a `403` depends on who asked.
+    BadCode(&'static str),
     LockedOut(ApiError),
     Internal(ApiError),
 }
@@ -112,7 +92,6 @@ async fn verify_enabled_factor(
     user_id: &UserId,
     code: &str,
     allow_recovery: bool,
-    status: BadCodeStatus,
     now: i64,
 ) -> Result<VerifiedFactor, VerifyFactorError> {
     let Some(totp) = state
@@ -121,14 +100,10 @@ async fn verify_enabled_factor(
         .await
         .map_err(|e| VerifyFactorError::Internal(e.into()))?
     else {
-        return Err(VerifyFactorError::BadCode(
-            status.err("Invalid authentication code"),
-        ));
+        return Err(VerifyFactorError::BadCode("Invalid authentication code"));
     };
     if !totp.enabled {
-        return Err(VerifyFactorError::BadCode(
-            status.err("Invalid authentication code"),
-        ));
+        return Err(VerifyFactorError::BadCode("Invalid authentication code"));
     }
     if let Some(until) = totp.locked_until
         && until > now
@@ -158,9 +133,9 @@ async fn verify_enabled_factor(
                 secret_enc: totp.secret_enc,
             });
         }
-        return Err(VerifyFactorError::BadCode(status.err(
+        return Err(VerifyFactorError::BadCode(
             "This authentication code has already been used; wait for the next code",
-        )));
+        ));
     }
     if allow_recovery
         && let Some(hash) = hash_recovery_code(user_id, code)
@@ -196,9 +171,47 @@ async fn verify_enabled_factor(
         )
         .await;
     }
-    Err(VerifyFactorError::BadCode(
-        status.err("Invalid authentication code"),
-    ))
+    Err(VerifyFactorError::BadCode("Invalid authentication code"))
+}
+
+/// [`verify_enabled_factor`] for a signed-in User. A wrong code is a `403`, so that clients do
+/// not take it for an expired session, and is audited as `event_type`.
+async fn require_factor(
+    state: &AppState,
+    auth: &AuthUser,
+    code: &str,
+    allow_recovery: bool,
+    now: i64,
+    (event_type, reason, meta): (&str, &str, Value),
+) -> ApiResult<VerifiedFactor> {
+    let user_id = &auth.user.id;
+    match verify_enabled_factor(state, user_id, code, allow_recovery, now).await {
+        Ok(verified) => Ok(verified),
+        Err(VerifyFactorError::Internal(error) | VerifyFactorError::LockedOut(error)) => Err(error),
+        Err(VerifyFactorError::BadCode(message)) => {
+            audit_user(
+                &*state.store,
+                user_id,
+                event_type,
+                AuditDecision::Deny,
+                reason,
+                None,
+                None,
+                meta,
+            )
+            .await?;
+            Err(ApiError::forbidden(message))
+        }
+    }
+}
+
+/// The step-up for enrolling an authenticator app, which the User does not have yet.
+fn require_enrollment_step_up(state: &AppState, auth: &AuthUser) -> ApiResult<()> {
+    if auth.user.require_strong_auth {
+        require_strong_local_step_up(auth, state.step_up_window_ms)
+    } else {
+        require_step_up(auth, state.step_up_window_ms)
+    }
 }
 
 #[derive(Deserialize)]
@@ -218,66 +231,15 @@ pub async fn verify_login(
         return Err(ApiError::validation("challenge_id and code are required"));
     }
     let now = now_ms();
-    // Validate and acquire the challenge BEFORE allocating a per-challenge limiter key so
-    // unauthenticated callers with bogus IDs cannot grow the limiter map.
-    let lease = match state.begin_mfa_challenge(challenge_id) {
-        Ok(lease) => lease,
-        Err(MfaChallengeBeginError::Busy) => {
-            return Err(ApiError::conflict(
-                "MFA verification already in progress; try again",
-            ));
-        }
-        Err(MfaChallengeBeginError::NotFound) => {
-            // Return 401 with challenge_expired without allocating per-ID state or letting
-            // a global unknown-challenge bucket turn legitimate expired challenges into 429.
-            return Err(ApiError::mfa_challenge_expired(
-                "MFA challenge expired or invalid; please sign in again",
-            ));
-        }
-    };
-    state
-        .auth_limiter
-        .check_and_record(&format!("mfa_challenge:{challenge_id}"), now)?;
-    state
-        .auth_limiter
-        .check_and_record(&format!("mfa_user:{}", lease.user_id()), now)?;
-
-    let user_id = lease.user_id().clone();
-    let expected_password_hash = lease.expected_password_hash().to_owned();
-    let Some(user) = state
-        .store
-        .get_user_by_id(&user_id)
-        .await?
-        .filter(|u| u.disabled_at.is_none())
-    else {
-        let _ = lease.consume();
-        return Err(ApiError::mfa_challenge_expired(
-            "Invalid username or password",
-        ));
-    };
-    if user.password_hash.as_deref() != Some(expected_password_hash.as_str()) {
-        let _ = lease.consume();
-        return Err(ApiError::mfa_challenge_expired(
-            "Credentials changed; please sign in again",
-        ));
-    }
-
-    let verified = match verify_enabled_factor(
-        &state,
-        &user.id,
-        &code,
-        true,
-        BadCodeStatus::Unauthorized,
-        now,
-    )
-    .await
-    {
+    let attempt = LoginAttempt::begin(&state, challenge_id, now).await?;
+    let user_id = attempt.user().id.clone();
+    let verified = match verify_enabled_factor(&state, &user_id, &code, true, now).await {
         Ok(v) => v,
         Err(VerifyFactorError::Internal(err)) => return Err(err),
         Err(VerifyFactorError::LockedOut(err)) => {
             audit_user(
                 &*state.store,
-                &user.id,
+                &user_id,
                 "mfa.failed",
                 AuditDecision::Deny,
                 "MFA login blocked by temporary lockout",
@@ -288,50 +250,14 @@ pub async fn verify_login(
             .await?;
             return Err(err);
         }
-        Err(VerifyFactorError::BadCode(err)) => {
-            let remaining = lease.fail();
-            audit_user(
-                &*state.store,
-                &user.id,
-                "mfa.failed",
-                AuditDecision::Deny,
-                "invalid MFA verification code",
-                None,
-                None,
-                json!({ "flow": "login", "challenge_attempts_remaining": remaining }),
-            )
-            .await?;
-            if remaining == 0 {
-                return Err(ApiError::mfa_challenge_expired(
-                    "Too many failed verification attempts; please sign in again",
-                ));
-            }
-            return Err(err);
+        Err(VerifyFactorError::BadCode(message)) => {
+            let refusal = ApiError::unauthorized(message);
+            let reason = "invalid MFA verification code";
+            return Err(attempt.refuse(reason, None, refusal).await);
         }
     };
-
-    // Single-use claim: reject expired challenges before issuing a session.
-    let Some((claimed_user, claimed_hash)) = lease.consume() else {
-        return Err(ApiError::mfa_challenge_expired(
-            "MFA challenge expired or already used; please sign in again",
-        ));
-    };
-    if claimed_user != user.id || claimed_hash != expected_password_hash {
-        return Err(ApiError::mfa_challenge_expired("Invalid MFA challenge"));
-    }
-
-    let Some((session, cookie)) = create_session_after_mfa(
-        &state,
-        &user,
-        &expected_password_hash,
-        verified.factor.as_str(),
-    )
-    .await?
-    else {
-        return Err(ApiError::mfa_challenge_expired(
-            "Credentials changed; please sign in again",
-        ));
-    };
+    let method = verified.factor.as_str();
+    let (user, signed_in) = attempt.complete(SecondFactor::Code { method }).await?;
 
     let remaining = state.store.count_unused_recovery_codes(&user.id).await?;
     let event_type = match verified.factor {
@@ -367,24 +293,12 @@ pub async fn verify_login(
     )
     .await?;
 
-    Ok((
-        set_cookie_headers(cookie),
-        Json(json!({
-            "user": user_dto(&user),
-            "step_up_valid_until": session.step_up_at.unwrap_or(session.created_at) + state.step_up_window_ms,
-            "recovery_codes_remaining": remaining,
-        })),
-    )
-        .into_response())
+    Ok(signed_in.respond(&user, Some(remaining)))
 }
 
 /// `POST /api/v1/auth/mfa/totp/setup`: creates a pending encrypted TOTP secret for enrollment.
 pub async fn totp_setup(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Response> {
-    if auth.user.require_strong_auth {
-        require_strong_local_step_up(&auth, state.step_up_window_ms)?;
-    } else {
-        require_step_up(&auth, state.step_up_window_ms)?;
-    }
+    require_enrollment_step_up(&state, &auth)?;
     let secret = TotpSecret::generate();
     let suite_id = CryptoSuiteId::XChaCha20Poly1305V1;
     let secret_enc = encrypt_blob(
@@ -430,11 +344,7 @@ pub async fn totp_confirm(
     auth: AuthUser,
     ApiJson(body): ApiJson<CodeBody>,
 ) -> ApiResult<Response> {
-    if auth.user.require_strong_auth {
-        require_strong_local_step_up(&auth, state.step_up_window_ms)?;
-    } else {
-        require_step_up(&auth, state.step_up_window_ms)?;
-    }
+    require_enrollment_step_up(&state, &auth)?;
     let code = Zeroizing::new(body.code);
     let now = now_ms();
     state
@@ -533,34 +443,19 @@ pub async fn totp_disable(
     state
         .auth_limiter
         .check_and_record(&format!("mfa_disable:{}", auth.user.id), now)?;
-    let verified = match verify_enabled_factor(
+    let verified = require_factor(
         &state,
-        &auth.user.id,
+        &auth,
         &code,
         true,
-        BadCodeStatus::Forbidden,
         now,
+        (
+            "mfa.failed",
+            "invalid MFA code while disabling 2FA",
+            json!({ "flow": "disable" }),
+        ),
     )
-    .await
-    {
-        Ok(v) => v,
-        Err(VerifyFactorError::Internal(err)) => return Err(err),
-        Err(VerifyFactorError::LockedOut(err)) => return Err(err),
-        Err(VerifyFactorError::BadCode(err)) => {
-            audit_user(
-                &*state.store,
-                &auth.user.id,
-                "mfa.failed",
-                AuditDecision::Deny,
-                "invalid MFA code while disabling 2FA",
-                None,
-                None,
-                json!({ "flow": "disable" }),
-            )
-            .await?;
-            return Err(err);
-        }
-    };
+    .await?;
     let removed = state
         .store
         .disable_user_mfa(&auth.user.id, Some(&verified.secret_enc), true)
@@ -613,34 +508,19 @@ pub async fn regenerate_recovery_codes(
     state
         .auth_limiter
         .check_and_record(&format!("mfa_regen:{}", auth.user.id), now)?;
-    let verified = match verify_enabled_factor(
+    let verified = require_factor(
         &state,
-        &auth.user.id,
+        &auth,
         &code,
         true,
-        BadCodeStatus::Forbidden,
         now,
+        (
+            "mfa.failed",
+            "invalid MFA code while regenerating recovery codes",
+            json!({ "flow": "regenerate_recovery_codes" }),
+        ),
     )
-    .await
-    {
-        Ok(v) => v,
-        Err(VerifyFactorError::Internal(err)) => return Err(err),
-        Err(VerifyFactorError::LockedOut(err)) => return Err(err),
-        Err(VerifyFactorError::BadCode(err)) => {
-            audit_user(
-                &*state.store,
-                &auth.user.id,
-                "mfa.failed",
-                AuditDecision::Deny,
-                "invalid MFA code while regenerating recovery codes",
-                None,
-                None,
-                json!({ "flow": "regenerate_recovery_codes" }),
-            )
-            .await?;
-            return Err(err);
-        }
-    };
+    .await?;
     let (plaintext_codes, rows) = build_recovery_rows(&auth.user.id, now)?;
     let replaced = state
         .store
@@ -697,12 +577,10 @@ pub async fn update_mfa_policy(
     auth: AuthUser,
     ApiJson(body): ApiJson<MfaPolicyBody>,
 ) -> ApiResult<Json<Value>> {
-    let totp_enabled = state
-        .store
-        .get_user_totp(&auth.user.id)
-        .await?
-        .is_some_and(|t| t.enabled);
-    if !body.require_strong_auth || totp_enabled || auth.user.require_strong_auth {
+    // Read even when the answer cannot matter: nothing changes while the User's factors are
+    // unreadable.
+    let already_protected = needs_strong_factor(&state, &auth.user).await?;
+    if !body.require_strong_auth || already_protected {
         require_strong_local_step_up(&auth, state.step_up_window_ms)?;
     } else {
         require_step_up(&auth, state.step_up_window_ms)?;
@@ -748,34 +626,19 @@ pub async fn step_up_totp(
     state
         .auth_limiter
         .check_and_record(&format!("stepup:{}", auth.user.id), now)?;
-    match verify_enabled_factor(
+    require_factor(
         &state,
-        &auth.user.id,
+        &auth,
         &code,
         false,
-        BadCodeStatus::Forbidden,
         now,
+        (
+            "auth.step_up_failed",
+            "TOTP step-up failed",
+            json!({ "method": "totp" }),
+        ),
     )
-    .await
-    {
-        Ok(_) => {}
-        Err(VerifyFactorError::Internal(err)) => return Err(err),
-        Err(VerifyFactorError::LockedOut(err)) => return Err(err),
-        Err(VerifyFactorError::BadCode(err)) => {
-            audit_user(
-                &*state.store,
-                &auth.user.id,
-                "auth.step_up_failed",
-                AuditDecision::Deny,
-                "TOTP step-up failed",
-                None,
-                None,
-                json!({ "method": "totp" }),
-            )
-            .await?;
-            return Err(err);
-        }
-    }
+    .await?;
     state
         .store
         .update_session_step_up(&auth.session.id, now, "totp")

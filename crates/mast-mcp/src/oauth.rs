@@ -1481,7 +1481,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         };
         let payload = decode_secret(decrypt_record(
             &key,
-            &credential_envelope_aad(&credential)?,
+            &EnvelopeAad::for_credential(&credential)?,
             &sealed,
         )?)?;
         credential.wrapped_dek = sealed.wrapped_dek;
@@ -1594,7 +1594,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
         };
         let sealed = encrypt_record(
             &key,
-            &credential_envelope_aad(&credential)?,
+            &EnvelopeAad::for_credential(&credential)?,
             plaintext.expose_secret(),
         )?;
         credential.wrapped_dek = sealed.wrapped_dek;
@@ -1631,7 +1631,7 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             };
             let sealed = encrypt_record(
                 &key,
-                &credential_envelope_aad(&credential)?,
+                &EnvelopeAad::for_credential(&credential)?,
                 plaintext.expose_secret(),
             )?;
             credential.wrapped_dek = sealed.wrapped_dek;
@@ -1654,18 +1654,6 @@ impl<S: Store + ?Sized> OAuthManager<S> {
             }
         }
     }
-}
-
-/// Bind to the stable Service and Credential kind slot that the Store upserts atomically.
-pub fn credential_envelope_aad(credential: &Credential) -> MastResult<EnvelopeAad<'_>> {
-    Ok(EnvelopeAad {
-        schema_v: 1,
-        suite_id: credential.suite_id.clone(),
-        vault_id: credential.vault_id.as_str(),
-        record_id: credential.service_id.as_str(),
-        key_version: key_version(credential.key_version)?,
-        field: credential.credential_kind.as_str(),
-    })
 }
 
 fn flow_aad(service: &Service, state: &str, field: &str) -> Vec<u8> {

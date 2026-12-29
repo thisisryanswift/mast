@@ -15,7 +15,7 @@ import type { RotateVaultKeyResponse, VaultDto, VaultMemberDto, VaultMemberRole 
 
 const roleTone: Record<VaultMemberRole, BadgeTone> = { owner: "accent", editor: "info", member: "neutral" };
 
-export function RoleBadge({ role }: { role: VaultMemberRole }) {
+function RoleBadge({ role }: { role: VaultMemberRole }) {
   return (
     <Badge tone={roleTone[role]} aria-label={`Role ${role}`}>
       {role}
