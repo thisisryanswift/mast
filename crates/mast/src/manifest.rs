@@ -97,6 +97,7 @@ struct EditImpact {
     credentials_invalidated: bool,
     invalidated_credential_kinds: Vec<CredentialKind>,
     oauth_client_cleared: bool,
+    oauth_client_secret_cleared: bool,
     oauth_flows_cleared: bool,
     discovered_tools_cleared: bool,
     active_leases_revoked: u64,
@@ -143,14 +144,13 @@ struct SentPatch<'a> {
     proxy_config: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     oauth_client: Option<SentClient<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expected_service_revision: Option<&'a str>,
+    expected_service_revision: &'a str,
 }
 
 impl ServicePatch {
     fn body<'a>(
         &'a self,
-        expected_service_revision: Option<&'a str>,
+        expected_service_revision: &'a str,
         secret: impl Fn(&'a OAuthClient) -> Option<SentSecret<'a>>,
     ) -> SentPatch<'a> {
         SentPatch {
@@ -163,9 +163,10 @@ impl ServicePatch {
         }
     }
 
-    /// Asks what saving this would cost. Does not send the client secret.
-    async fn preview(&self, session: &Session, id: &str) -> Result<Value, String> {
-        let body = self.body(None, |client| {
+    /// Asks what saving this would cost the Service at `revision`. Does not send the client
+    /// secret.
+    async fn preview(&self, session: &Session, id: &str, revision: &str) -> Result<Value, String> {
+        let body = self.body(revision, |client| {
             let withheld = SentSecret::ClientSecretWithheld(true);
             client.secret.as_ref().map(|_| withheld)
         });
@@ -177,7 +178,7 @@ impl ServicePatch {
 
     /// Saves this, unless the Service is not at `revision` anymore.
     async fn save(&self, session: &Session, id: &str, revision: &str) -> Result<Value, String> {
-        let body = self.body(Some(revision), |client| {
+        let body = self.body(revision, |client| {
             let secret = client.secret.as_ref()?;
             Some(SentSecret::ClientSecret(secret.expose_secret()))
         });
@@ -346,21 +347,28 @@ async fn plan_services(session: &Session, manifest: &Manifest) -> Result<Vec<Ser
         let mut vaults = vaults["vaults"].as_array().into_iter().flatten();
         vaults.any(|v| v["slug"] == slug)
     };
-    let mut names = std::collections::HashSet::new();
+    // By Vault ID, because a Vault can be named by its ID or its slug. One that the manifest
+    // creates has no ID yet, and only its slug to go by.
+    let mut seen = std::collections::HashSet::new();
     for ms in &manifest.services {
-        if !names.insert((&ms.vault, &ms.slug)) {
+        let new_vault = manifest.vaults.iter().any(|v| v.slug == ms.vault);
+        let vault = if new_vault && !vault_exists(&ms.vault) {
+            None
+        } else {
+            Some(session.resolve_vault(&ms.vault).await?)
+        };
+        let vid = vault.as_ref().map(|v| id_of(v, "vault")).transpose()?;
+        let key = (vid.is_some(), vid.unwrap_or(&ms.vault).to_owned());
+        if !seen.insert((key, ms.slug.trim())) {
             return Err(format!(
                 "the manifest lists the Service {} more than once",
                 printable(&service_name(ms))
             ));
         }
-        let new_vault = manifest.vaults.iter().any(|v| v.slug == ms.vault);
-        if new_vault && !vault_exists(&ms.vault) {
+        let Some(vid) = vid else {
             plans.push(ServicePlan::Create);
             continue;
-        }
-        let v = session.resolve_vault(&ms.vault).await?;
-        let vid = id_of(&v, "vault")?;
+        };
         let listed = session
             .call_json(Method::GET, &format!("/vaults/{vid}/services"), None)
             .await?;
@@ -429,13 +437,25 @@ async fn plan_edit(
     if changes.is_empty() {
         return Ok(ServicePlan::Keep { service });
     }
-    let preview = patch.preview(session, id_of(&service, "service")?).await?;
+    // The changes were worked out from `service`, so they are for that revision and no other.
+    let name = printable(&service_name(ms));
+    let revision = service["service_revision"]
+        .as_str()
+        .filter(|revision| !revision.trim().is_empty())
+        .ok_or_else(|| format!("missing revision of the Service {name}; nothing was saved"))?;
+    let preview = patch
+        .preview(session, id_of(&service, "service")?, revision)
+        .await
+        .map_err(|e| format!("could not preview the edit of {name}, so nothing was saved: {e}"))?;
     let impact = EditImpact::parse(preview).ok_or_else(|| {
-        format!(
-            "the server did not say what editing {} costs; nothing was saved",
-            printable(&service_name(ms))
-        )
+        format!("the server did not say what editing {name} costs; nothing was saved")
     })?;
+    if impact.service_revision != revision {
+        return Err(format!(
+            "the Service {name} changed while the manifest was compared with it; nothing was \
+             saved. Run the command again"
+        ));
+    }
     Ok(ServicePlan::Edit {
         service,
         patch,
@@ -468,7 +488,9 @@ impl EditImpact {
         let kinds = &impact.invalidated_credential_kinds;
         let consistent = !impact.service_revision.trim().is_empty()
             && impact.credentials_invalidated != kinds.is_empty()
-            && impact.oauth_client_cleared == kinds.contains(&CredentialKind::Oauth21Client);
+            && impact.oauth_client_cleared == kinds.contains(&CredentialKind::Oauth21Client)
+            // A deleted client is not one that lost its secret.
+            && !(impact.oauth_client_cleared && impact.oauth_client_secret_cleared);
         consistent.then_some(impact)
     }
 
@@ -481,6 +503,11 @@ impl EditImpact {
         }
         for kind in &self.invalidated_credential_kinds {
             effects.push(format!("deletes its stored {}", kind_name(*kind)));
+        }
+        if self.oauth_client_secret_cleared {
+            let effect = "deletes the client secret of its static OAuth client, which becomes a \
+                          public client";
+            effects.push(effect.into());
         }
         if self.active_leases_revoked > 0 {
             let leases = count(self.active_leases_revoked, "active Lease");

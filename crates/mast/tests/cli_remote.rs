@@ -1107,6 +1107,7 @@ async fn apply_says_what_an_edit_costs_before_saving_it() {
         "credentials_invalidated": false,
         "invalidated_credential_kinds": [],
         "oauth_client_cleared": false,
+        "oauth_client_secret_cleared": false,
         "oauth_flows_cleared": false,
         "discovered_tools_cleared": false,
         "active_leases_revoked": 1,
@@ -1201,6 +1202,80 @@ async fn apply_names_each_kind_of_credential_an_edit_deletes() {
         "{warned}"
     );
     std::fs::remove_file(manifest).unwrap();
+}
+
+/// The Service `api` has an OAuth client with a secret and nothing else to lose.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_asks_before_an_oauth_client_loses_its_secret() {
+    let (base, _server) = start_server().await;
+    let add = "service add --vault personal --slug api --name API --kind http_upstream \
+               --auth-mode oauth21 --upstream-url https://api.example.test \
+               --oauth-client-id-env CLIENT_ID --oauth-client-secret-env CLIENT_SECRET \
+               --oauth-authorize-url https://auth.example.test/authorize \
+               --oauth-token-url https://auth.example.test/token";
+    let add: Vec<_> = add.split_whitespace().collect();
+    let env = [("CLIENT_ID", "cid"), ("CLIENT_SECRET", SECRET_API_TOKEN)];
+    run_mast(&base, &add, &env).await;
+    let has_secret = async || {
+        let listed = run_mast_json(&base, &["service", "list", "--vault", "personal"], &[]).await;
+        listed["services"][0]["oauth_client"]["has_client_secret"].clone()
+    };
+    assert_eq!(has_secret().await, true);
+    // The new client has the User's name for an ID, which is in the environment anyway.
+    let path = std::env::temp_dir().join(format!("mast-oauth-{}.json", mast_core::VaultId::new()));
+    let manifest = json!({"services": [{
+        "vault": "personal", "slug": "api", "display_name": "API",
+        "service_kind": "http_upstream", "auth_mode": "oauth21",
+        "upstream_url": "https://api.example.test", "oauth_client_id_env": "MAST_USERNAME",
+        "oauth_authorize_url": "https://auth.example.test/authorize",
+        "oauth_token_url": "https://auth.example.test/token",
+    }]});
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    let apply = ["apply", "-f", path.to_str().unwrap()];
+    let plan = run_mast_json(&base, &[&apply[..], &["--dry-run"]].concat(), &[]).await;
+    let impact = &plan["services"][0]["impact"];
+    assert_eq!(impact["oauth_client_secret_cleared"], true, "{plan}");
+    assert_eq!(impact["credentials_invalidated"], false, "{plan}");
+
+    let (saved, seen) = run_mast_on_terminal(&base, &apply, "n\n").await;
+    assert!(!saved, "{seen}");
+    let warning = "deletes the client secret of its static OAuth client";
+    assert!(seen.contains(warning), "{seen}");
+    assert_eq!(has_secret().await, true);
+    let (saved, seen) = run_mast_on_terminal(&base, &apply, "y\n").await;
+    assert!(saved, "{seen}");
+    assert_eq!(has_secret().await, false);
+    // Now there is no secret to lose.
+    let (saved, seen) = run_mast_on_terminal(&base, &apply, "n\n").await;
+    assert!(saved, "{seen}");
+    assert!(!seen.contains(warning), "{seen}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_refuses_a_service_listed_twice_however_its_vault_is_spelled() {
+    let (base, _server) = start_server().await;
+    let vaults = run_mast_json(&base, &["vault", "list"], &[]).await;
+    let id = vaults["vaults"][0]["id"].as_str().unwrap();
+    let service = |vault: &str| {
+        json!({"vault": vault, "slug": "api", "display_name": "API", "auth_mode": "none",
+               "service_kind": "http_upstream", "upstream_url": "https://api.example.test"})
+    };
+    let path = std::env::temp_dir().join(format!("mast-twice-{}.json", mast_core::VaultId::new()));
+    for (first, second) in [("personal", id), ("new", "new")] {
+        let manifest = json!({
+            "vaults": [{"slug": "new", "display_name": "New"}],
+            "services": [service(first), service(second)],
+        });
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let error = run_mast_err(&base, &["apply", "-f", path.to_str().unwrap()]).await;
+        assert!(error.contains("more than once"), "{error}");
+        let vaults = run_mast_json(&base, &["vault", "list"], &[]).await;
+        assert_eq!(vaults["vaults"].as_array().unwrap().len(), 1);
+        assert_eq!(vaults["vaults"][0]["service_count"], 0);
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1966,9 +2041,14 @@ mod sessions {
         let contradictory = json!({
             "service_revision": "r", "hosts_widened": false, "credentials_invalidated": false,
             "invalidated_credential_kinds": ["generic_login"], "oauth_client_cleared": false,
-            "oauth_flows_cleared": false, "discovered_tools_cleared": false,
-            "active_leases_revoked": 0, "pending_approvals_expired": 0,
+            "oauth_client_secret_cleared": false, "oauth_flows_cleared": false,
+            "discovered_tools_cleared": false, "active_leases_revoked": 0,
+            "pending_approvals_expired": 0,
         });
+        // Complete and free of cost, but not about the Service the CLI had listed.
+        let mut moved = contradictory.clone();
+        moved["invalidated_credential_kinds"] = json!([]);
+        moved["service_revision"] = json!("another");
         for (status, answer) in [
             (
                 404,
@@ -1977,6 +2057,11 @@ mod sessions {
             (200, incomplete.to_string()),
             (200, "{}".to_owned()),
             (200, contradictory.to_string()),
+            (200, moved.to_string()),
+            (
+                409,
+                r#"{"error":{"code":"conflict","message":"the Service changed"}}"#.to_owned(),
+            ),
         ] {
             let previews = Requests::default();
             let seen = previews.clone();
@@ -1984,7 +2069,7 @@ mod sessions {
                 let vault = json!({ "id": "v1", "slug": "ops", "display_name": "Old",
                                     "unmatched_host_policy": "deny" });
                 let service = json!({ "id": "s1", "slug": "api", "auth_mode": "oauth21",
-                                      "has_credential": false });
+                                      "has_credential": false, "service_revision": "r" });
                 Some(match path {
                     "/auth/me" => reply(200, me()),
                     "/vaults" => reply(200, json!({ "vaults": [vault] }).to_string()),
@@ -2016,6 +2101,7 @@ mod sessions {
             let args = ["apply", "-f", manifest.to_str().unwrap(), "--yes"];
             let error = m.err(&args, &env).await;
             assert!(!error.contains(SECRET), "the client secret was printed");
+            assert!(error.contains("nothing was saved"), "{error}");
             let last = requests.lock().unwrap().last().cloned();
             // Not even the Vault, which the manifest renames.
             assert_eq!(
@@ -2026,7 +2112,8 @@ mod sessions {
             let sent: Value = serde_json::from_str(&previews.lock().unwrap()[0]).unwrap();
             let client = json!({ "client_id": "cid", "client_secret_withheld": true,
                                  "token_auth_method": "basic" });
-            assert_eq!(sent, json!({ "oauth_client": client }));
+            let expected = json!({ "oauth_client": client, "expected_service_revision": "r" });
+            assert_eq!(sent, expected);
         }
     }
 
