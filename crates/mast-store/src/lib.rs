@@ -13,6 +13,8 @@ mod rows;
 mod store;
 pub mod traits;
 
+pub use traits::{LeaseClaim, LeaseRef};
+
 pub use repos::grants::resolve_rules;
 pub use store::SqliteStore;
 #[cfg(feature = "test-support")]
@@ -22,8 +24,7 @@ pub use traits::{
     ApprovalOutcome, ApprovalRepo, ApprovalSummary, AuditListFilter, AuditRepo, BundleRepo,
     CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
     GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, InboundOAuthRepo, InviteRepo,
-    LeaseClaim, LeaseRef, MAX_POLICY_BYTES, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo,
-    OidcRepo, PasswordChange, PendingOverview, ReencryptedCredential, ReviewedCall,
-    RuleConstraints, RuleDraft, ServicePatch, ServiceRepo, Store, UserPqKeyRepo, UserRepo,
-    VaultMemberRepo, VaultRepo,
+    MAX_POLICY_BYTES, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo, OidcRepo, PasswordChange,
+    PendingOverview, ReencryptedCredential, ReviewedCall, RuleConstraints, RuleDraft, ServicePatch,
+    ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
 };
