@@ -1,4 +1,10 @@
-import { managementRequest, queryString, readErrorResponse, type HttpMethod } from "@mast/sdk";
+import {
+  managementRequest,
+  queryString,
+  readErrorResponse,
+  serviceEditPreviewRequest,
+  type HttpMethod,
+} from "@mast/sdk";
 import type * as T from "./types";
 
 const API_BASE = "/api/v1";
@@ -181,6 +187,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     getService: (id: string) => get<T.ServiceResponse>(`/services/${enc(id)}`),
     patchService: (id: string, b: T.PatchServiceRequest) =>
       patch<T.ServiceResponse>(`/services/${enc(id)}`, b),
+    /** What `patchService` would cost with the same edit. Saves nothing and leaves out the client secret. */
+    previewServiceEdit: (id: string, edit: T.PatchServiceRequest) =>
+      post<T.ServiceEditPreviewResponse>(`/services/${enc(id)}/edit-preview`, serviceEditPreviewRequest(edit)),
     deleteService: (id: string) => del(`/services/${enc(id)}`),
     /** Contacts the provider, so pass a `signal` to give up on it. */
     oauthMetadata: (id: string, signal?: AbortSignal) =>

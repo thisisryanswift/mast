@@ -9,6 +9,7 @@ import {
   type HttpMethod,
   type HttpOptions,
 } from "./http.js";
+import { serviceEditPreviewRequest } from "./services.js";
 import type * as T from "./types.js";
 
 const SESSION_COOKIE = "mast_session";
@@ -115,6 +116,17 @@ export class MastAdminClient {
   }
   getService(id: string) {
     return this.#get<T.ServiceResponse>(`/services/${enc(id)}`);
+  }
+  /** What `patchService` would cost with the same edit. Saves nothing and leaves out the client secret. */
+  previewServiceEdit(id: string, edit: T.PatchServiceRequest) {
+    return this.#post<T.ServiceEditPreviewResponse>(
+      `/services/${enc(id)}/edit-preview`,
+      serviceEditPreviewRequest(edit),
+    );
+  }
+  /** Needs a recent step-up. Can delete Credentials: see `previewServiceEdit`. */
+  patchService(id: string, edit: T.PatchServiceRequest) {
+    return this.#patch<T.ServiceResponse>(`/services/${enc(id)}`, edit);
   }
   /** Scopes an OAuth 2.1 Service's provider offers. Needs the Vault `owner` or `editor` role. */
   oauthMetadata(serviceId: string) {

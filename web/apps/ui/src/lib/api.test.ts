@@ -266,6 +266,15 @@ describe("api client", () => {
     expect(api.oidcLoginUrl("google work")).toBe("/api/v1/auth/oidc/login?provider=google+work");
   });
 
+  it("previews a Service edit without its client secret", async () => {
+    const fetch = vi.fn().mockResolvedValue(jsonResponse(200, { service_revision: "r" }));
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
+    await api.previewServiceEdit("s1", { oauth_client: { client_id: "c", client_secret: "never-previewed" } });
+    const [url, init] = fetch.mock.calls[0]! as [string, RequestInit];
+    expect(`${init.method} ${url}`).toBe("POST /api/v1/services/s1/edit-preview");
+    expect(JSON.parse(init.body as string)).toEqual({ oauth_client: { client_id: "c", client_secret_withheld: true } });
+  });
+
   it("downloads the MITM CA PEM and maps a disabled proxy to not_found", async () => {
     const fetch = vi
       .fn()

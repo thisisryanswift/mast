@@ -18,6 +18,7 @@ import type {
   PolicyRuleInput,
   RuleRef,
   ServiceDto,
+  ServiceEditPreviewResponse,
   ToolAccess,
   ToolCategory,
   ToolPresetDto,
@@ -66,6 +67,21 @@ export function renderWithAuth(ui: ReactElement, api: ApiClient, route: string, 
       </MemoryRouter>
     </ApiProvider>,
   );
+}
+
+/** An edit that costs nothing, but for `over`. */
+export function editImpact(over: Partial<ServiceEditPreviewResponse> = {}): ServiceEditPreviewResponse {
+  return {
+    service_revision: "rev-1",
+    hosts_widened: false,
+    credentials_invalidated: false,
+    oauth_client_cleared: false,
+    oauth_flows_cleared: false,
+    discovered_tools_cleared: false,
+    active_leases_revoked: 0,
+    pending_approvals_expired: 0,
+    ...over,
+  };
 }
 
 export function user(over: Partial<UserDto> = {}): UserDto {

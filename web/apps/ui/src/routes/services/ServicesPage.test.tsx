@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { Route, Routes } from "react-router-dom";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { renderWithApi, service, stubApi, vault } from "@/test/utils";
-import type { ApiClient } from "@/lib/api";
-import type { ServiceDto } from "@/lib/types";
+import { editImpact, renderWithApi, service, stubApi, vault } from "@/test/utils";
+import { ApiError, type ApiClient } from "@/lib/api";
+import type { PatchServiceRequest, ServiceDto } from "@/lib/types";
 import { ServicesPage } from "./ServicesPage";
 
 const proxySvc = service({
@@ -23,6 +23,7 @@ function renderPage(services: ServiceDto[], extra: Parameters<typeof stubApi>[0]
   const api = stubApi({
     listVaults: async () => ({ vaults: [vault()] }),
     listServices: async () => ({ services }),
+    previewServiceEdit: async () => editImpact(),
     ...extra,
   });
   renderWithApi(
@@ -46,7 +47,6 @@ describe("ServicesPage — Slice 3 kinds", () => {
   });
 
   it("explains a disabled MITM proxy when the CA cert is 404", async () => {
-    const { ApiError } = await import("@/lib/api");
     renderPage([proxySvc], {
       downloadCaCert: async () => {
         throw new ApiError(404, "not_found", "Not found");
@@ -101,6 +101,7 @@ describe("ServicesPage — management", () => {
   it("warns that changing upstream_url invalidates the Credential, and PATCHes only changed fields", async () => {
     const api = renderPage([proxySvc], {
       patchService: async () => ({ service: { ...proxySvc, upstream_url: "https://api.other.test" } }),
+      previewServiceEdit: async () => editImpact({ credentials_invalidated: true, hosts_widened: true }),
     });
     const card = await screen.findByRole("generic", { name: "Service OpenAI" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit OpenAI" }));
@@ -108,10 +109,15 @@ describe("ServicesPage — management", () => {
     const url = within(dialog).getByLabelText("Upstream URL");
     await userEvent.clear(url);
     await userEvent.type(url, "https://api.other.test");
-    expect(within(dialog).getByText(/invalidates stored credentials/i)).toBeInTheDocument();
+    expect(await within(dialog).findByText(/invalidates stored credentials/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/rotate the credential after saving/i)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
-    expect(api.patchService).toHaveBeenCalledWith("http1", { upstream_url: "https://api.other.test" });
+    expect(api.previewServiceEdit).toHaveBeenLastCalledWith("http1", { upstream_url: "https://api.other.test" });
+    expect(api.patchService).toHaveBeenCalledWith("http1", {
+      upstream_url: "https://api.other.test",
+      expected_service_revision: "rev-1",
+    });
   });
 
   it("edits HTTP proxy allowed_hosts/path_prefix and OAuth client credentials from Edit Service", async () => {
@@ -146,6 +152,7 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
     expect(api.patchService).toHaveBeenCalledWith("td1", {
+      expected_service_revision: "rev-1",
       proxy_config: { allowed_hosts: ["api.todoist.com", "*.todoist.com"] },
       oauth_client: {
         client_id: "cid-123",
@@ -170,14 +177,18 @@ describe("ServicesPage — management", () => {
       allowed_hosts: ["www.googleapis.com"],
       discovered_tools: [],
     });
-    renderPage([connectedOAuth]);
+    renderPage([connectedOAuth], {
+      previewServiceEdit: async (_id: string, edit: PatchServiceRequest) =>
+        editImpact({ credentials_invalidated: edit.proxy_config?.allowed_hosts?.length === 2 }),
+    });
     const card = await screen.findByRole("generic", { name: "Service Google" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Google" }));
     const dialog = await screen.findByRole("dialog", { name: "Edit Google" });
 
     expect(within(dialog).queryByText(/invalidates stored credentials/i)).not.toBeInTheDocument();
     await userEvent.type(within(dialog).getByLabelText(/allowed hosts/i), ", gmail.googleapis.com");
-    expect(within(dialog).getByText(/invalidates stored credentials/i)).toBeInTheDocument();
+    expect(await within(dialog).findByText(/invalidates stored credentials/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/reconnect oauth 2\.1 after saving/i)).toBeInTheDocument();
   });
 
   it("blocks submit when OAuth fields are filled with blank Client ID or Basic auth lacks secret", async () => {
@@ -238,6 +249,7 @@ describe("ServicesPage — management", () => {
     });
     const api = renderPage([prefilled], {
       patchService: async () => ({ service: prefilled }),
+      previewServiceEdit: async () => editImpact({ credentials_invalidated: true }),
     });
     const card = await screen.findByRole("generic", { name: "Service Todoist 3" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 3" }));
@@ -248,14 +260,16 @@ describe("ServicesPage — management", () => {
     expect(within(dialog).getByLabelText("Scopes")).toHaveValue("data:read");
     // Merely expanding the disclosure to inspect fields must NOT warn about invalidating tokens
     expect(within(dialog).queryByText(/invalidates stored credentials/i)).not.toBeInTheDocument();
+    expect(api.previewServiceEdit).not.toHaveBeenCalled();
 
     await userEvent.type(within(dialog).getByLabelText("Scopes"), " task:add");
-    expect(within(dialog).getByText(/invalidates stored credentials/i)).toBeInTheDocument();
+    expect(await within(dialog).findByText(/invalidates stored credentials/i)).toBeInTheDocument();
     // Collapsing after editing must keep unsaved changes visible and STILL submit them on Save
     await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
     expect(within(dialog).getByText("Unsaved changes")).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
     expect(api.patchService).toHaveBeenCalledWith("td3", {
+      expected_service_revision: "rev-1",
       oauth_client: {
         client_id: "cid-existing",
         preserve_client_secret: true,
@@ -291,6 +305,7 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
     expect(api.patchService).toHaveBeenCalledWith("td5", {
+      expected_service_revision: "rev-1",
       oauth_client: {
         client_id: "cid-existing",
         preserve_client_secret: true,
@@ -337,12 +352,112 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
     expect(api.patchService).toHaveBeenCalledWith("td4", {
+      expected_service_revision: "rev-1",
       oauth_client: {
         client_id: "cid-existing",
         scopes: ["data:read"],
         authorize_url: "https://app.todoist.com/oauth/authorize",
         token_url: "https://other.example.com/oauth/token",
       },
+    });
+  });
+
+  /** Opens the dialog of `proxySvc` and moves it to another host. */
+  async function moveOpenAi(extra: Parameters<typeof stubApi>[0]) {
+    const api = renderPage([proxySvc], { patchService: async () => ({ service: proxySvc }), ...extra });
+    await userEvent.click(await screen.findByRole("button", { name: "Edit OpenAI" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit OpenAI" }));
+    await userEvent.clear(dialog.getByLabelText("Upstream URL"));
+    await userEvent.type(dialog.getByLabelText("Upstream URL"), "https://api.other.test");
+    return { api, dialog, save: () => userEvent.click(dialog.getByRole("button", { name: /save changes/i })) };
+  }
+
+  it("lists everything the server says an edit costs", async () => {
+    const { dialog } = await moveOpenAi({
+      previewServiceEdit: async () =>
+        editImpact({
+          hosts_widened: true,
+          credentials_invalidated: true,
+          oauth_client_cleared: true,
+          oauth_flows_cleared: true,
+          discovered_tools_cleared: true,
+          active_leases_revoked: 1,
+          pending_approvals_expired: 3,
+        }),
+    });
+    const alert = await dialog.findByRole("alert");
+    expect(within(alert).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "Lets this Service reach a host it cannot reach now.",
+      "Deletes the stored static OAuth client and current token. Re-enter your OAuth client credentials before reconnecting.",
+      "Revokes 1 active Lease.",
+      "Expires 3 pending Approval Requests.",
+      "Cancels the OAuth 2.1 enrollment in progress.",
+      "Clears the discovered tools until they are synced again.",
+    ]);
+  });
+
+  it("warns about Leases even if no Credential is lost", async () => {
+    const { dialog } = await moveOpenAi({
+      previewServiceEdit: async () => editImpact({ hosts_widened: true, active_leases_revoked: 2 }),
+    });
+    expect(await dialog.findByText("This change has side effects")).toBeInTheDocument();
+    expect(dialog.getByText("Revokes 2 active Leases.")).toBeInTheDocument();
+    expect(dialog.queryByText(/invalidates stored credentials/i)).not.toBeInTheDocument();
+  });
+
+  it("shows an impact that was not seen yet instead of saving", async () => {
+    const { api, dialog, save } = await moveOpenAi({
+      previewServiceEdit: async () => editImpact({ credentials_invalidated: true }),
+    });
+    await save();
+    expect(await dialog.findByText(/review the impact below/i)).toBeInTheDocument();
+    expect(dialog.getByText(/invalidates stored credentials/i)).toBeInTheDocument();
+    expect(api.patchService).not.toHaveBeenCalled();
+    await save();
+    expect(api.patchService).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves nothing while the impact is unknown", async () => {
+    let known = false;
+    const { api, dialog, save } = await moveOpenAi({
+      previewServiceEdit: async () => {
+        if (!known) throw new ApiError(422, "validation_error", "upstream_url is not a valid URL");
+        return editImpact();
+      },
+    });
+    expect(await dialog.findByText("The impact of this change is unknown")).toBeInTheDocument();
+    expect(dialog.getByText("upstream_url is not a valid URL")).toBeInTheDocument();
+    await save();
+    expect(await dialog.findByText(/nothing was saved/i)).toBeInTheDocument();
+    expect(api.patchService).not.toHaveBeenCalled();
+    known = true;
+    await save();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.patchService).toHaveBeenCalledTimes(1);
+  });
+
+  it("previews again when the Service changed after the preview", async () => {
+    let revision = 1;
+    const { api, dialog, save } = await moveOpenAi({
+      previewServiceEdit: async () =>
+        editImpact({ service_revision: `rev-${revision}`, active_leases_revoked: revision }),
+      patchService: async (_id: string, edit: PatchServiceRequest) => {
+        if (edit.expected_service_revision === "rev-1") {
+          revision = 2;
+          throw new ApiError(409, "conflict", "the Service changed since this edit was reviewed; review it again");
+        }
+        return { service: proxySvc };
+      },
+    });
+    expect(await dialog.findByText("Revokes 1 active Lease.")).toBeInTheDocument();
+    await save();
+    expect(await dialog.findByText(/changed since this edit was reviewed/i)).toBeInTheDocument();
+    expect(await dialog.findByText("Revokes 2 active Leases.")).toBeInTheDocument();
+    await save();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.patchService).toHaveBeenLastCalledWith("http1", {
+      upstream_url: "https://api.other.test",
+      expected_service_revision: "rev-2",
     });
   });
 

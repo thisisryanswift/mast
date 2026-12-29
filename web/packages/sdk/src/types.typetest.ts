@@ -23,6 +23,8 @@ import type {
   PutGrantRulesRequest,
   RotateCredentialRequest,
   ServiceDto,
+  ServiceEditPreviewRequest,
+  ServiceEditPreviewResponse,
   ServicePresetsResponse,
 } from "./index.js";
 
@@ -197,6 +199,21 @@ export const patchedClients: PatchServiceRequest[] = [
 export const patchWithoutSecret: PatchServiceRequest = { oauth_client: { client_id: "c", token_auth_method: "basic" } };
 // @ts-expect-error saying outright that the stored one is not kept changes nothing
 export const patchDroppedSecret: PatchServiceRequest = { oauth_client: { client_id: "c", preserve_client_secret: false, token_auth_method: "basic" } };
+
+export const editPreviews: ServiceEditPreviewRequest[] = [
+  {},
+  { upstream_url: "https://api.example.com", expected_service_revision: "s" },
+  { oauth_client: { client_id: "c", preserve_client_secret: true } },
+  { oauth_client: { client_id: "c", client_secret_withheld: true, token_auth_method: "basic" } },
+];
+// @ts-expect-error a preview is not told the secret
+export const previewedSecret: ServiceEditPreviewRequest = { oauth_client: { client_id: "c", client_secret: "x" } };
+// @ts-expect-error and nothing can be saved without it
+export const savedWithheld: PatchServiceRequest = { oauth_client: { client_id: "c", client_secret_withheld: true } };
+export const saveReviewed = (preview: ServiceEditPreviewResponse): PatchServiceRequest => ({
+  enabled: true,
+  expected_service_revision: preview.service_revision,
+});
 
 /** `audit_redaction_mode` has a default. */
 export const defaultRedaction: CreateServiceRequest = { slug: "s", display_name: "S", service_kind: "ssh_target", auth_mode: "none" };

@@ -137,6 +137,39 @@ describe("MastAdminClient", () => {
     ]);
   });
 
+  it("previews an edit without its client secret, then saves it whole", async () => {
+    const impact = { service_revision: "rev", credentials_invalidated: true };
+    const fetch = vi.fn<FetchLike>(async () => json(200, impact));
+    const c = new MastAdminClient({ baseUrl: BASE, fetch });
+    const oauth_client = { client_id: "c", client_secret: "never-previewed", token_auth_method: "basic" as const };
+    const edit = { display_name: "New", oauth_client };
+
+    const { service_revision } = await c.previewServiceEdit("s/1", edit);
+    await c.patchService("s/1", { ...edit, expected_service_revision: service_revision });
+
+    const [preview, patch] = fetch.mock.calls;
+    expect(`${preview![1]!.method} ${preview![0]}`).toBe(`POST ${BASE}/api/v1/services/s%2F1/edit-preview`);
+    expect(new Headers(preview![1]!.headers).get("x-mast-csrf")).toBe("1");
+    expect(JSON.parse(preview![1]!.body as string)).toEqual({
+      display_name: "New",
+      oauth_client: { client_id: "c", token_auth_method: "basic", client_secret_withheld: true },
+    });
+    expect(`${patch![1]!.method} ${patch![0]}`).toBe(`PATCH ${BASE}/api/v1/services/s%2F1`);
+    expect(JSON.parse(patch![1]!.body as string)).toEqual({ ...edit, expected_service_revision: "rev" });
+  });
+
+  it("previews a public or unchanged client secret as what it is", async () => {
+    const fetch = vi.fn<FetchLike>(async () => json(200, {}));
+    const c = new MastAdminClient({ baseUrl: BASE, fetch });
+    const edits = [
+      { proxy_config: { allowed_hosts: ["a.example.com"] } },
+      { oauth_client: { client_id: "c" } },
+      { oauth_client: { client_id: "c", preserve_client_secret: true as const } },
+    ];
+    for (const edit of edits) await c.previewServiceEdit("s1", edit);
+    expect(fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string))).toEqual(edits);
+  });
+
   it("reads OAuth scope metadata and starts OAuth with the chosen scopes", async () => {
     const metadata = {
       scopes_supported: ["mail.read", "cards:read"],

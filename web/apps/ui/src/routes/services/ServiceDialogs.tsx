@@ -8,6 +8,7 @@ import { Alert } from "@/components/ui/alert";
 import { Field, Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
+import { ApiError } from "@/lib/api";
 import { splitList } from "@/lib/format";
 import { useAction } from "@/lib/hooks";
 import type {
@@ -21,6 +22,7 @@ import type {
 import { BreakGlassToggle } from "./AddService";
 import { OAuthClientFields, patchOAuthClientInput } from "./OAuthClientFields";
 import { SshCaKeyPanel } from "./SshCaKey";
+import { EditImpactAlert, useEditPreview } from "./editPreview";
 
 /** Which credential shape `PUT /services/:id/credential` expects for this Service. */
 type RotationKind = "ssh_ca" | "generic_login" | "static_secret" | null;
@@ -30,16 +32,6 @@ export function rotationKind(s: ServiceDto): RotationKind {
   if (s.service_kind === "generic_secret" || s.auth_mode === "http_basic") return "generic_login";
   if (s.auth_mode === "static_bearer" || s.auth_mode === "static_header") return "static_secret";
   return null; // oauth21 → Reconnect; none → nothing to rotate
-}
-
-function upstreamHostOf(url: string | null | undefined): string[] {
-  if (!url) return [];
-  try {
-    const h = new URL(url).hostname.trim().toLowerCase();
-    return h ? [h] : [];
-  } catch {
-    return [];
-  }
 }
 
 export function EditServiceDialog({
@@ -104,10 +96,6 @@ function EditServicePanel({
   const hostsChanged =
     isHttp &&
     (initialHosts.length !== nextHosts.length || initialHosts.some((h, idx) => h !== nextHosts[idx]));
-  // Compare effective allowed host sets (empty falls back to the upstream host).
-  const prevEffectiveHosts = initialHosts.length > 0 ? initialHosts : upstreamHostOf(service.upstream_url);
-  const nextEffectiveHosts = nextHosts.length > 0 ? nextHosts : upstreamHostOf(f.upstream_url.trim() || service.upstream_url);
-  const hostsWidened = hostsChanged && nextEffectiveHosts.some((h) => !prevEffectiveHosts.includes(h));
   const pathPrefixChanged = isHttp && (service.path_prefix ?? "") !== f.path_prefix.trim();
 
   const nextScopes = splitList(f.scopes);
@@ -142,10 +130,9 @@ function EditServicePanel({
   const canPreserveExistingSecret =
     Boolean(initialOAuth?.has_client_secret) && !(hasUrl && urlChanged) && !secretIdentityChanged;
   const willKeepExistingSecret = canPreserveExistingSecret && !f.client_secret && !f.clear_client_secret;
-  const invalidatesTokens = service.has_credential && ((hasUrl && urlChanged) || hostsWidened || oauthReplacing);
-  const invalidatesStaticClient = isOAuth && hasStoredClient && hasUrl && urlChanged && !oauthReplacing;
 
-  const save = useAction(async () => {
+  /** The changed fields only. Throws while the OAuth client is incomplete. */
+  const changes = (): PatchServiceRequest => {
     const b: PatchServiceRequest = {};
     if (f.display_name.trim() !== service.display_name) b.display_name = f.display_name.trim();
     if (hasUrl && urlChanged) b.upstream_url = f.upstream_url.trim();
@@ -166,9 +153,29 @@ function EditServicePanel({
       }
       b.oauth_client = patchOAuthClientInput(f, willKeepExistingSecret);
     }
+    return b;
+  };
+  let edit: PatchServiceRequest | null = null;
+  let incomplete: unknown = null;
+  try {
+    const changed = changes();
+    if (Object.keys(changed).length > 0) edit = changed;
+  } catch (e) {
+    incomplete = e;
+  }
+  const preview = useEditPreview(service.id, edit);
 
-    if (Object.keys(b).length === 0) return close();
-    onSaved((await api.patchService(service.id, b)).service);
+  const save = useAction(async () => {
+    if (incomplete) throw incomplete;
+    if (!edit) return close();
+    const { service_revision } = await preview.review();
+    try {
+      onSaved((await api.patchService(service.id, { ...edit, expected_service_revision: service_revision })).service);
+    } catch (e) {
+      // Someone else changed the Service: show what the edit costs now before it is tried again.
+      if (e instanceof ApiError && e.code === "conflict") preview.refresh();
+      throw e;
+    }
     close();
   });
 
@@ -296,22 +303,7 @@ function EditServicePanel({
             )}
           </div>
         )}
-        {(invalidatesTokens || invalidatesStaticClient) && (
-          <Alert tone="warning" title="This change invalidates stored Credentials">
-            {invalidatesStaticClient ? (
-              <>
-                Changing the upstream URL deletes the stored static OAuth client
-                {service.has_credential ? " and current token" : ""}. Re-enter your OAuth client credentials before
-                reconnecting.
-              </>
-            ) : (
-              <>
-                Changing the upstream URL, widening allowed hosts, or updating the OAuth client revokes the current
-                token. You’ll need to {isOAuth ? "reconnect OAuth 2.1" : "rotate the Credential"} after saving.
-              </>
-            )}
-          </Alert>
-        )}
+        <EditImpactAlert service={service} answer={preview.answer} />
         <Field label="Audit redaction">
           {(id) => (
             <Select id={id} value={f.audit_redaction_mode} onChange={(e) => setF((s) => ({ ...s, audit_redaction_mode: e.target.value as AuditRedactionMode }))}>

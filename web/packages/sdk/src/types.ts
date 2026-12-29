@@ -581,6 +581,35 @@ export type PatchServiceRequest = {
   proxy_config?: ProxyConfigInput;
   oauth_client?: PatchOAuthClientInput;
   enabled?: boolean;
+  /** `409` unless this is still the Service's revision. Take it from `previewServiceEdit`. */
+  expected_service_revision?: string;
+};
+
+/** A `PatchServiceRequest` as a preview sees it: `client_secret` is left out, never sent. */
+export type ServiceEditPreviewRequest = Omit<PatchServiceRequest, "oauth_client"> & {
+  oauth_client?: OAuthClientFields & {
+    client_secret?: never;
+    /** The `PATCH` will have a `client_secret`. Refused on anything but a preview. */
+    client_secret_withheld?: true;
+    preserve_client_secret?: boolean;
+    token_auth_method?: "post" | "basic";
+  };
+};
+/** What an edit would cost if it were saved now. The counts can change until it is. */
+export type ServiceEditPreviewResponse = {
+  /** Send it back as `expected_service_revision` when saving. */
+  service_revision: string;
+  /** The Service could reach a host it cannot reach now. */
+  hosts_widened: boolean;
+  /** At least one stored Credential would be deleted, and not replaced. */
+  credentials_invalidated: boolean;
+  /** The static OAuth client is among them. */
+  oauth_client_cleared: boolean;
+  /** OAuth enrollments under way would have to be started again. */
+  oauth_flows_cleared: boolean;
+  discovered_tools_cleared: boolean;
+  active_leases_revoked: number;
+  pending_approvals_expired: number;
 };
 
 export type OAuthCallbackMode = "server_callback" | "paste_redirect";
