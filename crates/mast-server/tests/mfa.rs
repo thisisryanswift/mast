@@ -1640,9 +1640,14 @@ async fn complete_after(
         previous_json: passkeys[0].passkey_json.clone(),
         next_json: passkeys[0].passkey_json.clone(),
     };
+    let totp = state.store.get_user_totp(user_id).await.unwrap().unwrap();
+    let code = |factor| SecondFactor::Code {
+        factor,
+        totp_secret_enc: &totp.secret_enc,
+    };
     let factors = [
-        ("totp", SecondFactor::Code(MfaFactor::Totp)),
-        ("recovery_code", SecondFactor::Code(MfaFactor::RecoveryCode)),
+        ("totp", code(MfaFactor::Totp)),
+        ("recovery_code", code(MfaFactor::RecoveryCode)),
         ("passkey", SecondFactor::Passkey(&used)),
     ];
     let mut attempts = Vec::new();
@@ -1700,5 +1705,27 @@ async fn a_password_change_during_an_attempt_refuses_every_verified_factor() {
             _ => "Credentials changed; please sign in again",
         };
         assert_sign_in_again(name, result, message);
+    }
+}
+
+/// As when an administrator resets the second factor of an account under attack.
+#[tokio::test]
+async fn removing_totp_during_an_attempt_refuses_its_codes_but_not_a_passkey() {
+    let mut h = Harness::start().await;
+    let (user_id, _) = h.setup_admin().await;
+    let passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+
+    let results = complete_after(&mut h, &user_id, async |h| {
+        let removed = h.state.store.disable_user_mfa(&user_id, None, false).await;
+        assert!(removed.unwrap());
+    })
+    .await;
+    for (name, result) in results {
+        if name == "passkey" {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert_sign_in_again(name, result, "Credentials changed; please sign in again");
+        }
     }
 }

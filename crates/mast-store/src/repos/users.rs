@@ -42,6 +42,18 @@ async fn insert_session(conn: &mut SqliteConnection, s: &UserSession) -> MastRes
     )
 }
 
+/// The encrypted TOTP secret of the User, if TOTP is enabled.
+async fn enabled_totp(
+    conn: &mut SqliteConnection,
+    user_id: &UserId,
+) -> MastResult<Option<Vec<u8>>> {
+    sqlx::query_scalar("SELECT secret_enc FROM user_totp WHERE user_id = ? AND enabled = 1")
+        .bind(user_id.as_str())
+        .fetch_optional(conn)
+        .await
+        .map_err(map_sqlx)
+}
+
 /// Whether `proof` is still enough to log the User of `s` in, recording the use of a Passkey.
 /// Only means something, and may only be kept, in the write transaction that inserts `s`.
 async fn proof_holds(
@@ -69,16 +81,11 @@ async fn proof_holds(
     }
     match proof {
         LoginProof::Password { .. } => {
-            let totp_enabled: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM user_totp WHERE user_id = ? AND enabled = 1)",
-            )
-            .bind(user.id.as_str())
-            .fetch_one(conn)
-            .await
-            .map_err(map_sqlx)?;
-            Ok(!totp_enabled && !user.require_strong_auth)
+            Ok(!user.require_strong_auth && enabled_totp(conn, &user.id).await?.is_none())
         }
-        LoginProof::Code { .. } => Ok(true),
+        LoginProof::Code {
+            totp_secret_enc, ..
+        } => Ok(enabled_totp(conn, &user.id).await?.as_deref() == Some(*totp_secret_enc)),
         // The sign counter is part of the serialized Passkey, so that comparing it refuses a
         // Passkey that was used since.
         LoginProof::Passkey { used, .. } => affected(

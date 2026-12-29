@@ -241,7 +241,10 @@ pub async fn verify_login(
             return Err(attempt.refuse(reason, None, refusal).await);
         }
     };
-    let factor = SecondFactor::Code(verified.factor);
+    let factor = SecondFactor::Code {
+        factor: verified.factor,
+        totp_secret_enc: &verified.secret_enc,
+    };
     let (user, signed_in) = attempt.complete(factor).await?;
 
     let remaining = state.store.count_unused_recovery_codes(&user.id).await?;

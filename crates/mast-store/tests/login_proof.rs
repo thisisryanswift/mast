@@ -93,6 +93,7 @@ impl Login {
         let code = |factor| LoginProof::Code {
             password_hash: PASSWORD_HASH,
             factor,
+            totp_secret_enc: &[1],
         };
         let passkey = |password_hash| LoginProof::Passkey {
             used: &self.passkey,
@@ -250,6 +251,35 @@ async fn enabling_totp_ends_only_the_password_alone() {
         let created = login_behind(&s, &raw, ENABLE_TOTP, &login).await;
         assert_eq!(created, expected, "{proved:?}");
         assert_eq!(login.session_exists(&s).await, expected, "{proved:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_code_ends_with_the_totp_enrollment_it_was_verified_against() {
+    const FAILED_ATTEMPT: &str = "UPDATE user_totp SET failed_attempts = 1 WHERE user_id = ?";
+    const REMOVED: &str = "DELETE FROM user_totp WHERE user_id = ?";
+    const REPLACED: &str = "UPDATE user_totp SET secret_enc = x'02' WHERE user_id = ?";
+    const NOT_CONFIRMED: &str = "UPDATE user_totp SET enabled = 0 WHERE user_id = ?";
+    let db = TempDb::new();
+    let (s, raw) = shared(&db).await;
+    let mut n = 0;
+    for (sql, expected) in [
+        (FAILED_ATTEMPT, true),
+        (REMOVED, false),
+        (REPLACED, false),
+        (NOT_CONFIRMED, false),
+    ] {
+        for proved in [Totp, RecoveryCode] {
+            n += 1;
+            let login = Login::new(&s, &raw, n, proved).await;
+            let created = login_behind(&s, &raw, sql, &login).await;
+            assert_eq!(created, expected, "{proved:?}: {sql}");
+            assert_eq!(
+                login.session_exists(&s).await,
+                expected,
+                "{proved:?}: {sql}"
+            );
+        }
     }
 }
 

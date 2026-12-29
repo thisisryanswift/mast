@@ -63,6 +63,9 @@ pub enum LoginProof<'a> {
     Code {
         password_hash: &'a str,
         factor: MfaFactor,
+        /// `UserTotp::secret_enc` as the code was verified. Every enrollment has its own, and
+        /// recovery codes belong to one too.
+        totp_secret_enc: &'a [u8],
     },
     /// A Passkey, after the password if one was needed.
     Passkey {
@@ -153,6 +156,7 @@ pub trait UserRepo: Send + Sync {
     /// - always, that the User exists and is enabled;
     /// - if the password was proved, that it is still the User's password;
     /// - for the password alone, that the User has neither TOTP nor `require_strong_auth`;
+    /// - for a code, that TOTP is still enabled with the secret the code was verified against;
     /// - for a Passkey, that it still belongs to the User and was not used since it was read.
     ///   Its new state is stored, with `session.created_at` as its last use.
     ///
