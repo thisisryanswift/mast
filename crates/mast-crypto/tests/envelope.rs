@@ -83,6 +83,15 @@ fn a_credential_is_bound_to_its_slot_and_not_to_its_row() {
         field: "static_secret",
     };
     assert_eq!(bound(&credential), expected.canonical_bytes());
+    // Written out by hand: each field after its length as a big-endian u64.
+    let literal: &[u8] = b"\
+        \0\0\0\0\0\0\0\x02\x00\x01\
+        \0\0\0\0\0\0\0\x14xchacha20poly1305-v1\
+        \0\0\0\0\0\0\0\x07vault-a\
+        \0\0\0\0\0\0\0\x09service-a\
+        \0\0\0\0\0\0\0\x04\x00\x00\x00\x07\
+        \0\0\0\0\0\0\0\x0dstatic_secret";
+    assert_eq!(bound(&credential), literal);
 
     let mut replaced = credential.clone();
     replaced.id = CredentialId::from("row-2");
