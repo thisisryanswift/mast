@@ -113,12 +113,13 @@ describe("api client", () => {
   });
 
   it.each([
-    [502, { error: { code: "upstream_auth_failed", message: "Credential refused" } }, "upstream_auth_failed", "Credential refused"],
     [410, { error: { code: "not_found", message: "Expired" } }, "not_found", "Expired"],
     [409, { error: { code: "conflict", message: "Changed", details: { consent_changed: true } } }, "conflict", "Changed"],
     [423, "<html>locked</html>", "vault_locked", "Request failed (423)"],
     [500, null, "internal_error", "Request failed (500)"],
     [418, { error: "teapot" }, "internal_error", "Request failed (418)"],
+    [403, { error: { code: "unexpected", message: {}, details: 3 } }, "forbidden", "Request failed (403)"],
+    [403, { error: { code: "service_disabled", message: "Service is disabled" } }, "forbidden", "Service is disabled"],
   ])("reads a %i error like the SDK does", async (status, body, code, message) => {
     const fetch = async () => jsonResponse(status, body);
     const expected = {
@@ -175,6 +176,34 @@ describe("api client", () => {
     expect(getAgain).toEqual(get);
     expect((getAgain![1] as RequestInit).signal).toBe(signal);
     expect(headersOf(getAgain!)).toEqual({ Accept: "application/json" });
+  });
+
+  it("knows a failed upstream authentication from other upstream failures", async () => {
+    const fetch = async () => jsonResponse(502, { error: { code: "upstream_auth_failed", message: "Credential refused" } });
+    await expect(createApiClient({ fetch }).syncTools("s1")).rejects.toMatchObject({
+      status: 502,
+      code: "upstream_auth_failed",
+      message: "Credential refused",
+    });
+  });
+
+  it.each([
+    [401, { code: "step_up_required", message: "Session expired" }, 1],
+    [500, { code: "step_up_required", message: "Broken" }, 0],
+    [403, { code: "step_up_required", message: {} }, 0],
+    [403, { code: "step_up_required", message: "m", details: 3 }, 0],
+  ])("neither prompts for step-up nor repeats a mutation refused with %i %j", async (status, error, signedOut) => {
+    const fetch = vi.fn(async () => jsonResponse(status, { error }));
+    const onStepUpRequired = vi.fn(async () => true);
+    const onUnauthorized = vi.fn();
+    const api = createApiClient({ fetch, onStepUpRequired, onUnauthorized });
+
+    const err = await api.deleteVault("v1").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).toMatchObject({ status, isStepUpRequired: false });
+    expect(onStepUpRequired).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(onUnauthorized).toHaveBeenCalledTimes(signedOut);
   });
 
   it("surfaces step_up_required when the User cancels step-up", async () => {

@@ -17,8 +17,9 @@ export class ApiError extends Error {
     this.details = details;
   }
 
+  /** Only a `403` asks for step-up. A `401` is an expired session, whatever its body says. */
   get isStepUpRequired(): boolean {
-    return this.code === "step_up_required";
+    return this.status === 403 && this.code === "step_up_required";
   }
 }
 

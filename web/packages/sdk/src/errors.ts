@@ -1,8 +1,12 @@
 import type { ErrorCode } from "./types.js";
 
-/** The server's error codes (docs/api-contract.md §Conventions) and those the SDK adds. */
+/**
+ * The codes of `MastSdkError`: the server's and those the SDK adds. Code that handles all of them,
+ * such as a `Record<MastErrorCode, string>`, stops compiling when one is added. Server codes that
+ * are not in here are therefore only in `MastSdkError.responseCode`.
+ */
 export type MastErrorCode =
-  | ErrorCode
+  | Exclude<ErrorCode, "upstream_auth_failed">
   /** SDK-side: upstream answered a JSON-RPC `error` object. */
   | "mcp_error"
   /** SDK-side: the response could not be parsed as the expected shape. */
@@ -27,15 +31,42 @@ const FALLBACK_CODES: Record<number, ErrorCode> = {
   429: "rate_limited",
 };
 
+/** Every `ErrorCode`, to recognize them at run time. */
+const SERVER_CODES: Record<ErrorCode, true> = {
+  unauthorized: true,
+  forbidden: true,
+  step_up_required: true,
+  vault_locked: true,
+  not_found: true,
+  conflict: true,
+  validation_error: true,
+  rate_limited: true,
+  upstream_auth_failed: true,
+  internal_error: true,
+};
+
+function isErrorCode(code: string): code is ErrorCode {
+  return Object.hasOwn(SERVER_CODES, code);
+}
+
 /** What a non-2xx response says went wrong. */
 export type ErrorResponse = {
   status: number;
+  /** The envelope's code if it is an `ErrorCode`, else the one that fits the status. */
   code: ErrorCode;
+  /**
+   * The envelope's code as sent, which may be one that only the proxy uses, such as
+   * `service_disabled`. Absent if the response had no valid envelope.
+   */
+  responseCode?: string;
   message: string;
   details: Record<string, unknown>;
 };
 
-/** Reads the `{ error }` envelope of a non-2xx response, or derives the error from its status. */
+/**
+ * Reads the `{ error }` envelope of a non-2xx response. An envelope with any malformed field is
+ * ignored as a whole, and the error derived from the status.
+ */
 export async function readErrorResponse(res: Response): Promise<ErrorResponse> {
   let body: unknown = null;
   try {
@@ -46,7 +77,8 @@ export async function readErrorResponse(res: Response): Promise<ErrorResponse> {
   const error = isEnvelope(body) ? body.error : null;
   return {
     status: res.status,
-    code: error ? (error.code as ErrorCode) : (FALLBACK_CODES[res.status] ?? "internal_error"),
+    code: error && isErrorCode(error.code) ? error.code : (FALLBACK_CODES[res.status] ?? "internal_error"),
+    ...(error ? { responseCode: error.code } : {}),
     message: error?.message || res.statusText || `Request failed (${res.status})`,
     details: error?.details ?? {},
   };
@@ -60,19 +92,33 @@ export class MastSdkError extends Error {
   readonly status: number;
   readonly code: MastErrorCode;
   readonly details: Record<string, unknown>;
+  /**
+   * The code exactly as the server sent it, including those `code` cannot express, such as
+   * `upstream_auth_failed` or the proxy's `service_disabled`. Absent if it sent none.
+   */
+  readonly responseCode?: string;
 
-  constructor(status: number, code: MastErrorCode, message: string, details: Record<string, unknown> = {}) {
+  constructor(
+    status: number,
+    code: MastErrorCode,
+    message: string,
+    details: Record<string, unknown> = {},
+    responseCode?: string,
+  ) {
     super(message);
     this.name = "MastSdkError";
     this.status = status;
     this.code = code;
     this.details = details;
+    if (responseCode !== undefined) this.responseCode = responseCode;
   }
 
   /** Build an error from a non-2xx response carrying (or lacking) the `{ error }` envelope. */
   static async fromResponse(res: Response): Promise<MastSdkError> {
     const e = await readErrorResponse(res);
-    return new MastSdkError(e.status, e.code, e.message, e.details);
+    // The contract's code for every other upstream failure.
+    const code = e.code === "upstream_auth_failed" ? "internal_error" : e.code;
+    return new MastSdkError(e.status, code, e.message, e.details, e.responseCode);
   }
 }
 
@@ -108,8 +154,13 @@ export class MastPolicyDeniedError extends MastSdkError {
   }
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** `details` may be left out, as the proxy does. */
 function isEnvelope(v: unknown): v is ErrorEnvelope {
-  if (!v || typeof v !== "object") return false;
-  const e = (v as { error?: unknown }).error;
-  return !!e && typeof e === "object" && typeof (e as { code?: unknown }).code === "string";
+  if (!isRecord(v) || !isRecord(v.error)) return false;
+  const { code, message, details } = v.error;
+  return typeof code === "string" && typeof message === "string" && (details === undefined || isRecord(details));
 }

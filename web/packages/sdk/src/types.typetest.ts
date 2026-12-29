@@ -10,7 +10,6 @@ import type {
   DiscoveredToolDto,
   ErrorCode,
   LoginResponse,
-  MastErrorCode,
   MfaMethod,
   NotificationChannelDto,
   PatchGrantRequest,
@@ -93,9 +92,7 @@ export function readSchema(tool: DiscoveredToolDto): unknown {
   return tool.input_schema.type;
 }
 
-// The contract's error codes, which SDK errors may also carry.
 export const upstreamRefused: ErrorCode = "upstream_auth_failed";
-export const sdkErrorCodes: MastErrorCode[] = [upstreamRefused, "mcp_error"];
 // @ts-expect-error `mcp_error` is raised by the SDK, never sent by the server
 export const notOnTheWire: ErrorCode = "mcp_error";
 
