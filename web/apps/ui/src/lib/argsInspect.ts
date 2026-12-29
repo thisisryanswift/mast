@@ -297,18 +297,35 @@ export function isCommon(kind: HiddenKind): boolean {
   return COMMON_KINDS.has(kind);
 }
 
-/** The first `max` characters of `text`, counting what a reader sees as one character once. */
+/** `text` up to `end`, or one less if that would cut a surrogate pair in half. */
+function sliceWhole(text: string, end: number): string {
+  const last = text.charCodeAt(end - 1);
+  const half = end < text.length && last >= 0xd800 && last <= 0xdbff;
+  return text.slice(0, half ? end - 1 : end);
+}
+
+/**
+ * The first `max` characters of `text`, counting what a reader sees as one character once. Never
+ * more than `16 * max` UTF-16 units, and never half of a character, unless a single one of them is
+ * longer than that.
+ */
 export function cutAt(text: string, max: number): string {
-  // Longer than any `max` of them in practice, and keeps huge texts cheap.
-  const start = text.slice(0, max * 16);
-  let end = 0;
-  let count = 0;
-  for (const { segment, index } of new Intl.Segmenter().segment(start)) {
-    if (count === max) break;
-    count += 1;
-    end = index + segment.length;
+  const bounded = sliceWhole(text, Math.min(text.length, max * 16));
+  if (typeof Intl.Segmenter === "function") {
+    let end = 0;
+    let count = 0;
+    for (const { segment, index } of new Intl.Segmenter().segment(bounded)) {
+      const next = index + segment.length;
+      // The last character may go on beyond what was looked at.
+      if (count === max || (next === bounded.length && bounded.length < text.length)) break;
+      count += 1;
+      end = next;
+    }
+    if (end > 0 || !text) return text.slice(0, end);
   }
-  return text.slice(0, end);
+  let end = 0;
+  for (let count = 0; count < max && end < bounded.length; count++) end += size(bounded.codePointAt(end)!);
+  return bounded.slice(0, end);
 }
 
 /**

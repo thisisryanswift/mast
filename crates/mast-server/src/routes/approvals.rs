@@ -120,14 +120,15 @@ pub async fn list(
         }
         approvals.push(approval_dto(&state, &request, &summary.display, call)?);
     }
-    let total_pending = state
+    let pending = state
         .store
-        .count_pending_approvals_for_approver(&auth.user.id, now_ms())
+        .pending_approvals_overview(&auth.user.id, now_ms())
         .await?;
     Ok(private(json!({
         "approvals": approvals,
         "next_before": next_before,
-        "total_pending": total_pending,
+        "total_pending": pending.count,
+        "earliest_pending_expires_at": pending.earliest_expires_at,
     })))
 }
 
@@ -162,14 +163,16 @@ async fn pending_event(
     user_id: &UserId,
     source: Option<&ApprovalStreamEvent>,
 ) -> Event {
-    let count = state
+    let pending = state
         .store
-        .count_pending_approvals_for_approver(user_id, now_ms())
+        .pending_approvals_overview(user_id, now_ms())
         .await;
-    let count = count.unwrap_or_else(|error| {
-        tracing::warn!(%error, "approval stream count failed");
-        0
-    });
+    let count = pending
+        .map(|pending| pending.count)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "approval stream count failed");
+            0
+        });
     let mut payload = json!({ "pending_count": count, "action": "sync" });
     if let Some(event) = source {
         payload["approval_id"] = json!(event.approval_id);

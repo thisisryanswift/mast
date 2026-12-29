@@ -100,35 +100,30 @@ describe("History", () => {
     expect(screen.queryByRole("button", { name: "Show older requests" })).not.toBeInTheDocument();
   });
 
-  it("says so if a long name hides something behind the cut", async () => {
+  it("says next to a clipped name what is missing and whether anything is hidden", async () => {
     const names = [
       `${"a".repeat(200)}\ufe00`,
       `${"b".repeat(199)}🚀tail`,
       "c".repeat(200),
-      `${"d".repeat(201)}`,
+      `${"d".repeat(200)}tail\ufe00`,
     ];
     const listApprovals = async () => approvalList(names.map((capability, i) => approval({ id: `${i}`, capability })));
     renderPage("/approvals?tab=history", stubApi({ listApprovals }));
     // And one to another page.
     await waitFor(() => expect(screen.getAllByRole("link")).toHaveLength(names.length + 1));
-    const texts = screen
-      .getAllByRole("link")
-      .map((link) => link.querySelector("code")?.textContent)
-      .filter((text) => text !== undefined);
-    // A selector belongs to the character before it, so it is not even cut off here.
-    expect(texts).toEqual([
-      `${"a".repeat(200)}[U+FE00 VS]`,
-      `${"b".repeat(199)}🚀…`,
-      "c".repeat(200),
-      `${"d".repeat(200)}…`,
+    const shown = screen.getAllByRole("link").flatMap((link) => [...link.querySelectorAll("code")]);
+    expect(shown.map((code) => [code.textContent, ...[...code.parentElement!.children].slice(1).map((e) => e.textContent)])).toEqual([
+      [`${"a".repeat(200)}[U+FE00 VS]`, "hidden characters"],
+      [`${"b".repeat(199)}🚀`, "…"],
+      ["c".repeat(200)],
+      ["d".repeat(200), "…", "hidden characters"],
     ]);
-    expect(document.body.textContent).not.toMatch(/[\ud800-\udfff](?![\udc00-\udfff])(?<![\ud800-\udbff][\udc00-\udfff])/);
-  });
-
-  it("warns about hidden characters that are cut off", async () => {
-    const capability = `${"a".repeat(200)}tail\ufe00`;
-    renderPage("/approvals?tab=history", stubApi({ listApprovals: async () => approvalList([approval({ capability })]) }));
-    expect(await screen.findByText("hidden characters")).toBeInTheDocument();
+    // Only the name is clipped, never the notes about it.
+    for (const code of shown) {
+      expect(code).toHaveClass("truncate");
+      expect(code.parentElement!.closest(".truncate")).toBeNull();
+      for (const note of [...code.parentElement!.children].slice(1)) expect(note).toHaveClass("shrink-0");
+    }
   });
 });
 

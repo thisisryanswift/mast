@@ -14,7 +14,7 @@ import { errorMessage } from "@/lib/api";
 import { countdown, formatTime, truncateHash } from "@/lib/format";
 import type { ApprovalRequestDto, DecideRequest, DecideResponse, Decision } from "@/lib/types";
 import { ApprovalArgsView, ArgsBoundary, StringValue } from "./ApprovalArgsView";
-import { readArgs, reconcile, withoutArgs, type Loaded } from "./exactArgs";
+import { listedState, readArgs, reconcile, withoutArgs, type Loaded } from "./exactArgs";
 
 /** Shared by all cards, so that a long Inbox does not ask for everything at once. */
 const enqueueDetail = createRequestQueue(4);
@@ -54,7 +54,8 @@ export function ApprovalCard({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [displayFailed, setDisplayFailed] = useState(false);
-  const [unlocked, setUnlocked] = useState(false);
+  /** The form of the request in which its Vault was locked before it was unlocked here. */
+  const [unlockedIn, setUnlockedIn] = useState<ApprovalRequestDto | null>(null);
   const [card, near] = useNearViewport<HTMLDivElement>();
 
   // What the server said last, and what else it said about this request before.
@@ -73,20 +74,24 @@ export function ApprovalCard({
   const shouldLoad = near && !expired && !loaded && !result && (args.status === "omitted" || attempt > 0);
   const listed = useRef(approval);
   listed.current = approval;
+  // An answer to a question from before any of this changed says nothing about now: ask again.
+  const state = listedState(approval);
   useEffect(() => {
     if (!shouldLoad) return;
     const abort = new AbortController();
     setLoadError(null);
     enqueueDetail((signal) => api.getApproval(approval.id, signal), abort.signal).then(
       (r) => {
-        if (!abort.signal.aborted) setLoaded({ approval: r.approval, basis: listed.current });
+        if (!abort.signal.aborted && listedState(listed.current) === state) {
+          setLoaded({ approval: r.approval, basis: listed.current });
+        }
       },
       (e: unknown) => {
         if (!abort.signal.aborted) setLoadError(errorMessage(e));
       },
     );
     return () => abort.abort();
-  }, [api, approval.id, shouldLoad, attempt]);
+  }, [api, approval.id, state, shouldLoad, attempt]);
 
   useEffect(() => {
     if (!expired) return;
@@ -98,7 +103,7 @@ export function ApprovalCard({
   }, [expired, approval.id]);
 
   const actionable = a.status === "pending" && !expired;
-  const needsUnlock = a.vault_locked && !unlocked;
+  const needsUnlock = a.vault_locked && unlockedIn !== approval;
   const lockedByHand = needsUnlock && a.vault_lock_policy === "auto_unlock";
   const needsPassword = needsUnlock && !lockedByHand;
   /** Nobody can approve what they were not shown. */
@@ -130,7 +135,7 @@ export function ApprovalCard({
       onDecided?.(r);
     } catch (e) {
       setError(errorMessage(e));
-      setUnlocked(false);
+      setUnlockedIn(null);
     } finally {
       setBusy(null);
     }
@@ -141,7 +146,7 @@ export function ApprovalCard({
     setError(null);
     try {
       await api.unlockVault(a.vault_id);
-      setUnlocked(true);
+      setUnlockedIn(listed.current);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -193,7 +198,7 @@ export function ApprovalCard({
         <div className="flex flex-col gap-1">
           <p className="text-[13px] font-medium text-muted">Capability</p>
           <div className="break-all font-mono text-lg font-medium text-ask-ink">
-            <StringValue text={a.capability} unfolded singleLine />
+            <StringValue key={a.capability} text={a.capability} unfolded singleLine />
           </div>
         </div>
         <dl className="grid grid-cols-2 gap-3.5 text-sm">

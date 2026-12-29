@@ -665,6 +665,8 @@ export type ApprovalListResponse = {
   next_before: string | null;
   /** How many unexpired requests are pending altogether, whatever this list contains. */
   total_pending: number;
+  /** When the first of those expires (Unix ms), which no event announces. */
+  earliest_pending_expires_at: number | null;
 };
 
 /** How often each kind of hidden or misleading content occurs in a call: its capability and arguments. */

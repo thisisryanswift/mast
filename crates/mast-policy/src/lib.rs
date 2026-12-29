@@ -26,7 +26,7 @@ pub use presets::{
     printable_name,
 };
 pub use scopes::is_sensitive_scope;
-pub use scrubber::{safe_capability, scrub_arguments};
+pub use scrubber::{rescrub_capability, rescrub_summary, safe_capability, scrub_arguments};
 
 #[cfg(test)]
 mod access_tests;

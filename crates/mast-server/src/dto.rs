@@ -448,12 +448,9 @@ pub fn approval_dto(
     let mut full_args_available = false;
     let mut warnings = None;
     let (mut call_args, mut canonical_json) = (None, None);
-    // Requests from before capabilities were stored in their safe form can hold a whole URI.
-    let safe_capability = if approval.capability.starts_with("resource:") {
-        mast_policy::safe_capability(&approval.capability)
-    } else {
-        approval.capability.clone()
-    };
+    // Both were stored in a safe form, by the rules of that time.
+    let safe_capability = mast_policy::rescrub_capability(&approval.capability);
+    let summary = serde_json::from_str(&approval.sanitized_args_json).unwrap_or_else(|_| json!({}));
     let mut exact_capability = None;
     match call {
         CallView::Exact(call) if live => {
@@ -486,7 +483,7 @@ pub fn approval_dto(
         "capability": exact_capability.as_ref().unwrap_or(&safe_capability),
         "safe_capability": safe_capability,
         "call_hash_hex": hex::encode(&approval.call_hash),
-        "sanitized_args": serde_json::from_str::<Value>(&approval.sanitized_args_json).unwrap_or_else(|_| json!({})),
+        "sanitized_args": mast_policy::rescrub_summary(&summary),
         "call_args": call_args,
         "call_args_canonical_json": canonical_json,
         "full_args_available": full_args_available,

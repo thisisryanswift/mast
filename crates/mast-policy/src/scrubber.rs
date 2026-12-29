@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use mast_core::AuditRedactionMode;
+use mast_core::{AuditRedactionMode, CREDENTIAL_PREFIXES};
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -21,6 +21,8 @@ const MAX_FIELDS: usize = 24;
 const MAX_ZONE_CHARS: usize = 64;
 /// The largest number a summary shows.
 const MAX_COUNT: u64 = 1_000_000;
+/// The longest web host a summary shows, with its port.
+const MAX_HOST_CHARS: usize = 100;
 /// The longest tool or prompt name that MCP recommends.
 const MAX_NAME_CHARS: usize = 128;
 
@@ -80,14 +82,33 @@ static SENSITIVE_KEY: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid sensitive key pattern")
 });
 static SECRET_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    let own = CREDENTIAL_PREFIXES.map(regex::escape).join("|");
+    let known = [
+        &own,
         r"(?i:\bbearer)[ \t]+\S",
-        r"|\b(?:mast_ag_|sk-|ghp_|gho_|xox[bpas]-)[A-Za-z0-9_-]+",
-        r"|\bAKIA[0-9A-Z]{16}\b",
-        r"|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
-        r"|\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*",
+        // Also after an underscore, as part of a longer name.
+        r"(?:\b|_)(?:sk-|gh[oprsu]_|github_pat_|xox[bpas]-)[A-Za-z0-9_-]+",
+        r"(?:\b|_)AKIA[0-9A-Z]{16}\b",
+        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
+        r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*",
+    ];
+    Regex::new(&known.join("|")).expect("valid secret value pattern")
+});
+/// What stands in for a value or name in a summary.
+static DESCRIPTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^\[(?:REDACTED|null|boolean|number|string: \d+ chars?|array: \d+ items?",
+        r"|object: \d+ keys?|unusual name: \d+ chars?)\]$",
     ))
-    .expect("valid secret value pattern")
+    .expect("valid description pattern")
+});
+/// A host name or IPv4 address, or an IPv6 address in brackets, and maybe a port.
+static WEB_HOST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*",
+        r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\])(?::[0-9]{1,5})?$",
+    ))
+    .expect("valid web host pattern")
 });
 static DNS_ZONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[a-z0-9_](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
@@ -97,12 +118,51 @@ static DNS_ZONE: LazyLock<Regex> = LazyLock::new(|| {
 /// Summarizes the arguments of a call for Audit Events, history and alerts. The result is
 /// bounded whatever the arguments are.
 pub fn scrub_arguments(args: &Value, mode: AuditRedactionMode) -> Value {
-    let Value::Object(fields) = args else {
-        return describe(args, mode);
+    summarize(args, |field, value| {
+        if mode == AuditRedactionMode::TruncatedScrubbed && is_harmless(field, value) {
+            value.clone()
+        } else {
+            describe(value, mode)
+        }
+    })
+    .unwrap_or_else(|| describe(args, mode))
+}
+
+/// Applies today's rules to a stored summary, which older rules may have made. Leaves the
+/// results of [`scrub_arguments`] as they are.
+pub fn rescrub_summary(summary: &Value) -> Value {
+    let keep = |value: &Value| {
+        if value
+            .as_str()
+            .is_some_and(|text| DESCRIPTION.is_match(text))
+        {
+            value.clone()
+        } else {
+            describe(value, AuditRedactionMode::TruncatedScrubbed)
+        }
     };
+    summarize(summary, |field, value| {
+        if is_harmless(field, value) {
+            value.clone()
+        } else {
+            keep(value)
+        }
+    })
+    .unwrap_or_else(|| keep(summary))
+}
+
+/// The well-known fields of an object as `show` presents them, and the number of other ones.
+/// `None` if `args` is not an object.
+fn summarize(args: &Value, show: impl Fn(Field, &Value) -> Value) -> Option<Value> {
     let mut summary = Map::new();
-    let mut other = 0_usize;
-    for (key, value) in fields {
+    let mut other = 0;
+    for (key, value) in args.as_object()? {
+        if key == OTHER_FIELDS
+            && let Some(count) = value.as_u64().filter(|count| *count <= MAX_COUNT)
+        {
+            other += count;
+            continue;
+        }
         // Longer names cannot be known ones.
         let name = if key.len() <= 32 {
             CAMEL_CASE.replace_all(key, "${1}_${2}").to_lowercase()
@@ -119,17 +179,15 @@ pub fn scrub_arguments(args: &Value, mode: AuditRedactionMode) -> Value {
         // Before anything else, whatever the value looks like.
         let value = if SENSITIVE_KEY.is_match(&name) {
             REDACTED.into()
-        } else if mode == AuditRedactionMode::TruncatedScrubbed && is_harmless(*field, value) {
-            value.clone()
         } else {
-            describe(value, mode)
+            show(*field, value)
         };
         summary.insert(key.clone(), value);
     }
     if other > 0 {
         summary.insert(OTHER_FIELDS.into(), other.into());
     }
-    Value::Object(summary)
+    Some(Value::Object(summary))
 }
 
 /// Whether `value` can be shown, because `field` leaves no room for content in it.
@@ -197,6 +255,17 @@ pub fn safe_capability(capability: &str) -> String {
     }
 }
 
+/// Applies today's rules to a stored capability, which older versions stored as it was. Leaves
+/// the results of [`safe_capability`] as they are.
+pub fn rescrub_capability(stored: &str) -> String {
+    let name = stored.strip_prefix("prompt:").unwrap_or(stored);
+    if DESCRIPTION.is_match(name) {
+        stored.to_owned()
+    } else {
+        safe_capability(stored)
+    }
+}
+
 fn counted(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
@@ -219,10 +288,7 @@ fn safe_uri(uri: &str) -> String {
         // Without user name and password.
         .and_then(|authority| authority.rsplit('@').next())
         .filter(|host| {
-            !host.is_empty()
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
+            host.len() <= MAX_HOST_CHARS && WEB_HOST.is_match(host) && !SECRET_VALUE.is_match(host)
         });
     match host {
         Some(host) => format!("{scheme}://{host}/[redacted]"),

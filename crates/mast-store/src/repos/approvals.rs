@@ -11,6 +11,7 @@ use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
     ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
+    PendingOverview,
 };
 
 /// Selects everything but the sealed arguments, of which it only tells the size. SQLite reads
@@ -203,13 +204,13 @@ impl ApprovalRepo for SqliteStore {
         )
     }
 
-    async fn count_pending_approvals_for_approver(
+    async fn pending_approvals_overview(
         &self,
         approver_user_id: &UserId,
         now_ms: i64,
-    ) -> MastResult<i64> {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM approval_requests ar \
+    ) -> MastResult<PendingOverview> {
+        let (count, earliest_expires_at) = sqlx::query_as(
+            "SELECT COUNT(*), MIN(ar.expires_at) FROM approval_requests ar \
              JOIN services s ON s.id = ar.service_id \
              JOIN vault_members vm ON vm.vault_id = s.vault_id AND vm.user_id = ? \
              WHERE vm.role IN ('owner', 'editor') AND ar.status = 'pending' AND ar.expires_at > ?",
@@ -218,7 +219,11 @@ impl ApprovalRepo for SqliteStore {
         .bind(now_ms)
         .fetch_one(self.pool())
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        Ok(PendingOverview {
+            count,
+            earliest_expires_at,
+        })
     }
 
     async fn find_pending_approval(

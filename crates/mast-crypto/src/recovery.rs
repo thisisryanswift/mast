@@ -2,7 +2,7 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
-use mast_core::{CryptoSuiteId, MastResult, SecretString, VaultId};
+use mast_core::{CryptoSuiteId, MastResult, PQ_SECRET_KEY_PREFIX, SecretString, VaultId};
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem768};
 use rand::rngs::OsRng;
@@ -16,7 +16,6 @@ use crate::envelope::{Key256, crypto_error, decode_envelope, framed, key_from_se
 const SUITE: CryptoSuiteId = CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1;
 const VERSION: u16 = 1;
 const PUBLIC_PREFIX: &str = "mast-pq1-pub-";
-const SECRET_PREFIX: &str = "mast-pq1-sec-";
 const BEGIN: &str = "-----BEGIN MAST PQ RECOVERY KIT-----";
 const END: &str = "-----END MAST PQ RECOVERY KIT-----";
 const PURPOSE: &[u8] = b"recovery-vault-key";
@@ -48,8 +47,8 @@ impl PqRecoveryKeypair {
         secret_bytes.extend_from_slice(encoded_secret.as_slice());
         encoded_secret.as_mut_slice().zeroize();
         let encoded_len = base64::encoded_len(secret_bytes.len(), false).expect("fixed key length");
-        let mut secret_key = String::with_capacity(SECRET_PREFIX.len() + encoded_len);
-        secret_key.push_str(SECRET_PREFIX);
+        let mut secret_key = String::with_capacity(PQ_SECRET_KEY_PREFIX.len() + encoded_len);
+        secret_key.push_str(PQ_SECRET_KEY_PREFIX);
         URL_SAFE_NO_PAD.encode_string(&*secret_bytes, &mut secret_key);
 
         Self {
@@ -174,7 +173,7 @@ pub fn unseal_recovery_kit(
     let mut key_bytes = Zeroizing::new([0; X25519_LEN + MLKEM_SECRET_LEN]);
     let encoded = secret_key
         .expose_secret()
-        .strip_prefix(SECRET_PREFIX)
+        .strip_prefix(PQ_SECRET_KEY_PREFIX)
         .ok_or_else(invalid_key)?;
     let decoded_len = URL_SAFE_NO_PAD
         .decode_slice(encoded, &mut *key_bytes)

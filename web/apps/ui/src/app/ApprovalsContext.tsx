@@ -34,10 +34,11 @@ const ApprovalsContext = createContext<ApprovalsState | null>(null);
  */
 export function ApprovalsProvider({ children }: { children: ReactNode }) {
   const api = useApi();
-  const [{ pending, pendingCount, hasMore }, setList] = useState({
+  const [{ pending, pendingCount, hasMore, nextExpiry }, setList] = useState({
     pending: [] as ApprovalRequestDto[],
     pendingCount: 0,
     hasMore: false,
+    nextExpiry: null as number | null,
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -53,16 +54,18 @@ export function ApprovalsProvider({ children }: { children: ReactNode }) {
       const found = new Map<string, ApprovalRequestDto>();
       let before: string | null | undefined;
       let total = 0;
+      let nextExpiry: number | null = null;
       for (let page = 0; page < pages.current; page++) {
         const r = await api.listApprovals("pending", { view: "summary", ...(before ? { before } : {}) });
         // Drop out-of-order responses so a slow stale fetch cannot overwrite a newer one.
         if (!alive.current || mine !== seq.current) return;
         for (const a of r.approvals) found.set(a.id, a);
         total = r.total_pending;
+        nextExpiry = r.earliest_pending_expires_at;
         before = r.next_before;
         if (!before) break;
       }
-      setList({ pending: [...found.values()], pendingCount: total, hasMore: !!before });
+      setList({ pending: [...found.values()], pendingCount: total, hasMore: !!before, nextExpiry });
       setError(null);
     } catch (e) {
       if (alive.current && mine === seq.current) setError(errorMessage(e));
@@ -117,14 +120,15 @@ export function ApprovalsProvider({ children }: { children: ReactNode }) {
     };
   }, [api, refresh]);
 
-  // Nothing announces an expiry, so ask again when the next one is due.
+  // Nothing announces an expiry, so ask again when the next one is due, listed or not.
   useEffect(() => {
-    if (!pending.length) return;
+    const due = [...pending.map((a) => a.expires_at), ...(nextExpiry === null ? [] : [nextExpiry])];
+    if (!due.length) return;
     const now = Date.now();
-    const delays = pending.map((a) => (a.expires_at > now ? a.expires_at - now : EXPIRY_RETRY_MS));
+    const delays = due.map((at) => (at > now ? at - now : EXPIRY_RETRY_MS));
     const t = setTimeout(() => void refresh(), Math.min(...delays));
     return () => clearTimeout(t);
-  }, [pending, refresh]);
+  }, [pending, nextExpiry, refresh]);
 
   const loadMore = useCallback(() => {
     pages.current += 1;

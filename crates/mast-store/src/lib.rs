@@ -21,6 +21,6 @@ pub use traits::{
     CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
     GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, InboundOAuthRepo, InviteRepo,
     MAX_POLICY_BYTES, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo, OidcRepo, PasswordChange,
-    ReencryptedCredential, ReviewedCall, RuleConstraints, RuleDraft, ServicePatch, ServiceRepo,
-    Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
+    PendingOverview, ReencryptedCredential, ReviewedCall, RuleConstraints, RuleDraft, ServicePatch,
+    ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
 };

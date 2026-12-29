@@ -3152,7 +3152,9 @@ async fn database_text(path: &std::path::Path) -> String {
 #[tokio::test]
 async fn a_resource_uri_is_gone_once_its_request_expires() {
     use mast_store::{ApprovalRepo, AuditRepo};
-    const URI: &str = "https://example.com/private/report.pdf?token=secret123";
+    const MARKER: &str = "secret_report_token_9f2a";
+    const URI: &str = "https://example.com/private/report.pdf?token=secret_report_token_9f2a";
+    const LEGACY: &str = "https://example.com/private/report.pdf?token=legacy_uri_marker_7x9q";
     const SAFE: &str = "resource:https://example.com/[redacted]";
     let dir = std::env::temp_dir().join(format!("mast-resource-{}", UserId::new()));
     std::fs::create_dir(&dir).unwrap();
@@ -3201,7 +3203,7 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
     }
     let summaries = h.get("/api/v1/approvals?status=pending&view=summary").await;
     assert_eq!(summaries.body["approvals"][0]["capability"], SAFE);
-    assert!(!summaries.body.to_string().contains("secret123"));
+    assert!(!summaries.body.to_string().contains(MARKER));
 
     let denied = h
         .post(
@@ -3214,7 +3216,7 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
     // The history lists it, but does not say what it was.
     let history = h.get("/api/v1/approvals").await;
     assert_eq!(history.body["approvals"][0]["capability"], SAFE);
-    assert!(!history.body.to_string().contains("secret123"));
+    assert!(!history.body.to_string().contains(MARKER));
 
     // Expired, but not swept yet.
     let now = now_ms();
@@ -3232,10 +3234,12 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
         .create_approval_request(&expired, Some("https://mcp.example.test/mcp"))
         .await
         .unwrap();
-    // And one from before capabilities were stored in their safe form.
+    // And one as versions before the exact call was sealed stored it. The migration replaces
+    // these, but reading one would be safe, too.
     let legacy = ApprovalRequest {
         id: ApprovalRequestId::new(),
-        capability: format!("resource:{}", URI.replace("secret123", "legacy123")),
+        capability: format!("resource:{LEGACY}"),
+        sanitized_args_json: json!({ "uri": LEGACY }).to_string(),
         full_args_enc: None,
         ..expired.clone()
     };
@@ -3251,14 +3255,21 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
             let store = &h.state.store;
             assert_eq!(store.purge_expired_full_args(later).await.unwrap(), 2);
         }
-        for id in [&expired.id, &legacy.id] {
+        for (id, length) in [(&expired.id, URI.len()), (&legacy.id, LEGACY.len())] {
             let shown = h.get(&format!("/api/v1/approvals/{id}")).await;
             assert_eq!(shown.body["approval"]["capability"], SAFE);
             assert_eq!(shown.body["approval"]["full_args_available"], false);
-            assert!(!shown.body.to_string().contains("123"), "{:?}", shown.body);
+            let summary = json!({ "uri": format!("[string: {} chars]", length) });
+            assert_eq!(shown.body["approval"]["sanitized_args"], summary);
+            let body = shown.body.to_string();
+            for gone in [MARKER, "legacy_uri_marker_7x9q", "report.pdf"] {
+                assert!(!body.contains(gone), "{body}");
+            }
         }
         let all = h.get("/api/v1/approvals").await.body.to_string();
-        assert!(!all.contains("report.pdf"), "{all}");
+        for gone in [MARKER, "legacy_uri_marker_7x9q", "report.pdf"] {
+            assert!(!all.contains(gone), "{all}");
+        }
     }
     let shown = h.get(&detail_path).await;
     assert_eq!(shown.body["approval"]["capability"], SAFE);
@@ -3273,7 +3284,7 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
     assert!(events.iter().any(|e| e.capability.as_deref() == Some(SAFE)));
     let text = database_text(&path).await;
     assert!(text.contains(SAFE));
-    assert!(!text.contains("secret123"));
+    assert!(!text.contains(MARKER));
     drop(h);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -3307,11 +3318,14 @@ async fn corrupt_requests_use_up_the_budget_of_a_list_like_any_other() {
 #[tokio::test]
 async fn lists_say_how_many_requests_are_pending_beyond_their_pages() {
     let (mut h, target) = approvals_fixture().await;
+    let soonest = now_ms() + 300_000;
     for i in 0..203_i64 {
         pending_request(&h, &target, json!({ "i": i }), |request| {
             request.created_at += i;
             if i < 2 {
                 request.expires_at = now_ms() - 1;
+            } else if i == 2 {
+                request.expires_at = soonest;
             }
         })
         .await;
@@ -3319,10 +3333,30 @@ async fn lists_say_how_many_requests_are_pending_beyond_their_pages() {
     let first = h.get("/api/v1/approvals?status=pending&view=summary").await;
     assert_eq!(first.body["approvals"].as_array().unwrap().len(), 200);
     assert_eq!(first.body["total_pending"], 201);
+    // Of one that is not on this page.
+    assert_eq!(first.body["earliest_pending_expires_at"], soonest);
     let before = first.body["next_before"].as_str().unwrap();
     let path = format!("/api/v1/approvals?status=pending&view=summary&before={before}");
     let second = h.get(&path).await;
     assert_eq!(second.body["approvals"].as_array().unwrap().len(), 1);
     assert_eq!(second.body["next_before"], Value::Null);
     assert_eq!(second.body["total_pending"], 201);
+}
+
+#[tokio::test]
+async fn an_oversized_resource_name_does_not_inflate_summaries() {
+    let (mut h, target) = approvals_fixture().await;
+    let uri = format!("resource:https://{}/x", "a".repeat(4_096));
+    for i in 0..5 {
+        pending_request(&h, &target, json!({ "i": i }), |request| {
+            request.capability = mast_policy::safe_capability(&uri);
+        })
+        .await;
+    }
+    let list = h.get("/api/v1/approvals?view=summary").await;
+    assert_eq!(
+        list.body["approvals"][0]["capability"],
+        "resource:https:[redacted]"
+    );
+    assert!(list.body.to_string().len() < 5 * 1_500);
 }

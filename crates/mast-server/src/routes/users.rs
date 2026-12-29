@@ -23,7 +23,6 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::vault_keys::{audit_user, validate_password, validate_slug};
 
-const INVITE_TOKEN_PREFIX: &str = "mast_inv_";
 const DEFAULT_INVITE_HOURS: i64 = 72;
 const MAX_INVITE_HOURS: i64 = 720;
 

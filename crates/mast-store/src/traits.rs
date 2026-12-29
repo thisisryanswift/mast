@@ -504,6 +504,13 @@ pub struct ApprovalDisplay {
     pub vault_lock_policy: VaultLockPolicy,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingOverview {
+    pub count: i64,
+    /// When the first of them expires, which nothing else announces.
+    pub earliest_expires_at: Option<i64>,
+}
+
 /// Which Approval Requests to list, newest first.
 #[derive(Clone, Debug)]
 pub struct ApprovalListFilter {
@@ -567,12 +574,12 @@ pub trait ApprovalRepo: Send + Sync {
         approver_user_id: &UserId,
         filter: &ApprovalListFilter,
     ) -> MastResult<Vec<ApprovalSummary>>;
-    /// How many unexpired pending requests `approver_user_id` may decide.
-    async fn count_pending_approvals_for_approver(
+    /// The unexpired pending requests `approver_user_id` may decide, all together.
+    async fn pending_approvals_overview(
         &self,
         approver_user_id: &UserId,
         now_ms: i64,
-    ) -> MastResult<i64>;
+    ) -> MastResult<PendingOverview>;
     /// The unexpired pending request for this exact call, if it has the arguments an approver
     /// needs.
     async fn find_pending_approval(

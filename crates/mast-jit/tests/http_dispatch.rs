@@ -757,6 +757,7 @@ async fn approve_once_is_offered_only_if_the_alert_shows_the_whole_call() {
     let s = TruncatedScrubbed;
     let name = "send_mail";
     let long_name = "x".repeat(129);
+    let long_host = format!("resource:https://{}/x", "a".repeat(4_096));
     for (mode, capability, args, truncated, hidden) in [
         (
             s,
@@ -794,6 +795,11 @@ async fn approve_once_is_offered_only_if_the_alert_shows_the_whole_call() {
         (s, "envoy\u{e9}", json!({}), true, false),
         (s, &long_name, json!({}), true, false),
         (s, "resource:https://example.com/", json!({}), true, false),
+        (s, &long_host, json!({}), true, false),
+        // MAST's own credentials, pasted where they do not belong.
+        (s, "mast_act_example", json!({}), true, false),
+        (s, "prompt:mast_act_example", json!({}), true, false),
+        (s, name, json!({"zone": "mast_act_example"}), true, false),
     ] {
         let alert = recorded_alert(mode, capability, args).await;
         assert_eq!(alert.preview_truncated, truncated, "{alert:?}");
@@ -805,6 +811,8 @@ async fn approve_once_is_offered_only_if_the_alert_shows_the_whole_call() {
             assert!(!body.contains(hidden), "{body}");
         }
         assert_eq!(body.matches("\nService: ").count(), 1, "{body}");
+        assert!(!body.contains("mast_act_"), "{body}");
+        assert!(serde_json::to_string(&alert).unwrap().len() < 1_500);
 
         // An unused token is not even minted.
         let tokens = alert.quick_actions.as_ref().unwrap();

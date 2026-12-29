@@ -114,9 +114,9 @@ function History() {
           <Link to={`/approve/${encodeURIComponent(a.id)}`} className="flex items-center gap-3 px-5 py-3.5 hover:bg-surface-2">
             <Badge tone={tone[a.status]}>{a.status}</Badge>
             <div className="min-w-0 flex-1">
-              <code className="block truncate font-mono text-[15px] [unicode-bidi:isolate]">
+              <div className="text-[15px]">
                 <InspectedPreview text={a.capability} max={200} />
-              </code>
+              </div>
               <span className="text-[13px] text-muted">
                 {a.agent_slug} → {a.vault_slug}/{a.service_slug} · {relativeTime(a.created_at, now)}
               </span>

@@ -3,7 +3,9 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
-use mast_core::{CryptoSuiteId, MastError, MastResult, SecretString, UserId, VaultId};
+use mast_core::{
+    CryptoSuiteId, MastError, MastResult, PQ_SECRET_KEY_PREFIX, SecretString, UserId, VaultId,
+};
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem768};
 use rand::rngs::OsRng;
@@ -20,7 +22,6 @@ const PQ_SUITE: CryptoSuiteId = CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1
 const SECRET_SUITE: CryptoSuiteId = CryptoSuiteId::Argon2idXChaCha20Poly1305V1;
 const VERSION: u16 = 1;
 const PUBLIC_PREFIX: &str = "mast-pq1-pub-";
-const SECRET_PREFIX: &str = "mast-pq1-sec-";
 const USER_SECRET_PURPOSE: &[u8] = b"user-pq-secret";
 const VAULT_WRAP_PURPOSE: &[u8] = b"user-pq-vault-key";
 const X25519_LEN: usize = 32;
@@ -66,7 +67,7 @@ pub fn seal_user_pq_secret(
     account_password: &SecretString,
     kdf_params: &Argon2KdfParams,
 ) -> MastResult<Vec<u8>> {
-    if !secret_key.expose_secret().starts_with(SECRET_PREFIX) {
+    if !secret_key.expose_secret().starts_with(PQ_SECRET_KEY_PREFIX) {
         return Err(crypto_error("invalid user PQ secret key"));
     }
     let kek = derive_kek_from_password(account_password, kdf_params)?;
@@ -98,7 +99,7 @@ pub fn unseal_user_pq_secret(
     let bytes = open(&kek, USER_SECRET_PURPOSE, &aad, &envelope)?;
     let text = String::from_utf8(bytes.expose_secret().to_vec())
         .map_err(|_| crypto_error("invalid UTF-8 in user PQ secret"))?;
-    if !text.starts_with(SECRET_PREFIX) {
+    if !text.starts_with(PQ_SECRET_KEY_PREFIX) {
         return Err(crypto_error("invalid user PQ secret payload"));
     }
     Ok(SecretString::new(text))
@@ -213,7 +214,7 @@ pub fn unwrap_vault_key_for_user_pq(
             .decode(
                 recipient_secret_key
                     .expose_secret()
-                    .strip_prefix(SECRET_PREFIX)
+                    .strip_prefix(PQ_SECRET_KEY_PREFIX)
                     .ok_or_else(|| crypto_error("invalid user PQ secret key"))?,
             )
             .map_err(|_| crypto_error("invalid user PQ secret key"))?,

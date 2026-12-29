@@ -8,7 +8,13 @@ ALTER TABLE approval_requests ADD COLUMN full_args_enc BLOB;
 UPDATE approval_action_tokens SET used_at = unixepoch() * 1000 WHERE used_at IS NULL;
 UPDATE approval_requests SET status = 'expired' WHERE status = 'pending';
 
+-- Older versions kept short arguments and whole resource URIs in plain text. What was asked and
+-- decided stays, but not what it contained.
+UPDATE approval_requests SET sanitized_args_json = '{}';
+UPDATE approval_requests SET capability = 'resource:[redacted]' WHERE capability LIKE 'resource:%';
+
 -- call_hash now tells 0, 0.0 and -0.0 apart (mast-call-v2), and Leases for resources store a
 -- digest instead of the URI. Older ones match no call anymore.
 UPDATE ephemeral_leases SET revoked_at = unixepoch() * 1000
 WHERE revoked_at IS NULL AND (call_hash IS NOT NULL OR capability LIKE 'resource:%');
+UPDATE ephemeral_leases SET capability = 'resource:[redacted]' WHERE capability LIKE 'resource:%';

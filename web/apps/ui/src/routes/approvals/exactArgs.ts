@@ -53,6 +53,20 @@ export function readArgs(approval: ApprovalRequestDto): ArgsState {
 /** What was loaded for one request, and the listed form of it that was current at that time. */
 export type Loaded = { approval: ApprovalRequestDto; basis: ApprovalRequestDto };
 
+/** Everything in a listed request that an older answer about it must not override. */
+export function listedState(a: ApprovalRequestDto): string {
+  return JSON.stringify([
+    a.id,
+    a.call_hash_hex,
+    a.status,
+    a.vault_locked,
+    a.vault_lock_policy,
+    a.full_args_available,
+    a.integrity_error,
+    a.expires_at,
+  ]);
+}
+
 /**
  * One request out of its listed form and what was loaded for it. Of two answers from different
  * times, the newer one tells its state, but a decision is never undone by an older one. The exact
@@ -68,7 +82,10 @@ export function reconcile(listed: ApprovalRequestDto, loaded: Loaded): ApprovalR
   const state = decided
     ? { status: decided.status, decision_scope: decided.decision_scope, decided_at: decided.decided_at }
     : {};
-  const merged = { ...newer, ...state, expires_at: Math.min(newer.expires_at, older.expires_at) };
+  // At about the same time, either may be the newer one: then a lock counts, whoever saw it.
+  const { vault_locked, vault_lock_policy } =
+    loaded.basis === listed && older.vault_locked && !newer.vault_locked ? older : newer;
+  const merged = { ...newer, ...state, vault_locked, vault_lock_policy, expires_at: Math.min(newer.expires_at, older.expires_at) };
   // Listed forms do not check the stored call, so only a missing one says anything.
   if (!listed.full_args_available && !listed.integrity_error && loaded.basis !== listed) return withoutArgs(merged);
   return {

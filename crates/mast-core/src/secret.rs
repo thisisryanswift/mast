@@ -70,3 +70,21 @@ impl fmt::Debug for SecretBytes {
         write!(f, "SecretBytes([REDACTED; {} bytes])", self.0.len())
     }
 }
+
+/// Bearer token of an Agent.
+pub const AGENT_TOKEN_PREFIX: &str = "mast_ag_";
+/// Single-use token behind a notification button.
+pub const ACTION_TOKEN_PREFIX: &str = "mast_act_";
+/// Invite of a new User.
+pub const INVITE_TOKEN_PREFIX: &str = "mast_inv_";
+/// Secret half of a Recovery Kit or User keypair.
+pub const PQ_SECRET_KEY_PREFIX: &str = "mast-pq1-sec-";
+
+/// How every credential begins that MAST itself hands out in a recognizable form. Text with any
+/// of these is redacted, so a new kind of credential belongs here.
+pub const CREDENTIAL_PREFIXES: [&str; 4] = [
+    AGENT_TOKEN_PREFIX,
+    ACTION_TOKEN_PREFIX,
+    INVITE_TOKEN_PREFIX,
+    PQ_SECRET_KEY_PREFIX,
+];

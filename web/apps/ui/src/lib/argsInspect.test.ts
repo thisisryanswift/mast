@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AnomalyCounts, classify, cutAt, plainLabel, readTokens, START, type TextToken } from "./argsInspect";
 import { formatJsonNode, jsonTexts, parseJsonNode } from "./jsonNode";
 
@@ -157,6 +157,35 @@ describe("cutting texts", () => {
     expect(cutAt("a🚀b", 2)).toBe("a🚀");
     expect(cutAt("a👩\u200d💻b", 2)).toBe("a👩\u200d💻");
     expect(cutAt("ae\u0301x", 2)).toBe("ae\u0301");
+  });
+
+  describe.each(["with", "without"])("%s Intl.Segmenter", (support) => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("always returns whole code points", () => {
+      if (support === "without") vi.stubGlobal("Intl", { ...Intl, Segmenter: undefined });
+      const texts = [
+        // The bound on what is looked at falls into the emoji.
+        `e${"\u0301".repeat(3_198)}🚀`,
+        `e${"\u0301".repeat(10_000)}`,
+        `${"a".repeat(100)}${"\u0301".repeat(3_099)}🚀tail`,
+        "🚀".repeat(5_000),
+        `a${"🚀".repeat(5_000)}`,
+        "👩\u200d💻".repeat(1_000),
+      ];
+      for (const text of texts) {
+        for (const max of [1, 2, 3, 199, 200, 201]) {
+          const start = cutAt(text, max);
+          // Half a surrogate pair does not survive this.
+          expect(new TextDecoder().decode(new TextEncoder().encode(start))).toBe(start);
+          expect(text.startsWith(start)).toBe(true);
+          expect(start.length).toBeGreaterThan(0);
+          expect(start.length).toBeLessThanOrEqual(max * 16);
+        }
+      }
+      expect(cutAt("", 5)).toBe("");
+      expect(cutAt("a🚀b", 2)).toBe("a🚀");
+    });
   });
 
   it("writes hidden characters out and says what is missing", () => {

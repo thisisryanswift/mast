@@ -496,6 +496,9 @@ fn summaries_are_bounded_whatever_the_arguments_are() {
 fn capabilities_are_kept_without_document_names_credentials_or_free_text() {
     let longest = "x".repeat(128);
     for name in [
+        "mast_list_zones",
+        "task-runner",
+        "highs_and_lows",
         "send_mail",
         "prompt:review",
         "dns__list.zones-v2",
@@ -512,6 +515,12 @@ fn capabilities_are_kept_without_document_names_credentials_or_free_text() {
         ("Bearer abc", "[REDACTED]"),
         ("call-ghp_example", "[REDACTED]"),
         ("prompt:sk-example", "prompt:[REDACTED]"),
+        ("mast_act_example", "[REDACTED]"),
+        ("prompt:mast_act_example", "prompt:[REDACTED]"),
+        ("run_mast_ag_example", "[REDACTED]"),
+        ("mast_inv_example", "[REDACTED]"),
+        ("mast-pq1-sec-example", "[REDACTED]"),
+        ("my_ghs_example", "[REDACTED]"),
         (
             "resource:https://user:pw@example.com:8443/secret?token=abc",
             "resource:https://example.com:8443/[redacted]",
@@ -530,15 +539,107 @@ fn capabilities_are_kept_without_document_names_credentials_or_free_text() {
         ("resource:my secret: x", "resource:[redacted]"),
     ] {
         assert_eq!(safe_capability(capability), safe);
-        if capability.starts_with("resource:") {
-            // Rows from before can be reduced when they are read.
-            assert_eq!(safe_capability(safe), safe);
-        }
+        // Stored rows are checked again when they are read.
+        assert_eq!(rescrub_capability(capability), safe);
+        assert_eq!(rescrub_capability(safe), safe);
     }
     assert_eq!(
         safe_capability(&"x".repeat(129)),
         "[unusual name: 129 chars]"
     );
+}
+
+#[test]
+fn a_resource_only_shows_a_valid_host_of_ordinary_length() {
+    for host in [
+        "localhost",
+        "127.0.0.1:8080",
+        "[::1]:8443",
+        "a-b.example.com",
+        "EXAMPLE.com",
+    ] {
+        assert_eq!(
+            safe_capability(&format!("resource:https://{host}/path")),
+            format!("resource:https://{host}/[redacted]")
+        );
+    }
+    let label = |n: usize| "a".repeat(n);
+    let many = vec!["a"; 60].join(".");
+    for host in [
+        &label(4_096),
+        &label(64),
+        &many,
+        &format!("{}.com:{}", label(50), label(4_096)),
+        "example.com:123456",
+        "example.com:x",
+        "-a.com",
+        "a..com",
+        "a.com.",
+        "a_b.com",
+        "[::1",
+        "[secret]",
+        "sk-example.com",
+        "",
+    ] {
+        let safe = safe_capability(&format!("resource:https://{host}/path"));
+        assert_eq!(safe, "resource:https:[redacted]", "{host}");
+    }
+    let scheme = format!("resource:{}://a", label(4_096));
+    assert_eq!(safe_capability(&scheme), "resource:[redacted]");
+}
+
+#[test]
+fn stored_summaries_are_reduced_to_what_would_be_stored_today() {
+    // As older rules kept it.
+    assert_eq!(
+        rescrub_summary(&json!({
+            "uri": "https://example.com/private/report.pdf?token=abc",
+            "body": "short", "page": 2, "note": "[string: 5 chars] and more",
+            "password": "[string: 5 chars]", "mine": "x", "to": ["a@example.com"],
+        })),
+        json!({
+            "uri": "[string: 48 chars]", "body": "[string: 5 chars]", "page": 2,
+            "note": "[string: 26 chars]", "password": "[REDACTED]", "to": "[array: 1 item]",
+            "[other fields]": 1,
+        })
+    );
+    assert_eq!(rescrub_summary(&json!("some text")), "[string: 9 chars]");
+    // Today's stay as they are.
+    let known: serde_json::Map<_, _> = known_fields()
+        .into_iter()
+        .map(|key| (key, json!("x")))
+        .collect();
+    for args in [
+        json!({
+            "zone": "example.com", "page": 3, "dry_run": true, "body": "a", "cc": null,
+            "to": [1], "options": {}, "amount": 0.5, "token": "x", "what": 1, "ever": 2,
+        }),
+        Value::Object(known),
+        json!([1, 2]),
+        json!({}),
+    ] {
+        for mode in [
+            AuditRedactionMode::TruncatedScrubbed,
+            AuditRedactionMode::KeysOnly,
+        ] {
+            let summary = scrub_arguments(&args, mode);
+            assert_eq!(rescrub_summary(&summary), summary);
+        }
+    }
+}
+
+#[test]
+fn credentials_of_mast_itself_are_redacted_in_values() {
+    for prefix in mast_core::CREDENTIAL_PREFIXES {
+        let summary = scrub_arguments(
+            &json!({ "name": format!("{prefix}example"), "body": format!("use {prefix}example") }),
+            AuditRedactionMode::TruncatedScrubbed,
+        );
+        assert_eq!(
+            summary,
+            json!({ "name": "[REDACTED]", "body": "[REDACTED]" })
+        );
+    }
 }
 
 #[test]

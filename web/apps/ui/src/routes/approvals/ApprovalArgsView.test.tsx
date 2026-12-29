@@ -341,6 +341,28 @@ describe("ApprovalArgsView", () => {
     });
 
     it.each([
+      ["in time", () => vi.advanceTimersByTime(60_000)],
+      [
+        "after the page slept",
+        () => {
+          vi.setSystemTime(Date.now() + 60_000);
+          window.dispatchEvent(new Event("focus"));
+        },
+      ],
+    ])("also takes off what was unfolded of a long capability, %s", (_, expire) => {
+      vi.useFakeTimers();
+      const capability = `resource:https://example.com/${"p".repeat(20_000)}/the-secret-suffix`;
+      const request = exact({}, { expires_at: Date.now() + 60_000, capability, safe_capability: SAFE });
+      renderWithApi(<ApprovalCard approval={request} />, stubApi({}));
+      act(() => screen.getByRole("button", { name: "Show more" }).click());
+      expect(document.body.textContent).toContain("the-secret-suffix");
+      act(() => void expire());
+      expect(document.body.innerHTML).not.toContain("the-secret-suffix");
+      expect(document.body.innerHTML).not.toContain("ppp");
+      expect(screen.getByText(SAFE)).toBeInTheDocument();
+    });
+
+    it.each([
       ["focus", () => window.dispatchEvent(new Event("focus"))],
       ["visibilitychange", () => document.dispatchEvent(new Event("visibilitychange"))],
     ])("catches up on %s if the browser had stopped its timers", (_, wake) => {
@@ -390,6 +412,59 @@ describe("ApprovalArgsView", () => {
       rerender(card(listed({ status: "approved" }), api));
       expect(screen.getByText("approved")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: APPROVE })).not.toBeInTheDocument();
+      expect(api.getApproval).toHaveBeenCalledTimes(1);
+    });
+
+    it("never lets an answer from before a lock undo it", async () => {
+      const answers: ((detail: ApprovalRequestDto) => void)[] = [];
+      const signals: AbortSignal[] = [];
+      const api = denyStub({
+        unlockVault: async () => ({ vault: {} }),
+        getApproval: (_: string, signal: AbortSignal) => {
+          signals.push(signal);
+          return new Promise((resolve) => answers.push((detail) => resolve({ approval: detail })));
+        },
+      });
+      const locked = { vault_locked: true, vault_lock_policy: "auto_unlock" } as const;
+      const approve = () => screen.getByRole("button", { name: /^approve once$/i });
+      const { rerender } = render(card(listed(), api));
+      await waitFor(() => expect(answers).toHaveLength(1));
+
+      rerender(card(listed(locked), api));
+      expect(signals[0]!.aborted).toBe(true);
+      await waitFor(() => expect(answers).toHaveLength(2));
+      await act(async () => answers[0]!(exact({ to: "stale@example.com" })));
+      expect(screen.queryByText("stale@example.com")).not.toBeInTheDocument();
+      expect(approve()).toBeDisabled();
+
+      // Even the second answer may have been on its way when the Vault was locked.
+      await act(async () => answers[1]!(exact({ to: "sam@example.com" })));
+      expect(await screen.findByText("sam@example.com")).toBeInTheDocument();
+      expect(approve()).toBeDisabled();
+      await userEvent.click(screen.getByRole("button", { name: "Unlock Vault" }));
+      expect(approve()).toBeEnabled();
+
+      // Locked once more, which the unlocking from before does not cover.
+      rerender(card(listed(locked), api));
+      expect(approve()).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Unlock Vault" })).toBeInTheDocument();
+      rerender(card(listed({ vault_locked: false, vault_lock_policy: "auto_unlock" }), api));
+      expect(approve()).toBeEnabled();
+      expect(answers).toHaveLength(2);
+    });
+
+    it("is not held up by refreshes that change nothing", async () => {
+      let answer: () => void = () => {};
+      const api = denyStub({
+        getApproval: () =>
+          new Promise((resolve) => (answer = () => resolve({ approval: exact({ to: "sam@example.com" }) }))),
+      });
+      const request = listed();
+      const { rerender } = render(card(request, api));
+      await waitFor(() => expect(api.getApproval).toHaveBeenCalled());
+      rerender(card({ ...request, hold_until: Date.now() + 5_000 }, api));
+      await act(async () => answer());
+      expect(await screen.findByText("sam@example.com")).toBeInTheDocument();
       expect(api.getApproval).toHaveBeenCalledTimes(1);
     });
 

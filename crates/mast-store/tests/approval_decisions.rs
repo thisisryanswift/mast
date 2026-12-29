@@ -399,15 +399,14 @@ async fn lists_and_lookups_leave_the_sealed_arguments_where_they_are() {
     );
     assert_eq!(list(Some(ApprovalStatus::Denied), None, 10).await, all[..1]);
 
-    let count = async |user: &UserId, now| {
-        p.store
-            .count_pending_approvals_for_approver(user, now)
-            .await
-            .unwrap()
+    let overview = async |user: &UserId, now| {
+        let overview = p.store.pending_approvals_overview(user, now).await;
+        let overview = overview.unwrap();
+        (overview.count, overview.earliest_expires_at)
     };
-    assert_eq!(count(&p.user.id, T0).await, 3);
-    assert_eq!(count(&p.user.id, T0 + 100).await, 2);
-    assert_eq!(count(&UserId::new(), T0).await, 0);
+    assert_eq!(overview(&p.user.id, T0).await, (3, Some(T0 + 100)));
+    assert_eq!(overview(&p.user.id, T0 + 100).await, (2, Some(FAR_FUTURE)));
+    assert_eq!(overview(&UserId::new(), T0).await, (0, None));
 
     for (id, sealed_bytes) in [(&first, Some(32)), (&bare, None)] {
         let summary = p.store.get_approval_summary(id).await.unwrap().unwrap();

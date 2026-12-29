@@ -380,7 +380,9 @@ function useParts(text: string, singleLine = false) {
   const read = (from: typeof START) => readTokens(text, from, PART_TOKENS, PART_LENGTH, singleLine);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const first = useMemo(() => read(START), [text, singleLine]);
-  const [more, setMore] = useState<ReturnType<typeof readTokens>[]>([]);
+  // Belongs to one text only: nothing of it may stay when another one takes its place.
+  const [extra, setRead] = useState<{ text: string; parts: ReturnType<typeof readTokens>[] }>({ text, parts: [] });
+  const more = extra.text === text ? extra.parts : [];
   const next = (more.at(-1) ?? first).next;
   const rest = next?.at ?? null;
   const restFlagged = useMemo(
@@ -391,7 +393,7 @@ function useParts(text: string, singleLine = false) {
     rendered: [first, ...more].map((part, i) => <Tokens key={i} tokens={part.tokens} />),
     rest,
     restFlagged,
-    showMore: () => next && setMore([...more, read(next)]),
+    showMore: () => next && setRead({ text, parts: [...more, read(next)] }),
   };
 }
 
@@ -444,23 +446,30 @@ export function InspectedText({ text, singleLine = false }: { text: string; sing
   return <Tokens tokens={readTokens(text, START, PART_TOKENS, PART_LENGTH, singleLine).tokens} />;
 }
 
-/** A preview of a single-line `text`. Says if something is left out, and if that hides anything. */
+/**
+ * A preview of a single-line `text` in one line. What does not fit is cut off, so the note about
+ * hidden characters covers the whole text and has its own place.
+ */
 export function InspectedPreview({ text, max }: { text: string; max: number }) {
-  const { start, rest } = useMemo(() => {
-    const start = cutAt(text, max);
-    return { start, rest: text.slice(start.length) };
-  }, [text, max]);
-  const flagged = useMemo(() => new AnomalyCounts().add(rest, true).any, [rest]);
+  const start = useMemo(() => cutAt(text, max), [text, max]);
+  const flagged = useMemo(() => new AnomalyCounts().add(text, true).any, [text]);
+  const omitted = text.length - start.length;
   return (
-    <>
-      <InspectedText text={start} singleLine />
-      {rest && <span title={`${number(rest.length)} more characters`}>…</span>}
+    <span className="flex min-w-0 items-baseline gap-1">
+      <code className="min-w-0 truncate font-mono [unicode-bidi:isolate]">
+        <InspectedText text={start} singleLine />
+      </code>
+      {omitted > 0 && (
+        <span className="shrink-0 text-muted" title={`${number(omitted)} more characters`}>
+          …
+        </span>
+      )}
       {flagged && (
-        <mark className="ml-1 rounded-sm bg-deny-fill px-1 font-sans text-[11px] font-medium text-on-deny-fill">
+        <mark className="shrink-0 rounded-sm bg-deny-fill px-1 font-sans text-[11px] font-medium text-on-deny-fill">
           hidden characters
         </mark>
       )}
-    </>
+    </span>
   );
 }
 

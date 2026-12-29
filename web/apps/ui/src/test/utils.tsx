@@ -174,7 +174,13 @@ export function approval(over: Partial<ApprovalRequestDto> = {}): ApprovalReques
 
 /** An answer of `GET /approvals`. By default everything there is fits into it. */
 export function approvalList(approvals: ApprovalRequestDto[], over: Partial<ApprovalListResponse> = {}): ApprovalListResponse {
-  return { approvals, next_before: null, total_pending: approvals.length, ...over };
+  return {
+    approvals,
+    next_before: null,
+    total_pending: approvals.length,
+    earliest_pending_expires_at: approvals.length ? Math.min(...approvals.map((a) => a.expires_at)) : null,
+    ...over,
+  };
 }
 
 /** A classified tool with the effects the server gives an unflagged tool of its category. */

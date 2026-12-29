@@ -154,7 +154,11 @@ describe("ApprovalsProvider — live SSE approvals", () => {
         const from = before ? all.findIndex((a) => a.id === before) + 1 : 0;
         const page = all.slice(from, from + size);
         const more = from + size < all.length;
-        return approvalList(page, { next_before: more ? page.at(-1)!.id : null, total_pending: all.length });
+        return approvalList(page, {
+          next_before: more ? page.at(-1)!.id : null,
+          total_pending: all.length,
+          earliest_pending_expires_at: all.length ? Math.min(...all.map((a) => a.expires_at)) : null,
+        });
       },
     });
   }
@@ -217,6 +221,24 @@ describe("ApprovalsProvider — live SSE approvals", () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
     expect(screen.getByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument();
+    expect(api.listApprovals).toHaveBeenCalledTimes(2);
+  });
+
+  it("notices a request that expires on a page that was never loaded", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const all = [
+      approval({ id: "newer", expires_at: Date.now() + 60_000 }),
+      approval({ id: "older", expires_at: Date.now() + 5_000 }),
+    ];
+    const api = pagedApi(() => all.filter((a) => a.expires_at > Date.now()), 1);
+    renderShell(api);
+    expect(await screen.findByRole("link", { name: "Pending approvals: 2" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Load more" })).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(screen.getByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
     expect(api.listApprovals).toHaveBeenCalledTimes(2);
   });
 
