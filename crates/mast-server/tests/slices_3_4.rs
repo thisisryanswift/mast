@@ -12,252 +12,24 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mast_broker::{MitmCa, MitmProxyServer};
 use mast_core::{InboundOAuthClient, InboundOAuthClientId, InboundOAuthClientKind, SecretString};
-use mast_crypto::Key256;
 use mast_egress::{EgressClientPool, EgressPolicy};
 use mast_server::cimd::CimdFetcher;
-use mast_server::demo::{DEMO_HTTP_TOKEN, DEMO_HTTP_TOKEN_ROTATED, DemoServers};
+use mast_server::demo::{DEMO_HTTP_TOKEN, DEMO_HTTP_TOKEN_ROTATED};
 use mast_server::state::OidcProviderConfig;
-use mast_server::{AppState, ServerConfig};
-use mast_store::{InboundOAuthRepo, ServiceRepo, SqliteStore};
+use mast_store::{InboundOAuthRepo, ServiceRepo};
 use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const PASSWORD: &str = "correct horse battery staple";
+mod common;
+use common::agents::{initialize, rpc, tool_call};
+use common::upstreams::{demo_servers, loopback, serve};
+use common::{Harness, PASSWORD, Reply, extract_session_cookie, id_of, session_cookie, spawn};
+
 /// A throwaway OpenSSH user *public* key (no private material) used for signing tests.
 const AGENT_SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyoQOmbsFI4Oym0wkeuL70/J2ECo90BRdVL agent@example.test";
-
-struct Harness {
-    base: String,
-    client: reqwest::Client,
-    cookie: Option<String>,
-    state: AppState,
-    _server: tokio::task::JoinHandle<()>,
-}
-
-struct Reply {
-    status: StatusCode,
-    headers: reqwest::header::HeaderMap,
-    body: Value,
-}
-
-impl Harness {
-    async fn start() -> Self {
-        Self::start_with(|_| {}).await
-    }
-
-    async fn start_with(configure: impl FnOnce(&mut ServerConfig)) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
-        let mut config = ServerConfig::new(base.clone());
-        config.jit_hold = Duration::from_secs(20);
-        configure(&mut config);
-        let state = AppState::new(store, Key256::generate(), config).unwrap();
-        let server_state = state.clone();
-        let server = tokio::spawn(async move {
-            mast_server::serve(listener, server_state).await.unwrap();
-        });
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        Self {
-            base,
-            client,
-            cookie: None,
-            state,
-            _server: server,
-        }
-    }
-
-    fn addr(&self) -> String {
-        self.base.trim_start_matches("http://").to_owned()
-    }
-
-    async fn send(&mut self, method: Method, path: &str, body: Option<Value>, csrf: bool) -> Reply {
-        let mut request = self.client.request(method, format!("{}{path}", self.base));
-        if csrf {
-            request = request.header("X-MAST-CSRF", "1");
-        }
-        if let Some(cookie) = &self.cookie {
-            request = request.header(COOKIE, cookie);
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().await.unwrap();
-        self.capture_cookie(response.headers());
-        to_reply(response).await
-    }
-
-    fn capture_cookie(&mut self, headers: &reqwest::header::HeaderMap) {
-        if let Some(cookie) = session_cookie(headers) {
-            self.cookie = (cookie != "mast_session=").then_some(cookie);
-        }
-    }
-
-    async fn get(&mut self, path: &str) -> Reply {
-        self.send(Method::GET, path, None, false).await
-    }
-
-    async fn post(&mut self, path: &str, body: Value) -> Reply {
-        self.send(Method::POST, path, Some(body), true).await
-    }
-
-    async fn put(&mut self, path: &str, body: Value) -> Reply {
-        self.send(Method::PUT, path, Some(body), true).await
-    }
-
-    async fn setup_as(&mut self, username: &str, email: &str) -> Value {
-        let reply = self
-            .post(
-                "/api/v1/auth/setup",
-                json!({"username": username, "display_name": username, "email": email, "password": PASSWORD}),
-            )
-            .await;
-        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
-        reply.body
-    }
-
-    async fn setup(&mut self) -> String {
-        let setup = self.setup_as("admin", "admin@example.test").await;
-        setup["default_vault"]["id"].as_str().unwrap().to_owned()
-    }
-
-    async fn agent_with_token(&mut self, slug: &str) -> (String, String) {
-        let agent = self
-            .post(
-                "/api/v1/agents",
-                json!({"slug": slug, "display_name": slug}),
-            )
-            .await;
-        assert_eq!(agent.status, StatusCode::CREATED, "{:?}", agent.body);
-        let agent_id = agent.body["agent"]["id"].as_str().unwrap().to_owned();
-        let minted = self
-            .post(
-                &format!("/api/v1/agents/{agent_id}/tokens"),
-                json!({"label": "test"}),
-            )
-            .await;
-        assert_eq!(minted.status, StatusCode::CREATED, "{:?}", minted.body);
-        (
-            agent_id,
-            minted.body["plaintext_token"].as_str().unwrap().to_owned(),
-        )
-    }
-
-    async fn grant(&mut self, agent_id: &str, service_id: &str, rules: Value) -> Value {
-        let grant = self
-            .post(
-                "/api/v1/grants",
-                json!({"agent_id": agent_id, "service_id": service_id, "unknown_tool_action": "deny", "rules": rules}),
-            )
-            .await;
-        assert_eq!(grant.status, StatusCode::CREATED, "{:?}", grant.body);
-        grant.body
-    }
-
-    /// Agent-plane request (Bearer, no cookies, no CSRF header).
-    async fn agent(
-        &self,
-        method: Method,
-        path: &str,
-        token: Option<&str>,
-        body: Option<Value>,
-    ) -> Reply {
-        let mut request = self.client.request(method, format!("{}{path}", self.base));
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        to_reply(request.send().await.unwrap()).await
-    }
-
-    async fn mcp(&self, path: &str, token: &str, body: Value, session: Option<&str>) -> Reply {
-        let mut request = self
-            .client
-            .post(format!("{}{path}", self.base))
-            .header("Accept", "application/json, text/event-stream")
-            .bearer_auth(token)
-            .json(&body);
-        if let Some(session) = session {
-            request = request.header("mcp-session-id", session);
-        }
-        to_reply(request.send().await.unwrap()).await
-    }
-
-    /// Creates an `mcp_remote` Service against the demo upstream and completes
-    /// OAuth 2.1 (DCR + PKCE) through `/oauth/callback`.
-    async fn connect_dns(&mut self, demo: &DemoServers, vault_id: &str, slug: &str) -> String {
-        let dns = self
-            .post(
-                &format!("/api/v1/vaults/{vault_id}/services"),
-                json!({
-                    "slug": slug, "display_name": "Demo DNS", "service_kind": "mcp_remote",
-                    "upstream_url": demo.upstream.mcp_url(), "mcp_transport": "streamable_http",
-                    "auth_mode": "oauth21", "audit_redaction_mode": "truncated_scrubbed"
-                }),
-            )
-            .await;
-        assert_eq!(dns.status, StatusCode::CREATED, "{:?}", dns.body);
-        let dns_id = dns.body["service"]["id"].as_str().unwrap().to_owned();
-        let start = self
-            .post(
-                &format!("/api/v1/services/{dns_id}/oauth/start"),
-                json!({"callback_mode": "server_callback"}),
-            )
-            .await;
-        assert_eq!(start.status, StatusCode::OK, "{:?}", start.body);
-        let response = self
-            .client
-            .get(format!(
-                "{}&auto_approve=1",
-                start.body["authorize_url"].as_str().unwrap()
-            ))
-            .send()
-            .await
-            .unwrap();
-        let callback = response.headers()[LOCATION].to_str().unwrap().to_owned();
-        let done = self.client.get(&callback).send().await.unwrap();
-        assert_eq!(done.status(), StatusCode::SEE_OTHER);
-        dns_id
-    }
-}
-
-fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("mast_session="))
-        .map(|cookie| cookie.split(';').next().unwrap().to_owned())
-}
-
-async fn to_reply(response: reqwest::Response) -> Reply {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let text = response.text().await.unwrap();
-    let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
-    Reply {
-        status,
-        headers,
-        body,
-    }
-}
-
-async fn demo_servers() -> DemoServers {
-    DemoServers::start(
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-    )
-    .await
-    .unwrap()
-}
 
 /// Sends a raw HTTP/1.1 request (bypassing client-side URL normalization) and
 /// returns the status line + headers + body as text.
@@ -269,44 +41,6 @@ async fn raw_http(addr: &str, request: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn rpc(id: u64, method: &str, params: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-}
-
-fn tool_call(id: u64, name: &str, arguments: Value) -> Value {
-    rpc(
-        id,
-        "tools/call",
-        json!({"name": name, "arguments": arguments}),
-    )
-}
-
-async fn audit_dump(h: &mut Harness) -> String {
-    let audit = h.get("/api/v1/audit?limit=1000").await;
-    assert_eq!(audit.status, StatusCode::OK, "{:?}", audit.body);
-    audit.body.to_string()
-}
-
-async fn assert_audit_valid(h: &mut Harness) {
-    let verify = h.post("/api/v1/audit/verify", json!({})).await;
-    assert_eq!(verify.status, StatusCode::OK, "{:?}", verify.body);
-    assert_eq!(verify.body["valid"], true, "{:?}", verify.body);
-}
-
-async fn wait_for_pending(h: &mut Harness, service_slug: &str) -> Value {
-    for _ in 0..200 {
-        let list = h.get("/api/v1/approvals?status=pending").await;
-        if let Some(approval) = list.body["approvals"]
-            .as_array()
-            .and_then(|a| a.iter().find(|x| x["service_slug"] == service_slug))
-        {
-            return approval.clone();
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("no pending approval for {service_slug}");
-}
-
 // ---------------------------------------------------------------------------
 // 1. HTTP reverse proxy + SSRF + traversal + credential rotation
 // ---------------------------------------------------------------------------
@@ -315,20 +49,22 @@ async fn wait_for_pending(h: &mut Harness, service_slug: &str) -> Value {
 async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let personal = h.setup().await;
+    let (_, personal) = h.setup_admin().await;
 
     // http_upstream needs an upstream URL and a credential matching its auth mode.
-    let missing = h
-        .post(
-            &format!("/api/v1/vaults/{personal}/services"),
-            json!({"slug": "nope", "display_name": "Nope", "service_kind": "http_upstream", "auth_mode": "static_bearer", "static_secret": {"value": "x"}}),
-        )
-        .await;
-    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.post(
+        &format!("/vaults/{personal}/services"),
+        json!({
+            "slug": "nope", "display_name": "Nope", "service_kind": "http_upstream",
+            "auth_mode": "static_bearer", "static_secret": {"value": "x"},
+        }),
+    )
+    .await
+    .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     let created = h
         .post(
-            &format!("/api/v1/vaults/{personal}/services"),
+            &format!("/vaults/{personal}/services"),
             json!({
                 "slug": "widgets", "display_name": "Widgets API", "service_kind": "http_upstream",
                 "upstream_url": demo.upstream.base_url, "auth_mode": "static_bearer",
@@ -337,11 +73,11 @@ async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
                 "proxy_config": {"header_prefix": "Bearer "}
             }),
         )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    assert_eq!(created.body["service"]["has_credential"], true);
-    assert!(!created.body.to_string().contains(DEMO_HTTP_TOKEN));
-    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+        .await
+        .expect_status(StatusCode::CREATED);
+    assert_eq!(created["service"]["has_credential"], true);
+    assert!(!created.to_string().contains(DEMO_HTTP_TOKEN));
+    let service_id = id_of(&created["service"]);
     let stored = h
         .state
         .store
@@ -369,12 +105,7 @@ async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
 
     // Missing / invalid Agent token: 401 + Bearer challenge.
     let anonymous = h
-        .agent(
-            Method::GET,
-            "/proxy/personal/widgets/api/v1/widgets",
-            None,
-            None,
-        )
+        .anonymous(Method::GET, "/proxy/personal/widgets/api/v1/widgets", None)
         .await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
     assert!(
@@ -387,30 +118,29 @@ async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
     // Allowed GET: the stored credential is injected; the caller's Agent token is
     // stripped (the upstream only accepts the demo token).
     let allowed = h
-        .agent(
+        .as_agent(
             Method::GET,
             "/proxy/personal/widgets/api/v1/widgets?limit=2",
-            Some(&token),
+            &token,
             None,
         )
-        .await;
-    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
-    assert_eq!(allowed.body["token_id"], "primary");
-    assert_eq!(allowed.body["path"], "/api/v1/widgets");
-    assert_eq!(allowed.body["query"], "limit=2");
-    assert_eq!(allowed.body["widgets"].as_array().unwrap().len(), 2);
-    assert!(!allowed.body.to_string().contains(DEMO_HTTP_TOKEN));
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(allowed["token_id"], "primary");
+    assert_eq!(allowed["path"], "/api/v1/widgets");
+    assert_eq!(allowed["query"], "limit=2");
+    assert_eq!(allowed["widgets"].as_array().unwrap().len(), 2);
+    assert!(!allowed.to_string().contains(DEMO_HTTP_TOKEN));
 
     // Denied DELETE never reaches the upstream.
-    let denied = h
-        .agent(
-            Method::DELETE,
-            "/proxy/personal/widgets/api/v1/widgets",
-            Some(&token),
-            None,
-        )
-        .await;
-    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{:?}", denied.body);
+    h.as_agent(
+        Method::DELETE,
+        "/proxy/personal/widgets/api/v1/widgets",
+        &token,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
     assert!(
         !demo
             .upstream
@@ -420,11 +150,12 @@ async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
     );
 
     // Percent-encoded traversal reaches the canonicalizer un-decoded and is refused.
+    let host = h.base.trim_start_matches("http://");
     let traversal = raw_http(
-        &h.addr(),
+        host,
         &format!(
             "GET /proxy/personal/widgets/api/v1/%2e%2e/%2e%2e/admin HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
-            h.addr()
+            host
         ),
     )
     .await;
@@ -432,46 +163,38 @@ async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
         traversal.starts_with("HTTP/1.1 422"),
         "traversal not rejected: {traversal}"
     );
-    let encoded_slash = h
-        .agent(
-            Method::GET,
-            "/proxy/personal/widgets/api/v1/widgets%2f..%2fadmin",
-            Some(&token),
-            None,
-        )
-        .await;
-    assert_eq!(encoded_slash.status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.as_agent(
+        Method::GET,
+        "/proxy/personal/widgets/api/v1/widgets%2f..%2fadmin",
+        &token,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     // An ungranted Agent of the same owner is refused by the broker.
     let (_, other_token) = h.agent_with_token("stranger").await;
-    let ungranted = h
-        .agent(
-            Method::GET,
-            "/proxy/personal/widgets/api/v1/widgets",
-            Some(&other_token),
-            None,
-        )
-        .await;
-    assert_eq!(
-        ungranted.status,
-        StatusCode::FORBIDDEN,
-        "{:?}",
-        ungranted.body
-    );
-    let missing = h
-        .agent(
-            Method::GET,
-            "/proxy/personal/nope/api/v1/widgets",
-            Some(&token),
-            None,
-        )
-        .await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    h.as_agent(
+        Method::GET,
+        "/proxy/personal/widgets/api/v1/widgets",
+        &other_token,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
+    h.as_agent(
+        Method::GET,
+        "/proxy/personal/nope/api/v1/widgets",
+        &token,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::NOT_FOUND);
 
     // SSRF: loopback egress is blocked unless the Service explicitly allows it.
     let ssrf = h
-        .post(
-            &format!("/api/v1/vaults/{personal}/services"),
+        .create_service(
+            &personal,
             json!({
                 "slug": "internal", "display_name": "Internal", "service_kind": "http_upstream",
                 "upstream_url": demo.upstream.base_url, "auth_mode": "static_bearer",
@@ -480,57 +203,51 @@ async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
             }),
         )
         .await;
-    assert_eq!(ssrf.status, StatusCode::CREATED, "{:?}", ssrf.body);
-    let ssrf_id = ssrf.body["service"]["id"].as_str().unwrap().to_owned();
+    let ssrf_id = id_of(&ssrf);
     h.grant(
         &agent_id,
         &ssrf_id,
         json!([{"capability": "GET /*", "effect": "allow"}, {"capability": "GET /**", "effect": "allow"}]),
     )
     .await;
-    let blocked = h
-        .agent(
-            Method::GET,
-            "/proxy/personal/internal/api/v1/ping",
-            Some(&token),
-            None,
-        )
-        .await;
-    assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{:?}", blocked.body);
+    h.as_agent(
+        Method::GET,
+        "/proxy/personal/internal/api/v1/ping",
+        &token,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
 
     // Rotation (step-up + unlocked Vault): the proxy immediately uses the new secret.
     let rotated = h
         .put(
-            &format!("/api/v1/services/{service_id}/credential"),
+            &format!("/services/{service_id}/credential"),
             json!({"static_secret": {"value": DEMO_HTTP_TOKEN_ROTATED}}),
         )
-        .await;
-    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
-    assert!(!rotated.body.to_string().contains(DEMO_HTTP_TOKEN_ROTATED));
+        .await
+        .expect_status(StatusCode::OK);
+    assert!(!rotated.to_string().contains(DEMO_HTTP_TOKEN_ROTATED));
     let after = h
-        .agent(
+        .as_agent(
             Method::GET,
             "/proxy/personal/widgets/api/v1/ping",
-            Some(&token),
+            &token,
             None,
         )
-        .await;
-    assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
-    assert_eq!(after.body["token_id"], "rotated");
-    let empty = h
-        .put(
-            &format!("/api/v1/services/{service_id}/credential"),
-            json!({}),
-        )
-        .await;
-    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(after["token_id"], "rotated");
+    h.put(&format!("/services/{service_id}/credential"), json!({}))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
-    let audit = audit_dump(&mut h).await;
+    let audit = h.audit_text().await;
     assert!(audit.contains("http.proxy_call"));
     assert!(audit.contains("credential.rotated"));
     assert!(!audit.contains(DEMO_HTTP_TOKEN));
     assert!(!audit.contains(&token));
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -541,16 +258,18 @@ async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
 async fn mitm_connect_proxy_and_ca_cert() {
     // Disabled by default.
     let mut plain = Harness::start().await;
-    let missing = plain.get("/api/v1/ca/cert").await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    plain
+        .get("/ca/cert")
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
 
     let ca = Arc::new(MitmCa::generate().unwrap());
     let ca_for_config = ca.clone();
     let mut h = Harness::start_with(move |config| config.mitm_ca = Some(ca_for_config)).await;
     let demo = demo_servers().await;
-    let personal = h.setup().await;
+    let (_, personal) = h.setup_admin().await;
 
-    let cert = h.get("/api/v1/ca/cert").await;
+    let cert = h.get("/ca/cert").await;
     assert_eq!(cert.status, StatusCode::OK);
     assert_eq!(cert.headers["content-type"], "application/x-pem-file");
     let pem = cert.body.as_str().unwrap().to_owned();
@@ -558,8 +277,8 @@ async fn mitm_connect_proxy_and_ca_cert() {
     assert!(!pem.contains("PRIVATE KEY"));
 
     let created = h
-        .post(
-            &format!("/api/v1/vaults/{personal}/services"),
+        .create_service(
+            &personal,
             json!({
                 "slug": "mitm-api", "display_name": "MITM API", "service_kind": "http_upstream",
                 "upstream_url": demo.upstream.base_url, "auth_mode": "static_bearer",
@@ -568,8 +287,7 @@ async fn mitm_connect_proxy_and_ca_cert() {
             }),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let service_id = id_of(&created);
     let (agent_id, token) = h.agent_with_token("mitm-bot").await;
     h.grant(
         &agent_id,
@@ -578,7 +296,7 @@ async fn mitm_connect_proxy_and_ca_cert() {
     )
     .await;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = loopback().await;
     let proxy_addr = listener.local_addr().unwrap();
     let server = Arc::new(MitmProxyServer::new(h.state.http_broker.clone(), ca));
     let _proxy = tokio::spawn(async move {
@@ -626,7 +344,7 @@ async fn mitm_connect_proxy_and_ca_cert() {
             .iter()
             .any(|c| c.starts_with("DELETE"))
     );
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -636,32 +354,29 @@ async fn mitm_connect_proxy_and_ca_cert() {
 #[tokio::test]
 async fn openssh_ca_generation_pubkey_and_signing() {
     let mut h = Harness::start().await;
-    let personal = h.setup().await;
+    let (_, personal) = h.setup_admin().await;
     let created = h
         .post(
-            &format!("/api/v1/vaults/{personal}/services"),
+            &format!("/vaults/{personal}/services"),
             json!({
                 "slug": "bastion", "display_name": "Bastion", "service_kind": "ssh_target",
                 "auth_mode": "ssh_ca", "upstream_url": "ssh://bastion.example.test:22",
                 "audit_redaction_mode": "truncated_scrubbed", "generate_ssh_ca": true
             }),
         )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let ca_key = created.body["ssh_ca_public_key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+        .await
+        .expect_status(StatusCode::CREATED);
+    let ca_key = created["ssh_ca_public_key"].as_str().unwrap().to_owned();
     assert!(ca_key.starts_with("ssh-ed25519 "), "{ca_key}");
-    assert!(!created.body.to_string().contains("PRIVATE KEY"));
-    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    assert!(!created.to_string().contains("PRIVATE KEY"));
+    let service_id = id_of(&created["service"]);
 
     let human = h
-        .get(&format!("/api/v1/services/{service_id}/ssh/ca-pubkey"))
-        .await;
-    assert_eq!(human.status, StatusCode::OK, "{:?}", human.body);
-    assert_eq!(human.body["ca_public_key"], ca_key);
-    assert_eq!(human.body["service_id"], service_id);
+        .get(&format!("/services/{service_id}/ssh/ca-pubkey"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(human["ca_public_key"], ca_key);
+    assert_eq!(human["service_id"], service_id);
 
     let (agent_id, token) = h.agent_with_token("deployer").await;
     let (_, stranger) = h.agent_with_token("stranger").await;
@@ -673,77 +388,76 @@ async fn openssh_ca_generation_pubkey_and_signing() {
     .await;
 
     let pubkey_path = format!("/api/v1/services/{service_id}/ssh/ca-pubkey");
-    let agent_view = h.agent(Method::GET, &pubkey_path, Some(&token), None).await;
-    assert_eq!(agent_view.status, StatusCode::OK, "{:?}", agent_view.body);
-    assert_eq!(agent_view.body["ca_public_key"], ca_key);
-    let stranger_view = h
-        .agent(Method::GET, &pubkey_path, Some(&stranger), None)
-        .await;
-    assert_eq!(stranger_view.status, StatusCode::NOT_FOUND);
-    let anonymous = h.agent(Method::GET, &pubkey_path, None, None).await;
-    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let agent_view = h
+        .as_agent(Method::GET, &pubkey_path, &token, None)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(agent_view["ca_public_key"], ca_key);
+    h.as_agent(Method::GET, &pubkey_path, &stranger, None)
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
+    h.anonymous(Method::GET, &pubkey_path, None)
+        .await
+        .expect_status(StatusCode::UNAUTHORIZED);
 
     // Signing is an Agent-plane POST: no cookies and no X-MAST-CSRF header needed.
     let sign_path = format!("/api/v1/services/{service_id}/ssh/sign");
     let signed = h
-        .agent(
+        .as_agent(
             Method::POST,
             &sign_path,
-            Some(&token),
-            Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 86_400})),
+            &token,
+            Some(json!({
+                "public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 86_400,
+            })),
         )
-        .await;
-    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.body);
+        .await
+        .expect_status(StatusCode::OK);
     assert!(
-        signed.body["certificate"]
+        signed["certificate"]
             .as_str()
             .unwrap()
             .starts_with("ssh-ed25519-cert-v01@openssh.com ")
     );
-    assert_eq!(signed.body["ca_public_key"], ca_key);
-    assert_eq!(signed.body["principals"], json!(["deploy"]));
-    let ttl = signed.body["valid_before"].as_u64().unwrap()
-        - signed.body["valid_after"].as_u64().unwrap();
+    assert_eq!(signed["ca_public_key"], ca_key);
+    assert_eq!(signed["principals"], json!(["deploy"]));
+    let ttl = signed["valid_before"].as_u64().unwrap() - signed["valid_after"].as_u64().unwrap();
     assert_eq!(ttl, 900, "TTL must be clamped to 900 seconds");
 
     let short = h
-        .agent(
+        .as_agent(
             Method::POST,
             &sign_path,
-            Some(&token),
+            &token,
             Some(
                 json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 1}),
             ),
         )
-        .await;
-    assert_eq!(short.status, StatusCode::OK, "{:?}", short.body);
-    let ttl =
-        short.body["valid_before"].as_u64().unwrap() - short.body["valid_after"].as_u64().unwrap();
+        .await
+        .expect_status(StatusCode::OK);
+    let ttl = short["valid_before"].as_u64().unwrap() - short["valid_after"].as_u64().unwrap();
     assert_eq!(ttl, 60, "TTL must be clamped to at least 60 seconds");
 
-    let root = h
-        .agent(
-            Method::POST,
-            &sign_path,
-            Some(&token),
-            Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["root"]})),
-        )
-        .await;
-    assert_eq!(root.status, StatusCode::FORBIDDEN, "{:?}", root.body);
-    let ungranted = h
-        .agent(
-            Method::POST,
-            &sign_path,
-            Some(&stranger),
-            Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"]})),
-        )
-        .await;
-    assert_eq!(ungranted.status, StatusCode::NOT_FOUND);
+    h.as_agent(
+        Method::POST,
+        &sign_path,
+        &token,
+        Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["root"]})),
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
+    h.as_agent(
+        Method::POST,
+        &sign_path,
+        &stranger,
+        Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"]})),
+    )
+    .await
+    .expect_status(StatusCode::NOT_FOUND);
     let anonymous = h
-        .agent(
+        .anonymous(
             Method::POST,
             &sign_path,
-            None,
             Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"]})),
         )
         .await;
@@ -751,29 +465,25 @@ async fn openssh_ca_generation_pubkey_and_signing() {
     assert!(anonymous.headers.contains_key("www-authenticate"));
 
     // Cookie-authenticated management routes still enforce CSRF.
+    let path = format!("/api/v1/services/{service_id}/credential");
     let no_csrf = h
-        .send(
-            Method::PUT,
-            &format!("/api/v1/services/{service_id}/credential"),
-            Some(json!({"generate_ssh_ca": true})),
-            false,
-        )
-        .await;
-    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+        .browser(Method::PUT, &path)
+        .json(&json!({"generate_ssh_ca": true}));
+    h.send(no_csrf).await.expect_status(StatusCode::FORBIDDEN);
     let rotated = h
         .put(
-            &format!("/api/v1/services/{service_id}/credential"),
+            &format!("/services/{service_id}/credential"),
             json!({"generate_ssh_ca": true}),
         )
-        .await;
-    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
-    let new_key = rotated.body["ssh_ca_public_key"].as_str().unwrap();
+        .await
+        .expect_status(StatusCode::OK);
+    let new_key = rotated["ssh_ca_public_key"].as_str().unwrap();
     assert_ne!(new_key, ca_key);
 
-    let audit = audit_dump(&mut h).await;
+    let audit = h.audit_text().await;
     assert!(audit.contains("ssh.cert_signed"));
     assert!(!audit.contains("PRIVATE KEY"));
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -784,20 +494,23 @@ async fn openssh_ca_generation_pubkey_and_signing() {
 async fn generic_login_break_glass_checkout_with_jit() {
     const LOGIN_PASSWORD: &str = "break-glass-pa55word-value";
     let mut h = Harness::start_with(|config| config.jit_hold = Duration::from_secs(3)).await;
-    let personal = h.setup().await;
+    let (_, personal) = h.setup_admin().await;
     let created = h
         .post(
-            &format!("/api/v1/vaults/{personal}/services"),
+            &format!("/vaults/{personal}/services"),
             json!({
                 "slug": "db-admin", "display_name": "DB Admin", "service_kind": "generic_secret",
                 "auth_mode": "http_basic", "audit_redaction_mode": "truncated_scrubbed",
-                "generic_login": {"username": "dbadmin", "password": LOGIN_PASSWORD, "url": "https://db.example.test", "notes": "rotate quarterly"}
+                "generic_login": {
+                    "username": "dbadmin", "password": LOGIN_PASSWORD,
+                    "url": "https://db.example.test", "notes": "rotate quarterly"
+                }
             }),
         )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    assert!(!created.body.to_string().contains(LOGIN_PASSWORD));
-    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+        .await
+        .expect_status(StatusCode::CREATED);
+    assert!(!created.to_string().contains(LOGIN_PASSWORD));
+    let service_id = id_of(&created["service"]);
     let (agent_id, token) = h.agent_with_token("oncall").await;
     h.grant(
         &agent_id,
@@ -808,51 +521,36 @@ async fn generic_login_break_glass_checkout_with_jit() {
     let path = format!("/api/v1/services/{service_id}/secret/checkout");
 
     // Disabled by default: refused before any approval request is created.
-    let disabled = h
-        .agent(
-            Method::POST,
-            &path,
-            Some(&token),
-            Some(json!({"reason": "incident 42"})),
-        )
-        .await;
-    assert_eq!(
-        disabled.status,
-        StatusCode::FORBIDDEN,
-        "{:?}",
-        disabled.body
-    );
-    let pending = h.get("/api/v1/approvals?status=pending").await;
+    h.as_agent(
+        Method::POST,
+        &path,
+        &token,
+        Some(json!({"reason": "incident 42"})),
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
+    let pending = h.get("/approvals?status=pending").await;
     assert_eq!(pending.body["approvals"].as_array().unwrap().len(), 0);
 
     // Opt in (credential + Service config) through rotation.
-    let enabled = h
-        .put(
-            &format!("/api/v1/services/{service_id}/credential"),
-            json!({"generic_login": {"username": "dbadmin", "password": LOGIN_PASSWORD, "url": "https://db.example.test", "allow_break_glass_checkout": true}}),
-        )
-        .await;
-    assert_eq!(enabled.status, StatusCode::OK, "{:?}", enabled.body);
+    h.put(
+        &format!("/services/{service_id}/credential"),
+        json!({
+            "generic_login": {
+                "username": "dbadmin", "password": LOGIN_PASSWORD,
+                "url": "https://db.example.test", "allow_break_glass_checkout": true
+            }
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
 
     // Ask + inline approval within the hold window.
-    let agent_task = {
-        let client = h.client.clone();
-        let url = format!("{}{path}", h.base);
-        let token = token.clone();
-        tokio::spawn(async move {
-            to_reply(
-                client
-                    .post(url)
-                    .bearer_auth(token)
-                    .json(&json!({"reason": "incident 42: restore replica"}))
-                    .send()
-                    .await
-                    .unwrap(),
-            )
-            .await
-        })
-    };
-    let approval = wait_for_pending(&mut h, "db-admin").await;
+    let request = h
+        .agent_request(Method::POST, &path, &token)
+        .json(&json!({"reason": "incident 42: restore replica"}));
+    let agent_task = spawn(request);
+    let approval = h.wait_for_pending("db-admin").await;
     assert_eq!(approval["capability"], "secret:checkout");
     // Approvers read the reason; everything that is kept or sent out has only its length.
     assert_eq!(
@@ -860,16 +558,9 @@ async fn generic_login_break_glass_checkout_with_jit() {
         json!({"reason": "incident 42: restore replica"})
     );
     assert_eq!(approval["sanitized_args"], json!({"reason_length": 28}));
-    let decided = h
-        .post(
-            &format!(
-                "/api/v1/approvals/{}/decide",
-                approval["id"].as_str().unwrap()
-            ),
-            json!({"decision": "approve_once"}),
-        )
-        .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    h.decide(&id_of(&approval), json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::OK);
     let inline = agent_task.await.unwrap();
     assert_eq!(inline.status, StatusCode::OK, "{:?}", inline.body);
     assert_eq!(inline.body["username"], "dbadmin");
@@ -878,53 +569,43 @@ async fn generic_login_break_glass_checkout_with_jit() {
 
     // No human response within the hold window → 202 pending_approval ticket.
     let ticket = h
-        .agent(
+        .as_agent(
             Method::POST,
             &path,
-            Some(&token),
+            &token,
             Some(json!({"reason": "incident 43"})),
         )
-        .await;
-    assert_eq!(ticket.status, StatusCode::ACCEPTED, "{:?}", ticket.body);
-    assert_eq!(ticket.body["status"], "pending_approval");
-    let approval_id = ticket.body["approval_id"].as_str().unwrap().to_owned();
+        .await
+        .expect_status(StatusCode::ACCEPTED);
+    assert_eq!(ticket["status"], "pending_approval");
+    let approval_id = ticket["approval_id"].as_str().unwrap().to_owned();
     assert!(
-        ticket.body["review_path"]
+        ticket["review_path"]
             .as_str()
             .unwrap()
             .contains(&approval_id)
     );
-    let decided = h
-        .post(
-            &format!("/api/v1/approvals/{approval_id}/decide"),
-            json!({"decision": "approve_once"}),
-        )
-        .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    h.decide(&approval_id, json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::OK);
     let retried = h
-        .agent(
+        .as_agent(
             Method::POST,
             &path,
-            Some(&token),
+            &token,
             Some(json!({"reason": "incident 43"})),
         )
-        .await;
-    assert_eq!(retried.status, StatusCode::OK, "{:?}", retried.body);
-    assert_eq!(retried.body["password"], LOGIN_PASSWORD);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(retried["password"], LOGIN_PASSWORD);
 
     // Ungranted Agents get a silent 404.
     let (_, stranger) = h.agent_with_token("stranger").await;
-    let ungranted = h
-        .agent(
-            Method::POST,
-            &path,
-            Some(&stranger),
-            Some(json!({"reason": "x"})),
-        )
-        .await;
-    assert_eq!(ungranted.status, StatusCode::NOT_FOUND);
+    h.as_agent(Method::POST, &path, &stranger, Some(json!({"reason": "x"})))
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
 
-    let audit = audit_dump(&mut h).await;
+    let audit = h.audit_text().await;
     assert!(audit.contains("secret.break_glass_checkout"));
     assert!(audit.contains("[REDACTED]"));
     assert!(
@@ -935,7 +616,7 @@ async fn generic_login_break_glass_checkout_with_jit() {
         !audit.contains("restore replica"),
         "reason must be redacted"
     );
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 /// The human may take a minute to approve. The token must still be good afterwards.
@@ -945,19 +626,13 @@ async fn an_approved_checkout_is_refused_if_the_token_lapsed_while_waiting() {
     use mast_store::AgentRepo;
     const LOGIN_PASSWORD: &str = "break-glass-pa55word-value";
     let mut h = Harness::start_with(|config| config.jit_hold = Duration::from_secs(20)).await;
-    let personal = h.setup().await;
-    let created = h
-        .post(
-            &format!("/api/v1/vaults/{personal}/services"),
-            json!({
+    let (_, personal) = h.setup_admin().await;
+    let created = h.create_service(&personal, json!({
                 "slug": "db-admin", "display_name": "DB Admin", "service_kind": "generic_secret",
                 "auth_mode": "http_basic",
                 "generic_login": {"username": "dbadmin", "password": LOGIN_PASSWORD, "allow_break_glass_checkout": true}
-            }),
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+            })).await;
+    let service_id = id_of(&created);
     let (agent_id, _) = h.agent_with_token("oncall").await;
     h.grant(
         &agent_id,
@@ -981,17 +656,12 @@ async fn an_approved_checkout_is_refused_if_the_token_lapsed_while_waiting() {
             created_at: now_ms(),
         };
         h.state.store.create_agent_token(&token).await.unwrap();
-        let request = tokio::spawn(
-            h.client
-                .post(format!(
-                    "{}/api/v1/services/{service_id}/secret/checkout",
-                    h.base
-                ))
-                .bearer_auth(generated.plaintext.expose_secret())
-                .json(&json!({"reason": format!("incident, expires: {expires}")}))
-                .send(),
-        );
-        let approval = wait_for_pending(&mut h, "db-admin").await;
+        let path = format!("/api/v1/services/{service_id}/secret/checkout");
+        let request = h
+            .agent_request(Method::POST, &path, generated.plaintext.expose_secret())
+            .json(&json!({"reason": format!("incident, expires: {expires}")}));
+        let request = spawn(request);
+        let approval = h.wait_for_pending("db-admin").await;
         match expires_at {
             Some(at) => {
                 let left = u64::try_from(at - now_ms()).unwrap_or(0);
@@ -1002,21 +672,14 @@ async fn an_approved_checkout_is_refused_if_the_token_lapsed_while_waiting() {
                 assert!(revoked.unwrap());
             }
         }
-        let decided = h
-            .post(
-                &format!(
-                    "/api/v1/approvals/{}/decide",
-                    approval["id"].as_str().unwrap()
-                ),
-                json!({"decision": "approve_once"}),
-            )
-            .await;
-        assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
-        let reply = to_reply(request.await.unwrap().unwrap()).await;
+        h.decide(&id_of(&approval), json!({"decision": "approve_once"}))
+            .await
+            .expect_status(StatusCode::OK);
+        let reply = request.await.unwrap();
         assert!(!reply.body.to_string().contains(LOGIN_PASSWORD));
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
     }
-    let audit = audit_dump(&mut h).await;
+    let audit = h.audit_text().await;
     assert!(audit.contains("revoked agent token") && audit.contains("expired agent token"));
     assert!(!audit.contains("secret.break_glass_checkout"));
 }
@@ -1040,6 +703,46 @@ fn rand_bytes() -> [u8; 32] {
     out
 }
 
+/// Redeems an authorization code.
+async fn exchange_code(
+    h: &Harness,
+    client_id: &str,
+    redirect_uri: &str,
+    code: &str,
+    verifier: &str,
+) -> Reply {
+    let request = token_request(h, client_id, redirect_uri, code, verifier, &[]);
+    Reply::read(request.send().await.unwrap()).await
+}
+
+fn token_request(
+    h: &Harness,
+    client_id: &str,
+    redirect_uri: &str,
+    code: &str,
+    verifier: &str,
+    extra: &[(&str, &str)],
+) -> reqwest::RequestBuilder {
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier),
+    ];
+    form.extend_from_slice(extra);
+    h.client.post(h.url("/oauth2/token")).form(&form)
+}
+
+impl Harness {
+    /// Posts JSON to `/oauth2/{endpoint}` as a script of MAST's own UI does.
+    async fn post_oauth2(&mut self, endpoint: &str, body: Value) -> Reply {
+        let request = self.browser(Method::POST, &format!("/oauth2/{endpoint}"));
+        self.send(request.header("X-MAST-CSRF", "1").json(&body))
+            .await
+    }
+}
+
 fn query_param(url: &str, name: &str) -> Option<String> {
     url::Url::parse(url)
         .unwrap()
@@ -1052,7 +755,7 @@ fn query_param(url: &str, name: &str) -> Option<String> {
 async fn inbound_oauth_authorization_server_with_pkce() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let personal = h.setup().await;
+    let (_, personal) = h.setup_admin().await;
     let dns_id = h.connect_dns(&demo, &personal, "dns").await;
     let (agent_id, _) = h.agent_with_token("claude-desktop").await;
     h.grant(
@@ -1062,42 +765,38 @@ async fn inbound_oauth_authorization_server_with_pkce() {
     )
     .await;
 
-    let metadata = h.get("/.well-known/oauth-authorization-server").await;
-    assert_eq!(metadata.status, StatusCode::OK);
-    assert_eq!(metadata.body["issuer"], h.base);
+    let metadata = h
+        .open("/.well-known/oauth-authorization-server")
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(metadata["issuer"], h.base);
     assert_eq!(
-        metadata.body["token_endpoint"],
+        metadata["token_endpoint"],
         format!("{}/oauth2/token", h.base)
     );
     assert_eq!(
-        metadata.body["code_challenge_methods_supported"],
+        metadata["code_challenge_methods_supported"],
         json!(["S256"])
     );
-    let resource = h.get("/.well-known/oauth-protected-resource").await;
+    let resource = h.open("/.well-known/oauth-protected-resource").await;
     assert_eq!(resource.body["authorization_servers"], json!([h.base]));
 
-    let bad = h
-        .post(
-            "/oauth2/register",
-            json!({"client_name": "Evil", "redirect_uris": ["http://evil.example.test/cb"]}),
-        )
-        .await;
-    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    h.post_oauth2(
+        "register",
+        json!({"client_name": "Evil", "redirect_uris": ["http://evil.example.test/cb"]}),
+    )
+    .await
+    .expect_status(StatusCode::BAD_REQUEST);
     let redirect_uri = "http://127.0.0.1:9876/callback";
     let registered = h
-        .post(
-            "/oauth2/register",
+        .post_oauth2(
+            "register",
             json!({"client_name": "Desktop MCP Client", "redirect_uris": [redirect_uri]}),
         )
-        .await;
-    assert_eq!(
-        registered.status,
-        StatusCode::CREATED,
-        "{:?}",
-        registered.body
-    );
-    assert_eq!(registered.body["token_endpoint_auth_method"], "none");
-    let client_id = registered.body["client_id"].as_str().unwrap().to_owned();
+        .await
+        .expect_status(StatusCode::CREATED);
+    assert_eq!(registered["token_endpoint_auth_method"], "none");
+    let client_id = registered["client_id"].as_str().unwrap().to_owned();
 
     // Consent page: login redirect without a session, HTML with one.
     let (verifier, challenge) = pkce_pair();
@@ -1105,20 +804,16 @@ async fn inbound_oauth_authorization_server_with_pkce() {
         "response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=xyz",
         url::form_urlencoded::byte_serialize(redirect_uri.as_bytes()).collect::<String>()
     );
-    let anonymous = h
-        .client
-        .get(format!("{}/oauth2/authorize?{authorize_query}", h.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(anonymous.status(), StatusCode::FOUND);
+    let path = format!("/oauth2/authorize?{authorize_query}");
+    let anonymous = h.anonymous(Method::GET, &path, None).await;
+    assert_eq!(anonymous.status, StatusCode::FOUND);
     assert!(
-        anonymous.headers()[LOCATION]
+        anonymous.headers[LOCATION]
             .to_str()
             .unwrap()
             .starts_with("/login?next=%2Foauth2%2Fauthorize%3F")
     );
-    let page = h.get(&format!("/oauth2/authorize?{authorize_query}")).await;
+    let page = h.open(&path).await;
     assert_eq!(page.status, StatusCode::OK);
     let html = page.body.as_str().unwrap();
     assert!(html.contains("Desktop MCP Client"));
@@ -1136,29 +831,20 @@ async fn inbound_oauth_authorization_server_with_pkce() {
             .unwrap()
             .contains("form-action 'self' http://127.0.0.1:9876;")
     );
-    let wrong_redirect = h
-        .get(&format!(
-            "/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fx&code_challenge={challenge}&code_challenge_method=S256"
-        ))
-        .await;
-    assert_eq!(wrong_redirect.status, StatusCode::BAD_REQUEST);
+    let path = format!(
+        "/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fx&code_challenge={challenge}&code_challenge_method=S256"
+    );
+    h.open(&path).await.expect_status(StatusCode::BAD_REQUEST);
 
     // Form POST without the session-bound CSRF token is refused.
-    let forged = h
-        .client
-        .post(format!("{}/oauth2/authorize", h.base))
-        .header(COOKIE, h.cookie.clone().unwrap())
-        .form(&[
-            ("client_id", client_id.as_str()),
-            ("redirect_uri", redirect_uri),
-            ("code_challenge", challenge.as_str()),
-            ("code_challenge_method", "S256"),
-            ("agent_id", agent_id.as_str()),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    let forged = h.browser(Method::POST, "/oauth2/authorize").form(&[
+        ("client_id", client_id.as_str()),
+        ("redirect_uri", redirect_uri),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("agent_id", agent_id.as_str()),
+    ]);
+    h.send(forged).await.expect_status(StatusCode::FORBIDDEN);
 
     let approve_body = |challenge: &str| {
         json!({
@@ -1166,57 +852,37 @@ async fn inbound_oauth_authorization_server_with_pkce() {
             "code_challenge_method": "S256", "state": "xyz", "agent_id": agent_id,
         })
     };
-    let approved = h.post("/oauth2/authorize", approve_body(&challenge)).await;
-    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
-    let redirect_to = approved.body["redirect_to"].as_str().unwrap().to_owned();
+    let approved = h
+        .post_oauth2("authorize", approve_body(&challenge))
+        .await
+        .expect_status(StatusCode::OK);
+    let redirect_to = approved["redirect_to"].as_str().unwrap().to_owned();
     assert!(redirect_to.starts_with(redirect_uri));
     assert_eq!(query_param(&redirect_to, "state").as_deref(), Some("xyz"));
     assert_eq!(query_param(&redirect_to, "iss"), Some(h.base.clone()));
     let code = query_param(&redirect_to, "code").unwrap();
 
-    let token_client = h.client.clone();
-    let token_url = format!("{}/oauth2/token", h.base);
-    let exchange = |code: String, verifier: String| {
-        let client = token_client.clone();
-        let url = token_url.clone();
-        let client_id = client_id.clone();
-        async move {
-            to_reply(
-                client
-                    .post(url)
-                    .form(&[
-                        ("grant_type", "authorization_code"),
-                        ("code", code.as_str()),
-                        ("client_id", client_id.as_str()),
-                        ("redirect_uri", redirect_uri),
-                        ("code_verifier", verifier.as_str()),
-                    ])
-                    .send()
-                    .await
-                    .unwrap(),
-            )
-            .await
-        }
-    };
     // Wrong verifier burns the code; reuse with the right verifier is rejected too.
     let (wrong_verifier, _) = pkce_pair();
-    let wrong = exchange(code.clone(), wrong_verifier).await;
-    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{:?}", wrong.body);
-    assert_eq!(wrong.body["error"], "invalid_grant");
-    let reused = exchange(code, verifier).await;
-    assert_eq!(reused.status, StatusCode::BAD_REQUEST);
+    let wrong = exchange_code(&h, &client_id, redirect_uri, &code, &wrong_verifier)
+        .await
+        .expect_status(StatusCode::BAD_REQUEST);
+    assert_eq!(wrong["error"], "invalid_grant");
+    exchange_code(&h, &client_id, redirect_uri, &code, &verifier)
+        .await
+        .expect_status(StatusCode::BAD_REQUEST);
 
     let (verifier, challenge) = pkce_pair();
-    let approved = h.post("/oauth2/authorize", approve_body(&challenge)).await;
+    let approved = h.post_oauth2("authorize", approve_body(&challenge)).await;
     let code = query_param(approved.body["redirect_to"].as_str().unwrap(), "code").unwrap();
-    let issued = exchange(code.clone(), verifier.clone()).await;
+    let issued = exchange_code(&h, &client_id, redirect_uri, &code, &verifier).await;
     assert_eq!(issued.status, StatusCode::OK, "{:?}", issued.body);
     assert_eq!(issued.headers["cache-control"], "no-store");
     assert_eq!(issued.body["token_type"], "Bearer");
     assert_eq!(issued.body["expires_in"], 86_400);
     let access_token = issued.body["access_token"].as_str().unwrap().to_owned();
     assert!(access_token.starts_with("mast_ag_"));
-    let again = exchange(code, verifier).await;
+    let again = exchange_code(&h, &client_id, redirect_uri, &code, &verifier).await;
     assert_eq!(
         again.status,
         StatusCode::BAD_REQUEST,
@@ -1224,16 +890,7 @@ async fn inbound_oauth_authorization_server_with_pkce() {
     );
 
     // The minted token is a real, revocable Agent token on the MCP gateway.
-    let init = h
-        .mcp(
-            "/mcp/personal/dns",
-            &access_token,
-            rpc(1, "initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})),
-            None,
-        )
-        .await;
-    assert_eq!(init.status, StatusCode::OK, "{:?}", init.body);
-    let session = init.headers["mcp-session-id"].to_str().unwrap().to_owned();
+    let session = h.mcp_session("/mcp/personal/dns", &access_token).await;
     let listed = h
         .mcp(
             "/mcp/personal/dns",
@@ -1243,7 +900,7 @@ async fn inbound_oauth_authorization_server_with_pkce() {
         )
         .await;
     assert_eq!(listed.body["result"]["tools"][0]["name"], "list_zones");
-    let agents = h.get("/api/v1/agents").await;
+    let agents = h.get("/agents").await;
     let tokens = agents.body["agents"][0]["tokens"].as_array().unwrap();
     assert!(
         tokens
@@ -1251,10 +908,10 @@ async fn inbound_oauth_authorization_server_with_pkce() {
             .any(|t| t["label"] == "oauth:Desktop MCP Client" && t["expires_at"].is_i64())
     );
 
-    let audit = audit_dump(&mut h).await;
+    let audit = h.audit_text().await;
     assert!(audit.contains("oauth.inbound_token_issued"));
     assert!(!audit.contains(&access_token));
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1299,7 +956,7 @@ impl DocumentSite {
             .with_single_cert(vec![certificate], key)
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback().await;
         let site = Self {
             port: listener.local_addr().unwrap().port(),
             roots,
@@ -1414,15 +1071,8 @@ fn consent_fields(html: &str) -> Value {
 async fn submit_consent(h: &Harness, fields: &Value, agent_id: &str) -> Reply {
     let mut fields = fields.clone();
     fields["agent_id"] = agent_id.into();
-    let response = h
-        .client
-        .post(format!("{}/oauth2/authorize", h.base))
-        .header(COOKIE, h.cookie.clone().unwrap())
-        .form(&fields)
-        .send()
-        .await
-        .unwrap();
-    to_reply(response).await
+    let request = h.browser(Method::POST, "/oauth2/authorize").form(&fields);
+    Reply::read(request.send().await.unwrap()).await
 }
 
 #[tokio::test]
@@ -1431,13 +1081,13 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     site.serve("", &site.document("Desktop <App>"));
     let mut h = site.harness().await;
     let demo = demo_servers().await;
-    let personal = h.setup().await;
+    let (_, personal) = h.setup_admin().await;
     let dns_id = h.connect_dns(&demo, &personal, "dns").await;
     let (agent_id, _) = h.agent_with_token("desktop").await;
     let rules = json!([{"capability": "list_zones", "effect": "allow"}]);
     h.grant(&agent_id, &dns_id, rules).await;
 
-    let metadata = h.get("/.well-known/oauth-authorization-server").await;
+    let metadata = h.open("/.well-known/oauth-authorization-server").await;
     for member in [
         "client_id_metadata_document_supported",
         "authorization_response_iss_parameter_supported",
@@ -1451,18 +1101,13 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     let path = authorize_path(&client_id, redirect_uri, &challenge);
 
     // Nobody can make MAST fetch anything without a session.
-    let anonymous = h
-        .client
-        .get(format!("{}{path}", h.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(anonymous.status(), StatusCode::FOUND);
-    let login = anonymous.headers()[LOCATION].to_str().unwrap();
+    let anonymous = h.anonymous(Method::GET, &path, None).await;
+    assert_eq!(anonymous.status, StatusCode::FOUND);
+    let login = anonymous.headers[LOCATION].to_str().unwrap();
     assert!(login.starts_with("/login?next=%2Foauth2%2Fauthorize%3F"));
     let forged = h
         .client
-        .get(format!("{}{path}", h.base))
+        .get(h.url(&path))
         .header(COOKIE, "mast_session=forged")
         .send()
         .await
@@ -1470,16 +1115,15 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     assert_eq!(forged.status(), StatusCode::FOUND);
     assert_eq!(site.connections(), 0);
 
-    let page = h.get(&path).await;
-    assert_eq!(page.status, StatusCode::OK, "{:?}", page.body);
-    let html = page.body.as_str().unwrap();
+    let page = h.open(&path).await.expect_status(StatusCode::OK);
+    let html = page.as_str().unwrap();
     assert!(html.contains("Desktop &lt;App&gt;"));
     assert!(html.contains(&format!("<code>{CLIENT_HOST}</code>")));
     assert!(html.contains("Redirects to this computer"));
     // The copy is fresh, so nothing is fetched again; nor is the logo, ever.
     for redirect_uri in ["http://[::1]:4321/callback", redirect_uri] {
         let again = h
-            .get(&authorize_path(&client_id, redirect_uri, &challenge))
+            .open(&authorize_path(&client_id, redirect_uri, &challenge))
             .await;
         assert_eq!(again.status, StatusCode::OK, "{redirect_uri}");
     }
@@ -1488,21 +1132,15 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
         "https://client.example.test/callback",
         &challenge,
     );
-    let https = h.get(&https).await;
-    assert_eq!(https.status, StatusCode::OK);
-    assert!(
-        !https
-            .body
-            .to_string()
-            .contains("Redirects to this computer")
-    );
+    let https = h.open(&https).await.expect_status(StatusCode::OK);
+    assert!(!https.to_string().contains("Redirects to this computer"));
     for redirect_uri in [
         "https://client.example.test:8443/callback",
         "http://127.0.0.1:51004/other",
         "http://localhost:51004/callback",
     ] {
         let refused = h
-            .get(&authorize_path(&client_id, redirect_uri, &challenge))
+            .open(&authorize_path(&client_id, redirect_uri, &challenge))
             .await;
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{redirect_uri}");
     }
@@ -1524,19 +1162,12 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     assert_eq!(query_param(location, "iss"), Some(h.base.clone()));
     let code = query_param(location, "code").unwrap();
     let exchange = async |code: &str, client_id: &str| {
-        let form = [
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("client_id", client_id),
-            ("redirect_uri", redirect_uri),
-            ("code_verifier", verifier.as_str()),
-        ];
-        let url = format!("{}/oauth2/token", h.base);
-        to_reply(h.client.post(url).form(&form).send().await.unwrap()).await
+        exchange_code(&h, client_id, redirect_uri, code, &verifier).await
     };
-    let issued = exchange(&code, &client_id).await;
-    assert_eq!(issued.status, StatusCode::OK, "{:?}", issued.body);
-    let access_token = issued.body["access_token"].as_str().unwrap().to_owned();
+    let issued = exchange(&code, &client_id)
+        .await
+        .expect_status(StatusCode::OK);
+    let access_token = issued["access_token"].as_str().unwrap().to_owned();
     assert!(access_token.starts_with("mast_ag_"));
 
     let approved = submit_consent(&h, &consent_fields(html), &agent_id).await;
@@ -1546,32 +1177,25 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     assert_eq!(site.fetches(), 1);
 
     let mcp = "/mcp/personal/dns";
-    let params = json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}});
-    let init = h
-        .mcp(mcp, &access_token, rpc(1, "initialize", params), None)
-        .await;
-    assert_eq!(init.status, StatusCode::OK, "{:?}", init.body);
-    let session = init.headers["mcp-session-id"].to_str().unwrap();
+    let session = h.mcp_session(mcp, &access_token).await;
     let call = tool_call(2, "list_zones", json!({}));
-    let called = h.mcp(mcp, &access_token, call, Some(session)).await;
-    assert_eq!(called.status, StatusCode::OK, "{:?}", called.body);
-    assert!(
-        called.body["result"]["content"].is_array(),
-        "{:?}",
-        called.body
-    );
+    let called = h
+        .mcp(mcp, &access_token, call, Some(&session))
+        .await
+        .expect_status(StatusCode::OK);
+    assert!(called["result"]["content"].is_array(), "{called}");
 
-    let agents = h.get("/api/v1/agents").await;
+    let agents = h.get("/agents").await;
     let tokens = agents.body["agents"][0]["tokens"].as_array().unwrap();
     assert!(tokens.iter().any(|t| t["label"] == "oauth:Desktop <App>"));
-    assert!(audit_dump(&mut h).await.contains(&client_id));
+    assert!(h.audit_text().await.contains(&client_id));
 }
 
 #[tokio::test]
 async fn unacceptable_metadata_documents_are_refused_and_never_cached() {
     let site = DocumentSite::start().await;
     let mut h = site.harness().await;
-    h.setup().await;
+    h.setup_admin().await;
     let (_, challenge) = pkce_pair();
     let path = |client_id: &str| {
         authorize_path(
@@ -1592,10 +1216,9 @@ async fn unacceptable_metadata_documents_are_refused_and_never_cached() {
         format!("{origin}/"),
         site.client_id().replace("https://", "https://user@"),
     ] {
-        let url = format!("{}{}", h.base, path(&client_id));
-        let anonymous = h.client.get(url).send().await.unwrap();
-        assert_eq!(anonymous.status(), StatusCode::BAD_REQUEST, "{client_id}");
-        let reply = h.get(&path(&client_id)).await;
+        let anonymous = h.anonymous(Method::GET, &path(&client_id), None).await;
+        assert_eq!(anonymous.status, StatusCode::BAD_REQUEST, "{client_id}");
+        let reply = h.open(&path(&client_id)).await;
         assert_eq!(reply.body["error"], "invalid_request", "{client_id}");
     }
     assert_eq!(site.connections(), 0);
@@ -1634,7 +1257,7 @@ async fn unacceptable_metadata_documents_are_refused_and_never_cached() {
     ];
     for (n, (head, body)) in cases.iter().enumerate() {
         site.reply(&format!("{head}\r\ncache-control: max-age=3600"), body);
-        let reply = h.get(&path(&site.client_id())).await;
+        let reply = h.open(&path(&site.client_id())).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{head} {body}");
         assert_eq!(reply.body["error"], "invalid_client", "{head} {body}");
         assert_eq!(site.fetches(), n + 1, "one request each, none cached");
@@ -1649,7 +1272,7 @@ async fn unacceptable_metadata_documents_are_refused_and_never_cached() {
     site.reply("200 OK\r\ncache-control: no-store", &body);
     let mut statuses = Vec::new();
     for _ in cases.len()..21 {
-        statuses.push(h.get(&path(&site.client_id())).await.status);
+        statuses.push(h.open(&path(&site.client_id())).await.status);
     }
     // Every page needed a new fetch, up to the User's limit of 20 per minute.
     assert_eq!(statuses.pop(), Some(StatusCode::TOO_MANY_REQUESTS));
@@ -1666,7 +1289,7 @@ async fn metadata_documents_on_private_addresses_are_never_requested() {
     // MAST always uses.
     let fetcher = site.fetcher(EgressPolicy::default());
     let mut h = Harness::start_with(move |config| config.cimd = fetcher).await;
-    h.setup().await;
+    h.setup_admin().await;
     for client_id in [
         site.client_id(),
         format!("https://127.0.0.1:{}/client.json", site.port),
@@ -1674,17 +1297,17 @@ async fn metadata_documents_on_private_addresses_are_never_requested() {
         format!("https://localhost:{}/client.json", site.port),
     ] {
         let path = authorize_path(&client_id, "http://127.0.0.1:1/callback", &challenge);
-        let reply = h.get(&path).await;
+        let reply = h.open(&path).await;
         assert_eq!(reply.body["error"], "invalid_client", "{client_id}");
     }
     assert_eq!(site.connections(), 0);
 
     // An untouched configuration uses that policy too.
     let mut h = Harness::start().await;
-    h.setup().await;
+    h.setup_admin().await;
     let client_id = format!("https://127.0.0.1:{}/client.json", site.port);
     let path = authorize_path(&client_id, "http://127.0.0.1:1/callback", &challenge);
-    assert_eq!(h.get(&path).await.body["error"], "invalid_client");
+    assert_eq!(h.open(&path).await.body["error"], "invalid_client");
     assert_eq!(site.connections(), 0);
 }
 
@@ -1694,7 +1317,7 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
     let no_store = "\r\ncache-control: no-store";
     site.serve(no_store, &site.document("Honest App"));
     let mut h = site.harness().await;
-    h.setup().await;
+    h.setup_admin().await;
     let (agent_id, _) = h.agent_with_token("desktop").await;
     let (verifier, challenge) = pkce_pair();
     let path = authorize_path(
@@ -1702,7 +1325,7 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
         "http://127.0.0.1:51004/callback",
         &challenge,
     );
-    let page = h.get(&path).await;
+    let page = h.open(&path).await;
     let shown = consent_fields(page.body.as_str().unwrap());
 
     // Changed on the site only: the approval stands, and nothing is fetched for it.
@@ -1735,63 +1358,48 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
     let mut scripted = shown.clone();
     scripted["agent_id"] = agent_id.as_str().into();
     scripted.as_object_mut().unwrap().remove("csrf_token");
-    let refused = h.post("/oauth2/authorize", scripted).await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    h.post_oauth2("authorize", scripted)
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
 
     // A later page shows the new name.
-    let swapped = h.get(&path).await;
+    let swapped = h.open(&path).await;
     assert!(swapped.body.as_str().unwrap().contains("Swapped App"));
     // The code issued before still carries the approved name.
-    let site_id = site.client_id();
-    let form = [
-        ("grant_type", "authorization_code"),
-        ("code", code.as_str()),
-        ("client_id", site_id.as_str()),
-        ("redirect_uri", "http://127.0.0.1:51004/callback"),
-        ("code_verifier", verifier.as_str()),
-    ];
-    let token_url = format!("{}/oauth2/token", h.base);
-    let issued = h.client.post(token_url).form(&form).send().await.unwrap();
-    assert_eq!(issued.status(), StatusCode::OK);
-    let agents = h.get("/api/v1/agents").await.body.to_string();
+    let redirect_uri = "http://127.0.0.1:51004/callback";
+    exchange_code(&h, &site.client_id(), redirect_uri, &code, &verifier)
+        .await
+        .expect_status(StatusCode::OK);
+    let agents = h.get("/agents").await.body.to_string();
     assert!(agents.contains("oauth:Honest App"));
     assert!(!agents.contains("Swapped App"));
     let current = consent_fields(swapped.body.as_str().unwrap());
-    let approved = submit_consent(&h, &current, &agent_id).await;
-    assert_eq!(approved.status, StatusCode::SEE_OTHER);
+    submit_consent(&h, &current, &agent_id)
+        .await
+        .expect_status(StatusCode::SEE_OTHER);
 }
 
 #[tokio::test]
 async fn the_token_endpoint_refuses_client_authentication() {
     let mut h = Harness::start().await;
-    h.setup().await;
+    h.setup_admin().await;
     let (agent_id, _) = h.agent_with_token("desktop").await;
     let redirect_uri = "http://127.0.0.1:9876/callback";
     let client = json!({"client_name": "App", "redirect_uris": [redirect_uri]});
-    let registered = h.post("/oauth2/register", client).await;
+    let registered = h.post_oauth2("register", client).await;
     let client_id = registered.body["client_id"].as_str().unwrap().to_owned();
     let (verifier, challenge) = pkce_pair();
     let page = h
-        .get(&authorize_path(&client_id, redirect_uri, &challenge))
+        .open(&authorize_path(&client_id, redirect_uri, &challenge))
         .await;
     let fields = consent_fields(page.body.as_str().unwrap());
     let approved = submit_consent(&h, &fields, &agent_id).await;
     let code = query_param(approved.headers[LOCATION].to_str().unwrap(), "code").unwrap();
     let request = |extra: &[(&str, &str)]| {
-        let mut form = vec![
-            ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
-            ("client_id", client_id.as_str()),
-            ("redirect_uri", redirect_uri),
-            ("code_verifier", verifier.as_str()),
-        ];
-        form.extend_from_slice(extra);
-        h.client
-            .post(format!("{}/oauth2/token", h.base))
-            .form(&form)
+        token_request(&h, &client_id, redirect_uri, &code, &verifier, extra)
     };
     for name in ["client_secret", "client_assertion", "client_assertion_type"] {
-        let refused = to_reply(request(&[(name, "x")]).send().await.unwrap()).await;
+        let refused = Reply::read(request(&[(name, "x")]).send().await.unwrap()).await;
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{name}");
         assert_eq!(refused.body["error"], "invalid_client", "{name}");
     }
@@ -1799,7 +1407,7 @@ async fn the_token_endpoint_refuses_client_authentication() {
         request(&[]).basic_auth(&client_id, Some("x")),
         request(&[]).bearer_auth("x"),
     ] {
-        let refused = to_reply(request.send().await.unwrap()).await;
+        let refused = Reply::read(request.send().await.unwrap()).await;
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
         assert_eq!(refused.body["error"], "invalid_client");
         assert!(refused.headers.contains_key("www-authenticate"));
@@ -1816,7 +1424,7 @@ async fn documents_that_may_not_be_stored_leave_nothing_behind() {
         let header = format!("\r\ncache-control: {cache_control}");
         site.serve(&header, &site.document("App"));
         let mut h = site.harness().await;
-        h.setup().await;
+        h.setup_admin().await;
         let (agent_id, _) = h.agent_with_token("desktop").await;
         let (verifier, challenge) = pkce_pair();
         let (client_id, redirect_uri) = (site.client_id(), "http://127.0.0.1:1/callback");
@@ -1824,14 +1432,13 @@ async fn documents_that_may_not_be_stored_leave_nothing_behind() {
         let store = h.state.store.clone();
         let stored = async || store.get_inbound_oauth_client(&client_id).await.unwrap();
 
-        let page = h.get(&path).await;
-        assert_eq!(page.status, StatusCode::OK, "{:?}", page.body);
+        let page = h.open(&path).await.expect_status(StatusCode::OK);
         assert!(stored().await.is_none(), "{cache_control}");
-        assert_eq!(h.get(&path).await.status, StatusCode::OK);
+        assert_eq!(h.open(&path).await.status, StatusCode::OK);
         assert_eq!(site.fetches(), 2, "{cache_control}");
         assert!(stored().await.is_none(), "{cache_control}");
 
-        let fields = consent_fields(page.body.as_str().unwrap());
+        let fields = consent_fields(page.as_str().unwrap());
         let mut codes = Vec::new();
         for _ in 0..2 {
             let approved = submit_consent(&h, &fields, &agent_id).await;
@@ -1844,26 +1451,19 @@ async fn documents_that_may_not_be_stored_leave_nothing_behind() {
         assert_eq!(row.cached_until, Some(0));
         assert_eq!(row.redirect_uris_json, "[]");
         assert_eq!(row.client_name, "");
-        assert_eq!(h.get(&path).await.status, StatusCode::OK);
+        assert_eq!(h.open(&path).await.status, StatusCode::OK);
         assert_eq!(site.fetches(), 3, "{cache_control}");
 
         // The sweep must not take codes that can still be used.
         h.state.sweep().await;
         for (n, code) in codes.iter().enumerate() {
             assert!(stored().await.is_some(), "code {n} still needs it");
-            let form = [
-                ("grant_type", "authorization_code"),
-                ("code", code.as_str()),
-                ("client_id", client_id.as_str()),
-                ("redirect_uri", redirect_uri),
-                ("code_verifier", verifier.as_str()),
-            ];
-            let url = format!("{}/oauth2/token", h.base);
-            let issued = h.client.post(url).form(&form).send().await.unwrap();
-            assert_eq!(issued.status(), StatusCode::OK);
+            exchange_code(&h, &client_id, redirect_uri, code, &verifier)
+                .await
+                .expect_status(StatusCode::OK);
         }
         assert!(stored().await.is_none(), "{cache_control}");
-        let agents = h.get("/api/v1/agents").await.body.to_string();
+        let agents = h.get("/agents").await.body.to_string();
         assert!(agents.contains("oauth:App"));
     }
 }
@@ -1873,7 +1473,7 @@ async fn the_sweep_removes_stale_metadata_document_clients() {
     let site = DocumentSite::start().await;
     site.serve("\r\ncache-control: no-store", &site.document("App"));
     let mut h = site.harness().await;
-    h.setup().await;
+    h.setup_admin().await;
     let stale = InboundOAuthClient {
         id: InboundOAuthClientId::new(),
         client_id: "https://old.example.test/client.json".into(),
@@ -1887,7 +1487,7 @@ async fn the_sweep_removes_stale_metadata_document_clients() {
     store.upsert_inbound_oauth_client(&stale).await.unwrap();
     let (_, challenge) = pkce_pair();
     let path = authorize_path(&site.client_id(), "http://127.0.0.1:1/callback", &challenge);
-    let page = h.get(&path).await;
+    let page = h.open(&path).await;
     h.state.sweep().await;
     let left = store.get_inbound_oauth_client(&stale.client_id).await;
     assert!(left.unwrap().is_none());
@@ -1895,28 +1495,24 @@ async fn the_sweep_removes_stale_metadata_document_clients() {
     // A page the User is still reading can be approved, even if its document is never cached.
     let (agent_id, _) = h.agent_with_token("desktop").await;
     let fields = consent_fields(page.body.as_str().unwrap());
-    let approved = submit_consent(&h, &fields, &agent_id).await;
-    assert_eq!(
-        approved.status,
-        StatusCode::SEE_OTHER,
-        "{:?}",
-        approved.body
-    );
+    submit_consent(&h, &fields, &agent_id)
+        .await
+        .expect_status(StatusCode::SEE_OTHER);
 }
 
 #[tokio::test]
 async fn masts_own_metadata_document_is_public_only_on_a_public_https_url() {
     const PATH: &str = "/oauth/client-metadata.json";
     let mut local = Harness::start().await;
-    assert_eq!(local.get(PATH).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(local.open(PATH).await.status, StatusCode::NOT_FOUND);
     for base in ["https://localhost:8443", "http://mast.example.test"] {
         let mut h = Harness::start_with(|config| config.public_base_url = base.into()).await;
-        assert_eq!(h.get(PATH).await.status, StatusCode::NOT_FOUND, "{base}");
+        assert_eq!(h.open(PATH).await.status, StatusCode::NOT_FOUND, "{base}");
     }
 
     let public = "https://mast.example.test";
     let mut h = Harness::start_with(|config| config.public_base_url = public.into()).await;
-    let reply = h.get(PATH).await;
+    let reply = h.open(PATH).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.headers["content-type"], "application/json");
     assert_eq!(reply.headers["cache-control"], "public, max-age=3600");
@@ -1936,7 +1532,7 @@ async fn masts_own_metadata_document_is_public_only_on_a_public_https_url() {
 
 #[tokio::test]
 async fn oauth_start_reports_how_mast_identified_itself() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = loopback().await;
     let upstream = format!("http://{}", listener.local_addr().unwrap());
     let base = upstream.clone();
     let app = axum::Router::new().fallback(move |uri: http::Uri| async move {
@@ -1961,19 +1557,18 @@ async fn oauth_start_reports_how_mast_identified_itself() {
 
     let public = "https://mast.example.test";
     let mut h = Harness::start_with(|config| config.public_base_url = public.into()).await;
-    let vault = h.setup().await;
+    let (_, vault) = h.setup_admin().await;
     let created = h
-        .post(
-            &format!("/api/v1/vaults/{vault}/services"),
+        .create_service(
+            &vault,
             json!({
                 "slug": "cimd", "display_name": "CIMD", "service_kind": "mcp_remote",
                 "upstream_url": format!("{upstream}/mcp"), "auth_mode": "oauth21",
             }),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let id = created.body["service"]["id"].as_str().unwrap();
-    let start = format!("/api/v1/services/{id}/oauth/start");
+    let id = created["id"].as_str().unwrap();
+    let start = format!("/services/{id}/oauth/start");
     for (body, method, client_id) in [
         (
             json!({"callback_mode": "server_callback"}),
@@ -1991,10 +1586,9 @@ async fn oauth_start_reports_how_mast_identified_itself() {
             "registered",
         ),
     ] {
-        let started = h.post(&start, body).await;
-        assert_eq!(started.status, StatusCode::OK, "{:?}", started.body);
-        assert_eq!(started.body["registration_method"], method);
-        let url = started.body["authorize_url"].as_str().unwrap();
+        let started = h.post(&start, body).await.expect_status(StatusCode::OK);
+        assert_eq!(started["registration_method"], method);
+        let url = started["authorize_url"].as_str().unwrap();
         assert_eq!(query_param(url, "client_id").as_deref(), Some(client_id));
     }
 }
@@ -2069,12 +1663,7 @@ async fn start_mock_idp() -> (String, MockIdp) {
         .route("/token", post(token))
         .route("/userinfo", get(userinfo))
         .with_state(idp.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (base, idp)
+    (serve(app).await, idp)
 }
 
 #[tokio::test]
@@ -2095,16 +1684,24 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
     };
     assert!(!format!("{provider:?}").contains("idp-client-secret"));
     let mut h = Harness::start_with(move |config| config.oidc_providers = vec![provider]).await;
-    h.setup().await;
+    // The email address decides which identities may be linked below.
+    let admin = json!({
+        "username": "admin", "display_name": "admin", "email": "admin@example.test",
+        "password": PASSWORD,
+    });
+    h.post("/auth/setup", admin)
+        .await
+        .expect_status(StatusCode::CREATED);
     h.cookie = None;
 
-    let providers = h.get("/api/v1/auth/oidc/providers").await;
+    let providers = h.get("/auth/oidc/providers").await;
     assert_eq!(
         providers.body,
         json!({"providers": [{"id": "mock", "display_name": "Mock IdP"}]})
     );
-    let unknown = h.get("/api/v1/auth/oidc/login?provider=nope").await;
-    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    h.get("/auth/oidc/login?provider=nope")
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
 
     // Drives login → (mock IdP authorize) → callback; returns the callback response.
     let sso_client = h.client.clone();
@@ -2173,7 +1770,7 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
 
     // Someone who opened the numeric address is sent there first, before any cookie is set. The
     // cookie, which is good for one host only, then comes back with the callback.
-    let numeric = h.get("/api/v1/auth/oidc/login?provider=mock").await;
+    let numeric = h.get("/auth/oidc/login?provider=mock").await;
     assert_eq!(numeric.status, StatusCode::FOUND);
     assert_eq!(
         numeric.headers[LOCATION],
@@ -2195,17 +1792,16 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
     let linked = sso("sub-admin", "ADMIN@example.test", true).await;
     assert_eq!(linked.status(), StatusCode::FOUND);
     assert_eq!(linked.headers()[LOCATION], "/vaults");
-    h.cookie = session_cookie(linked.headers());
+    h.cookie = extract_session_cookie(linked.headers());
     assert!(h.cookie.is_some());
-    let me = h.get("/api/v1/auth/me").await;
-    assert_eq!(me.status, StatusCode::OK);
-    assert_eq!(me.body["user"]["username"], "admin");
+    let me = h.get("/auth/me").await.expect_status(StatusCode::OK);
+    assert_eq!(me["user"]["username"], "admin");
 
     // Once linked, the subject alone identifies the User (email may change).
     h.cookie = None;
     let relogin = sso("sub-admin", "renamed@example.test", false).await;
     assert_eq!(relogin.headers()[LOCATION], "/vaults");
-    h.cookie = session_cookie(relogin.headers());
+    h.cookie = extract_session_cookie(relogin.headers());
 
     // Missing browser binding cookie (Login CSRF attempt) is rejected.
     let csrf_login = h
@@ -2216,35 +1812,21 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
         .unwrap();
     let csrf_state =
         query_param(csrf_login.headers()[LOCATION].to_str().unwrap(), "state").unwrap();
-    let csrf_cb = h
-        .client
-        .get(format!(
-            "{}/api/v1/auth/oidc/callback?code=any&state={csrf_state}",
-            h.base
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(csrf_cb.headers()[LOCATION], "/login?oidc=error");
-    assert!(session_cookie(csrf_cb.headers()).is_none());
+    let path = format!("/api/v1/auth/oidc/callback?code=any&state={csrf_state}");
+    let csrf_cb = h.anonymous(Method::GET, &path, None).await;
+    assert_eq!(csrf_cb.headers[LOCATION], "/login?oidc=error");
+    assert!(session_cookie(&csrf_cb.headers).is_none());
 
     // A replayed / unknown state is rejected.
-    let replay = h
-        .client
-        .get(format!(
-            "{}/api/v1/auth/oidc/callback?code=x&state=bogus",
-            h.base
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(replay.headers()[LOCATION], "/login?oidc=error");
+    let path = "/api/v1/auth/oidc/callback?code=x&state=bogus";
+    let replay = h.anonymous(Method::GET, path, None).await;
+    assert_eq!(replay.headers[LOCATION], "/login?oidc=error");
 
-    let audit = audit_dump(&mut h).await;
+    let audit = h.audit_text().await;
     assert!(audit.contains("auth.oidc_login"));
     assert!(!audit.contains("idp-at-"));
     assert!(!audit.contains("idp-client-secret"));
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2255,64 +1837,59 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
 async fn invites_cross_user_grants_and_bundles() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let setup = h.setup_as("alice", "alice@example.test").await;
-    let personal = setup["default_vault"]["id"].as_str().unwrap().to_owned();
+    let (_, personal) = h.setup_admin().await;
     let dns_id = h.connect_dns(&demo, &personal, "dns").await;
     let alice_cookie = h.cookie.clone();
 
     // Admin invites Bob.
     let invite = h
         .post(
-            "/api/v1/users/invites",
+            "/users/invites",
             json!({"email": "bob@example.test", "expires_in_hours": 10_000}),
         )
-        .await;
-    assert_eq!(invite.status, StatusCode::CREATED, "{:?}", invite.body);
-    let invite_token = invite.body["invite_token"].as_str().unwrap().to_owned();
+        .await
+        .expect_status(StatusCode::CREATED);
+    let invite_token = invite["invite_token"].as_str().unwrap().to_owned();
     assert!(invite_token.starts_with("mast_inv_"));
-    assert_eq!(invite.body["invite"]["role"], "member");
-    let expires = invite.body["invite"]["expires_at"].as_i64().unwrap();
-    let created = invite.body["invite"]["created_at"].as_i64().unwrap();
+    assert_eq!(invite["invite"]["role"], "member");
+    let expires = invite["invite"]["expires_at"].as_i64().unwrap();
+    let created = invite["invite"]["created_at"].as_i64().unwrap();
     assert_eq!(expires - created, 720 * 3_600_000, "expiry clamped to 720h");
-    let invites = h.get("/api/v1/users/invites").await;
+    let invites = h.get("/users/invites").await;
     assert_eq!(invites.body["invites"].as_array().unwrap().len(), 1);
     assert!(!invites.body.to_string().contains(&invite_token));
 
     // Bob registers with the single-use invite.
     h.cookie = None;
     let register = |token: String| json!({"invite_token": token, "username": "bob", "display_name": "Bob", "email": "bob@example.test", "password": PASSWORD});
-    let bad = h
-        .post("/api/v1/auth/register", register("mast_inv_bogus".into()))
-        .await;
-    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    h.post("/auth/register", register("mast_inv_bogus".into()))
+        .await
+        .expect_status(StatusCode::UNAUTHORIZED);
     // Email-bound invite refuses registration with a different email address.
-    let wrong_email = h
-        .post(
-            "/api/v1/auth/register",
-            json!({
-                "invite_token": invite_token,
-                "username": "mallory",
-                "display_name": "Mallory",
-                "email": "mallory@example.test",
-                "password": PASSWORD,
-            }),
-        )
-        .await;
-    assert_eq!(wrong_email.status, StatusCode::FORBIDDEN);
+    h.post(
+        "/auth/register",
+        json!({
+            "invite_token": invite_token,
+            "username": "mallory",
+            "display_name": "Mallory",
+            "email": "mallory@example.test",
+            "password": PASSWORD,
+        }),
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
     let bob = h
-        .post("/api/v1/auth/register", register(invite_token.clone()))
-        .await;
-    assert_eq!(bob.status, StatusCode::CREATED, "{:?}", bob.body);
-    assert_eq!(bob.body["user"]["role"], "member");
-    assert_eq!(bob.body["default_vault"]["slug"], "personal");
-    assert_eq!(bob.body["default_vault"]["unlocked"], true);
-    let bob_vault = bob.body["default_vault"]["id"].as_str().unwrap().to_owned();
+        .post("/auth/register", register(invite_token.clone()))
+        .await
+        .expect_status(StatusCode::CREATED);
+    assert_eq!(bob["user"]["role"], "member");
+    assert_eq!(bob["default_vault"]["slug"], "personal");
+    assert_eq!(bob["default_vault"]["unlocked"], true);
+    let bob_vault = id_of(&bob["default_vault"]);
     let bob_cookie = h.cookie.clone();
     assert!(bob_cookie.is_some() && bob_cookie != alice_cookie);
     h.cookie = None;
-    let reuse = h
-        .post("/api/v1/auth/register", register(invite_token))
-        .await;
+    let reuse = h.post("/auth/register", register(invite_token)).await;
     assert_eq!(
         reuse.status,
         StatusCode::UNAUTHORIZED,
@@ -2321,31 +1898,23 @@ async fn invites_cross_user_grants_and_bundles() {
 
     // Bob is not an admin; he cannot list users/invites or create loopback/CIDR egress overrides.
     h.cookie = bob_cookie.clone();
-    assert_eq!(h.get("/api/v1/users").await.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        h.get("/api/v1/users/invites").await.status,
-        StatusCode::FORBIDDEN
-    );
-    let bob_ssrf = h
-        .post(
-            &format!("/api/v1/vaults/{bob_vault}/services"),
-            json!({
-                "slug": "ssrf-attempt",
-                "display_name": "SSRF",
-                "service_kind": "http_upstream",
-                "upstream_url": "http://127.0.0.1:9999",
-                "auth_mode": "none",
-                "proxy_config": { "allowed_cidrs": ["127.0.0.1/32"] }
-            }),
-        )
-        .await;
-    assert_eq!(bob_ssrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(h.get("/users").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(h.get("/users/invites").await.status, StatusCode::FORBIDDEN);
+    h.post(
+        &format!("/vaults/{bob_vault}/services"),
+        json!({
+            "slug": "ssrf-attempt",
+            "display_name": "SSRF",
+            "service_kind": "http_upstream",
+            "upstream_url": "http://127.0.0.1:9999",
+            "auth_mode": "none",
+            "proxy_config": { "allowed_cidrs": ["127.0.0.1/32"] }
+        }),
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
     let (bob_agent, bob_token) = h.agent_with_token("bob-bot").await;
-    let init = rpc(
-        1,
-        "initialize",
-        json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "bob", "version": "1"}}),
-    );
+    let init = initialize();
     for path in ["/mcp/u/alice/personal/dns", "/mcp/personal/dns"] {
         let hidden = h.mcp(path, &bob_token, init.clone(), None).await;
         assert_eq!(
@@ -2356,19 +1925,20 @@ async fn invites_cross_user_grants_and_bundles() {
         );
     }
     // Bob cannot grant access to Alice's Service.
-    let steal = h
-        .post(
-            "/api/v1/grants",
-            json!({"agent_id": bob_agent, "service_id": dns_id}),
-        )
-        .await;
-    assert_eq!(steal.status, StatusCode::NOT_FOUND);
+    h.post(
+        "/grants",
+        json!({"agent_id": bob_agent, "service_id": dns_id}),
+    )
+    .await
+    .expect_status(StatusCode::NOT_FOUND);
 
     // Alice finds Bob's Agent in the directory and opts in with a Grant.
     h.cookie = alice_cookie.clone();
-    let directory = h.get("/api/v1/users/directory").await;
-    assert_eq!(directory.status, StatusCode::OK);
-    let entry = directory.body["agents"]
+    let directory = h
+        .get("/users/directory")
+        .await
+        .expect_status(StatusCode::OK);
+    let entry = directory["agents"]
         .as_array()
         .unwrap()
         .iter()
@@ -2377,13 +1947,13 @@ async fn invites_cross_user_grants_and_bundles() {
         .clone();
     assert_eq!(entry["owner_username"], "bob");
     assert!(
-        directory.body["users"]
+        directory["users"]
             .as_array()
             .unwrap()
             .iter()
             .all(|u| u.get("email").is_none())
     );
-    let users = h.get("/api/v1/users").await;
+    let users = h.get("/users").await;
     assert_eq!(users.body["users"].as_array().unwrap().len(), 2);
     let grant = h
         .grant(
@@ -2395,21 +1965,16 @@ async fn invites_cross_user_grants_and_bundles() {
             ]),
         )
         .await;
-    assert_eq!(grant["grant"]["agent_slug"], "bob-bot");
+    assert_eq!(grant["agent_slug"], "bob-bot");
 
     // Bob sees the Grant on his Agent (read-only).
     h.cookie = bob_cookie.clone();
-    let bob_grants = h.get("/api/v1/grants").await;
+    let bob_grants = h.get("/grants").await;
     assert_eq!(bob_grants.body["grants"].as_array().unwrap().len(), 1);
 
     // Bob's Agent now reaches Alice's Service through the /u/ route.
     let path = "/mcp/u/alice/personal/dns";
-    let init_reply = h.mcp(path, &bob_token, init.clone(), None).await;
-    assert_eq!(init_reply.status, StatusCode::OK, "{:?}", init_reply.body);
-    let session = init_reply.headers["mcp-session-id"]
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let session = h.mcp_session(path, &bob_token).await;
     let listed = h
         .mcp(
             path,
@@ -2427,69 +1992,48 @@ async fn invites_cross_user_grants_and_bundles() {
     assert_eq!(names, vec!["list_zones", "create_dns_record"]);
 
     // The `ask` call lands in ALICE's inbox, not Bob's.
-    let ask = {
-        let client = h.client.clone();
-        let url = format!("{}{path}", h.base);
-        let token = bob_token.clone();
-        let session = session.clone();
-        tokio::spawn(async move {
-            to_reply(
-                client
-                    .post(url)
-                    .header("Accept", "application/json, text/event-stream")
-                    .header("mcp-session-id", session)
-                    .bearer_auth(token)
-                    .json(&tool_call(3, "create_dns_record", json!({"zone": "example.com", "type": "TXT", "name": "_bob.example.com", "content": "hi"})))
-                    .send()
-                    .await
-                    .unwrap(),
-            )
-            .await
-        })
-    };
+    let args =
+        json!({"zone": "example.com", "type": "TXT", "name": "_bob.example.com", "content": "hi"});
+    let call = tool_call(3, "create_dns_record", args);
+    let ask = spawn(h.mcp_request(path, &bob_token, call, Some(&session)));
     h.cookie = alice_cookie.clone();
-    let approval = wait_for_pending(&mut h, "dns").await;
+    let approval = h.wait_for_pending("dns").await;
     assert_eq!(approval["agent_slug"], "bob-bot");
     h.cookie = bob_cookie.clone();
-    let bob_inbox = h.get("/api/v1/approvals?status=pending").await;
+    let bob_inbox = h.get("/approvals?status=pending").await;
     assert_eq!(bob_inbox.body["approvals"].as_array().unwrap().len(), 0);
     h.cookie = alice_cookie.clone();
-    let decided = h
-        .post(
-            &format!(
-                "/api/v1/approvals/{}/decide",
-                approval["id"].as_str().unwrap()
-            ),
-            json!({"decision": "approve_once"}),
-        )
-        .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    h.decide(&id_of(&approval), json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::OK);
     let result = ask.await.unwrap();
     assert_eq!(result.status, StatusCode::OK, "{:?}", result.body);
     assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
 
     // Curated Bundle owned by Alice.
-    let invalid = h
-        .post(
-            "/api/v1/bundles",
-            json!({"slug": "ops", "display_name": "Ops", "services": [{"service_id": dns_id, "tool_prefix": "bad__x"}]}),
-        )
-        .await;
-    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.post(
+        "/bundles",
+        json!({
+            "slug": "ops", "display_name": "Ops",
+            "services": [{"service_id": dns_id, "tool_prefix": "bad__x"}],
+        }),
+    )
+    .await
+    .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
     let bundle = h
         .post(
-            "/api/v1/bundles",
-            json!({"slug": "ops", "display_name": "Ops", "description": "On-call tools", "services": [{"service_id": dns_id, "tool_prefix": "dns"}]}),
+            "/bundles",
+            json!({
+                "slug": "ops", "display_name": "Ops", "description": "On-call tools",
+                "services": [{"service_id": dns_id, "tool_prefix": "dns"}],
+            }),
         )
-        .await;
-    assert_eq!(bundle.status, StatusCode::CREATED, "{:?}", bundle.body);
-    assert_eq!(
-        bundle.body["bundle"]["mcp_endpoint_path"],
-        "/mcp/bundles/ops"
-    );
-    assert_eq!(bundle.body["bundle"]["services"][0]["service_slug"], "dns");
-    let bundle_id = bundle.body["bundle"]["id"].as_str().unwrap().to_owned();
-    let listed_bundles = h.get("/api/v1/bundles").await;
+        .await
+        .expect_status(StatusCode::CREATED);
+    assert_eq!(bundle["bundle"]["mcp_endpoint_path"], "/mcp/bundles/ops");
+    assert_eq!(bundle["bundle"]["services"][0]["service_slug"], "dns");
+    let bundle_id = id_of(&bundle["bundle"]);
+    let listed_bundles = h.get("/bundles").await;
     assert_eq!(listed_bundles.body["bundles"].as_array().unwrap().len(), 1);
 
     for path in ["/mcp/bundles/ops", "/mcp/u/alice/bundles/ops"] {
@@ -2512,65 +2056,50 @@ async fn invites_cross_user_grants_and_bundles() {
             tool_call(5, "dns__list_zones", json!({})),
             None,
         )
-        .await;
-    assert_eq!(called.status, StatusCode::OK, "{:?}", called.body);
-    assert_eq!(called.body["result"]["isError"], false, "{:?}", called.body);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(called["result"]["isError"], false, "{called}");
     // Wrong owner in the /u/ form looks like a missing Bundle.
-    let wrong_owner = h
-        .mcp(
-            "/mcp/u/bob/bundles/ops",
-            &bob_token,
-            rpc(6, "tools/list", json!({})),
-            None,
-        )
-        .await;
-    assert_eq!(wrong_owner.status, StatusCode::NOT_FOUND);
+    h.mcp(
+        "/mcp/u/bob/bundles/ops",
+        &bob_token,
+        rpc(6, "tools/list", json!({})),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::NOT_FOUND);
 
     let patched = h
-        .send(
-            Method::PATCH,
-            &format!("/api/v1/bundles/{bundle_id}"),
-            Some(json!({"display_name": "Ops (renamed)"})),
-            true,
+        .patch(
+            &format!("/bundles/{bundle_id}"),
+            json!({"display_name": "Ops (renamed)"}),
         )
-        .await;
-    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
-    assert_eq!(patched.body["bundle"]["display_name"], "Ops (renamed)");
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(patched["bundle"]["display_name"], "Ops (renamed)");
 
     // Revoking the Grant hides Alice's Service from Bob's Agent again (silent 404).
-    let grant_id = grant["grant"]["id"].as_str().unwrap();
-    let revoked = h
-        .send(
-            Method::PATCH,
-            &format!("/api/v1/grants/{grant_id}"),
-            Some(json!({"revoked": true})),
-            true,
-        )
-        .await;
-    assert_eq!(revoked.status, StatusCode::OK, "{:?}", revoked.body);
-    let hidden = h.mcp(path, &bob_token, init, None).await;
-    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
-    let hidden_bundle = h
-        .mcp(
-            "/mcp/bundles/ops",
-            &bob_token,
-            rpc(7, "tools/list", json!({})),
-            None,
-        )
-        .await;
-    assert_eq!(hidden_bundle.status, StatusCode::NOT_FOUND);
+    let grant_id = id_of(&grant);
+    h.patch(&format!("/grants/{grant_id}"), json!({"revoked": true}))
+        .await
+        .expect_status(StatusCode::OK);
+    h.mcp(path, &bob_token, init, None)
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
+    h.mcp(
+        "/mcp/bundles/ops",
+        &bob_token,
+        rpc(7, "tools/list", json!({})),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::NOT_FOUND);
 
-    let deleted = h
-        .send(
-            Method::DELETE,
-            &format!("/api/v1/bundles/{bundle_id}"),
-            None,
-            true,
-        )
-        .await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    h.delete(&format!("/bundles/{bundle_id}"))
+        .await
+        .expect_status(StatusCode::NO_CONTENT);
 
-    let audit = audit_dump(&mut h).await;
+    let audit = h.audit_text().await;
     for event in [
         "user.invite_created",
         "user.registered",
@@ -2579,34 +2108,12 @@ async fn invites_cross_user_grants_and_bundles() {
     ] {
         assert!(audit.contains(event), "missing {event}");
     }
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
 // Egress guard: MCP Services, Notification Channels, and OIDC
 // ---------------------------------------------------------------------------
-
-/// Registers a non-Admin through an invite and signs in as them. Returns their User and Vault IDs.
-async fn sign_in_member(h: &mut Harness) -> (String, String) {
-    let invite = h
-        .post(
-            "/api/v1/users/invites",
-            json!({"email": "bob@example.test"}),
-        )
-        .await;
-    h.cookie = None;
-    let bob = h
-        .post(
-            "/api/v1/auth/register",
-            json!({"invite_token": invite.body["invite_token"], "username": "bob",
-                   "display_name": "Bob", "email": "bob@example.test", "password": PASSWORD}),
-        )
-        .await;
-    assert_eq!(bob.status, StatusCode::CREATED, "{:?}", bob.body);
-    assert_eq!(bob.body["user"]["role"], "member");
-    let id = |value: &Value| value["id"].as_str().unwrap().to_owned();
-    (id(&bob.body["user"]), id(&bob.body["default_vault"]))
-}
 
 fn mcp_service(slug: &str, url: &str, proxy_config: Value) -> Value {
     json!({"slug": slug, "display_name": slug, "service_kind": "mcp_remote", "upstream_url": url,
@@ -2616,23 +2123,18 @@ fn mcp_service(slug: &str, url: &str, proxy_config: Value) -> Value {
 #[tokio::test]
 async fn mcp_egress_overrides_are_admin_only_and_enforced() {
     let mut h = Harness::start().await;
-    let demo = DemoServers::start(
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-    )
-    .await
-    .unwrap();
-    let vault = h.setup().await;
-    let services = format!("/api/v1/vaults/{vault}/services");
+    let demo = demo_servers().await;
+    let (_, vault) = h.setup_admin().await;
+    let services = format!("/vaults/{vault}/services");
     let loopback = demo.upstream.mcp_url();
 
     // A literal loopback URL opts in by itself, but only to loopback.
     let auto = h
         .post(&services, mcp_service("auto", &loopback, Value::Null))
-        .await;
-    assert_eq!(auto.status, StatusCode::CREATED, "{:?}", auto.body);
-    assert_eq!(auto.body["service"]["allow_loopback"], true);
-    assert_eq!(auto.body["service"]["allowed_cidrs"], json!([]));
+        .await
+        .expect_status(StatusCode::CREATED);
+    assert_eq!(auto["service"]["allow_loopback"], true);
+    assert_eq!(auto["service"]["allowed_cidrs"], json!([]));
     let public = h
         .post(
             &services,
@@ -2646,16 +2148,19 @@ async fn mcp_egress_overrides_are_admin_only_and_enforced() {
     let sync = h
         .post(&services, mcp_service("strict", &loopback, strict.clone()))
         .await;
-    let id = sync.body["service"]["id"].as_str().unwrap().to_owned();
-    let path = format!("/api/v1/services/{id}");
-    let blocked = h.post(&format!("{path}/tools/sync"), json!({})).await;
-    assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{:?}", blocked.body);
-    assert!(blocked.body.to_string().contains("egress policy"));
+    let id = id_of(&sync.body["service"]);
+    let path = format!("/services/{id}");
+    let blocked = h
+        .post(&format!("{path}/tools/sync"), json!({}))
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
+    assert!(blocked.to_string().contains("egress policy"));
     let mut discovery = mcp_service("discover", &loopback, strict);
     discovery["auth_mode"] = json!("oauth21");
     discovery["oauth_client"] = json!({"client_id": "x"});
-    let discovery = h.post(&services, discovery).await;
-    assert_eq!(discovery.status, StatusCode::FORBIDDEN);
+    h.post(&services, discovery)
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
 
     // An Admin can open one network later; other settings and bad CIDRs are refused.
     for bad in [
@@ -2663,29 +2168,18 @@ async fn mcp_egress_overrides_are_admin_only_and_enforced() {
         json!({"allowed_hosts": ["example.test"]}),
         json!({"inject_header": "x-key"}),
     ] {
-        let reply = h
-            .send(
-                Method::PATCH,
-                &path,
-                Some(json!({"proxy_config": bad})),
-                true,
-            )
-            .await;
-        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+        h.patch(&path, json!({"proxy_config": bad}))
+            .await
+            .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let opened = h
-        .send(
-            Method::PATCH,
+        .patch(
             &path,
-            Some(json!({"proxy_config": {"allowed_cidrs": ["127.0.0.1/32"]}})),
-            true,
+            json!({"proxy_config": {"allowed_cidrs": ["127.0.0.1/32"]}}),
         )
-        .await;
-    assert_eq!(opened.status, StatusCode::OK, "{:?}", opened.body);
-    assert_eq!(
-        opened.body["service"]["allowed_cidrs"],
-        json!(["127.0.0.1/32"])
-    );
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(opened["service"]["allowed_cidrs"], json!(["127.0.0.1/32"]));
     let reached = h.post(&format!("{path}/tools/sync"), json!({})).await;
     // The demo upstream wants a token that this Service does not have.
     assert_eq!(
@@ -2697,38 +2191,24 @@ async fn mcp_egress_overrides_are_admin_only_and_enforced() {
     assert_eq!(reached.body["error"]["code"], "upstream_auth_failed");
 
     // A non-Admin editor of the same Vault cannot move that opening to another endpoint.
-    let admin = h.cookie.clone();
-    let (bob_id, bob_vault) = sign_in_member(&mut h).await;
-    let bob = h.cookie.clone();
-    h.cookie = admin;
-    let added = h
-        .post(
-            &format!("/api/v1/vaults/{vault}/members"),
-            json!({"user_id": bob_id, "role": "editor"}),
-        )
-        .await;
-    assert!(added.status.is_success(), "{:?}", added.body);
+    let (bob, bob_id, bob_vault) = h.invite_user("bob", PASSWORD).await;
+    h.add_member(&vault, &bob_id, "editor").await;
     h.cookie = bob;
     for body in [
         json!({"upstream_url": "https://other.example.test/mcp"}),
         json!({"proxy_config": {"allow_loopback": true}}),
         json!({"proxy_config": {"allowed_cidrs": ["10.0.0.0/8"]}}),
     ] {
-        let reply = h.send(Method::PATCH, &path, Some(body), true).await;
-        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{:?}", reply.body);
+        h.patch(&path, body)
+            .await
+            .expect_status(StatusCode::FORBIDDEN);
     }
-    let renamed = h
-        .send(
-            Method::PATCH,
-            &path,
-            Some(json!({"display_name": "Renamed"})),
-            true,
-        )
-        .await;
-    assert_eq!(renamed.status, StatusCode::OK, "{:?}", renamed.body);
+    h.patch(&path, json!({"display_name": "Renamed"}))
+        .await
+        .expect_status(StatusCode::OK);
 
     // Nor can they create one with overrides or an obscured loopback host.
-    let services = format!("/api/v1/vaults/{bob_vault}/services");
+    let services = format!("/vaults/{bob_vault}/services");
     for (url, config) in [
         (
             "https://mcp.example.test/mcp",
@@ -2747,13 +2227,12 @@ async fn mcp_egress_overrides_are_admin_only_and_enforced() {
         let reply = h.post(&services, mcp_service("nope", url, config)).await;
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{url}");
     }
-    let plain = h
-        .post(
-            &services,
-            mcp_service("fine", "https://mcp.example.test/mcp", json!({})),
-        )
-        .await;
-    assert_eq!(plain.status, StatusCode::CREATED, "{:?}", plain.body);
+    h.post(
+        &services,
+        mcp_service("fine", "https://mcp.example.test/mcp", json!({})),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -2765,9 +2244,8 @@ async fn notification_channels_to_private_hosts_need_an_admin() {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         "ok"
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = serve(app).await;
+    let port = base.rsplit(':').next().unwrap();
     let channel = |url: String, egress: Value| {
         let mut config = json!({"url": url});
         config
@@ -2776,27 +2254,28 @@ async fn notification_channels_to_private_hosts_need_an_admin() {
             .extend(egress.as_object().unwrap().clone());
         json!({"kind": "webhook", "display_name": "Hook", "config": config})
     };
-    const CHANNELS: &str = "/api/v1/notifications/channels";
+    const CHANNELS: &str = "/notifications/channels";
     let literal = format!("http://127.0.0.1:{port}/x");
     let name = format!("http://localhost:{port}/x");
 
-    h.setup().await;
+    h.setup_admin().await;
     let admin = h.cookie.clone();
     for (url, egress) in [
         (&literal, json!({"allow_loopback": true})),
         (&name, json!({"allow_loopback": true})),
         (&literal, json!({"allowed_cidrs": ["127.0.0.0/8"]})),
     ] {
-        let created = h.post(CHANNELS, channel(url.clone(), egress)).await;
-        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-        let id = created.body["channel"]["id"].as_str().unwrap();
+        let created = h
+            .post(CHANNELS, channel(url.clone(), egress))
+            .await
+            .expect_status(StatusCode::CREATED);
+        let id = created["channel"]["id"].as_str().unwrap();
         let test = h.post(&format!("{CHANNELS}/{id}/test"), json!({})).await;
         assert_eq!(test.body["delivered"], true, "{:?}", test.body);
     }
     assert_eq!(hits.swap(0, std::sync::atomic::Ordering::SeqCst), 3);
 
-    sign_in_member(&mut h).await;
-    let bob = h.cookie.clone();
+    let (bob, _, _) = h.invite_user("bob", PASSWORD).await;
     // An Admin who does not opt in is refused as well.
     for cookie in [admin, bob.clone()] {
         h.cookie = cookie;
@@ -2822,10 +2301,12 @@ async fn notification_channels_to_private_hosts_need_an_admin() {
         }
     }
     // A name is judged by what it resolves to, when it is used.
-    let created = h.post(CHANNELS, channel(name, json!({}))).await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    assert_eq!(created.body["channel"]["allow_loopback"], false);
-    let id = created.body["channel"]["id"].as_str().unwrap();
+    let created = h
+        .post(CHANNELS, channel(name, json!({})))
+        .await
+        .expect_status(StatusCode::CREATED);
+    assert_eq!(created["channel"]["allow_loopback"], false);
+    let id = created["channel"]["id"].as_str().unwrap();
     let test = h.post(&format!("{CHANNELS}/{id}/test"), json!({})).await;
     assert_eq!(test.body["delivered"], false);
     assert!(
@@ -2839,7 +2320,7 @@ async fn notification_channels_to_private_hosts_need_an_admin() {
 
 #[tokio::test]
 async fn oidc_exchange_never_connects_to_a_private_provider_without_opt_in() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = loopback().await;
     let port = listener.local_addr().unwrap().port();
     let providers = ["localhost", "127.0.0.1", "[::ffff:127.0.0.1]"].map(|host| {
         let base = format!("https://{host}:{port}");
@@ -2859,7 +2340,7 @@ async fn oidc_exchange_never_connects_to_a_private_provider_without_opt_in() {
     });
     let ids = providers.clone().map(|p| p.id);
     let mut h = Harness::start_with(move |config| config.oidc_providers = providers.into()).await;
-    h.setup().await;
+    h.setup_admin().await;
     let browser = h.base.replace("127.0.0.1", "localhost");
     for id in ids {
         let login = h
@@ -2898,10 +2379,9 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
 
     let mut h = Harness::start().await;
     // Any request MAST sends would arrive here.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = loopback().await;
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let vault = h.setup().await;
-    let services = format!("/api/v1/vaults/{vault}/services");
+    let (_, vault) = h.setup_admin().await;
     let client = json!({"client_id": "saved", "client_secret": "s1",
                         "authorize_url": format!("{base}/authorize"),
                         "token_url": format!("{base}/token"), "issuer": base});
@@ -2939,21 +2419,11 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
             .as_object_mut()
             .unwrap()
             .extend(body.as_object().unwrap().clone());
-        let created = h.post(&services, request).await;
-        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-        ids.push(created.body["service"]["id"].as_str().unwrap().to_owned());
+        ids.push(id_of(&h.create_service(&vault, request).await));
     }
     let admin = h.cookie.clone();
-    let (bob_id, _) = sign_in_member(&mut h).await;
-    let bob = h.cookie.clone();
-    h.cookie = admin.clone();
-    let added = h
-        .post(
-            &format!("/api/v1/vaults/{vault}/members"),
-            json!({"user_id": bob_id, "role": "editor"}),
-        )
-        .await;
-    assert!(added.status.is_success(), "{:?}", added.body);
+    let (bob, bob_id, _) = h.invite_user("bob", PASSWORD).await;
+    h.add_member(&vault, &bob_id, "editor").await;
     h.cookie = bob;
 
     let edited = |changes: Value| {
@@ -2986,7 +2456,7 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
     refused.extend(ids[..4].iter().map(|id| (id, move_url.clone())));
     for (id, body) in refused {
         let service_id = ServiceId::from(id.as_str());
-        let path = format!("/api/v1/services/{id}");
+        let path = format!("/services/{id}");
         let store = h.state.store.clone();
         let snapshot = async || {
             (
@@ -3002,7 +2472,7 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
             )
         };
         let before = snapshot().await;
-        let reply = h.send(Method::PATCH, &path, Some(body.clone()), true).await;
+        let reply = h.patch(&path, body.clone()).await;
         assert_eq!(
             reply.status,
             StatusCode::FORBIDDEN,
@@ -3016,22 +2486,19 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
 
     // Rotating the client secret at the saved endpoints is still an editor's job.
     for id in &ids[..2] {
-        let path = format!("/api/v1/services/{id}");
+        let path = format!("/services/{id}");
         let body = edited(json!({"client_secret": "s2"}));
-        let reply = h.send(Method::PATCH, &path, Some(body), true).await;
-        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        h.patch(&path, body).await.expect_status(StatusCode::OK);
     }
-    let public = format!("/api/v1/services/{}", ids[4]);
+    let public = format!("/services/{}", ids[4]);
     let body = json!({"upstream_url": "https://other.example.test/"});
-    let reply = h.send(Method::PATCH, &public, Some(body), true).await;
-    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    h.patch(&public, body).await.expect_status(StatusCode::OK);
     h.cookie = admin;
     for id in &ids[..4] {
-        let path = format!("/api/v1/services/{id}");
-        let reply = h
-            .send(Method::PATCH, &path, Some(move_url.clone()), true)
-            .await;
-        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        let path = format!("/services/{id}");
+        h.patch(&path, move_url.clone())
+            .await
+            .expect_status(StatusCode::OK);
     }
 }
 
@@ -3049,13 +2516,11 @@ async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
             format!("bad token {SECRET}"),
         )
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let refusing_url = format!("http://{}", listener.local_addr().unwrap());
-    let upstream = tokio::spawn(async move { axum::serve(listener, refusing).await.unwrap() });
+    let refusing_url = serve(refusing).await;
 
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let vault = h.setup().await;
+    let (_, vault) = h.setup_admin().await;
     let (agent_id, token) = h.agent_with_token("bot").await;
     let secret = json!({"value": SECRET});
     let mut ids = Vec::new();
@@ -3073,11 +2538,8 @@ async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
                "oauth_client": {"client_id": "x", "authorize_url": format!("{refusing_url}/a"),
                                 "token_url": format!("{refusing_url}/t")}}),
     ] {
-        let created = h
-            .post(&format!("/api/v1/vaults/{vault}/services"), body)
-            .await;
-        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-        let id = created.body["service"]["id"].as_str().unwrap().to_owned();
+        let created = h.create_service(&vault, body).await;
+        let id = id_of(&created);
         let rules = json!([{"capability": "echo", "effect": "allow"},
                            {"capability": "GET /*", "effect": "allow"}]);
         h.grant(&agent_id, &id, rules).await;
@@ -3093,20 +2555,20 @@ async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
         replies.push(h.mcp(&path, &token, call.clone(), None).await);
         let sse = format!("{path}/sse");
         for path in [&path, &sse] {
-            replies.push(h.agent(Method::GET, path, Some(&token), None).await);
+            replies.push(h.as_agent(Method::GET, path, &token, None).await);
         }
     }
     replies.push(
-        h.agent(
+        h.as_agent(
             Method::GET,
             "/proxy/personal/api-unenrolled/x",
-            Some(&token),
+            &token,
             None,
         )
         .await,
     );
     for id in &ids[..2] {
-        let path = format!("/api/v1/services/{id}/tools/sync");
+        let path = format!("/services/{id}/tools/sync");
         replies.push(h.post(&path, json!({})).await);
     }
     for reply in replies {
@@ -3117,7 +2579,7 @@ async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
     }
     // The HTTP proxy passes statuses on, but not a challenge the Agent cannot answer.
     let proxied = h
-        .agent(Method::GET, "/proxy/personal/api/x", Some(&token), None)
+        .as_agent(Method::GET, "/proxy/personal/api/x", &token, None)
         .await;
     assert_eq!(proxied.status, StatusCode::UNAUTHORIZED);
     assert!(!proxied.headers.contains_key("www-authenticate"));
@@ -3136,7 +2598,11 @@ async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
         ),
     ] {
         for token in [None, Some("mast_ag_bad")] {
-            let reply = h.agent(method.clone(), &path, token, None).await;
+            let method = method.clone();
+            let reply = match token {
+                Some(token) => h.as_agent(method, &path, token, None).await,
+                None => h.anonymous(method, &path, None).await,
+            };
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
             assert_eq!(reply.headers["www-authenticate"], CHALLENGE, "{path}");
             assert_eq!(reply.body["error"]["code"], "unauthorized");
@@ -3144,10 +2610,9 @@ async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
     }
     // The User's own session errors are not about Bearer tokens.
     h.cookie = None;
-    let signed_out = h.get("/api/v1/agents").await;
+    let signed_out = h.get("/agents").await;
     assert_eq!(signed_out.status, StatusCode::UNAUTHORIZED);
     assert!(!signed_out.headers.contains_key("www-authenticate"));
-    upstream.abort();
 }
 
 // ---------------------------------------------------------------------------
@@ -3217,7 +2682,7 @@ impl ScopeUpstream {
             axum::Json(reply).into_response()
         }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = loopback().await;
         let upstream = Self {
             base: format!("http://{}", listener.local_addr().unwrap()),
             ..Self::default()
@@ -3240,12 +2705,9 @@ impl ScopeUpstream {
         for (key, value) in extra.as_object().into_iter().flatten() {
             body[key] = value.clone();
         }
-        let created = h
-            .post(&format!("/api/v1/vaults/{vault}/services"), body)
-            .await;
-        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-        let id = created.body["service"]["id"].as_str().unwrap();
-        format!("/api/v1/services/{id}")
+        let created = h.create_service(vault, body).await;
+        let id = created["id"].as_str().unwrap();
+        format!("/services/{id}")
     }
 
     fn static_client(&self, scopes: Value) -> Value {
@@ -3260,7 +2722,7 @@ impl ScopeUpstream {
 #[tokio::test]
 async fn oauth_metadata_reports_bounded_scopes_and_flags_sensitive_ones() {
     let mut h = Harness::start().await;
-    let vault = h.setup().await;
+    let (_, vault) = h.setup_admin().await;
     let upstream = ScopeUpstream::start().await;
     let path = upstream.service(&mut h, &vault, "dcr", Value::Null).await;
     let metadata = format!("{path}/oauth/metadata");
@@ -3277,10 +2739,9 @@ async fn oauth_metadata_reports_bounded_scopes_and_flags_sensitive_ones() {
         ]),
         json!(["from-the-server"]),
     );
-    let reply = h.get(&metadata).await;
-    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let reply = h.get(&metadata).await.expect_status(StatusCode::OK);
     assert_eq!(
-        reply.body,
+        reply,
         json!({
             "scopes_supported": ["mail.read", "cards:read", "agentic"],
             "configured_scopes": [],
@@ -3318,7 +2779,7 @@ async fn oauth_metadata_reports_bounded_scopes_and_flags_sensitive_ones() {
 #[tokio::test]
 async fn oauth_metadata_failures_are_reported_without_upstream_content() {
     let mut h = Harness::start().await;
-    let vault = h.setup().await;
+    let (_, vault) = h.setup_admin().await;
     let upstream = ScopeUpstream::start().await;
     upstream.advertise(json!(["mail.read"]), Value::Null);
     let client = upstream.static_client(json!(["mail.read cards:read", "mail.read"]));
@@ -3332,19 +2793,21 @@ async fn oauth_metadata_failures_are_reported_without_upstream_content() {
         ),
     ] {
         *upstream.broken.lock().unwrap() = Some((status, body.into()));
-        let reply = h.get(&format!("{path}/oauth/metadata")).await;
-        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
-        assert_eq!(reply.body["scopes_supported"], json!([]));
-        assert_eq!(reply.body["sensitive_scopes"], json!([]));
-        assert!(!reply.body["discovery_error"].as_str().unwrap().is_empty());
+        let reply = h
+            .get(&format!("{path}/oauth/metadata"))
+            .await
+            .expect_status(StatusCode::OK);
+        assert_eq!(reply["scopes_supported"], json!([]));
+        assert_eq!(reply["sensitive_scopes"], json!([]));
+        assert!(!reply["discovery_error"].as_str().unwrap().is_empty());
         let server = "/.well-known/oauth-authorization-server".to_owned();
         assert!(upstream.hits.lock().unwrap().contains(&server));
         // The static client's scopes are still offered, one per entry.
         assert_eq!(
-            reply.body["configured_scopes"],
+            reply["configured_scopes"],
             json!(["mail.read", "cards:read"])
         );
-        let text = reply.body.to_string();
+        let text = reply.to_string();
         assert!(!text.contains("upstream-private-detail"), "{text}");
         assert!(!text.contains("client-secret-value"), "{text}");
     }
@@ -3353,9 +2816,11 @@ async fn oauth_metadata_failures_are_reported_without_upstream_content() {
     let strict = json!({"proxy_config": {"allow_loopback": false}});
     let blocked = upstream.service(&mut h, &vault, "blocked", strict).await;
     upstream.hits.lock().unwrap().clear();
-    let reply = h.get(&format!("{blocked}/oauth/metadata")).await;
-    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
-    let reason = reply.body["discovery_error"].as_str().unwrap();
+    let reply = h
+        .get(&format!("{blocked}/oauth/metadata"))
+        .await
+        .expect_status(StatusCode::OK);
+    let reason = reply["discovery_error"].as_str().unwrap();
     assert!(reason.contains("egress policy"), "{reason}");
     assert!(upstream.hits.lock().unwrap().is_empty());
 }
@@ -3363,23 +2828,24 @@ async fn oauth_metadata_failures_are_reported_without_upstream_content() {
 #[tokio::test]
 async fn oauth_metadata_needs_an_editor_an_oauth_service_and_an_unlocked_vault() {
     let mut h = Harness::start().await;
-    let vault = h.setup().await;
+    let (_, vault) = h.setup_admin().await;
     let upstream = ScopeUpstream::start().await;
     upstream.advertise(json!(["mail.read"]), Value::Null);
     let path = upstream.service(&mut h, &vault, "dcr", Value::Null).await;
     let metadata = format!("{path}/oauth/metadata");
     let none = json!({"auth_mode": "none"});
     let none = upstream.service(&mut h, &vault, "none", none).await;
-    let reply = h.get(&format!("{none}/oauth/metadata")).await;
-    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.get(&format!("{none}/oauth/metadata"))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     let admin = h.cookie.take();
     assert_eq!(h.get(&metadata).await.status, StatusCode::UNAUTHORIZED);
     h.cookie = admin.clone();
-    let (bob_id, _) = sign_in_member(&mut h).await;
-    let bob = h.cookie.clone();
+    let (bob, bob_id, _) = h.invite_user("bob", PASSWORD).await;
+    h.cookie = bob.clone();
     assert_eq!(h.get(&metadata).await.status, StatusCode::NOT_FOUND);
-    let members = format!("/api/v1/vaults/{vault}/members");
+    let members = format!("/vaults/{vault}/members");
     for (role, expected) in [
         ("member", StatusCode::FORBIDDEN),
         ("editor", StatusCode::OK),
@@ -3390,8 +2856,7 @@ async fn oauth_metadata_needs_an_editor_an_oauth_service_and_an_unlocked_vault()
                 .await
         } else {
             let member = format!("{members}/{bob_id}");
-            h.send(Method::PATCH, &member, Some(json!({"role": role})), true)
-                .await
+            h.patch(&member, json!({"role": role})).await
         };
         assert!(changed.status.is_success(), "{:?}", changed.body);
         h.cookie = bob.clone();
@@ -3403,17 +2868,16 @@ async fn oauth_metadata_needs_an_editor_an_oauth_service_and_an_unlocked_vault()
     }
 
     h.cookie = admin;
-    let locked = h
-        .post(&format!("/api/v1/vaults/{vault}/lock"), json!({}))
-        .await;
-    assert_eq!(locked.status, StatusCode::OK, "{:?}", locked.body);
+    h.post(&format!("/vaults/{vault}/lock"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(h.get(&metadata).await.status, StatusCode::LOCKED);
 }
 
 #[tokio::test]
 async fn oauth_start_requests_exactly_the_chosen_scopes() {
     let mut h = Harness::start().await;
-    let vault = h.setup().await;
+    let (_, vault) = h.setup_admin().await;
     let upstream = ScopeUpstream::start().await;
     upstream.advertise(json!(["mail.read", "cards:read"]), Value::Null);
     let dcr = upstream.service(&mut h, &vault, "dcr", Value::Null).await;
@@ -3438,9 +2902,11 @@ async fn oauth_start_requests_exactly_the_chosen_scopes() {
         (&fixed, Some(json!(["mail.read"])), Some("mail.read")),
     ] {
         upstream.registrations.lock().unwrap().clear();
-        let reply = h.post(&format!("{path}/oauth/start"), start(scopes)).await;
-        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
-        let url = reply.body["authorize_url"].as_str().unwrap();
+        let reply = h
+            .post(&format!("{path}/oauth/start"), start(scopes))
+            .await
+            .expect_status(StatusCode::OK);
+        let url = reply["authorize_url"].as_str().unwrap();
         assert_eq!(query_param(url, "scope").as_deref(), expected);
         // Dynamic registration asks for the same scopes.
         if let Some(registration) = upstream.registrations.lock().unwrap().first() {
@@ -3488,7 +2954,7 @@ async fn oauth_start_requests_exactly_the_chosen_scopes() {
 #[tokio::test]
 async fn oauth_metadata_makes_no_request_under_a_withdrawn_policy() {
     let mut h = Harness::start().await;
-    let vault = h.setup().await;
+    let (_, vault) = h.setup_admin().await;
     let resource = ScopeUpstream::start().await;
     let issuer = ScopeUpstream::start().await;
     resource.advertise(json!(["mail.read"]), Value::Null);
@@ -3535,17 +3001,13 @@ async fn oauth_metadata_makes_no_request_under_a_withdrawn_policy() {
         *resource.pause.lock().unwrap() = Some(release.clone());
         resource.hits.lock().unwrap().clear();
         issuer.hits.lock().unwrap().clear();
-        let request = h
-            .client
-            .get(format!("{}{path}/oauth/metadata", h.base))
-            .header(COOKIE, h.cookie.clone().unwrap());
-        let pending = tokio::spawn(async move { to_reply(request.send().await.unwrap()).await });
+        let pending = spawn(h.api(Method::GET, &format!("{path}/oauth/metadata")));
         while resource.hits.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
         // The edit does not wait for the slow upstream.
-        let edited = h.send(Method::PATCH, &path, Some(edit), true).await;
+        let edited = h.patch(&path, edit).await;
         assert_eq!(edited.status, StatusCode::OK, "{slug}: {:?}", edited.body);
         assert!(issuer.hits.lock().unwrap().is_empty(), "{slug}");
         release.notify_one();
@@ -3565,7 +3027,7 @@ async fn oauth_metadata_makes_no_request_under_a_withdrawn_policy() {
 #[tokio::test]
 async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete() {
     let mut h = Harness::start().await;
-    let vault = h.setup().await;
+    let (_, vault) = h.setup_admin().await;
     let upstream = ScopeUpstream::start().await;
     let many: Vec<String> = (0..mast_mcp::MAX_SCOPES)
         .map(|i| format!("s{i}"))
@@ -3576,7 +3038,7 @@ async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete()
     let client = upstream.static_client(json!(["mail.read cards:read", "mail.read"]));
     let path = upstream.service(&mut h, &vault, "static", client).await;
     let saved = json!(["mail.read", "cards:read"]);
-    let services = format!("/api/v1/vaults/{vault}/services");
+    let services = format!("/vaults/{vault}/services");
     for bad in [
         json!(many),
         json!(["two\tscopes"]),
@@ -3584,9 +3046,7 @@ async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete()
         json!([" "]),
     ] {
         let client = upstream.static_client(bad.clone());
-        let edited = h
-            .send(Method::PATCH, &path, Some(client.clone()), true)
-            .await;
+        let edited = h.patch(&path, client.clone()).await;
         assert_eq!(edited.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
         let mut service = mcp_service("bad", &format!("{}/mcp", upstream.base), Value::Null);
         service["auth_mode"] = json!("oauth21");

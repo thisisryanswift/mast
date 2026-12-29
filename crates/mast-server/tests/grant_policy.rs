@@ -4,169 +4,47 @@
 use std::sync::{Arc, Mutex};
 
 use mast_core::*;
-use mast_crypto::Key256;
-use mast_server::{AppState, ServerConfig};
-use mast_store::{ApprovalRepo, AuditRepo, GrantRepo, ServiceRepo, SqliteStore};
-use reqwest::header::{COOKIE, SET_COOKIE};
+use mast_store::{ApprovalRepo, AuditRepo, GrantRepo, ServiceRepo};
+use reqwest::header::CONTENT_TYPE;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-const PASSWORD: &str = "correct horse battery staple";
-
-struct Harness {
-    base: String,
-    client: reqwest::Client,
-    cookie: Option<String>,
-    state: AppState,
-}
-
-type Reply = (StatusCode, Value);
+mod common;
+use common::agents::rpc;
+use common::upstreams::serve;
+use common::{Harness, PASSWORD, Reply, id_of, spawn};
 
 impl Harness {
-    /// A server whose admin is logged in. Returns the admin's default Vault ID.
-    async fn start() -> (Self, String) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
-        let state =
-            AppState::new(store, Key256::generate(), ServerConfig::new(base.clone())).unwrap();
-        tokio::spawn(mast_server::serve(listener, state.clone()));
-        let mut h = Self {
-            base,
-            client: reqwest::Client::new(),
-            cookie: None,
-            state,
-        };
-        let (status, body) = h
-            .post(
-                "/auth/setup",
-                json!({"username": "alice", "display_name": "Alice", "password": PASSWORD}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let vault = id_of(&body["default_vault"]);
-        (h, vault)
-    }
-
-    async fn send(&mut self, method: Method, path: &str, body: Option<Value>) -> Reply {
-        let mut request = self
-            .client
-            .request(method, format!("{}/api/v1{path}", self.base))
-            .header("X-MAST-CSRF", "1");
-        if let Some(cookie) = &self.cookie {
-            request = request.header(COOKIE, cookie);
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().await.unwrap();
-        if let Some(cookie) = response
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .find(|v| v.starts_with("mast_session="))
-        {
-            self.cookie = Some(cookie.split(';').next().unwrap().to_owned());
-        }
-        let status = response.status();
-        let text = response.text().await.unwrap();
-        (
-            status,
-            serde_json::from_str(&text).unwrap_or(Value::String(text)),
-        )
-    }
-
-    async fn get(&mut self, path: &str) -> Reply {
-        self.send(Method::GET, path, None).await
-    }
-
-    async fn post(&mut self, path: &str, body: Value) -> Reply {
-        self.send(Method::POST, path, Some(body)).await
-    }
-
     async fn put_rules(&mut self, grant: &Value, body: Value) -> Reply {
-        let path = format!("/grants/{}/rules", id_of(grant));
-        self.send(Method::PUT, &path, Some(body)).await
+        self.put_rules_text(grant, body.to_string()).await
     }
 
-    async fn agent(&mut self, slug: &str) -> String {
-        let (status, body) = self
-            .post("/agents", json!({"slug": slug, "display_name": slug}))
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        id_of(&body["agent"])
+    /// Sends `body` exactly as written, for numbers that a parser would round.
+    async fn put_rules_text(&mut self, grant: &Value, body: String) -> Reply {
+        let path = format!("/grants/{}/rules", id_of(grant));
+        let request = self.api(Method::PUT, &path);
+        self.send(request.header(CONTENT_TYPE, "application/json").body(body))
+            .await
     }
 
     /// An `mcp_remote` Service whose cached catalog is `tools` (never contacted).
     async fn mcp_service(&mut self, vault: &str, slug: &str, tools: Value) -> String {
-        let (status, body) = self
-            .post(
-                &format!("/vaults/{vault}/services"),
-                json!({
-                    "slug": slug, "display_name": slug, "service_kind": "mcp_remote",
-                    "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "none",
-                    "audit_redaction_mode": "keys_only"
-                }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let id = id_of(&body["service"]);
+        let service = json!({
+            "slug": slug, "display_name": slug, "service_kind": "mcp_remote",
+            "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "none",
+            "audit_redaction_mode": "keys_only"
+        });
+        let id = id_of(&self.create_service(vault, service).await);
         self.set_catalog(&id, tools).await;
         id
     }
 
     async fn http_service(&mut self, vault: &str, slug: &str, url: &str) -> String {
-        let (status, body) = self
-            .post(
-                &format!("/vaults/{vault}/services"),
-                json!({
-                    "slug": slug, "display_name": slug, "service_kind": "http_upstream",
-                    "upstream_url": url, "auth_mode": "none", "audit_redaction_mode": "keys_only"
-                }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        id_of(&body["service"])
-    }
-
-    async fn token(&mut self, agent: &str) -> String {
-        let (status, body) = self
-            .post(&format!("/agents/{agent}/tokens"), json!({"label": "test"}))
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        body["plaintext_token"].as_str().unwrap().to_owned()
-    }
-
-    /// Invites and registers `username`, then switches back. Returns their session and ID.
-    async fn invite(&mut self, username: &str) -> (Option<String>, String) {
-        let (_, invite) = self.post("/users/invites", json!({"role": "member"})).await;
-        let admin = self.cookie.take();
-        let (status, body) = self
-            .post(
-                "/auth/register",
-                json!({"invite_token": invite["invite_token"], "username": username,
-                       "display_name": username, "password": PASSWORD}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let cookie = std::mem::replace(&mut self.cookie, admin);
-        (cookie, id_of(&body["user"]))
-    }
-
-    /// One JSON-RPC request as the Agent holding `token`.
-    async fn mcp(&self, path: &str, token: &str, method: &str, params: Value) -> Value {
-        self.client
-            .post(format!("{}{path}", self.base))
-            .header("Accept", "application/json, text/event-stream")
-            .bearer_auth(token)
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap()
+        let service = json!({
+            "slug": slug, "display_name": slug, "service_kind": "http_upstream",
+            "upstream_url": url, "auth_mode": "none", "audit_redaction_mode": "keys_only"
+        });
+        id_of(&self.create_service(vault, service).await)
     }
 
     async fn set_catalog(&self, service: &str, tools: Value) {
@@ -192,19 +70,8 @@ impl Harness {
             .await
     }
 
-    async fn grant(&mut self, agent: &str, service: &str, rules: Value) -> Value {
-        let (status, body) = self
-            .post(
-                "/grants",
-                json!({"agent_id": agent, "service_id": service, "rules": rules}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        body["grant"].clone()
-    }
-
     async fn listed_grant(&mut self, id: &str) -> Value {
-        let (_, body) = self.get("/grants").await;
+        let body = self.get("/grants").await.body;
         body["grants"]
             .as_array()
             .unwrap()
@@ -227,10 +94,6 @@ impl Harness {
     }
 }
 
-fn id_of(value: &Value) -> String {
-    value["id"].as_str().unwrap().to_owned()
-}
-
 fn rule_ids(grant: &Value) -> Vec<Value> {
     grant["rules"]
         .as_array()
@@ -246,14 +109,15 @@ fn message(body: &Value) -> &str {
 
 #[tokio::test]
 async fn saving_rules_is_atomic_and_refuses_a_stale_draft() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h
         .mcp_service(&vault, "tools", json!([{"name": "*"}, {"name": "send"}]))
         .await;
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
 
     // The DTO carries the pattern matching only the tool literally named `*`.
-    let (_, body) = h.get(&format!("/services/{service}")).await;
+    let body = h.get(&format!("/services/{service}")).await.body;
     assert_eq!(body["service"]["discovered_tools"][0]["name"], "*");
     assert_eq!(body["service"]["discovered_tools"][0]["capability"], "\\*");
 
@@ -292,8 +156,10 @@ async fn saving_rules_is_atomic_and_refuses_a_stale_draft() {
         "rules": [{"capability": "send", "effect": "deny"}],
         "expected_rule_ids": rule_ids(&grant),
     });
-    let (status, body) = h.put_rules(&grant, draft.clone()).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let body = h
+        .put_rules(&grant, draft.clone())
+        .await
+        .expect_status(StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "conflict");
     let current = h.listed_grant(&id_of(&grant)).await;
     assert_eq!(current["rules"].as_array().unwrap().len(), 2);
@@ -302,8 +168,10 @@ async fn saving_rules_is_atomic_and_refuses_a_stale_draft() {
 
     let mut fresh = draft;
     fresh["expected_rule_ids"] = json!(rule_ids(&current));
-    let (status, body) = h.put_rules(&grant, fresh).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = h
+        .put_rules(&grant, fresh)
+        .await
+        .expect_status(StatusCode::OK);
     let saved = &body["grant"];
     assert_eq!(saved["rules"].as_array().unwrap().len(), 1);
     assert_eq!(saved["unknown_tool_action"], "ask");
@@ -315,17 +183,20 @@ async fn saving_rules_is_atomic_and_refuses_a_stale_draft() {
 
     // `expected_rule_ids` stays optional, and an identical policy is not a change.
     let again = json!({"rules": [{"capability": "send", "effect": "deny"}]});
-    let (status, body) = h.put_rules(&grant, again).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = h
+        .put_rules(&grant, again)
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(rule_ids(&body["grant"]), rule_ids(saved));
     assert_eq!(h.audit_meta("grant.rules_replaced").await.len(), 1);
 }
 
 #[tokio::test]
 async fn invalid_rules_and_settings_are_refused_whole() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h.mcp_service(&vault, "tools", json!([])).await;
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
     let grant = h
         .grant(
             &agent,
@@ -351,13 +222,13 @@ async fn invalid_rules_and_settings_are_refused_whole() {
             "\\u{202e}",
         ),
     ] {
-        let (status, body) = h
+        let body = h
             .put_rules(
                 &grant,
                 json!({"unknown_tool_action": "ask", "rules": [ok, bad]}),
             )
-            .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            .await
+            .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
         assert!(message(&body).starts_with("rules[1]"), "{body}");
         assert!(message(&body).contains(expected), "{body}");
         assert_eq!(body["error"]["details"]["rule_index"], 1);
@@ -372,17 +243,19 @@ async fn invalid_rules_and_settings_are_refused_whole() {
         json!({"rules": [], "unknown_tool_action": "allow"}),
         json!({"unknown_tool_action": "ask"}),
     ] {
-        let (status, _) = h.put_rules(&grant, body).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        h.put_rules(&grant, body)
+            .await
+            .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
     }
     assert_eq!(h.listed_grant(&id_of(&grant)).await, grant);
 }
 
 #[tokio::test]
 async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h.mcp_service(&vault, "tools", json!([])).await;
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
     // Not representable as a JavaScript number.
     let constraints = json!({"arg_equals": {"account": 9007199254740993_u64}});
     let grant = h
@@ -409,18 +282,22 @@ async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
     // A reference means nothing without saying which state of the Grant it points into.
     let mut unbound = from(&grant, &id);
     unbound["expected_grant_revision"] = Value::Null;
-    let (status, body) = h.put_rules(&grant, unbound).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let (status, body) = h.put_rules(&grant, from(&grant, &id)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    h.put_rules(&grant, unbound)
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+    let body = h
+        .put_rules(&grant, from(&grant, &id))
+        .await
+        .expect_status(StatusCode::OK);
     let saved = body["grant"].clone();
     let rules = saved["rules"].as_array().unwrap();
     let send = rules.iter().find(|r| r["capability"] == "send").unwrap();
     assert_eq!(send["constraints"], constraints);
 
     // That rule was replaced, so its old ID no longer names anything.
-    let (status, _) = h.put_rules(&grant, from(&saved, &id)).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    h.put_rules(&grant, from(&saved, &id))
+        .await
+        .expect_status(StatusCode::CONFLICT);
 
     // Edited constraints travel as text. What a 64-bit integer cannot hold is refused.
     for (field, value, expected) in [
@@ -439,7 +316,7 @@ async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
     ] {
         let mut rule = json!({"capability": "send", "effect": "deny"});
         rule[field] = value;
-        let (status, body) = h.put_rules(&grant, json!({"rules": [rule]})).await;
+        let Reply { status, body, .. } = h.put_rules(&grant, json!({"rules": [rule]})).await;
         match expected {
             Ok(()) => assert_eq!(
                 body["grant"]["rules"][0]["constraints"]["arg_equals"]["account"],
@@ -454,30 +331,28 @@ async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
     }
     let raw = r#"{"rules":[{"capability":"x","effect":"deny","constraints":{"arg_equals":{"n":99999999999999999999}}}]}"#;
     // Refused as sent, before any parser has rounded it.
-    let response = h
-        .client
-        .put(format!("{}/api/v1/grants/{}/rules", h.base, id_of(&grant)))
-        .header("X-MAST-CSRF", "1")
-        .header(COOKIE, h.cookie.clone().unwrap())
-        .body(raw)
-        .send()
+    h.put_rules_text(&grant, raw.into())
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let (_, body) = h
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+    let body = h
         .put_rules(
             &grant,
-            json!({"rules": [{"capability": "x", "effect": "deny", "constraints": {}, "constraints_json": "{}"}]}),
+            json!({
+                "rules": [{"capability": "x", "effect": "deny", "constraints": {},
+                           "constraints_json": "{}"}],
+            }),
         )
-        .await;
+        .await
+        .body;
     assert!(message(&body).contains("only one of"), "{body}");
 }
 
 #[tokio::test]
 async fn a_deny_is_never_saved_for_a_rounded_number() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h.mcp_service(&vault, "tools", json!([])).await;
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
     let grant = h
         .grant(
             &agent,
@@ -502,16 +377,9 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
             {"capability": "send", "effect": "deny", "constraints_json": constraints},
         ]});
         for body in [object, text.to_string()] {
-            let path = format!("{}/api/v1/grants/{}/rules", h.base, id_of(&grant));
-            let request = h.client.put(path).header("X-MAST-CSRF", "1");
-            let request = request.header(COOKIE, h.cookie.clone().unwrap());
-            let response = request.body(body).send().await.unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "{number}"
-            );
-            let error: Value = response.json().await.unwrap();
+            let reply = h.put_rules_text(&grant, body).await;
+            assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{number}");
+            let error = reply.body;
             assert!(message(&error).contains("arg_equals.id"), "{error}");
             assert_eq!(error["error"]["details"]["rule_index"], 1);
         }
@@ -528,7 +396,7 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
     ] {
         let current = h.listed_grant(&id_of(&grant)).await;
         let constraints = format!(r#"{{"arg_equals":{{"id":{input}}}}}"#);
-        let (status, updated) = h
+        let updated = h
             .put_rules(
                 &current,
                 json!({
@@ -540,7 +408,12 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
                 }),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{input}: {updated}");
+        assert_eq!(
+            updated.status,
+            StatusCode::OK,
+            "{input}: {:?}",
+            updated.body
+        );
         let deny_constraints = |g: &Value| {
             g["rules"]
                 .as_array()
@@ -552,7 +425,7 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
                 .unwrap()
                 .to_owned()
         };
-        let stored = deny_constraints(&updated["grant"]);
+        let stored = deny_constraints(&updated.body["grant"]);
         let reloaded = deny_constraints(&h.listed_grant(&id_of(&grant)).await);
         let expected_json = format!(r#"{{"arg_equals":{{"id":{expected_stored}}}}}"#);
         assert_eq!(stored, expected_json, "input={input}");
@@ -573,18 +446,19 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
             ]),
         )
         .await;
-    let (status, preview) = h
+    let preview = h
         .post(
             &format!("/services/{zero_service}/policy-preview"),
             json!({
                 "grant_id": id_of(&zero_grant),
                 "rules": [
-                    {"capability": "get_a", "effect": "allow", "constraints_json": r#"{"arg_equals":{"id":0.0}}"#},
+                    {"capability": "get_a", "effect": "allow",
+                     "constraints_json": r#"{"arg_equals":{"id":0.0}}"#},
                 ],
             }),
         )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{preview}");
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(preview["loosens"], true, "{preview}");
     assert_eq!(preview["tools"][0]["change"], "looser", "{preview}");
     assert_eq!(preview["newly_allowed"], json!(["get_a"]), "{preview}");
@@ -592,9 +466,10 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
 
 #[tokio::test]
 async fn copied_constraints_cannot_multiply_past_the_policy_size_limit() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h.mcp_service(&vault, "tools", json!([])).await;
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
     let large = json!({"arg_equals": {"note": "x".repeat(2000)}});
     let grant = h
         .grant(
@@ -611,44 +486,50 @@ async fn copied_constraints_cannot_multiply_past_the_policy_size_limit() {
         json!({"rules": rules, "expected_grant_revision": grant["grant_revision"]})
     };
     // About 40 KB of request that would store over 1 MiB.
-    let (status, body) = h.put_rules(&grant, copies(600)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let body = h
+        .put_rules(&grant, copies(600))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
     assert!(message(&body).contains("1048576 bytes"), "{body}");
     let mut preview = copies(600);
     preview["grant_id"] = grant["id"].clone();
-    let (status, _) = h.preview(&service, preview).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (status, body) = h.put_rules(&grant, copies(20)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    h.preview(&service, preview)
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+    h.put_rules(&grant, copies(20))
+        .await
+        .expect_status(StatusCode::OK);
 }
 
 #[tokio::test]
 async fn restoring_and_filling_are_bound_to_the_grant_that_was_reviewed() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h.mcp_service(&vault, "tools", json!([])).await;
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
     let grant = h.grant(&agent, &service, json!([])).await;
     assert_eq!(grant["status"], "active");
     assert_eq!(grant["manageable"], true);
     let path = format!("/grants/{}", id_of(&grant));
-    let patch = |body: Value| (Method::PATCH, path.clone(), Some(body));
 
     // Two editors of an empty rule set: rule IDs cannot tell them apart, the revision can.
     let set_pending = |max| json!({"rules": [], "max_pending_approvals": max, "expected_grant_revision": grant["grant_revision"]});
-    assert_eq!(h.put_rules(&grant, set_pending(7)).await.0, StatusCode::OK);
-    let (status, _) = h.put_rules(&grant, set_pending(8)).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let (m, p, b) = patch(
-        json!({"deny_cooldown_seconds": 5, "expected_grant_revision": grant["grant_revision"]}),
+    assert_eq!(
+        h.put_rules(&grant, set_pending(7)).await.status,
+        StatusCode::OK
     );
-    assert_eq!(h.send(m, &p, b).await.0, StatusCode::CONFLICT);
+    h.put_rules(&grant, set_pending(8))
+        .await
+        .expect_status(StatusCode::CONFLICT);
+    let late =
+        json!({"deny_cooldown_seconds": 5, "expected_grant_revision": grant["grant_revision"]});
+    assert_eq!(h.patch(&path, late).await.status, StatusCode::CONFLICT);
 
     let current = h.listed_grant(&id_of(&grant)).await;
-    let (_, body) = h.get(&format!("/services/{service}")).await;
+    let body = h.get(&format!("/services/{service}")).await.body;
     let reviewed = body["service"]["service_revision"].clone();
     // Revoking needs no revision: it must work whatever else has changed.
-    let (m, p, b) = patch(json!({"revoked": true}));
-    let (_, body) = h.send(m, &p, b).await;
+    let body = h.patch(&path, json!({"revoked": true})).await.body;
     let revoked = body["grant"].clone();
     assert_eq!(revoked["status"], "revoked");
     assert_eq!(revoked["max_pending_approvals"], 7);
@@ -682,7 +563,7 @@ async fn restoring_and_filling_are_bound_to_the_grant_that_was_reviewed() {
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
     ] {
-        let (status, body) = h.put_rules(&grant, put(extra.clone())).await;
+        let Reply { status, body, .. } = h.put_rules(&grant, put(extra.clone())).await;
         assert_eq!(status, expected, "{extra}: {body}");
     }
     let restore = json!({"revoked": false, "expected_grant_revision": revoked["grant_revision"],
@@ -690,8 +571,10 @@ async fn restoring_and_filling_are_bound_to_the_grant_that_was_reviewed() {
     for missing in ["expected_grant_revision", "expected_service_revision"] {
         let mut partial = restore.clone();
         partial[missing] = Value::Null;
-        let (m, p, b) = patch(partial);
-        assert_eq!(h.send(m, &p, b).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            h.patch(&path, partial).await.status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 
     // The Service moves to another endpoint. The Grant itself is unchanged, but its rules were
@@ -699,79 +582,82 @@ async fn restoring_and_filling_are_bound_to_the_grant_that_was_reviewed() {
     let move_to = async |h: &mut Harness, url: &str| {
         let body = json!({ "upstream_url": url });
         let path = format!("/services/{service}");
-        let (status, body) = h.send(Method::PATCH, &path, Some(body)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = h.patch(&path, body).await.expect_status(StatusCode::OK);
         body["service"]["service_revision"].clone()
     };
     let moved = move_to(&mut h, "https://other.example.test/mcp").await;
     assert_ne!(moved, reviewed);
-    let (m, p, b) = patch(restore.clone());
-    assert_eq!(h.send(m, &p, b).await.0, StatusCode::CONFLICT);
+    assert_eq!(h.patch(&path, restore).await.status, StatusCode::CONFLICT);
     let mut restore = json!({"expected_grant_revision": revoked["grant_revision"],
                              "expected_service_revision": reviewed, "restore": true});
-    let (status, _) = h.put_rules(&grant, put(restore.clone())).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    h.put_rules(&grant, put(restore.clone()))
+        .await
+        .expect_status(StatusCode::CONFLICT);
     let still = h.listed_grant(&id_of(&grant)).await;
     assert_eq!(still["grant_revision"], revoked["grant_revision"]);
     assert_eq!(still["status"], "revoked");
 
     restore["expected_service_revision"] = moved.clone();
-    let (status, body) = h.put_rules(&grant, put(restore)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = h
+        .put_rules(&grant, put(restore))
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(body["grant"]["status"], "active");
     let replaced = h.audit_meta("grant.rules_replaced").await;
     assert_eq!(replaced.last().unwrap()["max_pending_approvals"], 7);
 
     // The same through PATCH, once it was reviewed for where the Service points now.
-    let (m, p, b) = patch(json!({"revoked": true}));
-    let (_, body) = h.send(m, &p, b).await;
-    let (m, p, b) = patch(json!({
+    let body = h.patch(&path, json!({"revoked": true})).await.body;
+    let restore = json!({
         "revoked": false, "expected_grant_revision": body["grant"]["grant_revision"],
         "expected_service_revision": moved,
-    }));
-    let (status, body) = h.send(m, &p, b).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    });
+    let body = h.patch(&path, restore).await.expect_status(StatusCode::OK);
     assert_eq!(body["grant"]["status"], "active");
 }
 
 #[tokio::test]
 async fn a_policy_reviewed_for_one_endpoint_is_not_saved_for_another() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h
         .mcp_service(&vault, "tools", json!([{"name": "get_a"}]))
         .await;
-    let agent = h.agent("bot").await;
-    let (_, presets) = h.get(&format!("/services/{service}/presets")).await;
+    let agent = h.create_agent("bot").await;
+    let presets = h.get(&format!("/services/{service}/presets")).await.body;
     let reviewed = presets["service_revision"].clone();
-    let (_, body) = h.get(&format!("/services/{service}")).await;
+    let body = h.get(&format!("/services/{service}")).await.body;
     assert_eq!(body["service"]["service_revision"], reviewed);
 
-    let (status, body) = h
-        .send(
-            Method::PATCH,
-            &format!("/services/{service}"),
-            Some(json!({"upstream_url": "https://other.example.test/mcp"})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    h.patch(
+        &format!("/services/{service}"),
+        json!({"upstream_url": "https://other.example.test/mcp"}),
+    )
+    .await
+    .expect_status(StatusCode::OK);
     let new_grant = json!({
         "agent_id": agent, "service_id": service, "expected_service_revision": reviewed,
         "rules": [{"capability": "get_a", "effect": "allow"}],
     });
-    let (status, _) = h.post("/grants", new_grant).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    h.post("/grants", new_grant)
+        .await
+        .expect_status(StatusCode::CONFLICT);
     let grant = h.grant(&agent, &service, json!([])).await;
     let stale =
         json!({"rules": [], "max_pending_approvals": 9, "expected_service_revision": reviewed});
-    assert_eq!(h.put_rules(&grant, stale).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        h.put_rules(&grant, stale).await.status,
+        StatusCode::CONFLICT
+    );
     // Tightening does not have to wait for a review of the new catalog.
     let tighten = json!({"rules": [{"capability": "*", "effect": "deny"}]});
-    assert_eq!(h.put_rules(&grant, tighten).await.0, StatusCode::OK);
+    assert_eq!(h.put_rules(&grant, tighten).await.status, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn previewing_a_draft_reports_effective_changes() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h
         .mcp_service(
             &vault,
@@ -779,17 +665,17 @@ async fn previewing_a_draft_reports_effective_changes() {
             json!([{"name": "get_a"}, {"name": "get_b"}, {"name": "prompt:x"}]),
         )
         .await;
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
     let ask = json!({"capability": "*", "effect": "ask"});
     let grant = h.grant(&agent, &service, json!([ask])).await;
     let draft = |rules: Value| json!({"grant_id": grant["id"], "rules": rules});
-    let (status, preview) = h
+    let preview = h
         .preview(
             &service,
             draft(json!([ask, {"capability": "get_a", "effect": "allow"}])),
         )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{preview}");
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(preview["loosens"], true);
     assert_eq!(preview["newly_allowed"], json!(["get_a"]));
     assert_eq!(
@@ -812,24 +698,26 @@ async fn previewing_a_draft_reports_effective_changes() {
     assert_eq!(tool(&preview, "prompt:x")["after"]["refused"], true);
     // Nothing was saved, and an unchanged draft loosens nothing.
     assert_eq!(h.listed_grant(&id_of(&grant)).await, grant);
-    let (_, same) = h.preview(&service, draft(json!([ask]))).await;
+    let same = h.preview(&service, draft(json!([ask]))).await.body;
     assert_eq!(same["loosens"], false);
 
     // Without a readable catalog, rules are still compared.
     h.set_catalog(&service, json!({"not": "a list"})).await;
-    let (_, blind) = h
+    let blind = h
         .preview(
             &service,
             draft(json!([{"capability": "x", "effect": "allow"}])),
         )
-        .await;
+        .await
+        .body;
     assert_eq!(blind["catalog"], "unreadable");
     assert_eq!(blind["loosens"], true);
 
-    let (bob, _) = h.invite("bob").await;
+    let (bob, _, _) = h.invite_user("bob", PASSWORD).await;
     h.cookie = bob;
-    let (status, _) = h.preview(&service, json!({"rules": []})).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.preview(&service, json!({"rules": []}))
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
 }
 
 fn tool<'a>(presets: &'a Value, name: &str) -> &'a Value {
@@ -843,7 +731,8 @@ fn tool<'a>(presets: &'a Value, name: &str) -> &'a Value {
 
 #[tokio::test]
 async fn presets_describe_the_cached_catalog_to_vault_members_only() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h
         .mcp_service(
             &vault,
@@ -859,8 +748,7 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
         )
         .await;
     let path = format!("/services/{service}/presets");
-    let (status, presets) = h.get(&path).await;
-    assert_eq!(status, StatusCode::OK, "{presets}");
+    let presets = h.get(&path).await.expect_status(StatusCode::OK);
     assert_eq!(presets["service_kind"], "mcp_remote");
     assert_eq!(presets["tools_synced_at"], 42);
     assert_eq!(presets["has_annotations"], true);
@@ -894,7 +782,7 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
     assert_eq!(reserved["effects"]["ask_all"], Value::Null);
 
     // With a Grant, each tool says what the saved policy does with it.
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
     let grant = h
         .grant(
             &agent,
@@ -905,12 +793,13 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
             ]),
         )
         .await;
-    let (_, for_grant) = h
+    let for_grant = h
         .get(&format!(
             "{path}?grant_id={}&preset=read_ask",
             id_of(&grant)
         ))
-        .await;
+        .await
+        .body;
     let list_x = &tool(&for_grant, "list_x")["access"];
     assert_eq!(list_x["covered"], true);
     assert_eq!(list_x["effect"], "allow");
@@ -921,56 +810,55 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
 
     // Never synced, and unreadable.
     let empty = h.mcp_service(&vault, "empty", json!([])).await;
-    let (status, body) = h.get(&format!("/services/{empty}/presets")).await;
-    assert_eq!(status, StatusCode::OK);
+    let body = h
+        .get(&format!("/services/{empty}/presets"))
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(body["tools"], json!([]));
     assert_eq!(body["has_annotations"], false);
     let foreign = format!("/services/{empty}/presets?grant_id={}", id_of(&grant));
-    assert_eq!(h.get(&foreign).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(h.get(&foreign).await.status, StatusCode::NOT_FOUND);
     h.set_catalog(&empty, json!({"not": "a list"})).await;
-    let (status, body) = h.get(&format!("/services/{empty}/presets")).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body = h
+        .get(&format!("/services/{empty}/presets"))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
     assert!(message(&body).contains("sync tools first"), "{body}");
 
     // Any member may look; everyone else learns nothing.
-    let (bob, bob_id) = h.invite("bob").await;
+    let (bob, bob_id, _) = h.invite_user("bob", PASSWORD).await;
     let alice = std::mem::replace(&mut h.cookie, bob.clone());
-    let (status, _) = h.get(&path).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.get(&path).await.expect_status(StatusCode::NOT_FOUND);
     h.cookie = alice;
-    let (status, body) = h
-        .post(
-            &format!("/vaults/{vault}/members"),
-            json!({"user_id": bob_id, "role": "member"}),
-        )
-        .await;
-    assert!(status.is_success(), "{body}");
+    h.add_member(&vault, &bob_id, "member").await;
     h.cookie = bob;
-    assert_eq!(h.get(&path).await, (StatusCode::OK, presets));
-    let (status, _) = h.get(&format!("{path}?grant_id={}", id_of(&grant))).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    let shown = h.get(&path).await.expect_status(StatusCode::OK);
+    assert_eq!(shown, presets);
+    h.get(&format!("{path}?grant_id={}", id_of(&grant)))
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
     h.cookie = None;
-    assert_eq!(h.get(&path).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.get(&path).await.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
 async fn presets_work_on_a_locked_vault() {
-    let (mut h, _) = Harness::start().await;
-    let (status, body) = h
-        .post(
-            "/vaults",
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let vault = h
+        .create_vault(
             json!({"slug": "locked", "display_name": "Locked", "lock_policy": "ram_locked",
                    "master_password": "a separate master password"}),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let vault = id_of(&body["vault"]);
+    let vault = id_of(&vault);
     let service = h
         .mcp_service(&vault, "tools", json!([{"name": "list_x"}]))
         .await;
-    let (status, body) = h.post(&format!("/vaults/{vault}/lock"), json!({})).await;
-    assert!(status.is_success(), "{body}");
-    let (_, listed) = h.get("/vaults").await;
+    h.post(&format!("/vaults/{vault}/lock"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    let listed = h.get("/vaults").await.body;
     let locked = listed["vaults"]
         .as_array()
         .unwrap()
@@ -978,23 +866,26 @@ async fn presets_work_on_a_locked_vault() {
         .find(|v| v["id"] == vault.as_str())
         .unwrap();
     assert_eq!(locked["unlocked"], false);
-    let (status, presets) = h.get(&format!("/services/{service}/presets")).await;
-    assert_eq!(status, StatusCode::OK, "{presets}");
+    let presets = h
+        .get(&format!("/services/{service}/presets"))
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(tool(&presets, "list_x")["effects"]["read_only"], "allow");
 }
 
 #[tokio::test]
 async fn the_http_read_only_preset_allows_nested_reads_and_nothing_else() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let upstream = axum::Router::new().fallback(|| async { "ok" });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let url = serve(upstream).await;
     let service = h.http_service(&vault, "api", &url).await;
 
     let path = format!("/services/{service}/presets");
-    let (status, presets) = h.get(&format!("{path}?preset=read_only")).await;
-    assert_eq!(status, StatusCode::OK, "{presets}");
+    let presets = h
+        .get(&format!("{path}?preset=read_only"))
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(presets["supported_presets"], json!(["read_only"]));
     assert_eq!(
         presets["read_only"],
@@ -1004,15 +895,18 @@ async fn the_http_read_only_preset_allows_nested_reads_and_nothing_else() {
         ])
     );
     for preset in ["read_ask", "ask_all"] {
-        let (status, body) = h.get(&format!("{path}?preset={preset}")).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let body = h
+            .get(&format!("{path}?preset={preset}"))
+            .await
+            .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
         assert!(message(&body).contains("approvals"), "{body}");
     }
-    let (status, _) = h.get(&format!("{path}?preset=everything")).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.get(&format!("{path}?preset=everything"))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
-    let agent = h.agent("bot").await;
-    let token = h.token(&agent).await;
+    let agent = h.create_agent("bot").await;
+    let token = h.mint_token(&agent).await;
     let grant = h
         .grant(&agent, &service, presets["read_only"].clone())
         .await;
@@ -1029,17 +923,12 @@ async fn the_http_read_only_preset_allows_nested_reads_and_nothing_else() {
         (&mcp, "missing".into(), StatusCode::NOT_FOUND),
     ] {
         let path = format!("/services/{target}/presets?grant_id={id}");
-        assert_eq!(h.get(&path).await.0, expected, "{path}");
+        assert_eq!(h.get(&path).await.status, expected, "{path}");
     }
     assert!(grant.get("unreviewed_tool_count").is_none());
     let call = async |method: Method, path: &str| {
-        h.client
-            .request(method, format!("{}/proxy/personal/api{path}", h.base))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .status()
+        let path = format!("/proxy/personal/api{path}");
+        h.as_agent(method, &path, &token, None).await.status
     };
     // The bare endpoint is the upstream's `/`.
     for path in ["", "/v1", "/v1/items/3"] {
@@ -1052,23 +941,24 @@ async fn the_http_read_only_preset_allows_nested_reads_and_nothing_else() {
     }
 
     // No preset makes sense for the remaining kinds.
-    let (status, body) = h
-        .post(
-            &format!("/vaults/{vault}/services"),
+    let body = h
+        .create_service(
+            &vault,
             json!({"slug": "login", "display_name": "Login", "service_kind": "generic_secret",
                    "auth_mode": "none", "audit_redaction_mode": "keys_only",
                    "generic_login": {"username": "u", "password": "p"}}),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let secret = id_of(&body["service"]);
-    let (status, _) = h.get(&format!("/services/{secret}/presets")).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let secret = id_of(&body);
+    h.get(&format!("/services/{secret}/presets"))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
 async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let service = h
         .mcp_service(
             &vault,
@@ -1077,7 +967,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
                    {"name": "resource:x"}]),
         )
         .await;
-    let agent = h.agent("bot").await;
+    let agent = h.create_agent("bot").await;
     let grant = h
         .grant(
             &agent,
@@ -1095,12 +985,12 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
         {"capability": "send", "effect": "deny"},
         {"capability": "\\*", "effect": "ask"},
     ]);
-    let (_, body) = h.put_rules(&grant, json!({"rules": rules})).await;
+    let body = h.put_rules(&grant, json!({"rules": rules})).await.body;
     assert_eq!(body["grant"]["unreviewed_tools"], json!(["get_a", "get_b"]));
 
-    let (bob, bob_id) = h.invite("bob").await;
+    let (bob, bob_id, _) = h.invite_user("bob", PASSWORD).await;
     let alice = std::mem::replace(&mut h.cookie, bob.clone());
-    let bobs_agent = h.agent("bob-bot").await;
+    let bobs_agent = h.create_agent("bob-bot").await;
     h.cookie = alice.clone();
     let shared = h.grant(&bobs_agent, &service, json!([])).await;
     assert_eq!(shared["unreviewed_tool_count"], 4);
@@ -1112,11 +1002,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
 
     // A plain member sees the Service, but cannot change a Grant the owner made.
     h.cookie = alice.clone();
-    h.post(
-        &format!("/vaults/{vault}/members"),
-        json!({"user_id": bob_id, "role": "member"}),
-    )
-    .await;
+    h.add_member(&vault, &bob_id, "member").await;
     h.cookie = bob;
     let own_agent = h.listed_grant(&id_of(&shared)).await;
     assert_eq!(own_agent["direction"], "self");
@@ -1128,7 +1014,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
         format!("?agent_id={agent}"),
         format!("?service_id={service}"),
     ] {
-        let (_, body) = h.get(&format!("/grants{filter}")).await;
+        let body = h.get(&format!("/grants{filter}")).await.body;
         let ids: Vec<_> = body["grants"]
             .as_array()
             .unwrap()
@@ -1143,13 +1029,12 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
         .await;
     let api_grant = h.grant(&bobs_agent, &api, json!([])).await;
     h.cookie = bob;
-    let (status, _) = h
-        .get(&format!(
-            "/services/{api}/presets?grant_id={}",
-            id_of(&api_grant)
-        ))
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    h.get(&format!(
+        "/services/{api}/presets?grant_id={}",
+        id_of(&api_grant)
+    ))
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
     h.cookie = alice;
 
     let mut stored = h
@@ -1222,16 +1107,14 @@ async fn gated_upstream(pages: Pages, gate: Option<Gate>) -> String {
             axum::Json(json!({"jsonrpc": "2.0", "id": rpc["id"], "result": result})).into_response()
         }
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let app = axum::Router::new().fallback(axum::routing::post(handler));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    url
+    format!("{}/mcp", serve(app).await)
 }
 
 #[tokio::test]
 async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let pages: Pages = Arc::new(Mutex::new(vec![
         json!([{"name": "read", "annotations": {"readOnlyHint": true, "destructiveHint": "no",
                                                 "title": "Read"}},
@@ -1239,19 +1122,17 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
         json!([{"name": "prompt:x"}]),
     ]));
     let url = paged_upstream(pages.clone()).await;
-    let (status, body) = h
-        .post(
-            &format!("/vaults/{vault}/services"),
+    let body = h
+        .create_service(
+            &vault,
             json!({"slug": "paged", "display_name": "Paged", "service_kind": "mcp_remote",
                    "upstream_url": &url, "mcp_transport": "streamable_http", "auth_mode": "none",
                    "audit_redaction_mode": "keys_only"}),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let service = id_of(&body["service"]);
+    let service = id_of(&body);
     let sync = format!("/services/{service}/tools/sync");
-    let (status, body) = h.post(&sync, json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = h.post(&sync, json!({})).await.expect_status(StatusCode::OK);
     // Only real booleans are kept, each on its own.
     assert_eq!(
         body["tools"][0]["annotations"],
@@ -1265,9 +1146,10 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
 
     // The same name on two pages: refused, and the previous catalog stays.
     *pages.lock().unwrap() = vec![json!([{"name": "read"}]), json!([{"name": "read"}])];
-    let (status, body) = h.post(&sync, json!({})).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    let (_, body) = h.get(&format!("/services/{service}")).await;
+    h.post(&sync, json!({}))
+        .await
+        .expect_status(StatusCode::BAD_GATEWAY);
+    let body = h.get(&format!("/services/{service}")).await.body;
     assert_eq!(
         body["service"]["discovered_tools"]
             .as_array()
@@ -1280,8 +1162,10 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
         .map(|i| json!({"name": format!("t{i}")}))
         .collect();
     *pages.lock().unwrap() = vec![json!(huge)];
-    let (status, body) = h.post(&sync, json!({})).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let body = h
+        .post(&sync, json!({}))
+        .await
+        .expect_status(StatusCode::BAD_GATEWAY);
     assert!(message(&body).contains("too large"), "{body}");
 
     // An allowed tool that turns destructive stays allowed, so the change is on record.
@@ -1300,8 +1184,8 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
     );
 
     // A rule for the prompt `x` authorizes that prompt, never a tool posing as it.
-    let agent = h.agent("bot").await;
-    let token = h.token(&agent).await;
+    let agent = h.create_agent("bot").await;
+    let token = h.mint_token(&agent).await;
     h.grant(
         &agent,
         &service,
@@ -1309,7 +1193,10 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
     )
     .await;
     let path = "/mcp/personal/paged";
-    let listed = h.mcp(path, &token, "tools/list", json!({})).await;
+    let listed = h
+        .mcp(path, &token, rpc(1, "tools/list", json!({})), None)
+        .await
+        .body;
     assert_eq!(listed["result"]["tools"], json!([]), "{listed}");
     // Not even with a Lease for exactly that capability.
     let stored = h
@@ -1356,19 +1243,32 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
     };
     h.state.store.create_lease(&lease, url).await.unwrap();
     let called = h
-        .mcp(path, &token, "tools/call", json!({"name": "prompt:x"}))
-        .await;
+        .mcp(
+            path,
+            &token,
+            rpc(1, "tools/call", json!({"name": "prompt:x"})),
+            None,
+        )
+        .await
+        .body;
     assert_eq!(called["result"]["isError"], true, "{called}");
     assert!(called["result"].get("called").is_none());
     let prompt = h
-        .mcp(path, &token, "prompts/get", json!({"name": "x"}))
-        .await;
+        .mcp(
+            path,
+            &token,
+            rpc(1, "prompts/get", json!({"name": "x"})),
+            None,
+        )
+        .await
+        .body;
     assert_eq!(prompt["result"]["called"], "x", "{prompt}");
 }
 
 #[tokio::test]
 async fn a_slow_sync_never_replaces_the_result_of_a_newer_one() {
-    let (mut h, vault) = Harness::start().await;
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
     let tools = |read_only: bool| {
         vec![json!([{"name": "sweep", "annotations": {"readOnlyHint": read_only}}])]
     };
@@ -1378,64 +1278,52 @@ async fn a_slow_sync_never_replaces_the_result_of_a_newer_one() {
         let gate = Gate::default();
         let url = gated_upstream(pages.clone(), Some(gate.clone())).await;
         let slug = if via_bundle { "bundled" } else { "direct" };
-        let (status, body) = h
-            .post(
-                &format!("/vaults/{vault}/services"),
+        let body = h
+            .create_service(
+                &vault,
                 json!({"slug": slug, "display_name": slug, "service_kind": "mcp_remote",
                        "upstream_url": url, "mcp_transport": "streamable_http",
                        "auth_mode": "none", "audit_redaction_mode": "keys_only"}),
             )
             .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let service = id_of(&body["service"]);
-        let sync = format!("{}/api/v1/services/{service}/tools/sync", h.base);
-        let (client, cookie) = (h.client.clone(), h.cookie.clone().unwrap());
-        let sync = || {
-            let request = client.post(&sync).header("X-MAST-CSRF", "1");
-            request.header(COOKIE, &cookie).send()
-        };
+        let service = id_of(&body);
+        let sync = format!("/services/{service}/tools/sync");
 
         let slow = if via_bundle {
-            let agent = h.agent("bundle-bot").await;
-            let token = h.token(&agent).await;
+            let agent = h.create_agent("bundle-bot").await;
+            let token = h.mint_token(&agent).await;
             h.grant(
                 &agent,
                 &service,
                 json!([{"capability": "sweep", "effect": "allow"}]),
             )
             .await;
-            let (status, body) = h
-                .post(
-                    "/bundles",
-                    json!({"slug": "all", "display_name": "All",
+            h.post(
+                "/bundles",
+                json!({"slug": "all", "display_name": "All",
                            "services": [{"service_id": service, "tool_prefix": "s"}]}),
-                )
-                .await;
-            assert_eq!(status, StatusCode::CREATED, "{body}");
-            h.client
-                .post(format!("{}/mcp/bundles/all", h.base))
-                .header("Accept", "application/json, text/event-stream")
-                .bearer_auth(token)
-                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
-                .send()
+            )
+            .await
+            .expect_status(StatusCode::CREATED);
+            let list = rpc(1, "tools/list", json!({}));
+            h.mcp_request("/mcp/bundles/all", &token, list, None)
         } else {
-            sync()
+            h.api(Method::POST, &sync).json(&json!({}))
         };
-        let slow = tokio::spawn(slow);
+        let slow = spawn(slow);
         gate.arrived.notified().await;
 
         // The upstream corrects itself, and a second sync picks that up first.
         *pages.lock().unwrap() = tools(false);
-        let newer = sync().await.unwrap();
-        assert_eq!(newer.status(), StatusCode::OK);
+        h.post(&sync, json!({})).await.expect_status(StatusCode::OK);
         gate.release.notify_one();
-        let slow = slow.await.unwrap().unwrap();
+        let slow = slow.await.unwrap();
         if via_bundle {
             // The Agent still gets the tools, from the newer catalog.
-            let listed: Value = slow.json().await.unwrap();
+            let listed = slow.body;
             assert_eq!(listed["result"]["tools"][0]["name"], "s__sweep", "{listed}");
         } else {
-            assert_eq!(slow.status(), StatusCode::CONFLICT);
+            assert_eq!(slow.status, StatusCode::CONFLICT);
         }
         let stored = h.stored_service(&service).await;
         let catalog: Value = serde_json::from_str(&stored.discovered_tools_json.unwrap()).unwrap();
