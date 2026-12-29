@@ -332,7 +332,6 @@ pub trait OAuthFlowRepo: Send + Sync {
     ///
     /// An expired flow is still deleted but yields `Ok(None)`.
     async fn consume_oauth_flow(&self, state: &str) -> MastResult<Option<OAuthPendingFlow>>;
-    async fn delete_oauth_flows_for_service(&self, service_id: &ServiceId) -> MastResult<u64>;
     async fn purge_expired_oauth_flows(&self, now_ms: i64) -> MastResult<u64>;
 }
 
@@ -721,10 +720,6 @@ pub trait OidcRepo: Send + Sync {
         provider_id: &str,
         subject: &str,
     ) -> MastResult<Option<OidcIdentity>>;
-    async fn list_oidc_identities_for_user(
-        &self,
-        user_id: &UserId,
-    ) -> MastResult<Vec<OidcIdentity>>;
 }
 
 #[async_trait]

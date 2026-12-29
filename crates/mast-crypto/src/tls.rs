@@ -6,12 +6,7 @@ use rustls::{ClientConfig, NamedGroup, RootCertStore};
 
 use crate::envelope::crypto_error;
 
-/// Build a client with an empty trust store that fails certificate validation
-/// until the caller supplies trust anchors via the custom-roots helper.
-pub fn pq_tls_client_config() -> MastResult<ClientConfig> {
-    pq_tls_client_config_with_roots(RootCertStore::empty())
-}
-
+/// Builds a client that trusts only `roots` and offers hybrid X25519MLKEM768 key exchange.
 pub fn pq_tls_client_config_with_roots(roots: RootCertStore) -> MastResult<ClientConfig> {
     let provider = aws_lc_rs::default_provider();
     if !supports_pq(&provider) {

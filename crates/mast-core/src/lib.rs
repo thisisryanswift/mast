@@ -1,3 +1,5 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub mod canonical;
 pub mod crypto_types;
 pub mod domain;
@@ -21,5 +23,8 @@ pub use secret::{SecretBytes, SecretString};
 
 /// Current UTC timestamp in Unix milliseconds.
 pub fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(since) => since.as_millis() as i64,
+        Err(before) => -(before.duration().as_millis() as i64),
+    }
 }
