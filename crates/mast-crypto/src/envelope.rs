@@ -2,7 +2,7 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use mast_core::{CryptoSuiteId, EncryptedEnvelope, MastError, MastResult, SecretBytes};
+use mast_core::{Credential, CryptoSuiteId, EncryptedEnvelope, MastError, MastResult, SecretBytes};
 use rand::{RngCore, rngs::OsRng};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -47,7 +47,22 @@ pub struct EnvelopeAad<'a> {
     pub field: &'a str,
 }
 
-impl EnvelopeAad<'_> {
+impl<'a> EnvelopeAad<'a> {
+    /// Binds `credential` to its slot: its Vault, Service and kind, which the Store upserts as
+    /// one row, and the version of the Vault Key. Everything that seals or opens a Credential
+    /// must use this, or the others cannot read it.
+    pub fn for_credential(credential: &'a Credential) -> MastResult<Self> {
+        Ok(Self {
+            schema_v: 1,
+            suite_id: credential.suite_id.clone(),
+            vault_id: credential.vault_id.as_str(),
+            record_id: credential.service_id.as_str(),
+            key_version: u32::try_from(credential.key_version)
+                .map_err(|_| MastError::Crypto("Invalid Vault Key version".into()))?,
+            field: credential.credential_kind.as_str(),
+        })
+    }
+
     /// Length-prefixed fields in schema order, with big-endian integers and UTF-8 strings.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         framed(&[
