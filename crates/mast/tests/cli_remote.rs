@@ -2129,17 +2129,19 @@ mod sessions {
     async fn the_last_poll_comes_before_the_login_expires() {
         let address = Arc::new(std::sync::OnceLock::new());
         let own = address.clone();
-        let begun = std::time::Instant::now();
+        // Set when the login is issued: how long `mast` takes to start must not count.
+        let issued = Arc::new(std::sync::OnceLock::new());
         let (base, requests) = mock(move |path, _| {
             Some(match path {
                 "/auth/cli/start" => {
+                    issued.set(std::time::Instant::now()).unwrap();
                     // Asks for a pause longer than the login lasts.
                     let mut answer: Value =
                         serde_json::from_str(&started(base_of(&own), 4)).unwrap();
                     answer["poll_interval"] = json!(10);
                     reply(200, answer.to_string())
                 }
-                "/auth/cli/poll" if begun.elapsed() < Duration::from_secs(4) => {
+                "/auth/cli/poll" if issued.get().unwrap().elapsed() < Duration::from_secs(4) => {
                     let approved = json!({
                         "status": "approved",
                         "user": { "id": "01USER", "username": ADMIN_USER, "role": "admin" },
