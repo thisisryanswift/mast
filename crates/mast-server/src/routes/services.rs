@@ -157,6 +157,9 @@ pub async fn create(
 ) -> ApiResult<Response> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let vault = require_vault_editor(&state, &auth, &vault_id).await?;
+    if let Some(client) = &body.oauth_client {
+        client.require_savable()?;
+    }
     let slug = body.slug.trim();
     validate_slug("service slug", slug)?;
     if body.display_name.trim().is_empty() {
@@ -508,6 +511,7 @@ pub async fn patch(
     require_step_up(&auth, state.step_up_window_ms)?;
     // Authorize first so strangers cannot hold the lock, then re-read under it.
     let (_, service) = editable_service(&state, &auth, &id).await?;
+    body.require_savable()?;
     let guard = state.credentials.lock(&service.id).await;
     let (vault, service) = editable_service(&state, &auth, &id).await?;
     let plan = service_edit::plan(&state, &auth, service, body).await?;

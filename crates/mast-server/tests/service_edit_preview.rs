@@ -1,10 +1,13 @@
 //! `POST /services/:id/edit-preview`: it says what the same `PATCH` then does, refuses what
 //! that would refuse, and changes nothing.
 
+use std::sync::Arc;
+
 use mast_core::*;
 use mast_store::{ApprovalRepo, CredentialRepo, GrantRepo, OAuthFlowRepo, ServiceRepo};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 mod common;
 use common::{Cookie, Harness, Reply, id_of};
@@ -25,6 +28,10 @@ fn client(changes: Value) -> Value {
     client
 }
 
+fn login() -> Value {
+    json!({ "username": "user", "password": "bound-password" })
+}
+
 /// What a Service is created with. All of them reach `api.example.test` only.
 fn service(slug: &str, kind: &str) -> Value {
     let mut service = json!({
@@ -38,6 +45,10 @@ fn service(slug: &str, kind: &str) -> Value {
         }),
         "http_open" => json!({ "auth_mode": "none" }),
         "http_oauth" => json!({ "auth_mode": "oauth21", "oauth_client": client(json!({})) }),
+        "mixed_oauth" => json!({
+            "auth_mode": "oauth21", "oauth_client": client(json!({})), "generic_login": login(),
+        }),
+        "http_login" => json!({ "auth_mode": "oauth21", "generic_login": login() }),
         "mcp_oauth" => json!({
             "service_kind": "mcp_remote", "auth_mode": "oauth21",
             "oauth_client": client(json!({})),
@@ -206,9 +217,15 @@ impl Observed {
     /// What was lost on the way to `after`, in the words of the preview.
     fn cost(&self, after: &Self) -> Value {
         let client = CredentialKind::Oauth21Client;
+        let kinds = self.credentials.iter().map(|(kind, _)| *kind);
+        let mut lost: Vec<_> = kinds
+            .filter(|k| !after.has(*k))
+            .map(|k| k.as_str())
+            .collect();
+        lost.sort_unstable();
         json!({
-            "credentials_invalidated":
-                self.credentials.iter().any(|(kind, _)| !after.has(*kind)),
+            "credentials_invalidated": !lost.is_empty(),
+            "invalidated_credential_kinds": lost,
             "oauth_client_cleared": self.has(client) && !after.has(client),
             "oauth_flows_cleared": self.flow && !after.flow,
             "discovered_tools_cleared": self.tools() > 0 && after.tools() == 0,
@@ -224,10 +241,11 @@ async fn preview(h: &mut Harness, id: &str, edit: &Value) -> Reply {
 }
 
 /// The contract's response, but for `service_revision`.
-fn impact(hosts: bool, credentials: bool, client: bool, reset: bool, ends: bool) -> Value {
+fn impact(hosts: bool, kinds: &[&str], client: bool, reset: bool, ends: bool) -> Value {
     json!({
         "hosts_widened": hosts,
-        "credentials_invalidated": credentials,
+        "credentials_invalidated": !kinds.is_empty(),
+        "invalidated_credential_kinds": kinds,
         "oauth_client_cleared": client,
         "oauth_flows_cleared": reset,
         "discovered_tools_cleared": reset,
@@ -241,8 +259,8 @@ async fn a_preview_changes_nothing_and_says_what_the_patch_then_does() {
     let mut h = Harness::start().await;
     let (_, vault_id) = h.setup_admin().await;
     let hosts = |hosts: Value| json!({ "proxy_config": { "allowed_hosts": hosts } });
-    let nothing = impact(false, false, false, false, false);
-    let widened = impact(true, true, false, true, true);
+    let nothing = impact(false, &[], false, false, false);
+    let (tokens, client_kind) = ("oauth21_tokens", "oauth21_client");
 
     for (n, (what, kind, edit, expected)) in [
         ("no change", "http_oauth", json!({}), nothing.clone()),
@@ -275,43 +293,43 @@ async fn a_preview_changes_nothing_and_says_what_the_patch_then_does() {
             "one more host",
             "http_static",
             hosts(json!(["api.example.test", "*.example.test"])),
-            widened.clone(),
+            impact(true, &["static_secret"], false, true, true),
         ),
         (
             "one more host, keeping the OAuth client",
             "http_oauth",
             hosts(json!(["api.example.test", "other.example.test"])),
-            widened,
+            impact(true, &[tokens], false, true, true),
         ),
         (
             "one more host without any Credential to lose",
             "http_open",
             hosts(json!(["other.example.test"])),
-            impact(true, false, false, true, true),
+            impact(true, &[], false, true, true),
         ),
         (
             "another path on the same host",
             "http_oauth",
             json!({ "upstream_url": "https://api.example.test/v2" }),
-            impact(false, true, true, true, true),
+            impact(false, &[client_kind, tokens], true, true, true),
         ),
         (
             "another host",
             "mcp_oauth",
             json!({ "upstream_url": "https://mcp.example.test/v1" }),
-            impact(true, true, true, true, true),
+            impact(true, &[client_kind, tokens], true, true, true),
         ),
         (
             "another host for a static secret",
             "http_static",
             json!({ "upstream_url": "https://new.example.test/" }),
-            impact(true, true, false, true, true),
+            impact(true, &["static_secret"], false, true, true),
         ),
         (
             "a changed OAuth client",
             "http_oauth",
             json!({ "oauth_client": client(json!({ "client_id": "other" })) }),
-            impact(false, true, false, true, false),
+            impact(false, &[tokens], false, true, false),
         ),
         (
             "the stored client secret kept",
@@ -319,14 +337,38 @@ async fn a_preview_changes_nothing_and_says_what_the_patch_then_does() {
             json!({ "oauth_client": client(json!({
                 "client_secret": null, "preserve_client_secret": true, "scopes": ["write"],
             })) }),
-            impact(false, true, false, true, false),
+            impact(false, &[tokens], false, true, false),
         ),
         (
             "another host along with its OAuth client",
             "http_oauth",
             json!({ "upstream_url": "https://new.example.test/",
                     "oauth_client": client(json!({ "client_id": "other" })) }),
-            impact(true, true, false, true, true),
+            impact(true, &[tokens], false, true, true),
+        ),
+        (
+            "another host for every kind of Credential",
+            "mixed_oauth",
+            json!({ "upstream_url": "https://new.example.test/" }),
+            impact(
+                true,
+                &["generic_login", client_kind, tokens],
+                true,
+                true,
+                true,
+            ),
+        ),
+        (
+            "one more host for all but the OAuth client",
+            "mixed_oauth",
+            hosts(json!(["api.example.test", "other.example.test"])),
+            impact(true, &["generic_login", tokens], false, true, true),
+        ),
+        (
+            "one more host for an OAuth Service with nothing but a login",
+            "http_login",
+            hosts(json!(["api.example.test", "other.example.test"])),
+            impact(true, &["generic_login"], false, true, true),
         ),
     ]
     .into_iter()
@@ -481,7 +523,7 @@ async fn a_preview_is_for_those_who_may_edit() {
             .await,
     );
     let mut private = service("private", "http_oauth");
-    private["proxy_config"] = json!({ "allowed_cidrs": ["10.0.0.0/8"] });
+    private["proxy_config"] = json!({ "allowed_cidrs": ["198.51.100.0/24"] });
     let private = id_of(&h.create_service(&vault_id, private).await);
     let other = id_of(
         &h.create_service(&personal, service("other", "http_static"))
@@ -522,7 +564,7 @@ async fn a_preview_is_for_those_who_may_edit() {
     for (id, edit) in [
         (
             &id,
-            json!({ "proxy_config": { "allowed_cidrs": ["10.0.0.0/8"] } }),
+            json!({ "proxy_config": { "allowed_cidrs": ["198.51.100.0/24"] } }),
         ),
         (&id, json!({ "proxy_config": { "allow_loopback": true } })),
         (&id, json!({ "upstream_url": "http://127.0.0.1:9" })),
@@ -609,16 +651,30 @@ async fn a_withheld_client_secret_is_for_previews_only() {
         .expect_status(StatusCode::OK);
     assert_eq!(told["credentials_invalidated"], true);
 
+    // Together with a secret it contradicts itself, and is refused everywhere.
+    let mut both = edit.clone();
+    both["oauth_client"]["client_secret"] = SECRET.into();
+    let refused = preview(&mut h, &id, &both).await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!refused.body.to_string().contains(SECRET));
+
     let before = Observed::of(&mut h, &id, "api").await;
-    let refused = h.patch(&format!("/services/{id}"), edit.clone()).await;
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let mut created = service("new", "http_oauth");
-    created["oauth_client"] = edit["oauth_client"].clone();
-    let refused = h
-        .post(&format!("/vaults/{vault_id}/services"), created)
-        .await;
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    for edit in [edit, both] {
+        let mut created = service("new", "http_oauth");
+        created["oauth_client"] = edit["oauth_client"].clone();
+        let patched = h.patch(&format!("/services/{id}"), edit).await;
+        let created = h
+            .post(&format!("/vaults/{vault_id}/services"), created)
+            .await;
+        for refused in [patched, created] {
+            assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+            let message = refused.body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("only for previews"), "{message}");
+        }
+    }
     assert!(before == Observed::of(&mut h, &id, "api").await);
+    let listed = h.get(&format!("/vaults/{vault_id}/services")).await;
+    assert_eq!(listed.body["services"].as_array().unwrap().len(), 1);
 }
 
 /// Endpoints left out of an OAuth client are discovered when it is saved, not before.
@@ -638,4 +694,138 @@ async fn a_preview_contacts_no_upstream() {
     assert_eq!(told["oauth_client_cleared"], false);
     let contacted = upstream.accept().unwrap_err();
     assert_eq!(contacted.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+/// An OAuth upstream that holds its first discovery request until it is released.
+struct SlowDiscovery {
+    base: String,
+    asked: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl SlowDiscovery {
+    async fn start() -> Self {
+        let (asked, release) = <(Arc<Notify>, Arc<Notify>)>::default();
+        let listener = common::upstreams::loopback().await;
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let up = Self {
+            base: base.clone(),
+            asked: Arc::clone(&asked),
+            release: Arc::clone(&release),
+        };
+        let app = axum::Router::new().fallback(move |uri: http::Uri| {
+            let (base, asked, release) = (base.clone(), asked.clone(), release.clone());
+            async move {
+                axum::Json(if uri.path().contains("oauth-protected-resource") {
+                    asked.notify_one();
+                    release.notified().await;
+                    json!({ "resource": format!("{base}/mcp"), "authorization_servers": [base] })
+                } else {
+                    json!({
+                        "issuer": base,
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"),
+                        "code_challenge_methods_supported": ["S256"],
+                    })
+                })
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        up
+    }
+}
+
+/// Changes made while an edit waits for discovery. The checks before it were passed.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Nothing,
+    CatalogSync,
+    LeftVault,
+    BecameMember,
+    LostAdmin,
+    Disabled,
+}
+
+#[tokio::test]
+async fn an_edit_is_checked_again_after_slow_discovery() {
+    use mast_store::{UserChange, UserTestSupport, VaultMemberRepo};
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let vault = json!({ "slug": "shared", "display_name": "Shared", "lock_policy": "auto_unlock" });
+    let vault_id = id_of(&h.create_vault(vault).await);
+    let up = SlowDiscovery::start().await;
+    for (n, (meanwhile, status)) in [
+        (Meanwhile::Nothing, StatusCode::OK),
+        (Meanwhile::CatalogSync, StatusCode::CONFLICT),
+        (Meanwhile::LeftVault, StatusCode::FORBIDDEN),
+        (Meanwhile::BecameMember, StatusCode::FORBIDDEN),
+        (Meanwhile::LostAdmin, StatusCode::FORBIDDEN),
+        (Meanwhile::Disabled, StatusCode::FORBIDDEN),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slug = format!("s{n}");
+        let mut local = service(&slug, "mcp_oauth");
+        local["upstream_url"] = format!("{}/mcp", up.base).into();
+        let id = id_of(&h.create_service(&vault_id, local).await);
+        // Loopback discovery takes an Admin.
+        let name = format!("editor{n}");
+        let (cookie, user_id, _) = h.invite_user(&name, common::PASSWORD).await;
+        h.add_member(&vault_id, &user_id, "editor").await;
+        let store = h.state.store.clone();
+        let (user, vault) = (
+            UserId::from(user_id.as_str()),
+            VaultId::from(vault_id.as_str()),
+        );
+        let change = store.hold_user_change(&user, UserChange::Role(UserRole::Admin));
+        change.await.unwrap().commit().await.unwrap();
+
+        let before = Observed::of(&mut h, &id, &slug).await;
+        let edit = json!({
+            "display_name": "Edited", "oauth_client": { "client_id": "other" },
+            "expected_service_revision": before.service["service"]["service_revision"],
+        });
+        let admin = std::mem::replace(&mut h.cookie, cookie);
+        let request = h.api(Method::PATCH, &format!("/services/{id}")).json(&edit);
+        h.cookie = admin;
+        let pending = common::spawn(request);
+        up.asked.notified().await;
+        match meanwhile {
+            Meanwhile::Nothing => {}
+            Meanwhile::CatalogSync => {
+                let stored = stored_service(&h, &id).await;
+                let tools = r#"[{"name":"new_tool","description":null}]"#;
+                let synced = store.update_service_discovered_tools(&stored, Some(tools), now_ms());
+                synced.await.unwrap();
+            }
+            Meanwhile::LeftVault => {
+                assert!(store.remove_vault_member(&vault, &user).await.is_ok());
+            }
+            Meanwhile::BecameMember => {
+                let path = format!("/vaults/{vault_id}/members/{user_id}");
+                let demoted = h.patch(&path, json!({ "role": "member" })).await;
+                assert_eq!(demoted.status, StatusCode::OK);
+            }
+            Meanwhile::LostAdmin | Meanwhile::Disabled => {
+                let change = match meanwhile {
+                    Meanwhile::Disabled => UserChange::Disabled,
+                    _ => UserChange::Role(UserRole::Member),
+                };
+                let change = store.hold_user_change(&user, change).await.unwrap();
+                change.commit().await.unwrap();
+            }
+        }
+        let interrupted = Observed::of(&mut h, &id, &slug).await;
+        up.release.notify_one();
+        let reply = pending.await.unwrap();
+        assert_eq!(reply.status, status, "{meanwhile:?}: {}", reply.body);
+        let after = Observed::of(&mut h, &id, &slug).await;
+        if status == StatusCode::OK {
+            assert_eq!(after.service["service"]["display_name"], "Edited");
+        } else {
+            // Neither the Service nor its Credentials, and no Audit Event says otherwise.
+            assert!(interrupted == after, "{meanwhile:?}: the edit was saved");
+        }
+    }
 }

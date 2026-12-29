@@ -81,24 +81,40 @@ pub fn initial(
     }
 }
 
+/// The result of [`patched`].
+pub struct PatchedConfig {
+    pub config_json: String,
+    /// Only an Admin may save this. The caller was one just now.
+    pub requires_admin: bool,
+}
+
 /// Applies `patch` to the settings of `service`, whose `upstream_url` is already the new one.
 /// Fields the patch leaves out keep their value.
-pub fn patched(auth: &AuthUser, service: &Service, patch: ProxyConfigBody) -> ApiResult<String> {
-    match service.service_kind {
+pub fn patched(
+    auth: &AuthUser,
+    service: &Service,
+    patch: ProxyConfigBody,
+) -> ApiResult<PatchedConfig> {
+    let (config_json, requires_admin) = match service.service_kind {
         ServiceKind::McpRemote => {
             let merged = McpEgressConfig::from_service(service)?.merge(patch)?;
-            require_egress_admin(auth, merged.has_overrides())?;
-            to_json(&merged)
+            (to_json(&merged)?, merged.has_overrides())
         }
         ServiceKind::HttpUpstream => {
             let merged = merge_http_config(http_config(service), patch)?;
-            require_egress_admin(auth, http_overrides_egress(&merged))?;
-            to_json(&merged)
+            (to_json(&merged)?, http_overrides_egress(&merged))
         }
-        ServiceKind::SshTarget | ServiceKind::GenericSecret => Err(ApiError::validation(
-            "proxy_config is only supported for http_upstream and mcp_remote services",
-        )),
-    }
+        ServiceKind::SshTarget | ServiceKind::GenericSecret => {
+            return Err(ApiError::validation(
+                "proxy_config is only supported for http_upstream and mcp_remote services",
+            ));
+        }
+    };
+    require_egress_admin(auth, requires_admin)?;
+    Ok(PatchedConfig {
+        config_json,
+        requires_admin,
+    })
 }
 
 fn to_json(config: &impl Serialize) -> ApiResult<String> {
@@ -403,11 +419,11 @@ fn upstream_is_loopback(upstream_url: Option<&str>) -> bool {
 
 /// Stricter than [`is_loopback`], which also decides where plain HTTP is acceptable: covers
 /// IPv4 loopback written inside an IPv6 address and every name RFC 6761 maps to loopback.
-pub fn require_loopback_admin(auth: &AuthUser, upstream_url: Option<&str>) -> ApiResult<()> {
+pub fn reaches_loopback(upstream_url: Option<&str>) -> bool {
     let Some(url) = upstream_url.and_then(|raw| Url::parse(raw).ok()) else {
-        return Ok(());
+        return false;
     };
-    let loopback = is_loopback(&url)
+    is_loopback(&url)
         || match url.host() {
             Some(url::Host::Ipv6(ip)) => embedded_ipv4(ip).iter().any(|ip| ip.is_loopback()),
             Some(url::Host::Domain(d)) => {
@@ -415,8 +431,11 @@ pub fn require_loopback_admin(auth: &AuthUser, upstream_url: Option<&str>) -> Ap
                 d == "localhost" || d.ends_with(".localhost")
             }
             _ => false,
-        };
-    if loopback && auth.user.role != UserRole::Admin {
+        }
+}
+
+pub fn require_loopback_admin(auth: &AuthUser, upstream_url: Option<&str>) -> ApiResult<()> {
+    if reaches_loopback(upstream_url) && auth.user.role != UserRole::Admin {
         return Err(ApiError::forbidden(
             "Loopback upstream URLs require an administrator",
         ));

@@ -249,7 +249,7 @@ struct AgentState {
     cross_user: bool,
 }
 
-async fn require_service_revision(
+pub(super) async fn require_service_revision(
     conn: &mut SqliteConnection,
     id: &ServiceId,
     expected: Option<&str>,

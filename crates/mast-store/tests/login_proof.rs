@@ -164,6 +164,7 @@ async fn enroll_totp(s: &SqliteStore, user_id: &UserId, secret_enc: &[u8]) {
 /// What can happen since the proof was verified, and which proofs then no longer hold.
 const CHANGES: &[(UserChange, &[Proved])] = &[
     (UserChange::DisplayName("New"), &[]),
+    (UserChange::Role(UserRole::Admin), &[]),
     (UserChange::Disabled, &ALL),
     (
         UserChange::PasswordHash(Some("new")),
@@ -201,7 +202,10 @@ const CHANGES: &[(UserChange, &[Proved])] = &[
 async fn make(s: &SqliteStore, change: UserChange<'_>, login: &Login) {
     let id = &login.user.id;
     match change {
-        UserChange::DisplayName(_) | UserChange::Disabled | UserChange::PasswordHash(None) => {
+        UserChange::DisplayName(_)
+        | UserChange::Role(_)
+        | UserChange::Disabled
+        | UserChange::PasswordHash(None) => {
             let held = s.hold_user_change(id, change).await.unwrap();
             held.commit().await.unwrap();
         }

@@ -14,7 +14,8 @@ use serde_json::json;
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::service_config::{
-    self, ProxyConfigBody, parse_upstream_url, require_egress_admin, require_loopback_admin,
+    self, ProxyConfigBody, parse_upstream_url, reaches_loopback, require_egress_admin,
+    require_loopback_admin,
 };
 use crate::state::AppState;
 use crate::static_oauth_client::{CheckedClient, OAuthClientBody};
@@ -34,12 +35,25 @@ pub struct EditBody {
     expected_service_revision: Option<String>,
 }
 
+impl EditBody {
+    /// Refuses what only a preview may contain.
+    pub fn require_savable(&self) -> ApiResult<()> {
+        match &self.oauth_client {
+            Some(client) => client.require_savable(),
+            None => Ok(()),
+        }
+    }
+}
+
 /// An allowed edit that has not been saved.
 pub struct EditPlan {
     before: Service,
     after: Service,
     oauth_client: Option<CheckedClient>,
     proxy_config_updated: bool,
+    /// Saving has to find the User still an Admin.
+    requires_admin: bool,
+    expected_service_revision: Option<String>,
     effects: Effects,
 }
 
@@ -90,6 +104,8 @@ pub struct EditImpact {
     hosts_widened: bool,
     /// At least one stored Credential would be deleted, and not replaced.
     credentials_invalidated: bool,
+    /// The kinds of those Credentials, sorted by name.
+    invalidated_credential_kinds: Vec<CredentialKind>,
     /// The static OAuth client is among them.
     oauth_client_cleared: bool,
     oauth_flows_cleared: bool,
@@ -109,7 +125,8 @@ pub async fn plan(
     let before = service;
     if body
         .expected_service_revision
-        .is_some_and(|expected| expected != service_revision(&before))
+        .as_ref()
+        .is_some_and(|expected| *expected != service_revision(&before))
     {
         return Err(ApiError::conflict(
             "the Service changed since this edit was reviewed; review it again",
@@ -117,14 +134,17 @@ pub async fn plan(
     }
     // The Admin opened private addresses for these endpoints, not for any an editor picks.
     // Judged by the saved settings, before this request changes or contacts anything.
-    let endpoints_locked = auth.user.role != UserRole::Admin
-        && service_egress_policy(&before).map_or(true, |policy| policy.has_overrides());
+    let endpoints_locked =
+        service_egress_policy(&before).map_or(true, |policy| policy.has_overrides());
+    let mut requires_admin = false;
     if endpoints_locked && let Some(client) = &body.oauth_client {
-        let saved = state.oauth.read_oauth_client(&before).await?;
-        require_egress_admin(
-            auth,
-            !saved.is_some_and(|saved| client.keeps_endpoints(&saved)),
-        )?;
+        requires_admin = match state.oauth.read_oauth_client(&before).await {
+            Ok(saved) => !saved.is_some_and(|saved| client.keeps_endpoints(&saved)),
+            // An Admin may replace a client that cannot be read.
+            Err(_) if auth.user.role == UserRole::Admin => true,
+            Err(error) => return Err(error.into()),
+        };
+        require_egress_admin(auth, requires_admin)?;
     }
     let mut after = before.clone();
     if let Some(name) = body.display_name {
@@ -136,8 +156,10 @@ pub async fn plan(
     if let Some(url) = body.upstream_url {
         let parsed = parse_upstream_url(&url)?;
         require_loopback_admin(auth, Some(&parsed))?;
+        requires_admin |= reaches_loopback(Some(&parsed));
         if before.upstream_url.as_deref() != Some(parsed.as_str()) {
             require_egress_admin(auth, endpoints_locked)?;
+            requires_admin |= endpoints_locked;
             after.upstream_url = Some(parsed);
         }
     }
@@ -156,7 +178,9 @@ pub async fn plan(
     }
     let proxy_config_updated = body.proxy_config.is_some();
     if let Some(proxy_patch) = body.proxy_config {
-        after.config_json = service_config::patched(auth, &after, proxy_patch)?;
+        let patched = service_config::patched(auth, &after, proxy_patch)?;
+        after.config_json = patched.config_json;
+        requires_admin |= patched.requires_admin;
     }
     let oauth_client = match body.oauth_client {
         Some(client) => {
@@ -177,6 +201,8 @@ pub async fn plan(
         after,
         oauth_client,
         proxy_config_updated,
+        requires_admin,
+        expected_service_revision: body.expected_service_revision,
         effects,
     })
 }
@@ -194,16 +220,21 @@ impl EditPlan {
             ends_approvals,
         } = self.effects;
         let resets = self.effects.resets_binding();
-        let oauth_client_cleared = invalidation == CredentialInvalidation::All
-            && self.oauth_client.is_none()
-            && stored.oauth_clients > 0;
+        let client = CredentialKind::Oauth21Client;
+        let mut invalidated_credential_kinds = stored.credential_kinds;
+        invalidated_credential_kinds.retain(|kind| match invalidation {
+            CredentialInvalidation::None => false,
+            CredentialInvalidation::TokensOnly => *kind != client,
+            // A new client takes the place of the old one.
+            CredentialInvalidation::All => *kind != client || self.oauth_client.is_none(),
+        });
         let ended = |count: i64| if ends_approvals { count } else { 0 };
         Ok(EditImpact {
             service_revision: service_revision(&self.before),
             hosts_widened,
-            credentials_invalidated: oauth_client_cleared
-                || (resets && stored.other_credentials > 0),
-            oauth_client_cleared,
+            credentials_invalidated: !invalidated_credential_kinds.is_empty(),
+            oauth_client_cleared: invalidated_credential_kinds.contains(&client),
+            invalidated_credential_kinds,
             oauth_flows_cleared: resets && stored.pending_oauth_flows > 0,
             discovered_tools_cleared: resets && self.before.discovered_tools_json.is_some(),
             active_leases_revoked: ended(stored.active_leases),
@@ -211,7 +242,8 @@ impl EditPlan {
         })
     }
 
-    /// Carries the edit out and audits it. `guard` must have been held since before the
+    /// Carries the edit out and audits it, if the User may still make it and the Service is
+    /// still the one it was reviewed for: discovery can take long. `guard` must have been held since before the
     /// Service was read. Returns the Service as saved.
     pub async fn save(
         self,
@@ -244,6 +276,9 @@ impl EditPlan {
         state
             .store
             .apply_service_patch(ServicePatch {
+                actor: auth.user.id.clone(),
+                requires_admin: self.requires_admin,
+                expected_service_revision: self.expected_service_revision,
                 service: service.clone(),
                 invalidation: self.effects.invalidation,
                 clear_oauth_flows: resets,

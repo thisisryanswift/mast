@@ -164,6 +164,7 @@ type VaultDto = {
 - `GET /api/v1/services/:id` → `{ "service": ServiceDto }`
 - `PATCH /api/v1/services/:id` (step-up required) → `{ "service": ServiceDto }`. Changing `upstream_url` atomically deletes all stored Credentials (including any static `oauth21_client`), clears pending OAuth flows, expires pending Approval Requests, and revokes Leases. Widening `allowed_hosts` or replacing `oauth_client` atomically deletes active tokens/static secrets and pending OAuth flows (preserving any static `oauth21_client` on host-only widening). `ServiceDto` exposes `has_oauth_client: boolean`, `has_refresh_token?: boolean` (for unlocked OAuth 2.1 Services with stored tokens), and (when unlocked) non-secret `oauth_client` metadata (`client_id`, `has_client_secret`, `scopes`, `authorize_url`, `token_url`, `issuer`, `token_auth_method` — never `client_secret`). `PATCH` also accepts `oauth_client.preserve_client_secret: true` to keep an existing secret when updating non-secret OAuth fields.
   - `expected_service_revision?: string`: `409 conflict`, and nothing is saved, unless it is still the Service's `service_revision`. Send the one `edit-preview` returned, so that an edit reviewed for one endpoint is never applied to another.
+  - OAuth discovery can take long, so the transaction that saves checks again that the revision is the expected one (`409`), and that the User is enabled, still has the Vault `owner` or `editor` role, and is still an Admin if the edit needs one (`403`). Otherwise nothing is saved and no `service.updated` Audit Event is written.
 - `POST /api/v1/services/:id/edit-preview` → `ServiceEditPreviewResponse`
   Body: the body of `PATCH /api/v1/services/:id`
   ```ts
@@ -171,6 +172,8 @@ type VaultDto = {
     service_revision: string;           // of the Service as it is
     hosts_widened: boolean;             // it could reach a host it cannot reach now
     credentials_invalidated: boolean;   // a stored Credential would be deleted, and not replaced
+    invalidated_credential_kinds:       // which ones, each once, sorted by name
+      ("generic_login" | "oauth21_client" | "oauth21_tokens" | "ssh_ca_key" | "static_secret")[];
     oauth_client_cleared: boolean;      // the static OAuth client is among them
     oauth_flows_cleared: boolean;       // OAuth enrollments under way would have to start again
     discovered_tools_cleared: boolean;  // there is a cached tool catalog, and it would be dropped
@@ -180,10 +183,10 @@ type VaultDto = {
   ```
   - What `PATCH` would cost if it were sent now. Both use the same decision, so the preview needs the same Vault `owner` or `editor` role (`403` for a plain `member`, `404` for others) and the same Admin rights for private and loopback egress, and refuses the same bodies with the same error (`409`, `422`, and `423` for an `oauth_client` while the Vault is locked).
   - Saves nothing, writes no Audit Event, contacts no upstream and needs no step-up. `PATCH` discovers `oauth_client` endpoints that were left out, so it can still fail with `502`, or with `422` if a preserved secret belongs to another `token_url`.
-  - Clients need not send a new client secret to a preview, and SHOULD NOT: `oauth_client.client_secret_withheld: true` says that the `PATCH` will have a `client_secret`. Creating or changing a Service with it is refused with `422`.
+  - Clients need not send a new client secret to a preview, and SHOULD NOT: `oauth_client.client_secret_withheld: true` says that the `PATCH` will have a `client_secret`. Creating or changing a Service with it is refused with `422`, and so is a preview that has both.
   - An `allowed_hosts` entry counts as widening unless the same entry, or the implied `upstream_url` host, was there before, even if a wildcard already covered it.
   - `service_revision` does not cover the counts: Leases and Approval Requests created after the preview are revoked and expired too.
-  - Clients MUST take the cost of an edit from here, never work it out from the fields that changed, and MUST NOT save as if there were none when a preview fails.
+  - Clients MUST take the cost of an edit from here, never work it out from the fields that changed, and MUST NOT save as if there were none when a preview fails or its answer is incomplete. They MUST show `hosts_widened` even if nothing would be deleted.
 - `DELETE /api/v1/services/:id` (step-up required) → `204 No Content`
 - `GET /api/v1/services/:id/oauth/metadata` → `OAuthMetadataResponse`
   ```ts
@@ -893,7 +896,7 @@ type VaultMemberDto = {
   - For `http_upstream` Services, OAuth 2.1 flows omit the MCP-specific RFC 8707 `resource` parameter, preserve non-reserved query parameters on `authorize_url` (e.g. `?access_type=offline&prompt=consent`), and accept unsolicited RFC 9207 `iss` callback parameters when `oauth_client.issuer` is omitted (strict equality still applies whenever `issuer` is set or discovered via DCR).
   - `PATCH /api/v1/services/:id` accepts optional `proxy_config` (partial merge for `http_upstream` Services, and the egress settings of `mcp_remote` Services; private CIDRs / loopback still require Admin) and `oauth_client` (for `auth_mode = oauth21`, requiring an unlocked Vault).
   - `mast apply` and `mast service add` support `allowed_hosts` (`--allowed-host`) and static OAuth client fields (`oauth_client_id_env`, `oauth_client_secret_env`, `oauth_scopes`, `oauth_authorize_url`, `oauth_token_url`, `oauth_issuer`, `oauth_token_auth_method`).
-  - `mast apply` asks `edit-preview` about every existing Service it would change before it saves anything, and stops if one cannot be previewed. It warns about what the edits cost, and on a terminal asks first unless `--yes` is given; without a terminal it warns and goes on. Each edit is saved with the previewed `expected_service_revision`. `--dry-run` prints which Services would be created or changed, with the impact of each change, and saves nothing; with `--json`: `{ "dry_run": true, "services": { "service": string, "action": "create" | "update" | "none", "changes"?: string[], "impact"?: ServiceEditPreviewResponse }[] }`.
+  - `mast apply` asks `edit-preview` about every existing Service it would change before it saves anything, and stops if one cannot be previewed. It warns about what the edits cost and about new hosts they reach, and on a terminal asks first unless `--yes` is given; without a terminal it warns and goes on. Each edit is saved with the previewed `expected_service_revision`. `--dry-run` prints which Services would be created or changed, with the impact of each change, and saves nothing; with `--json`: `{ "dry_run": true, "services": { "service": string, "action": "create" | "update" | "none", "changes"?: string[], "impact"?: ServiceEditPreviewResponse }[] }`.
 
 ---
 

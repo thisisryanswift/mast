@@ -299,8 +299,17 @@ pub enum CredentialInvalidation {
 /// Input for [`ServiceRepo::apply_service_patch`]: updates the Service row and applies
 /// credential invalidation, optional OAuth client replacement, pending OAuth flow cleanup,
 /// and approval/lease expiry inside one `BEGIN IMMEDIATE` transaction.
+///
+/// What was checked before may be out of date by then, so the transaction checks it again.
 #[derive(Clone, Debug)]
 pub struct ServicePatch {
+    /// The authenticated User. Has to be enabled, and `owner` or `editor` of the Vault.
+    pub actor: UserId,
+    /// Only an Admin may make this change: it sets private or loopback egress, or moves the
+    /// endpoints of a Service that has it.
+    pub requires_admin: bool,
+    /// [`mast_core::service_revision`] of the Service the change was reviewed against.
+    pub expected_service_revision: Option<String>,
     pub service: Service,
     pub invalidation: CredentialInvalidation,
     pub clear_oauth_flows: bool,
@@ -310,11 +319,10 @@ pub struct ServicePatch {
 }
 
 /// What is bound to a Service at one moment, as [`ServiceRepo::count_service_bindings`] found it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServiceBindings {
-    pub oauth_clients: i64,
-    /// Credentials other than the static `oauth21_client`.
-    pub other_credentials: i64,
+    /// The kinds of the stored Credentials, each once, sorted by name.
+    pub credential_kinds: Vec<CredentialKind>,
     pub pending_oauth_flows: i64,
     /// Neither decided nor past their expiry.
     pub pending_approvals: i64,
@@ -346,6 +354,8 @@ pub trait ServiceRepo: Send + Sync {
     async fn update_service(&self, service: &Service) -> MastResult<()>;
     /// Atomically applies a Service patch together with credential invalidation/replacement,
     /// pending OAuth flow cleanup, discovered-tool reset, and approval/lease revocation.
+    /// `Forbidden` if the actor lost the authority to make it, and `Conflict` if the Service is
+    /// no longer the one expected. Nothing changes on error.
     async fn apply_service_patch(&self, patch: ServicePatch) -> MastResult<()>;
     /// Read-only: counts what [`Self::apply_service_patch`] can take away from a Service, all of
     /// it in one statement and so at one moment.
@@ -1001,6 +1011,7 @@ pub trait MfaRepo: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub enum UserChange<'a> {
     DisplayName(&'a str),
+    Role(UserRole),
     Disabled,
     /// `None` leaves the User without a password.
     PasswordHash(Option<&'a str>),

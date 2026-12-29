@@ -71,6 +71,14 @@ impl OAuthClientBody {
             && same(&self.issuer, saved.issuer.as_deref())
     }
 
+    /// Refuses a request that only a preview may make. Call it first when saving.
+    pub fn require_savable(&self) -> ApiResult<()> {
+        if self.client_secret_withheld {
+            return Err(withheld_from_a_save());
+        }
+        Ok(())
+    }
+
     /// Whether [`Self::check`] needs the stored client.
     pub fn keeps_secret(&self) -> bool {
         self.preserve_client_secret
@@ -84,6 +92,12 @@ impl OAuthClientBody {
         service: &Service,
         existing: Option<&OAuth21ClientSecretPayload>,
     ) -> ApiResult<CheckedClient> {
+        let has_secret = self.client_secret.as_ref().is_some_and(|s| !s.is_empty());
+        if self.client_secret_withheld && has_secret {
+            return Err(ApiError::validation(
+                "oauth_client.client_secret and client_secret_withheld exclude each other",
+            ));
+        }
         if service.auth_mode != AuthMode::Oauth21 {
             return Err(ApiError::validation(
                 "oauth_client is only supported for auth_mode = oauth21",
@@ -156,9 +170,7 @@ impl CheckedClient {
         service: &Service,
     ) -> ApiResult<OAuth21ClientSecretPayload> {
         if matches!(self.secret, ClientSecret::Withheld) {
-            return Err(ApiError::validation(
-                "oauth_client.client_secret_withheld is only for previews; send client_secret",
-            ));
+            return Err(withheld_from_a_save());
         }
         let (authorization_endpoint, token_endpoint, issuer) =
             match (self.authorize_url, self.token_url) {
@@ -208,6 +220,12 @@ fn zeroizing<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Zeroizing<String>>, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.map(Zeroizing::new))
+}
+
+fn withheld_from_a_save() -> ApiError {
+    ApiError::validation(
+        "oauth_client.client_secret_withheld is only for previews; send client_secret without it",
+    )
 }
 
 fn secret_is_for_another_client() -> ApiError {

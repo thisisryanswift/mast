@@ -658,6 +658,7 @@ impl crate::traits::UserTestSupport for SqliteStore {
             DisplayName(name) => {
                 sqlx::query("UPDATE users SET display_name = ? WHERE id = ?").bind(name)
             }
+            Role(role) => sqlx::query("UPDATE users SET role = ? WHERE id = ?").bind(role.as_str()),
             Disabled => sqlx::query("UPDATE users SET disabled_at = ? WHERE id = ?").bind(now_ms()),
             PasswordHash(hash) => {
                 sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash)

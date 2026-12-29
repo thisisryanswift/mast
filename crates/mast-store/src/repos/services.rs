@@ -1,15 +1,49 @@
 use async_trait::async_trait;
 use mast_core::*;
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
+use super::grants::require_service_revision;
 use super::{affected, exec_done, map_all, map_opt, require_one};
-use crate::error::{endpoint_changed, map_sqlx};
+use crate::error::{corrupt, endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
     CredentialInvalidation, CredentialRepo, OAuthFlowRepo, ServiceBindings, ServicePatch,
     ServiceRepo,
 };
+
+/// Checks ADR 0006 under the write lock: `owner`/`editor` of the Vault edit its Services, and
+/// only an Admin sets private or loopback egress. The caller's earlier check may predate a
+/// demotion.
+async fn require_editor(
+    conn: &mut SqliteConnection,
+    actor: &UserId,
+    vault_id: &str,
+    requires_admin: bool,
+) -> MastResult<()> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT vm.role, u.role FROM vault_members vm \
+         JOIN users u ON u.id = vm.user_id AND u.disabled_at IS NULL \
+         WHERE vm.vault_id = ? AND vm.user_id = ?",
+    )
+    .bind(vault_id)
+    .bind(actor.as_str())
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)?;
+    let edits = |role: &str| VaultMemberRole::parse(role).is_some_and(|r| r.can_edit_services());
+    let Some((_, user_role)) = row.filter(|(vault_role, _)| edits(vault_role)) else {
+        return Err(MastError::Forbidden(
+            "Vault owner or editor role required".into(),
+        ));
+    };
+    if requires_admin && UserRole::parse(&user_role) != Some(UserRole::Admin) {
+        return Err(MastError::Forbidden(
+            "Private or loopback egress overrides require an administrator".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[async_trait]
 impl ServiceRepo for SqliteStore {
@@ -158,6 +192,9 @@ impl ServiceRepo for SqliteStore {
 
     async fn apply_service_patch(&self, patch: ServicePatch) -> MastResult<()> {
         let ServicePatch {
+            actor,
+            requires_admin,
+            expected_service_revision,
             service: s,
             invalidation,
             clear_oauth_flows,
@@ -177,6 +214,8 @@ impl ServiceRepo for SqliteStore {
         let Some((vault_id, kek_version, prev_url)) = existing_meta else {
             return Err(MastError::NotFound("service".into()));
         };
+        require_editor(&mut tx, &actor, &vault_id, requires_admin).await?;
+        require_service_revision(&mut tx, &s.id, expected_service_revision.as_deref()).await?;
         if let Some(c) = &replacement_credential {
             if c.vault_id.as_str() != vault_id {
                 return Err(MastError::Validation(
@@ -319,36 +358,36 @@ impl ServiceRepo for SqliteStore {
         id: &ServiceId,
         now_ms: i64,
     ) -> MastResult<ServiceBindings> {
-        let (
-            oauth_clients,
-            other_credentials,
-            pending_oauth_flows,
-            pending_approvals,
-            active_leases,
-        ) = sqlx::query_as(
-            "SELECT \
-                 (SELECT COUNT(*) FROM credentials \
-                     WHERE service_id = ?1 AND credential_kind = ?2), \
-                 (SELECT COUNT(*) FROM credentials \
-                     WHERE service_id = ?1 AND credential_kind <> ?2), \
+        let (kinds, pending_oauth_flows, pending_approvals, active_leases) =
+            sqlx::query_as::<_, (Option<String>, i64, i64, i64)>(
+                "SELECT \
+                 (SELECT group_concat(DISTINCT credential_kind) FROM credentials \
+                     WHERE service_id = ?1), \
                  (SELECT COUNT(*) FROM oauth_pending_flows \
-                     WHERE service_id = ?1 AND expires_at > ?3), \
+                     WHERE service_id = ?1 AND expires_at > ?2), \
                  (SELECT COUNT(*) FROM approval_requests \
-                     WHERE service_id = ?1 AND status = 'pending' AND expires_at > ?3), \
+                     WHERE service_id = ?1 AND status = 'pending' AND expires_at > ?2), \
                  (SELECT COUNT(*) FROM ephemeral_leases \
                      WHERE grant_id IN (SELECT id FROM grants WHERE service_id = ?1) \
-                     AND revoked_at IS NULL AND expires_at > ?3 \
+                     AND revoked_at IS NULL AND expires_at > ?2 \
                      AND (remaining_uses IS NULL OR remaining_uses > 0))",
-        )
-        .bind(id.as_str())
-        .bind(CredentialKind::Oauth21Client.as_str())
-        .bind(now_ms)
-        .fetch_one(self.pool())
-        .await
-        .map_err(map_sqlx)?;
+            )
+            .bind(id.as_str())
+            .bind(now_ms)
+            .fetch_one(self.pool())
+            .await
+            .map_err(map_sqlx)?;
+        let mut credential_kinds = kinds
+            .iter()
+            .flat_map(|kinds| kinds.split(','))
+            .map(|raw| {
+                CredentialKind::parse(raw)
+                    .ok_or_else(|| corrupt("credentials.credential_kind", raw))
+            })
+            .collect::<MastResult<Vec<_>>>()?;
+        credential_kinds.sort_unstable_by_key(CredentialKind::as_str);
         Ok(ServiceBindings {
-            oauth_clients,
-            other_credentials,
+            credential_kinds,
             pending_oauth_flows,
             pending_approvals,
             active_leases,
