@@ -125,9 +125,34 @@ fn http_config(service: &Service) -> HttpServiceConfig {
     serde_json::from_str(&service.config_json).unwrap_or_default()
 }
 
+/// Whether an edit from `before` to `after` lets a Service reach a host it could not reach.
+///
+/// An `http_upstream` Service has two ways out: CONNECT requests to the hosts it lists, and the
+/// reverse proxy, which always sends to the host of `upstream_url`. A wildcard is not taken for
+/// the hosts it covers, so this may report a host that was reachable, but never misses one.
+pub fn reaches_new_host(before: &Service, after: &Service) -> bool {
+    let known = effective_hosts(before);
+    if effective_hosts(after)
+        .iter()
+        .any(|host| !known.contains(host))
+    {
+        return true;
+    }
+    let (from, to) = (upstream_host(before), upstream_host(after));
+    // CONNECT requests only go to other listed hosts if the upstream's own is listed.
+    let could_reach =
+        |to| from.as_ref().is_some_and(|from| known.contains(from)) && known.contains(to);
+    to != from && to.as_ref().is_some_and(|to| !could_reach(to))
+}
+
+fn upstream_host(service: &Service) -> Option<String> {
+    let url = Url::parse(service.upstream_url.as_deref()?).ok()?;
+    url.host_str().map(str::to_ascii_lowercase)
+}
+
 /// The hosts a Service may be used for: those an `http_upstream` Service lists, or else the one
 /// of its upstream URL.
-pub fn effective_hosts(service: &Service) -> Vec<String> {
+fn effective_hosts(service: &Service) -> Vec<String> {
     if service.service_kind == ServiceKind::HttpUpstream {
         let listed = http_config(service).allowed_hosts;
         if !listed.is_empty() {
@@ -137,13 +162,7 @@ pub fn effective_hosts(service: &Service) -> Vec<String> {
                 .collect();
         }
     }
-    service
-        .upstream_url
-        .as_deref()
-        .and_then(|raw| Url::parse(raw).ok())
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .into_iter()
-        .collect()
+    upstream_host(service).into_iter().collect()
 }
 
 fn http_overrides_egress(config: &HttpServiceConfig) -> bool {

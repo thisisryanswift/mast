@@ -163,6 +163,11 @@ impl OAuthClientBody {
 }
 
 impl CheckedClient {
+    /// Whether it authenticates with a secret, new or kept, once it is saved.
+    pub fn has_secret(&self) -> bool {
+        !matches!(self.secret, ClientSecret::None)
+    }
+
     /// The payload to store. Contacts the upstream of `service` for endpoints left out.
     pub async fn resolve(
         self,

@@ -70,10 +70,7 @@ struct Effects {
 impl Effects {
     fn of(before: &Service, after: &Service, replaces_oauth_client: bool) -> Self {
         let moved = before.upstream_url != after.upstream_url;
-        let reachable = service_config::effective_hosts(before);
-        let hosts_widened = service_config::effective_hosts(after)
-            .iter()
-            .any(|host| !reachable.contains(host));
+        let hosts_widened = service_config::reaches_new_host(before, after);
         Self {
             hosts_widened,
             // Tokens and static secrets bound to the old targets must not reach new ones. A
@@ -108,6 +105,8 @@ pub struct EditImpact {
     invalidated_credential_kinds: Vec<CredentialKind>,
     /// The static OAuth client is among them.
     oauth_client_cleared: bool,
+    /// The static OAuth client would be replaced by one without a secret, and it has one.
+    oauth_client_secret_cleared: bool,
     oauth_flows_cleared: bool,
     discovered_tools_cleared: bool,
     active_leases_revoked: i64,
@@ -235,6 +234,7 @@ impl EditPlan {
             credentials_invalidated: !invalidated_credential_kinds.is_empty(),
             oauth_client_cleared: invalidated_credential_kinds.contains(&client),
             invalidated_credential_kinds,
+            oauth_client_secret_cleared: self.drops_client_secret(state).await?,
             oauth_flows_cleared: resets && stored.pending_oauth_flows > 0,
             discovered_tools_cleared: resets && self.before.discovered_tools_json.is_some(),
             active_leases_revoked: ended(stored.active_leases),
@@ -242,9 +242,28 @@ impl EditPlan {
         })
     }
 
+    /// Whether the stored OAuth client has a secret that its replacement does without.
+    async fn drops_client_secret(&self, state: &AppState) -> ApiResult<bool> {
+        if self
+            .oauth_client
+            .as_ref()
+            .is_none_or(CheckedClient::has_secret)
+        {
+            return Ok(false);
+        }
+        match state.oauth.read_oauth_client(&self.before).await {
+            Ok(stored) => Ok(stored
+                .and_then(|stored| stored.client_secret.as_ref().map(|s| !s.is_empty()))
+                .unwrap_or(false)),
+            // It may have one, and replacing it is how to repair it.
+            Err(MastError::Crypto(_)) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Carries the edit out and audits it, if the User may still make it and the Service is
-    /// still the one it was reviewed for: discovery can take long. `guard` must have been held since before the
-    /// Service was read. Returns the Service as saved.
+    /// still the one it was reviewed for: discovery can take long. `guard` must have been held
+    /// since before the Service was read. Returns the Service as saved.
     pub async fn save(
         self,
         state: &AppState,

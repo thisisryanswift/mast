@@ -209,6 +209,10 @@ impl Observed {
         self.credentials.iter().any(|(k, _)| *k == kind)
     }
 
+    fn client_secret(&self) -> bool {
+        self.service["service"]["oauth_client"]["has_client_secret"] == true
+    }
+
     fn tools(&self) -> usize {
         let tools = self.service["service"]["discovered_tools"].as_array();
         tools.unwrap().len()
@@ -227,6 +231,8 @@ impl Observed {
             "credentials_invalidated": !lost.is_empty(),
             "invalidated_credential_kinds": lost,
             "oauth_client_cleared": self.has(client) && !after.has(client),
+            "oauth_client_secret_cleared":
+                self.client_secret() && after.has(client) && !after.client_secret(),
             "oauth_flows_cleared": self.flow && !after.flow,
             "discovered_tools_cleared": self.tools() > 0 && after.tools() == 0,
             "active_leases_revoked": self.active_leases - after.active_leases,
@@ -247,6 +253,7 @@ fn impact(hosts: bool, kinds: &[&str], client: bool, reset: bool, ends: bool) ->
         "credentials_invalidated": !kinds.is_empty(),
         "invalidated_credential_kinds": kinds,
         "oauth_client_cleared": client,
+        "oauth_client_secret_cleared": false,
         "oauth_flows_cleared": reset,
         "discovered_tools_cleared": reset,
         "active_leases_revoked": if ends { 2 } else { 0 },
@@ -261,6 +268,11 @@ async fn a_preview_changes_nothing_and_says_what_the_patch_then_does() {
     let hosts = |hosts: Value| json!({ "proxy_config": { "allowed_hosts": hosts } });
     let nothing = impact(false, &[], false, false, false);
     let (tokens, client_kind) = ("oauth21_tokens", "oauth21_client");
+    let without_secret = |mut impact: Value| {
+        impact["oauth_client_secret_cleared"] = true.into();
+        impact
+    };
+    let public = client(json!({ "client_secret": null }));
 
     for (n, (what, kind, edit, expected)) in [
         ("no change", "http_oauth", json!({}), nothing.clone()),
@@ -347,6 +359,18 @@ async fn a_preview_changes_nothing_and_says_what_the_patch_then_does() {
             impact(true, &[tokens], false, true, true),
         ),
         (
+            "a client without its secret",
+            "http_oauth",
+            json!({ "oauth_client": public }),
+            without_secret(impact(false, &[tokens], false, true, false)),
+        ),
+        (
+            "another host and a client without a secret",
+            "mcp_oauth",
+            json!({ "upstream_url": "https://new.example.test/", "oauth_client": public }),
+            without_secret(impact(true, &[tokens], false, true, true)),
+        ),
+        (
             "another host for every kind of Credential",
             "mixed_oauth",
             json!({ "upstream_url": "https://new.example.test/" }),
@@ -426,6 +450,84 @@ async fn narrowing_the_hosts_costs_nothing_and_going_back_to_the_implied_one_doe
         let told = told.expect_status(StatusCode::OK);
         assert_eq!(told["hosts_widened"], widened, "{hosts}");
         assert_eq!(told["credentials_invalidated"], widened, "{hosts}");
+    }
+}
+
+/// The reverse proxy sends to the upstream's host whether or not it is listed.
+#[tokio::test]
+async fn a_new_upstream_host_is_reported_under_an_unchanged_list_of_hosts() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    for (n, (listed, url, widened)) in [
+        (
+            json!(["api.example.test"]),
+            "https://new.example.test/",
+            true,
+        ),
+        (
+            json!(["api.example.test"]),
+            "https://api.example.test/v2",
+            false,
+        ),
+        (json!(["*.example.test"]), "https://new.example.test/", true),
+        // Until now, CONNECT requests for the listed host went to the unlisted upstream.
+        (
+            json!(["new.example.test"]),
+            "https://new.example.test/",
+            true,
+        ),
+        (
+            json!(["api.example.test", "new.example.test"]),
+            "https://new.example.test/",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut open = service(&format!("s{n}"), "http_open");
+        open["proxy_config"] = json!({ "allowed_hosts": listed });
+        let id = id_of(&h.create_service(&vault_id, open).await);
+        let told = preview(&mut h, &id, &json!({ "upstream_url": url })).await;
+        let mut told = told.expect_status(StatusCode::OK);
+        told.as_object_mut().unwrap().remove("service_revision");
+        let expected = impact(widened, &[], false, false, false);
+        assert_eq!(told, expected, "{listed} {url}");
+    }
+}
+
+#[tokio::test]
+async fn losing_nothing_but_the_client_secret_is_reported() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let id = id_of(
+        &h.create_service(&vault_id, service("api", "http_oauth"))
+            .await,
+    );
+    let mut withheld = client(json!({ "client_id": "other", "client_secret_withheld": true }));
+    withheld.as_object_mut().unwrap().remove("client_secret");
+    let public = client(json!({ "client_secret": null, "client_id": "other" }));
+    let kept = client(json!({ "client_secret": null, "preserve_client_secret": true }));
+    // The last one finds the public client that the third one saves.
+    for (oauth_client, cleared, saved_with_secret) in [
+        (withheld, false, None),
+        (kept, false, Some(true)),
+        (public.clone(), true, Some(false)),
+        (public, false, Some(false)),
+    ] {
+        let edit = json!({ "oauth_client": oauth_client });
+        let told = preview(&mut h, &id, &edit).await;
+        let mut told = told.expect_status(StatusCode::OK);
+        told.as_object_mut().unwrap().remove("service_revision");
+        let mut expected = impact(false, &[], false, false, false);
+        expected["oauth_client_secret_cleared"] = cleared.into();
+        assert_eq!(told, expected);
+        if let Some(with_secret) = saved_with_secret {
+            let saved = h.patch(&format!("/services/{id}"), edit).await;
+            let saved = saved.expect_status(StatusCode::OK);
+            let has_secret = &saved["service"]["oauth_client"]["has_client_secret"];
+            assert_eq!(has_secret, with_secret);
+        }
     }
 }
 
