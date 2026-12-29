@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_store::{MfaRepo, UserRepo};
+use mast_store::UserRepo;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
@@ -15,13 +15,11 @@ use webauthn_rs::prelude::{
 };
 
 use super::ApiJson;
-use crate::auth::{
-    AuthUser, create_session_for_passkey_login, require_step_up, require_strong_local_step_up,
-    set_cookie_headers,
-};
-use crate::dto::{passkey_dto, user_dto};
+use crate::auth::{AuthUser, LoginProof, PasskeyUse, log_in, require_factor_step_up};
+use crate::dto::passkey_dto;
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, ChallengeKind, MfaChallengeBeginError};
+use crate::mfa_login::{LoginAttempt, SecondFactor, challenged_user};
+use crate::state::{AppState, ChallengeKind};
 use crate::vault_keys::audit_user;
 
 /// Stable, non-reversible WebAuthn user handle derived from the User ID.
@@ -87,25 +85,12 @@ fn authenticator_preference(raw: Option<&str>) -> ApiResult<Option<(&'static str
     }
 }
 
-async fn require_passkey_mgmt_step_up(state: &AppState, auth: &AuthUser) -> ApiResult<()> {
-    let totp_enabled = state
-        .store
-        .get_user_totp(&auth.user.id)
-        .await?
-        .is_some_and(|totp| totp.enabled);
-    if totp_enabled || auth.user.require_strong_auth {
-        require_strong_local_step_up(auth, state.step_up_window_ms)
-    } else {
-        require_step_up(auth, state.step_up_window_ms)
-    }
-}
-
 pub async fn register_start(
     State(state): State<AppState>,
     auth: AuthUser,
     ApiJson(body): ApiJson<RegisterStartBody>,
 ) -> ApiResult<Json<Value>> {
-    require_passkey_mgmt_step_up(&state, &auth).await?;
+    require_factor_step_up(&state, &auth).await?;
     let label = body.label.trim().to_owned();
     if label.is_empty() || label.len() > 64 {
         return Err(ApiError::validation("label must be 1-64 characters"));
@@ -159,7 +144,7 @@ pub async fn register_finish(
     auth: AuthUser,
     ApiJson(body): ApiJson<RegisterFinishBody>,
 ) -> ApiResult<Response> {
-    require_passkey_mgmt_step_up(&state, &auth).await?;
+    require_factor_step_up(&state, &auth).await?;
     let Some(ChallengeKind::Registration {
         user_id,
         label,
@@ -219,7 +204,7 @@ pub async fn delete_passkey(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    require_passkey_mgmt_step_up(&state, &auth).await?;
+    require_factor_step_up(&state, &auth).await?;
     if !state
         .store
         .delete_passkey(&auth.user.id, &PasskeyId::from(id.as_str()))
@@ -300,7 +285,7 @@ async fn prepare_assertion_update(
     state: &AppState,
     user_id: &UserId,
     result: &AuthenticationResult,
-) -> ApiResult<Option<(PasskeyId, String, String)>> {
+) -> ApiResult<Option<PasskeyUse>> {
     let Some(row) = state
         .store
         .get_passkey_by_credential_id(result.cred_id().as_ref())
@@ -313,7 +298,11 @@ async fn prepare_assertion_update(
         serde_json::from_str(&row.passkey_json).map_err(|_| ApiError::internal())?;
     passkey.update_credential(result);
     let next_json = serde_json::to_string(&passkey).map_err(|_| ApiError::internal())?;
-    Ok(Some((row.id, row.passkey_json, next_json)))
+    Ok(Some(PasskeyUse {
+        id: row.id,
+        previous_json: row.passkey_json,
+        next_json,
+    }))
 }
 
 /// Records the assertion (sign counter / backup state) on the matching passkey row.
@@ -322,12 +311,12 @@ async fn record_assertion(
     user_id: &UserId,
     result: &AuthenticationResult,
 ) -> ApiResult<()> {
-    let Some((id, _, next_json)) = prepare_assertion_update(state, user_id, result).await? else {
+    let Some(used) = prepare_assertion_update(state, user_id, result).await? else {
         return Err(ApiError::unauthorized("Passkey verification failed"));
     };
     state
         .store
-        .update_passkey_usage(&id, &next_json, now_ms())
+        .update_passkey_usage(&used.id, &used.next_json, now_ms())
         .await?;
     Ok(())
 }
@@ -349,9 +338,7 @@ pub async fn login_finish(
         .webauthn
         .finish_passkey_authentication(&body.credential, &authentication)
         .map_err(webauthn_error)?;
-    let Some((passkey_id, prev_json, next_json)) =
-        prepare_assertion_update(&state, &user_id, &result).await?
-    else {
+    let Some(used) = prepare_assertion_update(&state, &user_id, &result).await? else {
         return Err(ApiError::unauthorized("Passkey verification failed"));
     };
     let user = state
@@ -360,10 +347,11 @@ pub async fn login_finish(
         .await?
         .filter(|u| u.disabled_at.is_none())
         .ok_or_else(|| ApiError::unauthorized("Passkey verification failed"))?;
-    let Some((session, cookie)) =
-        create_session_for_passkey_login(&state, &user, &passkey_id, &prev_json, &next_json, None)
-            .await?
-    else {
+    let proof = LoginProof::Passkey {
+        used: &used,
+        password_hash: None,
+    };
+    let Some(signed_in) = log_in(&state, &user, proof).await? else {
         return Err(ApiError::unauthorized("Passkey verification failed"));
     };
     audit_user(
@@ -377,14 +365,7 @@ pub async fn login_finish(
         json!({ "method": "passkey" }),
     )
     .await?;
-    Ok((
-        set_cookie_headers(cookie),
-        Json(json!({
-            "user": user_dto(&user),
-            "step_up_valid_until": session.step_up_at.unwrap_or(session.created_at) + state.step_up_window_ms,
-        })),
-    )
-        .into_response())
+    Ok(signed_in.respond(&user, json!({})))
 }
 
 pub async fn step_up_start(
@@ -465,40 +446,7 @@ pub async fn mfa_passkey_start(
     if challenge_id.is_empty() {
         return Err(ApiError::validation("challenge_id is required"));
     }
-    let now = now_ms();
-    let Some((user_id, expected_password_hash)) = state.peek_mfa_challenge(challenge_id) else {
-        return Err(ApiError::mfa_challenge_expired(
-            "MFA challenge expired or invalid; please sign in again",
-        ));
-    };
-    state
-        .auth_limiter
-        .check_and_record(&format!("mfa_pk_start_ch:{challenge_id}"), now)?;
-    state
-        .auth_limiter
-        .check_and_record(&format!("mfa_pk_start_user:{user_id}"), now)?;
-
-    let Some(user) = state
-        .store
-        .get_user_by_id(&user_id)
-        .await?
-        .filter(|u| u.disabled_at.is_none())
-    else {
-        if let Ok(lease) = state.begin_mfa_challenge(challenge_id) {
-            let _ = lease.consume();
-        }
-        return Err(ApiError::mfa_challenge_expired(
-            "MFA challenge expired or invalid; please sign in again",
-        ));
-    };
-    if user.password_hash.as_deref() != Some(expected_password_hash.as_str()) {
-        if let Ok(lease) = state.begin_mfa_challenge(challenge_id) {
-            let _ = lease.consume();
-        }
-        return Err(ApiError::mfa_challenge_expired(
-            "Credentials changed; please sign in again",
-        ));
-    }
+    let user = challenged_user(&state, challenge_id, now_ms()).await?;
     let passkeys: Vec<Passkey> = load_passkeys(&state, &user.id)
         .await?
         .into_iter()
@@ -544,46 +492,8 @@ pub async fn mfa_passkey_finish(
             "challenge_id and webauthn_challenge_id are required",
         ));
     }
-    let now = now_ms();
-    let lease = match state.begin_mfa_challenge(challenge_id) {
-        Ok(lease) => lease,
-        Err(MfaChallengeBeginError::Busy) => {
-            return Err(ApiError::conflict(
-                "MFA verification already in progress; try again",
-            ));
-        }
-        Err(MfaChallengeBeginError::NotFound) => {
-            return Err(ApiError::mfa_challenge_expired(
-                "MFA challenge expired or invalid; please sign in again",
-            ));
-        }
-    };
-    state
-        .auth_limiter
-        .check_and_record(&format!("mfa_challenge:{challenge_id}"), now)?;
-    state
-        .auth_limiter
-        .check_and_record(&format!("mfa_user:{}", lease.user_id()), now)?;
-
-    let user_id = lease.user_id().clone();
-    let expected_password_hash = lease.expected_password_hash().to_owned();
-    let Some(user) = state
-        .store
-        .get_user_by_id(&user_id)
-        .await?
-        .filter(|u| u.disabled_at.is_none())
-    else {
-        let _ = lease.consume();
-        return Err(ApiError::mfa_challenge_expired(
-            "Invalid username or password",
-        ));
-    };
-    if user.password_hash.as_deref() != Some(expected_password_hash.as_str()) {
-        let _ = lease.consume();
-        return Err(ApiError::mfa_challenge_expired(
-            "Credentials changed; please sign in again",
-        ));
-    }
+    let attempt = LoginAttempt::begin(&state, challenge_id, now_ms()).await?;
+    let failed = || ApiError::unauthorized("Passkey verification failed");
 
     let Some(ChallengeKind::MfaPasskey {
         mfa_challenge_id,
@@ -591,54 +501,13 @@ pub async fn mfa_passkey_finish(
         state: authentication,
     }) = state.take_challenge(webauthn_challenge_id)
     else {
-        let remaining = lease.fail();
-        audit_user(
-            &*state.store,
-            &user.id,
-            "mfa.failed",
-            AuditDecision::Deny,
-            "unknown or expired passkey MFA challenge",
-            None,
-            None,
-            json!({
-                "flow": "login",
-                "method": "passkey",
-                "challenge_attempts_remaining": remaining,
-            }),
-        )
-        .await?;
-        if remaining == 0 {
-            return Err(ApiError::mfa_challenge_expired(
-                "Too many failed verification attempts; please sign in again",
-            ));
-        }
-        return Err(ApiError::unauthorized(
-            "Unknown or expired passkey challenge",
-        ));
+        let refusal = ApiError::unauthorized("Unknown or expired passkey challenge");
+        let reason = "unknown or expired passkey MFA challenge";
+        return Err(attempt.refuse(reason, Some("passkey"), refusal).await);
     };
-    if mfa_challenge_id != challenge_id || webauthn_user_id != user.id {
-        let remaining = lease.fail();
-        audit_user(
-            &*state.store,
-            &user.id,
-            "mfa.failed",
-            AuditDecision::Deny,
-            "passkey MFA challenge mismatch",
-            None,
-            None,
-            json!({
-                "flow": "login",
-                "method": "passkey",
-                "challenge_attempts_remaining": remaining,
-            }),
-        )
-        .await?;
-        if remaining == 0 {
-            return Err(ApiError::mfa_challenge_expired(
-                "Too many failed verification attempts; please sign in again",
-            ));
-        }
-        return Err(ApiError::unauthorized("Passkey verification failed"));
+    if mfa_challenge_id != challenge_id || webauthn_user_id != attempt.user().id {
+        let reason = "passkey MFA challenge mismatch";
+        return Err(attempt.refuse(reason, Some("passkey"), failed()).await);
     }
 
     let result = match state
@@ -646,86 +515,21 @@ pub async fn mfa_passkey_finish(
         .finish_passkey_authentication(&body.credential, &authentication)
     {
         Ok(result) => result,
-        Err(err) => {
-            let remaining = lease.fail();
-            audit_user(
-                &*state.store,
-                &user.id,
-                "mfa.failed",
-                AuditDecision::Deny,
-                "invalid passkey assertion during MFA login",
-                None,
-                None,
-                json!({
-                    "flow": "login",
-                    "method": "passkey",
-                    "challenge_attempts_remaining": remaining,
-                }),
-            )
-            .await?;
-            if remaining == 0 {
-                return Err(ApiError::mfa_challenge_expired(
-                    "Too many failed verification attempts; please sign in again",
-                ));
-            }
-            return Err(webauthn_error(err));
+        Err(error) => {
+            let reason = "invalid passkey assertion during MFA login";
+            let refusal = webauthn_error(error);
+            return Err(attempt.refuse(reason, Some("passkey"), refusal).await);
         }
     };
 
     // Transient storage errors propagate without consuming an MFA attempt; a missing or
     // deleted Passkey fails closed, audits mfa.failed, and decrements remaining attempts.
-    let Some((passkey_id, prev_json, next_json)) =
-        prepare_assertion_update(&state, &user.id, &result).await?
-    else {
-        let remaining = lease.fail();
-        audit_user(
-            &*state.store,
-            &user.id,
-            "mfa.failed",
-            AuditDecision::Deny,
-            "passkey no longer registered during MFA login",
-            None,
-            None,
-            json!({
-                "flow": "login",
-                "method": "passkey",
-                "challenge_attempts_remaining": remaining,
-            }),
-        )
-        .await?;
-        if remaining == 0 {
-            return Err(ApiError::mfa_challenge_expired(
-                "Too many failed verification attempts; please sign in again",
-            ));
-        }
-        return Err(ApiError::unauthorized("Passkey verification failed"));
+    let Some(used) = prepare_assertion_update(&state, &attempt.user().id, &result).await? else {
+        let reason = "passkey no longer registered during MFA login";
+        return Err(attempt.refuse(reason, Some("passkey"), failed()).await);
     };
 
-    // Consume MFA challenge single-use BEFORE committing the passkey update + session so
-    // an expired challenge cannot mutate passkey state or issue a session.
-    let Some((claimed_user, claimed_hash)) = lease.consume() else {
-        return Err(ApiError::mfa_challenge_expired(
-            "MFA challenge expired or already used; please sign in again",
-        ));
-    };
-    if claimed_user != user.id || claimed_hash != expected_password_hash {
-        return Err(ApiError::mfa_challenge_expired("Invalid MFA challenge"));
-    }
-
-    let Some((session, cookie)) = create_session_for_passkey_login(
-        &state,
-        &user,
-        &passkey_id,
-        &prev_json,
-        &next_json,
-        Some(&expected_password_hash),
-    )
-    .await?
-    else {
-        return Err(ApiError::mfa_challenge_expired(
-            "Credentials or Passkey changed; please sign in again",
-        ));
-    };
+    let (user, signed_in) = attempt.complete(SecondFactor::Passkey(&used)).await?;
 
     audit_user(
         &*state.store,
@@ -750,12 +554,5 @@ pub async fn mfa_passkey_finish(
     )
     .await?;
 
-    Ok((
-        set_cookie_headers(cookie),
-        Json(json!({
-            "user": user_dto(&user),
-            "step_up_valid_until": session.step_up_at.unwrap_or(session.created_at) + state.step_up_window_ms,
-        })),
-    )
-        .into_response())
+    Ok(signed_in.respond(&user, json!({})))
 }

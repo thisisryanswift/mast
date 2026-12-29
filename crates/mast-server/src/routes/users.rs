@@ -362,7 +362,7 @@ pub async fn register(
         .ok_or_else(ApiError::internal)?;
     state.keyring.unlock(&vault, vault_key);
     crate::routes::auth::ensure_user_pq_key_blocking(&state, &user.id, &account_password).await?;
-    let (_, cookie) = create_session(&state, &user).await?;
+    let signed_in = create_session(&state, &user, "password").await?;
     audit_user(
         &*state.store,
         &user.id,
@@ -377,7 +377,7 @@ pub async fn register(
     let vault = vault_dto(&state, &vault, &user.id).await?;
     Ok((
         StatusCode::CREATED,
-        set_cookie_headers(cookie),
+        set_cookie_headers(signed_in.cookie),
         Json(json!({ "user": user_dto(&user), "default_vault": vault })),
     )
         .into_response())

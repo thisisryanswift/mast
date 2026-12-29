@@ -7,6 +7,7 @@ pub mod cli_login;
 pub mod demo;
 pub mod dto;
 pub mod error;
+pub mod mfa_login;
 pub mod routes;
 pub mod spa;
 pub mod state;
