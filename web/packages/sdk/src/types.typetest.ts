@@ -10,11 +10,15 @@ import type {
   DiscoveredToolDto,
   ErrorCode,
   LoginResponse,
+  MastAdminClient,
+  MastErrorCode,
+  MastSdkError,
   MfaMethod,
   NotificationChannelDto,
   PatchGrantRequest,
   PolicyPreviewRequest,
   PolicyRuleInput,
+  ProxyConfigInput,
   PutGrantRulesRequest,
   RotateCredentialRequest,
   ServiceDto,
@@ -100,29 +104,87 @@ export const cookieRotation: RotateCredentialRequest = {
   static_secret: { header_name: "X-Api-Key", value: "v", cookie_value: "c" },
 };
 
-export const proxied: CreateServiceRequest = {
-  slug: "s",
-  display_name: "S",
-  service_kind: "http_upstream",
-  auth_mode: "static_header",
-  audit_redaction_mode: "keys_only",
-  proxy_config: {
-    inject_header: "X-Api-Key",
-    inject_suffix: ";v=1",
-    allowed_cidrs: ["fd00::/64"],
-    allow_loopback: false,
-    allow_set_cookie: false,
-    path_prefix: "/v1",
-    // @ts-expect-error the server refuses members it does not know
-    follow_redirects: true,
-  },
-};
+// Creating a Service. Every refused request below is a valid one with a single change.
+const named = { slug: "s", display_name: "S", audit_redaction_mode: "keys_only" } as const;
+const url = { upstream_url: "https://api.example.com" };
+const mcp = { ...named, ...url, service_kind: "mcp_remote" } as const;
+const http = { ...named, ...url, service_kind: "http_upstream" } as const;
+const ssh = { ...named, service_kind: "ssh_target" } as const;
+const item = { ...named, service_kind: "generic_secret" } as const;
+const secret = { static_secret: { value: "v" } };
+const headerSecret = { static_secret: { header_name: "X-Api-Key", value: "v" } };
+const cookieSecret = { static_secret: { header_name: "X-Api-Key", value: "v", cookie_value: "c" } };
+const login = { generic_login: { username: "u", password: "p" } };
+const client = { oauth_client: { client_id: "c" } };
+const egress = { allowed_cidrs: ["2001:db8::/64"], allow_loopback: false };
+const injection = { header_prefix: "Token ", inject_suffix: ";v=1", allow_set_cookie: false, path_prefix: "/v1" };
 
-/** Egress exceptions are always reported, so a client can show them without a fallback. */
-export function readEgress(from: ServiceDto | NotificationChannelDto): string[] {
-  const loopback: boolean = from.allow_loopback;
-  return loopback ? [...from.allowed_cidrs, "loopback"] : from.allowed_cidrs;
-}
+export const mcpServices: CreateServiceRequest[] = [
+  { ...mcp, auth_mode: "none", mcp_transport: "auto" },
+  { ...mcp, auth_mode: "none", proxy_config: egress },
+  { ...mcp, auth_mode: "oauth21" },
+  { ...mcp, auth_mode: "oauth21", ...client },
+  { ...mcp, auth_mode: "static_bearer", ...secret },
+  { ...mcp, auth_mode: "static_header", ...headerSecret },
+];
+// @ts-expect-error an MCP Service needs its URL
+export const mcpWithoutUrl: CreateServiceRequest = { ...named, service_kind: "mcp_remote", auth_mode: "none" };
+// @ts-expect-error only egress settings apply to MCP, not HTTP injection
+export const mcpInjection: CreateServiceRequest = { ...mcp, auth_mode: "none", proxy_config: { ...egress, path_prefix: "/v1" } };
+// @ts-expect-error nor the hosts of the HTTP proxy
+export const mcpHosts: CreateServiceRequest = { ...mcp, auth_mode: "none", proxy_config: { allowed_hosts: ["api.example.com"] } };
+declare const anyProxyConfig: ProxyConfigInput;
+// @ts-expect-error settings that may hold HTTP members do not do either
+export const mcpAnyConfig: CreateServiceRequest = { ...mcp, auth_mode: "none", proxy_config: anyProxyConfig };
+// @ts-expect-error static auth needs its secret
+export const mcpWithoutSecret: CreateServiceRequest = { ...mcp, auth_mode: "static_bearer" };
+// @ts-expect-error and `static_header` the header to send it in
+export const mcpWithoutHeader: CreateServiceRequest = { ...mcp, auth_mode: "static_header", ...secret };
+// @ts-expect-error cookies are injected by the HTTP proxy only
+export const mcpCookie: CreateServiceRequest = { ...mcp, auth_mode: "static_header", ...cookieSecret };
+// @ts-expect-error a secret nothing would send
+export const mcpUnusedSecret: CreateServiceRequest = { ...mcp, auth_mode: "none", ...secret };
+// @ts-expect-error MCP has no HTTP Basic
+export const mcpBasic: CreateServiceRequest = { ...mcp, auth_mode: "http_basic" };
+// @ts-expect-error a login is not for MCP
+export const mcpLogin: CreateServiceRequest = { ...mcp, auth_mode: "none", ...login };
+
+export const httpServices: CreateServiceRequest[] = [
+  { ...http, auth_mode: "none" },
+  { ...http, auth_mode: "none", ...secret, proxy_config: { ...egress, placeholder: "{{SECRET}}" } },
+  { ...http, auth_mode: "oauth21", ...client },
+  { ...http, auth_mode: "http_basic", ...login },
+  { ...http, auth_mode: "static_bearer", ...secret, ...login },
+  { ...http, auth_mode: "static_header", ...cookieSecret, proxy_config: { ...injection, cookie_name: "session" } },
+  { ...http, auth_mode: "static_header", ...secret, proxy_config: { ...injection, inject_header: "X-Api-Key" } },
+];
+// @ts-expect-error an HTTP Service needs its URL
+export const httpWithoutUrl: CreateServiceRequest = { ...named, service_kind: "http_upstream", auth_mode: "none" };
+// @ts-expect-error static auth needs its secret
+export const httpWithoutSecret: CreateServiceRequest = { ...http, auth_mode: "static_bearer" };
+// @ts-expect-error the header has to be named with the secret or in `proxy_config`
+export const httpWithoutHeader: CreateServiceRequest = { ...http, auth_mode: "static_header", ...secret, proxy_config: injection };
+// @ts-expect-error HTTP Basic needs its login
+export const httpWithoutLogin: CreateServiceRequest = { ...http, auth_mode: "http_basic" };
+// @ts-expect-error a client is for OAuth only
+export const httpUnusedClient: CreateServiceRequest = { ...http, auth_mode: "none", ...client };
+// @ts-expect-error the server refuses members it does not know
+export const httpUnknown: CreateServiceRequest = { ...http, auth_mode: "none", proxy_config: { follow_redirects: true } };
+
+export const otherServices: CreateServiceRequest[] = [
+  { ...ssh, auth_mode: "ssh_ca", generate_ssh_ca: true },
+  { ...ssh, auth_mode: "none", upstream_url: "ssh://host.example.com:22" },
+  { ...item, auth_mode: "http_basic", ...login, ...url },
+  { ...item, auth_mode: "none", ...login, proxy_config: { inject_header: "X-Api-Key" } },
+];
+// @ts-expect-error SSH Services are not proxied
+export const sshProxied: CreateServiceRequest = { ...ssh, auth_mode: "ssh_ca", proxy_config: egress };
+// @ts-expect-error only SSH Services have a certificate authority
+export const itemCa: CreateServiceRequest = { ...item, auth_mode: "none", generate_ssh_ca: true };
+// @ts-expect-error a login item needs its login
+export const itemWithoutLogin: CreateServiceRequest = { ...item, auth_mode: "http_basic" };
+
+export const readEgress = (from: ServiceDto | NotificationChannelDto): string[] => from.allowed_cidrs ?? [];
 
 export function readLogin(login: LoginResponse): number | MfaMethod[] {
   // @ts-expect-error there is no session until the second factor is verified
@@ -138,3 +200,57 @@ export const blindCliDecision: CliLoginDecision = cliLogin;
 export const decision: DecideRequest = { decision: "approve_lease", lease_ttl_seconds: 900 };
 // @ts-expect-error `once` is a decision's scope, not a decision
 export const scopeAsDecision: DecideRequest = { decision: "once" };
+
+// Code written for the SDK before the UI's types moved here. It has to keep compiling.
+export const legacyCodes: Record<MastErrorCode, string> = {
+  unauthorized: "",
+  forbidden: "",
+  step_up_required: "",
+  vault_locked: "",
+  not_found: "",
+  conflict: "",
+  validation_error: "",
+  rate_limited: "",
+  internal_error: "",
+  mcp_error: "",
+  invalid_response: "",
+  pending_approval: "",
+  policy_denied: "",
+};
+export const legacyLabel = (e: MastSdkError): string => legacyCodes[e.code];
+export const legacyError: MastSdkError = { name: "", message: "", status: 403, code: "forbidden", details: {} };
+
+export const legacyMe: Awaited<ReturnType<MastAdminClient["me"]>> = {
+  user: { id: "u", username: "u", display_name: "U", email: null, role: "admin", created_at: 0 },
+  step_up_valid_until: null,
+};
+
+export const legacyChannel: NotificationChannelDto = {
+  id: "c",
+  kind: "ntfy",
+  display_name: "C",
+  target_preview: "",
+  enabled: true,
+  created_at: 0,
+};
+
+export const legacyService: ServiceDto = {
+  id: "s",
+  vault_id: "v",
+  vault_slug: "v",
+  slug: "s",
+  display_name: "S",
+  service_kind: "mcp_remote",
+  upstream_url: null,
+  mcp_transport: null,
+  auth_mode: "none",
+  audit_redaction_mode: "keys_only",
+  has_credential: false,
+  credential_expires_at: null,
+  mcp_endpoint_path: "/mcp/v/s",
+  discovered_tools: [],
+  tools_synced_at: null,
+  service_revision: "r",
+  enabled: true,
+  created_at: 0,
+};

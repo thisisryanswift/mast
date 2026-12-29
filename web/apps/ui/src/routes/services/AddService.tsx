@@ -122,21 +122,20 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
         ...common,
         service_kind: "http_upstream" as const,
         upstream_url: f.upstream_url.trim(),
-        auth_mode: f.http_auth,
         ...(cfg ? { proxy_config: cfg } : {}),
       };
       // A separate cookie travels with the encrypted static secret, never in plaintext config.
       const cookie = f.cookie_name.trim() && f.cookie_value ? { cookie_value: f.cookie_value } : {};
       switch (f.http_auth) {
         case "static_bearer":
-          return { ...base, static_secret: { value: f.secret, ...cookie } };
+          return { ...base, auth_mode: "static_bearer", static_secret: { value: f.secret, ...cookie } };
         case "static_header":
-          return { ...base, static_secret: { header_name: f.header_name.trim(), value: f.secret, ...cookie } };
+          return { ...base, auth_mode: "static_header", static_secret: { header_name: f.header_name.trim(), value: f.secret, ...cookie } };
         case "oauth21":
           // Empty client ID → Dynamic Client Registration on Connect.
-          return f.client_id.trim() ? { ...base, oauth_client: oauthClientInput(f) } : base;
+          return { ...base, auth_mode: "oauth21", ...(f.client_id.trim() ? { oauth_client: oauthClientInput(f) } : {}) };
         case "http_basic":
-          return { ...base, generic_login: { username: f.basic_username.trim(), password: f.secret } };
+          return { ...base, auth_mode: "http_basic", generic_login: { username: f.basic_username.trim(), password: f.secret } };
       }
       break;
     }

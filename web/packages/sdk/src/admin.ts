@@ -86,7 +86,13 @@ export class MastAdminClient {
     return this.#post<void>("/auth/logout");
   }
   me() {
-    return this.#get<T.MeResponse>("/auth/me");
+    // `passkeys` is always sent, but not required: this answer had no such field before.
+    return this.#get<{
+      user: T.UserDto;
+      passkeys?: T.PasskeyDto[];
+      mfa?: T.MfaStatusDto;
+      step_up_valid_until: number | null;
+    }>("/auth/me");
   }
   stepUpPassword(password: string) {
     return this.#post<T.StepUpResponse>("/auth/step-up/password", { password });
@@ -107,13 +113,13 @@ export class MastAdminClient {
 
   // Vaults & Services
   listVaults() {
-    return this.#get<{ vaults: T.VaultDto[] }>("/vaults");
+    return this.#get<T.VaultListResponse>("/vaults");
   }
   listServices(vaultId: string) {
-    return this.#get<{ services: T.ServiceDto[] }>(`/vaults/${enc(vaultId)}/services`);
+    return this.#get<T.ServiceListResponse>(`/vaults/${enc(vaultId)}/services`);
   }
   getService(id: string) {
-    return this.#get<{ service: T.ServiceDto }>(`/services/${enc(id)}`);
+    return this.#get<T.ServiceResponse>(`/services/${enc(id)}`);
   }
   /** Scopes an OAuth 2.1 Service's provider offers. Needs the Vault `owner` or `editor` role. */
   oauthMetadata(serviceId: string) {
@@ -127,7 +133,7 @@ export class MastAdminClient {
     return this.#post<T.ToolSyncResponse>(`/services/${enc(id)}/tools/sync`);
   }
   /** Rules each Grant Preset suggests. With `grant_id`, also which saved rule decides each tool. */
-  getServicePresets(id: string, q: { grant_id?: string; preset?: T.GrantPreset } = {}) {
+  getServicePresets(id: string, q: T.ServicePresetsQuery = {}) {
     return this.#get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${queryString(q)}`);
   }
   /** Evaluates a whole draft with the server's policy engine. Saves nothing. */
@@ -135,13 +141,13 @@ export class MastAdminClient {
     return this.#post<T.PolicyPreviewResponse>(`/services/${enc(serviceId)}/policy-preview`, b);
   }
   listVaultMembers(vaultId: string) {
-    return this.#get<{ members: T.VaultMemberDto[] }>(`/vaults/${enc(vaultId)}/members`);
+    return this.#get<T.VaultMemberListResponse>(`/vaults/${enc(vaultId)}/members`);
   }
   addVaultMember(vaultId: string, b: T.AddVaultMemberRequest) {
-    return this.#post<{ member: T.VaultMemberDto }>(`/vaults/${enc(vaultId)}/members`, b);
+    return this.#post<T.VaultMemberResponse>(`/vaults/${enc(vaultId)}/members`, b);
   }
-  updateVaultMember(vaultId: string, userId: string, b: { role: T.VaultMemberRole }) {
-    return this.#patch<{ member: T.VaultMemberDto }>(`/vaults/${enc(vaultId)}/members/${enc(userId)}`, b);
+  updateVaultMember(vaultId: string, userId: string, b: T.PatchVaultMemberRequest) {
+    return this.#patch<T.VaultMemberResponse>(`/vaults/${enc(vaultId)}/members/${enc(userId)}`, b);
   }
   removeVaultMember(vaultId: string, userId: string) {
     return this.#del(`/vaults/${enc(vaultId)}/members/${enc(userId)}`);
@@ -158,7 +164,7 @@ export class MastAdminClient {
 
   // Agents & Grants
   listAgents() {
-    return this.#get<{ agents: T.AgentDto[] }>("/agents");
+    return this.#get<T.AgentListResponse>("/agents");
   }
   mintToken(agentId: string, label: string, expires_at: number | null = null) {
     return this.#post<T.MintTokenResponse>(`/agents/${enc(agentId)}/tokens`, {
@@ -166,17 +172,17 @@ export class MastAdminClient {
       expires_at,
     });
   }
-  listGrants(q: { agent_id?: string; service_id?: string } = {}) {
-    return this.#get<{ grants: T.GrantDto[] }>(`/grants${queryString(q)}`);
+  listGrants(q: T.GrantListQuery = {}) {
+    return this.#get<T.GrantListResponse>(`/grants${queryString(q)}`);
   }
   createGrant(b: T.CreateGrantRequest) {
-    return this.#post<{ grant: T.GrantDto }>("/grants", b);
+    return this.#post<T.GrantResponse>("/grants", b);
   }
   patchGrant(id: string, b: T.PatchGrantRequest) {
-    return this.#patch<{ grant: T.GrantDto }>(`/grants/${enc(id)}`, b);
+    return this.#patch<T.GrantResponse>(`/grants/${enc(id)}`, b);
   }
   putGrantRules(id: string, b: T.PutGrantRulesRequest) {
-    return this.#put<{ grant: T.GrantDto }>(`/grants/${enc(id)}/rules`, b);
+    return this.#put<T.GrantResponse>(`/grants/${enc(id)}/rules`, b);
   }
 
   // Approvals
@@ -186,13 +192,13 @@ export class MastAdminClient {
 
   // Users, Invites & directory (§10)
   listUsers() {
-    return this.#get<{ users: T.UserDto[] }>("/users");
+    return this.#get<T.UserListResponse>("/users");
   }
   directory() {
     return this.#get<T.DirectoryResponse>("/users/directory");
   }
   listInvites() {
-    return this.#get<{ invites: T.UserInviteDto[] }>("/users/invites");
+    return this.#get<T.InviteListResponse>("/users/invites");
   }
   createInvite(b: T.CreateInviteRequest = {}) {
     return this.#post<T.CreateInviteResponse>("/users/invites", b);
@@ -203,13 +209,13 @@ export class MastAdminClient {
 
   // Bundles (§10)
   listBundles() {
-    return this.#get<{ bundles: T.BundleDto[] }>("/bundles");
+    return this.#get<T.BundleListResponse>("/bundles");
   }
   createBundle(b: T.CreateBundleRequest) {
-    return this.#post<{ bundle: T.BundleDto }>("/bundles", b);
+    return this.#post<T.BundleResponse>("/bundles", b);
   }
   patchBundle(id: string, b: T.PatchBundleRequest) {
-    return this.#patch<{ bundle: T.BundleDto }>(`/bundles/${enc(id)}`, b);
+    return this.#patch<T.BundleResponse>(`/bundles/${enc(id)}`, b);
   }
   deleteBundle(id: string) {
     return this.#del(`/bundles/${enc(id)}`);

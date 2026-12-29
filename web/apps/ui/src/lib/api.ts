@@ -153,34 +153,34 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     oidcLoginUrl: (providerId: string) => `${base}/auth/oidc/login${queryString({ provider: providerId })}`,
 
     // §2 Vaults
-    listVaults: () => get<{ vaults: T.VaultDto[] }>("/vaults"),
-    createVault: (b: T.CreateVaultRequest) => post<{ vault: T.VaultDto }>("/vaults", b),
-    patchVault: (id: string, b: T.PatchVaultRequest) => patch<{ vault: T.VaultDto }>(`/vaults/${enc(id)}`, b),
+    listVaults: () => get<T.VaultListResponse>("/vaults"),
+    createVault: (b: T.CreateVaultRequest) => post<T.VaultResponse>("/vaults", b),
+    patchVault: (id: string, b: T.PatchVaultRequest) => patch<T.VaultResponse>(`/vaults/${enc(id)}`, b),
     deleteVault: (id: string) => del(`/vaults/${enc(id)}`),
-    lockVault: (id: string) => post<{ vault: T.VaultDto }>(`/vaults/${enc(id)}/lock`),
+    lockVault: (id: string) => post<T.VaultResponse>(`/vaults/${enc(id)}/lock`),
     unlockVault: (id: string, master_password?: string) =>
-      post<{ vault: T.VaultDto }>(`/vaults/${enc(id)}/unlock`, master_password ? { master_password } : {}),
+      post<T.VaultResponse>(`/vaults/${enc(id)}/unlock`, master_password ? { master_password } : {}),
     panicLock: () => post<{ locked_vault_ids: string[] }>("/vaults/panic-lock"),
     exportRecoveryKit: (id: string, recipient_public_key?: string) =>
       post<T.RecoveryKitResponse>(
         `/vaults/${enc(id)}/recovery-kit`,
         recipient_public_key ? { recipient_public_key } : {},
       ),
-    listVaultMembers: (id: string) => get<{ members: T.VaultMemberDto[] }>(`/vaults/${enc(id)}/members`),
+    listVaultMembers: (id: string) => get<T.VaultMemberListResponse>(`/vaults/${enc(id)}/members`),
     addVaultMember: (id: string, b: T.AddVaultMemberRequest) =>
-      post<{ member: T.VaultMemberDto }>(`/vaults/${enc(id)}/members`, b),
-    updateVaultMember: (id: string, userId: string, b: { role: T.VaultMemberRole }) =>
-      patch<{ member: T.VaultMemberDto }>(`/vaults/${enc(id)}/members/${enc(userId)}`, b),
+      post<T.VaultMemberResponse>(`/vaults/${enc(id)}/members`, b),
+    updateVaultMember: (id: string, userId: string, b: T.PatchVaultMemberRequest) =>
+      patch<T.VaultMemberResponse>(`/vaults/${enc(id)}/members/${enc(userId)}`, b),
     removeVaultMember: (id: string, userId: string) => del(`/vaults/${enc(id)}/members/${enc(userId)}`),
     rotateVaultKey: (id: string) => post<T.RotateVaultKeyResponse>(`/vaults/${enc(id)}/rotate-key`),
 
     // §3 Services
-    listServices: (vaultId: string) => get<{ services: T.ServiceDto[] }>(`/vaults/${enc(vaultId)}/services`),
+    listServices: (vaultId: string) => get<T.ServiceListResponse>(`/vaults/${enc(vaultId)}/services`),
     createService: (vaultId: string, b: T.CreateServiceRequest) =>
       post<T.CreateServiceResponse>(`/vaults/${enc(vaultId)}/services`, b),
-    getService: (id: string) => get<{ service: T.ServiceDto }>(`/services/${enc(id)}`),
+    getService: (id: string) => get<T.ServiceResponse>(`/services/${enc(id)}`),
     patchService: (id: string, b: T.PatchServiceRequest) =>
-      patch<{ service: T.ServiceDto }>(`/services/${enc(id)}`, b),
+      patch<T.ServiceResponse>(`/services/${enc(id)}`, b),
     deleteService: (id: string) => del(`/services/${enc(id)}`),
     /** Contacts the provider, so pass a `signal` to give up on it. */
     oauthMetadata: (id: string, signal?: AbortSignal) =>
@@ -190,7 +190,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     oauthPasteRedirect: (id: string, b: { state: string; pasted_redirect_url: string }) =>
       post<T.OAuthPasteRedirectResponse>(`/services/${enc(id)}/oauth/paste-redirect`, b),
     /** With `grant_id`, also reports which saved rule decides each tool. */
-    getServicePresets: (id: string, q: { grant_id?: string; preset?: T.GrantPreset } = {}) =>
+    getServicePresets: (id: string, q: T.ServicePresetsQuery = {}) =>
       get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${queryString(q)}`),
     /** Evaluates a whole draft with the server's policy engine. Saves nothing. */
     previewPolicy: (id: string, b: T.PolicyPreviewRequest) =>
@@ -213,18 +213,18 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     },
 
     // §4 Agents, Tokens & Grants
-    listAgents: () => get<{ agents: T.AgentDto[] }>("/agents"),
-    createAgent: (b: T.CreateAgentRequest) => post<{ agent: T.AgentDto }>("/agents", b),
+    listAgents: () => get<T.AgentListResponse>("/agents"),
+    createAgent: (b: T.CreateAgentRequest) => post<T.AgentResponse>("/agents", b),
     deleteAgent: (id: string) => del(`/agents/${enc(id)}`),
     mintToken: (agentId: string, b: T.MintTokenRequest) =>
       post<T.MintTokenResponse>(`/agents/${enc(agentId)}/tokens`, b),
     revokeToken: (agentId: string, tokenId: string) => del(`/agents/${enc(agentId)}/tokens/${enc(tokenId)}`),
-    listGrants: (q: { agent_id?: string; service_id?: string } = {}) =>
-      get<{ grants: T.GrantDto[] }>(`/grants${queryString(q)}`),
-    createGrant: (b: T.CreateGrantRequest) => post<{ grant: T.GrantDto }>("/grants", b),
-    patchGrant: (id: string, b: T.PatchGrantRequest) => patch<{ grant: T.GrantDto }>(`/grants/${enc(id)}`, b),
+    listGrants: (q: T.GrantListQuery = {}) =>
+      get<T.GrantListResponse>(`/grants${queryString(q)}`),
+    createGrant: (b: T.CreateGrantRequest) => post<T.GrantResponse>("/grants", b),
+    patchGrant: (id: string, b: T.PatchGrantRequest) => patch<T.GrantResponse>(`/grants/${enc(id)}`, b),
     putGrantRules: (id: string, b: T.PutGrantRulesRequest) =>
-      put<{ grant: T.GrantDto }>(`/grants/${enc(id)}/rules`, b),
+      put<T.GrantResponse>(`/grants/${enc(id)}/rules`, b),
     deleteGrant: (id: string) => del(`/grants/${enc(id)}`),
 
     // §5 Approvals & Notifications
@@ -242,14 +242,14 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     testChannel: (id: string) => post<T.ChannelTestResponse>(`/notifications/channels/${enc(id)}/test`),
 
     // §10 Users, Invites & Bundles
-    listUsers: () => get<{ users: T.UserDto[] }>("/users"),
+    listUsers: () => get<T.UserListResponse>("/users"),
     directory: () => get<T.DirectoryResponse>("/users/directory"),
-    listInvites: () => get<{ invites: T.UserInviteDto[] }>("/users/invites"),
+    listInvites: () => get<T.InviteListResponse>("/users/invites"),
     createInvite: (b: T.CreateInviteRequest) => post<T.CreateInviteResponse>("/users/invites", b),
     deleteInvite: (id: string) => del(`/users/invites/${enc(id)}`),
-    listBundles: () => get<{ bundles: T.BundleDto[] }>("/bundles"),
-    createBundle: (b: T.CreateBundleRequest) => post<{ bundle: T.BundleDto }>("/bundles", b),
-    patchBundle: (id: string, b: T.PatchBundleRequest) => patch<{ bundle: T.BundleDto }>(`/bundles/${enc(id)}`, b),
+    listBundles: () => get<T.BundleListResponse>("/bundles"),
+    createBundle: (b: T.CreateBundleRequest) => post<T.BundleResponse>("/bundles", b),
+    patchBundle: (id: string, b: T.PatchBundleRequest) => patch<T.BundleResponse>(`/bundles/${enc(id)}`, b),
     deleteBundle: (id: string) => del(`/bundles/${enc(id)}`),
 
     // §6 Audit

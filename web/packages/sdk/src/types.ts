@@ -204,6 +204,11 @@ export type VaultMemberDto = {
 };
 
 export type AddVaultMemberRequest = { user_id: string; role: VaultMemberRole };
+export type PatchVaultMemberRequest = { role: VaultMemberRole };
+export type VaultListResponse = { vaults: VaultDto[] };
+export type VaultResponse = { vault: VaultDto };
+export type VaultMemberListResponse = { members: VaultMemberDto[] };
+export type VaultMemberResponse = { member: VaultMemberDto };
 export type RotateVaultKeyResponse = { vault: VaultDto; kek_version: number; reencrypted_credentials: number };
 
 export type CreateVaultRequest = {
@@ -228,6 +233,9 @@ export type RecoveryKitResponse = {
   armored_kit: string;
   created_at: number;
 };
+
+/** Exceptions to reaching public addresses only. Only an Admin may allow private ones. */
+export type EgressPolicy = { allowed_cidrs: string[]; allow_loopback: boolean };
 
 // §3 Services
 export type ServiceKind = "mcp_remote" | "http_upstream" | "ssh_target" | "generic_secret";
@@ -362,6 +370,8 @@ export type HttpServicePresets = ServicePresetsBase & {
 
 export type ServicePresetsResponse = McpServicePresets | HttpServicePresets;
 
+export type ServicePresetsQuery = { grant_id?: string; preset?: GrantPreset };
+
 /** A draft for an existing Grant may keep its rules' constraints. One for a new Grant cannot. */
 export type PolicyPreviewRequest = { unknown_tool_action?: UnknownToolAction } & (
   | { grant_id: string; rules: PolicyRuleInput[] }
@@ -400,7 +410,8 @@ export type PolicyPreviewResponse = {
   loosens: boolean;
 };
 
-export type ServiceDto = {
+/** `Partial` only so that code written before these fields existed still compiles: always sent. */
+export type ServiceDto = Partial<EgressPolicy> & {
   id: string;
   vault_id: string;
   vault_slug: string;
@@ -420,9 +431,6 @@ export type ServiceDto = {
   static_header_name?: string | null;
   allowed_hosts?: string[];
   path_prefix?: string | null;
-  /** Egress exceptions, like `allow_loopback`. Otherwise only public addresses are reached. */
-  allowed_cidrs: string[];
-  allow_loopback: boolean;
   mcp_endpoint_path: string;
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
@@ -431,6 +439,9 @@ export type ServiceDto = {
   enabled: boolean;
   created_at: number;
 };
+
+export type ServiceListResponse = { services: ServiceDto[] };
+export type ServiceResponse = { service: ServiceDto };
 
 export type StaticSecretInput = {
   header_name?: string;
@@ -453,7 +464,7 @@ export type GenericLoginInput = {
  * `http_upstream` injection & egress settings persisted in `service.config_json`
  * (header prefix, cookie / placeholder substitution, explicit SSRF allowlist).
  */
-export type ProxyConfigInput = {
+export type ProxyConfigInput = Partial<EgressPolicy> & {
   /** Overrides `static_secret.header_name`. */
   inject_header?: string;
   header_prefix?: string;
@@ -461,16 +472,15 @@ export type ProxyConfigInput = {
   cookie_name?: string;
   placeholder?: string;
   allowed_hosts?: string[];
-  /**
-   * Egress exceptions, like `allow_loopback`: only an Admin may allow private addresses.
-   * `mcp_remote` Services accept these two members and no others.
-   */
-  allowed_cidrs?: string[];
-  allow_loopback?: boolean;
   /** Pass the upstream's `Set-Cookie` on to the Agent. */
   allow_set_cookie?: boolean;
   /** Literal path prefix; longest match wins when Services share a host in a Vault. */
   path_prefix?: string;
+};
+
+/** What `mcp_remote` accepts as `proxy_config`: the egress settings, and nothing about HTTP. */
+export type McpProxyConfigInput = Partial<EgressPolicy> & {
+  [K in Exclude<keyof ProxyConfigInput, keyof EgressPolicy>]?: never;
 };
 
 export type OAuthClientInput = {
@@ -484,28 +494,74 @@ export type OAuthClientInput = {
   token_auth_method?: "post" | "basic";
 };
 
-export type CreateServiceRequest = {
-  slug: string;
-  display_name: string;
-  service_kind: ServiceKind;
-  upstream_url?: string;
+type ServiceOptions = {
   mcp_transport?: McpTransport;
-  auth_mode: AuthMode;
-  audit_redaction_mode: AuditRedactionMode;
+  proxy_config?: ProxyConfigInput | McpProxyConfigInput;
   static_secret?: StaticSecretInput;
   generic_login?: GenericLoginInput;
-  proxy_config?: ProxyConfigInput;
-  /** `ssh_target`: generate an Ed25519 OpenSSH CA key on creation. */
+  /** Generate an Ed25519 OpenSSH CA key on creation. */
   generate_ssh_ca?: boolean;
   oauth_client?: OAuthClientInput;
 };
+
+/** `Fields`, and no other option: the server refuses those that do not fit the Service. */
+type Only<Fields extends ServiceOptions> = Fields & { [K in Exclude<keyof ServiceOptions, keyof Fields>]?: never };
+
+type NewService = { slug: string; display_name: string; audit_redaction_mode: AuditRedactionMode };
+type WithHeader = { header_name: string };
+type WithoutCookie = { cookie_value?: never };
+
+type McpFields = { mcp_transport?: McpTransport; proxy_config?: McpProxyConfigInput };
+type NewMcpService = NewService & { service_kind: "mcp_remote"; upstream_url: string } & (
+    | ({ auth_mode: "none" } & Only<McpFields>)
+    /** Without `oauth_client`, MAST registers itself when the User connects. */
+    | ({ auth_mode: "oauth21" } & Only<McpFields & { oauth_client?: OAuthClientInput }>)
+    | ({ auth_mode: "static_bearer" } & Only<McpFields & { static_secret: StaticSecretInput & WithoutCookie }>)
+    | ({ auth_mode: "static_header" } & Only<
+        McpFields & { static_secret: StaticSecretInput & WithHeader & WithoutCookie }
+      >)
+  );
+
+/** A login may accompany any `auth_mode`, for break-glass checkout. */
+type HttpFields = { proxy_config?: ProxyConfigInput; generic_login?: GenericLoginInput };
+type NewHttpService = NewService & { service_kind: "http_upstream"; upstream_url: string } & (
+    /** `static_secret` without an `auth_mode` is for a cookie or placeholder. */
+    | ({ auth_mode: "none" } & Only<HttpFields & { static_secret?: StaticSecretInput }>)
+    | ({ auth_mode: "oauth21" } & Only<HttpFields & { oauth_client?: OAuthClientInput }>)
+    | ({ auth_mode: "http_basic" } & Only<HttpFields & { generic_login: GenericLoginInput }>)
+    | ({ auth_mode: "static_bearer" } & Only<HttpFields & { static_secret: StaticSecretInput }>)
+    /** The header is named with the secret, or by `inject_header`. */
+    | ({ auth_mode: "static_header" } & Only<HttpFields & { static_secret: StaticSecretInput & WithHeader }>)
+    | ({ auth_mode: "static_header" } & Only<
+        HttpFields & { static_secret: StaticSecretInput; proxy_config: { inject_header: string } }
+      >)
+  );
+
+type NewSshService = NewService & {
+  service_kind: "ssh_target";
+  auth_mode: "ssh_ca" | "none";
+  /** `ssh://host[:port]` */
+  upstream_url?: string;
+} & Only<{ generate_ssh_ca?: boolean }>;
+
+type NewGenericSecret = NewService & { service_kind: "generic_secret"; upstream_url?: string } & (
+    | ({ auth_mode: "http_basic" } & Only<{ proxy_config?: ProxyConfigInput; generic_login: GenericLoginInput }>)
+    | ({ auth_mode: "none" } & Only<{ proxy_config?: ProxyConfigInput; generic_login?: GenericLoginInput }>)
+  );
+
+/** What each `service_kind` and `auth_mode` needs and accepts. */
+export type CreateServiceRequest = NewMcpService | NewHttpService | NewSshService | NewGenericSecret;
 export type CreateServiceResponse = { service: ServiceDto; ssh_ca_public_key?: string };
-export type PatchServiceRequest = Partial<
-  Pick<
-    CreateServiceRequest,
-    "display_name" | "upstream_url" | "mcp_transport" | "audit_redaction_mode" | "proxy_config" | "oauth_client"
-  >
-> & { enabled?: boolean };
+export type PatchServiceRequest = {
+  display_name?: string;
+  upstream_url?: string;
+  mcp_transport?: McpTransport;
+  audit_redaction_mode?: AuditRedactionMode;
+  /** Merged with the saved settings. `mcp_remote` accepts only `McpProxyConfigInput`. */
+  proxy_config?: ProxyConfigInput;
+  oauth_client?: OAuthClientInput;
+  enabled?: boolean;
+};
 
 export type OAuthCallbackMode = "server_callback" | "paste_redirect";
 export type OAuthStartRequest = {
@@ -575,6 +631,9 @@ export type AgentDto = {
   tokens: AgentTokenDto[];
   created_at: number;
 };
+
+export type AgentListResponse = { agents: AgentDto[] };
+export type AgentResponse = { agent: AgentDto };
 
 export type CreateAgentRequest = { slug: string; display_name: string; description?: string };
 export type MintTokenRequest = { label: string; expires_at?: number | null };
@@ -655,6 +714,10 @@ export type GrantDto = {
   unreviewed_tools?: string[];
   created_at: number;
 };
+
+export type GrantListQuery = { agent_id?: string; service_id?: string };
+export type GrantListResponse = { grants: GrantDto[] };
+export type GrantResponse = { grant: GrantDto };
 
 export type CreateGrantRequest = {
   agent_id: string;
@@ -814,7 +877,8 @@ export type DecideResponse = {
 };
 
 export type ChannelKind = "ntfy" | "matrix" | "slack" | "webhook";
-export type NotificationChannelDto = {
+/** `Partial` as in `ServiceDto`. */
+export type NotificationChannelDto = Partial<EgressPolicy> & {
   id: string;
   kind: ChannelKind;
   display_name: string;
@@ -822,9 +886,6 @@ export type NotificationChannelDto = {
   enabled: boolean;
   /** ntfy only: notifications carry one-tap Approve Once / Deny buttons. */
   allow_quick_actions?: boolean;
-  /** Egress exceptions, like `allow_loopback`. Otherwise only public addresses are reached. */
-  allowed_cidrs: string[];
-  allow_loopback: boolean;
   created_at: number;
 };
 export type CreateChannelRequest = {
@@ -876,6 +937,8 @@ export type DirectoryUserDto = { id: string; username: string; display_name: str
 export type DirectoryAgentDto = { id: string; slug: string; display_name: string; owner_username: string };
 export type DirectoryResponse = { users: DirectoryUserDto[]; agents: DirectoryAgentDto[] };
 
+export type UserListResponse = { users: UserDto[] };
+
 export type UserInviteDto = {
   id: string;
   email: string | null;
@@ -887,6 +950,7 @@ export type UserInviteDto = {
   created_at: number;
 };
 
+export type InviteListResponse = { invites: UserInviteDto[] };
 export type CreateInviteRequest = { email?: string; role?: UserRole; expires_in_hours?: number };
 export type CreateInviteResponse = { invite: UserInviteDto; invite_token: string };
 
@@ -910,6 +974,8 @@ export type BundleDto = {
   services: BundleServiceDto[];
   created_at: number;
 };
+export type BundleListResponse = { bundles: BundleDto[] };
+export type BundleResponse = { bundle: BundleDto };
 export type BundleServiceInput = { service_id: string; tool_prefix: string };
 export type CreateBundleRequest = {
   slug: string;
