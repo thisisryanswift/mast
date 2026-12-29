@@ -15,7 +15,7 @@
     "skipLibCheck": true,
     "noEmit": true,
     "types": ["vite/client", "vitest/globals"],
-    "paths": { "@/*": ["./src/*"] }
+    "paths": { "@/*": ["./src/*"], "@mast/sdk": ["../../packages/sdk/src/index.ts"] }
   },
   "include": ["src", "vite.config.ts"]
 }

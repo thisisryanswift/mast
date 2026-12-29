@@ -128,6 +128,8 @@ export function service(over: Partial<ServiceDto> = {}): ServiceDto {
     audit_redaction_mode: "truncated_scrubbed",
     has_credential: true,
     credential_expires_at: null,
+    allowed_cidrs: [],
+    allow_loopback: false,
     mcp_endpoint_path: "/mcp/personal/github",
     discovered_tools: [
       { name: "list_repos", capability: "list_repos", callable: true, description: "List repositories" },

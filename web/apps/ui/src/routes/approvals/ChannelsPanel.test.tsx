@@ -11,6 +11,8 @@ const channel = (over: Partial<NotificationChannelDto> = {}): NotificationChanne
   display_name: "Phone",
   target_preview: "ntfy.example.com/…",
   enabled: true,
+  allowed_cidrs: [],
+  allow_loopback: false,
   created_at: 1_700_000_000_000,
   ...over,
 });

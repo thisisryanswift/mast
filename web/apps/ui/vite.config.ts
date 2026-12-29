@@ -15,7 +15,11 @@ const proxyTarget = {
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
-    alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
+    alias: {
+      "@": fileURLToPath(new URL("./src", import.meta.url)),
+      // The source, as in tsconfig.json, so nothing here depends on a built (or stale) SDK.
+      "@mast/sdk": fileURLToPath(new URL("../../packages/sdk/src/index.ts", import.meta.url)),
+    },
   },
   // SPA: assets are absolute so deep links (/approve/:id) resolve; the Rust
   // server falls back to index.html for unknown non-API paths.

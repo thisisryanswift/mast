@@ -1,3 +1,4 @@
+import { MastAdminClient, MastSdkError } from "@mast/sdk";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, createApiClient } from "./api";
 
@@ -111,6 +112,29 @@ describe("api client", () => {
     await expect(api.me()).rejects.toMatchObject({ status: 401, code: "unauthorized" });
   });
 
+  it.each([
+    [502, { error: { code: "upstream_auth_failed", message: "Credential refused" } }, "upstream_auth_failed", "Credential refused"],
+    [410, { error: { code: "not_found", message: "Expired" } }, "not_found", "Expired"],
+    [409, { error: { code: "conflict", message: "Changed", details: { consent_changed: true } } }, "conflict", "Changed"],
+    [423, "<html>locked</html>", "vault_locked", "Request failed (423)"],
+    [500, null, "internal_error", "Request failed (500)"],
+    [418, { error: "teapot" }, "internal_error", "Request failed (418)"],
+  ])("reads a %i error like the SDK does", async (status, body, code, message) => {
+    const fetch = async () => jsonResponse(status, body);
+    const expected = {
+      status,
+      code,
+      message,
+      details: status === 409 ? { consent_changed: true } : {},
+    };
+    const ui = await createApiClient({ fetch }).listVaults().catch((e: unknown) => e);
+    const sdk = await new MastAdminClient({ baseUrl: "", fetch }).listVaults().catch((e: unknown) => e);
+    expect(ui).toBeInstanceOf(ApiError);
+    expect(ui).toMatchObject(expected);
+    expect(sdk).toBeInstanceOf(MastSdkError);
+    expect(sdk).toMatchObject(expected);
+  });
+
   it("on step_up_required runs the step-up handler and retries the request once", async () => {
     const fetch = vi
       .fn()
@@ -123,6 +147,34 @@ describe("api client", () => {
     expect(onStepUpRequired).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledTimes(2);
     expect((fetch.mock.calls[1]![1] as RequestInit).body).toBe((fetch.mock.calls[0]![1] as RequestInit).body);
+  });
+
+  it("repeats exactly the same request after step-up, CSRF header, session cookie and signal included", async () => {
+    const fetch = vi
+      .fn(async (..._args: unknown[]) => jsonResponse(200, {}))
+      .mockResolvedValueOnce(jsonResponse(403, { error: { code: "step_up_required", message: "Step-up required" } }))
+      .mockResolvedValueOnce(jsonResponse(200, {}))
+      .mockResolvedValueOnce(jsonResponse(403, { error: { code: "step_up_required", message: "Step-up required" } }));
+    const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch, onStepUpRequired: async () => true });
+    const { signal } = new AbortController();
+
+    await api.putGrantRules("g1", { rules: [] });
+    await api.oauthMetadata("s1", signal);
+
+    const [put, putAgain, get, getAgain] = fetch.mock.calls;
+    expect(putAgain).toEqual(put);
+    expect(putAgain).toEqual([
+      "/api/v1/grants/g1/rules",
+      {
+        method: "PUT",
+        headers: { Accept: "application/json", "X-MAST-CSRF": "1", "Content-Type": "application/json" },
+        credentials: "include",
+        body: '{"rules":[]}',
+      },
+    ]);
+    expect(getAgain).toEqual(get);
+    expect((getAgain![1] as RequestInit).signal).toBe(signal);
+    expect(headersOf(getAgain!)).toEqual({ Accept: "application/json" });
   });
 
   it("surfaces step_up_required when the User cancels step-up", async () => {

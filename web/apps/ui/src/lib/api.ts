@@ -1,7 +1,7 @@
+import { managementRequest, queryString, readErrorResponse, type HttpMethod } from "@mast/sdk";
 import type * as T from "./types";
 
 const API_BASE = "/api/v1";
-const MUTATING = new Set(["POST", "PATCH", "PUT", "DELETE"]);
 
 /** Typed error carrying the server's error envelope. Messages never contain secrets. */
 export class ApiError extends Error {
@@ -39,41 +39,9 @@ export type ApiClientOptions = {
   onUnauthorized?: UnauthorizedHandler;
 };
 
-type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
-
-const FALLBACK_CODES: Record<number, T.ErrorCode> = {
-  400: "validation_error",
-  401: "unauthorized",
-  403: "forbidden",
-  404: "not_found",
-  409: "conflict",
-  422: "validation_error",
-  423: "vault_locked",
-  429: "rate_limited",
-};
-
 async function toApiError(res: Response): Promise<ApiError> {
-  let body: unknown = null;
-  try {
-    body = await res.json();
-  } catch {
-    /* non-JSON error body */
-  }
-  const env = body as Partial<T.ErrorEnvelope> | null;
-  if (env && typeof env === "object" && env.error && typeof env.error.code === "string") {
-    return new ApiError(res.status, env.error.code, env.error.message ?? res.statusText, env.error.details ?? {});
-  }
-  const code = FALLBACK_CODES[res.status] ?? "internal_error";
-  return new ApiError(res.status, code, res.statusText || `Request failed (${res.status})`);
-}
-
-function qs(params: Record<string, string | number | undefined | null>): string {
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null && v !== "") sp.set(k, String(v));
-  }
-  const s = sp.toString();
-  return s ? `?${s}` : "";
+  const e = await readErrorResponse(res);
+  return new ApiError(e.status, e.code, e.message, e.details);
 }
 
 const enc = encodeURIComponent;
@@ -102,20 +70,11 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     throw err;
   };
 
-  async function send(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (MUTATING.has(method)) headers["X-MAST-CSRF"] = "1";
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    return doFetch(`${base}${path}`, {
-      method,
-      headers,
-      credentials: "include",
-      body: body === undefined ? undefined : JSON.stringify(body),
-      ...(signal ? { signal } : {}),
-    });
+  async function send(method: HttpMethod, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+    return doFetch(`${base}${path}`, { ...managementRequest(method, body), ...(signal ? { signal } : {}) });
   }
 
-  async function request<R>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<R> {
+  async function request<R>(method: HttpMethod, path: string, body?: unknown, signal?: AbortSignal): Promise<R> {
     let res = await send(method, path, body, signal);
     if (!res.ok) {
       const err = await toApiError(res);
@@ -190,7 +149,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     register: (b: T.RegisterRequest) => post<T.RegisterResponse>("/auth/register", b),
     oidcProviders: () => get<{ providers: T.OidcProviderDto[] }>("/auth/oidc/providers"),
     /** Full-page navigation target (302 to the IdP); not fetched. */
-    oidcLoginUrl: (providerId: string) => `${base}/auth/oidc/login${qs({ provider: providerId })}`,
+    oidcLoginUrl: (providerId: string) => `${base}/auth/oidc/login${queryString({ provider: providerId })}`,
 
     // §2 Vaults
     listVaults: () => get<{ vaults: T.VaultDto[] }>("/vaults"),
@@ -231,7 +190,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       post<T.OAuthPasteRedirectResponse>(`/services/${enc(id)}/oauth/paste-redirect`, b),
     /** With `grant_id`, also reports which saved rule decides each tool. */
     getServicePresets: (id: string, q: { grant_id?: string; preset?: T.GrantPreset } = {}) =>
-      get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${qs(q)}`),
+      get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${queryString(q)}`),
     /** Evaluates a whole draft with the server's policy engine. Saves nothing. */
     previewPolicy: (id: string, b: T.PolicyPreviewRequest) =>
       post<T.PolicyPreviewResponse>(`/services/${enc(id)}/policy-preview`, b),
@@ -260,7 +219,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       post<T.MintTokenResponse>(`/agents/${enc(agentId)}/tokens`, b),
     revokeToken: (agentId: string, tokenId: string) => del(`/agents/${enc(agentId)}/tokens/${enc(tokenId)}`),
     listGrants: (q: { agent_id?: string; service_id?: string } = {}) =>
-      get<{ grants: T.GrantDto[] }>(`/grants${qs(q)}`),
+      get<{ grants: T.GrantDto[] }>(`/grants${queryString(q)}`),
     createGrant: (b: T.CreateGrantRequest) => post<{ grant: T.GrantDto }>("/grants", b),
     patchGrant: (id: string, b: T.PatchGrantRequest) => patch<{ grant: T.GrantDto }>(`/grants/${enc(id)}`, b),
     putGrantRules: (id: string, b: T.PutGrantRulesRequest) =>
@@ -269,7 +228,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
 
     // §5 Approvals & Notifications
     listApprovals: (status?: T.ApprovalStatus, page: T.ApprovalListOptions = {}) =>
-      get<T.ApprovalListResponse>(`/approvals${qs({ status, ...page })}`),
+      get<T.ApprovalListResponse>(`/approvals${queryString({ status, ...page })}`),
     getApproval: (id: string, signal?: AbortSignal) =>
       get<{ approval: T.ApprovalRequestDto }>(`/approvals/${enc(id)}`, signal),
     decideApproval: (id: string, b: T.DecideRequest) => post<T.DecideResponse>(`/approvals/${enc(id)}/decide`, b),
@@ -293,7 +252,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     deleteBundle: (id: string) => del(`/bundles/${enc(id)}`),
 
     // §6 Audit
-    listAudit: (q: T.AuditQuery = {}) => get<T.AuditListResponse>(`/audit${qs(q)}`),
+    listAudit: (q: T.AuditQuery = {}) => get<T.AuditListResponse>(`/audit${queryString(q)}`),
     verifyAudit: () => post<T.AuditVerifyResponse>("/audit/verify"),
   };
 }
