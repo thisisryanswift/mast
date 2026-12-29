@@ -169,6 +169,8 @@ pub enum ChallengeKind {
     Login {
         user_id: UserId,
         state: PasskeyAuthentication,
+        /// The rows `state` was made from, which is what an assertion is verified against.
+        passkeys: Vec<UserPasskey>,
     },
     StepUp {
         user_id: UserId,
@@ -179,6 +181,8 @@ pub enum ChallengeKind {
         mfa_challenge_id: String,
         user_id: UserId,
         state: PasskeyAuthentication,
+        /// As for `Login`.
+        passkeys: Vec<UserPasskey>,
     },
 }
 
