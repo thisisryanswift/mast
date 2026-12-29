@@ -8,6 +8,7 @@ use mast_crypto::{
     GeneratedToken, Key256, VaultKeyRing, generate_agent_token, install_pq_crypto_provider,
     verify_audit_chain,
 };
+use mast_jit::{JitApprovalHook, JitCallContext, JitResolution, RejectAskJitHook};
 use mast_store::{
     AgentRepo, ApprovalRepo, AuditRepo, GrantRepo, ServiceRepo, SqliteStore, UserRepo, VaultRepo,
 };
@@ -184,6 +185,23 @@ impl Fixture {
         token
     }
 
+    fn checkout<'a>(
+        &'a self,
+        token: &'a SecretString,
+        service: &'a Service,
+        reason: &'a str,
+    ) -> CheckoutRequest<'a> {
+        CheckoutRequest {
+            token,
+            agent: &self.agent,
+            vault: &self.vault,
+            service,
+            grant: &self.grant,
+            reason,
+            now_ms: NOW,
+        }
+    }
+
     async fn http_broker(&self) -> Arc<HttpBroker<SqliteStore>> {
         let broker = Arc::new(HttpBroker::new(self.store.clone(), self.keys.clone()));
         broker
@@ -200,6 +218,13 @@ impl Fixture {
             .unwrap();
         broker
     }
+}
+
+fn released(checkout: MastResult<Checkout>) -> MastResult<GenericLoginCheckout> {
+    checkout.map(|checkout| match checkout {
+        Checkout::Released(login) => login,
+        Checkout::PendingApproval(approval) => panic!("still pending: {approval:?}"),
+    })
 }
 
 async fn upstream() -> (String, tokio::task::JoinHandle<()>) {
@@ -532,27 +557,12 @@ async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
         .store_generic_login(&fixture.service, &payload, NOW)
         .await
         .unwrap();
-    let checkout = |fixture: &Fixture| {
-        let broker = &broker;
-        let (agent, vault, service, grant) = (
-            fixture.agent.clone(),
-            fixture.vault.clone(),
-            fixture.service.clone(),
-            fixture.grant.clone(),
-        );
-        async move {
-            broker
-                .checkout_break_glass(
-                    &agent,
-                    &vault,
-                    &service,
-                    &grant,
-                    "ticket with fixture-password",
-                    false,
-                    NOW,
-                )
-                .await
-        }
+    let token = fixture.token().await.plaintext;
+    let checkout = async |fixture: &Fixture| {
+        let reason = "ticket with fixture-password";
+        let request = fixture.checkout(&token, &fixture.service, reason);
+        let checkout = broker.checkout_break_glass(&RejectAskJitHook, request);
+        released(checkout.await)
     };
     assert!(matches!(
         checkout(&fixture).await,
@@ -1218,42 +1228,56 @@ async fn an_approved_checkout_does_not_cover_a_replaced_endpoint() {
     fixture
         .set_rule("secret:checkout", PolicyEffect::Ask, json!({}))
         .await;
+    let broker = GenericSecretBroker::new(fixture.store.clone(), fixture.keys.clone());
+    let token = fixture.token().await.plaintext;
     let mut moved = fixture.service.clone();
     moved.upstream_url = Some("https://new.example.test/".into());
-    fixture.store.update_service(&moved).await.unwrap();
-    let broker = GenericSecretBroker::new(fixture.store.clone(), fixture.keys.clone());
-    broker
-        .store_generic_login(
-            &moved,
-            &GenericLoginPayload {
-                username: "user".into(),
-                password: UPSTREAM_SECRET.into(),
-                url: None,
-                notes: None,
-                custom_fields: BTreeMap::new(),
-                allow_break_glass_checkout: true,
-            },
-            NOW,
-        )
-        .await
-        .unwrap();
+    let hook = MovingHook {
+        store: fixture.store.clone(),
+        keys: fixture.keys.clone(),
+        moved: moved.clone(),
+    };
     let checkout = async |service: &Service| {
-        broker
-            .checkout_break_glass(
-                &fixture.agent,
-                &fixture.vault,
-                service,
-                &fixture.grant,
-                "incident",
-                true,
-                NOW,
-            )
-            .await
+        let request = fixture.checkout(&token, service, "incident");
+        released(broker.checkout_break_glass(&hook, request).await)
             .map(|login| login.password.clone())
     };
+    // Moved during the hold.
+    let stale = checkout(&fixture.service).await;
+    assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
+    // Moved before the broker saw the request.
     let stale = checkout(&fixture.service).await;
     assert!(matches!(stale, Err(MastError::Conflict(_))), "{stale:?}");
     assert_eq!(checkout(&moved).await.unwrap(), UPSTREAM_SECRET);
+}
+
+/// Approves every call, but only after the Service got another endpoint and Credential.
+struct MovingHook {
+    store: Arc<SqliteStore>,
+    keys: Arc<VaultKeyRing>,
+    moved: Service,
+}
+
+#[async_trait::async_trait]
+impl JitApprovalHook for MovingHook {
+    async fn handle_ask(&self, _: JitCallContext) -> MastResult<JitResolution> {
+        self.store.update_service(&self.moved).await?;
+        let login = GenericLoginPayload {
+            username: "user".into(),
+            password: UPSTREAM_SECRET.into(),
+            url: None,
+            notes: None,
+            custom_fields: BTreeMap::new(),
+            allow_break_glass_checkout: true,
+        };
+        GenericSecretBroker::new(self.store.clone(), self.keys.clone())
+            .store_generic_login(&self.moved, &login, NOW)
+            .await?;
+        Ok(JitResolution::Approved {
+            approval_id: ApprovalRequestId::from_string("approved-late"),
+            lease_id: None,
+        })
+    }
 }
 
 /// What changes while the proxy is still receiving the request body.

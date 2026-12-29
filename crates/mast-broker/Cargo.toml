@@ -18,6 +18,7 @@ mast-access.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true
 mast-egress.workspace = true
+mast-jit.workspace = true
 mast-policy.workspace = true
 mast-store.workspace = true
 rand.workspace = true

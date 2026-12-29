@@ -41,14 +41,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     }
 
     pub(super) async fn authorize(&self, req: &McpHttpRequest) -> MastResult<CallAccess> {
-        self.authorize_at(req, req.now_ms).await
-    }
-
-    pub(super) async fn authorize_at(
-        &self,
-        req: &McpHttpRequest,
-        now_ms: i64,
-    ) -> MastResult<CallAccess> {
+        let now_ms = req.now_ms;
         let VerifiedAgent { agent, token_id } =
             self.authenticate_agent(&req.headers, now_ms).await?;
         let service = self
@@ -75,7 +68,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     }
 }
 
-fn unauthorized() -> MastError {
+pub(super) fn unauthorized() -> MastError {
     MastError::Unauthorized("Valid Agent token required".into())
 }
 

@@ -1,31 +1,13 @@
 //! Audit Events for MCP calls.
 
 use mast_core::*;
+use mast_jit::CallRecord;
 use mast_policy::safe_capability;
 use mast_store::Store;
 use serde_json::{Value, json};
 
 use super::McpGateway;
 use super::access::CallAccess;
-
-pub(super) struct ToolAudit {
-    pub(super) event: &'static str,
-    pub(super) args: Value,
-    pub(super) matched_rule: Option<PolicyRuleId>,
-    pub(super) lease: Option<LeaseId>,
-    pub(super) approval: Option<ApprovalRequestId>,
-}
-
-impl ToolAudit {
-    pub(super) fn metadata(&self) -> Value {
-        json!({
-            "arguments": self.args,
-            "matched_rule_id": self.matched_rule,
-            "lease_id": self.lease,
-            "approval_id": self.approval,
-        })
-    }
-}
 
 pub(super) struct AuditOutcome<'a> {
     pub(super) event: &'static str,
@@ -38,18 +20,19 @@ pub(super) struct AuditOutcome<'a> {
 
 impl AuditOutcome<'_> {
     pub(super) fn tool<'a>(
+        event: &'static str,
         capability: &'a str,
-        audit: &ToolAudit,
+        record: &CallRecord,
         decision: AuditDecision,
         reason: &'static str,
     ) -> AuditOutcome<'a> {
         AuditOutcome {
-            event: audit.event,
+            event,
             capability: Some(capability),
             decision,
             reason,
             credential: None,
-            metadata: audit.metadata(),
+            metadata: record.metadata(),
         }
     }
 

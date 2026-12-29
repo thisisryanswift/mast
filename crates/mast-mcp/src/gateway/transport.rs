@@ -80,12 +80,13 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let rules = match inspection {
             Inspection::Refusal(response) => return Ok(PostResult::Local(response)),
             Inspection::Tool {
+                event,
                 capability,
-                audit,
+                record,
                 auth,
             } => {
-                let mut outcome =
-                    AuditOutcome::tool(&capability, &audit, AuditDecision::Allow, "Policy allowed");
+                let (allow, reason) = (AuditDecision::Allow, "Policy allowed");
+                let mut outcome = AuditOutcome::tool(event, &capability, &record, allow, reason);
                 outcome.credential = auth.credential_id.clone();
                 // Record the authorization before any upstream side effect.
                 self.audit(access, req.now_ms, outcome).await?;

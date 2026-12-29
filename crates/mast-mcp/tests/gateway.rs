@@ -16,6 +16,7 @@ async fn default_jit_hook_denies_without_a_coordinator() {
             vault: fixture.vault,
             capability: "review".into(),
             args: CallArgs::new(serde_json::json!({})),
+            summary_args: None,
             vault_locked: false,
         })
         .await
