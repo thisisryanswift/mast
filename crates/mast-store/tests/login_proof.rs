@@ -182,7 +182,7 @@ const CHANGES: &[Change] = &[
         ends: &[Passkey, PasswordAndPasskey],
     },
     Change {
-        name: "Passkey used by another login",
+        name: "Passkey state changed",
         sql: "UPDATE user_passkeys SET passkey_json = 'counter 9' WHERE user_id = ?",
         ends: &[Passkey, PasswordAndPasskey],
     },
@@ -190,6 +190,9 @@ const CHANGES: &[Change] = &[
 
 /// Starts `login` while a transaction that made `change` is still open, so that a check made
 /// before taking the write lock would see the account as it was.
+///
+/// Nothing tells when `login` starts to wait for the lock. If that takes longer than the
+/// delay, the change simply comes first, with the same outcome.
 async fn login_behind(
     s: &SqliteStore,
     raw: &sqlx::SqlitePool,
@@ -284,7 +287,7 @@ async fn a_code_ends_with_the_totp_enrollment_it_was_verified_against() {
 }
 
 #[tokio::test]
-async fn one_passkey_assertion_logs_in_once_however_many_try() {
+async fn only_one_login_can_change_a_passkey_from_the_same_state() {
     let db = TempDb::new();
     let (s, raw) = shared(&db).await;
     for (n, proved) in [(1, Passkey), (2, PasswordAndPasskey)] {
@@ -305,6 +308,23 @@ async fn one_passkey_assertion_logs_in_once_however_many_try() {
         let created = tries.join_all().await;
         assert_eq!(created.iter().filter(|ok| **ok).count(), 1, "{proved:?}");
     }
+}
+
+/// Without a sign counter there is nothing to compare: that each assertion is accepted once is
+/// up to the caller, who uses up the challenge.
+#[tokio::test]
+async fn a_passkey_whose_state_does_not_change_can_log_in_again() {
+    let db = TempDb::new();
+    let (s, raw) = shared(&db).await;
+    let mut login = Login::new(&s, &raw, 1, Passkey).await;
+    login.passkey.next_json = PASSKEY.into();
+    assert!(login.attempt(&s).await);
+    login.session.id = SessionId::new();
+    login.session.token_hash = vec![2; 64];
+    login.session.created_at = T0 + 9;
+    assert!(login.attempt(&s).await);
+    let stored = login.passkey(&s).await;
+    assert_eq!(stored, Some((PASSKEY.into(), Some(T0 + 9))));
 }
 
 #[tokio::test]

@@ -48,9 +48,10 @@ impl MfaFactor {
 /// A verified Passkey assertion, and what it changes on the stored Passkey.
 pub struct PasskeyUse {
     pub id: PasskeyId,
-    /// The serialized Passkey the assertion was verified against.
+    /// The serialized Passkey the assertion was verified against. Never a later read: that
+    /// would hide a sign counter that moved in between.
     pub previous_json: String,
-    /// The same with the new sign counter and backup state.
+    /// The same with the sign counter and backup state of the assertion, if they differ.
     pub next_json: String,
 }
 
@@ -157,8 +158,12 @@ pub trait UserRepo: Send + Sync {
     /// - if the password was proved, that it is still the User's password;
     /// - for the password alone, that the User has neither TOTP nor `require_strong_auth`;
     /// - for a code, that TOTP is still enabled with the secret the code was verified against;
-    /// - for a Passkey, that it still belongs to the User and was not used since it was read.
-    ///   Its new state is stored, with `session.created_at` as its last use.
+    /// - for a Passkey, that the User still has it and that its serialized state is still
+    ///   [`PasskeyUse::previous_json`]. Its new state is stored, with `session.created_at` as
+    ///   its last use.
+    ///
+    /// A Passkey without a sign counter usually keeps the same state when used, so this does
+    /// not make an assertion single-use. The caller does, by accepting each challenge once.
     ///
     /// Returns `false`, changing nothing, if any of that no longer holds. Fails with
     /// `Validation` if the step-up of `session` is not [`LoginProof::step_up_method`].

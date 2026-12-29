@@ -86,8 +86,8 @@ async fn proof_holds(
         LoginProof::Code {
             totp_secret_enc, ..
         } => Ok(enabled_totp(conn, &user.id).await?.as_deref() == Some(*totp_secret_enc)),
-        // The sign counter is part of the serialized Passkey, so that comparing it refuses a
-        // Passkey that was used since.
+        // The serialized Passkey includes its sign counter and backup state, so this refuses an
+        // assertion that was verified against older ones.
         LoginProof::Passkey { used, .. } => affected(
             sqlx::query(
                 "UPDATE user_passkeys SET passkey_json = ?, last_used_at = ? \
