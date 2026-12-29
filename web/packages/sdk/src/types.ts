@@ -581,7 +581,7 @@ export type PatchServiceRequest = {
   proxy_config?: ProxyConfigInput;
   oauth_client?: PatchOAuthClientInput;
   enabled?: boolean;
-  /** `409` unless this is still the Service's revision. Take it from `previewServiceEdit`. */
+  /** `409` unless this is still the Service's revision. Take it from the `ServiceDto` the User was shown. */
   expected_service_revision?: string;
 };
 
@@ -599,7 +599,7 @@ export type ServiceEditPreviewRequest = Omit<PatchServiceRequest, "oauth_client"
 export type CredentialKind = "generic_login" | "oauth21_client" | "oauth21_tokens" | "ssh_ca_key" | "static_secret";
 /** What an edit would cost if it were saved now. The counts can change until it is. */
 export type ServiceEditPreviewResponse = {
-  /** Send it back as `expected_service_revision` when saving. */
+  /** If this is not the revision of the Service the User was shown, load it again instead of saving. */
   service_revision: string;
   /** The Service could reach a host it cannot reach now. */
   hosts_widened: boolean;
@@ -609,6 +609,8 @@ export type ServiceEditPreviewResponse = {
   invalidated_credential_kinds: CredentialKind[];
   /** The static OAuth client is among them. */
   oauth_client_cleared: boolean;
+  /** The static OAuth client has a secret, and the one that would replace it has none. */
+  oauth_client_secret_cleared: boolean;
   /** OAuth enrollments under way would have to be started again. */
   oauth_flows_cleared: boolean;
   discovered_tools_cleared: boolean;

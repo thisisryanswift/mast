@@ -210,9 +210,9 @@ export const editPreviews: ServiceEditPreviewRequest[] = [
 export const previewedSecret: ServiceEditPreviewRequest = { oauth_client: { client_id: "c", client_secret: "x" } };
 // @ts-expect-error and nothing can be saved without it
 export const savedWithheld: PatchServiceRequest = { oauth_client: { client_id: "c", client_secret_withheld: true } };
-export const saveReviewed = (preview: ServiceEditPreviewResponse): PatchServiceRequest => ({
+export const saveReviewed = (shown: ServiceDto): PatchServiceRequest => ({
   enabled: true,
-  expected_service_revision: preview.service_revision,
+  expected_service_revision: shown.service_revision,
 });
 
 export const lostLogin = (preview: ServiceEditPreviewResponse): boolean =>

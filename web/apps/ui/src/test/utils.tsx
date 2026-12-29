@@ -69,17 +69,18 @@ export function renderWithAuth(ui: ReactElement, api: ApiClient, route: string, 
   );
 }
 
-/** An edit that costs nothing, but for `over`. The Credential flags follow from the kinds. */
+/** An edit of `service()` that costs nothing, but for `over`. The Credential flags follow from the kinds. */
 export function editImpact(
   over: Partial<Omit<ServiceEditPreviewResponse, "credentials_invalidated" | "oauth_client_cleared">> = {},
 ): ServiceEditPreviewResponse {
   const kinds = over.invalidated_credential_kinds ?? [];
   return {
-    service_revision: "rev-1",
+    service_revision: "s1",
     hosts_widened: false,
     credentials_invalidated: kinds.length > 0,
     invalidated_credential_kinds: kinds,
     oauth_client_cleared: kinds.includes("oauth21_client"),
+    oauth_client_secret_cleared: false,
     oauth_flows_cleared: false,
     discovered_tools_cleared: false,
     active_leases_revoked: 0,

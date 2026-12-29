@@ -144,6 +144,7 @@ describe("MastAdminClient", () => {
     credentials_invalidated: true,
     invalidated_credential_kinds: ["generic_login", "oauth21_client"],
     oauth_client_cleared: true,
+    oauth_client_secret_cleared: false,
     oauth_flows_cleared: false,
     discovered_tools_cleared: false,
     active_leases_revoked: 0,
@@ -156,8 +157,8 @@ describe("MastAdminClient", () => {
     const oauth_client = { client_id: "c", client_secret: "never-previewed", token_auth_method: "basic" as const };
     const edit = { display_name: "New", oauth_client };
 
-    const { service_revision } = await c.previewServiceEdit("s/1", edit);
-    await c.patchService("s/1", { ...edit, expected_service_revision: service_revision });
+    await c.previewServiceEdit("s/1", edit);
+    await c.patchService("s/1", { ...edit, expected_service_revision: "rev" });
 
     const [preview, patch] = fetch.mock.calls;
     expect(`${preview![1]!.method} ${preview![0]}`).toBe(`POST ${BASE}/api/v1/services/s%2F1/edit-preview`);
@@ -188,6 +189,14 @@ describe("MastAdminClient", () => {
       return new MastAdminClient({ baseUrl: BASE, fetch }).previewServiceEdit("s1", { enabled: false });
     };
     await expect(preview({ ...impact, added_later: 1 })).resolves.toEqual(impact);
+    const secretOnly = {
+      ...impact,
+      credentials_invalidated: false,
+      invalidated_credential_kinds: [],
+      oauth_client_cleared: false,
+      oauth_client_secret_cleared: true,
+    };
+    await expect(preview(secretOnly)).resolves.toEqual(secretOnly);
     const missing = Object.keys(impact).map((field) => ({ ...impact, [field]: undefined }));
     const wrong = [
       { service_revision: "" },
@@ -205,6 +214,8 @@ describe("MastAdminClient", () => {
       { credentials_invalidated: false },
       { invalidated_credential_kinds: [] },
       { oauth_client_cleared: false },
+      { oauth_client_secret_cleared: "true" },
+      { oauth_client_secret_cleared: true },
     ].map((change) => ({ ...impact, ...change }));
     for (const body of [{}, null, [], "ok", ...missing, ...wrong]) {
       await expect(preview(body), JSON.stringify(body)).rejects.toMatchObject({ code: "invalid_response" });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Route, Routes } from "react-router-dom";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { editImpact, renderWithApi, service, stubApi, vault } from "@/test/utils";
 import { ApiError, createApiClient, type ApiClient } from "@/lib/api";
@@ -18,6 +18,10 @@ const proxySvc = service({
   discovered_tools: [],
 });
 const sshSvc = service({ id: "ssh1", slug: "prod", display_name: "Prod SSH", service_kind: "ssh_target", auth_mode: "ssh_ca", upstream_url: null, mcp_transport: null });
+
+async function conflict() {
+  throw new ApiError(409, "conflict", "the Service changed since this edit was reviewed; review it again");
+}
 
 function renderPage(services: ServiceDto[], extra: Parameters<typeof stubApi>[0] = {}): ApiClient {
   const api = stubApi({
@@ -113,10 +117,13 @@ describe("ServicesPage — management", () => {
     expect(within(dialog).getByText(/rotate the credential after saving/i)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
-    expect(api.previewServiceEdit).toHaveBeenLastCalledWith("http1", { upstream_url: "https://api.other.test" });
+    expect(api.previewServiceEdit).toHaveBeenLastCalledWith("http1", {
+      upstream_url: "https://api.other.test",
+      expected_service_revision: "s1",
+    });
     expect(api.patchService).toHaveBeenCalledWith("http1", {
       upstream_url: "https://api.other.test",
-      expected_service_revision: "rev-1",
+      expected_service_revision: "s1",
     });
   });
 
@@ -152,7 +159,7 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
     expect(api.patchService).toHaveBeenCalledWith("td1", {
-      expected_service_revision: "rev-1",
+      expected_service_revision: "s1",
       proxy_config: { allowed_hosts: ["api.todoist.com", "*.todoist.com"] },
       oauth_client: {
         client_id: "cid-123",
@@ -271,7 +278,7 @@ describe("ServicesPage — management", () => {
     expect(within(dialog).getByText("Unsaved changes")).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
     expect(api.patchService).toHaveBeenCalledWith("td3", {
-      expected_service_revision: "rev-1",
+      expected_service_revision: "s1",
       oauth_client: {
         client_id: "cid-existing",
         preserve_client_secret: true,
@@ -307,7 +314,7 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
     expect(api.patchService).toHaveBeenCalledWith("td5", {
-      expected_service_revision: "rev-1",
+      expected_service_revision: "s1",
       oauth_client: {
         client_id: "cid-existing",
         preserve_client_secret: true,
@@ -354,7 +361,7 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
 
     expect(api.patchService).toHaveBeenCalledWith("td4", {
-      expected_service_revision: "rev-1",
+      expected_service_revision: "s1",
       oauth_client: {
         client_id: "cid-existing",
         scopes: ["data:read"],
@@ -513,29 +520,98 @@ describe("ServicesPage — management", () => {
     expect(api.patchService).toHaveBeenCalledTimes(1);
   });
 
-  it("previews again when the Service changed after the preview", async () => {
-    let revision = 1;
+  /** Previews that answer only when told to. */
+  function deferredPreviews() {
+    const pending: ((impact: ServiceEditPreviewResponse) => void)[] = [];
+    const previewServiceEdit = () => new Promise<ServiceEditPreviewResponse>((resolve) => pending.push(resolve));
+    const answer = (impact = editImpact()) => act(async () => pending.forEach((resolve) => resolve(impact)));
+    return { previewServiceEdit, pending, answer };
+  }
+
+  it.each<[string, (dialog: ReturnType<typeof within>) => unknown]>([
+    ["Cancel", (dialog) => userEvent.click(dialog.getByRole("button", { name: "Cancel" }))],
+    ["the close button", (dialog) => userEvent.click(dialog.getByRole("button", { name: "Close" }))],
+    ["Escape", () => userEvent.keyboard("{Escape}")],
+    ["leaving the page", () => cleanup()],
+  ])("does not save after %s while the impact is checked", async (_way, leave) => {
+    const { previewServiceEdit, pending, answer } = deferredPreviews();
+    const { api, dialog, save } = await moveOpenAi({ previewServiceEdit });
+    await save();
+    await waitFor(() => expect(pending).not.toHaveLength(0));
+    await leave(dialog);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await answer();
+    expect(api.patchService).not.toHaveBeenCalled();
+  });
+
+  it("does not save a client secret that was edited while the impact is checked", async () => {
+    const { previewServiceEdit, pending, answer } = deferredPreviews();
+    const svc = service({ id: "cs1", display_name: "Secretive", has_credential: false });
+    const api = renderPage([svc], { previewServiceEdit, patchService: async () => ({ service: svc }) });
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Secretive" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit Secretive" }));
+    const save = () => userEvent.click(dialog.getByRole("button", { name: /save changes/i }));
+    await userEvent.type(dialog.getByLabelText("Client ID"), "cid");
+    await userEvent.type(dialog.getByLabelText(/client secret/i), "dummy");
+    await save();
+    await waitFor(() => expect(pending).not.toHaveLength(0));
+    // The preview is not told the secret, so for it this is the same edit.
+    await userEvent.type(dialog.getByLabelText(/client secret/i), "2");
+    await answer();
+    expect(await dialog.findByText(/the form changed while its impact was checked/i)).toBeInTheDocument();
+    expect(api.patchService).not.toHaveBeenCalled();
+
+    await save();
+    expect(api.patchService).toHaveBeenCalledTimes(1);
+    expect(api.patchService).toHaveBeenCalledWith("cs1", {
+      oauth_client: { client_id: "cid", client_secret: "dummy2" },
+      expected_service_revision: "s1",
+    });
+  });
+
+  it("does not save when the preview turns out to be about another revision", async () => {
+    const { previewServiceEdit, pending, answer } = deferredPreviews();
+    const { api, dialog, save } = await moveOpenAi({ previewServiceEdit });
+    await save();
+    await waitFor(() => expect(pending).not.toHaveLength(0));
+    await answer(editImpact({ service_revision: "s2" }));
+    expect(await dialog.findByText("This Service changed since you opened it")).toBeInTheDocument();
+    // Neither now nor by insisting, and whatever else is typed.
+    await save();
+    await userEvent.type(dialog.getByLabelText("Display name"), "!");
+    await save();
+    expect(dialog.getByText(/nothing was saved, because this service changed/i)).toBeInTheDocument();
+    expect(api.patchService).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Parameters<typeof stubApi>[0], number]>([
+    ["preview", { previewServiceEdit: conflict }, 0],
+    ["PATCH", { patchService: conflict }, 1],
+  ])("starts over from the current Service after a 409 from the %s", async (_from, extra, patches) => {
+    const current = { ...proxySvc, upstream_url: "https://moved.example.com", service_revision: "s2" };
+    const { api, dialog, save } = await moveOpenAi({ ...extra, getService: async () => ({ service: current }) });
+    await save();
+    expect(await dialog.findByText("This Service changed since you opened it")).toBeInTheDocument();
+    await save();
+    expect(api.patchService).toHaveBeenCalledTimes(patches);
+
+    await userEvent.click(dialog.getByRole("button", { name: "Reload Service" }));
+    await waitFor(() => expect(screen.queryByText("This Service changed since you opened it")).not.toBeInTheDocument());
+    const reloaded = within(screen.getByRole("dialog", { name: "Edit OpenAI" }));
+    expect(reloaded.getByLabelText("Upstream URL")).toHaveValue("https://moved.example.com");
+  });
+
+  it("asks before a static OAuth client loses its secret", async () => {
     const { api, dialog, save } = await moveOpenAi({
-      previewServiceEdit: async () =>
-        editImpact({ service_revision: `rev-${revision}`, active_leases_revoked: revision }),
-      patchService: async (_id: string, edit: PatchServiceRequest) => {
-        if (edit.expected_service_revision === "rev-1") {
-          revision = 2;
-          throw new ApiError(409, "conflict", "the Service changed since this edit was reviewed; review it again");
-        }
-        return { service: proxySvc };
-      },
+      previewServiceEdit: async () => editImpact({ oauth_client_secret_cleared: true }),
     });
-    expect(await dialog.findByText("Revokes 1 active Lease.")).toBeInTheDocument();
     await save();
-    expect(await dialog.findByText(/changed since this edit was reviewed/i)).toBeInTheDocument();
-    expect(await dialog.findByText("Revokes 2 active Leases.")).toBeInTheDocument();
+    expect(
+      await dialog.findByText("Deletes the client secret of the stored static OAuth client, which becomes a public client."),
+    ).toBeInTheDocument();
+    expect(api.patchService).not.toHaveBeenCalled();
     await save();
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(api.patchService).toHaveBeenLastCalledWith("http1", {
-      upstream_url: "https://api.other.test",
-      expected_service_revision: "rev-2",
-    });
+    expect(api.patchService).toHaveBeenCalledTimes(1);
   });
 
   it("shows Refresh token stored, Unlock to check, and Credential expired appropriately for OAuth Services", async () => {

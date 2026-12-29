@@ -218,7 +218,7 @@ export function ServicesPage() {
         />
       )}
       <ConnectOAuthDialog service={connecting} onClose={() => setConnecting(null)} onConnected={replace} />
-      <EditServiceDialog service={editing} onClose={() => setEditing(null)} onSaved={replace} />
+      <EditServiceDialog service={editing} onClose={() => setEditing(null)} onSaved={replace} onReloaded={setEditing} />
       <RotateCredentialDialog service={rotating} onClose={() => setRotating(null)} onRotated={replace} />
       <ConfirmDialog
         open={!!deleting}

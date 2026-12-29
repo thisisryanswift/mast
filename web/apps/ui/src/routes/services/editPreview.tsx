@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { serviceEditPreviewRequest } from "@mast/sdk";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
-import { errorMessage } from "@/lib/api";
-import type { CredentialKind, PatchServiceRequest, ServiceEditPreviewResponse } from "@/lib/types";
+import { Button } from "@/components/ui/button";
+import { ApiError, errorMessage } from "@/lib/api";
+import { useAction } from "@/lib/hooks";
+import type { CredentialKind, PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse } from "@/lib/types";
 
 const TYPING_PAUSE_MS = 400;
 
@@ -23,6 +25,8 @@ function effectsOf(impact: ServiceEditPreviewResponse): string[] {
   return [
     impact.hosts_widened && "Lets this Service reach a host it cannot reach now.",
     ...impact.invalidated_credential_kinds.map((kind) => LOST_CREDENTIAL[kind]),
+    impact.oauth_client_secret_cleared &&
+      "Deletes the client secret of the stored static OAuth client, which becomes a public client.",
     impact.active_leases_revoked > 0 && `Revokes ${count(impact.active_leases_revoked, "active Lease")}.`,
     impact.pending_approvals_expired > 0 &&
       `Expires ${count(impact.pending_approvals_expired, "pending Approval Request")}.`,
@@ -34,12 +38,21 @@ function effectsOf(impact: ServiceEditPreviewResponse): string[] {
 /** The server's answer for one edit, or why there is none. `effects` is what is shown and gated. */
 type Answer = { edit: string } & ({ impact: ServiceEditPreviewResponse; effects: string[] } | { error: string });
 
+const isConflict = (e: unknown) => e instanceof ApiError && e.code === "conflict";
+
+const STALE = "Nothing was saved, because this Service changed since you opened it.";
+
 /**
  * What the server says `edit` would cost, asked again whenever typing pauses. `null` is no edit.
  * `review` is what stands between a User and saving something they were not told about.
+ *
+ * All of it is about `service` as it was loaded. Once the server has another revision, `stale`
+ * stays set: the form shows a Service that no longer exists, so nothing in it can be saved.
  */
-export function useEditPreview(serviceId: string, edit: PatchServiceRequest | null) {
+export function useEditPreview(service: ServiceDto, edit: PatchServiceRequest | null) {
   const api = useApi();
+  const { id, service_revision } = service;
+  const [stale, setStale] = useState(false);
   const [answer, setAnswer] = useState<Answer | null>(null);
   // Identifies the edit without holding its client secret.
   const current = edit && JSON.stringify(serviceEditPreviewRequest(edit));
@@ -56,9 +69,15 @@ export function useEditPreview(serviceId: string, edit: PatchServiceRequest | nu
     const mine = ++issued.current;
     let result: Answer;
     try {
-      const impact = await api.previewServiceEdit(serviceId, edit);
+      const impact = await api.previewServiceEdit(id, { ...edit, expected_service_revision: service_revision });
+      if (impact.service_revision !== service_revision) throw new ApiError(409, "conflict", STALE);
       result = { edit: current, impact, effects: effectsOf(impact) };
     } catch (e) {
+      if (isConflict(e)) {
+        // True whatever else was asked meanwhile.
+        setStale(true);
+        throw new Error(STALE);
+      }
       result = { edit: current, error: errorMessage(e) };
     }
     if (mine < settled.current || latest.current.current !== current) {
@@ -67,28 +86,50 @@ export function useEditPreview(serviceId: string, edit: PatchServiceRequest | nu
     settled.current = mine;
     setAnswer(result);
     return result;
-  }, [api, serviceId]);
-
-  const refresh = useCallback(() => void ask().catch(() => {}), [ask]);
+  }, [api, id, service_revision]);
 
   useEffect(() => {
-    if (!current) return;
-    const t = setTimeout(refresh, TYPING_PAUSE_MS);
+    if (!current || stale) return;
+    const t = setTimeout(() => void ask().catch(() => {}), TYPING_PAUSE_MS);
     return () => clearTimeout(t);
-  }, [current, refresh]);
+  }, [current, stale, ask]);
 
-  /** The impact of the edit, once it has been shown. Throws if it is unknown or was not. */
-  const review = async (): Promise<ServiceEditPreviewResponse> => {
-    if (answer?.edit === current && "impact" in answer) return answer.impact;
+  /** Resolves once the impact of the edit is known and has been shown. Throws otherwise. */
+  const review = async (): Promise<void> => {
+    if (stale) throw new Error(STALE);
+    if (answer?.edit === current && "impact" in answer) return;
     const result = await ask();
     // Why is shown with the impact.
     if ("error" in result) throw new Error("Nothing was saved, because the impact of this change is unknown.");
     if (result.effects.length > 0) throw new Error("Nothing was saved yet. Review the impact below, then save again.");
-    return result.impact;
+  };
+
+  /** What a failed save means. A conflict is a Service that changed after the preview. */
+  const refused = (e: unknown): unknown => {
+    if (!isConflict(e)) return e;
+    setStale(true);
+    return new Error(STALE);
   };
 
   // The previous answer stays until the next one, so that a warning does not flicker.
-  return { answer: current ? answer : null, review, refresh };
+  return { answer: current && !stale ? answer : null, stale, review, refused };
+}
+
+/** Offers the only way on from a stale form. */
+export function StaleServiceAlert({ onReload }: { onReload: () => Promise<void> }) {
+  const reload = useAction(onReload);
+  return (
+    <Alert tone="danger" title="This Service changed since you opened it">
+      <p>
+        What you see here is out of date, so it cannot be saved. Reload the Service and make your changes again; the ones
+        you made here are discarded.
+      </p>
+      {reload.error && <p className="mt-1 font-medium">{reload.error}</p>}
+      <Button className="mt-2" loading={reload.pending} onClick={() => void reload.run()}>
+        Reload Service
+      </Button>
+    </Alert>
+  );
 }
 
 export function EditImpactAlert({ answer }: { answer: Answer | null }) {

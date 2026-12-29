@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
 import { Dialog } from "@/components/ui/dialog";
@@ -8,7 +8,6 @@ import { Alert } from "@/components/ui/alert";
 import { Field, Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
-import { ApiError } from "@/lib/api";
 import { splitList } from "@/lib/format";
 import { useAction } from "@/lib/hooks";
 import type {
@@ -22,7 +21,7 @@ import type {
 import { BreakGlassToggle } from "./AddService";
 import { OAuthClientFields, patchOAuthClientInput } from "./OAuthClientFields";
 import { SshCaKeyPanel } from "./SshCaKey";
-import { EditImpactAlert, useEditPreview } from "./editPreview";
+import { EditImpactAlert, StaleServiceAlert, useEditPreview } from "./editPreview";
 
 /** Which credential shape `PUT /services/:id/credential` expects for this Service. */
 type RotationKind = "ssh_ca" | "generic_login" | "static_secret" | null;
@@ -38,24 +37,42 @@ export function EditServiceDialog({
   service,
   onClose,
   onSaved,
+  onReloaded,
 }: {
   service: ServiceDto | null;
   onClose: () => void;
+  /** The list has a newer version of a Service. */
   onSaved: (s: ServiceDto) => void;
+  /** Edit this version of the Service instead of the one opened. */
+  onReloaded: (s: ServiceDto) => void;
 }) {
+  const [reloads, setReloads] = useState(0);
   // Unmount inner panel when closed so typed secrets never persist in React state across closes.
   if (!service) return null;
-  return <EditServicePanel key={service.id} service={service} onClose={onClose} onSaved={onSaved} />;
+  return (
+    <EditServicePanel
+      key={`${service.id}:${reloads}`}
+      service={service}
+      onClose={onClose}
+      onSaved={onSaved}
+      onReloaded={(s) => {
+        setReloads((n) => n + 1);
+        onReloaded(s);
+      }}
+    />
+  );
 }
 
 function EditServicePanel({
   service,
   onClose,
   onSaved,
+  onReloaded,
 }: {
   service: ServiceDto;
   onClose: () => void;
   onSaved: (s: ServiceDto) => void;
+  onReloaded: (s: ServiceDto) => void;
 }) {
   const api = useApi();
   const oauthPanelId = useId();
@@ -81,7 +98,23 @@ function EditServicePanel({
     issuer: initialOAuth?.issuer ?? "",
   });
 
+  /** Counts what is typed or chosen, so that a save can tell whether its draft is still the one shown. */
+  const inputs = useRef(0);
+  const input = (change: Partial<typeof f>) => {
+    inputs.current += 1;
+    setF((s) => ({ ...s, ...change }));
+  };
+  // Set on every way out: Cancel, Escape, the close button, and leaving the page.
+  const closed = useRef(false);
+  useEffect(() => {
+    closed.current = false;
+    return () => {
+      closed.current = true;
+    };
+  }, []);
+
   const close = () => {
+    closed.current = true;
     setF((s) => ({ ...s, client_secret: "" }));
     onClose();
   };
@@ -163,37 +196,47 @@ function EditServicePanel({
   } catch (e) {
     incomplete = e;
   }
-  const preview = useEditPreview(service.id, edit);
+  const preview = useEditPreview(service, edit);
 
   const save = useAction(async () => {
     if (incomplete) throw incomplete;
     if (!edit) return close();
-    const { service_revision } = await preview.review();
-    try {
-      onSaved((await api.patchService(service.id, { ...edit, expected_service_revision: service_revision })).service);
-    } catch (e) {
-      // Someone else changed the Service: show what the edit costs now before it is tried again.
-      if (e instanceof ApiError && e.code === "conflict") preview.refresh();
-      throw e;
+    const draft = inputs.current;
+    await preview.review();
+    if (closed.current) return;
+    if (inputs.current !== draft) {
+      throw new Error("Nothing was saved, because the form changed while its impact was checked. Save again.");
     }
-    close();
+    try {
+      const body = { ...edit, expected_service_revision: service.service_revision };
+      onSaved((await api.patchService(service.id, body)).service);
+    } catch (e) {
+      throw preview.refused(e);
+    }
+    if (!closed.current) close();
   });
+
+  const reload = async () => {
+    const { service: current } = await api.getService(service.id);
+    onSaved(current);
+    if (!closed.current) onReloaded(current);
+  };
 
   return (
     <Dialog open onClose={close} size={isOAuth || isHttp ? "lg" : "md"} title={`Edit ${service.display_name}`} description={<code className="font-mono">{service.vault_slug}/{service.slug}</code>}>
       <ActionForm action={save} submit="Save changes" onCancel={close}>
         <Field label="Display name">
-          {(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}
+          {(id) => <Input id={id} required value={f.display_name} onChange={(e) => input({ display_name: e.target.value })} />}
         </Field>
         {hasUrl && (
           <Field label="Upstream URL">
-            {(id) => <Input id={id} type="url" required value={f.upstream_url} onChange={(e) => setF((s) => ({ ...s, upstream_url: e.target.value }))} />}
+            {(id) => <Input id={id} type="url" required value={f.upstream_url} onChange={(e) => input({ upstream_url: e.target.value })} />}
           </Field>
         )}
         {service.service_kind === "mcp_remote" && (
           <Field label="Transport">
             {(id) => (
-              <Select id={id} value={f.mcp_transport} onChange={(e) => setF((s) => ({ ...s, mcp_transport: e.target.value as McpTransport }))}>
+              <Select id={id} value={f.mcp_transport} onChange={(e) => input({ mcp_transport: e.target.value as McpTransport })}>
                 <option value="auto">Auto-detect</option>
                 <option value="streamable_http">Streamable HTTP</option>
                 <option value="legacy_sse">Legacy SSE</option>
@@ -210,7 +253,7 @@ function EditServicePanel({
                   className="font-mono"
                   placeholder="api.example.com, *.example.com"
                   value={f.allowed_hosts}
-                  onChange={(e) => setF((s) => ({ ...s, allowed_hosts: e.target.value }))}
+                  onChange={(e) => input({ allowed_hosts: e.target.value })}
                 />
               )}
             </Field>
@@ -221,7 +264,7 @@ function EditServicePanel({
                   className="font-mono"
                   placeholder="/api/v1"
                   value={f.path_prefix}
-                  onChange={(e) => setF((s) => ({ ...s, path_prefix: e.target.value }))}
+                  onChange={(e) => input({ path_prefix: e.target.value })}
                 />
               )}
             </Field>
@@ -262,7 +305,7 @@ function EditServicePanel({
                 )}
                 <OAuthClientFields
                   value={f}
-                  onChange={(change) => setF((s) => ({ ...s, ...change }))}
+                  onChange={input}
                   secret={
                     <>
                       <Field
@@ -282,7 +325,7 @@ function EditServicePanel({
                             autoComplete="off"
                             placeholder={canPreserveExistingSecret ? "•••••••• (unchanged)" : ""}
                             value={f.client_secret}
-                            onChange={(e) => setF((s) => ({ ...s, client_secret: e.target.value, clear_client_secret: false }))}
+                            onChange={(e) => input({ client_secret: e.target.value, clear_client_secret: false })}
                           />
                         )}
                       </Field>
@@ -291,7 +334,7 @@ function EditServicePanel({
                           <input
                             type="checkbox"
                             checked={f.clear_client_secret}
-                            onChange={(e) => setF((s) => ({ ...s, clear_client_secret: e.target.checked }))}
+                            onChange={(e) => input({ clear_client_secret: e.target.checked })}
                           />
                           Clear stored client secret (switch to public PKCE client)
                         </label>
@@ -303,17 +346,17 @@ function EditServicePanel({
             )}
           </div>
         )}
-        <EditImpactAlert answer={preview.answer} />
+        {preview.stale ? <StaleServiceAlert onReload={reload} /> : <EditImpactAlert answer={preview.answer} />}
         <Field label="Audit redaction">
           {(id) => (
-            <Select id={id} value={f.audit_redaction_mode} onChange={(e) => setF((s) => ({ ...s, audit_redaction_mode: e.target.value as AuditRedactionMode }))}>
+            <Select id={id} value={f.audit_redaction_mode} onChange={(e) => input({ audit_redaction_mode: e.target.value as AuditRedactionMode })}>
               <option value="truncated_scrubbed">Truncated + scrubbed values</option>
               <option value="keys_only">Argument keys only</option>
             </Select>
           )}
         </Field>
         <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={f.enabled} onChange={(e) => setF((s) => ({ ...s, enabled: e.target.checked }))} />
+          <input type="checkbox" checked={f.enabled} onChange={(e) => input({ enabled: e.target.checked })} />
           Enabled (disabled Services refuse all Agent calls)
         </label>
       </ActionForm>

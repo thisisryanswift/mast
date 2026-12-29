@@ -49,6 +49,7 @@ export function parseServiceEditPreview(body: unknown): ServiceEditPreviewRespon
       (v): v is CredentialKind[] => Array.isArray(v) && v.every(isKind) && new Set(v).size === v.length,
     ),
     oauth_client_cleared: flag("oauth_client_cleared"),
+    oauth_client_secret_cleared: flag("oauth_client_secret_cleared"),
     oauth_flows_cleared: flag("oauth_flows_cleared"),
     discovered_tools_cleared: flag("discovered_tools_cleared"),
     active_leases_revoked: read("active_leases_revoked", isCount),
@@ -57,5 +58,7 @@ export function parseServiceEditPreview(body: unknown): ServiceEditPreviewRespon
   const kinds = preview.invalidated_credential_kinds;
   if (preview.credentials_invalidated !== kinds.length > 0) throw invalid("credentials_invalidated");
   if (preview.oauth_client_cleared !== kinds.includes("oauth21_client")) throw invalid("oauth_client_cleared");
+  // A deleted client is not one that lost its secret.
+  if (preview.oauth_client_cleared && preview.oauth_client_secret_cleared) throw invalid("oauth_client_secret_cleared");
   return preview;
 }
