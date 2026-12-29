@@ -54,9 +54,10 @@ async fn enabled_totp(
         .map_err(map_sqlx)
 }
 
-/// Whether `proof` is still enough to log the User of `s` in, recording the use of a Passkey.
-/// Only means something, and may only be kept, in the write transaction that inserts `s`.
-async fn proof_holds(
+/// Checks that `proof` is still enough to log the User of `s` in, and records the use of a
+/// Passkey. Returns whether it is. Only means something, and may only be committed, in the write
+/// transaction that inserts `s`.
+async fn apply_login_proof(
     conn: &mut SqliteConnection,
     s: &UserSession,
     proof: &LoginProof<'_>,
@@ -375,7 +376,7 @@ impl UserRepo for SqliteStore {
         }
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
-        if !proof_holds(&mut tx, s, proof).await? {
+        if !apply_login_proof(&mut tx, s, proof).await? {
             return Ok(false);
         }
         insert_session(&mut tx, s).await?;
@@ -640,5 +641,51 @@ impl UserRepo for SqliteStore {
                 .execute(self.pool())
                 .await,
         )
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[async_trait]
+impl crate::traits::UserTestSupport for SqliteStore {
+    async fn hold_user_change(
+        &self,
+        user_id: &UserId,
+        change: crate::traits::UserChange<'_>,
+    ) -> MastResult<crate::traits::HeldWrite> {
+        use crate::traits::UserChange::*;
+        let id = user_id.as_str();
+        let query = match change {
+            DisplayName(name) => {
+                sqlx::query("UPDATE users SET display_name = ? WHERE id = ?").bind(name)
+            }
+            Disabled => sqlx::query("UPDATE users SET disabled_at = ? WHERE id = ?").bind(now_ms()),
+            PasswordHash(hash) => {
+                sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash)
+            }
+            StrongAuthRequired => {
+                sqlx::query("UPDATE users SET require_strong_auth = 1 WHERE id = ?")
+            }
+            PasskeyState(json) => {
+                sqlx::query("UPDATE user_passkeys SET passkey_json = ? WHERE user_id = ?")
+                    .bind(json)
+            }
+            PasskeysDeleted => sqlx::query("DELETE FROM user_passkeys WHERE user_id = ?"),
+            Totp {
+                secret_enc,
+                enabled,
+            } => sqlx::query(
+                "INSERT INTO user_totp (suite_id, secret_enc, enabled, created_at, user_id) \
+                 VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET \
+                 secret_enc = excluded.secret_enc, enabled = excluded.enabled",
+            )
+            .bind(CryptoSuiteId::XChaCha20Poly1305V1.as_str())
+            .bind(secret_enc)
+            .bind(enabled)
+            .bind(now_ms()),
+            TotpDeleted => sqlx::query("DELETE FROM user_totp WHERE user_id = ?"),
+        };
+        let mut tx = self.begin_immediate().await?;
+        exec_done(query.bind(id).execute(&mut *tx).await)?;
+        Ok(crate::traits::HeldWrite(tx))
     }
 }

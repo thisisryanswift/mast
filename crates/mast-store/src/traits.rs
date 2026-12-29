@@ -149,7 +149,7 @@ pub trait UserRepo: Send + Sync {
     async fn delete_passkey(&self, user_id: &UserId, id: &PasskeyId) -> MastResult<bool>;
 
     /// Inserts `session` unconditionally, for a User who was authenticated by something other
-    /// than a [`LoginProof`]: creating the account, or an identity provider.
+    /// than a [`LoginProof`]: accepting an invite or initial setup, or an identity provider.
     async fn create_session(&self, session: &UserSession) -> MastResult<()>;
     /// Inserts `session` if `proof` still holds, checking everything the proof relied on in the
     /// same `BEGIN IMMEDIATE` transaction:
@@ -947,6 +947,51 @@ pub trait MfaRepo: Send + Sync {
         expected_secret_enc: Option<&[u8]>,
         enforce_strong_auth_policy: bool,
     ) -> MastResult<bool>;
+}
+
+/// Something that can happen to a User while they log in. For [`UserTestSupport`].
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+pub enum UserChange<'a> {
+    DisplayName(&'a str),
+    Disabled,
+    /// `None` leaves the User without a password.
+    PasswordHash(Option<&'a str>),
+    StrongAuthRequired,
+    /// The serialized state of every Passkey of the User.
+    PasskeyState(&'a str),
+    PasskeysDeleted,
+    /// Replaces any TOTP secret the User has. It is a pending setup unless `enabled`.
+    Totp {
+        secret_enc: &'a [u8],
+        enabled: bool,
+    },
+    TotpDeleted,
+}
+
+/// An open write transaction. Dropping it rolls it back.
+#[cfg(feature = "test-support")]
+pub struct HeldWrite(pub(crate) sqlx::Transaction<'static, sqlx::Sqlite>);
+
+#[cfg(feature = "test-support")]
+impl HeldWrite {
+    pub async fn commit(self) -> MastResult<()> {
+        self.0.commit().await.map_err(crate::error::map_sqlx)
+    }
+}
+
+/// Changes to a User that other writers have to wait for, for testing what those do when they
+/// lose the race. Never part of a production build.
+#[cfg(feature = "test-support")]
+#[async_trait]
+pub trait UserTestSupport: Send + Sync {
+    /// Makes `change` in a `BEGIN IMMEDIATE` transaction that stays open, so that nobody else
+    /// sees it or can write until [`HeldWrite::commit`]. Also makes changes no other trait can.
+    async fn hold_user_change(
+        &self,
+        user_id: &UserId,
+        change: UserChange<'_>,
+    ) -> MastResult<HeldWrite>;
 }
 
 /// Damage that no other trait can do to a stored TOTP secret, for testing that callers fail

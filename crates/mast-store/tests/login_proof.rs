@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,10 +11,11 @@ use common::*;
 use mast_core::*;
 use mast_store::*;
 
-/// Of the account as each proof was verified; `Change` replaces them.
+/// Of the User as each proof was verified; `CHANGES` replace them.
 const PASSWORD_HASH: &str = "$argon2id$v=19$placeholder";
 const PASSKEY: &str = "counter 1";
 const PASSKEY_USED: &str = "counter 2";
+const TOTP_SECRET: &[u8] = &[1];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Proved {
@@ -42,7 +44,7 @@ impl Proved {
     }
 }
 
-/// One account per case, set up so that `proved` is enough to log in.
+/// One User per case, set up so that `proved` is enough to log in.
 struct Login {
     user: User,
     session: UserSession,
@@ -51,12 +53,12 @@ struct Login {
 }
 
 impl Login {
-    async fn new(s: &SqliteStore, raw: &sqlx::SqlitePool, n: u8, proved: Proved) -> Self {
+    async fn new(s: &SqliteStore, n: u8, proved: Proved) -> Self {
         let user = user(&format!("user-{n}"));
         assert_eq!(user.password_hash.as_deref(), Some(PASSWORD_HASH));
         s.create_user(&user).await.unwrap();
         if matches!(proved, Totp | RecoveryCode) {
-            execute(raw, ENABLE_TOTP, &user.id).await;
+            enroll_totp(s, &user.id, TOTP_SECRET).await;
         }
         let row = UserPasskey {
             id: PasskeyId::new(),
@@ -93,7 +95,7 @@ impl Login {
         let code = |factor| LoginProof::Code {
             password_hash: PASSWORD_HASH,
             factor,
-            totp_secret_enc: &[1],
+            totp_secret_enc: TOTP_SECRET,
         };
         let passkey = |password_hash| LoginProof::Passkey {
             used: &self.passkey,
@@ -128,106 +130,160 @@ impl Login {
     }
 }
 
-/// A database that another connection can lock or tamper with.
-async fn shared(db: &TempDb) -> (SqliteStore, sqlx::SqlitePool) {
-    let store = SqliteStore::connect(&db.url()).await.unwrap();
-    let raw = sqlx::SqlitePool::connect(&db.url()).await.unwrap();
-    (store, raw)
+fn pending_totp(user_id: &UserId, secret_enc: &[u8]) -> UserTotp {
+    UserTotp {
+        user_id: user_id.clone(),
+        suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+        secret_enc: secret_enc.to_vec(),
+        enabled: false,
+        last_used_step: None,
+        setup_session_id: None,
+        failed_attempts: 0,
+        locked_until: None,
+        created_at: T0,
+        enabled_at: None,
+    }
 }
 
-async fn execute(raw: &sqlx::SqlitePool, sql: &'static str, user: &UserId) {
-    let done = sqlx::query(sql).bind(user.as_str()).execute(raw).await;
-    assert_eq!(done.unwrap().rows_affected(), 1, "{sql}");
+async fn enroll_totp(s: &SqliteStore, user_id: &UserId, secret_enc: &[u8]) {
+    let pending = pending_totp(user_id, secret_enc);
+    s.upsert_pending_totp(&pending).await.unwrap();
+    let no_session = SessionId::new();
+    let enabled = s.enable_user_totp_and_replace_recovery_codes(
+        user_id,
+        secret_enc,
+        1,
+        &[],
+        &no_session,
+        T0,
+        T0,
+    );
+    assert!(enabled.await.unwrap());
 }
 
-const ENABLE_TOTP: &str = "INSERT INTO user_totp (user_id, suite_id, secret_enc, enabled, \
-     created_at, enabled_at) VALUES (?, 'xchacha20poly1305-v1', x'01', 1, 1, 1)";
-
-struct Change {
-    name: &'static str,
-    sql: &'static str,
-    /// The proofs that no longer hold after it.
-    ends: &'static [Proved],
-}
-
-const CHANGES: &[Change] = &[
-    Change {
-        name: "nothing that matters",
-        sql: "UPDATE users SET display_name = 'New' WHERE id = ?",
-        ends: &[],
-    },
-    Change {
-        name: "User disabled",
-        sql: "UPDATE users SET disabled_at = 1 WHERE id = ?",
-        ends: &ALL,
-    },
-    Change {
-        name: "password changed",
-        sql: "UPDATE users SET password_hash = 'new' WHERE id = ?",
-        ends: &[Password, Totp, RecoveryCode, PasswordAndPasskey],
-    },
-    Change {
-        name: "password removed",
-        sql: "UPDATE users SET password_hash = NULL WHERE id = ?",
-        ends: &[Password, Totp, RecoveryCode, PasswordAndPasskey],
-    },
-    Change {
-        name: "strong authentication required",
-        sql: "UPDATE users SET require_strong_auth = 1 WHERE id = ?",
-        ends: &[Password],
-    },
-    Change {
-        name: "Passkey removed",
-        sql: "DELETE FROM user_passkeys WHERE user_id = ?",
-        ends: &[Passkey, PasswordAndPasskey],
-    },
-    Change {
-        name: "Passkey state changed",
-        sql: "UPDATE user_passkeys SET passkey_json = 'counter 9' WHERE user_id = ?",
-        ends: &[Passkey, PasswordAndPasskey],
-    },
+/// What can happen since the proof was verified, and which proofs then no longer hold.
+const CHANGES: &[(UserChange, &[Proved])] = &[
+    (UserChange::DisplayName("New"), &[]),
+    (UserChange::Disabled, &ALL),
+    (
+        UserChange::PasswordHash(Some("new")),
+        &[Password, Totp, RecoveryCode, PasswordAndPasskey],
+    ),
+    (
+        UserChange::PasswordHash(None),
+        &[Password, Totp, RecoveryCode, PasswordAndPasskey],
+    ),
+    (UserChange::StrongAuthRequired, &[Password]),
+    (
+        UserChange::PasskeyState("counter 9"),
+        &[Passkey, PasswordAndPasskey],
+    ),
+    (UserChange::PasskeysDeleted, &[Passkey, PasswordAndPasskey]),
+    // The first or another enrollment, depending on the proof.
+    (
+        UserChange::Totp {
+            secret_enc: &[2],
+            enabled: true,
+        },
+        &[Password, Totp, RecoveryCode],
+    ),
+    (
+        UserChange::Totp {
+            secret_enc: TOTP_SECRET,
+            enabled: false,
+        },
+        &[Totp, RecoveryCode],
+    ),
+    (UserChange::TotpDeleted, &[Totp, RecoveryCode]),
 ];
 
-/// Starts `login` while a transaction that made `change` is still open, so that a check made
-/// before taking the write lock would see the account as it was.
-///
-/// Nothing tells when `login` starts to wait for the lock. If that takes longer than the
-/// delay, the change simply comes first, with the same outcome.
-async fn login_behind(
-    s: &SqliteStore,
-    raw: &sqlx::SqlitePool,
-    sql: &'static str,
-    login: &Login,
-) -> bool {
-    let mut writer = raw.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let query = sqlx::query(sql).bind(login.user.id.as_str());
-    let done = query.execute(&mut *writer).await.unwrap();
-    assert_eq!(done.rows_affected(), 1, "{sql}");
-    let commit = async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(!login.session_exists(s).await, "did not wait: {sql}");
-        writer.commit().await.unwrap();
-    };
-    tokio::join!(login.attempt(s), commit).0
+/// Makes `change` to the User of `login` the way the server does, where it can.
+async fn make(s: &SqliteStore, change: UserChange<'_>, login: &Login) {
+    let id = &login.user.id;
+    match change {
+        UserChange::DisplayName(_) | UserChange::Disabled | UserChange::PasswordHash(None) => {
+            let held = s.hold_user_change(id, change).await.unwrap();
+            held.commit().await.unwrap();
+        }
+        UserChange::PasswordHash(Some(hash)) => {
+            let change = PasswordChange {
+                user: login.user.clone(),
+                new_password_hash: hash.into(),
+                previous_pq_key: None,
+                new_pq_key: UserPqKey {
+                    user_id: id.clone(),
+                    key_version: 1,
+                    suite_id: CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
+                    public_key: "pub".into(),
+                    kdf_params_json: "{}".into(),
+                    encrypted_secret_key: vec![1; 8],
+                    created_at: T0,
+                    updated_at: T0,
+                },
+                keep_session: SessionId::new(),
+                audit_event: audit_event("password changed"),
+                now_ms: T0,
+            };
+            s.update_user_password_and_pq_key(change).await.unwrap();
+        }
+        UserChange::StrongAuthRequired => {
+            let required = s.set_user_require_strong_auth(id, true, None, T0);
+            required.await.unwrap();
+        }
+        UserChange::PasskeyState(json) => {
+            let used = s.update_passkey_usage(&login.passkey.id, json, T0 + 1);
+            used.await.unwrap();
+        }
+        UserChange::PasskeysDeleted => {
+            assert!(s.delete_passkey(id, &login.passkey.id).await.unwrap());
+        }
+        UserChange::Totp {
+            secret_enc,
+            enabled,
+        } => {
+            s.disable_user_mfa(id, None, false).await.unwrap();
+            if enabled {
+                enroll_totp(s, id, secret_enc).await;
+            } else {
+                let pending = pending_totp(id, secret_enc);
+                s.upsert_pending_totp(&pending).await.unwrap();
+            }
+        }
+        UserChange::TotpDeleted => {
+            s.disable_user_mfa(id, None, false).await.unwrap();
+        }
+    }
+}
+
+/// Starts `login` while another connection has made `change` and not committed it, so that a
+/// check made before taking the write lock would see the User as they were. Commits once the
+/// login had time to get there, and is still waiting.
+async fn attempt_during(s: &SqliteStore, change: UserChange<'_>, login: &Login) -> bool {
+    let held = s.hold_user_change(&login.user.id, change).await.unwrap();
+    let mut attempt = pin!(login.attempt(s));
+    let early = tokio::time::timeout(Duration::from_millis(30), &mut attempt).await;
+    assert!(early.is_err(), "did not wait for the lock: {change:?}");
+    held.commit().await.unwrap();
+    attempt.await
 }
 
 #[tokio::test]
 async fn a_change_since_the_proof_was_verified_ends_the_logins_that_relied_on_it() {
     let db = TempDb::new();
-    let (s, raw) = shared(&db).await;
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
     let mut n = 0;
-    for change in CHANGES {
+    for (change, ends) in CHANGES {
         for (proved, racing) in ALL.into_iter().flat_map(|p| [(p, false), (p, true)]) {
             n += 1;
-            let login = Login::new(&s, &raw, n, proved).await;
-            let case = format!("{proved:?}, {}, racing: {racing}", change.name);
+            let login = Login::new(&s, n, proved).await;
+            let case = format!("{proved:?}, {change:?}, racing: {racing}");
             let created = if racing {
-                login_behind(&s, &raw, change.sql, &login).await
+                attempt_during(&s, *change, &login).await
             } else {
-                execute(&raw, change.sql, &login.user.id).await;
+                make(&s, *change, &login).await;
                 login.attempt(&s).await
             };
-            let expected = !change.ends.contains(&proved);
+            let expected = !ends.contains(&proved);
             assert_eq!(created, expected, "{case}");
             assert_eq!(login.session_exists(&s).await, expected, "{case}");
             // Only a login may record the use of the Passkey, and only if it used it.
@@ -237,61 +293,24 @@ async fn a_change_since_the_proof_was_verified_ends_the_logins_that_relied_on_it
     }
 }
 
-/// Enrolling is not in `CHANGES`: the accounts of the code proofs already have TOTP.
+/// Otherwise anyone who knows the password could keep the User out by guessing codes.
 #[tokio::test]
-async fn enabling_totp_ends_only_the_password_alone() {
-    let db = TempDb::new();
-    let (s, raw) = shared(&db).await;
-    for (n, (proved, expected)) in [
-        (Password, false),
-        (Passkey, true),
-        (PasswordAndPasskey, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let login = Login::new(&s, &raw, n as u8 + 1, proved).await;
-        let created = login_behind(&s, &raw, ENABLE_TOTP, &login).await;
-        assert_eq!(created, expected, "{proved:?}");
-        assert_eq!(login.session_exists(&s).await, expected, "{proved:?}");
-    }
-}
-
-#[tokio::test]
-async fn a_code_ends_with_the_totp_enrollment_it_was_verified_against() {
-    const FAILED_ATTEMPT: &str = "UPDATE user_totp SET failed_attempts = 1 WHERE user_id = ?";
-    const REMOVED: &str = "DELETE FROM user_totp WHERE user_id = ?";
-    const REPLACED: &str = "UPDATE user_totp SET secret_enc = x'02' WHERE user_id = ?";
-    const NOT_CONFIRMED: &str = "UPDATE user_totp SET enabled = 0 WHERE user_id = ?";
-    let db = TempDb::new();
-    let (s, raw) = shared(&db).await;
-    let mut n = 0;
-    for (sql, expected) in [
-        (FAILED_ATTEMPT, true),
-        (REMOVED, false),
-        (REPLACED, false),
-        (NOT_CONFIRMED, false),
-    ] {
-        for proved in [Totp, RecoveryCode] {
-            n += 1;
-            let login = Login::new(&s, &raw, n, proved).await;
-            let created = login_behind(&s, &raw, sql, &login).await;
-            assert_eq!(created, expected, "{proved:?}: {sql}");
-            assert_eq!(
-                login.session_exists(&s).await,
-                expected,
-                "{proved:?}: {sql}"
-            );
-        }
+async fn a_wrong_code_does_not_end_a_login_whose_code_was_verified() {
+    let s = store().await;
+    for (n, proved) in [(1, Totp), (2, RecoveryCode)] {
+        let login = Login::new(&s, n, proved).await;
+        let failed = s.record_mfa_failure(&login.user.id, TOTP_SECRET, T0).await;
+        assert_eq!(failed.unwrap(), Some((1, None)));
+        assert!(login.attempt(&s).await, "{proved:?}");
     }
 }
 
 #[tokio::test]
 async fn only_one_login_can_change_a_passkey_from_the_same_state() {
     let db = TempDb::new();
-    let (s, raw) = shared(&db).await;
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
     for (n, proved) in [(1, Passkey), (2, PasswordAndPasskey)] {
-        let login = Arc::new(Login::new(&s, &raw, n, proved).await);
+        let login = Arc::new(Login::new(&s, n, proved).await);
         let mut tries = tokio::task::JoinSet::new();
         for hash in 0..8 {
             let (s, login) = (s.clone(), login.clone());
@@ -315,8 +334,8 @@ async fn only_one_login_can_change_a_passkey_from_the_same_state() {
 #[tokio::test]
 async fn a_passkey_whose_state_does_not_change_can_log_in_again() {
     let db = TempDb::new();
-    let (s, raw) = shared(&db).await;
-    let mut login = Login::new(&s, &raw, 1, Passkey).await;
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
+    let mut login = Login::new(&s, 1, Passkey).await;
     login.passkey.next_json = PASSKEY.into();
     assert!(login.attempt(&s).await);
     login.session.id = SessionId::new();
@@ -330,9 +349,9 @@ async fn a_passkey_whose_state_does_not_change_can_log_in_again() {
 #[tokio::test]
 async fn a_proof_is_only_good_for_the_user_and_step_up_it_is_about() {
     let db = TempDb::new();
-    let (s, raw) = shared(&db).await;
-    let mallory = Login::new(&s, &raw, 1, Passkey).await;
-    let alice = Login::new(&s, &raw, 2, Passkey).await;
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
+    let mallory = Login::new(&s, 1, Passkey).await;
+    let alice = Login::new(&s, 2, Passkey).await;
 
     // Another User's Passkey.
     let mut session = alice.session.clone();

@@ -1708,7 +1708,7 @@ async fn a_password_change_during_an_attempt_refuses_every_verified_factor() {
     }
 }
 
-/// As when an administrator resets the second factor of an account under attack.
+/// As when an administrator resets the second factor of a User under attack.
 #[tokio::test]
 async fn removing_totp_during_an_attempt_refuses_its_codes_but_not_a_passkey() {
     let mut h = Harness::start().await;

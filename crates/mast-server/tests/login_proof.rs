@@ -1,4 +1,4 @@
-//! What a password login answers when the account changes after the password was read, and
+//! What a password login answers when the User changes after the password was read, and
 //! before the session exists.
 
 use std::time::Duration;
@@ -21,7 +21,7 @@ fn with_one_blocking_thread(test: impl Future<Output = ()>) {
         .block_on(test);
 }
 
-/// Logs in with the right password, making `change` after the login has read the account and
+/// Logs in with the right password, making `change` after the login has read the User and
 /// before it verifies the password, which needs the blocking thread.
 async fn login_during(h: &Harness, change: impl AsyncFnOnce(User)) -> Reply {
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -31,7 +31,7 @@ async fn login_during(h: &Harness, change: impl AsyncFnOnce(User)) -> Reply {
     let body = json!({ "username": "alice", "password": PASSWORD });
     let login = h.req_with_cookie(Method::POST, "/auth/login", Some(body), None);
     let change = async {
-        // The login takes a permit once it has read the account.
+        // The login takes a permit once it has read the User.
         while kdfs.available_permits() == idle {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
