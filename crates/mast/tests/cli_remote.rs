@@ -1263,7 +1263,7 @@ async fn apply_refuses_a_service_listed_twice_however_its_vault_is_spelled() {
                "service_kind": "http_upstream", "upstream_url": "https://api.example.test"})
     };
     let path = std::env::temp_dir().join(format!("mast-twice-{}.json", mast_core::VaultId::new()));
-    for (first, second) in [("personal", id), ("new", "new")] {
+    for (first, second) in [("personal", id), ("new", "new"), ("new", " new ")] {
         let manifest = json!({
             "vaults": [{"slug": "new", "display_name": "New"}],
             "services": [service(first), service(second)],
@@ -2114,6 +2114,73 @@ mod sessions {
                                  "token_auth_method": "basic" });
             let expected = json!({ "oauth_client": client, "expected_service_revision": "r" });
             assert_eq!(sent, expected);
+        }
+    }
+
+    /// What is missing from a list gets created, and Vaults are saved before Services. So every
+    /// list has to make sense before the first of them is.
+    #[tokio::test]
+    async fn apply_saves_nothing_if_it_cannot_tell_which_services_exist() {
+        let vaults = json!({ "vaults": [{ "id": "v1", "slug": "ops", "display_name": "Old",
+                                          "unmatched_host_policy": "deny" }] });
+        let service = json!({ "id": "s1", "slug": "api", "service_revision": "r",
+                              "auth_mode": "none", "allowed_hosts": [] });
+        let services = json!({ "services": [service] });
+        let no_slug = json!({ "services": [service, { "id": "s2" }] });
+        let no_id = json!({ "vaults": [{ "id": 7, "slug": "ops" }] });
+        let none = json!({});
+        let (preview, invalid) = ("/services/s1/edit-preview", "sent an invalid list");
+        for (vaults, services, last, expected) in [
+            // The padded slug is the one that exists, so it is previewed. That is refused here.
+            (&vaults, &services, preview, "changed meanwhile"),
+            (&vaults, &none, "/vaults/v1/services", invalid),
+            (
+                &vaults,
+                &json!({ "services": null }),
+                "/vaults/v1/services",
+                invalid,
+            ),
+            (&vaults, &no_slug, "/vaults/v1/services", invalid),
+            (&none, &services, "/vaults", invalid),
+            (&no_id, &services, "/vaults", invalid),
+        ] {
+            let (vaults, services) = (vaults.to_string(), services.to_string());
+            let (base, requests) = mock(move |path, _| {
+                let conflict = r#"{"error":{"code":"conflict","message":"changed meanwhile"}}"#;
+                Some(match path {
+                    "/auth/me" => reply(200, me()),
+                    "/vaults" => reply(200, vaults.clone()),
+                    "/vaults/v1/services" => reply(200, services.clone()),
+                    "/services/s1/edit-preview" => reply(409, conflict),
+                    _ => reply(200, "{}"),
+                })
+            })
+            .await;
+            let m = Machine::with_cached_session(&base).await;
+            let manifest = m.dir.join("manifest.json");
+            let wanted = json!({
+                "vaults": [{ "slug": "ops", "display_name": "New" }],
+                "services": [{
+                    "vault": "ops", "slug": " api ", "display_name": "API",
+                    "service_kind": "http_upstream", "auth_mode": "none",
+                    "upstream_url": "https://api.example.test",
+                    "allowed_hosts": ["api.example.test"],
+                }],
+            });
+            std::fs::write(&manifest, wanted.to_string()).unwrap();
+            let args = ["apply", "-f", manifest.to_str().unwrap(), "--yes"];
+            let error = m.err(&args, &[]).await;
+            assert!(error.contains(expected), "{error}");
+            let seen = requests.lock().unwrap().clone();
+            assert_eq!(seen.last().unwrap(), last, "{seen:?}");
+            let reads = ["/auth/me", "/vaults", "/vaults/v1/services", preview];
+            assert!(
+                seen.iter().all(|path| reads.contains(&path.as_str())),
+                "{seen:?}"
+            );
+            // Planning reads `/vaults` once, and again to find the Vault. A POST would be one more.
+            let vaults = seen.iter().filter(|path| *path == "/vaults").count();
+            assert_eq!(vaults, if last == "/vaults" { 1 } else { 2 }, "{seen:?}");
         }
     }
 

@@ -229,13 +229,20 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path, args: ApplyArgs) -> Result<(
         std::fs::read_to_string(file)
             .map_err(|e| format!("could not read manifest {}: {e}", file.display()))?
     };
-    let manifest: Manifest = serde_json::from_str(&raw).map_err(|e| {
+    let mut manifest: Manifest = serde_json::from_str(&raw).map_err(|e| {
         format!(
             "invalid manifest JSON at line {} column {}",
             e.line(),
             e.column()
         )
     })?;
+
+    // The server trims these too, so that they name the same Vaults and Services everywhere.
+    let vaults = manifest.vaults.iter_mut().map(|vault| &mut vault.slug);
+    let services = manifest.services.iter_mut();
+    for name in vaults.chain(services.flat_map(|s| [&mut s.vault, &mut s.slug])) {
+        *name = name.trim().to_owned();
+    }
 
     // Looking needs no step-up.
     let step_up = if args.dry_run {
@@ -288,6 +295,22 @@ pub async fn apply(cfg: &RemoteConfig, file: &Path, args: ApplyArgs) -> Result<(
     .await
 }
 
+/// The Vaults or Services in a list from the server, called `kind`. An error if it is not a
+/// list, or if anything in it cannot be identified: what is missing from it gets created.
+fn listed<'a>(answer: &'a Value, kind: &str) -> Result<&'a [Value], String> {
+    let named = |item: &Value| {
+        ["id", "slug"].iter().all(|key| {
+            let text = item[key].as_str();
+            text.is_some_and(|text| !text.trim().is_empty())
+        })
+    };
+    answer[kind]
+        .as_array()
+        .filter(|items| items.iter().all(named))
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("the server sent an invalid list of {kind}"))
+}
+
 /// Creates missing Vaults and updates the name and host policy of existing ones.
 async fn apply_vaults(
     session: &Session,
@@ -295,11 +318,9 @@ async fn apply_vaults(
     summary: &mut Summary,
 ) -> Result<(), String> {
     let existing_vaults = session.call_json(Method::GET, "/vaults", None).await?;
+    let existing_vaults = listed(&existing_vaults, "vaults")?;
     for mv in wanted {
-        if let Some(found) = existing_vaults["vaults"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|v| v["slug"] == mv.slug))
-        {
+        if let Some(found) = existing_vaults.iter().find(|v| v["slug"] == mv.slug) {
             let vid = id_of(found, "vault")?;
             let needs_patch = found["display_name"] != mv.display_name
                 || found["unmatched_host_policy"] != mv.unmatched_host_policy;
@@ -339,10 +360,8 @@ async fn plan_services(session: &Session, manifest: &Manifest) -> Result<Vec<Ser
         return Ok(plans);
     }
     let vaults = session.call_json(Method::GET, "/vaults", None).await?;
-    let vault_exists = |slug: &str| {
-        let mut vaults = vaults["vaults"].as_array().into_iter().flatten();
-        vaults.any(|v| v["slug"] == slug)
-    };
+    let vaults = listed(&vaults, "vaults")?;
+    let vault_exists = |slug: &str| vaults.iter().any(|v| v["slug"] == slug);
     // By Vault ID, because a Vault can be named by its ID or its slug. One that the manifest
     // creates has no ID yet, and only its slug to go by.
     let mut seen = std::collections::HashSet::new();
@@ -355,7 +374,7 @@ async fn plan_services(session: &Session, manifest: &Manifest) -> Result<Vec<Ser
         };
         let vid = vault.as_ref().map(|v| id_of(v, "vault")).transpose()?;
         let key = (vid.is_some(), vid.unwrap_or(&ms.vault).to_owned());
-        if !seen.insert((key, ms.slug.trim())) {
+        if !seen.insert((key, &ms.slug)) {
             return Err(format!(
                 "the manifest lists the Service {} more than once",
                 printable(&service_name(ms))
@@ -365,13 +384,11 @@ async fn plan_services(session: &Session, manifest: &Manifest) -> Result<Vec<Ser
             plans.push(ServicePlan::Create);
             continue;
         };
-        let listed = session
+        let services = session
             .call_json(Method::GET, &format!("/vaults/{vid}/services"), None)
             .await?;
-        let existing = listed["services"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|s| s["slug"] == ms.slug));
-        plans.push(match existing {
+        let mut services = listed(&services, "services")?.iter();
+        plans.push(match services.find(|s| s["slug"] == ms.slug) {
             Some(service) => plan_edit(session, ms, service.clone()).await?,
             None => ServicePlan::Create,
         });

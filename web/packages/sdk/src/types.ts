@@ -592,8 +592,10 @@ export type ServiceEditPreviewRequest = Omit<PatchServiceRequest, "oauth_client"
     /** The `PATCH` will have a `client_secret`. Refused on anything but a preview. */
     client_secret_withheld?: true;
     preserve_client_secret?: boolean;
-    token_auth_method?: "post" | "basic";
-  };
+  } & (
+      | { token_auth_method?: "post" }
+      | ({ token_auth_method: "basic" } & ({ client_secret_withheld: true } | { preserve_client_secret: true }))
+    );
 };
 /** What a stored Credential is. A Service has at most one of each. */
 export type CredentialKind = "generic_login" | "oauth21_client" | "oauth21_tokens" | "ssh_ca_key" | "static_secret";

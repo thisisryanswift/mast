@@ -185,6 +185,39 @@ describe("MastAdminClient", () => {
     expect(fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string))).toEqual(edits);
   });
 
+  it("previews nothing of a reused draft but what the endpoint knows", async () => {
+    const fetch = vi.fn<FetchLike>(async () => json(200, impact));
+    const c = new MastAdminClient({ baseUrl: BASE, fetch });
+    const known = {
+      display_name: "New",
+      upstream_url: "https://api.example.com",
+      mcp_transport: "auto" as const,
+      audit_redaction_mode: "keys_only" as const,
+      enabled: false,
+      proxy_config: { allowed_hosts: ["api.example.com"] },
+      expected_service_revision: "rev",
+    };
+    const client = {
+      client_id: "c",
+      scopes: ["read"],
+      authorize_url: "https://auth.example.com/authorize",
+      token_url: "https://auth.example.com/token",
+      issuer: "https://auth.example.com",
+      token_auth_method: "basic" as const,
+    };
+    const draft = {
+      ...known,
+      slug: "new",
+      static_secret: { header_name: "X-Api-Key", value: "SECRET-value", cookie_value: "SECRET-cookie" },
+      generic_login: { username: "u", password: "SECRET-password", notes: "SECRET-notes" },
+      oauth_client: { ...client, client_secret: "SECRET-client", refresh_token: "SECRET-refresh" },
+    };
+    await c.previewServiceEdit("s1", draft);
+    const body = fetch.mock.calls[0]![1]!.body as string;
+    expect(body).not.toContain("SECRET");
+    expect(JSON.parse(body)).toEqual({ ...known, oauth_client: { ...client, client_secret_withheld: true } });
+  });
+
   it("accepts a preview only if all of it is there and makes sense", async () => {
     const preview = (body: unknown) => {
       const fetch = vi.fn<FetchLike>(async () => json(200, body));

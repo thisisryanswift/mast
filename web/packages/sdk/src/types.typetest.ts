@@ -206,6 +206,11 @@ export const editPreviews: ServiceEditPreviewRequest[] = [
   { oauth_client: { client_id: "c", preserve_client_secret: true } },
   { oauth_client: { client_id: "c", client_secret_withheld: true, token_auth_method: "basic" } },
 ];
+export const previewedBasic: ServiceEditPreviewRequest = {
+  oauth_client: { client_id: "c", preserve_client_secret: true, token_auth_method: "basic" },
+};
+// @ts-expect-error HTTP Basic with neither a new nor the stored secret
+export const previewedWithoutSecret: ServiceEditPreviewRequest = { oauth_client: { client_id: "c", token_auth_method: "basic" } };
 // @ts-expect-error a preview is not told the secret
 export const previewedSecret: ServiceEditPreviewRequest = { oauth_client: { client_id: "c", client_secret: "x" } };
 // @ts-expect-error and nothing can be saved without it

@@ -7,16 +7,44 @@ import type {
 } from "./types.js";
 
 /**
- * The body of `POST /services/:id/edit-preview` for an edit, without its `client_secret`. Leaves a
- * body that is one already as it is.
+ * The body of `POST /services/:id/edit-preview` for an edit: what the endpoint knows, and without
+ * `client_secret`. Leaves a body that is one already as it is.
  */
 export function serviceEditPreviewRequest(
   edit: PatchServiceRequest | ServiceEditPreviewRequest,
 ): ServiceEditPreviewRequest {
-  const { oauth_client, ...rest } = edit;
-  if (!oauth_client) return rest;
-  const { client_secret, ...client } = oauth_client;
-  return { ...rest, oauth_client: { ...client, ...(client_secret ? { client_secret_withheld: true } : {}) } };
+  // Named one by one: a caller's object may hold more, such as the secrets of a new Service.
+  const request: ServiceEditPreviewRequest = pick(edit, [
+    "display_name",
+    "upstream_url",
+    "mcp_transport",
+    "audit_redaction_mode",
+    "proxy_config",
+    "enabled",
+    "expected_service_revision",
+  ]);
+  const client = edit.oauth_client;
+  if (!client) return request;
+  const withheld = Boolean(client.client_secret) || ("client_secret_withheld" in client && client.client_secret_withheld);
+  request.oauth_client = {
+    ...pick(client, [
+      "client_id",
+      "scopes",
+      "authorize_url",
+      "token_url",
+      "issuer",
+      "token_auth_method",
+      "preserve_client_secret",
+    ]),
+    ...(withheld ? { client_secret_withheld: true } : {}),
+    // Whether HTTP Basic has its secret is for the server to say.
+  } as ServiceEditPreviewRequest["oauth_client"];
+  return request;
+}
+
+/** Only the `keys` that `from` has a value for. */
+function pick<T extends object, K extends keyof T>(from: T, keys: readonly K[]): Pick<T, K> {
+  return Object.fromEntries(keys.filter((k) => from[k] !== undefined).map((k) => [k, from[k]])) as Pick<T, K>;
 }
 
 const CREDENTIAL_KINDS: Record<CredentialKind, true> = {
