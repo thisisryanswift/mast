@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 mod common;
 use common::agents::rpc;
 use common::upstreams::serve;
-use common::{Harness, PASSWORD, Reply, id_of, spawn};
+use common::{Harness, PASSWORD, Reply, id_of, respond};
 
 impl Harness {
     async fn put_rules(&mut self, grant: &Value, body: Value) -> Reply {
@@ -330,7 +330,7 @@ async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
                 "{body}"
             ),
             Err(problem) => {
-                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
                 assert!(message(&body).contains(problem), "{body}");
             }
         }
@@ -414,12 +414,7 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
                 }),
             )
             .await;
-        assert_eq!(
-            updated.status,
-            StatusCode::OK,
-            "{input}: {:?}",
-            updated.body
-        );
+        assert_eq!(updated.status, StatusCode::OK, "{input}");
         let deny_constraints = |g: &Value| {
             g["rules"]
                 .as_array()
@@ -569,8 +564,8 @@ async fn restoring_and_filling_are_bound_to_the_grant_that_was_reviewed() {
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
     ] {
-        let Reply { status, body, .. } = h.put_rules(&grant, put(extra.clone())).await;
-        assert_eq!(status, expected, "{extra}: {body}");
+        let refused = h.put_rules(&grant, put(extra.clone())).await;
+        assert_eq!(refused.status, expected, "{extra}");
     }
     let restore = json!({"revoked": false, "expected_grant_revision": revoked["grant_revision"],
                          "expected_service_revision": reviewed});
@@ -1314,22 +1309,23 @@ async fn a_slow_sync_never_replaces_the_result_of_a_newer_one() {
             let list = rpc(1, "tools/list", json!({}));
             h.mcp_request("/mcp/bundles/all", &token, list, None)
         } else {
-            h.api(Method::POST, &sync).json(&json!({}))
+            h.api(Method::POST, &sync)
         };
-        let slow = spawn(slow);
+        let slow = tokio::spawn(respond(slow));
         gate.arrived.notified().await;
 
         // The upstream corrects itself, and a second sync picks that up first.
         *pages.lock().unwrap() = tools(false);
-        h.post(&sync, json!({})).await.expect_status(StatusCode::OK);
+        let newer = respond(h.api(Method::POST, &sync)).await;
+        assert_eq!(newer.status(), StatusCode::OK);
         gate.release.notify_one();
         let slow = slow.await.unwrap();
         if via_bundle {
             // The Agent still gets the tools, from the newer catalog.
-            let listed = slow.body;
+            let listed = Reply::read(slow).await.body;
             assert_eq!(listed["result"]["tools"][0]["name"], "s__sweep", "{listed}");
         } else {
-            assert_eq!(slow.status, StatusCode::CONFLICT);
+            assert_eq!(slow.status(), StatusCode::CONFLICT);
         }
         let stored = h.stored_service(&service).await;
         let catalog: Value = serde_json::from_str(&stored.discovered_tools_json.unwrap()).unwrap();

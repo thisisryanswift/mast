@@ -564,7 +564,7 @@ async fn generic_login_break_glass_checkout_with_jit() {
         .await
         .expect_status(StatusCode::OK);
     let inline = agent_task.await.unwrap();
-    assert_eq!(inline.status, StatusCode::OK, "{:?}", inline.body);
+    assert_eq!(inline.status, StatusCode::OK);
     assert_eq!(inline.body["username"], "dbadmin");
     assert!(
         inline.body["password"] == LOGIN_PASSWORD,
@@ -884,7 +884,7 @@ async fn inbound_oauth_authorization_server_with_pkce() {
     let approved = h.post_oauth2("authorize", approve_body(&challenge)).await;
     let code = query_param(approved.body["redirect_to"].as_str().unwrap(), "code").unwrap();
     let issued = exchange_code(&h, &client_id, redirect_uri, &code, &verifier).await;
-    assert_eq!(issued.status, StatusCode::OK, "{:?}", issued.body);
+    assert_eq!(issued.status, StatusCode::OK);
     assert_eq!(issued.headers["cache-control"], "no-store");
     assert_eq!(issued.body["token_type"], "Bearer");
     assert_eq!(issued.body["expires_in"], 86_400);
@@ -1116,10 +1116,8 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     let forged = h
         .client
         .get(h.url(&path))
-        .header(COOKIE, "mast_session=forged")
-        .send()
-        .await
-        .unwrap();
+        .header(COOKIE, "mast_session=forged");
+    let forged = respond(forged).await;
     assert_eq!(forged.status(), StatusCode::FOUND);
     assert_eq!(site.connections(), 0);
 
@@ -1159,12 +1157,7 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
     assert!(request.contains("accept-encoding: identity\r\n"));
 
     let approved = submit_consent(&h, &consent_fields(html), &agent_id).await;
-    assert_eq!(
-        approved.status,
-        StatusCode::SEE_OTHER,
-        "{:?}",
-        approved.body
-    );
+    assert_eq!(approved.status, StatusCode::SEE_OTHER);
     let location = approved.headers[LOCATION].to_str().unwrap();
     assert!(location.starts_with(redirect_uri));
     assert_eq!(query_param(location, "iss"), Some(h.base.clone()));
@@ -1191,7 +1184,7 @@ async fn a_metadata_document_client_authorizes_and_calls_a_tool() {
         .mcp(mcp, &access_token, call, Some(&session))
         .await
         .expect_status(StatusCode::OK);
-    assert!(called["result"]["content"].is_array(), "{called}");
+    assert!(called["result"]["content"].is_array());
 
     let agents = h.get("/agents").await;
     let tokens = agents.body["agents"][0]["tokens"].as_array().unwrap();
@@ -1339,12 +1332,7 @@ async fn consent_covers_only_the_identity_and_redirect_that_were_shown() {
     // Changed on the site only: the approval stands, and nothing is fetched for it.
     site.serve(no_store, &site.document("Swapped App"));
     let approved = submit_consent(&h, &shown, &agent_id).await;
-    assert_eq!(
-        approved.status,
-        StatusCode::SEE_OTHER,
-        "{:?}",
-        approved.body
-    );
+    assert_eq!(approved.status, StatusCode::SEE_OTHER);
     assert_eq!(site.fetches(), 1);
     let location = approved.headers[LOCATION].to_str().unwrap();
     let code = query_param(location, "code").unwrap();
@@ -1407,7 +1395,7 @@ async fn the_token_endpoint_refuses_client_authentication() {
         token_request(&h, &client_id, redirect_uri, &code, &verifier, extra)
     };
     for name in ["client_secret", "client_assertion", "client_assertion_type"] {
-        let refused = Reply::read(request(&[(name, "x")]).send().await.unwrap()).await;
+        let refused = Reply::read(respond(request(&[(name, "x")])).await).await;
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{name}");
         assert_eq!(refused.body["error"], "invalid_client", "{name}");
     }
@@ -1421,7 +1409,7 @@ async fn the_token_endpoint_refuses_client_authentication() {
         assert!(refused.headers.contains_key("www-authenticate"));
     }
     // None of them used up the code, and an empty parameter counts as omitted.
-    let issued = request(&[("client_secret", "")]).send().await.unwrap();
+    let issued = respond(request(&[("client_secret", "")])).await;
     assert_eq!(issued.status(), StatusCode::OK);
 }
 
@@ -1697,9 +1685,11 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
         "username": "admin", "display_name": "admin", "email": "admin@example.test",
         "password": PASSWORD,
     });
-    h.post("/auth/setup", admin)
+    let setup = h
+        .post("/auth/setup", admin)
         .await
         .expect_status(StatusCode::CREATED);
+    assert!(setup["default_vault"]["id"].is_string());
     h.cookie = None;
 
     let providers = h.get("/auth/oidc/providers").await;
@@ -1923,12 +1913,7 @@ async fn invites_cross_user_grants_and_bundles() {
     let init = initialize();
     for path in ["/mcp/u/alice/personal/dns", "/mcp/personal/dns"] {
         let hidden = h.mcp(path, &bob_token, init.clone(), None).await;
-        assert_eq!(
-            hidden.status,
-            StatusCode::NOT_FOUND,
-            "{path}: {:?}",
-            hidden.body
-        );
+        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{path}");
     }
     // Bob cannot grant access to Alice's Service.
     h.post(
@@ -2013,8 +1998,11 @@ async fn invites_cross_user_grants_and_bundles() {
         .await
         .expect_status(StatusCode::OK);
     let result = ask.await.unwrap();
-    assert_eq!(result.status, StatusCode::OK, "{:?}", result.body);
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    assert_eq!(result.status, StatusCode::OK);
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
+    );
 
     // Curated Bundle owned by Alice.
     h.post(
@@ -2046,7 +2034,7 @@ async fn invites_cross_user_grants_and_bundles() {
         let tools = h
             .mcp(path, &bob_token, rpc(4, "tools/list", json!({})), None)
             .await;
-        assert_eq!(tools.status, StatusCode::OK, "{path}: {:?}", tools.body);
+        assert_eq!(tools.status, StatusCode::OK, "{path}");
         let names: Vec<_> = tools.body["result"]["tools"]
             .as_array()
             .unwrap()
@@ -2064,7 +2052,7 @@ async fn invites_cross_user_grants_and_bundles() {
         )
         .await
         .expect_status(StatusCode::OK);
-    assert_eq!(called["result"]["isError"], false, "{called}");
+    assert_eq!(called["result"]["isError"], false, "the tool call failed");
     // Wrong owner in the /u/ form looks like a missing Bundle.
     h.mcp(
         "/mcp/u/bob/bundles/ops",
@@ -2188,12 +2176,7 @@ async fn mcp_egress_overrides_are_admin_only_and_enforced() {
     assert_eq!(opened["service"]["allowed_cidrs"], json!(["127.0.0.1/32"]));
     let reached = h.post(&format!("{path}/tools/sync"), json!({})).await;
     // The demo upstream wants a token that this Service does not have.
-    assert_eq!(
-        reached.status,
-        StatusCode::BAD_GATEWAY,
-        "{:?}",
-        reached.body
-    );
+    assert_eq!(reached.status, StatusCode::BAD_GATEWAY);
     assert_eq!(reached.body["error"]["code"], "upstream_auth_failed");
 
     // A non-Admin editor of the same Vault cannot move that opening to another endpoint.
@@ -2477,12 +2460,7 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
         };
         let before = snapshot().await;
         let reply = h.patch(&path, body.clone()).await;
-        assert_eq!(
-            reply.status,
-            StatusCode::FORBIDDEN,
-            "{body} {:?}",
-            reply.body
-        );
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(snapshot().await, before, "{body}");
     }
     let connection = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
@@ -2576,7 +2554,7 @@ async fn only_agent_authentication_failures_carry_a_bearer_challenge() {
         replies.push(h.post(&path, json!({})).await);
     }
     for reply in replies {
-        assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{:?}", reply.body);
+        assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
         assert_eq!(reply.body["error"]["code"], "upstream_auth_failed");
         assert!(!reply.headers.contains_key("www-authenticate"));
         assert!(!reply.body.to_string().contains(SECRET));
@@ -2812,7 +2790,10 @@ async fn oauth_metadata_failures_are_reported_without_upstream_content() {
             json!(["mail.read", "cards:read"])
         );
         let text = reply.to_string();
-        assert!(!text.contains("upstream-private-detail"), "{text}");
+        assert!(
+            !text.contains("upstream-private-detail"),
+            "the text holds what it must not"
+        );
         assert!(
             !text.contains("client-secret-value"),
             "client secret leaked"
@@ -2865,11 +2846,11 @@ async fn oauth_metadata_needs_an_editor_an_oauth_service_and_an_unlocked_vault()
             let member = format!("{members}/{bob_id}");
             h.patch(&member, json!({"role": role})).await
         };
-        assert!(changed.status.is_success(), "{:?}", changed.body);
+        assert!(changed.status.is_success());
         h.cookie = bob.clone();
         upstream.hits.lock().unwrap().clear();
         let reply = h.get(&metadata).await;
-        assert_eq!(reply.status, expected, "{role}: {:?}", reply.body);
+        assert_eq!(reply.status, expected, "{role}");
         let contacted = !upstream.hits.lock().unwrap().is_empty();
         assert_eq!(contacted, expected == StatusCode::OK, "{role}");
     }
@@ -3015,11 +2996,11 @@ async fn oauth_metadata_makes_no_request_under_a_withdrawn_policy() {
 
         // The edit does not wait for the slow upstream.
         let edited = h.patch(&path, edit).await;
-        assert_eq!(edited.status, StatusCode::OK, "{slug}: {:?}", edited.body);
+        assert_eq!(edited.status, StatusCode::OK, "{slug}");
         assert!(issuer.hits.lock().unwrap().is_empty(), "{slug}");
         release.notify_one();
         let reply = pending.await.unwrap();
-        assert_eq!(reply.status, expected, "{slug}: {:?}", reply.body);
+        assert_eq!(reply.status, expected, "{slug}");
         let contacted = !issuer.hits.lock().unwrap().is_empty();
         let same_endpoint = !matches!(slug, "narrowed" | "disabled" | "moved");
         assert_eq!(contacted, same_endpoint, "{slug}");
@@ -3122,7 +3103,7 @@ async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete()
             )
             .await;
         if let Some(sent) = sent {
-            assert_eq!(start.status, StatusCode::OK, "{:?}", start.body);
+            assert_eq!(start.status, StatusCode::OK);
             let url = start.body["authorize_url"].as_str().unwrap();
             assert_eq!(query_param(url, "scope").unwrap(), sent);
             // The Service itself lists exactly what is sent.

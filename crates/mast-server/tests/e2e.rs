@@ -211,7 +211,10 @@ async fn http_api_lifecycle_auth_csrf_step_up_vaults_and_recovery() {
     let recovered = unseal_recovery_kit(kit["armored_kit"].as_str().unwrap(), &secret).unwrap();
     assert_eq!(recovered.vault_id.as_str(), secure_id);
     let live = h.state.keyring.get(&recovered.vault_id).unwrap();
-    assert_eq!(live.as_bytes(), recovered.vault_key.as_bytes());
+    assert!(
+        live.as_bytes() == recovered.vault_key.as_bytes(),
+        "the Recovery Kit holds another Vault Key"
+    );
     // Caller-supplied recipient: no secret key is ever returned.
     let keypair = PqRecoveryKeypair::generate();
     let kit = h
@@ -444,7 +447,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         .post(h.url("/mcp/personal/dns"))
         .header("Accept", "application/json, text/event-stream")
         .json(&init);
-    let missing = Reply::read(missing.send().await.unwrap()).await;
+    let missing = Reply::read(respond(missing).await).await;
     assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
     assert!(missing.headers.contains_key("www-authenticate"));
     let fake = "mast_ag_AAAAAAAAAAAA_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -469,7 +472,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
 
     // 6. Streamable HTTP session, filtered tools/list.
     let initialized = h.mcp("/mcp/personal/dns", &token, init.clone(), None).await;
-    assert_eq!(initialized.status, StatusCode::OK, "{:?}", initialized.body);
+    assert_eq!(initialized.status, StatusCode::OK);
     let session = initialized.headers["mcp-session-id"]
         .to_str()
         .unwrap()
@@ -519,7 +522,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         )
         .await
         .expect_status(StatusCode::OK);
-    assert_eq!(allowed["result"]["isError"], false, "{allowed}");
+    assert_eq!(allowed["result"]["isError"], false, "the tool call failed");
     assert!(allowed.to_string().contains("example.com"));
     assert!(!allowed.to_string().contains("demo_at_"));
 
@@ -565,7 +568,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         .await
         .expect_status(StatusCode::OK);
     let result = pending_call.await.unwrap().body;
-    assert_eq!(result["result"]["isError"], false, "{result:?}");
+    assert_eq!(result["result"]["isError"], false, "the tool call failed");
     assert!(result.to_string().contains("_demo.example.com"));
     assert!(
         demo.upstream
@@ -598,7 +601,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         .await
         .expect_status(StatusCode::OK);
     let result = secret_call.await.unwrap().body;
-    assert_eq!(result["result"]["isError"], false, "{result:?}");
+    assert_eq!(result["result"]["isError"], false, "the tool call failed");
 
     // 10. Revoked tokens fail closed.
     let second = h
@@ -660,7 +663,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         .expect_status(StatusCode::OK);
     assert_eq!(decided["vault_unlocked"], true);
     let result = locked_call.await.unwrap().body;
-    assert_eq!(result["result"]["isError"], false, "{result:?}");
+    assert_eq!(result["result"]["isError"], false, "the tool call failed");
     assert!(result.to_string().contains("www.demo.test"));
 
     // 12. Legacy SSE through MAST: endpoint rewrite + filtered tools/list on the stream.
@@ -683,7 +686,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         .to_owned();
     assert!(
         endpoint.starts_with("/mcp/personal/dns-legacy/messages?session="),
-        "{endpoint}"
+        "the endpoint is not rewritten to MAST"
     );
     for body in [
         init.clone(),

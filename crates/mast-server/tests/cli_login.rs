@@ -43,6 +43,7 @@ async fn start_with(configure: impl FnOnce(&mut ServerConfig)) -> Harness {
         .build()
         .unwrap();
     server.setup_admin().await;
+    assert!(server.cookie.is_some(), "setup started no session");
     server
 }
 
@@ -65,7 +66,7 @@ impl Harness {
     async fn start_login(&self) -> Login {
         let body = json!({ "code_challenge": code_challenge(VERIFIER), "label": "test laptop" });
         let reply = self.post_as("/auth/cli/start", body, None).await;
-        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(reply.status, StatusCode::OK);
         Login {
             id: reply.body["login_id"].as_str().unwrap().to_owned(),
             code: reply.body["user_code"].as_str().unwrap().to_owned(),
@@ -193,7 +194,7 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
     assert!(pending.cookie().is_none());
 
     let approved = server.decide_login("approve", &login).await;
-    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    assert_eq!(approved.status, StatusCode::OK);
     assert_eq!(approved.body, json!({ "status": "approved" }));
     assert!(approved.cookie().is_none());
 
@@ -205,7 +206,7 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
     assert_eq!(again.status, StatusCode::CONFLICT);
 
     let collected = server.poll(&login, VERIFIER).await;
-    assert_eq!(collected.status, StatusCode::OK, "{}", collected.body);
+    assert_eq!(collected.status, StatusCode::OK);
     assert_eq!(collected.headers[CACHE_CONTROL], "no-store");
     assert_eq!(collected.body["status"], "approved");
     assert_eq!(collected.body["user"]["username"], "alice");
@@ -358,7 +359,7 @@ async fn a_session_revoked_before_pickup_is_not_handed_out() {
             Some(server.browser_cookie()),
         )
         .await;
-    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.status, StatusCode::OK);
     let poll = server.poll(&login, VERIFIER).await;
     assert_eq!(poll.status, StatusCode::GONE);
     assert!(poll.cookie().is_none());
@@ -409,7 +410,7 @@ async fn the_approval_page_learns_the_label_and_the_approving_user_from_the_serv
         StatusCode::UNAUTHORIZED
     );
     let shown = server.inspect(&login, Some(server.browser_cookie())).await;
-    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.status, StatusCode::OK);
     assert_eq!(shown.body["status"], "pending");
     assert_eq!(shown.body["label"], "test laptop");
     assert_eq!(shown.body["user"]["username"], "alice");
@@ -432,7 +433,7 @@ async fn the_approval_page_learns_the_label_and_the_approving_user_from_the_serv
     let approved = server
         .post_as("/auth/cli/approve", decision, Some(server.browser_cookie()))
         .await;
-    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    assert_eq!(approved.status, StatusCode::OK);
     let decided = server.inspect(&login, Some(server.browser_cookie())).await;
     assert_eq!(decided.status, StatusCode::CONFLICT);
 
@@ -634,7 +635,7 @@ async fn disconnect_during_login(server: &Harness, polls: usize) -> bool {
             cookie.split(';').next().unwrap().to_owned()
         }
         None => {
-            assert_eq!(next.body["status"], "approved", "{}", next.body);
+            assert_eq!(next.body["status"], "approved");
             next.cookie().unwrap()
         }
     };
@@ -748,7 +749,7 @@ async fn retrying_a_denial_records_who_made_it_not_who_retried() {
     drop(logins.begin_denial(&login.id, &login.code, event).unwrap());
 
     let retried = server.decide_login_as("deny", &login, &bob, &bob).await;
-    assert_eq!(retried.status, StatusCode::OK, "{}", retried.body);
+    assert_eq!(retried.status, StatusCode::OK);
     let events = server.audit_events("cli_login_denied").await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["actor_id"], alice.to_string());
@@ -789,7 +790,7 @@ async fn revoking_an_uncollected_session_is_retried_by_its_hash() {
         server.state.sweep().await;
         let remembered = server.state.cli_logins.purge_expired();
         assert_eq!(remembered.len(), 1);
-        assert_eq!(remembered[0].0, login.id);
+        assert!(remembered[0].0 == login.id, "another login was remembered");
         // A SHA-512 digest, not a bearer token.
         assert_eq!(remembered[0].1.len(), 64);
     }

@@ -196,7 +196,10 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
         .await
         .expect_status(StatusCode::CONFLICT);
     let result = ask.await.unwrap();
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
+    );
 
     // Unlock & Approve on the locked Shared Vault with Bob's own password.
     h.post(&format!("/vaults/{eng}/lock"), json!({}))
@@ -224,7 +227,10 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
         .expect_status(StatusCode::OK);
     assert_eq!(decided["vault_unlocked"], true);
     let result = ask.await.unwrap();
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
+    );
 
     // Bob (editor) sees Carol's Grant on the Shared Vault as outgoing.
     let bob_grants = h.get("/grants").await;
@@ -261,7 +267,7 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
         )
         .await
         .expect_status(StatusCode::OK);
-    assert_eq!(listed["result"]["isError"], false, "{listed}");
+    assert_eq!(listed["result"]["isError"], false, "the tool call failed");
     let members = h.get(&members_path).await;
     assert_eq!(members.body["members"].as_array().unwrap().len(), 2);
     assert!(
@@ -436,7 +442,10 @@ async fn approvals_sse_stream_and_hold_until() {
     assert_eq!(resolved["action"], "decided", "{resolved}");
     assert_eq!(resolved["approval_id"], approval_id.as_str());
     let result = ask.await.unwrap();
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
+    );
     let after = h.get(&format!("/approvals/{approval_id}")).await;
     assert!(
         after.body["approval"]["hold_until"].is_null(),
@@ -603,7 +612,7 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
         ("/mcp/u/alice/bundles/ops", "alicedns__"),
     ] {
         let reply = h.mcp(path, &bob_token, list.clone(), None).await;
-        assert_eq!(reply.status, StatusCode::OK, "{path}: {:?}", reply.body);
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
         let names = tool_names(&reply);
         assert!(
             !names.is_empty() && names.iter().all(|n| n.starts_with(prefix)),
@@ -615,7 +624,7 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
         ("/mcp/u/alice/bundles/ops", "alicedns__"),
     ] {
         let reply = h.mcp(path, &alice_token, list.clone(), None).await;
-        assert_eq!(reply.status, StatusCode::OK, "{path}: {:?}", reply.body);
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
         assert!(tool_names(&reply).iter().all(|n| n.starts_with(prefix)));
     }
     // Alice's Agent holds no Grant on Bob's Services: his Bundle looks missing.
@@ -678,12 +687,7 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
         "/%zz",
     ] {
         let reply = h.post(&services, echo_body(bad)).await;
-        assert_eq!(
-            reply.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{bad}: {:?}",
-            reply.body
-        );
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
     let created = h
         .post(&services, echo_body("/v1"))
@@ -1015,8 +1019,7 @@ async fn wave4_shared_vault_security_regressions() {
     let call_reply = ask.await.unwrap();
     assert_eq!(
         call_reply.body["result"]["isError"], false,
-        "{:?}",
-        call_reply.body
+        "the tool call failed"
     );
 
     h.assert_audit_valid().await;
@@ -1047,9 +1050,9 @@ async fn an_unlock_that_raced_a_key_rotation_cannot_reinstate_the_old_vault_key(
     let current = h.state.keyring.get(&id).unwrap();
     drop(permits);
     assert_eq!(unlock.await.unwrap(), StatusCode::CONFLICT);
-    assert_eq!(
-        h.state.keyring.get(&id).unwrap().as_bytes(),
-        current.as_bytes()
+    assert!(
+        h.state.keyring.get(&id).unwrap().as_bytes() == current.as_bytes(),
+        "the old Vault Key is back"
     );
 }
 
@@ -1423,7 +1426,7 @@ async fn both_unlock_paths_accept_and_refuse_the_same_passwords() {
             } else {
                 StatusCode::FORBIDDEN
             };
-            assert_eq!(reply.status, expected, "{who}: {path}: {:?}", reply.body);
+            assert_eq!(reply.status, expected, "{who}: {path}");
             assert_eq!(
                 h.state.keyring.is_unlocked(&target.0),
                 accepted,
@@ -1574,7 +1577,10 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     let quick = channels[1]["id"].as_str().unwrap();
     h.post(&format!("/notifications/channels/{quick}/test"), json!({}))
         .await;
-    assert_eq!(nth_actions(&seen, 0).await, None);
+    assert!(
+        nth_actions(&seen, 0).await.is_none(),
+        "a test ping has buttons"
+    );
 
     // Tapping Approve Once completes the held call in the same turn, with no cookie or
     // CSRF header.
@@ -1601,10 +1607,16 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     assert_eq!(decided["approval"]["decision_scope"], "once");
     assert_eq!(decided["approval"]["status"], "approved");
     let receipt = decided.to_string();
-    assert!(!receipt.contains("example.com"), "{receipt}");
+    assert!(
+        !receipt.contains("example.com"),
+        "the receipt holds what it must not"
+    );
     assert!(!receipt.contains("args") && !receipt.contains("capability"));
     let result = call.await.unwrap();
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
+    );
     for spent in [&approve, &deny] {
         h.quick_decide(spent)
             .await
@@ -1709,7 +1721,10 @@ async fn password_change_keeps_pq_wrapped_vaults_and_revokes_other_sessions() {
     let second = h.post("/auth/login", login(PASSWORD)).await;
     assert_eq!(second.status, StatusCode::OK);
     let max_age = second.headers[SET_COOKIE].to_str().unwrap();
-    assert!(max_age.contains("Max-Age=604800"), "{max_age}");
+    assert!(
+        max_age.contains("Max-Age=604800"),
+        "the session has another Max-Age"
+    );
     let other = std::mem::replace(&mut h.cookie, mine.clone());
 
     let body = json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD});
@@ -1900,8 +1915,7 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
         assert_eq!(
             bad_resp.status,
             StatusCode::UNPROCESSABLE_ENTITY,
-            "pattern {bad}: {:?}",
-            bad_resp.body
+            "pattern {bad}"
         );
     }
 
@@ -2129,8 +2143,14 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
         assert_eq!(approval["args_warnings"]["has_warnings"], true);
         assert_eq!(approval["args_warnings"]["summary"], warnings);
         let scrubbed = approval["sanitized_args"].to_string();
-        assert!(!scrubbed.contains(TAIL), "{scrubbed}");
-        assert!(!scrubbed.contains("not-shown-in-history"), "{scrubbed}");
+        assert!(
+            !scrubbed.contains(TAIL),
+            "the summary holds what it must not"
+        );
+        assert!(
+            !scrubbed.contains("not-shown-in-history"),
+            "the summary holds what it must not"
+        );
     }
 
     // Nor are they kept by a browser or a proxy.
@@ -2167,7 +2187,7 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
             json!({"decision": "deny"}),
         )
         .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    assert_eq!(decided.status, StatusCode::OK);
     assert_eq!(decided.body["approval"]["call_args"], args);
     assert_eq!(decided.headers[CACHE_CONTROL], "private, no-store");
     assert_eq!(call.await.unwrap().body["result"]["isError"], true);
@@ -2355,7 +2375,10 @@ async fn redeeming_a_button_says_nothing_about_the_call() {
         assert_eq!(decided["lease_id"].is_string(), status == "approved");
         let receipt = decided.to_string();
         for leak in ["SENTINEL", "xxx", "args", "capability", "create_dns_record"] {
-            assert!(!receipt.contains(leak), "{receipt}");
+            assert!(
+                !receipt.contains(leak),
+                "the receipt holds what it must not"
+            );
         }
     }
 }
@@ -2553,8 +2576,8 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let (actions, text) = seen.lock().unwrap()[0].clone();
-    assert!(!text.contains("abc-in"), "{text}");
-    assert!(!text.contains("Bearer"), "{text}");
+    assert!(!text.contains("abc-in"), "the text holds what it must not");
+    assert!(!text.contains("Bearer"), "the text holds what it must not");
     assert!(text.contains("[REDACTED]"), "{text}");
     assert!(text.contains("[Preview truncated"), "{text}");
     assert!(button_token(&actions, "Approve Once").is_none());
@@ -2574,7 +2597,10 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     let made: Value = serde_json::from_str(&made.unwrap().sanitized_meta_json).unwrap();
     assert_eq!(made["arguments"], *summary);
     let audit = serde_json::to_string(&events).unwrap();
-    assert!(!audit.contains("abc-in"), "{audit}");
+    assert!(
+        !audit.contains("abc-in"),
+        "the audit log holds what it must not"
+    );
 }
 
 /// Everything in the database that is text, or in a blob that is not encrypted.
@@ -2694,12 +2720,12 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
             assert_eq!(shown.body["approval"]["sanitized_args"], summary);
             let body = shown.body.to_string();
             for gone in [MARKER, "legacy_uri_marker_7x9q", "report.pdf"] {
-                assert!(!body.contains(gone), "{body}");
+                assert!(!body.contains(gone), "the approval holds what it must not");
             }
         }
         let all = h.get("/approvals").await.body.to_string();
         for gone in [MARKER, "legacy_uri_marker_7x9q", "report.pdf"] {
-            assert!(!all.contains(gone), "{all}");
+            assert!(!all.contains(gone), "the list holds what it must not");
         }
     }
     let shown = h.get(&detail_path).await;

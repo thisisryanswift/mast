@@ -55,13 +55,16 @@ impl std::fmt::Debug for Reply {
 }
 
 impl Reply {
-    /// Waits for the whole body, so an event stream that stays open never gets here.
+    /// Waits for the whole body, which has to be UTF-8. An event stream that stays open never
+    /// gets past this.
     pub async fn read(response: reqwest::Response) -> Self {
         let status = response.status();
         let headers = response.headers().clone();
-        let text = response.text().await;
-        let text = text.map_err(reqwest::Error::without_url).unwrap();
-        let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        // Not `Response::text`, which would put replacement characters for invalid UTF-8.
+        let bytes = response.bytes().await;
+        let bytes = bytes.map_err(reqwest::Error::without_url).unwrap();
+        let text = std::str::from_utf8(&bytes).expect("a body in UTF-8");
+        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| text.into());
         Self {
             status,
             headers,
