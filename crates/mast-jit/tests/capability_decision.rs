@@ -16,7 +16,7 @@ use mast_store::*;
 use serde_json::{Value, json};
 
 const CAPABILITY: &str = "delete_dns";
-const EVENT: &str = "test.capability_call";
+const EVENT: &str = "mcp.tool_call";
 
 /// Runs `during` as the hold, then answers with `resolution`.
 struct Script<F> {
@@ -233,7 +233,7 @@ impl World {
             args: &CallArgs::new(args),
             summary_args,
             credential_use,
-            event_type: EVENT,
+            kind: CapabilityKind::McpTool,
             now_ms: now_ms(),
         };
         decide_capability(&*h.store, &h.keyring, jit, &call, prepare)

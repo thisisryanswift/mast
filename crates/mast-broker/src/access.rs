@@ -32,6 +32,15 @@ pub(crate) struct Access<'a> {
 }
 
 impl Access<'_> {
+    /// Whom Audit Events about the call are attributed to.
+    pub fn target(&self) -> CallTarget<'_> {
+        CallTarget {
+            agent: self.agent,
+            vault: self.vault,
+            service: self.service,
+        }
+    }
+
     pub async fn grant(&self, store: &impl Store, expected: Option<&Grant>) -> MastResult<Grant> {
         mast_access::agent::authorize_service(
             store,
@@ -62,43 +71,11 @@ impl Access<'_> {
             now_ms: self.now_ms,
         }))
     }
+}
 
-    pub async fn audit(
-        &self,
-        store: &impl Store,
-        event_type: &str,
-        credential_id: Option<CredentialId>,
-        capability: &str,
-        outcome: &MastResult<impl Sized>,
-        meta: Value,
-    ) -> MastResult<()> {
-        store
-            .append_audit_event(NewAuditEvent {
-                id: AuditEventId::new(),
-                occurred_at: self.now_ms,
-                event_type: event_type.into(),
-                actor_kind: ActorKind::Agent,
-                actor_id: Some(self.agent.id.to_string()),
-                owner_user_id: Some(self.vault.owner_user_id.clone()),
-                vault_id: Some(self.vault.id.clone()),
-                service_id: Some(self.service.id.clone()),
-                credential_id,
-                capability: Some(capability.into()),
-                decision: if outcome.is_ok() {
-                    AuditDecision::Allow
-                } else {
-                    AuditDecision::Deny
-                },
-                reason: outcome
-                    .as_ref()
-                    .err()
-                    .map_or("allowed", MastError::api_code)
-                    .into(),
-                sanitized_meta_json: meta.to_string(),
-            })
-            .await?;
-        Ok(())
-    }
+/// What Audit Events say about how a call went: an error's code, never its message.
+pub(crate) fn audited<T>(outcome: &MastResult<T>) -> Result<&T, &'static str> {
+    outcome.as_ref().map_err(MastError::api_code)
 }
 
 /// Refuses a request that was resolved, and perhaps approved, for another endpoint.

@@ -15,7 +15,7 @@ use ssh_key::{
 use zeroize::ZeroizeOnDrop;
 
 use crate::{
-    access::{Access, load_context, require_allow, require_same_endpoint},
+    access::{Access, audited, load_context, require_allow, require_same_endpoint},
     credentials,
 };
 
@@ -168,8 +168,18 @@ impl<S: Store> SshCaBroker<S> {
                 serial, serial_str: serial.to_string(), valid_after, valid_before, principals: req.principals.clone(),
             })
         }.await;
-        access.audit(&*self.store, "ssh.cert_signed", credential_id, "ssh:sign", &outcome,
-            json!({"principals": principals_valid.then_some(&req.principals), "ttl_seconds": ttl, "serial": outcome.as_ref().ok().map(|result| result.serial)})).await?;
+        self.store
+            .append_audit_event(
+                AuditRecord::SshCertSigned {
+                    target: access.target(),
+                    credential: credential_id.as_ref(),
+                    principals: principals_valid.then_some(&req.principals[..]),
+                    ttl_seconds: ttl,
+                    serial: audited(&outcome).map(|signed| signed.serial),
+                }
+                .at(access.now_ms),
+            )
+            .await?;
         outcome
     }
 }

@@ -21,7 +21,7 @@ use crate::auth::{AuthUser, create_session, require_step_up, set_cookie_headers}
 use crate::dto::{user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::{audit_user, validate_password, validate_slug};
+use crate::vault_keys::{validate_password, validate_slug};
 
 const DEFAULT_INVITE_HOURS: i64 = 72;
 const MAX_INVITE_HOURS: i64 = 720;
@@ -169,17 +169,9 @@ pub async fn create_invite(
         created_at: now,
     };
     state.store.create_invite(&invite).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "user.invite_created",
-        AuditDecision::Info,
-        "user invite created",
-        None,
-        None,
-        json!({ "invite_id": invite.id, "role": role.as_str(), "expires_at": invite.expires_at }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::InviteCreated { invite: &invite })
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -196,26 +188,18 @@ pub async fn delete_invite(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let id = UserInviteId::from(id);
     require_admin(&auth)?;
     require_step_up(&auth, state.step_up_window_ms)?;
-    if !state
-        .store
-        .delete_invite(&UserInviteId::from(id.as_str()))
-        .await?
-    {
+    if !state.store.delete_invite(&id).await? {
         return Err(ApiError::not_found("Invite not found"));
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "user.invite_deleted",
-        AuditDecision::Info,
-        "user invite deleted",
-        None,
-        None,
-        json!({ "invite_id": id }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::InviteDeleted {
+            actor: &auth.user.id,
+            invite: &id,
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -362,17 +346,13 @@ pub async fn register(
     state.keyring.unlock(&vault, vault_key);
     crate::routes::auth::ensure_user_pq_key_blocking(&state, &user.id, &account_password).await?;
     let signed_in = create_session(&state, &user, "password").await?;
-    audit_user(
-        &*state.store,
-        &user.id,
-        "user.registered",
-        AuditDecision::Info,
-        "user registered via invite",
-        Some(&vault.id),
-        None,
-        json!({ "invite_id": invite.id, "username": user.username, "role": user.role.as_str() }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::UserRegistered {
+            user: &user,
+            vault: &vault.id,
+            invite: &invite.id,
+        })
+        .await?;
     let vault = vault_dto(&state, &vault, &user.id).await?;
     Ok((
         StatusCode::CREATED,

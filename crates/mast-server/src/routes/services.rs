@@ -27,7 +27,7 @@ use crate::service_config::{
 use crate::service_edit::{self, EditBody, EditImpact};
 use crate::state::AppState;
 use crate::static_oauth_client::OAuthClientBody;
-use crate::vault_keys::{audit_user, validate_slug};
+use crate::vault_keys::validate_slug;
 
 pub async fn list(
     State(state): State<AppState>,
@@ -329,22 +329,13 @@ pub async fn create(
             return Err(error);
         }
     };
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "service.created",
-        AuditDecision::Info,
-        "service created",
-        Some(&vault.id),
-        Some(&service.id),
-        json!({
-            "slug": service.slug,
-            "service_kind": service.service_kind.as_str(),
-            "auth_mode": service.auth_mode.as_str(),
-            "ssh_ca_generated": ssh_ca_public_key.is_some(),
-        }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::ServiceCreated {
+            actor: &auth.user.id,
+            service: &service,
+            ssh_ca_generated: ssh_ca_public_key.is_some(),
+        })
+        .await?;
     let dto = service_dto(&state, &vault, &service).await?;
     let mut out = json!({ "service": dto });
     if let Some(key) = ssh_ca_public_key {
@@ -541,19 +532,14 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let (vault, service) = editable_service(&state, &auth, &id).await?;
+    let (_, service) = editable_service(&state, &auth, &id).await?;
     state.store.delete_service(&service.id).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "service.deleted",
-        AuditDecision::Info,
-        "service deleted",
-        Some(&vault.id),
-        Some(&service.id),
-        json!({ "slug": service.slug }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::ServiceDeleted {
+            actor: &auth.user.id,
+            service: &service,
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -719,17 +705,15 @@ pub async fn oauth_paste_redirect(
         )
         .await?;
     let tools = sync_best_effort(&state, &service.id).await;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "service.oauth_connected",
-        AuditDecision::Info,
-        "upstream OAuth 2.1 connected (paste redirect)",
-        Some(&vault.id),
-        Some(&service.id),
-        json!({ "credential_id": completed.credential_id, "tools_discovered": tools }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::ServiceOAuthConnected {
+            actor: &auth.user.id,
+            service: &service,
+            credential: &completed.credential_id,
+            tools_discovered: tools,
+            via: OAuthCallback::PasteRedirect,
+        })
+        .await?;
     let service = state
         .store
         .get_service_by_id(&service.id)
@@ -817,17 +801,15 @@ pub async fn oauth_callback(
         .as_ref()
         .map(|(initiator_id, _)| initiator_id)
         .unwrap_or(&vault.owner_user_id);
-    let _ = audit_user(
-        &*state.store,
-        actor,
-        "service.oauth_connected",
-        AuditDecision::Info,
-        "upstream OAuth 2.1 connected (server callback)",
-        Some(&vault.id),
-        Some(&completed.service.id),
-        json!({ "credential_id": completed.credential_id, "tools_discovered": tools }),
-    )
-    .await;
+    let _ = state
+        .audit(AuditRecord::ServiceOAuthConnected {
+            actor,
+            service: &completed.service,
+            credential: &completed.credential_id,
+            tools_discovered: tools,
+            via: OAuthCallback::Server,
+        })
+        .await;
     Redirect::to(&format!(
         "/vaults/{}/services?oauth=connected&service={}",
         vault.slug, completed.service.slug
@@ -849,17 +831,14 @@ pub async fn tools_sync(
     let before = discovered_tools(&service);
     let tools = state.gateway.sync_service_tools(&service, now_ms()).await?;
     let changes = catalog_changes(&before, &tools);
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "service.tools_synced",
-        AuditDecision::Info,
-        "upstream tool catalog synced",
-        Some(&vault.id),
-        Some(&service.id),
-        json!({ "tool_count": tools.len(), "changes": changes }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::ServiceToolsSynced {
+            actor: &auth.user.id,
+            service: &service,
+            tool_count: tools.len(),
+            changes: &changes,
+        })
+        .await?;
     let service = state
         .store
         .get_service_by_id(&service.id)
@@ -875,7 +854,7 @@ pub async fn tools_sync(
 /// Names of tools a sync added, removed, or changed (description, schema or annotations). A
 /// rule for a changed tool still applies, so this is the only record that it now does
 /// something else. Each list is cut at 200 names; `truncated` says so.
-fn catalog_changes(before: &[DiscoveredTool], after: &[DiscoveredTool]) -> Value {
+fn catalog_changes(before: &[DiscoveredTool], after: &[DiscoveredTool]) -> CatalogChanges {
     const MAX_NAMES: usize = 200;
     fn by_name(tools: &[DiscoveredTool]) -> HashMap<&str, &DiscoveredTool> {
         tools.iter().map(|t| (t.name.as_str(), t)).collect()
@@ -898,7 +877,12 @@ fn catalog_changes(before: &[DiscoveredTool], after: &[DiscoveredTool]) -> Value
         old.get(tool.name.as_str())
             .is_some_and(|previous| *previous != tool)
     });
-    json!({ "added": added, "removed": removed, "changed": changed, "truncated": truncated })
+    CatalogChanges {
+        added,
+        removed,
+        changed,
+        truncated,
+    }
 }
 
 #[derive(Deserialize)]
@@ -975,7 +959,7 @@ pub async fn rotate_credential(
             config_changed = true;
         }
         store_static_secret(&state, &guard, &service, secret, now).await?;
-        rotated.push("static_secret");
+        rotated.push(RotatedCredential::StaticSecret);
     }
     if let Some(login) = body.generic_login {
         // An omitted opt-in keeps the Service's current checkout setting.
@@ -994,10 +978,10 @@ pub async fn rotate_credential(
             .secret_broker
             .store_generic_login(&guard, &service, &payload, now)
             .await?;
-        rotated.push("generic_login");
+        rotated.push(RotatedCredential::GenericLogin);
     }
     let ssh_ca_public_key = if body.generate_ssh_ca {
-        rotated.push("ssh_ca");
+        rotated.push(RotatedCredential::SshCa);
         Some(
             state
                 .ssh_broker
@@ -1012,17 +996,13 @@ pub async fn rotate_credential(
         service.updated_at = now;
         state.store.update_service(&service).await?;
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "credential.rotated",
-        AuditDecision::Info,
-        "service credential rotated",
-        Some(&vault.id),
-        Some(&service.id),
-        json!({ "rotated": rotated }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::CredentialRotated {
+            actor: &auth.user.id,
+            service: &service,
+            rotated: &rotated,
+        })
+        .await?;
     let mut out = json!({ "service": service_dto(&state, &vault, &service).await? });
     if let Some(key) = ssh_ca_public_key {
         out["ssh_ca_public_key"] = Value::String(key);

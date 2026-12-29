@@ -24,7 +24,7 @@ use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{vault_dto, vault_member_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::{self, NewVault, audit_user};
+use crate::vault_keys::{self, NewVault};
 
 pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     let mut vaults = Vec::new();
@@ -94,22 +94,13 @@ pub async fn create(
         },
     )
     .await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.created",
-        AuditDecision::Info,
-        "vault created",
-        Some(&vault.id),
-        None,
-        json!({
-            "slug": vault.slug,
-            "lock_policy": vault.lock_policy.as_str(),
-            "unmatched_host_policy": vault.unmatched_host_policy.as_str(),
-            "member_pq_wrapped": pq_key.is_some(),
-        }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultCreated {
+            actor: &auth.user.id,
+            vault: &vault,
+            member_pq_wrapped: pq_key.is_some(),
+        })
+        .await?;
     let dto = vault_dto(&state, &vault, &auth.user.id).await?;
     Ok((StatusCode::CREATED, Json(json!({ "vault": dto }))).into_response())
 }
@@ -151,20 +142,12 @@ pub async fn patch(
     }
     vault.updated_at = now_ms();
     state.store.update_vault(&vault).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.updated",
-        AuditDecision::Info,
-        "vault settings updated",
-        Some(&vault.id),
-        None,
-        json!({
-            "auto_lock_seconds": vault.auto_lock_seconds,
-            "unmatched_host_policy": vault.unmatched_host_policy.as_str(),
-        }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultUpdated {
+            actor: &auth.user.id,
+            vault: &vault,
+        })
+        .await?;
     Ok(Json(
         json!({ "vault": vault_dto(&state, &vault, &auth.user.id).await? }),
     ))
@@ -179,17 +162,12 @@ pub async fn delete(
     let vault = require_vault_owner(&state, &auth, &id).await?;
     state.keyring.lock(&vault.id);
     state.store.delete_vault(&vault.id).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.deleted",
-        AuditDecision::Info,
-        "vault deleted",
-        Some(&vault.id),
-        None,
-        json!({ "slug": vault.slug }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultDeleted {
+            actor: &auth.user.id,
+            vault: &vault,
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -203,17 +181,12 @@ pub async fn lock(
         let _key_guard = state.vault_key_lock.lock().await;
         state.keyring.lock(&vault.id);
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.locked",
-        AuditDecision::Info,
-        "vault locked by user",
-        Some(&vault.id),
-        None,
-        json!({ "slug": vault.slug }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultLocked {
+            actor: &auth.user.id,
+            vault: &vault,
+        })
+        .await?;
     Ok(Json(
         json!({ "vault": vault_dto(&state, &vault, &auth.user.id).await? }),
     ))
@@ -253,17 +226,12 @@ pub async fn unlock(
             {
                 Ok(unwrapped) => unwrapped,
                 Err(error) => {
-                    audit_user(
-                        &*state.store,
-                        &auth.user.id,
-                        "vault.unlock_failed",
-                        AuditDecision::Deny,
-                        "vault unlock failed",
-                        Some(&vault.id),
-                        None,
-                        json!({ "slug": vault.slug }),
-                    )
-                    .await?;
+                    state
+                        .audit(AuditRecord::VaultUnlockFailed {
+                            actor: &auth.user.id,
+                            vault: &vault,
+                        })
+                        .await?;
                     return Err(match error {
                         UnlockError::WrongPassword => ApiError::forbidden("Invalid password"),
                         UnlockError::NoKeyWrapper => ApiError::forbidden(
@@ -279,17 +247,12 @@ pub async fn unlock(
     let pending = state.vault_unlocker.prepare(unwrapped).await?;
     require_vault_member(&state, &auth, &id).await?;
     let vault = pending.publish();
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.unlocked",
-        AuditDecision::Info,
-        "vault unlocked by user",
-        Some(&vault.id),
-        None,
-        json!({ "slug": vault.slug, "lock_policy": vault.lock_policy.as_str() }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultUnlocked {
+            actor: &auth.user.id,
+            vault: &vault,
+        })
+        .await?;
     Ok(Json(
         json!({ "vault": vault_dto(&state, &vault, &auth.user.id).await? }),
     ))
@@ -308,22 +271,17 @@ pub async fn panic_lock(State(state): State<AppState>, auth: AuthUser) -> ApiRes
             if vault.lock_policy == VaultLockPolicy::RamLocked && role.can_edit_services() {
                 let _ = state.store.revoke_leases_for_vault(&vault.id, now).await?;
                 if state.keyring.lock(&vault.id) {
-                    locked.push(vault.id.to_string());
+                    locked.push(vault.id);
                 }
             }
         }
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.panic_lock",
-        AuditDecision::Info,
-        "panic lock",
-        None,
-        None,
-        json!({ "locked_vault_ids": locked }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultPanicLocked {
+            actor: &auth.user.id,
+            locked: &locked,
+        })
+        .await?;
     Ok(Json(json!({ "locked_vault_ids": locked })))
 }
 
@@ -366,17 +324,13 @@ pub async fn recovery_kit(
             created_at: now,
         })
         .await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.recovery_kit_exported",
-        AuditDecision::Info,
-        "hybrid ML-KEM-768 + X25519 recovery kit exported",
-        Some(&vault.id),
-        None,
-        json!({ "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str(), "generated_keypair": secret.is_some() }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::RecoveryKitExported {
+            actor: &auth.user.id,
+            vault: &vault.id,
+            generated_keypair: secret.is_some(),
+        })
+        .await?;
     let mut response = json!({
         "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str(),
         "recipient_public_key": recipient,
@@ -501,17 +455,13 @@ pub async fn add_member(
         }
         return Err(error.into());
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.member_added",
-        AuditDecision::Info,
-        "vault member added",
-        Some(&vault.id),
-        None,
-        json!({ "user_id": target.id, "role": role.as_str(), "pq_wrapped": pq_wrapped }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultMemberAdded {
+            actor: &auth.user.id,
+            member: &member,
+            pq_wrapped,
+        })
+        .await?;
     let dto = member_dto_for(&state, &vault, &target.id).await?;
     Ok((StatusCode::CREATED, Json(json!({ "member": dto }))).into_response())
 }
@@ -541,17 +491,13 @@ pub async fn patch_member(
     member.updated_at = now_ms();
     // The store refuses demoting the last owner with `409 conflict`.
     state.store.upsert_vault_member(&member).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.member_updated",
-        AuditDecision::Info,
-        "vault member role changed",
-        Some(&vault.id),
-        None,
-        json!({ "user_id": member.user_id, "from": previous.as_str(), "role": role.as_str() }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultMemberUpdated {
+            actor: &auth.user.id,
+            member: &member,
+            previous,
+        })
+        .await?;
     Ok(Json(
         json!({ "member": member_dto_for(&state, &vault, &member.user_id).await? }),
     ))
@@ -572,17 +518,13 @@ pub async fn remove_member(
     if !state.store.remove_vault_member(&vault.id, &user_id).await? {
         return Err(ApiError::not_found("Vault member not found"));
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.member_removed",
-        AuditDecision::Info,
-        "vault member removed",
-        Some(&vault.id),
-        None,
-        json!({ "user_id": user_id }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultMemberRemoved {
+            actor: &auth.user.id,
+            vault: &vault.id,
+            member: &user_id,
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -680,21 +622,15 @@ pub async fn rotate_key(
         .get_vault_by_id(&vault.id)
         .await?
         .ok_or_else(|| ApiError::not_found("Vault not found"))?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "vault.key_rotated",
-        AuditDecision::Info,
-        "vault key rotated",
-        Some(&vault.id),
-        None,
-        json!({
-            "kek_version": new_kek_version,
-            "reencrypted_credentials": reencrypted.len(),
-            "wrapper_count": wrappers.len(),
-        }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::VaultKeyRotated {
+            actor: &auth.user.id,
+            vault: &vault.id,
+            kek_version: new_kek_version,
+            reencrypted_credentials: reencrypted.len(),
+            wrapper_count: wrappers.len(),
+        })
+        .await?;
     Ok(Json(json!({
         "vault": vault_dto(&state, &vault, &auth.user.id).await?,
         "kek_version": new_kek_version,

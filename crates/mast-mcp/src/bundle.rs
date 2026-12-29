@@ -69,14 +69,16 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
         let services = self.granted_services(&req).await?;
         if services.is_empty() {
             if rpc.method == "tools/call" {
-                self.audit(
-                    &req,
-                    "mcp.bundle_tool_call",
-                    AuditDecision::Deny,
-                    "No active Grant in Bundle",
-                    json!({}),
-                )
-                .await?;
+                self.store
+                    .append_audit_event(
+                        AuditRecord::BundleCallDenied {
+                            agent: &req.agent.id,
+                            bundle: &req.bundle,
+                            reason: "No active Grant in Bundle",
+                        }
+                        .at(req.now_ms),
+                    )
+                    .await?;
             }
             return Err(MastError::Forbidden("No active Grant in Bundle".into()));
         }
@@ -91,14 +93,16 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             }
             "tools/list" => {
                 let tools = self.list_tools(services, req.now_ms).await?;
-                self.audit(
-                    &req,
-                    "mcp.bundle_tools_list",
-                    AuditDecision::Allow,
-                    "Filtered Bundle tool catalog",
-                    json!({"tool_count": tools.len()}),
-                )
-                .await?;
+                self.store
+                    .append_audit_event(
+                        AuditRecord::BundleToolsListed {
+                            agent: &req.agent.id,
+                            bundle: &req.bundle,
+                            tool_count: tools.len(),
+                        }
+                        .at(req.now_ms),
+                    )
+                    .await?;
                 Ok(rpc.respond(json!({"tools": tools})))
             }
             "tools/call" => {
@@ -113,14 +117,16 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                     });
                 let Some((service_id, tool_name)) = target else {
                     let reason = "Bundle tool not found";
-                    self.audit(
-                        &req,
-                        "mcp.bundle_tool_call",
-                        AuditDecision::Deny,
-                        reason,
-                        json!({}),
-                    )
-                    .await?;
+                    self.store
+                        .append_audit_event(
+                            AuditRecord::BundleCallDenied {
+                                agent: &req.agent.id,
+                                bundle: &req.bundle,
+                                reason,
+                            }
+                            .at(req.now_ms),
+                        )
+                        .await?;
                     return Ok(rpc.refuse(json!({
                         "mast_error": "bundle_tool_not_found",
                         "reason": reason,
@@ -229,34 +235,5 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             }
         }
         Ok(visible)
-    }
-
-    async fn audit(
-        &self,
-        req: &BundleHttpRequest,
-        event: &str,
-        decision: AuditDecision,
-        reason: &str,
-        mut metadata: Value,
-    ) -> MastResult<()> {
-        metadata["bundle_id"] = json!(req.bundle.id);
-        self.store
-            .append_audit_event(NewAuditEvent {
-                id: AuditEventId::new(),
-                occurred_at: req.now_ms,
-                event_type: event.into(),
-                actor_kind: ActorKind::Agent,
-                actor_id: Some(req.agent.id.to_string()),
-                owner_user_id: Some(req.bundle.owner_user_id.clone()),
-                vault_id: None,
-                service_id: None,
-                credential_id: None,
-                capability: None,
-                decision,
-                reason: reason.into(),
-                sanitized_meta_json: metadata.to_string(),
-            })
-            .await?;
-        Ok(())
     }
 }

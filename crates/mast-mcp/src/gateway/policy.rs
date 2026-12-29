@@ -3,15 +3,14 @@
 use mast_access::agent::bearer_token;
 use mast_core::*;
 use mast_jit::{
-    CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, PendingApproval,
-    PreparedCredential, decide_capability,
+    CapabilityCall, CapabilityDecision, CredentialUse, Denial, PendingApproval, PreparedCredential,
+    decide_capability, undecided_call,
 };
 use mast_policy::is_reserved_tool_name;
 use mast_store::Store;
 use serde_json::{Value, json};
 
 use super::access::{CallAccess, unauthorized};
-use super::audit::AuditOutcome;
 use super::catalog::CatalogKind;
 use super::rpc::{Rpc, capability_call};
 use super::{McpGateway, McpHttpRequest, McpHttpResponse};
@@ -53,14 +52,21 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         access: &CallAccess,
         rpc: &Rpc<'_>,
     ) -> MastResult<Inspection> {
-        let (event, capability, args) = capability_call(rpc)?;
+        let (kind, capability, args) = capability_call(rpc)?;
         // A rule for the prompt `x` must never authorize a tool the upstream named `prompt:x`.
         if rpc.method == "tools/call" && is_reserved_tool_name(&capability) {
             let reason = "Tool name uses a reserved namespace";
-            let record = CallRecord::undecided(&args, access.service.audit_redaction_mode);
-            let outcome =
-                AuditOutcome::tool(event, &capability, &record, AuditDecision::Deny, reason);
-            self.audit(access, req.now_ms, outcome).await?;
+            let mode = access.service.audit_redaction_mode;
+            let refused = AuditRecord::CapabilityDecided {
+                kind,
+                target: access.target(),
+                credential: None,
+                outcome: CallOutcome::Denied(reason),
+                record: &undecided_call(&capability, &args, mode),
+            };
+            self.store
+                .append_audit_event(refused.at(req.now_ms))
+                .await?;
             let payload = json!({"mast_error": "policy_denied", "reason": reason});
             return Ok(Inspection::Refusal(rpc.refuse(payload)));
         }
@@ -74,7 +80,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             args: &CallArgs::new(args),
             summary_args: None,
             credential_use: CredentialUse::Brokered,
-            event_type: event,
+            kind,
             now_ms: req.now_ms,
         };
         let prepare = async {

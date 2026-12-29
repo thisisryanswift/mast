@@ -18,7 +18,7 @@ use http::header::{COOKIE, HOST, LOCATION, SET_COOKIE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use mast_core::*;
 use mast_egress::{EgressPolicy, EgressTimeouts};
-use mast_store::{AuditRepo, OidcRepo, UserRepo};
+use mast_store::{OidcRepo, UserRepo};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::Deserialize;
@@ -29,7 +29,6 @@ use url::Url;
 use crate::auth::create_session;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, OidcProviderConfig};
-use crate::vault_keys::audit_user;
 
 const MAX_OIDC_RESPONSE: usize = 64 * 1024;
 const OIDC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -349,23 +348,11 @@ async fn fetch_identity(
     })
 }
 
-async fn audit_denied(state: &AppState, provider_id: &str, reason: &str) {
+async fn audit_denied(state: &AppState, provider_id: &str, reason: &'static str) {
     let _ = state
-        .store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now_ms(),
-            event_type: "auth.denied".into(),
-            actor_kind: ActorKind::User,
-            actor_id: None,
-            owner_user_id: None,
-            vault_id: None,
-            service_id: None,
-            credential_id: None,
-            capability: None,
-            decision: AuditDecision::Deny,
-            reason: reason.into(),
-            sanitized_meta_json: json!({ "method": "oidc", "provider": provider_id }).to_string(),
+        .audit(AuditRecord::OidcLoginDenied {
+            provider: provider_id,
+            reason,
         })
         .await;
 }
@@ -444,18 +431,13 @@ async fn complete(
     let signed_in = create_session(state, &user, "oidc")
         .await
         .map_err(|_| "error")?;
-    audit_user(
-        &*state.store,
-        &user.id,
-        "auth.oidc_login",
-        AuditDecision::Info,
-        "OIDC SSO login",
-        None,
-        None,
-        json!({ "method": "oidc", "provider": provider.id }),
-    )
-    .await
-    .map_err(|_| "error")?;
+    state
+        .audit(AuditRecord::OidcLoggedIn {
+            user: &user.id,
+            provider: &provider.id,
+        })
+        .await
+        .map_err(|_| "error")?;
     let mut response = redirect("/vaults");
     response.headers_mut().append(SET_COOKIE, signed_in.cookie);
     Ok(response)

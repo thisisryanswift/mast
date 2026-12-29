@@ -236,17 +236,13 @@ pub async fn approve(
             .begin_approval(&body.login_id, &body.user_code)?;
         let (token, token_hash) = generate_session_token();
         let session = SessionId::new();
-        let audit_event = decision_event(
-            &auth.user.id,
-            "cli_login_approved",
-            AuditDecision::Allow,
-            "CLI login approved in the browser",
-            json!({
-                "session_id": session,
-                "label": claim.label(),
-                "step_up_method": auth.session.step_up_method,
-            }),
-        );
+        let audit_event = AuditRecord::CliLoginApproved {
+            user: &auth.user.id,
+            session: &session,
+            label: claim.label(),
+            step_up_method: auth.session.step_up_method.as_deref(),
+        }
+        .at(now_ms());
         let outcome = state
             .store
             .create_cli_session(CliSessionApproval {
@@ -278,30 +274,6 @@ pub async fn approve(
     .await
 }
 
-fn decision_event(
-    user_id: &UserId,
-    event_type: &str,
-    decision: AuditDecision,
-    reason: &str,
-    meta: Value,
-) -> NewAuditEvent {
-    NewAuditEvent {
-        id: AuditEventId::new(),
-        occurred_at: now_ms(),
-        event_type: event_type.into(),
-        actor_kind: ActorKind::User,
-        actor_id: Some(user_id.to_string()),
-        owner_user_id: Some(user_id.clone()),
-        vault_id: None,
-        service_id: None,
-        credential_id: None,
-        capability: None,
-        decision,
-        reason: reason.into(),
-        sanitized_meta_json: meta.to_string(),
-    }
-}
-
 /// `POST /api/v1/auth/cli/deny`. The login is denied even if recording that fails, in which
 /// case the request can be repeated.
 pub async fn deny(
@@ -312,13 +284,11 @@ pub async fn deny(
     admit_decision(&state, &auth, &body)?;
     uninterrupted(async move {
         let new_event = |label: Option<&str>| {
-            decision_event(
-                &auth.user.id,
-                "cli_login_denied",
-                AuditDecision::Deny,
-                "CLI login denied in the browser",
-                json!({ "label": label }),
-            )
+            AuditRecord::CliLoginDenied {
+                user: &auth.user.id,
+                label,
+            }
+            .at(now_ms())
         };
         let (event, claim) =
             state

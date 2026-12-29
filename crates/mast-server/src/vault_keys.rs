@@ -9,7 +9,6 @@ use mast_crypto::{
     wrap_vault_key_with_host_key, wrap_vault_key_with_password,
 };
 use mast_store::Store;
-use serde_json::{Value, json};
 
 pub const DEFAULT_VAULT_SLUG: &str = "personal";
 /// Version of a freshly generated per-User hybrid PQ keypair (`user_pq_keys.key_version`).
@@ -311,37 +310,6 @@ pub async fn unwrap_with_password<S: Store + ?Sized>(
         .ok_or_else(|| MastError::Unauthorized("invalid master password".into()))
 }
 
-/// Appends a User-attributed Audit Event.
-#[allow(clippy::too_many_arguments)]
-pub async fn audit_user<S: Store + ?Sized>(
-    store: &S,
-    user_id: &UserId,
-    event_type: &str,
-    decision: AuditDecision,
-    reason: &str,
-    vault_id: Option<&VaultId>,
-    service_id: Option<&ServiceId>,
-    meta: Value,
-) -> MastResult<AuditEvent> {
-    store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now_ms(),
-            event_type: event_type.into(),
-            actor_kind: ActorKind::User,
-            actor_id: Some(user_id.to_string()),
-            owner_user_id: Some(user_id.clone()),
-            vault_id: vault_id.cloned(),
-            service_id: service_id.cloned(),
-            credential_id: None,
-            capability: None,
-            decision,
-            reason: reason.into(),
-            sanitized_meta_json: meta.to_string(),
-        })
-        .await
-}
-
 pub struct AdminBootstrap<'a> {
     pub username: &'a str,
     pub display_name: &'a str,
@@ -411,16 +379,14 @@ pub async fn bootstrap_admin<S: Store + ?Sized>(
         .bootstrap_initial_admin(&user, &vault, &wrapper)
         .await?;
     keyring.unlock(&vault, vault_key);
-    audit_user(
-        store,
-        &user.id,
-        "auth.setup",
-        AuditDecision::Info,
-        "initial admin user created",
-        Some(&vault.id),
-        None,
-        json!({ "username": user.username, "default_vault": vault.slug }),
-    )
-    .await?;
+    store
+        .append_audit_event(
+            AuditRecord::SetupCompleted {
+                admin: &user,
+                vault: &vault,
+            }
+            .at(now_ms()),
+        )
+        .await?;
     Ok((user, vault))
 }

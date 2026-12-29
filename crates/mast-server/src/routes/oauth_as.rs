@@ -33,7 +33,6 @@ use crate::cimd::{ClientIdUrl, MAX_CLIENT_ID};
 use crate::demo::html_escape;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::vault_keys::audit_user;
 
 const CODE_TTL_MS: i64 = 5 * 60 * 1000;
 const TOKEN_TTL_MS: i64 = 86_400_000;
@@ -244,22 +243,7 @@ pub async fn register(State(state): State<AppState>, body: Bytes) -> Response {
     }
     let _ = state
         .store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now,
-            event_type: "oauth.inbound_client_registered".into(),
-            actor_kind: ActorKind::System,
-            actor_id: None,
-            owner_user_id: None,
-            vault_id: None,
-            service_id: None,
-            credential_id: None,
-            capability: None,
-            decision: AuditDecision::Info,
-            reason: "inbound OAuth client registered".into(),
-            sanitized_meta_json: json!({ "client_id": client_id, "client_name": client_name })
-                .to_string(),
-        })
+        .append_audit_event(AuditRecord::InboundClientRegistered { client: &client }.at(now))
         .await;
     (
         StatusCode::CREATED,
@@ -710,22 +694,12 @@ pub async fn authorize_decision(
     if let Err(error) = created {
         return ApiError::from(error).into_response();
     }
-    if let Err(error) = audit_user(
-        &*state.store,
-        &auth.user.id,
-        "oauth.inbound_authorized",
-        AuditDecision::Info,
-        "inbound OAuth client authorized for Agent",
-        None,
-        None,
-        json!({
-            "client_id": record.client_id,
-            "client_name": record.client_name,
-            "client_kind": client_kind,
-            "agent_id": agent.id,
-        }),
-    )
-    .await
+    if let Err(error) = state
+        .audit(AuditRecord::InboundClientAuthorized {
+            code: &record,
+            client_kind,
+        })
+        .await
     {
         return ApiError::from(error).into_response();
     }
@@ -872,22 +846,12 @@ pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Byte
     if let Err(error) = state.store.create_agent_token(&token).await {
         return ApiError::from(error).into_response();
     }
-    if let Err(error) = audit_user(
-        &*state.store,
-        &record.user_id,
-        "oauth.inbound_token_issued",
-        AuditDecision::Info,
-        "inbound OAuth Agent token issued",
-        None,
-        None,
-        json!({
-            "client_id": record.client_id,
-            "agent_id": agent.id,
-            "token_id": token.id,
-            "token_prefix": token.token_prefix,
-        }),
-    )
-    .await
+    if let Err(error) = state
+        .audit(AuditRecord::InboundTokenIssued {
+            code: &record,
+            token: &token,
+        })
+        .await
     {
         return ApiError::from(error).into_response();
     }

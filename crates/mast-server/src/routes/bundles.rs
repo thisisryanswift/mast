@@ -16,7 +16,7 @@ use super::{ApiJson, member_service};
 use crate::auth::{AuthUser, require_step_up};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::{audit_user, validate_slug};
+use crate::vault_keys::validate_slug;
 
 async fn bundle_dto(state: &AppState, bundle: &Bundle) -> ApiResult<Value> {
     let mut entries = state.store.list_bundle_services(&bundle.id).await?;
@@ -186,17 +186,12 @@ pub async fn create(
             MastError::Conflict(_) => ApiError::conflict("A Bundle with this slug already exists"),
             other => other.into(),
         })?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "bundle.created",
-        AuditDecision::Info,
-        "bundle created",
-        None,
-        None,
-        json!({ "bundle_id": bundle.id, "slug": bundle.slug, "service_count": services.len() }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::BundleCreated {
+            bundle: &bundle,
+            service_count: services.len(),
+        })
+        .await?;
     let dto = bundle_dto(&state, &bundle).await?;
     Ok((StatusCode::CREATED, Json(json!({ "bundle": dto }))).into_response())
 }
@@ -232,20 +227,12 @@ pub async fn patch(
         .store
         .update_bundle(&bundle, services.as_deref())
         .await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "bundle.updated",
-        AuditDecision::Info,
-        "bundle updated",
-        None,
-        None,
-        json!({
-            "bundle_id": bundle.id,
-            "services_replaced": services.is_some(),
-        }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::BundleUpdated {
+            bundle: &bundle,
+            services_replaced: services.is_some(),
+        })
+        .await?;
     Ok(Json(
         json!({ "bundle": bundle_dto(&state, &bundle).await? }),
     ))
@@ -260,16 +247,8 @@ pub async fn delete(
     require_step_up(&auth, state.step_up_window_ms)?;
     let bundle = owned_bundle(&state, &auth, &id).await?;
     state.store.delete_bundle(&bundle.id).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "bundle.deleted",
-        AuditDecision::Info,
-        "bundle deleted",
-        None,
-        None,
-        json!({ "bundle_id": bundle.id, "slug": bundle.slug }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::BundleDeleted { bundle: &bundle })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

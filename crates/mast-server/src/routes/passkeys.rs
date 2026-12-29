@@ -20,7 +20,6 @@ use crate::dto::passkey_dto;
 use crate::error::{ApiError, ApiResult};
 use crate::mfa_login::{LoginAttempt, SecondFactor, challenged_user};
 use crate::state::{AppState, ChallengeKind};
-use crate::vault_keys::audit_user;
 
 /// Stable, non-reversible WebAuthn user handle derived from the User ID.
 fn user_handle(user: &User) -> Uuid {
@@ -180,17 +179,9 @@ pub async fn register_finish(
         created_at: now,
     };
     state.store.create_passkey(&row).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "auth.passkey_registered",
-        AuditDecision::Info,
-        "passkey registered",
-        None,
-        None,
-        json!({ "passkey_id": row.id, "label": row.label, "cose_alg": row.cose_alg }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::PasskeyRegistered { passkey: &row })
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "passkey": passkey_dto(&row) })),
@@ -203,25 +194,17 @@ pub async fn delete_passkey(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let id = PasskeyId::from(id);
     require_factor_step_up(&state, &auth).await?;
-    if !state
-        .store
-        .delete_passkey(&auth.user.id, &PasskeyId::from(id.as_str()))
-        .await?
-    {
+    if !state.store.delete_passkey(&auth.user.id, &id).await? {
         return Err(ApiError::not_found("Passkey not found"));
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "auth.passkey_deleted",
-        AuditDecision::Info,
-        "passkey deleted",
-        None,
-        None,
-        json!({ "passkey_id": id }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::PasskeyDeleted {
+            user: &auth.user.id,
+            passkey: &id,
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -373,17 +356,12 @@ pub async fn login_finish(
     let Some(signed_in) = log_in(&state, &user, proof).await? else {
         return Err(ApiError::unauthorized("Passkey verification failed"));
     };
-    audit_user(
-        &*state.store,
-        &user.id,
-        "auth.login",
-        AuditDecision::Info,
-        "passkey login",
-        None,
-        None,
-        json!({ "method": "passkey" }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::LoggedIn {
+            user: &user.id,
+            method: LoginMethod::Passkey,
+        })
+        .await?;
     Ok(signed_in.respond(&user, None))
 }
 
@@ -516,11 +494,11 @@ pub async fn mfa_passkey_finish(
     else {
         let refusal = ApiError::unauthorized("Unknown or expired passkey challenge");
         let reason = "unknown or expired passkey MFA challenge";
-        return Err(attempt.refuse(reason, Some("passkey"), refusal).await);
+        return Err(attempt.refuse(reason, true, refusal).await);
     };
     if mfa_challenge_id != challenge_id || webauthn_user_id != attempt.user().id {
         let reason = "passkey MFA challenge mismatch";
-        return Err(attempt.refuse(reason, Some("passkey"), failed()).await);
+        return Err(attempt.refuse(reason, true, failed()).await);
     }
 
     let result = match state
@@ -531,7 +509,7 @@ pub async fn mfa_passkey_finish(
         Err(error) => {
             let reason = "invalid passkey assertion during MFA login";
             let refusal = webauthn_error(error);
-            return Err(attempt.refuse(reason, Some("passkey"), refusal).await);
+            return Err(attempt.refuse(reason, true, refusal).await);
         }
     };
 
@@ -540,33 +518,23 @@ pub async fn mfa_passkey_finish(
     let Some(used) = verified_passkey_use(&state, &attempt.user().id, passkeys, &result).await?
     else {
         let reason = "passkey no longer registered during MFA login";
-        return Err(attempt.refuse(reason, Some("passkey"), failed()).await);
+        return Err(attempt.refuse(reason, true, failed()).await);
     };
 
     let (user, signed_in) = attempt.complete(SecondFactor::Passkey(&used)).await?;
 
-    audit_user(
-        &*state.store,
-        &user.id,
-        "mfa.verified",
-        AuditDecision::Info,
-        "Passkey verified as second factor at login",
-        None,
-        None,
-        json!({ "factor": "passkey" }),
-    )
-    .await?;
-    audit_user(
-        &*state.store,
-        &user.id,
-        "auth.login",
-        AuditDecision::Info,
-        "password + Passkey login",
-        None,
-        None,
-        json!({ "method": "password+passkey" }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::MfaVerified {
+            user: &user.id,
+            by: MfaVerification::Passkey,
+        })
+        .await?;
+    state
+        .audit(AuditRecord::LoggedIn {
+            user: &user.id,
+            method: LoginMethod::PasswordAndPasskey,
+        })
+        .await?;
 
     Ok(signed_in.respond(&user, None))
 }

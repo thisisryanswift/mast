@@ -273,50 +273,6 @@ pub(super) async fn require_service_revision(
     Ok(())
 }
 
-fn grant_event(
-    actor: &UserId,
-    event_type: &str,
-    reason: &str,
-    vault_id: VaultId,
-    grant: &Grant,
-    details: serde_json::Value,
-    now_ms: i64,
-) -> NewAuditEvent {
-    let mut meta = serde_json::json!({
-        "grant_id": grant.id,
-        "agent_id": grant.agent_id,
-        "unknown_tool_action": grant.unknown_tool_action.as_str(),
-        "max_pending_approvals": grant.max_pending_approvals,
-        "deny_cooldown_seconds": grant.deny_cooldown_seconds,
-        "revoked": grant.revoked_at.is_some(),
-    });
-    if let (Some(meta), serde_json::Value::Object(details)) = (meta.as_object_mut(), details) {
-        meta.extend(details);
-    }
-    NewAuditEvent {
-        id: AuditEventId::new(),
-        occurred_at: now_ms,
-        event_type: event_type.to_string(),
-        actor_kind: ActorKind::User,
-        actor_id: Some(actor.to_string()),
-        owner_user_id: Some(actor.clone()),
-        vault_id: Some(vault_id),
-        service_id: Some(grant.service_id.clone()),
-        credential_id: None,
-        capability: None,
-        decision: AuditDecision::Info,
-        reason: reason.to_string(),
-        sanitized_meta_json: meta.to_string(),
-    }
-}
-
-fn audited_rules(rules: &[PolicyRule]) -> serde_json::Value {
-    rules
-        .iter()
-        .map(|r| serde_json::json!({ "capability": r.capability, "effect": r.effect.as_str() }))
-        .collect()
-}
-
 async fn vault_of(conn: &mut SqliteConnection, service_id: &ServiceId) -> MastResult<VaultId> {
     sqlx::query_scalar::<_, String>("SELECT vault_id FROM services WHERE id = ?")
         .bind(service_id.as_str())
@@ -358,20 +314,13 @@ impl GrantRepo for SqliteStore {
             insert_policy_rule(&mut tx, rule).await?;
         }
         let vault_id = vault_of(&mut tx, &grant.service_id).await?;
-        let details = serde_json::json!({
-            "cross_user": agent.cross_user,
-            "rule_count": rules.len(),
-            "rules": audited_rules(&rules),
-        });
-        let event = grant_event(
-            &actor,
-            "grant.created",
-            "grant created",
-            vault_id,
-            &grant,
-            details,
-            grant.created_at,
-        );
+        let event = AuditRecord::GrantCreated {
+            grant: &grant,
+            vault: &vault_id,
+            cross_user: agent.cross_user,
+            rules: &rules,
+        }
+        .at(grant.created_at);
         append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
@@ -471,7 +420,7 @@ impl GrantRepo for SqliteStore {
             rules,
             revoked,
             expected,
-            event_type,
+            edit,
             now_ms,
         } = write;
         let copies = rules
@@ -565,19 +514,15 @@ impl GrantRepo for SqliteStore {
         }
         revoke_leases(&mut tx, &grant_id, now_ms).await?;
         let vault_id = vault_of(&mut tx, &grant.service_id).await?;
-        let details = match &new_rules {
-            Some(rules) => serde_json::json!({ "rules": audited_rules(rules) }),
-            None => serde_json::json!({}),
-        };
-        let reason = match (current.revoked_at, grant.revoked_at) {
-            (None, Some(_)) => "grant revoked",
-            (Some(_), None) => "grant restored",
-            _ if new_rules.is_some() => "policy rules replaced",
-            _ => "grant updated",
-        };
-        let event = grant_event(
-            &actor, event_type, reason, vault_id, &grant, details, now_ms,
-        );
+        let event = AuditRecord::GrantEdited {
+            actor: &actor,
+            edit,
+            before: &current,
+            after: &grant,
+            vault: &vault_id,
+            new_rules: new_rules.as_deref(),
+        }
+        .at(now_ms);
         append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(grant)

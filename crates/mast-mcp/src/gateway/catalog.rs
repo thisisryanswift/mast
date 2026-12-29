@@ -11,7 +11,6 @@ use mast_store::Store;
 use serde_json::{Value, json};
 
 use super::access::{CallAccess, require_service};
-use super::audit::AuditOutcome;
 use super::rpc::Rpc;
 use super::transport::{
     Caller, Handshake, PROTOCOL_HEADER, PostResult, RPC_TIMEOUT, Transport, internal_request,
@@ -66,32 +65,26 @@ impl CatalogKind {
         Some(format!("{namespace}:{}", item.get(field)?.as_str()?))
     }
 
-    pub(super) fn outcome(
+    /// The Audit Event for listing it. `supported` is whether the upstream has such a catalog.
+    fn listed<'a>(
         self,
-        credential: Option<CredentialId>,
-        unsupported: bool,
-    ) -> AuditOutcome<'static> {
-        let (event, reason) = match (self, unsupported) {
-            (Self::Prompts, false) => ("mcp.prompts_list", "Prompt catalog forwarded"),
-            (Self::Prompts, true) => ("mcp.prompts_list", "Upstream has no prompts"),
-            (_, false) => ("mcp.resources_list", "Resource catalog forwarded"),
-            (_, true) => ("mcp.resources_list", "Upstream has no resources"),
-        };
-        AuditOutcome {
-            event,
-            capability: None,
-            decision: AuditDecision::Allow,
-            reason,
-            credential,
-            metadata: json!({"method": self.method()}),
-        }
-    }
-
-    pub(super) fn method(self) -> &'static str {
+        access: &'a CallAccess,
+        credential: Option<&'a CredentialId>,
+        supported: bool,
+    ) -> AuditRecord<'a> {
+        let target = access.target();
         match self {
-            Self::Resources => "resources/list",
-            Self::ResourceTemplates => "resources/templates/list",
-            Self::Prompts => "prompts/list",
+            Self::Resources | Self::ResourceTemplates => AuditRecord::McpResourcesListed {
+                target,
+                credential,
+                templates: matches!(self, Self::ResourceTemplates),
+                supported,
+            },
+            Self::Prompts => AuditRecord::McpPromptsListed {
+                target,
+                credential,
+                supported,
+            },
         }
     }
 }
@@ -257,7 +250,11 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             return Ok(PostResult::Upstream(response));
         }
         if legacy && response.status() == StatusCode::ACCEPTED {
-            self.audit(access, req.now_ms, kind.outcome(auth.credential_id, false))
+            self.store
+                .append_audit_event(
+                    kind.listed(access, auth.credential_id.as_ref(), true)
+                        .at(req.now_ms),
+                )
                 .await?;
             return Ok(PostResult::Upstream(response));
         }
@@ -274,12 +271,12 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             let rules = self.store.list_policy_rules(&access.grant.id).await?;
             filter_catalogs(&mut value, Some(&access.grant), &rules, req.now_ms)?;
         }
-        self.audit(
-            access,
-            req.now_ms,
-            kind.outcome(auth.credential_id, unsupported),
-        )
-        .await?;
+        self.store
+            .append_audit_event(
+                kind.listed(access, auth.credential_id.as_ref(), !unsupported)
+                    .at(req.now_ms),
+            )
+            .await?;
         Ok(PostResult::Local(McpHttpResponse::json(&value)))
     }
 }

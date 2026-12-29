@@ -16,7 +16,6 @@ use mast_access::agent::{
 };
 use mast_core::*;
 use mast_store::{AgentRepo, AuditRepo, GrantRepo, ServiceRepo, UserRepo, VaultRepo};
-use serde_json::json;
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -64,21 +63,15 @@ pub async fn authenticate_agent(
     };
     state
         .store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now,
-            event_type: "auth.denied".into(),
-            actor_kind: ActorKind::Agent,
-            actor_id: agent_id.map(|id| id.to_string()),
-            owner_user_id: owner,
-            vault_id: None,
-            service_id: None,
-            credential_id: None,
-            capability: None,
-            decision: AuditDecision::Deny,
-            reason: reason.into(),
-            sanitized_meta_json: json!({ "path": path }).to_string(),
-        })
+        .append_audit_event(
+            AuditRecord::AgentTokenDenied {
+                agent: agent_id.as_ref(),
+                owner: owner.as_ref(),
+                path,
+                reason,
+            }
+            .at(now),
+        )
         .await?;
     Err(ApiError::agent_unauthorized())
 }

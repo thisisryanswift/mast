@@ -21,7 +21,6 @@ use crate::auth::{AuthUser, needs_strong_factor, require_step_up, require_strong
 use crate::error::{ApiError, ApiResult};
 use crate::mfa_login::{LoginAttempt, SecondFactor};
 use crate::state::AppState;
-use crate::vault_keys::audit_user;
 
 const TOTP_ISSUER: &str = "MAST";
 const TOTP_SKEW_STEPS: i64 = 1;
@@ -141,50 +140,33 @@ async fn verify_enabled_factor(
         .await
         .map_err(|e| VerifyFactorError::Internal(e.into()))?
     {
-        let _ = audit_user(
-            &*state.store,
-            user_id,
-            "mfa.lockout",
-            AuditDecision::Deny,
-            "TOTP/recovery verification temporarily locked after repeated failures",
-            None,
-            None,
-            json!({
-                "failed_attempts": failed_attempts,
-                "locked_until": locked_until,
-            }),
-        )
-        .await;
+        let _ = state
+            .audit(AuditRecord::MfaLockedOut {
+                user: user_id,
+                failed_attempts,
+                locked_until,
+            })
+            .await;
     }
     Err(VerifyFactorError::BadCode("Invalid authentication code"))
 }
 
 /// [`verify_enabled_factor`] for a signed-in User. A wrong code is a `403`, so that clients do
-/// not take it for an expired session, and is audited as `event_type`.
+/// not take it for an expired session, and is audited as `refused`.
 async fn require_factor(
     state: &AppState,
     auth: &AuthUser,
     code: &str,
     allow_recovery: bool,
     now: i64,
-    (event_type, reason, meta): (&str, &str, Value),
+    refused: AuditRecord<'_>,
 ) -> ApiResult<VerifiedFactor> {
     let user_id = &auth.user.id;
     match verify_enabled_factor(state, user_id, code, allow_recovery, now).await {
         Ok(verified) => Ok(verified),
         Err(VerifyFactorError::Internal(error) | VerifyFactorError::LockedOut(error)) => Err(error),
         Err(VerifyFactorError::BadCode(message)) => {
-            audit_user(
-                &*state.store,
-                user_id,
-                event_type,
-                AuditDecision::Deny,
-                reason,
-                None,
-                None,
-                meta,
-            )
-            .await?;
+            state.audit(refused).await?;
             Err(ApiError::forbidden(message))
         }
     }
@@ -222,23 +204,18 @@ pub async fn verify_login(
         Ok(v) => v,
         Err(VerifyFactorError::Internal(err)) => return Err(err),
         Err(VerifyFactorError::LockedOut(err)) => {
-            audit_user(
-                &*state.store,
-                &user_id,
-                "mfa.failed",
-                AuditDecision::Deny,
-                "MFA login blocked by temporary lockout",
-                None,
-                None,
-                json!({ "flow": "login", "locked_out": true }),
-            )
-            .await?;
+            state
+                .audit(AuditRecord::MfaFailed {
+                    user: &user_id,
+                    failure: MfaFailure::LoginLockedOut,
+                })
+                .await?;
             return Err(err);
         }
         Err(VerifyFactorError::BadCode(message)) => {
             let refusal = ApiError::unauthorized(message);
             let reason = "invalid MFA verification code";
-            return Err(attempt.refuse(reason, None, refusal).await);
+            return Err(attempt.refuse(reason, false, refusal).await);
         }
     };
     let factor = SecondFactor::Code {
@@ -248,38 +225,27 @@ pub async fn verify_login(
     let (user, signed_in) = attempt.complete(factor).await?;
 
     let remaining = state.store.count_unused_recovery_codes(&user.id).await?;
-    let event_type = match verified.factor {
-        MfaFactor::Totp => "mfa.verified",
-        MfaFactor::RecoveryCode => "mfa.recovery_code_used",
-    };
-    audit_user(
-        &*state.store,
-        &user.id,
-        event_type,
-        AuditDecision::Info,
-        match verified.factor {
-            MfaFactor::Totp => "TOTP code verified at login",
-            MfaFactor::RecoveryCode => "single-use MFA recovery code consumed at login",
+    let factor_used = match verified.factor {
+        MfaFactor::Totp => AuditRecord::MfaVerified {
+            user: &user.id,
+            by: MfaVerification::Totp {
+                recovery_codes_remaining: remaining,
+            },
         },
-        None,
-        None,
-        json!({
-            "factor": verified.factor.as_str(),
-            "recovery_codes_remaining": remaining,
-        }),
-    )
-    .await?;
-    audit_user(
-        &*state.store,
-        &user.id,
-        "auth.login",
-        AuditDecision::Info,
-        "password + MFA login",
-        None,
-        None,
-        json!({ "method": format!("password+{}", verified.factor.as_str()) }),
-    )
-    .await?;
+        MfaFactor::RecoveryCode => AuditRecord::RecoveryCodeUsed {
+            user: &user.id,
+            spent_on: RecoveryCodeUse::Login {
+                recovery_codes_remaining: remaining,
+            },
+        },
+    };
+    state.audit(factor_used).await?;
+    state
+        .audit(AuditRecord::LoggedIn {
+            user: &user.id,
+            method: LoginMethod::PasswordAndCode(verified.factor),
+        })
+        .await?;
 
     Ok(signed_in.respond(&user, Some(remaining)))
 }
@@ -361,17 +327,12 @@ pub async fn totp_confirm(
     let secret = decrypt_blob(&state.host_key, &totp_aad(&auth.user.id), &totp.secret_enc)
         .map_err(|_| ApiError::internal())?;
     let Some(step) = verify_totp_code(secret.expose_secret(), &code, now, TOTP_SKEW_STEPS) else {
-        audit_user(
-            &*state.store,
-            &auth.user.id,
-            "mfa.failed",
-            AuditDecision::Deny,
-            "invalid TOTP code during enrollment confirmation",
-            None,
-            None,
-            json!({ "flow": "enroll" }),
-        )
-        .await?;
+        state
+            .audit(AuditRecord::MfaFailed {
+                user: &auth.user.id,
+                failure: MfaFailure::Enroll,
+            })
+            .await?;
         return Err(ApiError::validation(
             "Invalid 6-digit code; check your authenticator clock and try again",
         ));
@@ -394,17 +355,12 @@ pub async fn totp_confirm(
             "Authenticator setup changed or expired concurrently; start setup again",
         ));
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "mfa.enrolled",
-        AuditDecision::Info,
-        "TOTP 2FA enabled, recovery codes issued, and other sessions revoked",
-        None,
-        None,
-        json!({ "recovery_codes_issued": plaintext_codes.len() }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::MfaEnrolled {
+            user: &auth.user.id,
+            recovery_codes_issued: plaintext_codes.len(),
+        })
+        .await?;
     let exposed: Vec<&str> = plaintext_codes
         .iter()
         .map(SecretString::expose_secret)
@@ -437,11 +393,10 @@ pub async fn totp_disable(
         &code,
         true,
         now,
-        (
-            "mfa.failed",
-            "invalid MFA code while disabling 2FA",
-            json!({ "flow": "disable" }),
-        ),
+        AuditRecord::MfaFailed {
+            user: &auth.user.id,
+            failure: MfaFailure::Disable,
+        },
     )
     .await?;
     let removed = state
@@ -454,29 +409,19 @@ pub async fn totp_disable(
         ));
     }
     if verified.factor == MfaFactor::RecoveryCode {
-        audit_user(
-            &*state.store,
-            &auth.user.id,
-            "mfa.recovery_code_used",
-            AuditDecision::Info,
-            "single-use MFA recovery code consumed to disable 2FA",
-            None,
-            None,
-            json!({ "flow": "disable" }),
-        )
-        .await?;
+        state
+            .audit(AuditRecord::RecoveryCodeUsed {
+                user: &auth.user.id,
+                spent_on: RecoveryCodeUse::DisableMfa,
+            })
+            .await?;
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "mfa.disabled",
-        AuditDecision::Info,
-        "TOTP 2FA disabled and recovery codes revoked",
-        None,
-        None,
-        json!({ "verified_by": verified.factor.as_str() }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::MfaDisabled {
+            user: &auth.user.id,
+            verified_by: verified.factor,
+        })
+        .await?;
     Ok(Json(json!({ "totp_enabled": false })))
 }
 
@@ -502,11 +447,10 @@ pub async fn regenerate_recovery_codes(
         &code,
         true,
         now,
-        (
-            "mfa.failed",
-            "invalid MFA code while regenerating recovery codes",
-            json!({ "flow": "regenerate_recovery_codes" }),
-        ),
+        AuditRecord::MfaFailed {
+            user: &auth.user.id,
+            failure: MfaFailure::RegenerateCodes,
+        },
     )
     .await?;
     let (plaintext_codes, rows) = build_recovery_rows(&auth.user.id, now)?;
@@ -520,32 +464,20 @@ pub async fn regenerate_recovery_codes(
         ));
     }
     if verified.factor == MfaFactor::RecoveryCode {
-        audit_user(
-            &*state.store,
-            &auth.user.id,
-            "mfa.recovery_code_used",
-            AuditDecision::Info,
-            "single-use MFA recovery code consumed to regenerate recovery codes",
-            None,
-            None,
-            json!({ "flow": "regenerate_recovery_codes" }),
-        )
-        .await?;
+        state
+            .audit(AuditRecord::RecoveryCodeUsed {
+                user: &auth.user.id,
+                spent_on: RecoveryCodeUse::RegenerateCodes,
+            })
+            .await?;
     }
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "mfa.recovery_codes_regenerated",
-        AuditDecision::Info,
-        "MFA recovery codes regenerated",
-        None,
-        None,
-        json!({
-            "recovery_codes_issued": plaintext_codes.len(),
-            "verified_by": verified.factor.as_str(),
-        }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::RecoveryCodesRegenerated {
+            user: &auth.user.id,
+            recovery_codes_issued: plaintext_codes.len(),
+            verified_by: verified.factor,
+        })
+        .await?;
     let exposed: Vec<&str> = plaintext_codes
         .iter()
         .map(SecretString::expose_secret)
@@ -583,21 +515,12 @@ pub async fn update_mfa_policy(
             now,
         )
         .await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "mfa.policy_updated",
-        AuditDecision::Info,
-        if body.require_strong_auth {
-            "password-only login disabled; strong auth required"
-        } else {
-            "password-only login policy disabled"
-        },
-        None,
-        None,
-        json!({ "require_strong_auth": body.require_strong_auth }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::MfaPolicyUpdated {
+            user: &auth.user.id,
+            require_strong_auth: body.require_strong_auth,
+        })
+        .await?;
     Ok(Json(json!({
         "require_strong_auth": body.require_strong_auth,
     })))
@@ -620,28 +543,21 @@ pub async fn step_up_totp(
         &code,
         false,
         now,
-        (
-            "auth.step_up_failed",
-            "TOTP step-up failed",
-            json!({ "method": "totp" }),
-        ),
+        AuditRecord::StepUpFailed {
+            user: &auth.user.id,
+            method: StepUpMethod::Totp,
+        },
     )
     .await?;
     state
         .store
         .update_session_step_up(&auth.session.id, now, "totp")
         .await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "auth.step_up",
-        AuditDecision::Info,
-        "TOTP step-up verified",
-        None,
-        None,
-        json!({ "method": "totp" }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::StepUpVerified {
+            user: &auth.user.id,
+        })
+        .await?;
     Ok(Json(
         json!({ "step_up_valid_until": now + state.step_up_window_ms }),
     ))

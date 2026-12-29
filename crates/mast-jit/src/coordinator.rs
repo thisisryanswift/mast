@@ -7,16 +7,16 @@ use std::time::Duration;
 
 use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
-    ActorKind, Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest,
-    ApprovalRequestId, ApprovalStatus, AuditDecision, AuditEventId, CallArgs, DecisionScope,
-    DecisionVia, EphemeralLease, Grant, LeaseId, MastError, MastResult, NewAuditEvent,
-    PolicyEffect, PolicyRule, PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId,
-    Vault, VaultId, VaultLockPolicy, canonical_json_string,
+    Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest, ApprovalRequestId,
+    ApprovalStatus, AuditRecord, CallArgs, CallTarget, DecisionScope, DecisionVia, EphemeralLease,
+    Grant, LeaseId, MastError, MastResult, PolicyEffect, PolicyRule, PolicyRuleId,
+    QuickDecisionAction, Scrubbed, SecretString, Service, UserId, Vault, VaultId, VaultLockPolicy,
+    canonical_json_string,
 };
 use mast_crypto::Key256;
 use mast_store::{ApprovalDecision, ApprovalOutcome, ReviewedCall, Store};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
@@ -333,23 +333,12 @@ impl<S: Store + 'static> JitCoordinator<S> {
             summary_args,
             may_hold,
         } = input;
-        let shown_capability = mast_policy::safe_capability(&capability);
-        let audit =
-            |event_type: &str, decision: AuditDecision, reason: &str, meta: Value| NewAuditEvent {
-                id: AuditEventId::new(),
-                occurred_at: now_ms,
-                event_type: event_type.into(),
-                actor_kind: ActorKind::Agent,
-                actor_id: Some(agent.id.to_string()),
-                owner_user_id: Some(vault.owner_user_id.clone()),
-                vault_id: Some(vault.id.clone()),
-                service_id: Some(service.id.clone()),
-                credential_id: None,
-                capability: Some(shown_capability.clone()),
-                decision,
-                reason: reason.into(),
-                sanitized_meta_json: meta.to_string(),
-            };
+        let shown_capability = Scrubbed::by_policy(mast_policy::safe_capability(&capability));
+        let target = CallTarget {
+            agent: &agent,
+            vault: &vault,
+            service: &service,
+        };
 
         // An approver has to be able to see all of what they approve.
         let hashed = args.hash(agent.id.as_str(), service.id.as_str(), &capability);
@@ -357,15 +346,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
             (Ok(canonical), Ok(hash)) => (canonical, hash),
             (Err(limit), _) | (_, Err(limit)) => {
                 self.store
-                    .append_audit_event(audit(
-                        "approval.args_too_large",
-                        AuditDecision::Deny,
-                        "arguments are too large for approval",
-                        json!({
-                            "grant_id": grant.id,
-                            "limit": limit.to_string(),
-                        }),
-                    ))
+                    .append_audit_event(
+                        AuditRecord::ApprovalArgsTooLarge {
+                            target,
+                            capability: &shown_capability,
+                            grant: &grant.id,
+                            limit,
+                        }
+                        .at(now_ms),
+                    )
                     .await?;
                 return Ok(JitOutcome::Denied {
                     reason: format!("the arguments are too large for approval: {limit}"),
@@ -388,17 +377,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
             let denied = denied.request;
             let cooldown_until = denied.decided_at.unwrap_or(now_ms) + cooldown_ms;
             self.store
-                .append_audit_event(audit(
-                    "approval.cooldown_blocked",
-                    AuditDecision::Deny,
-                    "identical call denied during cooldown",
-                    json!({
-                        "grant_id": grant.id,
-                        "denied_approval_id": denied.id,
-                        "call_hash": call_hash_hex,
-                        "cooldown_until": cooldown_until,
-                    }),
-                ))
+                .append_audit_event(
+                    AuditRecord::ApprovalCooldownBlocked {
+                        target,
+                        capability: &shown_capability,
+                        denied: &denied,
+                        cooldown_until,
+                    }
+                    .at(now_ms),
+                )
                 .await?;
             return Ok(JitOutcome::Denied {
                 reason: "an identical call was denied recently; cooldown in effect".into(),
@@ -443,16 +430,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     .await?;
                 if pending >= grant.max_pending_approvals {
                     self.store
-                        .append_audit_event(audit(
-                            "approval.rate_limited",
-                            AuditDecision::Deny,
-                            "too many pending approval requests for grant",
-                            json!({
-                                "grant_id": grant.id,
-                                "pending": pending,
-                                "max_pending_approvals": grant.max_pending_approvals,
-                            }),
-                        ))
+                        .append_audit_event(
+                            AuditRecord::ApprovalRateLimited {
+                                target,
+                                capability: &shown_capability,
+                                grant: &grant,
+                                pending,
+                            }
+                            .at(now_ms),
+                        )
                         .await?;
                     return Ok(JitOutcome::RateLimited {
                         reason: format!(
@@ -483,7 +469,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     agent_id: agent.id.clone(),
                     service_id: service.id.clone(),
                     approver_user_id: vault.owner_user_id.clone(),
-                    capability: shown_capability.clone(),
+                    capability: shown_capability.get().clone(),
                     call_hash: call_hash.clone(),
                     sanitized_args_json: sanitized.to_string(),
                     full_args_enc: Some(full_args_enc),
@@ -502,17 +488,13 @@ impl<S: Store + 'static> JitCoordinator<S> {
 
                 // 5. Audit.
                 self.store
-                    .append_audit_event(audit(
-                        "approval.requested",
-                        AuditDecision::Ask,
-                        "approval required",
-                        json!({
-                            "approval_id": approval.id,
-                            "grant_id": grant.id,
-                            "call_hash": call_hash_hex,
-                            "expires_at": approval.expires_at,
-                        }),
-                    ))
+                    .append_audit_event(
+                        AuditRecord::ApprovalRequested {
+                            target,
+                            approval: &approval,
+                        }
+                        .at(now_ms),
+                    )
                     .await?;
 
                 // Visible to live streams before any alert or event goes out.
@@ -528,10 +510,10 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     vault_slug: clip(&vault.slug),
                     service_slug: clip(&service.slug),
                     preview_truncated: sanitized_args_preview != canonical_args
-                        || shown_capability != capability,
+                        || *shown_capability.get() != capability,
                     has_hidden_chars: mast_policy::inspect_call(&capability, args.value())
                         .has_warnings,
-                    capability: shown_capability.clone(),
+                    capability: shown_capability.get().clone(),
                     sanitized_args_preview,
                     call_hash_short: call_hash_hex[..12].to_string(),
                     vault_locked: self.vault_is_locked(&vault),
@@ -733,16 +715,14 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 Ok(key) => pending_unlock = Some(self.unlocker.prepare(key).await?),
                 Err(error) => {
                     self.store
-                        .append_audit_event(user_event(
-                            &input.approver_user_id,
-                            &vault,
-                            &approval,
-                            "vault.unlock_failed",
-                            AuditDecision::Deny,
-                            "password unlock failed during approval",
-                            json!({ "approval_id": approval.id }),
-                            now_ms,
-                        ))
+                        .append_audit_event(
+                            AuditRecord::VaultUnlockFailedForApproval {
+                                by: &input.approver_user_id,
+                                vault: &vault,
+                                approval: &approval,
+                            }
+                            .at(now_ms),
+                        )
                         .await?;
                     return Err(match error {
                         UnlockError::WrongPassword => {
@@ -836,54 +816,34 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 }),
             ),
         };
-        let (status, scope, lease_id) = match &outcome {
-            ApprovalOutcome::Approved { scope, lease, .. } => (
-                ApprovalStatus::Approved,
-                Some(*scope),
-                Some(lease.id.clone()),
-            ),
-            ApprovalOutcome::Denied => (ApprovalStatus::Denied, None, None),
+        let approved = match &outcome {
+            ApprovalOutcome::Approved { scope, lease, .. } => Some((*scope, &lease.id)),
+            ApprovalOutcome::Denied => None,
         };
+        let lease_id = approved.map(|(_, lease)| lease.clone());
         let vault_unlocked = pending_unlock.is_some();
         let mut audit_events = Vec::new();
         if vault_unlocked {
-            audit_events.push(user_event(
-                &input.approver_user_id,
-                &vault,
-                &approval,
-                "vault.unlocked",
-                AuditDecision::Info,
-                "vault unlocked with password during approval",
-                json!({ "approval_id": approval.id }),
-                now_ms,
-            ));
+            audit_events.push(
+                AuditRecord::VaultUnlockedForApproval {
+                    by: &input.approver_user_id,
+                    vault: &vault,
+                    approval: &approval,
+                }
+                .at(now_ms),
+            );
         }
-        audit_events.push(user_event(
-            &input.approver_user_id,
-            &vault,
-            &approval,
-            "approval.decided",
-            if approving {
-                AuditDecision::Allow
-            } else {
-                AuditDecision::Deny
-            },
-            if approving {
-                "approved by vault approver"
-            } else {
-                "denied by vault approver"
-            },
-            json!({
-                "approval_id": approval.id,
-                "grant_id": approval.grant_id,
-                "status": status.as_str(),
-                "decision_scope": scope.map(|s| s.as_str()),
-                "lease_id": lease_id,
-                "vault_unlocked": vault_unlocked,
-                "via": input.via.as_str(),
-            }),
-            now_ms,
-        ));
+        audit_events.push(
+            AuditRecord::ApprovalDecided {
+                by: &input.approver_user_id,
+                vault: &vault,
+                approval: &approval,
+                approved,
+                vault_unlocked,
+                via: input.via,
+            }
+            .at(now_ms),
+        );
         let decision = ApprovalDecision {
             approval_id: approval.id.clone(),
             decided_by: input.approver_user_id.clone(),
@@ -993,13 +953,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     tracing::warn!(channel_id = %channel.id, %error, "undecryptable notification channel");
                     let _ = self
                         .store
-                        .append_audit_event(delivery_failed_event(
-                            user_id,
-                            channel.id.as_str(),
-                            &alert.approval_id,
-                            "channel config could not be decrypted",
-                            now_ms,
-                        ))
+                        .append_audit_event(
+                            AuditRecord::ChannelDeliveryFailed {
+                                recipient: user_id,
+                                channel: &channel.id,
+                                approval: &approval.id,
+                                detail: "channel config could not be decrypted",
+                            }
+                            .at(now_ms),
+                        )
                         .await;
                     continue;
                 }
@@ -1009,6 +971,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             let unlocker = Arc::clone(&self.unlocker);
             let mut alert = alert.clone();
             let user_id = user_id.clone();
+            let approval_id = approval.id.clone();
             let quick = (config.allows_quick_actions()
                 && crate::notify::is_quick_action_safe_url(&self.config.public_base_url))
             .then(|| {
@@ -1059,13 +1022,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 if let Some(detail) = failure {
                     tracing::warn!(channel_id = %channel.id, %detail, "approval alert delivery failed");
                     let _ = store
-                        .append_audit_event(delivery_failed_event(
-                            &user_id,
-                            channel.id.as_str(),
-                            &alert.approval_id,
-                            &detail,
-                            now_ms,
-                        ))
+                        .append_audit_event(
+                            AuditRecord::ChannelDeliveryFailed {
+                                recipient: &user_id,
+                                channel: &channel.id,
+                                approval: &approval_id,
+                                detail: &detail,
+                            }
+                            .at(now_ms),
+                        )
                         .await;
                 }
             });
@@ -1113,35 +1078,6 @@ async fn mint_quick_actions<S: Store>(
     Ok(complete.then_some(tokens))
 }
 
-/// An Audit Event attributed to the User deciding `approval`.
-#[allow(clippy::too_many_arguments)]
-fn user_event(
-    user_id: &UserId,
-    vault: &Vault,
-    approval: &ApprovalRequest,
-    event_type: &str,
-    decision: AuditDecision,
-    reason: &str,
-    meta: Value,
-    now_ms: i64,
-) -> NewAuditEvent {
-    NewAuditEvent {
-        id: AuditEventId::new(),
-        occurred_at: now_ms,
-        event_type: event_type.into(),
-        actor_kind: ActorKind::User,
-        actor_id: Some(user_id.to_string()),
-        owner_user_id: Some(vault.owner_user_id.clone()),
-        vault_id: Some(vault.id.clone()),
-        service_id: Some(approval.service_id.clone()),
-        credential_id: None,
-        capability: Some(approval.capability.clone()),
-        decision,
-        reason: reason.into(),
-        sanitized_meta_json: meta.to_string(),
-    }
-}
-
 fn already_decided() -> MastError {
     MastError::Conflict("Approval request already decided or expired".into())
 }
@@ -1184,33 +1120,4 @@ fn args_preview(sanitized: &Value) -> String {
         preview.push('…');
     }
     preview
-}
-
-fn delivery_failed_event(
-    user_id: &UserId,
-    channel_id: &str,
-    approval_id: &str,
-    detail: &str,
-    now_ms: i64,
-) -> NewAuditEvent {
-    NewAuditEvent {
-        id: AuditEventId::new(),
-        occurred_at: now_ms,
-        event_type: "notification.delivery_failed".into(),
-        actor_kind: ActorKind::System,
-        actor_id: None,
-        owner_user_id: Some(user_id.clone()),
-        vault_id: None,
-        service_id: None,
-        credential_id: None,
-        capability: None,
-        decision: AuditDecision::Error,
-        reason: "approval alert delivery failed".into(),
-        sanitized_meta_json: json!({
-            "channel_id": channel_id,
-            "approval_id": approval_id,
-            "detail": detail,
-        })
-        .to_string(),
-    }
 }

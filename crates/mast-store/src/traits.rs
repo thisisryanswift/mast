@@ -486,7 +486,8 @@ pub struct GrantWrite {
     /// were written for a Service that may have moved while it was revoked.
     pub revoked: Option<bool>,
     pub expected: GrantExpectation,
-    pub event_type: &'static str,
+    /// Decides which Audit Event records the write.
+    pub edit: GrantEdit,
     pub now_ms: i64,
 }
 

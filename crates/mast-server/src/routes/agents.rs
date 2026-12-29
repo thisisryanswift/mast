@@ -15,7 +15,7 @@ use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{agent_dto, token_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::{audit_user, validate_slug};
+use crate::vault_keys::validate_slug;
 
 pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     let mut agents = Vec::new();
@@ -55,17 +55,12 @@ pub async fn create(
         updated_at: now,
     };
     state.store.create_agent(&agent).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "agent.created",
-        AuditDecision::Info,
-        "agent created",
-        None,
-        None,
-        json!({ "agent_id": agent.id, "slug": agent.slug }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::AgentCreated {
+            actor: &auth.user.id,
+            agent: &agent,
+        })
+        .await?;
     let dto = agent_dto(&*state.store, &agent).await?;
     Ok((StatusCode::CREATED, Json(json!({ "agent": dto }))).into_response())
 }
@@ -78,17 +73,12 @@ pub async fn delete(
     require_step_up(&auth, state.step_up_window_ms)?;
     let agent = owned_agent(&state, &auth, &id).await?;
     state.store.delete_agent(&agent.id).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "agent.deleted",
-        AuditDecision::Info,
-        "agent deleted",
-        None,
-        None,
-        json!({ "agent_id": agent.id, "slug": agent.slug }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::AgentDeleted {
+            actor: &auth.user.id,
+            agent: &agent,
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -127,17 +117,12 @@ pub async fn mint_token(
         created_at: now,
     };
     state.store.create_agent_token(&token).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "agent.token_created",
-        AuditDecision::Info,
-        "agent token minted",
-        None,
-        None,
-        json!({ "agent_id": agent.id, "token_id": token.id, "token_prefix": token.token_prefix }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::AgentTokenCreated {
+            actor: &auth.user.id,
+            token: &token,
+        })
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -163,16 +148,11 @@ pub async fn revoke_token(
         .find(|t| t.id.as_str() == token_id)
         .ok_or_else(|| ApiError::not_found("Agent token not found"))?;
     state.store.revoke_agent_token(&token.id, now_ms()).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "agent.token_revoked",
-        AuditDecision::Info,
-        "agent token revoked",
-        None,
-        None,
-        json!({ "agent_id": agent.id, "token_id": token.id, "token_prefix": token.token_prefix }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::AgentTokenRevoked {
+            actor: &auth.user.id,
+            token: &token,
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -6,12 +6,10 @@
 
 use mast_core::*;
 use mast_store::{LoginProof, MfaFactor, PasskeyUse, UserRepo};
-use serde_json::{Value, json};
 
 use crate::auth::{SignedIn, log_in};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, MfaChallengeBeginError, MfaChallengeLease};
-use crate::vault_keys::audit_user;
 
 const EXPIRED: &str = "MFA challenge expired or invalid; please sign in again";
 const CREDENTIALS_CHANGED: &str = "Credentials changed; please sign in again";
@@ -70,24 +68,20 @@ impl LoginAttempt {
     }
 
     /// Records a wrong answer and returns what to answer: `refusal`, or that the challenge is
-    /// over if this was the last attempt. `method` is audited if given.
-    pub async fn refuse(self, reason: &str, method: Option<&str>, refusal: ApiError) -> ApiError {
+    /// over if this was the last attempt. `passkey` is whether the factor was one.
+    pub async fn refuse(self, reason: &'static str, passkey: bool, refusal: ApiError) -> ApiError {
         let remaining = self.lease.fail();
-        let mut meta = json!({ "flow": "login", "challenge_attempts_remaining": remaining });
-        if let Some(method) = method {
-            meta["method"] = Value::from(method);
-        }
-        let audited = audit_user(
-            &*self.state.store,
-            &self.user.id,
-            "mfa.failed",
-            AuditDecision::Deny,
-            reason,
-            None,
-            None,
-            meta,
-        )
-        .await;
+        let audited = self
+            .state
+            .audit(AuditRecord::MfaFailed {
+                user: &self.user.id,
+                failure: MfaFailure::LoginRefused {
+                    reason,
+                    attempts_remaining: remaining,
+                    passkey,
+                },
+            })
+            .await;
         match audited {
             Err(error) => error.into(),
             Ok(_) if remaining == 0 => ApiError::mfa_challenge_expired(

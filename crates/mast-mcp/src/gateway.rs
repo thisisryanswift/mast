@@ -1,7 +1,6 @@
 //! MCP gateway: authenticates Agents, applies policy, and proxies to upstream servers.
 
 mod access;
-mod audit;
 mod catalog;
 mod legacy;
 mod policy;

@@ -471,21 +471,13 @@ impl<S: Store + 'static> MitmProxyServer<S> {
     async fn audit_passthrough(&self, agent: &Agent, vault: &Vault) -> MastResult<()> {
         self.broker
             .store
-            .append_audit_event(NewAuditEvent {
-                id: AuditEventId::new(),
-                occurred_at: now_ms(),
-                event_type: "http.proxy_passthrough".into(),
-                actor_kind: ActorKind::Agent,
-                actor_id: Some(agent.id.to_string()),
-                owner_user_id: Some(vault.owner_user_id.clone()),
-                vault_id: Some(vault.id.clone()),
-                service_id: None,
-                credential_id: None,
-                capability: Some("http:proxy".into()),
-                decision: AuditDecision::Allow,
-                reason: "allowed".into(),
-                sanitized_meta_json: "{}".into(),
-            })
+            .append_audit_event(
+                AuditRecord::HttpProxyPassedThrough {
+                    agent: &agent.id,
+                    vault,
+                }
+                .at(now_ms()),
+            )
             .await?;
         Ok(())
     }
@@ -690,15 +682,13 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                 service,
                 now_ms,
             };
-            let denied: MastResult<()> = Err(MastError::Forbidden("Service is disabled".into()));
-            access
-                .audit(
-                    &*self.broker.store,
-                    "http.proxy_call",
-                    None,
-                    "http:proxy",
-                    &denied,
-                    serde_json::json!({"code": "service_disabled"}),
+            self.broker
+                .store
+                .append_audit_event(
+                    AuditRecord::HttpProxyServiceDisabled {
+                        target: access.target(),
+                    }
+                    .at(now_ms),
                 )
                 .await?;
             return Err(ProxyFailure::forbidden(

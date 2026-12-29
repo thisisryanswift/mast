@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
 use mast_crypto::verify_password;
-use mast_store::{AuditRepo, LoginProof, MfaRepo, PasswordChange, UserPqKeyRepo, UserRepo};
+use mast_store::{LoginProof, MfaRepo, PasswordChange, UserPqKeyRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -164,17 +164,9 @@ pub async fn login(
     let user = user.expect("checked above");
     // Lazy backfill for Users created before per-User PQ keypairs existed.
     if ensure_user_pq_key_blocking(&state, &user.id, &password).await? {
-        vault_keys::audit_user(
-            &*state.store,
-            &user.id,
-            "auth.pq_key_created",
-            AuditDecision::Info,
-            "hybrid ML-KEM-768 + X25519 user keypair created",
-            None,
-            None,
-            json!({ "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str() }),
-        )
-        .await?;
+        state
+            .audit(AuditRecord::UserPqKeyCreated { user: &user.id })
+            .await?;
     }
     let totp_enabled = totp_enabled(&state, &user.id).await?;
     let has_passkeys = super::passkeys::has_usable_passkey(&state, &user.id).await?;
@@ -196,17 +188,9 @@ pub async fn login(
         .into_response());
     }
     if user.require_strong_auth {
-        vault_keys::audit_user(
-            &*state.store,
-            &user.id,
-            "auth.denied",
-            AuditDecision::Deny,
-            "password-only login disabled by account policy",
-            None,
-            None,
-            json!({ "method": "password", "reason": "require_strong_auth" }),
-        )
-        .await?;
+        state
+            .audit(AuditRecord::PasswordOnlyLoginDenied { user: &user.id })
+            .await?;
         return Err(ApiError::forbidden(
             "Password-only login is disabled for this account, and no 2FA factor or Passkey is configured",
         ));
@@ -218,17 +202,12 @@ pub async fn login(
         audit_login_failure(&state, &username).await?;
         return Err(ApiError::unauthorized("Invalid username or password"));
     };
-    vault_keys::audit_user(
-        &*state.store,
-        &user.id,
-        "auth.login",
-        AuditDecision::Info,
-        "password login",
-        None,
-        None,
-        json!({ "method": "password" }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::LoggedIn {
+            user: &user.id,
+            method: LoginMethod::Password,
+        })
+        .await?;
     Ok(signed_in.respond(&user, None))
 }
 
@@ -239,21 +218,8 @@ async fn audit_login_failure(state: &AppState, username: &str) -> ApiResult<()> 
         .await?
         .map(|u| u.id);
     state
-        .store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now_ms(),
-            event_type: "auth.denied".into(),
-            actor_kind: ActorKind::User,
-            actor_id: owner.as_ref().map(|id| id.to_string()),
-            owner_user_id: owner,
-            vault_id: None,
-            service_id: None,
-            credential_id: None,
-            capability: None,
-            decision: AuditDecision::Deny,
-            reason: "invalid username or password".into(),
-            sanitized_meta_json: json!({ "method": "password" }).to_string(),
+        .audit(AuditRecord::PasswordLoginDenied {
+            user: owner.as_ref(),
         })
         .await?;
     Ok(())
@@ -332,17 +298,12 @@ pub async fn step_up_password(
     .await
     .map_err(|_| ApiError::internal())?;
     if !verified {
-        vault_keys::audit_user(
-            &*state.store,
-            &auth.user.id,
-            "auth.step_up_failed",
-            AuditDecision::Deny,
-            "password step-up failed",
-            None,
-            None,
-            json!({ "method": "password" }),
-        )
-        .await?;
+        state
+            .audit(AuditRecord::StepUpFailed {
+                user: &auth.user.id,
+                method: StepUpMethod::Password,
+            })
+            .await?;
         return Err(ApiError::forbidden("Invalid password"));
     }
     let now = now_ms();
@@ -416,36 +377,18 @@ pub async fn change_password(
     .await
     .map_err(|_| ApiError::internal())??;
     let Some((new_password_hash, new_pq_key)) = derived else {
-        vault_keys::audit_user(
-            &*state.store,
-            &user.id,
-            "auth.password_change_failed",
-            AuditDecision::Deny,
-            "current password was wrong",
-            None,
-            None,
-            json!({}),
-        )
-        .await?;
+        state
+            .audit(AuditRecord::PasswordChangeFailed { user: &user.id })
+            .await?;
         return Err(ApiError::forbidden("Invalid password"));
     };
 
     let now = now_ms();
-    let audit_event = NewAuditEvent {
-        id: AuditEventId::new(),
-        occurred_at: now,
-        event_type: "auth.password_changed".into(),
-        actor_kind: ActorKind::User,
-        actor_id: Some(user.id.to_string()),
-        owner_user_id: Some(user.id.clone()),
-        vault_id: None,
-        service_id: None,
-        credential_id: None,
-        capability: None,
-        decision: AuditDecision::Info,
-        reason: "account password changed; other sessions revoked".into(),
-        sanitized_meta_json: json!({ "pq_key_created": previous_pq_key.is_none() }).to_string(),
-    };
+    let audit_event = AuditRecord::PasswordChanged {
+        user: &user.id,
+        pq_key_created: previous_pq_key.is_none(),
+    }
+    .at(now);
     {
         // Serialize against in-flight PQ unlocks so an old-password unlock cannot publish
         // its Vault Key after the password has changed.

@@ -1519,7 +1519,7 @@ fn write_as(actor: &UserId, grant: &Grant) -> GrantWrite {
         rules: None,
         revoked: None,
         expected: GrantExpectation::default(),
-        event_type: "grant.rules_replaced",
+        edit: GrantEdit::Rules,
         now_ms: T0 + 5,
     }
 }

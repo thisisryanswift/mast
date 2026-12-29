@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::access::{CallAccess, require_service, require_unchanged};
-use super::audit::AuditOutcome;
 use super::catalog::filter_catalogs;
 use super::policy::Inspection;
 use super::rpc::Rpc;
@@ -120,13 +119,19 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             Inspection::Forward => None,
         };
         let auth = self.upstream_auth(&access.service, req.now_ms).await?;
+        let tools_listed = || {
+            AuditRecord::McpToolsListed {
+                target: access.target(),
+                credential: auth.credential_id.as_ref(),
+            }
+            .at(req.now_ms)
+        };
         let response = self.send_post(req, access, transport, &auth).await?;
         let Some(rules) = rules.filter(|_| response.status().is_success()) else {
             return Ok(PostResult::Upstream(response));
         };
         if legacy && response.status() == StatusCode::ACCEPTED {
-            self.audit(access, req.now_ms, AuditOutcome::list(auth.credential_id))
-                .await?;
+            self.store.append_audit_event(tools_listed()).await?;
             return Ok(PostResult::Upstream(response));
         }
         let id = rpc.id.expect("tools/list has a request ID");
@@ -140,8 +145,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             (None, Some(_)) => {}
             _ => return Err(upstream("Invalid upstream tools/list response")),
         }
-        self.audit(access, req.now_ms, AuditOutcome::list(auth.credential_id))
-            .await?;
+        self.store.append_audit_event(tools_listed()).await?;
         Ok(PostResult::Local(McpHttpResponse::json(&value)))
     }
 

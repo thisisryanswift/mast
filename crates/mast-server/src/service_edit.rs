@@ -9,7 +9,6 @@ use mast_core::*;
 use mast_mcp::{OAuth21ClientSecretPayload, enrollment_allowed_hosts, service_egress_policy};
 use mast_store::{CredentialInvalidation, ServiceEditSnapshot, ServicePatch, ServiceRepo};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -19,7 +18,6 @@ use crate::service_config::{
 };
 use crate::state::AppState;
 use crate::static_oauth_client::{CheckedClient, OAuthClientBody};
-use crate::vault_keys::audit_user;
 
 /// An edit as requested. Fields left out keep their value.
 #[derive(Deserialize)]
@@ -333,26 +331,15 @@ impl EditPlan {
                 replacement_credential,
             })
             .await?;
-        audit_user(
-            &*state.store,
-            &auth.user.id,
-            "service.updated",
-            AuditDecision::Info,
-            if resets {
-                "service endpoint or OAuth client changed; bound credentials invalidated"
-            } else {
-                "service updated"
-            },
-            Some(&service.vault_id),
-            Some(&service.id),
-            json!({
-                "enabled": service.enabled,
-                "credentials_invalidated": resets,
-                "proxy_config_updated": self.proxy_config_updated,
-                "oauth_client_updated": oauth_client_updated,
-            }),
-        )
-        .await?;
+        state
+            .audit(AuditRecord::ServiceUpdated {
+                actor: &auth.user.id,
+                service: &service,
+                credentials_invalidated: resets,
+                proxy_config_updated: self.proxy_config_updated,
+                oauth_client_updated,
+            })
+            .await?;
         Ok(service)
     }
 }

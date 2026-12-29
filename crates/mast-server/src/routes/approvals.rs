@@ -13,7 +13,7 @@ use mast_access::agent::bearer_token;
 use mast_core::*;
 use mast_jit::{ApprovalStreamEvent, DecideInput, DecideOutput, DecisionAction, DecisionVia};
 use mast_store::{
-    ApprovalActionTokenRepo, ApprovalDisplay, ApprovalListFilter, ApprovalRepo, AuditRepo, UserRepo,
+    ApprovalActionTokenRepo, ApprovalDisplay, ApprovalListFilter, ApprovalRepo, UserRepo,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -420,7 +420,7 @@ pub async fn quick_decide(State(state): State<AppState>, headers: HeaderMap) -> 
 async fn deny_quick(
     state: &AppState,
     token: Option<&ApprovalActionToken>,
-    reason: &str,
+    reason: &'static str,
 ) -> ApiResult<Private> {
     audit_quick_denied(state, token, reason).await?;
     Err(ApiError::unauthorized("Invalid or expired action token"))
@@ -429,31 +429,10 @@ async fn deny_quick(
 async fn audit_quick_denied(
     state: &AppState,
     token: Option<&ApprovalActionToken>,
-    reason: &str,
+    reason: &'static str,
 ) -> ApiResult<()> {
-    let user_id = token.map(|t| t.user_id.clone());
     state
-        .store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now_ms(),
-            event_type: "approval.quick_decide_denied".into(),
-            actor_kind: ActorKind::User,
-            actor_id: user_id.as_ref().map(UserId::to_string),
-            owner_user_id: user_id,
-            vault_id: None,
-            service_id: None,
-            credential_id: None,
-            capability: None,
-            decision: AuditDecision::Deny,
-            reason: reason.into(),
-            sanitized_meta_json: json!({
-                "via": "quick_action",
-                "approval_id": token.map(|t| &t.approval_request_id),
-                "action": token.map(|t| t.action.as_str()),
-            })
-            .to_string(),
-        })
+        .audit(AuditRecord::QuickDecisionDenied { token, reason })
         .await?;
     Ok(())
 }

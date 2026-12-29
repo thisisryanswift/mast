@@ -73,7 +73,7 @@ pub(crate) fn parse_request(body: &[u8]) -> MastResult<Value> {
 /// Resources and prompts use namespaced capabilities (`resource:<uri>`, `prompt:<name>`).
 /// Tools whose name starts with one of those prefixes would share a capability with them, so
 /// `inspect_tool` refuses to call such tools.
-pub(super) fn capability_call(rpc: &Rpc<'_>) -> MastResult<(&'static str, String, Value)> {
+pub(super) fn capability_call(rpc: &Rpc<'_>) -> MastResult<(CapabilityKind, String, Value)> {
     let params = rpc
         .value
         .get("params")
@@ -101,19 +101,19 @@ pub(super) fn capability_call(rpc: &Rpc<'_>) -> MastResult<(&'static str, String
     };
     match rpc.method {
         "tools/call" => Ok((
-            "mcp.tool_call",
+            CapabilityKind::McpTool,
             required("name", "tool name")?.to_owned(),
             arguments("tool")?,
         )),
         "prompts/get" => Ok((
-            "mcp.prompts_get",
+            CapabilityKind::McpPrompt,
             format!("prompt:{}", required("name", "prompt name")?),
             arguments("prompt")?,
         )),
         "resources/read" => {
             let uri = required("uri", "resource URI")?;
             Ok((
-                "mcp.resources_read",
+                CapabilityKind::McpResource,
                 format!("resource:{uri}"),
                 json!({ "uri": uri }),
             ))

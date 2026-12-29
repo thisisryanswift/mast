@@ -18,6 +18,17 @@ pub(super) struct CallAccess {
     pub(super) grant: Grant,
 }
 
+impl CallAccess {
+    /// Whom Audit Events about the request are attributed to.
+    pub(super) fn target(&self) -> CallTarget<'_> {
+        CallTarget {
+            agent: &self.agent,
+            vault: &self.vault,
+            service: &self.service,
+        }
+    }
+}
+
 impl<S: Store + ?Sized + 'static> McpGateway<S> {
     pub(crate) async fn authenticate_agent(
         &self,

@@ -21,7 +21,6 @@ use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{ToolNames, grant_dto, grant_dto_with};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::audit_user;
 
 /// Bounds one policy save, which holds the write lock and audits every rule.
 const MAX_RULES_PER_GRANT: usize = 2000;
@@ -278,7 +277,14 @@ pub async fn patch(
         service_revision: body.expected_service_revision,
         ..GrantExpectation::default()
     };
-    let write = settings.write(&auth, &grant, "grant.updated", None, body.revoked, expected)?;
+    let write = settings.write(
+        &auth,
+        &grant,
+        GrantEdit::Settings,
+        None,
+        body.revoked,
+        expected,
+    )?;
     save(&state, &auth, write).await
 }
 
@@ -293,7 +299,7 @@ impl Settings {
         self,
         auth: &AuthUser,
         grant: &Grant,
-        event_type: &'static str,
+        edit: GrantEdit,
         rules: Option<Vec<RuleDraft>>,
         revoked: Option<bool>,
         expected: GrantExpectation,
@@ -317,7 +323,7 @@ impl Settings {
             rules,
             revoked,
             expected,
-            event_type,
+            edit,
             now_ms: now_ms(),
         })
     }
@@ -382,7 +388,7 @@ pub async fn put_rules(
     let write = settings.write(
         &auth,
         &grant,
-        "grant.rules_replaced",
+        GrantEdit::Rules,
         Some(rules),
         revoked,
         expected,
@@ -403,16 +409,12 @@ pub async fn delete(
         .await?
         .map(|s| s.vault_id);
     state.store.delete_grant(&grant.id).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "grant.deleted",
-        AuditDecision::Info,
-        "grant deleted",
-        vault_id.as_ref(),
-        Some(&grant.service_id),
-        json!({ "grant_id": grant.id }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::GrantDeleted {
+            actor: &auth.user.id,
+            grant: &grant,
+            vault: vault_id.as_ref(),
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -4,8 +4,8 @@ use mast_access::credential::{CredentialGuard, CredentialSlots};
 use mast_core::*;
 use mast_crypto::VaultKeyRing;
 use mast_jit::{
-    CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, JitApprovalHook,
-    PendingApproval, PreparedCredential, Unprepared, decide_capability,
+    CapabilityCall, CapabilityDecision, CredentialUse, Denial, JitApprovalHook, PendingApproval,
+    PreparedCredential, Unprepared, decide_capability, undecided_call,
 };
 use mast_store::Store;
 use serde::{Deserialize, Serialize};
@@ -77,7 +77,6 @@ pub enum Checkout {
     PendingApproval(PendingApproval),
 }
 
-const EVENT: &str = "secret.break_glass_checkout";
 const CAPABILITY: &str = "secret:checkout";
 
 fn wipe_fields(fields: &mut BTreeMap<String, String>) {
@@ -159,7 +158,7 @@ impl<S: Store> GenericSecretBroker<S> {
             args: &CallArgs::new(json!({ "reason": reason })),
             summary_args: Some(&summary),
             credential_use: CredentialUse::Disclosed,
-            event_type: EVENT,
+            kind: CapabilityKind::SecretCheckout,
             now_ms,
         };
         let prepare = self.prepare(&service, now_ms);
@@ -235,17 +234,14 @@ impl<S: Store> GenericSecretBroker<S> {
         error: MastError,
     ) -> MastResult<Checkout> {
         let mode = access.service.audit_redaction_mode;
-        let mut meta = CallRecord::undecided(summary, mode).metadata();
-        meta["reason"] = json!("[REDACTED]");
-        let refused = Err(error);
-        let access = Access {
-            now_ms: mast_core::now_ms().max(access.now_ms),
-            ..*access
+        let refused = AuditRecord::CheckoutRefused {
+            target: access.target(),
+            code: error.api_code(),
+            record: &undecided_call(CAPABILITY, summary, mode),
         };
-        access
-            .audit(&*self.store, EVENT, None, CAPABILITY, &refused, meta)
-            .await?;
-        refused
+        let now = mast_core::now_ms().max(access.now_ms);
+        self.store.append_audit_event(refused.at(now)).await?;
+        Err(error)
     }
 }
 

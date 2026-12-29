@@ -15,8 +15,8 @@ use mast_egress::EgressClientPool;
 use mast_jit::{HttpNotificationDispatcher, JitConfig, JitCoordinator, NotificationDispatcher};
 use mast_mcp::{BundleGateway, McpGateway, OAuthConnections, UpstreamOAuthClient};
 use mast_store::{
-    ApprovalActionTokenRepo, ApprovalRepo, InboundOAuthRepo, OAuthFlowRepo, SqliteStore, UserRepo,
-    VaultRepo,
+    ApprovalActionTokenRepo, ApprovalRepo, AuditRepo, InboundOAuthRepo, OAuthFlowRepo, SqliteStore,
+    UserRepo, VaultRepo,
 };
 use serde::{Deserialize, Deserializer};
 use url::Url;
@@ -463,6 +463,12 @@ impl Deref for AppState {
 }
 
 impl AppState {
+    /// Appends an Audit Event for `record`, as of now. A record that has to be stored in the same
+    /// transaction as what it is about goes into the input of that write instead.
+    pub async fn audit(&self, record: AuditRecord<'_>) -> MastResult<AuditEvent> {
+        self.store.append_audit_event(record.at(now_ms())).await
+    }
+
     pub fn new(
         store: Arc<SqliteStore>,
         host_key: Key256,

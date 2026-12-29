@@ -16,7 +16,6 @@ use super::ApiJson;
 use crate::auth::{AuthUser, require_step_up};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::audit_user;
 
 fn channel_dto(state: &AppState, channel: &NotificationChannel) -> Value {
     let (preview, allow_quick_actions, egress) = decrypt_channel_config(&state.host_key, channel)
@@ -169,24 +168,15 @@ pub async fn create(
         updated_at: now,
     };
     state.store.create_notification_channel(&channel).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "notification.channel_created",
-        AuditDecision::Info,
-        "notification channel created",
-        None,
-        None,
-        json!({
-            "channel_id": channel.id,
-            "kind": kind.as_str(),
-            "target": config.redacted_target_preview(),
-            "allow_quick_actions": config.allows_quick_actions(),
-            "allowed_cidrs": config.egress().allow_cidrs,
-            "allow_loopback": config.egress().allow_loopback,
-        }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::ChannelCreated {
+            channel: &channel,
+            target_preview: &config.redacted_target_preview(),
+            allow_quick_actions: config.allows_quick_actions(),
+            allowed_cidrs: &config.egress().allow_cidrs,
+            allow_loopback: config.egress().allow_loopback,
+        })
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "channel": channel_dto(&state, &channel) })),
@@ -215,17 +205,9 @@ pub async fn delete(
     require_step_up(&auth, state.step_up_window_ms)?;
     let channel = owned_channel(&state, &auth, &id).await?;
     state.store.delete_notification_channel(&channel.id).await?;
-    audit_user(
-        &*state.store,
-        &auth.user.id,
-        "notification.channel_deleted",
-        AuditDecision::Info,
-        "notification channel deleted",
-        None,
-        None,
-        json!({ "channel_id": channel.id }),
-    )
-    .await?;
+    state
+        .audit(AuditRecord::ChannelDeleted { channel: &channel })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -16,7 +16,7 @@ use url::{Host, Url};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    access::{Access, load_context, require_allow},
+    access::{Access, audited, load_context, require_allow},
     credentials,
     generic_secret::GenericLoginPayload,
     ssrf::{EgressPolicy, canonicalize_request_path, validate_outbound_url},
@@ -324,14 +324,14 @@ impl<S: Store> HttpBroker<S> {
             .await;
         // Record the authorization before an upstream side effect. Path, query,
         // headers, and body can all contain downstream Credential material.
-        access
-            .audit(
-                &*self.store,
-                "http.proxy_call",
-                credential_id,
-                "http:proxy",
-                &prepared,
-                json!({}),
+        self.store
+            .append_audit_event(
+                AuditRecord::HttpProxyCalled {
+                    target: access.target(),
+                    credential: credential_id.as_ref(),
+                    outcome: audited(&prepared).map(|_| ()),
+                }
+                .at(access.now_ms),
             )
             .await?;
         prepared

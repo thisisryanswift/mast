@@ -15,14 +15,14 @@ use std::fmt;
 
 use mast_access::agent::{authorize_service, verify_token};
 use mast_core::{
-    ActorKind, Agent, AgentTokenId, ApprovalRequestId, AuditDecision, AuditEventId,
-    AuditRedactionMode, CallArgs, CredentialId, EphemeralLease, Grant, LeaseId, MastError,
-    MastResult, NewAuditEvent, PolicyRule, PolicyRuleId, SecretString, Service, Vault,
+    Agent, AgentTokenId, ApprovalRequestId, AuditRecord, AuditRedactionMode, CallArgs, CallOutcome,
+    CallRecord, CallTarget, CapabilityKind, CredentialId, EphemeralLease, Grant, LeaseId,
+    MastError, MastResult, PolicyRule, Scrubbed, SecretString, Service, Vault,
 };
 use mast_crypto::VaultKeyRing;
 use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy, safe_capability, scrub_arguments};
 use mast_store::{LeaseClaim, LeaseRef, Store};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::coordinator::PendingApproval;
 use crate::hook::{JitApprovalHook, JitCallContext, JitResolution};
@@ -41,9 +41,19 @@ pub struct CapabilityCall<'a> {
     /// Scrubbed and kept in place of `args`, if even scrubbed `args` would say too much.
     pub summary_args: Option<&'a Value>,
     pub credential_use: CredentialUse,
-    /// The type of Audit Event that records this call.
-    pub event_type: &'a str,
+    /// Decides which Audit Event records this call.
+    pub kind: CapabilityKind,
     pub now_ms: i64,
+}
+
+impl<'a> CapabilityCall<'a> {
+    fn target(&self) -> CallTarget<'a> {
+        CallTarget {
+            agent: self.agent,
+            vault: self.vault,
+            service: self.service,
+        }
+    }
 }
 
 /// Who gets to see the Credential behind a call.
@@ -140,40 +150,13 @@ pub enum Denial {
     CredentialUnavailable(MastError),
 }
 
-/// What Audit Events say about a call: its scrubbed arguments and what decided it.
-#[derive(Clone, Debug)]
-pub struct CallRecord {
-    arguments: Value,
-    matched_rule: Option<PolicyRuleId>,
-    lease: Option<LeaseId>,
-    approval: Option<ApprovalRequestId>,
-    credential_error: Option<&'static str>,
-}
-
-impl CallRecord {
-    /// For a call that is refused before any decision is made about it.
-    pub fn undecided(args: &Value, mode: AuditRedactionMode) -> Self {
-        Self {
-            arguments: scrub_arguments(args, mode),
-            matched_rule: None,
-            lease: None,
-            approval: None,
-            credential_error: None,
-        }
-    }
-
-    pub fn metadata(&self) -> Value {
-        let mut metadata = json!({
-            "arguments": self.arguments,
-            "matched_rule_id": self.matched_rule,
-            "lease_id": self.lease,
-            "approval_id": self.approval,
-        });
-        if let Some(code) = self.credential_error {
-            metadata["credential_error"] = code.into();
-        }
-        metadata
-    }
+/// The record of a call that nothing has been decided about, with all that the Agent chose
+/// scrubbed.
+pub fn undecided_call(capability: &str, args: &Value, mode: AuditRedactionMode) -> CallRecord {
+    CallRecord::undecided(
+        Scrubbed::by_policy(safe_capability(capability)),
+        Scrubbed::by_policy(scrub_arguments(args, mode)),
+    )
 }
 
 /// Decides `call`, claiming a Lease or asking a human through `jit` where that is needed, and
@@ -212,7 +195,7 @@ pub async fn decide_capability<S: Store + ?Sized, T>(
             .unwrap_or_default(),
         shown,
         redaction: call.service.audit_redaction_mode,
-        record: CallRecord::undecided(shown, call.service.audit_redaction_mode),
+        record: undecided_call(call.capability, shown, call.service.audit_redaction_mode),
         credential_id: None,
     };
     decision.run(jit, prepare).await
@@ -450,7 +433,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             }
             JitResolution::Pending(approval) => {
                 self.record.approval = Some(approval.approval_id.clone());
-                self.audit(AuditDecision::Ask, "Approval pending").await?;
+                self.audit(CallOutcome::Pending).await?;
                 Ok(CapabilityDecision::PendingApproval(approval))
             }
             JitResolution::Denied {
@@ -524,8 +507,14 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             other => {
                 let reason = other.map_or_else(|denial| denial.reason, |_| "invalid agent token");
                 // On record like every other refused token.
-                self.append("auth.denied", AuditDecision::Deny, reason)
-                    .await?;
+                self.rescrub().await?;
+                self.append(AuditRecord::CallTokenDenied {
+                    target: call.target(),
+                    credential: self.credential_id.as_ref(),
+                    reason,
+                    record: &self.record,
+                })
+                .await?;
                 return Ok(Err(CapabilityDecision::Denied(Denial::TokenLapsed)));
             }
         };
@@ -663,7 +652,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
 
     /// Records the authorization before the caller can act on it.
     async fn allow<T>(&mut self, payload: T) -> MastResult<CapabilityDecision<T>> {
-        self.audit(AuditDecision::Allow, "Policy allowed").await?;
+        self.audit(CallOutcome::Allowed).await?;
         Ok(CapabilityDecision::Allowed(AuthorizedCall {
             payload,
             record: self.record.clone(),
@@ -678,50 +667,44 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         self.deny("Approval Lease unavailable", denial).await
     }
 
-    async fn deny<T>(&mut self, reason: &str, denial: Denial) -> MastResult<CapabilityDecision<T>> {
-        self.audit(AuditDecision::Deny, reason).await?;
+    async fn deny<T>(
+        &mut self,
+        reason: &'static str,
+        denial: Denial,
+    ) -> MastResult<CapabilityDecision<T>> {
+        self.audit(CallOutcome::Denied(reason)).await?;
         Ok(CapabilityDecision::Denied(denial))
     }
 
-    async fn audit(&mut self, decision: AuditDecision, reason: &str) -> MastResult<()> {
-        self.append(self.call.event_type, decision, reason).await
+    async fn audit(&mut self, outcome: CallOutcome) -> MastResult<()> {
+        self.rescrub().await?;
+        self.append(AuditRecord::CapabilityDecided {
+            kind: self.call.kind,
+            target: self.call.target(),
+            credential: self.credential_id.as_ref(),
+            outcome,
+            record: &self.record,
+        })
+        .await
     }
 
-    async fn append(
-        &mut self,
-        event_type: &str,
-        decision: AuditDecision,
-        reason: &str,
-    ) -> MastResult<()> {
-        let call = self.call;
-        // What is kept follows the Service as it is now, not as it was before a hold.
+    /// What is kept follows the Service as it is now, not as it was before a hold.
+    async fn rescrub(&mut self) -> MastResult<()> {
         let service = self
             .store
-            .get_service_by_id_without_catalog(&call.service.id)
+            .get_service_by_id_without_catalog(&self.call.service.id)
             .await?;
         if let Some(mode) = service.map(|service| service.audit_redaction_mode)
             && mode != self.redaction
         {
             self.redaction = mode;
-            self.record.arguments = scrub_arguments(self.shown, mode);
+            self.record.arguments = Scrubbed::by_policy(scrub_arguments(self.shown, mode));
         }
-        self.store
-            .append_audit_event(NewAuditEvent {
-                id: AuditEventId::new(),
-                occurred_at: self.now(),
-                event_type: event_type.into(),
-                actor_kind: ActorKind::Agent,
-                actor_id: Some(call.agent.id.to_string()),
-                owner_user_id: Some(call.vault.owner_user_id.clone()),
-                vault_id: Some(call.vault.id.clone()),
-                service_id: Some(call.service.id.clone()),
-                credential_id: self.credential_id.clone(),
-                capability: Some(safe_capability(call.capability)),
-                decision,
-                reason: reason.into(),
-                sanitized_meta_json: self.record.metadata().to_string(),
-            })
-            .await?;
+        Ok(())
+    }
+
+    async fn append(&self, record: AuditRecord<'_>) -> MastResult<()> {
+        self.store.append_audit_event(record.at(self.now())).await?;
         Ok(())
     }
 }
