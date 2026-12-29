@@ -68,7 +68,7 @@ impl Harness {
     /// Initializes an MCP session and returns its ID.
     pub async fn mcp_session(&self, path: &str, token: &str) -> String {
         let started = self.mcp(path, token, initialize(), None).await;
-        assert_eq!(started.status, StatusCode::OK, "{path}: {:?}", started.body);
+        assert_eq!(started.status, StatusCode::OK, "{path}");
         let session = started.headers["mcp-session-id"].to_str().unwrap();
         session.to_owned()
     }
@@ -102,13 +102,13 @@ impl Harness {
 /// Approval Requests, as the signed-in User.
 impl Harness {
     /// Waits until a call to the Service is held, and returns its Approval Request's DTO.
+    /// Only a list without it is asked for again. Any other response fails the test.
     pub async fn wait_for_pending(&mut self, service_slug: &str) -> Value {
         for _ in 0..200 {
             let list = self.get("/approvals?status=pending").await;
-            if let Some(approval) = list.body["approvals"]
-                .as_array()
-                .and_then(|a| a.iter().find(|x| x["service_slug"] == service_slug))
-            {
+            let list = list.expect_status(StatusCode::OK);
+            let approvals = list["approvals"].as_array().expect("a list of approvals");
+            if let Some(approval) = approvals.iter().find(|a| a["service_slug"] == service_slug) {
                 return approval.clone();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

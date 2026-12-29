@@ -10,7 +10,7 @@ use futures::StreamExt;
 use mast_core::{SecretString, now_ms};
 use mast_crypto::{PqRecoveryKeypair, unseal_recovery_kit};
 use mast_server::demo::DemoServers;
-use reqwest::header::LOCATION;
+use reqwest::header::{HeaderMap, LOCATION};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -761,13 +761,14 @@ async fn read_sse_until(
 #[tokio::test]
 async fn embedded_spa_and_json_404s() {
     let mut h = Harness::start().await;
-    let index = h.open("/").await;
-    assert_eq!(index.status, StatusCode::OK);
-    let header = |reply: &Reply, name: &str| reply.headers[name].to_str().unwrap().to_owned();
-    assert!(header(&index, "content-type").starts_with("text/html"));
-    assert_eq!(index.headers["x-frame-options"], "DENY");
-    assert!(header(&index, "content-security-policy").contains("frame-ancestors 'none'"));
-    let html = index.body.as_str().unwrap();
+    let header = |headers: &HeaderMap, name: &str| headers[name].to_str().unwrap().to_owned();
+    let index = h.client.get(h.url("/")).send().await.unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    assert!(header(index.headers(), "content-type").starts_with("text/html"));
+    assert_eq!(index.headers()["x-frame-options"], "DENY");
+    assert!(header(index.headers(), "content-security-policy").contains("frame-ancestors 'none'"));
+    // As sent: `Reply` would accept a JSON string that contains the page.
+    let html = index.text().await.unwrap();
     assert!(html.to_ascii_lowercase().starts_with("<!doctype html"));
     assert!(html.contains("<title>MAST</title>"));
     let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -780,13 +781,14 @@ async fn embedded_spa_and_json_404s() {
             .expect("built index references hashed assets");
         let script = h.open(asset).await;
         assert_eq!(script.status, StatusCode::OK);
-        assert!(header(&script, "content-type").contains("javascript"));
-        assert!(header(&script, "cache-control").contains("immutable"));
+        assert!(header(&script.headers, "content-type").contains("javascript"));
+        assert!(header(&script.headers, "cache-control").contains("immutable"));
     }
 
-    let deep = h.open("/vaults/personal/services").await;
-    assert_eq!(deep.status, StatusCode::OK);
-    assert_eq!(deep.body, html);
+    let deep = h.client.get(h.url("/vaults/personal/services"));
+    let deep = deep.send().await.unwrap();
+    assert_eq!(deep.status(), StatusCode::OK);
+    assert_eq!(deep.text().await.unwrap(), html);
     let missing_asset = h.open("/assets/missing-file.js").await;
     assert_eq!(missing_asset.status, StatusCode::NOT_FOUND);
 

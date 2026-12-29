@@ -38,7 +38,6 @@ pub struct Harness {
     _server: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Debug)]
 pub struct Reply {
     pub status: StatusCode,
     pub headers: reqwest::header::HeaderMap,
@@ -46,7 +45,17 @@ pub struct Reply {
     pub body: Value,
 }
 
+/// Leaves out headers and body: a refusal that wrongly succeeds may hold a session or token.
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reply")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Reply {
+    /// Waits for the whole body, so an event stream that stays open never gets here.
     pub async fn read(response: reqwest::Response) -> Self {
         let status = response.status();
         let headers = response.headers().clone();
@@ -59,10 +68,10 @@ impl Reply {
         }
     }
 
-    /// Asserts the status and returns the body.
+    /// Asserts the status and returns the body, which a failure does not print.
     #[track_caller]
     pub fn expect_status(self, expected: StatusCode) -> Value {
-        assert_eq!(self.status, expected, "{:?}", self.body);
+        assert_eq!(self.status, expected);
         self.body
     }
 }
@@ -309,7 +318,7 @@ impl Harness {
 #[track_caller]
 pub fn id_of(dto: &Value) -> String {
     let id = dto["id"].as_str();
-    id.unwrap_or_else(|| panic!("no id in {dto}")).to_owned()
+    id.expect("a DTO with an id").to_owned()
 }
 
 /// The session cookie that a response sets, if any. It has no value if the session ends.

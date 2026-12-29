@@ -677,7 +677,7 @@ async fn an_approved_checkout_is_refused_if_the_token_lapsed_while_waiting() {
             .expect_status(StatusCode::OK);
         let reply = request.await.unwrap();
         assert!(!reply.body.to_string().contains(LOGIN_PASSWORD));
-        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     }
     let audit = h.audit_text().await;
     assert!(audit.contains("revoked agent token") && audit.contains("expired agent token"));

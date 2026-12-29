@@ -370,11 +370,14 @@ async fn approvals_sse_stream_and_hold_until() {
     )
     .await;
 
-    // Unauthenticated streams are refused.
+    // Unauthenticated streams are refused. An open one has no end, so do not read the body.
     let anonymous = h
-        .anonymous(Method::GET, "/api/v1/approvals/stream", None)
-        .await;
-    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+        .client
+        .get(h.url("/api/v1/approvals/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 
     let response = h
         .api(Method::GET, "/approvals/stream")
@@ -1033,7 +1036,7 @@ async fn an_unlock_that_raced_a_key_rotation_cannot_reinstate_the_old_vault_key(
     let id = VaultId::from(vault_id.as_str());
     let current = h.state.keyring.get(&id).unwrap();
     drop(permits);
-    assert_eq!(unlock.await.unwrap().status, StatusCode::CONFLICT);
+    assert_eq!(unlock.await.unwrap(), StatusCode::CONFLICT);
     assert_eq!(
         h.state.keyring.get(&id).unwrap().as_bytes(),
         current.as_bytes()
@@ -1132,14 +1135,19 @@ async fn an_in_flight_token_refresh_cannot_outlive_an_upstream_url_change() {
     );
 }
 
+/// Sends `request` in the background. Finishes as soon as the response starts, with its status.
+fn spawn_until_headers(request: reqwest::RequestBuilder) -> tokio::task::JoinHandle<StatusCode> {
+    tokio::spawn(async move { request.send().await.unwrap().status() })
+}
+
 /// Starts a management request without waiting for it, then gives it time to park.
 async fn park(
     h: &Harness,
     method: Method,
     path: &str,
     body: Value,
-) -> tokio::task::JoinHandle<Reply> {
-    let task = spawn(h.api(method, path).json(&body));
+) -> tokio::task::JoinHandle<StatusCode> {
+    let task = spawn_until_headers(h.api(method, path).json(&body));
     tokio::time::sleep(Duration::from_millis(300)).await;
     task
 }
@@ -1174,8 +1182,8 @@ async fn service_edits_never_write_back_a_stale_row() {
     .await;
     let disabling = park(&h, Method::PATCH, &path, json!({"enabled": false})).await;
     drop(guard);
-    assert_eq!(moving.await.unwrap().status, StatusCode::OK);
-    assert_eq!(disabling.await.unwrap().status, StatusCode::OK);
+    assert_eq!(moving.await.unwrap(), StatusCode::OK);
+    assert_eq!(disabling.await.unwrap(), StatusCode::OK);
     let service = h.state.store.get_service_by_id(&id).await.unwrap().unwrap();
     assert_eq!(
         service.upstream_url.as_deref(),
@@ -1201,7 +1209,7 @@ async fn service_edits_never_write_back_a_stale_row() {
     moved.upstream_url = Some("https://newest.example.test/".into());
     h.state.store.update_service(&moved).await.unwrap();
     drop(guard);
-    assert_eq!(rotating.await.unwrap().status, StatusCode::CONFLICT);
+    assert_eq!(rotating.await.unwrap(), StatusCode::CONFLICT);
     let service = h.state.store.get_service_by_id(&id).await.unwrap().unwrap();
     assert_eq!(
         service.upstream_url.as_deref(),
@@ -1439,14 +1447,14 @@ async fn both_unlock_paths_wait_for_the_same_kdf_limit() {
             json!({ "decision": "approve_once", "vault_master_password": PASSWORD }),
         ),
     ]
-    .map(|(path, body)| spawn(h.api(Method::POST, &path).json(&body)));
+    .map(|(path, body)| spawn_until_headers(h.api(Method::POST, &path).json(&body)));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(requests.iter().all(|request| !request.is_finished()));
     assert!(!h.state.keyring.is_unlocked(&target.0));
 
     drop(permits);
     for request in requests {
-        assert_eq!(request.await.unwrap().status, StatusCode::OK);
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
     }
     assert!(h.state.keyring.is_unlocked(&target.0));
 }

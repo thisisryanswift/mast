@@ -46,6 +46,9 @@ impl Harness {
             .await;
         let done = self.client.get(&callback).send().await.unwrap();
         assert_eq!(done.status(), StatusCode::SEE_OTHER);
+        let location = done.headers()[LOCATION].to_str().unwrap();
+        let connected = format!("/services?oauth=connected&service={slug}");
+        assert!(location.ends_with(&connected), "{location}");
         id
     }
 
