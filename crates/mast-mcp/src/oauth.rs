@@ -12,7 +12,7 @@ mod upstream;
 pub use client_metadata::ClientMetadataDocument;
 pub use connection::{
     CompletedOAuthFlow, OAuthCallbackMode, OAuthConnections, OAuthFlowOptions, ScopeOptions,
-    StartedOAuthFlow,
+    StartedOAuthFlow, enrollment_allowed_hosts,
 };
 pub use upstream::{
     DiscoveredOAuthMetadata, EgressPolicySource, OAuth21ClientSecretPayload, OAuth21TokenPayload,

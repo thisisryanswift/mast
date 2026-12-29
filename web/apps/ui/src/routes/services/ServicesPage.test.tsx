@@ -652,6 +652,114 @@ describe("ServicesPage — management", () => {
     },
   );
 
+  /** Two previews of one draft: from the pause in typing, and from saving during it. */
+  async function twoPreviews(extra: Parameters<typeof stubApi>[0] = {}) {
+    const previews: ReturnType<typeof deferred<ServiceEditPreviewResponse>>[] = [];
+    const opened = await moveOpenAi({
+      previewServiceEdit: () => {
+        previews.push(deferred<ServiceEditPreviewResponse>());
+        return previews.at(-1)!.promise;
+      },
+      ...extra,
+    });
+    await waitFor(() => expect(previews).toHaveLength(1));
+    await opened.save();
+    await waitFor(() => expect(previews).toHaveLength(2));
+    return { ...opened, previews };
+  }
+  const other = editImpact({ service_revision: "s2" });
+
+  it.each([
+    ["before the one that saving waits for", 0, 1],
+    ["after it", 1, 0],
+  ])("never saves once a preview found another revision: %s", async (_when, first, second) => {
+    const { api, dialog, previews } = await twoPreviews();
+    // In one go, before React can render what the first one means.
+    await act(async () => {
+      previews[first]!.resolve(first === 0 ? other : editImpact());
+      previews[second]!.resolve(second === 0 ? other : editImpact());
+    });
+    expect(await dialog.findByText("This Service changed since you opened it")).toBeInTheDocument();
+    if (first === 0) expect(api.patchService).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Edit OpenAI" })).toBeInTheDocument();
+    const patches = vi.mocked(api.patchService).mock.calls;
+    for (const [, , signal] of patches) expect(signal!.aborted).toBe(true);
+  });
+
+  it("does not repeat a PATCH after step-up once a late preview found another revision", async () => {
+    const stepUp = deferred<boolean>();
+    const patches: RequestInit[] = [];
+    const real = createApiClient({
+      fetch: (async (_url: string, init?: RequestInit) => {
+        patches.push(init!);
+        return patches.length === 1
+          ? new Response(JSON.stringify({ error: { code: "step_up_required", message: "Step-up" } }), { status: 403 })
+          : new Response(JSON.stringify({ service: proxySvc }), { status: 200 });
+      }) as typeof globalThis.fetch,
+      onStepUpRequired: () => stepUp.promise,
+    });
+    const { dialog, save, previews } = await twoPreviews({ patchService: real.patchService });
+    await act(async () => previews[1]!.resolve(editImpact()));
+    await waitFor(() => expect(patches).toHaveLength(1));
+    await act(async () => previews[0]!.resolve(other));
+    expect(await dialog.findByText("This Service changed since you opened it")).toBeInTheDocument();
+    await act(async () => stepUp.resolve(true));
+    expect(await dialog.findByText(/reload it to see whether your changes were saved/i)).toBeInTheDocument();
+    await save();
+    expect(patches).toHaveLength(1);
+  });
+
+  it("asks again about a draft that was typed again", async () => {
+    const answers = [deferred<ServiceEditPreviewResponse>(), deferred<ServiceEditPreviewResponse>()];
+    let asked = 0;
+    const { api, dialog, save } = await moveOpenAi({ previewServiceEdit: () => answers[asked++]!.promise });
+    const warning = "Lets this Service reach a host it cannot reach now.";
+    await waitFor(() => expect(asked).toBe(1));
+    await act(async () => answers[0]!.resolve(editImpact({ hosts_widened: true })));
+    expect(dialog.getByText(warning)).toBeInTheDocument();
+    // Another draft and back, faster than it could be asked about.
+    await userEvent.type(dialog.getByLabelText("Upstream URL"), "x{Backspace}");
+    expect(dialog.queryByText(warning)).not.toBeInTheDocument();
+    expect(dialog.getByRole("status")).toHaveTextContent("Checking what this change affects");
+    await save();
+    await waitFor(() => expect(asked).toBe(2));
+    expect(api.patchService).not.toHaveBeenCalled();
+    await act(async () => answers[1]!.resolve(editImpact()));
+    await waitFor(() => expect(api.patchService).toHaveBeenCalledTimes(1));
+  });
+
+  it("does not preview again what is being saved", async () => {
+    const patched = deferred<{ service: ServiceDto }>();
+    const { api, save } = await moveOpenAi({ patchService: () => patched.promise });
+    await save();
+    await waitFor(() => expect(api.patchService).toHaveBeenCalled());
+    const previews = vi.mocked(api.previewServiceEdit).mock.calls.length;
+    await act(() => new Promise((r) => setTimeout(r, 600)));
+    expect(api.previewServiceEdit).toHaveBeenCalledTimes(previews);
+    await act(async () => patched.resolve({ service: proxySvc }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it.each<[string, (unmount: () => void) => unknown]>([
+    ["closing", () => userEvent.keyboard("{Escape}")],
+    ["unmounting", (unmount) => unmount()],
+  ])("ignores a reloaded Service that arrives after %s", async (_way, leave) => {
+    const reloaded = deferred<{ service: ServiceDto }>();
+    const api = stubApi({ previewServiceEdit: conflict, getService: () => reloaded.promise });
+    const [onSaved, onReloaded, onClose] = [vi.fn(), vi.fn(), vi.fn()];
+    const { unmount } = renderWithApi(
+      <EditServiceDialog service={proxySvc} onClose={onClose} onSaved={onSaved} onReloaded={onReloaded} />,
+      api,
+    );
+    await userEvent.type(screen.getByLabelText("Display name"), " 2");
+    await userEvent.click(await screen.findByRole("button", { name: "Reload Service" }));
+    await waitFor(() => expect(api.getService).toHaveBeenCalled());
+    await leave(unmount);
+    await act(async () => reloaded.resolve({ service: { ...proxySvc, service_revision: "s2" } }));
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onReloaded).not.toHaveBeenCalled();
+  });
+
   it("drops a warning as soon as it is about another edit", async () => {
     const later = deferred<ServiceEditPreviewResponse>();
     const { dialog } = await moveOpenAi({

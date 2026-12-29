@@ -64,7 +64,9 @@ struct PendingClient {
     allowed_hosts: Vec<String>,
 }
 
-fn normalized_service_allowed_hosts(service: &Service) -> Vec<String> {
+/// The hosts an enrollment is bound to: those the Service lists, however they are ordered or
+/// spelled. Completing an enrollment is a `Conflict` once they differ from when it was started.
+pub fn enrollment_allowed_hosts(service: &Service) -> Vec<String> {
     let mut hosts: Vec<String> = serde_json::from_str::<serde_json::Value>(&service.config_json)
         .ok()
         .and_then(|v| v["allowed_hosts"].as_array().cloned())
@@ -297,7 +299,7 @@ impl<S: Store + ?Sized> OAuthConnections<S> {
             include_resource,
             resource: resource.to_string(),
             redirect_uri: redirect_uri.clone(),
-            allowed_hosts: normalized_service_allowed_hosts(service),
+            allowed_hosts: enrollment_allowed_hosts(service),
         };
         let client = &pending.registration.client;
         require_secure_discovery(&resource, &endpoint_url(&client.authorization_endpoint)?)?;
@@ -483,7 +485,7 @@ impl<S: Store + ?Sized> OAuthConnections<S> {
         let resource = service_endpoint(&service)?;
         if pending.resource != resource.as_str()
             || flow.redirect_uri != pending.redirect_uri
-            || pending.allowed_hosts != normalized_service_allowed_hosts(&service)
+            || pending.allowed_hosts != enrollment_allowed_hosts(&service)
         {
             return Err(MastError::Conflict(
                 "OAuth endpoints or allowed hosts changed during enrollment; restart OAuth".into(),

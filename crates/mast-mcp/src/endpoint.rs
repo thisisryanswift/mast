@@ -42,6 +42,13 @@ pub(crate) fn endpoint_url(raw: &str) -> MastResult<Url> {
     Ok(url)
 }
 
+/// Checks an `upstream_url` the way OAuth discovery does before it contacts anything.
+pub fn discovery_resource(upstream_url: &str) -> MastResult<Url> {
+    let resource = endpoint_url(upstream_url)?;
+    require_secure_discovery(&resource, &resource)?;
+    Ok(resource)
+}
+
 pub(crate) fn loopback(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),

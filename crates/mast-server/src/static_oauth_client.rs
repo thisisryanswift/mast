@@ -5,23 +5,27 @@
 //! save refuse the same requests. [`CheckedClient::resolve`] then discovers what was left out.
 
 use mast_core::*;
-use mast_mcp::{OAuth21ClientSecretPayload, service_egress_policy, static_client_scopes};
+use mast_mcp::{
+    OAuth21ClientSecretPayload, discovery_resource, service_egress_policy, static_client_scopes,
+};
 use serde::{Deserialize, Deserializer};
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::error::{ApiError, ApiResult};
+use crate::routes::double_option;
 use crate::state::AppState;
 
 #[derive(Deserialize)]
 pub struct OAuthClientBody {
     client_id: String,
+    /// `Some(None)` if it was sent as `null`.
     #[serde(default, deserialize_with = "zeroizing")]
-    client_secret: Option<Zeroizing<String>>,
+    client_secret: Option<Option<Zeroizing<String>>>,
     /// Stands for a `client_secret` in a preview, which need not be told the secret. Nothing
-    /// can be saved with it.
-    #[serde(default)]
-    client_secret_withheld: bool,
+    /// can be saved with it, whatever its value.
+    #[serde(default, deserialize_with = "double_option")]
+    client_secret_withheld: Option<Option<bool>>,
     /// On PATCH, when `client_secret` is omitted and `preserve_client_secret` is true,
     /// carry forward the currently stored `Oauth21Client` secret instead of clearing it.
     #[serde(default)]
@@ -73,17 +77,21 @@ impl OAuthClientBody {
 
     /// Refuses a request that only a preview may make. Call it first when saving.
     pub fn require_savable(&self) -> ApiResult<()> {
-        if self.client_secret_withheld {
+        if self.client_secret_withheld.is_some() {
             return Err(withheld_from_a_save());
         }
         Ok(())
     }
 
+    fn withholds_secret(&self) -> bool {
+        self.client_secret_withheld == Some(Some(true))
+    }
+
     /// Whether [`Self::check`] needs the stored client.
     pub fn keeps_secret(&self) -> bool {
         self.preserve_client_secret
-            && !self.client_secret_withheld
-            && self.client_secret.as_ref().is_none_or(|s| s.is_empty())
+            && !self.withholds_secret()
+            && !matches!(&self.client_secret, Some(Some(secret)) if !secret.is_empty())
     }
 
     /// Checks the client for `service`. `existing` is the stored one, if its secret may be kept.
@@ -92,8 +100,8 @@ impl OAuthClientBody {
         service: &Service,
         existing: Option<&OAuth21ClientSecretPayload>,
     ) -> ApiResult<CheckedClient> {
-        // An empty one too: it says that there is no secret, and the flag that there is.
-        if self.client_secret_withheld && self.client_secret.is_some() {
+        // An empty one or `null` too: it says that there is no secret, and the flag that there is.
+        if self.withholds_secret() && self.client_secret.is_some() {
             return Err(ApiError::validation(
                 "oauth_client.client_secret and client_secret_withheld exclude each other",
             ));
@@ -103,7 +111,7 @@ impl OAuthClientBody {
                 "oauth_client is only supported for auth_mode = oauth21",
             ));
         }
-        let keeps_secret = self.keeps_secret();
+        let (keeps_secret, withheld) = (self.keeps_secret(), self.withholds_secret());
         let client_id = self.client_id.trim().to_owned();
         if client_id.is_empty() {
             return Err(ApiError::validation("oauth_client.client_id is required"));
@@ -113,14 +121,18 @@ impl OAuthClientBody {
         let authorize_url = optional_url("oauth_client.authorize_url", self.authorize_url)?;
         let token_url = optional_url("oauth_client.token_url", self.token_url)?;
         let issuer = optional_url("oauth_client.issuer", self.issuer)?;
-        if (authorize_url.is_none() || token_url.is_none()) && service.upstream_url.is_none() {
-            return Err(ApiError::validation(
-                "upstream_url is required for OAuth discovery",
-            ));
+        if authorize_url.is_none() || token_url.is_none() {
+            // What discovery would refuse before it contacts anything.
+            let upstream = service.upstream_url.as_deref().ok_or_else(|| {
+                ApiError::validation("upstream_url is required for OAuth discovery")
+            })?;
+            discovery_resource(upstream)?;
+            service_egress_policy(service)?;
         }
-        let secret = match self.client_secret.filter(|secret| !secret.is_empty()) {
+        let sent = self.client_secret.flatten();
+        let secret = match sent.filter(|secret| !secret.is_empty()) {
             Some(secret) => ClientSecret::New(secret),
-            None if self.client_secret_withheld => ClientSecret::Withheld,
+            None if withheld => ClientSecret::Withheld,
             None if keeps_secret => {
                 let Some(existing) = existing else {
                     return Err(ApiError::validation(
@@ -223,8 +235,9 @@ impl CheckedClient {
 
 fn zeroizing<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Zeroizing<String>>, D::Error> {
-    Ok(Option::<String>::deserialize(deserializer)?.map(Zeroizing::new))
+) -> Result<Option<Option<Zeroizing<String>>>, D::Error> {
+    let sent: Option<Option<String>> = double_option(deserializer)?;
+    Ok(sent.map(|secret| secret.map(Zeroizing::new)))
 }
 
 fn withheld_from_a_save() -> ApiError {

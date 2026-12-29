@@ -20,7 +20,7 @@ use zeroize::ZeroizeOnDrop;
 
 use super::client_metadata::ClientMetadataDocument;
 use crate::endpoint::{
-    endpoint_url, require_secure_discovery, send_error, upstream, upstream_auth,
+    discovery_resource, endpoint_url, require_secure_discovery, send_error, upstream, upstream_auth,
 };
 use crate::scopes::advertised_scopes;
 
@@ -182,8 +182,7 @@ impl UpstreamOAuthClient {
             scopes_supported: Vec<String>,
         }
 
-        let resource = endpoint_url(upstream_url)?;
-        require_secure_discovery(&resource, &resource)?;
+        let resource = discovery_resource(upstream_url)?;
         let well_known = metadata_url(&resource, "oauth-protected-resource", true);
         let response = checked_send(self.discovery_get(policy, well_known).await?).await;
         let metadata: ResourceMetadata = match response {

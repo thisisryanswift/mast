@@ -11,7 +11,7 @@ mod static_secret;
 mod upstream_auth;
 
 pub use bundle::{BundleGateway, BundleHttpRequest, prefix_tool_name, split_prefixed_tool_name};
-pub use endpoint::service_egress_policy;
+pub use endpoint::{discovery_resource, service_egress_policy};
 pub use gateway::*;
 pub use jit_hook::*;
 pub use oauth::*;

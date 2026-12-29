@@ -6,7 +6,7 @@
 
 use mast_access::credential::CredentialGuard;
 use mast_core::*;
-use mast_mcp::{OAuth21ClientSecretPayload, service_egress_policy};
+use mast_mcp::{OAuth21ClientSecretPayload, enrollment_allowed_hosts, service_egress_policy};
 use mast_store::{CredentialInvalidation, ServiceEditSnapshot, ServicePatch, ServiceRepo};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -63,6 +63,8 @@ struct Effects {
     /// The Service can reach a host it could not reach before.
     hosts_widened: bool,
     invalidation: CredentialInvalidation,
+    /// OAuth enrollments under way could not be completed anymore.
+    ends_enrollments: bool,
     /// Approvers decided on calls to the hosts the Service had until now.
     ends_approvals: bool,
 }
@@ -71,22 +73,26 @@ impl Effects {
     fn of(before: &Service, after: &Service, replaces_oauth_client: bool) -> Self {
         let moved = before.upstream_url != after.upstream_url;
         let hosts_widened = service_config::reaches_new_host(before, after);
+        // Tokens and static secrets bound to the old targets must not reach new ones. A static
+        // OAuth client registration survives unless the upstream URL changed.
+        let invalidation = if moved {
+            CredentialInvalidation::All
+        } else if hosts_widened || replaces_oauth_client {
+            CredentialInvalidation::TokensOnly
+        } else {
+            CredentialInvalidation::None
+        };
         Self {
             hosts_widened,
-            // Tokens and static secrets bound to the old targets must not reach new ones. A
-            // static OAuth client registration survives unless the upstream URL changed.
-            invalidation: if moved {
-                CredentialInvalidation::All
-            } else if hosts_widened || replaces_oauth_client {
-                CredentialInvalidation::TokensOnly
-            } else {
-                CredentialInvalidation::None
-            },
+            invalidation,
+            // An enrollment is bound to the list of hosts itself, so narrowing it is enough.
+            ends_enrollments: invalidation != CredentialInvalidation::None
+                || enrollment_allowed_hosts(before) != enrollment_allowed_hosts(after),
             ends_approvals: moved || hosts_widened,
         }
     }
 
-    /// Enrollments under way and the tool catalog belong to the previous binding.
+    /// The tool catalog belongs to the previous binding.
     fn resets_binding(self) -> bool {
         self.invalidation != CredentialInvalidation::None
     }
@@ -236,6 +242,7 @@ impl EditPlan {
         let Effects {
             hosts_widened,
             invalidation,
+            ends_enrollments,
             ends_approvals,
         } = self.effects;
         let resets = self.effects.resets_binding();
@@ -255,7 +262,7 @@ impl EditPlan {
             oauth_client_cleared: invalidated_credential_kinds.contains(&client),
             invalidated_credential_kinds,
             oauth_client_secret_cleared: self.drops_client_secret(state)?,
-            oauth_flows_cleared: resets && stored.pending_oauth_flows > 0,
+            oauth_flows_cleared: ends_enrollments && stored.pending_oauth_flows > 0,
             discovered_tools_cleared: resets && stored.service.discovered_tools_json.is_some(),
             active_leases_revoked: ended(stored.active_leases),
             pending_approvals_expired: ended(stored.pending_approvals),
@@ -320,7 +327,7 @@ impl EditPlan {
                 expected_service_revision: self.expected_service_revision,
                 service: service.clone(),
                 invalidation: self.effects.invalidation,
-                clear_oauth_flows: resets,
+                clear_oauth_flows: self.effects.ends_enrollments,
                 expire_approvals_and_leases: self.effects.ends_approvals,
                 clear_discovered_tools: resets,
                 replacement_credential,

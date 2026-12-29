@@ -197,7 +197,7 @@ function EditServicePanel({
   } catch (e) {
     incomplete = e;
   }
-  const preview = useEditPreview(service, edit);
+  const preview = useEditPreview(service, edit, () => saving.current?.abort());
 
   const save = useAction(async () => {
     if (incomplete) throw incomplete;
@@ -216,8 +216,9 @@ function EditServicePanel({
       signal.throwIfAborted();
       onSaved(saved.service);
     } catch (e) {
-      if (!signal.aborted) throw preview.refused(e);
       if (closed.current) return;
+      const reason = preview.refused(e, sent);
+      if (reason !== e || !signal.aborted) throw reason;
       throw new Error(
         sent
           ? "This save was stopped, because the form changed. If it had reached the server already, the earlier values may be saved."
@@ -227,10 +228,13 @@ function EditServicePanel({
     close();
   });
 
+  const reloads = useRef(0);
   const reload = async () => {
+    const mine = ++reloads.current;
     const { service: current } = await api.getService(service.id);
+    if (closed.current || mine !== reloads.current) return;
     onSaved(current);
-    if (!closed.current) onReloaded(current);
+    onReloaded(current);
   };
 
   return (

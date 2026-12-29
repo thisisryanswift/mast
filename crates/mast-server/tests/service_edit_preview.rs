@@ -272,6 +272,9 @@ async fn a_preview_changes_nothing_and_says_what_the_patch_then_does() {
         impact["oauth_client_secret_cleared"] = true.into();
         impact
     };
+    // An enrollment is bound to the list of hosts, not to what the list means.
+    let mut only_flows = nothing.clone();
+    only_flows["oauth_flows_cleared"] = true.into();
     let public = client(json!({ "client_secret": null }));
 
     for (n, (what, kind, edit, expected)) in [
@@ -299,7 +302,7 @@ async fn a_preview_changes_nothing_and_says_what_the_patch_then_does() {
             "the implied host spelled out",
             "http_static",
             hosts(json!(["API.example.test"])),
-            nothing.clone(),
+            only_flows,
         ),
         (
             "one more host",
@@ -553,6 +556,12 @@ async fn a_preview_refuses_every_edit_the_patch_refuses() {
     let with_client = |changes: Value| json!({ "oauth_client": client(changes) });
     for (service, edit) in [
         (&id, json!({ "display_name": " " })),
+        // Discovery refuses a fragment before it contacts anything.
+        (
+            &id,
+            json!({ "upstream_url": "https://api.example.test/#part",
+                    "oauth_client": { "client_id": "other" } }),
+        ),
         (&id, json!({ "display_name": 7 })),
         (&id, json!({ "upstream_url": "not a url" })),
         (&id, json!({ "upstream_url": "http://api.example.test" })),
@@ -753,20 +762,30 @@ async fn a_withheld_client_secret_is_for_previews_only() {
         .expect_status(StatusCode::OK);
     assert_eq!(told["credentials_invalidated"], true);
 
-    // Together with a secret, even an empty one, it contradicts itself and is refused.
-    let [both, empty] = [SECRET, ""].map(|secret| {
+    // Together with a secret, even an empty one or `null`, it contradicts itself.
+    let [both, empty, null] = [SECRET.into(), "".into(), Value::Null].map(|secret: Value| {
         let mut both = edit.clone();
-        both["oauth_client"]["client_secret"] = secret.into();
+        both["oauth_client"]["client_secret"] = secret;
         both
     });
-    for contradiction in [&both, &empty] {
+    for contradiction in [&both, &empty, &null] {
         let refused = preview(&mut h, &id, contradiction).await;
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(!refused.body.to_string().contains(SECRET));
     }
 
     let before = Observed::of(&mut h, &id, "api").await;
-    for edit in [edit, both, empty] {
+    // To save, it must not be there at all.
+    let [no, unset] = [false.into(), Value::Null].map(|withheld: Value| {
+        let mut edit = json!({ "oauth_client": client(json!({})) });
+        edit["oauth_client"]["client_secret_withheld"] = withheld;
+        edit
+    });
+    for edit in [&no, &unset] {
+        let told = preview(&mut h, &id, edit).await;
+        assert_eq!(told.status, StatusCode::OK, "{}", told.body);
+    }
+    for edit in [edit, both, empty, null, no, unset] {
         let mut created = service("new", "http_oauth");
         created["oauth_client"] = edit["oauth_client"].clone();
         let patched = h.patch(&format!("/services/{id}"), edit).await;
@@ -984,4 +1003,76 @@ async fn a_preview_overtaken_by_a_move_still_describes_one_state() {
     );
     assert_eq!(now["credentials_invalidated"], false);
     assert_eq!(now["active_leases_revoked"], 0);
+}
+
+/// What the preview says about an enrollment under way is what then happens to it at the OAuth
+/// callback.
+#[tokio::test]
+async fn an_enrollment_survives_exactly_the_edits_that_do_not_clear_it() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    // Only its token endpoint is ever asked: everything else is configured.
+    let provider = axum::Router::new().fallback(|| async {
+        axum::Json(json!({
+            "access_token": "enrolled-token", "token_type": "Bearer", "expires_in": 3600,
+        }))
+    });
+    let provider = common::upstreams::serve(provider).await;
+    let two = json!(["127.0.0.1", "api.example.test"]);
+    for (n, (hosts, edited, cleared)) in [
+        (two.clone(), json!(["127.0.0.1"]), true),
+        (json!([]), json!(["127.0.0.1"]), true),
+        (two.clone(), json!(["api.example.test", "127.0.0.1"]), false),
+        (
+            two.clone(),
+            json!(["API.example.test", "127.0.0.1", "127.0.0.1"]),
+            false,
+        ),
+        (two.clone(), two, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slug = format!("s{n}");
+        let service = json!({
+            "slug": slug, "display_name": "API", "service_kind": "http_upstream",
+            "auth_mode": "oauth21", "upstream_url": format!("{provider}/v1"),
+            "proxy_config": { "allowed_hosts": hosts },
+            "oauth_client": {
+                "client_id": "cid", "authorize_url": format!("{provider}/authorize"),
+                "token_url": format!("{provider}/token"),
+            },
+        });
+        let id = id_of(&h.create_service(&vault_id, service).await);
+        let enroll = json!({ "callback_mode": "server_callback" });
+        let start = format!("/services/{id}/oauth/start");
+        let started = h.post(&start, enroll.clone()).await;
+        let started = started.expect_status(StatusCode::OK);
+
+        let edit = json!({ "proxy_config": { "allowed_hosts": edited } });
+        let told = preview(&mut h, &id, &edit).await;
+        let mut told = told.expect_status(StatusCode::OK);
+        told.as_object_mut().unwrap().remove("service_revision");
+        let mut expected = impact(false, &[], false, false, false);
+        expected["oauth_flows_cleared"] = cleared.into();
+        assert_eq!(told, expected, "{hosts} -> {edited}");
+        let patched = h.patch(&format!("/services/{id}"), edit).await;
+        assert_eq!(patched.status, StatusCode::OK);
+
+        let complete = async |h: &mut Harness, started: &Value| {
+            let state = started["state"].as_str().unwrap().to_owned();
+            let pending = h.state.store.get_oauth_flow(&state).await.unwrap();
+            let done = h
+                .open(&format!("/oauth/callback?code=c&state={state}"))
+                .await;
+            let location = done.headers["location"].to_str().unwrap().to_owned();
+            (pending.is_some(), location.contains("oauth=connected"))
+        };
+        let survives = !cleared;
+        let done = complete(&mut h, &started).await;
+        assert_eq!(done, (survives, survives), "{hosts} -> {edited}");
+        // Starting over works in any case.
+        let again = h.post(&start, enroll).await.expect_status(StatusCode::OK);
+        assert_eq!(complete(&mut h, &again).await, (true, true));
+    }
 }

@@ -35,8 +35,8 @@ function effectsOf(impact: ServiceEditPreviewResponse): string[] {
   ].filter((effect) => typeof effect === "string");
 }
 
-/** The server's answer for one edit, or why there is none. `effects` is what is shown and gated. */
-type Answer = { edit: string } & ({ impact: ServiceEditPreviewResponse; effects: string[] } | { error: string });
+/** The server's answer for one draft, or why there is none. `effects` is what is shown and gated. */
+type Answer = { draft: number } & ({ impact: ServiceEditPreviewResponse; effects: string[] } | { error: string });
 
 const isConflict = (e: unknown) => e instanceof ApiError && e.code === "conflict";
 
@@ -48,8 +48,9 @@ const STALE = "Nothing was saved, because this Service changed since you opened 
  *
  * All of it is about `service` as it was loaded. Once the server has another revision, `stale`
  * stays set: the form shows a Service that no longer exists, so nothing in it can be saved.
+ * `onStale` is called at that very moment, to stop a save that is under way.
  */
-export function useEditPreview(service: ServiceDto, edit: PatchServiceRequest | null) {
+export function useEditPreview(service: ServiceDto, edit: PatchServiceRequest | null, onStale?: () => void) {
   const api = useApi();
   const { id, service_revision } = service;
   const [stale, setStale] = useState(false);
@@ -57,50 +58,66 @@ export function useEditPreview(service: ServiceDto, edit: PatchServiceRequest | 
   // Only what a preview is told is kept here, never a typed client secret.
   const request = edit && serviceEditPreviewRequest(edit);
   const current = request && JSON.stringify(request);
-  const latest = useRef({ request, current });
-  latest.current = { request, current };
+  // Counts the drafts. One that is typed again after another is a new one: what the server said
+  // about it before may no longer be so.
+  const latest = useRef({ request, current, draft: 0 });
+  if (latest.current.current !== current) latest.current = { request, current, draft: latest.current.draft + 1 };
+  const { draft } = latest.current;
   // Requests are numbered; one that was overtaken by a later one's answer says nothing anymore.
   const issued = useRef(0);
   const settled = useRef(0);
+  const askedAbout = useRef(-1);
+
+  // Known at once to everything that is waiting, not only from the next render on.
+  const staleNow = useRef(false);
+  const onStaleNow = useRef(onStale);
+  onStaleNow.current = onStale;
+  const markStale = useCallback(() => {
+    staleNow.current = true;
+    setStale(true);
+    onStaleNow.current?.();
+  }, []);
 
   /** Asks about the edit as it is now, and shows the answer unless it comes too late. */
   const ask = useCallback(async (): Promise<Answer> => {
-    const { request, current } = latest.current;
-    if (!request || !current) throw new Error("There is nothing to save.");
+    const { request, draft } = latest.current;
+    if (!request) throw new Error("There is nothing to save.");
     const mine = ++issued.current;
+    askedAbout.current = draft;
     let result: Answer;
     try {
       const impact = await api.previewServiceEdit(id, { ...request, expected_service_revision: service_revision });
       if (impact.service_revision !== service_revision) throw new ApiError(409, "conflict", STALE);
-      result = { edit: current, impact, effects: effectsOf(impact) };
+      result = { draft, impact, effects: effectsOf(impact) };
     } catch (e) {
-      if (isConflict(e)) {
-        // True whatever else was asked meanwhile.
-        setStale(true);
-        throw new Error(STALE);
-      }
-      result = { edit: current, error: errorMessage(e) };
+      // True whatever else was asked meanwhile.
+      if (isConflict(e)) markStale();
+      result = { draft, error: errorMessage(e) };
     }
-    if (mine < settled.current || latest.current.current !== current) {
+    if (staleNow.current) throw new Error(STALE);
+    if (mine < settled.current || latest.current.draft !== draft) {
       throw new Error("Nothing was saved, because this change was checked again meanwhile. Save again.");
     }
     settled.current = mine;
     setAnswer(result);
     return result;
-  }, [api, id, service_revision]);
+  }, [api, id, service_revision, markStale]);
 
   useEffect(() => {
     if (!current || stale) return;
-    const t = setTimeout(() => void ask().catch(() => {}), TYPING_PAUSE_MS);
+    const t = setTimeout(() => {
+      // Not again if saving has asked already: by now the save itself may have changed the Service.
+      if (askedAbout.current !== draft) void ask().catch(() => {});
+    }, TYPING_PAUSE_MS);
     return () => clearTimeout(t);
-  }, [current, stale, ask]);
+  }, [current, draft, stale, ask]);
 
-  // An answer about anything but the edit in the form now would be a wrong one.
-  const shown = answer && answer.edit === current ? answer : null;
+  // An answer about anything but the draft in the form now would be a wrong one.
+  const shown = current && answer?.draft === draft ? answer : null;
 
   /** Resolves once the impact of the edit is known and has been shown. Throws otherwise. */
   const review = async (): Promise<void> => {
-    if (stale) throw new Error(STALE);
+    if (staleNow.current) throw new Error(STALE);
     if (shown && "impact" in shown) return;
     const result = await ask();
     // Why is shown with the impact.
@@ -108,11 +125,15 @@ export function useEditPreview(service: ServiceDto, edit: PatchServiceRequest | 
     if (result.effects.length > 0) throw new Error("Nothing was saved yet. Review the impact below, then save again.");
   };
 
-  /** What a failed save means. A conflict is a Service that changed after the preview. */
-  const refused = (e: unknown): unknown => {
-    if (!isConflict(e)) return e;
-    setStale(true);
-    return new Error(STALE);
+  /**
+   * What a failed save means. A conflict is a Service that changed after the preview. If that came
+   * out while the `PATCH` was under way (`sent`), nobody can tell which of the two was first.
+   */
+  const refused = (e: unknown, sent: boolean): unknown => {
+    if (isConflict(e)) markStale();
+    else if (staleNow.current && sent)
+      return new Error("This Service changed while it was being saved. Reload it to see whether your changes were saved.");
+    return staleNow.current ? new Error(STALE) : e;
   };
 
   return { answer: stale ? null : shown, checking: Boolean(current && !stale && !shown), stale, review, refused };
