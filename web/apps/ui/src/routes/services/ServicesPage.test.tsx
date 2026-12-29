@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { Route, Routes } from "react-router-dom";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { editImpact, renderWithApi, service, stubApi, vault } from "@/test/utils";
-import { ApiError, type ApiClient } from "@/lib/api";
-import type { PatchServiceRequest, ServiceDto } from "@/lib/types";
+import { ApiError, createApiClient, type ApiClient } from "@/lib/api";
+import type { PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse } from "@/lib/types";
 import { ServicesPage } from "./ServicesPage";
 
 const proxySvc = service({
@@ -101,7 +101,7 @@ describe("ServicesPage — management", () => {
   it("warns that changing upstream_url invalidates the Credential, and PATCHes only changed fields", async () => {
     const api = renderPage([proxySvc], {
       patchService: async () => ({ service: { ...proxySvc, upstream_url: "https://api.other.test" } }),
-      previewServiceEdit: async () => editImpact({ credentials_invalidated: true, hosts_widened: true }),
+      previewServiceEdit: async () => editImpact({ invalidated_credential_kinds: ["static_secret"], hosts_widened: true }),
     });
     const card = await screen.findByRole("generic", { name: "Service OpenAI" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit OpenAI" }));
@@ -179,7 +179,9 @@ describe("ServicesPage — management", () => {
     });
     renderPage([connectedOAuth], {
       previewServiceEdit: async (_id: string, edit: PatchServiceRequest) =>
-        editImpact({ credentials_invalidated: edit.proxy_config?.allowed_hosts?.length === 2 }),
+        editImpact({
+          invalidated_credential_kinds: edit.proxy_config?.allowed_hosts?.length === 2 ? ["oauth21_tokens"] : [],
+        }),
     });
     const card = await screen.findByRole("generic", { name: "Service Google" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Google" }));
@@ -249,7 +251,7 @@ describe("ServicesPage — management", () => {
     });
     const api = renderPage([prefilled], {
       patchService: async () => ({ service: prefilled }),
-      previewServiceEdit: async () => editImpact({ credentials_invalidated: true }),
+      previewServiceEdit: async () => editImpact({ invalidated_credential_kinds: ["oauth21_tokens"] }),
     });
     const card = await screen.findByRole("generic", { name: "Service Todoist 3" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 3" }));
@@ -377,8 +379,7 @@ describe("ServicesPage — management", () => {
       previewServiceEdit: async () =>
         editImpact({
           hosts_widened: true,
-          credentials_invalidated: true,
-          oauth_client_cleared: true,
+          invalidated_credential_kinds: ["generic_login", "oauth21_client", "oauth21_tokens"],
           oauth_flows_cleared: true,
           discovered_tools_cleared: true,
           active_leases_revoked: 1,
@@ -388,12 +389,88 @@ describe("ServicesPage — management", () => {
     const alert = await dialog.findByRole("alert");
     expect(within(alert).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
       "Lets this Service reach a host it cannot reach now.",
-      "Deletes the stored static OAuth client and current token. Re-enter your OAuth client credentials before reconnecting.",
+      "Deletes the stored generic login. Set it again after saving.",
+      "Deletes the stored static OAuth client. Re-enter it before reconnecting.",
+      "Deletes the stored OAuth 2.1 tokens. Reconnect OAuth 2.1 after saving.",
       "Revokes 1 active Lease.",
       "Expires 3 pending Approval Requests.",
       "Cancels the OAuth 2.1 enrollment in progress.",
       "Clears the discovered tools until they are synced again.",
     ]);
+  });
+
+  it("names the login an OAuth Service without tokens would lose", async () => {
+    const loginOnly = service({
+      id: "lo1",
+      display_name: "Login only",
+      service_kind: "http_upstream",
+      auth_mode: "oauth21",
+      has_credential: false,
+      allowed_hosts: ["api.example.com"],
+    });
+    renderPage([loginOnly], {
+      previewServiceEdit: async () => editImpact({ invalidated_credential_kinds: ["generic_login"] }),
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Login only" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit Login only" }));
+    await userEvent.type(dialog.getByLabelText(/allowed hosts/i), ", other.example.com");
+    expect(await dialog.findByText("Deletes the stored generic login. Set it again after saving.")).toBeInTheDocument();
+    expect(dialog.queryByText(/reconnect oauth/i)).not.toBeInTheDocument();
+  });
+
+  it("asks before reaching a new host even if nothing is lost", async () => {
+    const { api, dialog, save } = await moveOpenAi({
+      previewServiceEdit: async () => editImpact({ hosts_widened: true }),
+    });
+    await save();
+    expect(await dialog.findByText("Lets this Service reach a host it cannot reach now.")).toBeInTheDocument();
+    expect(dialog.getByText(/review the impact below/i)).toBeInTheDocument();
+    expect(api.patchService).not.toHaveBeenCalled();
+    await save();
+    expect(api.patchService).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["empty", {}],
+    ["incomplete", { ...editImpact(), hosts_widened: undefined }],
+    ["mistyped", { ...editImpact(), active_leases_revoked: "0" }],
+    ["without a revision", { ...editImpact(), service_revision: "" }],
+  ])("sends no PATCH after a successful but invalid preview: %s", async (_what, body) => {
+    const sent: string[] = [];
+    const fetch = async (url: string, init?: RequestInit) => {
+      sent.push(`${init?.method} ${url}`);
+      return new Response(JSON.stringify(body), { status: 200 });
+    };
+    const real = createApiClient({ fetch: fetch as typeof globalThis.fetch });
+    const { dialog, save } = await moveOpenAi({
+      previewServiceEdit: real.previewServiceEdit,
+      patchService: real.patchService,
+    });
+    await save();
+    expect(await dialog.findByText(/nothing was saved, because the impact/i)).toBeInTheDocument();
+    expect(dialog.getByText(/incomplete or invalid/i)).toBeInTheDocument();
+    await save();
+    expect(new Set(sent)).toEqual(new Set(["POST /api/v1/services/http1/edit-preview"]));
+  });
+
+  it("keeps a newer failure when an older preview succeeds late", async () => {
+    const previews: { resolve: (impact: ServiceEditPreviewResponse) => void; reject: (e: Error) => void }[] = [];
+    const { api, dialog, save } = await moveOpenAi({
+      previewServiceEdit: () =>
+        new Promise<ServiceEditPreviewResponse>((resolve, reject) => previews.push({ resolve, reject })),
+    });
+    // The first is sent when typing pauses, the second by saving while that is still open.
+    await waitFor(() => expect(previews).toHaveLength(1));
+    await save();
+    await waitFor(() => expect(previews).toHaveLength(2));
+    previews[1]!.reject(new ApiError(500, "internal_error", "newer failure"));
+    expect(await dialog.findByText("newer failure")).toBeInTheDocument();
+    await act(async () => previews[0]!.resolve(editImpact()));
+    expect(dialog.getByText("newer failure")).toBeInTheDocument();
+    // And it does not count as reviewed: saving asks again.
+    await save();
+    await waitFor(() => expect(previews).toHaveLength(3));
+    expect(api.patchService).not.toHaveBeenCalled();
   });
 
   it("warns about Leases even if no Credential is lost", async () => {
@@ -407,7 +484,7 @@ describe("ServicesPage — management", () => {
 
   it("shows an impact that was not seen yet instead of saving", async () => {
     const { api, dialog, save } = await moveOpenAi({
-      previewServiceEdit: async () => editImpact({ credentials_invalidated: true }),
+      previewServiceEdit: async () => editImpact({ invalidated_credential_kinds: ["static_secret"] }),
     });
     await save();
     expect(await dialog.findByText(/review the impact below/i)).toBeInTheDocument();

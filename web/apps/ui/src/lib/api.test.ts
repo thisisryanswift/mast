@@ -1,5 +1,6 @@
 import { MastAdminClient, MastSdkError } from "@mast/sdk";
 import { describe, expect, it, vi } from "vitest";
+import { editImpact } from "@/test/utils";
 import { ApiError, createApiClient } from "./api";
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -267,7 +268,7 @@ describe("api client", () => {
   });
 
   it("previews a Service edit without its client secret", async () => {
-    const fetch = vi.fn().mockResolvedValue(jsonResponse(200, { service_revision: "r" }));
+    const fetch = vi.fn().mockResolvedValue(jsonResponse(200, editImpact()));
     const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
     await api.previewServiceEdit("s1", { oauth_client: { client_id: "c", client_secret: "never-previewed" } });
     const [url, init] = fetch.mock.calls[0]! as [string, RequestInit];

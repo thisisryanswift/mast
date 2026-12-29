@@ -215,6 +215,11 @@ export const saveReviewed = (preview: ServiceEditPreviewResponse): PatchServiceR
   expected_service_revision: preview.service_revision,
 });
 
+export const lostLogin = (preview: ServiceEditPreviewResponse): boolean =>
+  preview.invalidated_credential_kinds.includes("generic_login");
+// @ts-expect-error not a kind of Credential
+export const lostNothing = (preview: ServiceEditPreviewResponse) => preview.invalidated_credential_kinds.includes("password");
+
 /** `audit_redaction_mode` has a default. */
 export const defaultRedaction: CreateServiceRequest = { slug: "s", display_name: "S", service_kind: "ssh_target", auth_mode: "none" };
 

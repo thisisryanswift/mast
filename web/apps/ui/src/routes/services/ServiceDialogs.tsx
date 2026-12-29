@@ -303,7 +303,7 @@ function EditServicePanel({
             )}
           </div>
         )}
-        <EditImpactAlert service={service} answer={preview.answer} />
+        <EditImpactAlert answer={preview.answer} />
         <Field label="Audit redaction">
           {(id) => (
             <Select id={id} value={f.audit_redaction_mode} onChange={(e) => setF((s) => ({ ...s, audit_redaction_mode: e.target.value as AuditRedactionMode }))}>

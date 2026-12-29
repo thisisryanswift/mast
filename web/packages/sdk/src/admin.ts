@@ -9,7 +9,7 @@ import {
   type HttpMethod,
   type HttpOptions,
 } from "./http.js";
-import { serviceEditPreviewRequest } from "./services.js";
+import { parseServiceEditPreview, serviceEditPreviewRequest } from "./services.js";
 import type * as T from "./types.js";
 
 const SESSION_COOKIE = "mast_session";
@@ -118,11 +118,9 @@ export class MastAdminClient {
     return this.#get<T.ServiceResponse>(`/services/${enc(id)}`);
   }
   /** What `patchService` would cost with the same edit. Saves nothing and leaves out the client secret. */
-  previewServiceEdit(id: string, edit: T.PatchServiceRequest) {
-    return this.#post<T.ServiceEditPreviewResponse>(
-      `/services/${enc(id)}/edit-preview`,
-      serviceEditPreviewRequest(edit),
-    );
+  async previewServiceEdit(id: string, edit: T.PatchServiceRequest): Promise<T.ServiceEditPreviewResponse> {
+    const body = serviceEditPreviewRequest(edit);
+    return parseServiceEditPreview(await this.#post<unknown>(`/services/${enc(id)}/edit-preview`, body));
   }
   /** Needs a recent step-up. Can delete Credentials: see `previewServiceEdit`. */
   patchService(id: string, edit: T.PatchServiceRequest) {

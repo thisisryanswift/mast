@@ -137,8 +137,20 @@ describe("MastAdminClient", () => {
     ]);
   });
 
+  /** A whole answer of the preview endpoint. */
+  const impact = {
+    service_revision: "rev",
+    hosts_widened: true,
+    credentials_invalidated: true,
+    invalidated_credential_kinds: ["generic_login", "oauth21_client"],
+    oauth_client_cleared: true,
+    oauth_flows_cleared: false,
+    discovered_tools_cleared: false,
+    active_leases_revoked: 0,
+    pending_approvals_expired: 2,
+  };
+
   it("previews an edit without its client secret, then saves it whole", async () => {
-    const impact = { service_revision: "rev", credentials_invalidated: true };
     const fetch = vi.fn<FetchLike>(async () => json(200, impact));
     const c = new MastAdminClient({ baseUrl: BASE, fetch });
     const oauth_client = { client_id: "c", client_secret: "never-previewed", token_auth_method: "basic" as const };
@@ -159,7 +171,7 @@ describe("MastAdminClient", () => {
   });
 
   it("previews a public or unchanged client secret as what it is", async () => {
-    const fetch = vi.fn<FetchLike>(async () => json(200, {}));
+    const fetch = vi.fn<FetchLike>(async () => json(200, impact));
     const c = new MastAdminClient({ baseUrl: BASE, fetch });
     const edits = [
       { proxy_config: { allowed_hosts: ["a.example.com"] } },
@@ -168,6 +180,35 @@ describe("MastAdminClient", () => {
     ];
     for (const edit of edits) await c.previewServiceEdit("s1", edit);
     expect(fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string))).toEqual(edits);
+  });
+
+  it("accepts a preview only if all of it is there and makes sense", async () => {
+    const preview = (body: unknown) => {
+      const fetch = vi.fn<FetchLike>(async () => json(200, body));
+      return new MastAdminClient({ baseUrl: BASE, fetch }).previewServiceEdit("s1", { enabled: false });
+    };
+    await expect(preview({ ...impact, added_later: 1 })).resolves.toEqual(impact);
+    const missing = Object.keys(impact).map((field) => ({ ...impact, [field]: undefined }));
+    const wrong = [
+      { service_revision: "" },
+      { service_revision: 7 },
+      { hosts_widened: "false" },
+      { oauth_flows_cleared: 0 },
+      { discovered_tools_cleared: null },
+      { active_leases_revoked: -1 },
+      { active_leases_revoked: "0" },
+      { pending_approvals_expired: 1.5 },
+      { invalidated_credential_kinds: "generic_login" },
+      { invalidated_credential_kinds: ["generic_login", 1] },
+      { invalidated_credential_kinds: ["oauth21_client", "something_else"] },
+      { invalidated_credential_kinds: ["oauth21_client", "oauth21_client"] },
+      { credentials_invalidated: false },
+      { invalidated_credential_kinds: [] },
+      { oauth_client_cleared: false },
+    ].map((change) => ({ ...impact, ...change }));
+    for (const body of [{}, null, [], "ok", ...missing, ...wrong]) {
+      await expect(preview(body), JSON.stringify(body)).rejects.toMatchObject({ code: "invalid_response" });
+    }
   });
 
   it("reads OAuth scope metadata and starts OAuth with the chosen scopes", async () => {

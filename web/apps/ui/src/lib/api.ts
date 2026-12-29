@@ -1,5 +1,6 @@
 import {
   managementRequest,
+  parseServiceEditPreview,
   queryString,
   readErrorResponse,
   serviceEditPreviewRequest,
@@ -188,8 +189,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     patchService: (id: string, b: T.PatchServiceRequest) =>
       patch<T.ServiceResponse>(`/services/${enc(id)}`, b),
     /** What `patchService` would cost with the same edit. Saves nothing and leaves out the client secret. */
-    previewServiceEdit: (id: string, edit: T.PatchServiceRequest) =>
-      post<T.ServiceEditPreviewResponse>(`/services/${enc(id)}/edit-preview`, serviceEditPreviewRequest(edit)),
+    previewServiceEdit: async (id: string, edit: T.PatchServiceRequest): Promise<T.ServiceEditPreviewResponse> =>
+      parseServiceEditPreview(await post<unknown>(`/services/${enc(id)}/edit-preview`, serviceEditPreviewRequest(edit))),
     deleteService: (id: string) => del(`/services/${enc(id)}`),
     /** Contacts the provider, so pass a `signal` to give up on it. */
     oauthMetadata: (id: string, signal?: AbortSignal) =>

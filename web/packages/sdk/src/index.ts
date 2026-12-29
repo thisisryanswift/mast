@@ -10,7 +10,7 @@ export type { FetchLike } from "./http.js";
 // For clients that handle sessions and step-up themselves, as the MAST Web UI does.
 export { managementRequest, queryString } from "./http.js";
 export type { HttpMethod } from "./http.js";
-export { serviceEditPreviewRequest } from "./services.js";
+export { parseServiceEditPreview, serviceEditPreviewRequest } from "./services.js";
 export { readErrorResponse } from "./errors.js";
 export type { ErrorResponse } from "./errors.js";
 export type * from "./types.js";

@@ -595,6 +595,8 @@ export type ServiceEditPreviewRequest = Omit<PatchServiceRequest, "oauth_client"
     token_auth_method?: "post" | "basic";
   };
 };
+/** What a stored Credential is. A Service has at most one of each. */
+export type CredentialKind = "generic_login" | "oauth21_client" | "oauth21_tokens" | "ssh_ca_key" | "static_secret";
 /** What an edit would cost if it were saved now. The counts can change until it is. */
 export type ServiceEditPreviewResponse = {
   /** Send it back as `expected_service_revision` when saving. */
@@ -603,6 +605,8 @@ export type ServiceEditPreviewResponse = {
   hosts_widened: boolean;
   /** At least one stored Credential would be deleted, and not replaced. */
   credentials_invalidated: boolean;
+  /** Which ones, sorted by name. Empty exactly if `credentials_invalidated` is false. */
+  invalidated_credential_kinds: CredentialKind[];
   /** The static OAuth client is among them. */
   oauth_client_cleared: boolean;
   /** OAuth enrollments under way would have to be started again. */
