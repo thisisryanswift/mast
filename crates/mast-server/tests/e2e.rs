@@ -583,7 +583,10 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
     let call = tool_call(7, "create_dns_record", secret_args);
     let secret_call = spawn(h.mcp_request("/mcp/personal/dns", &token, call, None));
     let approval = h.wait_for_pending("dns").await;
-    assert_eq!(approval["sanitized_args"]["content"], "[REDACTED]");
+    assert!(
+        approval["sanitized_args"]["content"] == "[REDACTED]",
+        "the secret is not masked"
+    );
     assert!(approval["sanitized_args"].get("_mast_call_hash").is_none());
     assert_eq!(approval["call_hash_hex"].as_str().unwrap().len(), 128);
     wait_for_alerts(&demo, 3).await;

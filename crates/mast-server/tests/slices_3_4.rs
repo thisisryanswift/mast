@@ -2459,9 +2459,9 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
             )
         };
         let before = snapshot().await;
-        let reply = h.patch(&path, body.clone()).await;
-        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(snapshot().await, before, "{body}");
+        let reply = h.patch(&path, body).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{id}");
+        assert!(snapshot().await == before, "a refused edit changed {id}");
     }
     let connection = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
     assert!(connection.is_err(), "a refused edit contacted the network");

@@ -248,9 +248,11 @@ impl Harness {
     ) -> (Cookie, String, String) {
         let invite = self.post("/users/invites", json!({ "role": role })).await;
         let invite = invite.expect_status(StatusCode::CREATED);
+        let token = invite["invite_token"].as_str();
+        let token = token.expect("a string invite token");
         let admin = self.cookie.take();
         let registration = json!({
-            "invite_token": invite["invite_token"], "username": username,
+            "invite_token": token, "username": username,
             "display_name": username, "password": password,
         });
         let body = self.post("/auth/register", registration).await;

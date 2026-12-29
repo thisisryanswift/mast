@@ -2133,10 +2133,13 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     let detail = h.get(&detail_path).await.body["approval"].clone();
     let warnings = json!(["1 right-to-left override", "8 consecutive blank lines"]);
     for approval in [&listed, &detail] {
-        assert_eq!(approval["call_args"], args);
-        assert_eq!(
-            approval["call_args_canonical_json"],
-            canonical_call_json_string(&args)
+        assert!(
+            approval["call_args"] == args,
+            "the approver sees other arguments"
+        );
+        assert!(
+            approval["call_args_canonical_json"] == canonical_call_json_string(&args),
+            "the approver sees other arguments"
         );
         assert_eq!(approval["integrity_error"], false);
         assert_eq!(approval["full_args_available"], true);
@@ -2188,7 +2191,10 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
         )
         .await;
     assert_eq!(decided.status, StatusCode::OK);
-    assert_eq!(decided.body["approval"]["call_args"], args);
+    assert!(
+        decided.body["approval"]["call_args"] == args,
+        "the approver sees other arguments"
+    );
     assert_eq!(decided.headers[CACHE_CONTROL], "private, no-store");
     assert_eq!(call.await.unwrap().body["result"]["isError"], true);
 
@@ -2198,7 +2204,10 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     assert_eq!(list[0]["call_args"], Value::Null);
     assert_eq!(list[0]["full_args_available"], true);
     let detail = h.get(&detail_path).await.body["approval"].clone();
-    assert_eq!(detail["call_args"], args);
+    assert!(
+        detail["call_args"] == args,
+        "the approver sees other arguments"
+    );
 
     let store = &h.state.store;
     let expires_at = detail["expires_at"].as_i64().unwrap();
@@ -2211,7 +2220,10 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
         assert_eq!(purged[field], Value::Null, "{field}");
     }
     assert_eq!(purged["full_args_available"], false);
-    assert_eq!(purged["sanitized_args"], detail["sanitized_args"]);
+    assert!(
+        purged["sanitized_args"] == detail["sanitized_args"],
+        "the summary changed"
+    );
 }
 
 /// One Vault with a Service and a Grant to seed requests for, locked with a password.
@@ -2555,18 +2567,30 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     // In full for the approver, character for character.
     let detail_path = format!("/approvals/{}", listed["id"].as_str().unwrap());
     let detail = h.get(&detail_path).await.body["approval"].clone();
-    assert_eq!(detail["call_args"], args);
+    assert!(
+        detail["call_args"] == args,
+        "the approver sees other arguments"
+    );
     let canonical = detail["call_args_canonical_json"].as_str().unwrap();
-    assert_eq!(canonical, canonical_call_json_string(&args));
+    assert!(
+        canonical == canonical_call_json_string(&args),
+        "the approver sees other arguments"
+    );
     assert_eq!(canonical.matches("Bearer abc").count(), 3);
 
     // Masked in the summary that is kept.
     let summary = &detail["sanitized_args"];
     assert_eq!(summary["zone"], "example.com");
     assert_eq!(summary["type"], "[string: 3 chars]");
-    assert_eq!(summary["name"], "[REDACTED]");
-    assert_eq!(summary["content"], "[REDACTED]");
-    assert_eq!(summary["headers"], "[object: 1 key]");
+    assert!(summary["name"] == "[REDACTED]", "the summary is not masked");
+    assert!(
+        summary["content"] == "[REDACTED]",
+        "the summary is not masked"
+    );
+    assert!(
+        summary["headers"] == "[object: 1 key]",
+        "the summary is not masked"
+    );
 
     // Masked in the alert, which therefore offers no one-tap approval.
     for _ in 0..200 {
@@ -2595,7 +2619,10 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     assert!(events.iter().any(|e| e.event_type == "approval.requested"));
     let made = events.iter().find(|e| e.event_type == "mcp.tool_call");
     let made: Value = serde_json::from_str(&made.unwrap().sanitized_meta_json).unwrap();
-    assert_eq!(made["arguments"], *summary);
+    assert!(
+        made["arguments"] == *summary,
+        "the Audit Event has other arguments"
+    );
     let audit = serde_json::to_string(&events).unwrap();
     assert!(
         !audit.contains("abc-in"),
@@ -2656,11 +2683,20 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
     // Exact where the arguments are shown, and nowhere else.
     let detail = h.get(&detail_path).await.body["approval"].clone();
     for approval in [&live, &detail] {
-        assert_eq!(approval["capability"], format!("resource:{URI}"));
-        assert_eq!(approval["call_args"], json!({ "uri": URI }));
+        assert!(
+            approval["capability"] == format!("resource:{URI}"),
+            "the approver sees another URI"
+        );
+        assert!(
+            approval["call_args"] == json!({ "uri": URI }),
+            "the approver sees another URI"
+        );
     }
     let summaries = h.get("/approvals?status=pending&view=summary").await;
-    assert_eq!(summaries.body["approvals"][0]["capability"], SAFE);
+    assert!(
+        summaries.body["approvals"][0]["capability"] == SAFE,
+        "the URI is not masked"
+    );
     assert!(!summaries.body.to_string().contains(MARKER));
 
     h.post(
@@ -2672,7 +2708,10 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
     call.await.unwrap();
     // The history lists it, but does not say what it was.
     let history = h.get("/approvals").await;
-    assert_eq!(history.body["approvals"][0]["capability"], SAFE);
+    assert!(
+        history.body["approvals"][0]["capability"] == SAFE,
+        "the URI is not masked"
+    );
     assert!(!history.body.to_string().contains(MARKER));
 
     // Expired, but not swept yet.
@@ -2714,10 +2753,16 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
         }
         for (id, length) in [(&expired.id, URI.len()), (&legacy.id, LEGACY.len())] {
             let shown = h.get(&format!("/approvals/{id}")).await;
-            assert_eq!(shown.body["approval"]["capability"], SAFE);
+            assert!(
+                shown.body["approval"]["capability"] == SAFE,
+                "the URI is not masked"
+            );
             assert_eq!(shown.body["approval"]["full_args_available"], false);
             let summary = json!({ "uri": format!("[string: {} chars]", length) });
-            assert_eq!(shown.body["approval"]["sanitized_args"], summary);
+            assert!(
+                shown.body["approval"]["sanitized_args"] == summary,
+                "the summary is not masked"
+            );
             let body = shown.body.to_string();
             for gone in [MARKER, "legacy_uri_marker_7x9q", "report.pdf"] {
                 assert!(!body.contains(gone), "the approval holds what it must not");
@@ -2729,13 +2774,16 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
         }
     }
     let shown = h.get(&detail_path).await;
-    assert_eq!(shown.body["approval"]["capability"], SAFE);
+    assert!(
+        shown.body["approval"]["capability"] == SAFE,
+        "the URI is not masked"
+    );
 
     // Neither the rows, nor any Audit Event, nor anything else in the database has it.
     let store = &h.state.store;
     let row = store.get_approval_request(&id.as_str().into()).await;
     let row = row.unwrap().unwrap();
-    assert_eq!(row.capability, SAFE);
+    assert!(row.capability == SAFE, "the URI is not masked");
     assert!(row.full_args_enc.is_none());
     let events = store.list_all_audit_events_ordered().await.unwrap();
     assert!(events.iter().any(|e| e.capability.as_deref() == Some(SAFE)));
