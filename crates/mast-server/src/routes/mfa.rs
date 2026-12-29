@@ -11,7 +11,7 @@ use mast_crypto::{
     TOTP_DIGITS, TOTP_PERIOD_SECS, TotpSecret, decrypt_blob, encrypt_blob, generate_recovery_codes,
     hash_recovery_code, totp_otpauth_uri, verify_totp_code,
 };
-use mast_store::{MfaRepo, UserRepo};
+use mast_store::{MfaFactor, MfaRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -38,21 +38,6 @@ fn no_store_json(body: Value) -> Response {
         Json(body),
     )
         .into_response()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MfaFactor {
-    Totp,
-    RecoveryCode,
-}
-
-impl MfaFactor {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Totp => "totp",
-            Self::RecoveryCode => "recovery_code",
-        }
-    }
 }
 
 enum VerifyFactorError {
@@ -256,8 +241,11 @@ pub async fn verify_login(
             return Err(attempt.refuse(reason, None, refusal).await);
         }
     };
-    let method = verified.factor.as_str();
-    let (user, signed_in) = attempt.complete(SecondFactor::Code { method }).await?;
+    let factor = SecondFactor::Code {
+        factor: verified.factor,
+        totp_secret_enc: &verified.secret_enc,
+    };
+    let (user, signed_in) = attempt.complete(factor).await?;
 
     let remaining = state.store.count_unused_recovery_codes(&user.id).await?;
     let event_type = match verified.factor {

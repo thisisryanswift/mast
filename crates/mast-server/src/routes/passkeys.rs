@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_store::UserRepo;
+use mast_store::{LoginProof, PasskeyUse, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
@@ -15,7 +15,7 @@ use webauthn_rs::prelude::{
 };
 
 use super::ApiJson;
-use crate::auth::{AuthUser, LoginProof, PasskeyUse, log_in, require_factor_step_up};
+use crate::auth::{AuthUser, log_in, require_factor_step_up};
 use crate::dto::passkey_dto;
 use crate::error::{ApiError, ApiResult};
 use crate::mfa_login::{LoginAttempt, SecondFactor, challenged_user};
@@ -35,10 +35,11 @@ fn webauthn_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::unauthorized("Passkey verification failed")
 }
 
+/// The parseable Passkeys of `user_id`, and in the same order the rows they came from.
 async fn load_passkeys(
     state: &AppState,
     user_id: &UserId,
-) -> ApiResult<Vec<(UserPasskey, Passkey)>> {
+) -> ApiResult<(Vec<UserPasskey>, Vec<Passkey>)> {
     Ok(state
         .store
         .list_passkeys_for_user(user_id)
@@ -53,12 +54,13 @@ async fn load_passkeys(
                 }
             },
         )
-        .collect())
+        .unzip())
 }
 
 /// Returns whether `user_id` has at least one parseable Passkey row.
 pub(crate) async fn has_usable_passkey(state: &AppState, user_id: &UserId) -> ApiResult<bool> {
-    Ok(!load_passkeys(state, user_id).await?.is_empty())
+    let (_, passkeys) = load_passkeys(state, user_id).await?;
+    Ok(!passkeys.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -96,11 +98,8 @@ pub async fn register_start(
         return Err(ApiError::validation("label must be 1-64 characters"));
     }
     let preference = authenticator_preference(body.authenticator_type.as_deref())?;
-    let exclude: Vec<CredentialID> = load_passkeys(&state, &auth.user.id)
-        .await?
-        .iter()
-        .map(|(_, passkey)| passkey.cred_id().clone())
-        .collect();
+    let (_, registered) = load_passkeys(&state, &auth.user.id).await?;
+    let exclude: Vec<CredentialID> = registered.iter().map(|p| p.cred_id().clone()).collect();
     let (options, registration) = state
         .webauthn
         .start_passkey_registration(
@@ -252,11 +251,7 @@ pub async fn login_start(
         .await?
         .filter(|u| u.disabled_at.is_none())
         .ok_or_else(unavailable)?;
-    let passkeys: Vec<Passkey> = load_passkeys(&state, &user.id)
-        .await?
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
+    let (rows, passkeys) = load_passkeys(&state, &user.id).await?;
     if passkeys.is_empty() {
         return Err(unavailable());
     }
@@ -267,6 +262,7 @@ pub async fn login_start(
     let challenge_id = state.insert_challenge(ChallengeKind::Login {
         user_id: user.id,
         state: authentication,
+        passkeys: rows,
     })?;
     Ok(Json(
         json!({ "challenge_id": challenge_id, "publicKey": options.public_key }),
@@ -279,41 +275,63 @@ pub struct AssertionBody {
     credential: PublicKeyCredential,
 }
 
-/// Computes the updated Passkey JSON for an assertion without committing yet, returning
-/// `Ok(None)` if the Passkey row no longer exists or no longer belongs to `user_id`.
-async fn prepare_assertion_update(
-    state: &AppState,
-    user_id: &UserId,
-    result: &AuthenticationResult,
-) -> ApiResult<Option<PasskeyUse>> {
-    let Some(row) = state
-        .store
-        .get_passkey_by_credential_id(result.cred_id().as_ref())
-        .await?
-        .filter(|row| &row.user_id == user_id)
-    else {
-        return Ok(None);
-    };
+/// What `result` changes on the Passkey `row`.
+fn passkey_use(row: UserPasskey, result: &AuthenticationResult) -> ApiResult<PasskeyUse> {
     let mut passkey: Passkey =
         serde_json::from_str(&row.passkey_json).map_err(|_| ApiError::internal())?;
     passkey.update_credential(result);
     let next_json = serde_json::to_string(&passkey).map_err(|_| ApiError::internal())?;
-    Ok(Some(PasskeyUse {
+    Ok(PasskeyUse {
         id: row.id,
         previous_json: row.passkey_json,
         next_json,
-    }))
+    })
 }
 
-/// Records the assertion (sign counter / backup state) on the matching passkey row.
+/// The Passkey row `result` is about, if `user_id` still has it.
+async fn registered_passkey(
+    state: &AppState,
+    user_id: &UserId,
+    result: &AuthenticationResult,
+) -> ApiResult<Option<UserPasskey>> {
+    Ok(state
+        .store
+        .get_passkey_by_credential_id(result.cred_id().as_ref())
+        .await?
+        .filter(|row| &row.user_id == user_id))
+}
+
+/// The use of a Passkey to log in, or `None` if it was deleted since the challenge started.
+///
+/// `result` was verified against `passkeys`, the rows as the challenge started, and says
+/// nothing about a later sign counter. So the use is of that row and never of the current one:
+/// the store then refuses it if the Passkey changed since.
+async fn verified_passkey_use(
+    state: &AppState,
+    user_id: &UserId,
+    passkeys: Vec<UserPasskey>,
+    result: &AuthenticationResult,
+) -> ApiResult<Option<PasskeyUse>> {
+    if registered_passkey(state, user_id, result).await?.is_none() {
+        return Ok(None);
+    }
+    passkeys
+        .into_iter()
+        .find(|row| row.credential_id == result.cred_id().as_ref())
+        .map(|row| passkey_use(row, result))
+        .transpose()
+}
+
+/// Records the assertion of a step-up (sign counter / backup state) on the matching Passkey row.
 async fn record_assertion(
     state: &AppState,
     user_id: &UserId,
     result: &AuthenticationResult,
 ) -> ApiResult<()> {
-    let Some(used) = prepare_assertion_update(state, user_id, result).await? else {
+    let Some(row) = registered_passkey(state, user_id, result).await? else {
         return Err(ApiError::unauthorized("Passkey verification failed"));
     };
+    let used = passkey_use(row, result)?;
     state
         .store
         .update_passkey_usage(&used.id, &used.next_json, now_ms())
@@ -328,6 +346,7 @@ pub async fn login_finish(
     let Some(ChallengeKind::Login {
         user_id,
         state: authentication,
+        passkeys,
     }) = state.take_challenge(&body.challenge_id)
     else {
         return Err(ApiError::unauthorized(
@@ -338,7 +357,7 @@ pub async fn login_finish(
         .webauthn
         .finish_passkey_authentication(&body.credential, &authentication)
         .map_err(webauthn_error)?;
-    let Some(used) = prepare_assertion_update(&state, &user_id, &result).await? else {
+    let Some(used) = verified_passkey_use(&state, &user_id, passkeys, &result).await? else {
         return Err(ApiError::unauthorized("Passkey verification failed"));
     };
     let user = state
@@ -372,11 +391,7 @@ pub async fn step_up_start(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
-    let passkeys: Vec<Passkey> = load_passkeys(&state, &auth.user.id)
-        .await?
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
+    let (_, passkeys) = load_passkeys(&state, &auth.user.id).await?;
     if passkeys.is_empty() {
         return Err(ApiError::validation(
             "No passkeys are registered for this account",
@@ -447,11 +462,7 @@ pub async fn mfa_passkey_start(
         return Err(ApiError::validation("challenge_id is required"));
     }
     let user = challenged_user(&state, challenge_id, now_ms()).await?;
-    let passkeys: Vec<Passkey> = load_passkeys(&state, &user.id)
-        .await?
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
+    let (rows, passkeys) = load_passkeys(&state, &user.id).await?;
     if passkeys.is_empty() {
         return Err(ApiError::mfa_challenge_expired(
             "Passkey verification is unavailable for this account",
@@ -465,6 +476,7 @@ pub async fn mfa_passkey_start(
         mfa_challenge_id: challenge_id.to_owned(),
         user_id: user.id,
         state: authentication,
+        passkeys: rows,
     })?;
     Ok(Json(json!({
         "webauthn_challenge_id": webauthn_challenge_id,
@@ -499,6 +511,7 @@ pub async fn mfa_passkey_finish(
         mfa_challenge_id,
         user_id: webauthn_user_id,
         state: authentication,
+        passkeys,
     }) = state.take_challenge(webauthn_challenge_id)
     else {
         let refusal = ApiError::unauthorized("Unknown or expired passkey challenge");
@@ -524,7 +537,8 @@ pub async fn mfa_passkey_finish(
 
     // Transient storage errors propagate without consuming an MFA attempt; a missing or
     // deleted Passkey fails closed, audits mfa.failed, and decrements remaining attempts.
-    let Some(used) = prepare_assertion_update(&state, &attempt.user().id, &result).await? else {
+    let Some(used) = verified_passkey_use(&state, &attempt.user().id, passkeys, &result).await?
+    else {
         let reason = "passkey no longer registered during MFA login";
         return Err(attempt.refuse(reason, Some("passkey"), failed()).await);
     };

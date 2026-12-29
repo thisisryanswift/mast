@@ -9,10 +9,17 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use mast_core::{CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserSession, now_ms};
+use mast_core::{
+    CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserId, UserSession, now_ms,
+};
 use mast_crypto::totp_code_for_step;
 use mast_mcp::{OAuth21ClientSecretPayload, OAuth21TokenPayload};
-use mast_store::{MfaRepo, MfaTestSupport, OAuthFlowRepo, ServiceRepo, UserRepo};
+use mast_server::error::ApiError;
+use mast_server::mfa_login::{LoginAttempt, SecondFactor};
+use mast_store::{
+    AuditRepo, LoginProof, MfaFactor, MfaRepo, MfaTestSupport, OAuthFlowRepo, PasskeyUse,
+    ServiceRepo, UserRepo,
+};
 use reqwest::header::CACHE_CONTROL;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -1239,13 +1246,16 @@ async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
     let committed = h
         .state
         .store
-        .complete_passkey_login_session(
-            &pk_row.id,
-            &pk_row.passkey_json,
-            &pk_row.passkey_json,
-            user.password_hash.as_deref(),
+        .create_session_with_proof(
             &race_session,
-            now_ms(),
+            &LoginProof::Passkey {
+                used: &PasskeyUse {
+                    id: pk_row.id.clone(),
+                    previous_json: pk_row.passkey_json.clone(),
+                    next_json: pk_row.passkey_json.clone(),
+                },
+                password_hash: user.password_hash.as_deref(),
+            },
         )
         .await
         .unwrap();
@@ -1612,4 +1622,268 @@ async fn the_login_policy_does_not_change_while_the_totp_row_is_unreadable() {
     let disabled = h.req(Method::POST, "/auth/mfa/policy", policy(false)).await;
     assert_eq!(disabled.status, StatusCode::OK);
     assert_eq!(updates(&mut h).await, [json!(false), json!(true)]);
+}
+
+/// Begins one attempt per kind of second factor, each on its own challenge, and has `change`
+/// happen before they complete. Returns what each ended with, by the factor it used.
+async fn complete_after(
+    h: &mut Harness,
+    user_id: &UserId,
+    change: impl AsyncFnOnce(&mut Harness),
+) -> Vec<(&'static str, Result<(), ApiError>)> {
+    let state = h.state.clone();
+    let user = state.store.get_user_by_id(user_id).await.unwrap().unwrap();
+    let hash = user.password_hash.unwrap();
+    let passkeys = state.store.list_passkeys_for_user(user_id).await.unwrap();
+    let used = PasskeyUse {
+        id: passkeys[0].id.clone(),
+        previous_json: passkeys[0].passkey_json.clone(),
+        next_json: passkeys[0].passkey_json.clone(),
+    };
+    let totp = state.store.get_user_totp(user_id).await.unwrap().unwrap();
+    let code = |factor| SecondFactor::Code {
+        factor,
+        totp_secret_enc: &totp.secret_enc,
+    };
+    let factors = [
+        ("totp", code(MfaFactor::Totp)),
+        ("recovery_code", code(MfaFactor::RecoveryCode)),
+        ("passkey", SecondFactor::Passkey(&used)),
+    ];
+    let mut attempts = Vec::new();
+    for (name, factor) in factors {
+        let id = state
+            .insert_mfa_challenge(user_id.clone(), hash.clone())
+            .unwrap();
+        let attempt = LoginAttempt::begin(&state, &id, now_ms()).await.unwrap();
+        attempts.push((name, id, attempt, factor));
+    }
+    change(h).await;
+    let mut results = Vec::new();
+    for (name, id, attempt, factor) in attempts {
+        results.push((name, attempt.complete(factor).await.map(|_| ())));
+        assert!(state.peek_mfa_challenge(&id).is_none(), "{name} is used up");
+    }
+    results
+}
+
+fn assert_sign_in_again(name: &str, result: Result<(), ApiError>, message: &str) {
+    let error = result.expect_err(name);
+    assert_eq!(error.status, StatusCode::UNAUTHORIZED, "{name}");
+    assert_eq!(error.code, "unauthorized", "{name}");
+    assert_eq!(error.message, message, "{name}");
+    assert_eq!(
+        error.details,
+        json!({ "challenge_expired": true }),
+        "{name}"
+    );
+}
+
+#[tokio::test]
+async fn a_password_change_during_an_attempt_refuses_every_verified_factor() {
+    let mut h = Harness::start().await;
+    let (user_id, _) = h.setup_admin().await;
+    let passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+
+    let unchanged = complete_after(&mut h, &user_id, async |_| {}).await;
+    for (name, result) in unchanged {
+        assert!(result.is_ok(), "{name}: {result:?}");
+    }
+
+    let refused = complete_after(&mut h, &user_id, async |h| {
+        let body = json!({ "current_password": PASSWORD, "new_password": NEW_PASSWORD });
+        let changed = h
+            .req(Method::POST, "/auth/change-password", Some(body))
+            .await;
+        assert_eq!(changed.status, StatusCode::OK);
+    })
+    .await;
+    for (name, result) in refused {
+        let message = match name {
+            "passkey" => "Credentials or Passkey changed; please sign in again",
+            _ => "Credentials changed; please sign in again",
+        };
+        assert_sign_in_again(name, result, message);
+    }
+}
+
+/// As when an administrator resets the second factor of a User under attack.
+#[tokio::test]
+async fn removing_totp_during_an_attempt_refuses_its_codes_but_not_a_passkey() {
+    let mut h = Harness::start().await;
+    let (user_id, _) = h.setup_admin().await;
+    let passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+
+    let results = complete_after(&mut h, &user_id, async |h| {
+        let removed = h.state.store.disable_user_mfa(&user_id, None, false).await;
+        assert!(removed.unwrap());
+    })
+    .await;
+    for (name, result) in results {
+        if name == "passkey" {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert_sign_in_again(name, result, "Credentials changed; please sign in again");
+        }
+    }
+}
+
+/// A Passkey prompt that was started and not answered yet.
+struct PasskeyPrompt {
+    finish: &'static str,
+    /// Of the request to `finish`, without the `credential`.
+    body: Value,
+    webauthn_challenge: String,
+}
+
+impl PasskeyPrompt {
+    /// Of a login with the Passkey alone.
+    async fn direct(h: &mut Harness) -> Self {
+        let body = json!({ "username": "alice" });
+        let start = h.req(Method::POST, "/auth/passkeys/login/start", Some(body));
+        let start = start.await;
+        assert_eq!(start.status, StatusCode::OK, "{:?}", start.body);
+        Self {
+            finish: "/auth/passkeys/login/finish",
+            body: json!({ "challenge_id": start.body["challenge_id"] }),
+            webauthn_challenge: webauthn_challenge(&start.body),
+        }
+    }
+
+    /// Of a login with the password first.
+    async fn second_factor(h: &mut Harness) -> Self {
+        let challenge_id = password_login_challenge(h).await;
+        let body = json!({ "challenge_id": challenge_id });
+        let start = h.req(Method::POST, "/auth/mfa/passkey/start", Some(body));
+        let start = start.await;
+        assert_eq!(start.status, StatusCode::OK, "{:?}", start.body);
+        Self {
+            finish: "/auth/mfa/passkey/finish",
+            body: json!({
+                "challenge_id": challenge_id,
+                "webauthn_challenge_id": start.body["webauthn_challenge_id"],
+            }),
+            webauthn_challenge: webauthn_challenge(&start.body),
+        }
+    }
+
+    fn sign(&self, passkey: &mut SoftEs256Passkey) -> Value {
+        passkey.assert_response(&self.webauthn_challenge, false)
+    }
+
+    async fn finish(mut self, h: &mut Harness, credential: Value) -> common::Reply {
+        self.body["credential"] = credential;
+        h.req(Method::POST, self.finish, Some(self.body)).await
+    }
+}
+
+fn webauthn_challenge(start: &Value) -> String {
+    let challenge = &start["publicKey"]["challenge"];
+    challenge.as_str().unwrap().to_owned()
+}
+
+/// Signs the User out everywhere, and returns how many sessions that ended.
+async fn end_sessions(h: &mut Harness, user_id: &UserId) -> u64 {
+    h.cookie = None;
+    let none = SessionId::new();
+    let ended = h.state.store.delete_other_sessions_for_user(user_id, &none);
+    ended.await.unwrap()
+}
+
+/// The stored state and last use of the User's only Passkey.
+async fn stored_passkey(h: &Harness, user_id: &UserId) -> (String, Option<i64>) {
+    let rows = h.state.store.list_passkeys_for_user(user_id).await;
+    let [row] = <[_; 1]>::try_from(rows.unwrap()).unwrap();
+    (row.passkey_json, row.last_used_at)
+}
+
+/// The assertion is verified against the Passkey as it was when the prompt started, so it
+/// proves nothing about a counter that has moved since, whichever of the two is higher.
+#[tokio::test]
+async fn a_passkey_used_since_the_prompt_started_does_not_finish_that_login() {
+    let mut h = Harness::start().await;
+    let (user_id, _) = h.setup_admin().await;
+    let mut passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+    end_sessions(&mut h, &user_id).await;
+
+    for (second_factor, signed_first) in
+        [(false, true), (false, false), (true, true), (true, false)]
+    {
+        let case = format!("second factor: {second_factor}, signed first: {signed_first}");
+        let prompt = if second_factor {
+            PasskeyPrompt::second_factor(&mut h).await
+        } else {
+            PasskeyPrompt::direct(&mut h).await
+        };
+        let other = PasskeyPrompt::direct(&mut h).await;
+        // Every signature has a higher counter than the one before.
+        let mut credential = prompt.sign(&mut passkey);
+        let other_credential = other.sign(&mut passkey);
+        if !signed_first {
+            credential = prompt.sign(&mut passkey);
+        }
+
+        let other = other.finish(&mut h, other_credential).await;
+        assert_eq!(other.status, StatusCode::OK, "{case}");
+        assert_eq!(end_sessions(&mut h, &user_id).await, 1, "{case}");
+        let newer = stored_passkey(&h, &user_id).await;
+
+        let refused = prompt.finish(&mut h, credential).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{case}");
+        let (message, details) = if second_factor {
+            (
+                "Credentials or Passkey changed; please sign in again",
+                json!({ "challenge_expired": true }),
+            )
+        } else {
+            ("Passkey verification failed", json!({}))
+        };
+        let error = json!({ "code": "unauthorized", "message": message, "details": details });
+        assert_eq!(refused.body["error"], error, "{case}");
+        assert!(extract_session_cookie(&refused.headers).is_none(), "{case}");
+        assert_eq!(end_sessions(&mut h, &user_id).await, 0, "{case}");
+        assert_eq!(stored_passkey(&h, &user_id).await, newer, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_passkey_deleted_since_the_prompt_started_does_not_finish_that_login() {
+    let mut h = Harness::start().await;
+    let (user_id, _) = h.setup_admin().await;
+    let mut passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+    end_sessions(&mut h, &user_id).await;
+
+    let prompts = [
+        PasskeyPrompt::direct(&mut h).await,
+        PasskeyPrompt::second_factor(&mut h).await,
+    ];
+    let store = h.state.store.clone();
+    let rows = store.list_passkeys_for_user(&user_id).await.unwrap();
+    assert!(store.delete_passkey(&user_id, &rows[0].id).await.unwrap());
+    for prompt in prompts {
+        let case = prompt.finish;
+        let credential = prompt.sign(&mut passkey);
+        let refused = prompt.finish(&mut h, credential).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{case}");
+        // The password challenge survives, because the User may have another factor.
+        let error = json!({
+            "code": "unauthorized",
+            "message": "Passkey verification failed",
+            "details": {},
+        });
+        assert_eq!(refused.body["error"], error, "{case}");
+        assert!(extract_session_cookie(&refused.headers).is_none(), "{case}");
+        assert_eq!(end_sessions(&mut h, &user_id).await, 0, "{case}");
+    }
+    let events = store.list_all_audit_events_ordered().await.unwrap();
+    let failed: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "mfa.failed")
+        .map(|event| event.reason.as_str())
+        .collect();
+    assert_eq!(failed, ["passkey no longer registered during MFA login"]);
 }

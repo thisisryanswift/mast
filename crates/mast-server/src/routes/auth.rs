@@ -6,15 +6,14 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
 use mast_crypto::verify_password;
-use mast_store::{AuditRepo, MfaRepo, PasswordChange, UserPqKeyRepo, UserRepo};
+use mast_store::{AuditRepo, LoginProof, MfaRepo, PasswordChange, UserPqKeyRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ApiJson;
 use crate::auth::{
-    AuthUser, LoginProof, authenticate, clear_cookie, create_session, hash_token, log_in,
-    needs_strong_factor, require_factor_step_up, session_token_from_headers, set_cookie_headers,
-    totp_enabled,
+    AuthUser, authenticate, clear_cookie, create_session, hash_token, log_in, needs_strong_factor,
+    require_factor_step_up, session_token_from_headers, set_cookie_headers, totp_enabled,
 };
 use crate::dto::{passkey_dto, user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};

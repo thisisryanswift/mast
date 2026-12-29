@@ -15,14 +15,15 @@ pub mod traits;
 
 pub use repos::grants::resolve_rules;
 pub use store::SqliteStore;
-#[cfg(feature = "test-support")]
-pub use traits::MfaTestSupport;
 pub use traits::{
     AgentRepo, ApprovalActionTokenRepo, ApprovalDecision, ApprovalDisplay, ApprovalListFilter,
     ApprovalOutcome, ApprovalRepo, ApprovalSummary, AuditListFilter, AuditRepo, BundleRepo,
     CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
     GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, InboundOAuthRepo, InviteRepo,
-    MAX_POLICY_BYTES, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo, OidcRepo, PasswordChange,
-    PendingOverview, ReencryptedCredential, ReviewedCall, RuleConstraints, RuleDraft, ServicePatch,
-    ServiceRepo, Store, UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
+    LoginProof, MAX_POLICY_BYTES, MfaFactor, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo,
+    OidcRepo, PasskeyUse, PasswordChange, PendingOverview, ReencryptedCredential, ReviewedCall,
+    RuleConstraints, RuleDraft, ServicePatch, ServiceRepo, Store, UserPqKeyRepo, UserRepo,
+    VaultMemberRepo, VaultRepo,
 };
+#[cfg(feature = "test-support")]
+pub use traits::{HeldWrite, MfaTestSupport, UserChange, UserTestSupport};

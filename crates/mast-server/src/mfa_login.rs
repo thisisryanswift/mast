@@ -5,22 +5,23 @@
 //! of wrong answers, no more than one login, and none once the account changed.
 
 use mast_core::*;
-use mast_store::UserRepo;
+use mast_store::{LoginProof, MfaFactor, PasskeyUse, UserRepo};
 use serde_json::{Value, json};
 
-use crate::auth::{LoginProof, PasskeyUse, SignedIn, log_in};
+use crate::auth::{SignedIn, log_in};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, MfaChallengeBeginError, MfaChallengeLease};
 use crate::vault_keys::audit_user;
 
 const EXPIRED: &str = "MFA challenge expired or invalid; please sign in again";
-const PASSWORD_CHANGED: &str = "Credentials changed; please sign in again";
+const CREDENTIALS_CHANGED: &str = "Credentials changed; please sign in again";
 
 /// The factor that was verified.
 pub enum SecondFactor<'a> {
-    /// A TOTP or recovery code; `method` says which.
+    /// A code, and `UserTotp::secret_enc` as it was verified.
     Code {
-        method: &'a str,
+        factor: MfaFactor,
+        totp_secret_enc: &'a [u8],
     },
     Passkey(&'a PasskeyUse),
 }
@@ -111,12 +112,16 @@ impl LoginAttempt {
             return Err(ApiError::mfa_challenge_expired("Invalid MFA challenge"));
         }
         let (proof, changed) = match factor {
-            SecondFactor::Code { method } => (
+            SecondFactor::Code {
+                factor,
+                totp_secret_enc,
+            } => (
                 LoginProof::Code {
                     password_hash: &password_hash,
-                    method,
+                    factor,
+                    totp_secret_enc,
                 },
-                PASSWORD_CHANGED,
+                CREDENTIALS_CHANGED,
             ),
             SecondFactor::Passkey(used) => (
                 LoginProof::Passkey {
@@ -172,7 +177,7 @@ async fn unchanged_user(
     Ok(match user {
         None => Err(ApiError::mfa_challenge_expired(missing)),
         Some(user) if user.password_hash.as_deref() != Some(password_hash) => {
-            Err(ApiError::mfa_challenge_expired(PASSWORD_CHANGED))
+            Err(ApiError::mfa_challenge_expired(CREDENTIALS_CHANGED))
         }
         Some(user) => Ok(user),
     })

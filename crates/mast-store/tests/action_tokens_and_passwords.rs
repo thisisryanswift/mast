@@ -310,25 +310,24 @@ async fn session_creation_requires_matching_password_and_pq_backfill_is_idempote
         vec![1; 8]
     );
 
-    let mine = session(&alice, 1);
-    assert!(
-        s.create_session_if_password_matches(&mine, alice.password_hash.as_deref().unwrap())
-            .await
-            .unwrap()
-    );
+    let password = LoginProof::Password {
+        hash: alice.password_hash.as_deref().unwrap(),
+    };
+    let login = |hash| UserSession {
+        step_up_method: Some("password".into()),
+        ..session(&alice, hash)
+    };
+    let mine = login(1);
+    assert!(s.create_session_with_proof(&mine, &password).await.unwrap());
     s.update_user_password_and_pq_key(change(&alice, Some(initial_key), &mine))
         .await
         .unwrap();
 
     // A login that verified the old password before the change must not mint a live session.
-    let stale_login = session(&alice, 2);
     assert!(
-        !s.create_session_if_password_matches(
-            &stale_login,
-            alice.password_hash.as_deref().unwrap()
-        )
-        .await
-        .unwrap()
+        !s.create_session_with_proof(&login(2), &password)
+            .await
+            .unwrap()
     );
     assert_eq!(live_sessions(&s, &[1, 2]).await, [1]);
 }

@@ -29,6 +29,63 @@ pub struct PasswordChange {
     pub now_ms: i64,
 }
 
+/// A second factor that is a code the User types in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MfaFactor {
+    Totp,
+    RecoveryCode,
+}
+
+impl MfaFactor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Totp => "totp",
+            Self::RecoveryCode => "recovery_code",
+        }
+    }
+}
+
+/// A verified Passkey assertion, and what it changes on the stored Passkey.
+pub struct PasskeyUse {
+    pub id: PasskeyId,
+    /// The serialized Passkey the assertion was verified against. Never a later read: that
+    /// would hide a sign counter that moved in between.
+    pub previous_json: String,
+    /// The same with the sign counter and backup state of the assertion, if they differ.
+    pub next_json: String,
+}
+
+/// What a User proved to log in, as it was when verified. Input for
+/// [`UserRepo::create_session_with_proof`], which checks it again.
+pub enum LoginProof<'a> {
+    /// The password alone, which is not enough with TOTP or a strong-auth policy.
+    Password { hash: &'a str },
+    /// The password and a TOTP or recovery code.
+    Code {
+        password_hash: &'a str,
+        factor: MfaFactor,
+        /// `UserTotp::secret_enc` as the code was verified. Every enrollment has its own, and
+        /// recovery codes belong to one too.
+        totp_secret_enc: &'a [u8],
+    },
+    /// A Passkey, after the password if one was needed.
+    Passkey {
+        used: &'a PasskeyUse,
+        password_hash: Option<&'a str>,
+    },
+}
+
+impl LoginProof<'_> {
+    /// What the login counts as for step-up: its strongest factor.
+    pub fn step_up_method(&self) -> &'static str {
+        match self {
+            Self::Password { .. } => "password",
+            Self::Code { factor, .. } => factor.as_str(),
+            Self::Passkey { .. } => "passkey",
+        }
+    }
+}
+
 /// Input for [`UserRepo::create_cli_session`]. Has no times to compare: the store reads the
 /// clock once it holds the write lock, however long that took.
 #[derive(Debug)]
@@ -91,34 +148,29 @@ pub trait UserRepo: Send + Sync {
     /// Deletes a passkey only if it belongs to `user_id`.
     async fn delete_passkey(&self, user_id: &UserId, id: &PasskeyId) -> MastResult<bool>;
 
+    /// Inserts `session` unconditionally, for a User who was authenticated by something other
+    /// than a [`LoginProof`]: accepting an invite or initial setup, or an identity provider.
     async fn create_session(&self, session: &UserSession) -> MastResult<()>;
-    /// Inserts `session` only if the User is enabled, still holds `expected_password_hash`,
-    /// does not require strong auth, and does not have TOTP enabled.
-    /// Returns `false` if a concurrent password change, disablement, or MFA enrollment intervened.
-    async fn create_session_if_password_matches(
+    /// Inserts `session` if `proof` still holds, checking everything the proof relied on in the
+    /// same `BEGIN IMMEDIATE` transaction:
+    ///
+    /// - always, that the User exists and is enabled;
+    /// - if the password was proved, that it is still the User's password;
+    /// - for the password alone, that the User has neither TOTP nor `require_strong_auth`;
+    /// - for a code, that TOTP is still enabled with the secret the code was verified against;
+    /// - for a Passkey, that the User still has it and that its serialized state is still
+    ///   [`PasskeyUse::previous_json`]. Its new state is stored, with `session.created_at` as
+    ///   its last use.
+    ///
+    /// A Passkey without a sign counter usually keeps the same state when used, so this does
+    /// not make an assertion single-use. The caller does, by accepting each challenge once.
+    ///
+    /// Returns `false`, changing nothing, if any of that no longer holds. Fails with
+    /// `Validation` if the step-up of `session` is not [`LoginProof::step_up_method`].
+    async fn create_session_with_proof(
         &self,
         session: &UserSession,
-        expected_password_hash: &str,
-    ) -> MastResult<bool>;
-    /// Inserts `session` after a second factor has been verified, checking that the User is
-    /// still enabled and still holds `expected_password_hash`.
-    async fn create_session_after_mfa(
-        &self,
-        session: &UserSession,
-        expected_password_hash: &str,
-    ) -> MastResult<bool>;
-    /// Atomically updates Passkey usage (optimistically locked on `expected_passkey_json` so
-    /// concurrent deletions or newer sign-counter writes are never overwritten) and inserts
-    /// `session` in a single `BEGIN IMMEDIATE` transaction, verifying the User is enabled and
-    /// (for two-step MFA login) still holds `expected_password_hash`.
-    async fn complete_passkey_login_session(
-        &self,
-        passkey_id: &PasskeyId,
-        expected_passkey_json: &str,
-        new_passkey_json: &str,
-        expected_password_hash: Option<&str>,
-        session: &UserSession,
-        now_ms: i64,
+        proof: &LoginProof<'_>,
     ) -> MastResult<bool>;
     /// Creates a CLI session on the authority of a live browser session and audits it, in one
     /// `BEGIN IMMEDIATE` transaction. Unless the outcome is `Created`, nothing is written.
@@ -895,6 +947,51 @@ pub trait MfaRepo: Send + Sync {
         expected_secret_enc: Option<&[u8]>,
         enforce_strong_auth_policy: bool,
     ) -> MastResult<bool>;
+}
+
+/// Something that can happen to a User while they log in. For [`UserTestSupport`].
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+pub enum UserChange<'a> {
+    DisplayName(&'a str),
+    Disabled,
+    /// `None` leaves the User without a password.
+    PasswordHash(Option<&'a str>),
+    StrongAuthRequired,
+    /// The serialized state of every Passkey of the User.
+    PasskeyState(&'a str),
+    PasskeysDeleted,
+    /// Replaces any TOTP secret the User has. It is a pending setup unless `enabled`.
+    Totp {
+        secret_enc: &'a [u8],
+        enabled: bool,
+    },
+    TotpDeleted,
+}
+
+/// An open write transaction. Dropping it rolls it back.
+#[cfg(feature = "test-support")]
+pub struct HeldWrite(pub(crate) sqlx::Transaction<'static, sqlx::Sqlite>);
+
+#[cfg(feature = "test-support")]
+impl HeldWrite {
+    pub async fn commit(self) -> MastResult<()> {
+        self.0.commit().await.map_err(crate::error::map_sqlx)
+    }
+}
+
+/// Changes to a User that other writers have to wait for, for testing what those do when they
+/// lose the race. Never part of a production build.
+#[cfg(feature = "test-support")]
+#[async_trait]
+pub trait UserTestSupport: Send + Sync {
+    /// Makes `change` in a `BEGIN IMMEDIATE` transaction that stays open, so that nobody else
+    /// sees it or can write until [`HeldWrite::commit`]. Also makes changes no other trait can.
+    async fn hold_user_change(
+        &self,
+        user_id: &UserId,
+        change: UserChange<'_>,
+    ) -> MastResult<HeldWrite>;
 }
 
 /// Damage that no other trait can do to a stored TOTP secret, for testing that callers fail
