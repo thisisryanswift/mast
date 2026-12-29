@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
-use crate::remote::{
-    IdentifiedUser, NewSession, Origin, RemoteConfig, Resumed, SESSION_ENV, Session, emit_json,
-    http_client, new_session, password_login, post_anonymous,
-};
 use crate::server_url::{ServerUrl, is_loopback};
+use crate::session::{
+    IdentifiedUser, NewSession, Origin, RemoteConfig, Resumed, SESSION_ENV, Session, http_client,
+    new_session, password_login, post_anonymous,
+};
 use crate::session_store::{CachedSession, LoginMethod, SessionStore};
-use crate::terminal::read_password;
+use crate::terminal::{emit_json, read_password};
 
 const MAX_LABEL_CHARS: usize = 64;
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(10);

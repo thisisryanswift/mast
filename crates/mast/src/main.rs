@@ -2,9 +2,11 @@
 
 mod grant_plan;
 mod login;
+mod manifest;
 mod offline;
 mod remote;
 mod server_url;
+mod session;
 mod session_store;
 mod terminal;
 
@@ -83,8 +85,8 @@ struct RemoteArgs {
 }
 
 impl RemoteArgs {
-    fn config(&self) -> Result<remote::RemoteConfig, String> {
-        Ok(remote::RemoteConfig {
+    fn config(&self) -> Result<session::RemoteConfig, String> {
+        Ok(session::RemoteConfig {
             url: ServerUrl::parse(&self.url)?,
             username: requested_username(self.username.as_deref())?,
             password_env: self.password_env.clone(),
@@ -161,8 +163,8 @@ struct WhoamiArgs {
 }
 
 impl LoginArgs {
-    fn config(&self) -> Result<remote::RemoteConfig, String> {
-        Ok(remote::RemoteConfig {
+    fn config(&self) -> Result<session::RemoteConfig, String> {
+        Ok(session::RemoteConfig {
             url: ServerUrl::parse(&self.url)?,
             username: requested_username(self.username.as_deref())?,
             password_env: self.password_env.clone(),
@@ -174,8 +176,8 @@ impl LoginArgs {
 }
 
 impl SessionArgs {
-    fn config(&self, username: Option<String>) -> Result<remote::RemoteConfig, String> {
-        Ok(remote::RemoteConfig {
+    fn config(&self, username: Option<String>) -> Result<session::RemoteConfig, String> {
+        Ok(session::RemoteConfig {
             url: ServerUrl::parse(&self.url)?,
             username,
             password_env: "MAST_PASSWORD".into(),
@@ -1218,7 +1220,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             file,
             restore_revoked,
             remote,
-        } => remote::apply(&remote.config()?, &file, restore_revoked).await,
+        } => manifest::apply(&remote.config()?, &file, restore_revoked).await,
         Command::Recovery { command } => match command {
             RecoveryCommand::Export {
                 vault,
