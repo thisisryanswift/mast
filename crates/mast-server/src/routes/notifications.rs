@@ -21,7 +21,7 @@ fn channel_dto(state: &AppState, channel: &NotificationChannel) -> Value {
     let (preview, allow_quick_actions, egress) = decrypt_channel_config(&state.host_key, channel)
         .map(|config| {
             (
-                config.redacted_target_preview(),
+                config.target_preview().to_string(),
                 config.allows_quick_actions(),
                 config.egress().clone(),
             )
@@ -149,6 +149,7 @@ pub async fn create(
         ));
     }
     config.check_target()?;
+    let allowed_cidrs = config.egress().networks()?;
     if config.allows_quick_actions() && !mast_jit::is_quick_action_safe_url(&state.public_base_url)
     {
         return Err(ApiError::validation(
@@ -171,9 +172,9 @@ pub async fn create(
     state
         .audit(AuditRecord::ChannelCreated {
             channel: &channel,
-            target_preview: &config.redacted_target_preview(),
+            target: &config.target_preview(),
             allow_quick_actions: config.allows_quick_actions(),
-            allowed_cidrs: &config.egress().allow_cidrs,
+            allowed_cidrs: &allowed_cidrs,
             allow_loopback: config.egress().allow_loopback,
         })
         .await?;

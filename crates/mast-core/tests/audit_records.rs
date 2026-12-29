@@ -484,7 +484,7 @@ fn users(w: &World, seen: &mut BTreeSet<&'static str>) {
         seen,
         AuditRecord::OidcLoggedIn {
             user: id,
-            provider: "corp",
+            provider: &OidcProviderId::from_config("corp"),
         },
         (
             "auth.oidc_login",
@@ -525,7 +525,7 @@ fn users(w: &World, seen: &mut BTreeSet<&'static str>) {
     check(
         seen,
         AuditRecord::OidcLoginDenied {
-            provider: "corp",
+            provider: &OidcProviderId::from_config("corp"),
             reason: "OIDC code exchange failed",
         },
         (
@@ -572,11 +572,11 @@ fn users(w: &World, seen: &mut BTreeSet<&'static str>) {
     );
     for (method, reason, stored) in [
         (
-            StepUpMethod::Password,
+            StepUpChallenge::Password,
             "password step-up failed",
             "password",
         ),
-        (StepUpMethod::Totp, "TOTP step-up failed", "totp"),
+        (StepUpChallenge::Totp, "TOTP step-up failed", "totp"),
     ] {
         check(
             seen,
@@ -648,7 +648,7 @@ fn users(w: &World, seen: &mut BTreeSet<&'static str>) {
             user: id,
             session: &w.session,
             label: Some("laptop"),
-            step_up_method: Some("totp"),
+            step_up_method: Some(StepUpMethod::Totp),
         },
         (
             "cli_login_approved",
@@ -968,9 +968,15 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
         seen,
         AuditRecord::ChannelCreated {
             channel: &w.channel,
-            target_preview: "ntfy https://ntfy.example/abc…",
+            target: &ChannelTargetPreview::ntfy(
+                &format!("https://user:{SECRET}@ntfy.example/{SECRET}"),
+                &format!("abc{SECRET}"),
+            ),
             allow_quick_actions: true,
-            allowed_cidrs: &["192.0.2.0/24".into()],
+            allowed_cidrs: &[
+                "192.0.2.7/24".parse().unwrap(),
+                "2001:db8::/32".parse().unwrap(),
+            ],
             allow_loopback: false,
         },
         (
@@ -983,7 +989,7 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
                 "kind": "ntfy",
                 "target": "ntfy https://ntfy.example/abc…",
                 "allow_quick_actions": true,
-                "allowed_cidrs": ["192.0.2.0/24"],
+                "allowed_cidrs": ["192.0.2.7/24", "2001:db8::/32"],
                 "allow_loopback": false,
             }),
         ),
@@ -2294,6 +2300,17 @@ fn labels_and_client_names_that_look_like_credentials_are_not_recorded() {
         (&format!("mast_ag_{SECRET}"), "[REDACTED]"),
         (&format!("laptop ghp_{SECRET}"), "[REDACTED]"),
         (&format!("Bearer {SECRET}"), "[REDACTED]"),
+        ("Work Laptop", "Work Laptop"),
+        ("YubiKey 5C", "YubiKey 5C"),
+        ("Claude Code", "Claude Code"),
+        (
+            &format!("https://user:{SECRET}@example.test/cb"),
+            "[REDACTED]",
+        ),
+        (
+            &format!("App https://example.test/cb?access_token={SECRET}"),
+            "[REDACTED]",
+        ),
     ] {
         let passkey = UserPasskey {
             label: text.into(),
@@ -2378,5 +2395,113 @@ fn a_client_id_is_recorded_whole_only_if_it_is_not_a_url() {
             assert!(format!("{record:?}").contains(recorded), "{record:?}");
             assert_eq!(meta(&stored(record))["client_id"], recorded);
         }
+    }
+}
+
+#[test]
+fn a_channel_target_is_recorded_without_what_its_url_gives_access_to() {
+    let w = world();
+    let url = format!("https://user:{SECRET}@hooks.example:8443/{SECRET}?key={SECRET}#{SECRET}");
+    for (target, recorded) in [
+        (
+            ChannelTargetPreview::ntfy(&url, &format!("abc{SECRET}")),
+            "ntfy https://hooks.example:8443/abc…",
+        ),
+        (
+            ChannelTargetPreview::ntfy(&url, "short"),
+            "ntfy https://hooks.example:8443/…",
+        ),
+        (
+            ChannelTargetPreview::matrix(&url),
+            "matrix https://hooks.example:8443/…",
+        ),
+        (
+            ChannelTargetPreview::slack(&url),
+            "slack https://hooks.example:8443/…",
+        ),
+        (
+            ChannelTargetPreview::webhook(&url, true),
+            "webhook https://hooks.example:8443/… (signed)",
+        ),
+        (
+            ChannelTargetPreview::webhook(SECRET, false),
+            "webhook [invalid url]/…",
+        ),
+    ] {
+        assert!(!format!("{target:?}").contains(SECRET));
+        let record = AuditRecord::ChannelCreated {
+            channel: &w.channel,
+            target: &target,
+            allow_quick_actions: false,
+            allowed_cidrs: &[],
+            allow_loopback: false,
+        };
+        assert!(format!("{record:?}").contains(recorded), "{record:?}");
+        assert_eq!(meta(&stored(record))["target"], recorded);
+    }
+}
+
+#[test]
+fn an_oidc_provider_is_recorded_without_a_credential_in_its_id() {
+    let w = world();
+    for (id, recorded) in [
+        ("corp-sso", "corp-sso"),
+        ("Corp SSO", "Corp SSO"),
+        (&format!("https://{SECRET}@idp.example"), "[REDACTED]"),
+        (&format!("ghp_{SECRET}"), "[REDACTED]"),
+    ] {
+        let provider = &OidcProviderId::from_config(id);
+        assert!(!format!("{provider:?}").contains(SECRET));
+        for record in [
+            AuditRecord::OidcLoggedIn {
+                user: &w.user.id,
+                provider,
+            },
+            AuditRecord::OidcLoginDenied {
+                provider,
+                reason: "OIDC code exchange failed",
+            },
+        ] {
+            assert!(format!("{record:?}").contains(recorded), "{record:?}");
+            let expected = json!({ "method": "oidc", "provider": recorded });
+            assert_eq!(meta(&stored(record)), expected);
+        }
+    }
+}
+
+#[test]
+fn every_step_up_method_of_a_session_is_recorded_by_its_stored_name() {
+    let w = world();
+    for method in ["password", "totp", "recovery_code", "passkey", "oidc"] {
+        let step_up_method = StepUpMethod::parse(method);
+        assert_eq!(step_up_method.map(StepUpMethod::as_str), Some(method));
+        let record = AuditRecord::CliLoginApproved {
+            user: &w.user.id,
+            session: &w.session,
+            label: None,
+            step_up_method,
+        };
+        assert!(format!("{record:?}").contains(method));
+        assert_eq!(meta(&stored(record))["step_up_method"], method);
+    }
+    assert_eq!(StepUpMethod::parse(SECRET), None);
+}
+
+#[test]
+fn a_call_cannot_claim_how_many_fields_were_left_out() {
+    let w = world();
+    let args = json!({ "[other fields]": 42 });
+    for mode in [
+        AuditRedactionMode::TruncatedScrubbed,
+        AuditRedactionMode::KeysOnly,
+    ] {
+        let event = stored(AuditRecord::CapabilityDecided {
+            kind: CapabilityKind::McpTool,
+            target: target(&w),
+            credential: None,
+            outcome: CallOutcome::Allowed,
+            record: &CallRecord::undecided("list_zones", &args, mode),
+        });
+        assert_eq!(meta(&event)["arguments"], json!({ "[other fields]": 1 }));
     }
 }

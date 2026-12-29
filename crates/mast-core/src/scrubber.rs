@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::capability_pattern::escaped_literal;
 use crate::domain::AuditRedactionMode;
@@ -36,7 +36,6 @@ const HTTP_METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH
 const COUNT_FIELDS: &[&str] = &[
     "count", "depth", "index", "issue_number", "limit", "max_results", "number", "offset", "page",
     "page_size", "per_page", "port", "priority", "pull_number", "reason_length", "ttl",
-    "ttl_seconds",
 ];
 
 /// Other well-known fields. Their names are shown, and their values if they are flags.
@@ -53,9 +52,8 @@ const NAMED_FIELDS: &[&str] = &[
     "label_id", "labels", "language", "locale", "location", "markdown", "message", "message_id",
     "messages", "metadata", "mode", "name", "namespace", "note", "notes", "options", "order",
     "order_by", "org", "organization", "owner", "page_token", "parameters", "params", "password",
-    "patch", "path", "payload", "phone", "principals", "private", "private_key", "project",
-    "project_id", "prompt", "properties", "proxied", "q", "query", "query_type", "range", "reason",
-    "recipient",
+    "patch", "path", "payload", "phone", "private", "private_key", "project", "project_id",
+    "prompt", "properties", "proxied", "q", "query", "query_type", "range", "reason", "recipient",
     "recipients", "record_id", "records", "recursive", "ref", "refresh_token", "region", "reply",
     "repo", "repository", "resource_id", "rows", "schema", "script", "search", "secret", "service",
     "sha", "sheet_id", "slug", "snippet", "sort", "sort_by", "source", "spreadsheet_id", "sql",
@@ -100,6 +98,24 @@ static SECRET_VALUE: LazyLock<Regex> = LazyLock::new(|| {
         r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*",
     ];
     Regex::new(&known.join("|")).expect("valid secret value pattern")
+});
+/// A URL, or part of one that can hold a credential, in a text for people. Harmless URLs match,
+/// too: what looks like a path or a query can still be a secret.
+static URL_OR_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+    let known = [
+        r"://",
+        r"(?i:https?(?::|%3a))",
+        // User name and password.
+        r"[^\s:@]:[^\s@]*@\S",
+        // A host with a path of several segments.
+        r"\b(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::[0-9]+)?/[^\s/]+/\S",
+        r"[?&][^\s=&?]+=\S",
+        concat!(
+            r"(?i:token|passw(?:or)?d|secret|api[_-]?key|private[_-]?key|authorization|cookie",
+            r"|credentials?)\s*[=:]\s*\S",
+        ),
+    ];
+    Regex::new(&known.join("|")).expect("valid URL or credential pattern")
 });
 /// What stands in for a value or name in a summary.
 static DESCRIPTION: LazyLock<Regex> = LazyLock::new(|| {
@@ -154,17 +170,39 @@ impl<T> Scrubbed<T> {
     }
 }
 
+/// The configured ID of an OIDC provider in the form of [`safe_text`]. The Admin can choose any
+/// text, and Audit Events outlive the configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OidcProviderId(String);
+
+impl OidcProviderId {
+    pub fn from_config(id: &str) -> Self {
+        Self(safe_text(id).to_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Summarizes the arguments of a call for Audit Events, history and alerts. The result is
 /// bounded whatever the arguments are.
 pub fn scrub_arguments(args: &Value, mode: AuditRedactionMode) -> Value {
-    summarize(args, |field, value| {
-        if mode == AuditRedactionMode::TruncatedScrubbed && is_harmless(field, value) {
-            value.clone()
-        } else {
-            describe(value, mode)
-        }
+    summarize(args, |_, _| None, |field, value| show(field, value, mode))
+        .unwrap_or_else(|| describe(args, mode))
+}
+
+/// Summarizes what an Agent asks to have in an SSH certificate. These fields are well known only
+/// here: in other calls they stay among the other fields.
+pub(crate) fn scrub_ssh_request(
+    principals: &[String],
+    ttl_seconds: u64,
+    mode: AuditRedactionMode,
+) -> Value {
+    json!({
+        "principals": show(Field::Named, &json!(principals), mode),
+        "ttl_seconds": show(Field::Count, &json!(ttl_seconds), mode),
     })
-    .unwrap_or_else(|| describe(args, mode))
 }
 
 /// Applies today's rules to a stored summary, which older rules may have made. Leaves the
@@ -180,7 +218,12 @@ pub fn rescrub_summary(summary: &Value) -> Value {
             describe(value, AuditRedactionMode::TruncatedScrubbed)
         }
     };
-    summarize(summary, |field, value| {
+    let other_fields = |key: &str, value: &Value| {
+        value
+            .as_u64()
+            .filter(|count| key == OTHER_FIELDS && *count <= MAX_COUNT)
+    };
+    summarize(summary, other_fields, |field, value| {
         if is_harmless(field, value) {
             value.clone()
         } else {
@@ -191,14 +234,17 @@ pub fn rescrub_summary(summary: &Value) -> Value {
 }
 
 /// The well-known fields of an object as `show` presents them, and the number of other ones.
-/// `None` if `args` is not an object.
-fn summarize(args: &Value, show: impl Fn(Field, &Value) -> Value) -> Option<Value> {
+/// `counted` tells for how many of those a field already stands, which only a summary has: whoever
+/// makes a call can use any name. `None` if `args` is not an object.
+fn summarize(
+    args: &Value,
+    counted: impl Fn(&str, &Value) -> Option<u64>,
+    show: impl Fn(Field, &Value) -> Value,
+) -> Option<Value> {
     let mut summary = Map::new();
     let mut other = 0;
     for (key, value) in args.as_object()? {
-        if key == OTHER_FIELDS
-            && let Some(count) = value.as_u64().filter(|count| *count <= MAX_COUNT)
-        {
+        if let Some(count) = counted(key, value) {
             other += count;
             continue;
         }
@@ -227,6 +273,14 @@ fn summarize(args: &Value, show: impl Fn(Field, &Value) -> Value) -> Option<Valu
         summary.insert(OTHER_FIELDS.into(), other.into());
     }
     Some(Value::Object(summary))
+}
+
+fn show(field: Field, value: &Value, mode: AuditRedactionMode) -> Value {
+    if mode == AuditRedactionMode::TruncatedScrubbed && is_harmless(field, value) {
+        value.clone()
+    } else {
+        describe(value, mode)
+    }
 }
 
 /// Whether `value` can be shown, because `field` leaves no room for content in it.
@@ -345,9 +399,10 @@ pub fn rescrub_capability(stored: &str) -> String {
 }
 
 /// The form of a short text for Audit Events that someone chose for people to read, such as a
-/// label. It stays as it is unless it looks like a credential.
+/// label. It stays as it is unless it has a URL in it or looks like a credential. Then nothing
+/// of it is kept, as there is no telling where the credential ends.
 pub fn safe_text(text: &str) -> &str {
-    if SECRET_VALUE.is_match(text) {
+    if SECRET_VALUE.is_match(text) || URL_OR_CREDENTIAL.is_match(text) {
         REDACTED
     } else {
         text

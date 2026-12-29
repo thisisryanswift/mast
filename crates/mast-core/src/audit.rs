@@ -25,6 +25,35 @@
 //! record.arguments = args.value().clone();
 //! ```
 //!
+//! What an Admin or a session says is typed as well. The target of a channel, for example, is a
+//! [`ChannelTargetPreview`], which cannot hold more than the origin of a URL, and a step-up method
+//! is one of a closed set:
+//!
+//! ```compile_fail,E0308
+//! # use mast_core::{AuditRecord, NotificationChannel};
+//! # fn created(channel: &NotificationChannel) {
+//! AuditRecord::ChannelCreated {
+//!     channel,
+//!     target: "https://hooks.example.com/private",
+//!     allow_quick_actions: false,
+//!     allowed_cidrs: &[],
+//!     allow_loopback: false,
+//! };
+//! # }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! # use mast_core::{AuditRecord, SessionId, UserId};
+//! # fn approved(user: &UserId, session: &SessionId) {
+//! AuditRecord::CliLoginApproved {
+//!     user,
+//!     session,
+//!     label: None,
+//!     step_up_method: Some("private"),
+//! };
+//! # }
+//! ```
+//!
 //! Capabilities, tool names, labels and the like inside other objects are scrubbed here.
 //! Reasons are `&'static str`, so they cannot quote a request. Objects with secret fields, such as
 //! an [`AgentToken`], are taken whole, and only their harmless fields are read. `Debug` shows what
@@ -40,17 +69,19 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use ipnet::IpNet;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::call_args::CallArgsLimit;
+use crate::channel_target::ChannelTargetPreview;
 use crate::crypto_types::{CryptoSuiteId, WrapperKind};
 use crate::domain::*;
 use crate::error::MastError;
 use crate::id::*;
 use crate::scrubber::{
-    Scrubbed, rescrub_capability, safe_capability, safe_client_id, safe_rule_capability, safe_text,
-    scrub_arguments,
+    OidcProviderId, Scrubbed, rescrub_capability, safe_capability, safe_client_id,
+    safe_rule_capability, safe_text, scrub_ssh_request,
 };
 
 /// Of User keypairs and Recovery Kits.
@@ -142,10 +173,44 @@ pub enum LoginMethod {
     PasswordAndPasskey,
 }
 
+/// What a User was asked for to step up, where failing at it is recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepUpChallenge {
+    Password,
+    Totp,
+}
+
+/// What the step-up of a session rests on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepUpMethod {
     Password,
     Totp,
+    RecoveryCode,
+    Passkey,
+    Oidc,
+}
+
+impl StepUpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Totp => "totp",
+            Self::RecoveryCode => "recovery_code",
+            Self::Passkey => "passkey",
+            Self::Oidc => "oidc",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "password" => Some(Self::Password),
+            "totp" => Some(Self::Totp),
+            "recovery_code" => Some(Self::RecoveryCode),
+            "passkey" => Some(Self::Passkey),
+            "oidc" => Some(Self::Oidc),
+            _ => None,
+        }
+    }
 }
 
 /// A route of the Agent plane. Audit Events name the route and not the path that was requested:
@@ -333,8 +398,7 @@ pub enum AuditRecord<'a> {
     },
     OidcLoggedIn {
         user: &'a UserId,
-        /// The configured ID of the identity provider.
-        provider: &'a str,
+        provider: &'a OidcProviderId,
     },
     PasswordLoginDenied {
         /// `None` if there is no User with that name, which is not recorded.
@@ -345,7 +409,7 @@ pub enum AuditRecord<'a> {
         user: &'a UserId,
     },
     OidcLoginDenied {
-        provider: &'a str,
+        provider: &'a OidcProviderId,
         reason: &'static str,
     },
     AgentTokenDenied {
@@ -361,7 +425,7 @@ pub enum AuditRecord<'a> {
     },
     StepUpFailed {
         user: &'a UserId,
-        method: StepUpMethod,
+        method: StepUpChallenge,
     },
     PasswordChanged {
         user: &'a UserId,
@@ -383,7 +447,7 @@ pub enum AuditRecord<'a> {
         session: &'a SessionId,
         /// As shown to the User who approved it.
         label: Option<&'a str>,
-        step_up_method: Option<&'a str>,
+        step_up_method: Option<StepUpMethod>,
     },
     CliLoginDenied {
         user: &'a UserId,
@@ -620,10 +684,9 @@ pub enum AuditRecord<'a> {
     // Notifications
     ChannelCreated {
         channel: &'a NotificationChannel,
-        /// Where alerts go, without topics, tokens and paths.
-        target_preview: &'a str,
+        target: &'a ChannelTargetPreview,
         allow_quick_actions: bool,
-        allowed_cidrs: &'a [String],
+        allowed_cidrs: &'a [IpNet],
         allow_loopback: bool,
     },
     ChannelDeleted {
@@ -844,7 +907,7 @@ impl AuditRecord<'_> {
                 decision: Info,
                 reason: "OIDC SSO login",
                 scope: Scope::user(user),
-                meta: json!({ "method": "oidc", "provider": provider }),
+                meta: json!({ "method": "oidc", "provider": provider.as_str() }),
             },
             Self::PasswordLoginDenied { user } => Row {
                 event_type: AUTH_DENIED,
@@ -865,7 +928,7 @@ impl AuditRecord<'_> {
                 decision: Deny,
                 reason,
                 scope: Scope::unknown(ActorKind::User),
-                meta: json!({ "method": "oidc", "provider": provider }),
+                meta: json!({ "method": "oidc", "provider": provider.as_str() }),
             },
             Self::AgentTokenDenied {
                 agent,
@@ -892,8 +955,8 @@ impl AuditRecord<'_> {
             },
             Self::StepUpFailed { user, method } => {
                 let (reason, method) = match method {
-                    StepUpMethod::Password => ("password step-up failed", "password"),
-                    StepUpMethod::Totp => ("TOTP step-up failed", "totp"),
+                    StepUpChallenge::Password => ("password step-up failed", "password"),
+                    StepUpChallenge::Totp => ("TOTP step-up failed", "totp"),
                 };
                 Row {
                     event_type: "auth.step_up_failed",
@@ -951,7 +1014,7 @@ impl AuditRecord<'_> {
                 meta: json!({
                     "session_id": session,
                     "label": label.map(safe_text),
-                    "step_up_method": step_up_method,
+                    "step_up_method": step_up_method.map(StepUpMethod::as_str),
                 }),
             },
             Self::CliLoginDenied { user, label } => Row {
@@ -1547,7 +1610,7 @@ impl AuditRecord<'_> {
 
             Self::ChannelCreated {
                 channel,
-                target_preview,
+                target,
                 allow_quick_actions,
                 allowed_cidrs,
                 allow_loopback,
@@ -1559,9 +1622,9 @@ impl AuditRecord<'_> {
                 meta: json!({
                     "channel_id": channel.id,
                     "kind": channel.kind.as_str(),
-                    "target": target_preview,
+                    "target": target.as_str(),
                     "allow_quick_actions": allow_quick_actions,
-                    "allowed_cidrs": allowed_cidrs,
+                    "allowed_cidrs": allowed_cidrs.iter().map(IpNet::to_string).collect::<Vec<_>>(),
                     "allow_loopback": allow_loopback,
                 }),
             },
@@ -1886,8 +1949,8 @@ impl AuditRecord<'_> {
                 serial,
             } => {
                 let (decision, reason) = brokered(serial.map(|_| ()));
-                let requested = json!({ "principals": principals, "ttl_seconds": ttl_seconds });
-                let mut meta = scrub_arguments(&requested, target.service.audit_redaction_mode);
+                let mode = target.service.audit_redaction_mode;
+                let mut meta = scrub_ssh_request(principals, ttl_seconds, mode);
                 meta["serial"] = serial.ok().into();
                 Row {
                     event_type: "ssh.cert_signed",

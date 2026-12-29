@@ -242,6 +242,7 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
 
     let events = server.audit_events("cli_login_approved").await;
     assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["sanitized_meta"]["step_up_method"], "password");
     let event = events[0].to_string();
     assert!(event.contains("test laptop"));
     for secret in [VERIFIER, &cookie[13..], &login.id, &login.code] {

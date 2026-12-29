@@ -2,6 +2,7 @@ pub mod audit;
 pub mod call_args;
 pub mod canonical;
 pub mod capability_pattern;
+pub mod channel_target;
 pub mod crypto_types;
 pub mod domain;
 pub mod error;
@@ -15,13 +16,14 @@ pub mod secret;
 pub use audit::{
     AgentRoute, AuditRecord, CallOutcome, CallRecord, CallTarget, CapabilityKind, CatalogChanges,
     GrantEdit, LoginFactor, LoginMethod, MfaFailure, MfaVerification, NotificationFailure,
-    OAuthCallback, RecoveryCodeUse, RotatedCredential, StepUpMethod,
+    OAuthCallback, RecoveryCodeUse, RotatedCredential, StepUpChallenge, StepUpMethod,
 };
 pub use call_args::{
     CallArgs, CallArgsLimit, MAX_CALL_ARGS_BYTES, MAX_CALL_ARGS_DEPTH, MAX_CALL_ARGS_NODES,
     canonical_call_json_string,
 };
 pub use canonical::canonical_json_string;
+pub use channel_target::ChannelTargetPreview;
 pub use crypto_types::{
     CryptoSuiteId, EncryptedEnvelope, UnmatchedHostPolicy, VaultLockPolicy, WrapperKind,
 };
@@ -32,7 +34,7 @@ pub use hashing::{
     grant_plan_digest, grant_revision, lease_capability_key, service_revision,
 };
 pub use id::*;
-pub use scrubber::Scrubbed;
+pub use scrubber::{OidcProviderId, Scrubbed};
 pub use secret::{
     ACTION_TOKEN_PREFIX, AGENT_TOKEN_PREFIX, CREDENTIAL_PREFIXES, INVITE_TOKEN_PREFIX,
     PQ_SECRET_KEY_PREFIX, SecretBytes, SecretString,

@@ -351,7 +351,7 @@ async fn fetch_identity(
 async fn audit_denied(state: &AppState, provider_id: &str, reason: &'static str) {
     let _ = state
         .audit(AuditRecord::OidcLoginDenied {
-            provider: provider_id,
+            provider: &OidcProviderId::from_config(provider_id),
             reason,
         })
         .await;
@@ -434,7 +434,7 @@ async fn complete(
     state
         .audit(AuditRecord::OidcLoggedIn {
             user: &user.id,
-            provider: &provider.id,
+            provider: &OidcProviderId::from_config(&provider.id),
         })
         .await
         .map_err(|_| "error")?;

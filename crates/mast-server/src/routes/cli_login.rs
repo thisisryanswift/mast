@@ -240,7 +240,11 @@ pub async fn approve(
             user: &auth.user.id,
             session: &session,
             label: claim.label(),
-            step_up_method: auth.session.step_up_method.as_deref(),
+            step_up_method: auth
+                .session
+                .step_up_method
+                .as_deref()
+                .and_then(StepUpMethod::parse),
         }
         .at(now_ms());
         let outcome = state

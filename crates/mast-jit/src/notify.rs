@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use ipnet::IpNet;
 use mast_core::{
-    MastError, MastResult, NotificationChannel, NotificationChannelId, NotificationChannelKind,
-    SecretString, UserId,
+    ChannelTargetPreview, MastError, MastResult, NotificationChannel, NotificationChannelId,
+    NotificationChannelKind, SecretString, UserId,
 };
 use mast_crypto::Key256;
 use mast_egress::{
@@ -31,8 +32,6 @@ const DEFAULT_NTFY_PRIORITY: u8 = 4;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("mast/", env!("CARGO_PKG_VERSION"));
 const MAX_ALLOW_CIDRS: usize = 64;
-/// Shorter ntfy topics are hidden completely: a prefix would give away too much of them.
-const MIN_PREVIEWED_TOPIC: usize = 12;
 
 /// Sanitized summary of a pending Approval Request. Never carries Credential material
 /// or raw tool arguments — only scrubbed previews and identifiers.
@@ -100,6 +99,15 @@ pub struct ChannelEgress {
 impl ChannelEgress {
     pub fn policy(&self) -> MastResult<EgressPolicy> {
         EgressPolicy::parse(&self.allow_cidrs, self.allow_loopback)
+    }
+
+    /// The allowed networks as they were entered, unlike in [`Self::policy`].
+    pub fn networks(&self) -> MastResult<Vec<IpNet>> {
+        self.allow_cidrs
+            .iter()
+            .map(|cidr| cidr.parse())
+            .collect::<Result<_, _>>()
+            .map_err(|_| MastError::Validation("invalid egress CIDR".into()))
     }
 }
 
@@ -255,42 +263,26 @@ impl ChannelConfig {
         }
     }
 
-    /// Redacted target for UI DTOs: scheme + host only (no path, query, userinfo,
-    /// or tokens); ntfy topics act as shared secrets, so only the start of a
-    /// long one is shown.
-    pub fn redacted_target_preview(&self) -> String {
+    /// Where alerts go, for people and Audit Events.
+    pub fn target_preview(&self) -> ChannelTargetPreview {
         match self {
             Self::Ntfy {
                 base_url, topic, ..
-            } => {
-                let shown = topic
-                    .get(..3)
-                    .filter(|_| topic.len() >= MIN_PREVIEWED_TOPIC)
-                    .unwrap_or_default();
-                format!("ntfy {}/{shown}…", origin_preview(base_url))
-            }
-            Self::Matrix { webhook_url, .. } => format!("matrix {}/…", origin_preview(webhook_url)),
-            Self::Slack { webhook_url, .. } => format!("slack {}/…", origin_preview(webhook_url)),
+            } => ChannelTargetPreview::ntfy(base_url, topic),
+            Self::Matrix { webhook_url, .. } => ChannelTargetPreview::matrix(webhook_url),
+            Self::Slack { webhook_url, .. } => ChannelTargetPreview::slack(webhook_url),
             Self::Webhook {
                 url,
                 signing_secret,
                 ..
-            } => format!(
-                "webhook {}/…{}",
-                origin_preview(url),
-                if signing_secret.is_some() {
-                    " (signed)"
-                } else {
-                    ""
-                }
-            ),
+            } => ChannelTargetPreview::webhook(url, signing_secret.is_some()),
         }
     }
 }
 
 impl fmt::Debug for ChannelConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ChannelConfig({})", self.redacted_target_preview())
+        write!(f, "ChannelConfig({})", self.target_preview())
     }
 }
 
@@ -361,17 +353,6 @@ fn parse_http_url(raw: &str) -> MastResult<reqwest::Url> {
         ));
     }
     Ok(url)
-}
-
-fn origin_preview(raw: &str) -> String {
-    match reqwest::Url::parse(raw) {
-        Ok(url) => match (url.host_str(), url.port()) {
-            (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
-            (Some(host), None) => format!("{}://{host}", url.scheme()),
-            _ => "[invalid url]".into(),
-        },
-        Err(_) => "[invalid url]".into(),
-    }
 }
 
 fn config_aad(channel_id: &NotificationChannelId, user_id: &UserId) -> Vec<u8> {

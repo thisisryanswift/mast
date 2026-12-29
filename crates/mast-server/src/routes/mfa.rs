@@ -545,7 +545,7 @@ pub async fn step_up_totp(
         now,
         AuditRecord::StepUpFailed {
             user: &auth.user.id,
-            method: StepUpMethod::Totp,
+            method: StepUpChallenge::Totp,
         },
     )
     .await?;

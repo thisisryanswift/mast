@@ -335,3 +335,79 @@ fn credentials_of_mast_itself_are_redacted_in_values() {
         );
     }
 }
+
+/// The caller chooses the names of arguments, so also the one that stands for all others.
+#[test]
+fn a_caller_cannot_set_the_number_of_other_fields() {
+    for mode in [
+        AuditRedactionMode::TruncatedScrubbed,
+        AuditRedactionMode::KeysOnly,
+    ] {
+        for (args, count) in [
+            (json!({ "[other fields]": 42 }), 1),
+            (json!({ "[other fields]": 0 }), 1),
+            (json!({ "[other fields]": "x", "unheard_of": 7 }), 2),
+        ] {
+            let summary = scrub_arguments(&args, mode);
+            assert_eq!(summary, json!({ "[other fields]": count }));
+            // Only what is stored already has such a count.
+            assert_eq!(rescrub_summary(&summary), summary);
+        }
+    }
+    assert_eq!(
+        rescrub_summary(&json!({ "[other fields]": 42, "unheard_of": 1 })),
+        json!({ "[other fields]": 43 })
+    );
+}
+
+/// Alerts offer `Approve Once` only if the summary shows the whole call, so a field that becomes
+/// well known changes what can be approved from a phone.
+#[test]
+fn fields_of_ssh_requests_are_not_well_known_in_other_calls() {
+    assert_eq!(
+        scrub_arguments(
+            &json!({ "ttl_seconds": 300, "principals": ["deploy"] }),
+            AuditRedactionMode::TruncatedScrubbed
+        ),
+        json!({ "[other fields]": 2 })
+    );
+}
+
+#[test]
+fn texts_for_people_are_kept_unless_they_carry_a_url_or_a_credential() {
+    for text in [
+        "Work Laptop",
+        "YubiKey 5C",
+        "Claude Code",
+        "Desktop <App> 2.0",
+        "Alice\u{2019}s task-runner",
+        "CI/CD (arm64)",
+        "Node.js/Express",
+        "alice@example.com on her phone",
+        "Home: alice@example.com",
+        "Is this mine? Yes = keep",
+        "Token ring",
+        "",
+    ] {
+        assert_eq!(safe_text(text), text);
+    }
+    for text in [
+        "https://user:pass@example.test/cb",
+        "https://example.test/cb?access_token=example-value",
+        "My app (HTTPS://example.test)",
+        "https:example.test/cb",
+        "https%3A%2F%2Fexample.test%2Fcb",
+        "postgres://db.example.test/x",
+        "user:pass@example.test",
+        "hooks.example.test/services/T0/B0/XYZ",
+        "example.test/cb?code=example-value",
+        "cb?state=1&code=example-value",
+        "accessToken=example-value",
+        "password: example-value",
+        "client_secret = example-value",
+        "Bearer example-value",
+        "ghp_example",
+    ] {
+        assert_eq!(safe_text(text), "[REDACTED]", "{text}");
+    }
+}

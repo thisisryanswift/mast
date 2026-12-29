@@ -301,7 +301,7 @@ pub async fn step_up_password(
         state
             .audit(AuditRecord::StepUpFailed {
                 user: &auth.user.id,
-                method: StepUpMethod::Password,
+                method: StepUpChallenge::Password,
             })
             .await?;
         return Err(ApiError::forbidden("Invalid password"));

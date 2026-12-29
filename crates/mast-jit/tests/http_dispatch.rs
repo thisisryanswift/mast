@@ -352,7 +352,7 @@ fn channel_config_previews_and_debug_never_leak_secrets() {
         },
     ];
     for config in &configs {
-        for text in [config.redacted_target_preview(), format!("{config:?}")] {
+        for text in [config.target_preview().to_string(), format!("{config:?}")] {
             for secret in [
                 "pw",
                 "secret-topic",
@@ -368,11 +368,11 @@ fn channel_config_previews_and_debug_never_leak_secrets() {
         }
     }
     assert_eq!(
-        configs[0].redacted_target_preview(),
+        configs[0].target_preview().as_str(),
         "ntfy https://ntfy.example.test/sec…"
     );
     assert_eq!(
-        configs[3].redacted_target_preview(),
+        configs[3].target_preview().as_str(),
         "webhook https://hooks.example.test:8443/… (signed)"
     );
 }
@@ -730,7 +730,7 @@ fn short_ntfy_topics_are_hidden_completely() {
             egress: ChannelEgress::default(),
         };
         let preview = format!("ntfy https://ntfy.example.test/{shown}…");
-        assert_eq!(config.redacted_target_preview(), preview);
+        assert_eq!(config.target_preview().as_str(), preview);
         assert_eq!(format!("{config:?}"), format!("ChannelConfig({preview})"));
     }
 }

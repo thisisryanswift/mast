@@ -2288,6 +2288,19 @@ async fn notification_channels_to_private_hosts_need_an_admin() {
         assert_eq!(test.body["delivered"], true);
     }
     assert_eq!(hits.swap(0, std::sync::atomic::Ordering::SeqCst), 3);
+    let events = h.get("/audit?limit=1").await.body;
+    let event = &events["events"][0];
+    assert_eq!(event["event_type"], "notification.channel_created");
+    let mut meta = event["sanitized_meta"].clone();
+    assert!(meta["channel_id"].take().is_string());
+    assert_eq!(
+        meta,
+        json!({
+            "channel_id": null, "kind": "webhook", "allow_quick_actions": false,
+            "target": format!("webhook http://127.0.0.1:{port}/…"),
+            "allowed_cidrs": ["127.0.0.0/8"], "allow_loopback": false,
+        })
+    );
 
     let (bob, _, _) = invite_bob(&mut h).await;
     // An Admin who does not opt in is refused as well.
