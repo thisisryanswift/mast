@@ -1,9 +1,12 @@
 import type { ErrorCode } from "./types.js";
 
 /**
- * The codes of `MastSdkError`: the server's and those the SDK adds. Code that handles all of them,
- * such as a `Record<MastErrorCode, string>`, stops compiling when one is added. Server codes that
- * are not in here are therefore only in `MastSdkError.responseCode`.
+ * The codes of `MastSdkError`: the server's and those the SDK adds.
+ *
+ * The server may send others, which `MastSdkError.code` then has at run time: today
+ * `upstream_auth_failed`, and the proxy's `service_disabled`. They are not listed because code that
+ * handles every member, such as a `Record<MastErrorCode, string>`, would stop compiling. Give such
+ * code a default, and compare with `MastSdkError.responseCode`, which is typed as any string.
  */
 export type MastErrorCode =
   | Exclude<ErrorCode, "upstream_auth_failed">
@@ -90,12 +93,13 @@ export async function readErrorResponse(res: Response): Promise<ErrorResponse> {
  */
 export class MastSdkError extends Error {
   readonly status: number;
+  /**
+   * The server's code as sent, or one that fits the status if the response had no valid envelope.
+   * It can be a code that `MastErrorCode` does not list; see there.
+   */
   readonly code: MastErrorCode;
   readonly details: Record<string, unknown>;
-  /**
-   * The code exactly as the server sent it, including those `code` cannot express, such as
-   * `upstream_auth_failed` or the proxy's `service_disabled`. Absent if it sent none.
-   */
+  /** The server's code as sent, typed as what it is. Absent if it sent no valid envelope. */
   readonly responseCode?: string;
 
   constructor(
@@ -116,8 +120,8 @@ export class MastSdkError extends Error {
   /** Build an error from a non-2xx response carrying (or lacking) the `{ error }` envelope. */
   static async fromResponse(res: Response): Promise<MastSdkError> {
     const e = await readErrorResponse(res);
-    // The contract's code for every other upstream failure.
-    const code = e.code === "upstream_auth_failed" ? "internal_error" : e.code;
+    // Not checked against `MastErrorCode`, on purpose: callers look handlers up by any server code.
+    const code = (e.responseCode ?? e.code) as MastErrorCode;
     return new MastSdkError(e.status, code, e.message, e.details, e.responseCode);
   }
 }
@@ -162,5 +166,10 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 function isEnvelope(v: unknown): v is ErrorEnvelope {
   if (!isRecord(v) || !isRecord(v.error)) return false;
   const { code, message, details } = v.error;
-  return typeof code === "string" && typeof message === "string" && (details === undefined || isRecord(details));
+  return (
+    typeof code === "string" &&
+    code.length > 0 &&
+    typeof message === "string" &&
+    (details === undefined || isRecord(details))
+  );
 }

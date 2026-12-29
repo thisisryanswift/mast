@@ -48,4 +48,4 @@ A client that handles sessions and step-up itself can reuse `managementRequest` 
 
 Non-2xx responses throw `MastSdkError` (`status`, `code`, `message`, `details`), parsed from the `{ error: { code, message, details } }` envelope.
 
-`code` is always a `MastErrorCode`. A server code outside of that type, such as `upstream_auth_failed` or the proxy's `service_disabled`, is in `responseCode`, which repeats the code as sent; `code` then follows from the status. Responses without a valid envelope have no `responseCode`.
+`code` is the server's code as sent. That can be one the `MastErrorCode` type does not list, such as `upstream_auth_failed` or the proxy's `service_disabled`, so keep a default when you handle codes exhaustively. `responseCode` is the same code typed as a `string`, for comparing with such codes. If a response has no valid envelope, `code` follows from the status and `responseCode` is absent.

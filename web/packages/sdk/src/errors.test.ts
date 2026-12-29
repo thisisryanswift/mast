@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MastSdkError } from "./index.js";
+import { MastSdkError, readErrorResponse } from "./index.js";
 
 const refused = (status: number, body: unknown) =>
   MastSdkError.fromResponse(new Response(JSON.stringify(body), { status, statusText: "Refused" }));
@@ -11,6 +11,7 @@ describe("MastSdkError.fromResponse", () => {
     ["non-object details", { code: "conflict", message: "m", details: 3 }],
     ["array details", { code: "conflict", message: "m", details: ["x"] }],
     ["null details", { code: "conflict", message: "m", details: null }],
+    ["an empty code", { code: "", message: "m" }],
     ["a non-string code", { code: 7, message: "m", details: {} }],
     ["nothing valid", { code: "unexpected", message: {}, details: 3 }],
     ["no object", "conflict"],
@@ -20,33 +21,30 @@ describe("MastSdkError.fromResponse", () => {
     expect(err.responseCode).toBeUndefined();
   });
 
-  it("keeps the code of a proxy refusal apart from the codes it knows", async () => {
+  // As sent, even if `MastErrorCode` does not have it: callers look handlers up by `code`.
+  it.each([
+    [502, "upstream_auth_failed"],
+    [403, "service_disabled"],
+    [403, "step_up_required"],
+    [410, "not_found"],
+    [423, "vault_locked"],
+    [409, "constructor"],
+  ])("keeps the code of a valid %i envelope: %s", async (status, code) => {
+    const err = await refused(status, { error: { code, message: "m", details: { a: 1 } } });
+    expect(err).toMatchObject({ status, code, responseCode: code, message: "m", details: { a: 1 } });
+    const handlers: Record<string, string> = { [code]: "handled" };
+    expect(handlers[err.code]).toBe("handled");
+  });
+
+  it("accepts an envelope without details, as the proxy sends it", async () => {
     const err = await refused(403, { error: { code: "service_disabled", message: "Service is disabled" } });
-    expect(err).toMatchObject({
-      status: 403,
-      code: "forbidden",
-      responseCode: "service_disabled",
-      message: "Service is disabled",
-      details: {},
-    });
+    expect(err).toMatchObject({ code: "service_disabled", message: "Service is disabled", details: {} });
   });
+});
 
-  it.each(["constructor", "toString", "mcp_error"])("does not take %s for a server code", async (code) => {
-    expect(await refused(409, { error: { code, message: "m" } })).toMatchObject({ code: "conflict", responseCode: code });
-  });
-
-  it("reports an upstream authentication failure without extending MastErrorCode", async () => {
-    const err = await refused(502, { error: { code: "upstream_auth_failed", message: "Credential refused", details: {} } });
-    expect(err).toMatchObject({
-      status: 502,
-      code: "internal_error",
-      responseCode: "upstream_auth_failed",
-      message: "Credential refused",
-    });
-  });
-
-  it("repeats a known code as it was sent", async () => {
-    const err = await refused(423, { error: { code: "vault_locked", message: "Vault is locked", details: { vault_id: "v" } } });
-    expect(err).toMatchObject({ code: "vault_locked", responseCode: "vault_locked", details: { vault_id: "v" } });
+describe("readErrorResponse", () => {
+  it.each(["service_disabled", "constructor", "mcp_error"])("does not take %s for an ErrorCode", async (code) => {
+    const res = new Response(JSON.stringify({ error: { code, message: "m" } }), { status: 409 });
+    expect(await readErrorResponse(res)).toMatchObject({ code: "conflict", responseCode: code });
   });
 });

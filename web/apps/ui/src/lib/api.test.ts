@@ -119,7 +119,6 @@ describe("api client", () => {
     [500, null, "internal_error", "Request failed (500)"],
     [418, { error: "teapot" }, "internal_error", "Request failed (418)"],
     [403, { error: { code: "unexpected", message: {}, details: 3 } }, "forbidden", "Request failed (403)"],
-    [403, { error: { code: "service_disabled", message: "Service is disabled" } }, "forbidden", "Service is disabled"],
   ])("reads a %i error like the SDK does", async (status, body, code, message) => {
     const fetch = async () => jsonResponse(status, body);
     const expected = {
