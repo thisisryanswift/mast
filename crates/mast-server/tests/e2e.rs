@@ -175,20 +175,12 @@ async fn http_api_lifecycle_auth_csrf_step_up_vaults_and_recovery() {
             json!({"master_password": VAULT_PASSWORD}),
         )
         .await;
-    assert_eq!(
-        unlocked.body["vault"]["unlocked"], true,
-        "{:?}",
-        unlocked.body
-    );
+    assert_eq!(unlocked.body["vault"]["unlocked"], true);
     let panic = h.post("/vaults/panic-lock", json!({})).await;
     assert_eq!(panic.body["locked_vault_ids"], json!([secure_id]));
     let listed = h.get("/vaults").await;
     for vault in listed.body["vaults"].as_array().unwrap() {
-        assert_eq!(
-            vault["unlocked"],
-            vault["lock_policy"] == "auto_unlock",
-            "{vault}"
-        );
+        assert_eq!(vault["unlocked"], vault["lock_policy"] == "auto_unlock");
     }
     h.post(&format!("/vaults/{work_id}/lock"), json!({})).await;
     let host_unlock = h
@@ -248,7 +240,7 @@ async fn http_api_lifecycle_auth_csrf_step_up_vaults_and_recovery() {
         "vault.panic_lock",
         "vault.recovery_kit_exported",
     ] {
-        assert!(types.contains(&expected), "missing {expected} in {types:?}");
+        assert!(types.contains(&expected), "missing {expected}");
     }
 }
 
@@ -379,9 +371,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
             .as_array()
             .unwrap()
             .len(),
-        4,
-        "{:?}",
-        service.body
+        4
     );
 
     // 4. Agent, opaque Bearer token, Grants with 3-state Policy Rules, ntfy channel.
@@ -437,7 +427,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
             json!({}),
         )
         .await;
-    assert_eq!(test.body["delivered"], true, "{:?}", test.body);
+    assert_eq!(test.body["delivered"], true);
     assert_eq!(demo.ntfy.alerts().len(), 1);
 
     // 5. Fail-closed Agent auth.
@@ -702,10 +692,7 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         assert!(reply.status.is_success(), "{}", reply.status);
     }
     let listed = read_sse_until(&mut events, &mut buffer, |b| b.contains("\"id\":2")).await;
-    assert!(
-        listed.contains("list_zones") && !listed.contains("delete_zone"),
-        "{listed}"
-    );
+    assert!(listed.contains("list_zones") && !listed.contains("delete_zone"));
     drop(events);
 
     // 13. Audit chain intact and refusals recorded.
@@ -794,7 +781,10 @@ async fn embedded_spa_and_json_404s() {
     let deep = h.client.get(h.url("/vaults/personal/services"));
     let deep = deep.send().await.unwrap();
     assert_eq!(deep.status(), StatusCode::OK);
-    assert_eq!(deep.text().await.unwrap(), html);
+    assert!(
+        deep.text().await.unwrap() == html,
+        "the deep link serves another page"
+    );
     let missing_asset = h.open("/assets/missing-file.js").await;
     assert_eq!(missing_asset.status, StatusCode::NOT_FOUND);
 

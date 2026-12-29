@@ -27,7 +27,7 @@ mod common;
 use common::agents::{initialize, rpc, tool_call};
 use common::upstreams::{demo_servers, loopback, serve};
 use common::{
-    Harness, PASSWORD, Reply, extract_session_cookie, id_of, respond, session_cookie, spawn,
+    Cookie, Harness, PASSWORD, Reply, extract_session_cookie, id_of, respond, session_cookie, spawn,
 };
 
 /// A throwaway OpenSSH user *public* key (no private material) used for signing tests.
@@ -163,7 +163,7 @@ async fn http_reverse_proxy_policy_ssrf_traversal_and_rotation() {
     .await;
     assert!(
         traversal.starts_with("HTTP/1.1 422"),
-        "traversal not rejected: {traversal}"
+        "traversal not rejected"
     );
     h.as_agent(
         Method::GET,
@@ -311,7 +311,7 @@ async fn mitm_connect_proxy_and_ca_cert() {
         "CONNECT api.widgets.test:443 HTTP/1.1\r\nHost: api.widgets.test:443\r\n\r\n",
     )
     .await;
-    assert!(refused.starts_with("HTTP/1.1 407"), "{refused}");
+    assert!(refused.starts_with("HTTP/1.1 407"));
 
     let client = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
@@ -329,7 +329,7 @@ async fn mitm_connect_proxy_and_ca_cert() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["token_id"], "primary", "{body}");
+    assert_eq!(body["token_id"], "primary");
     assert_eq!(body["widgets"].as_array().unwrap().len(), 2);
 
     // Policy still applies inside the tunnel.
@@ -369,7 +369,7 @@ async fn openssh_ca_generation_pubkey_and_signing() {
         .await
         .expect_status(StatusCode::CREATED);
     let ca_key = created["ssh_ca_public_key"].as_str().unwrap().to_owned();
-    assert!(ca_key.starts_with("ssh-ed25519 "), "{ca_key}");
+    assert!(ca_key.starts_with("ssh-ed25519 "));
     assert!(!created.to_string().contains("PRIVATE KEY"));
     let service_id = id_of(&created["service"]);
 
@@ -555,11 +555,14 @@ async fn generic_login_break_glass_checkout_with_jit() {
     let approval = h.wait_for_pending("db-admin").await;
     assert_eq!(approval["capability"], "secret:checkout");
     // Approvers read the reason; everything that is kept or sent out has only its length.
-    assert_eq!(
-        approval["call_args"],
-        json!({"reason": "incident 42: restore replica"})
+    assert!(
+        approval["call_args"] == json!({"reason": "incident 42: restore replica"}),
+        "the approver sees other arguments"
     );
-    assert_eq!(approval["sanitized_args"], json!({"reason_length": 28}));
+    assert!(
+        approval["sanitized_args"] == json!({"reason_length": 28}),
+        "the approver sees other arguments"
+    );
     h.decide(&id_of(&approval), json!({"decision": "approve_once"}))
         .await
         .expect_status(StatusCode::OK);
@@ -1512,17 +1515,18 @@ async fn masts_own_metadata_document_is_public_only_on_a_public_https_url() {
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.headers["content-type"], "application/json");
     assert_eq!(reply.headers["cache-control"], "public, max-age=3600");
-    assert_eq!(
-        reply.body,
-        json!({
-            "client_id": "https://mast.example.test/oauth/client-metadata.json",
-            "client_name": "MAST",
-            "client_uri": "https://mast.example.test",
-            "redirect_uris": ["https://mast.example.test/oauth/callback"],
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "token_endpoint_auth_method": "none",
-        })
+    assert!(
+        reply.body
+            == json!({
+                "client_id": "https://mast.example.test/oauth/client-metadata.json",
+                "client_name": "MAST",
+                "client_uri": "https://mast.example.test",
+                "redirect_uris": ["https://mast.example.test/oauth/callback"],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            }),
+        "the metadata document differs"
     );
 }
 
@@ -1693,9 +1697,9 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
     h.cookie = None;
 
     let providers = h.get("/auth/oidc/providers").await;
-    assert_eq!(
-        providers.body,
-        json!({"providers": [{"id": "mock", "display_name": "Mock IdP"}]})
+    assert!(
+        providers.body == json!({"providers": [{"id": "mock", "display_name": "Mock IdP"}]}),
+        "the providers differ"
     );
     h.get("/auth/oidc/login?provider=nope")
         .await
@@ -2109,6 +2113,12 @@ async fn invites_cross_user_grants_and_bundles() {
 // Egress guard: MCP Services, Notification Channels, and OIDC
 // ---------------------------------------------------------------------------
 
+/// Bob joins as a plain member, through an invite for his email address.
+async fn invite_bob(h: &mut Harness) -> (Cookie, String, String) {
+    h.invite_user_by_email("bob", PASSWORD, "bob@example.test")
+        .await
+}
+
 fn mcp_service(slug: &str, url: &str, proxy_config: Value) -> Value {
     json!({"slug": slug, "display_name": slug, "service_kind": "mcp_remote", "upstream_url": url,
            "mcp_transport": "streamable_http", "auth_mode": "none", "proxy_config": proxy_config})
@@ -2180,7 +2190,7 @@ async fn mcp_egress_overrides_are_admin_only_and_enforced() {
     assert_eq!(reached.body["error"]["code"], "upstream_auth_failed");
 
     // A non-Admin editor of the same Vault cannot move that opening to another endpoint.
-    let (bob, bob_id, bob_vault) = h.invite_user("bob", PASSWORD).await;
+    let (bob, bob_id, bob_vault) = invite_bob(&mut h).await;
     h.add_member(&vault, &bob_id, "editor").await;
     h.cookie = bob;
     for body in [
@@ -2260,11 +2270,11 @@ async fn notification_channels_to_private_hosts_need_an_admin() {
             .expect_status(StatusCode::CREATED);
         let id = created["channel"]["id"].as_str().unwrap();
         let test = h.post(&format!("{CHANNELS}/{id}/test"), json!({})).await;
-        assert_eq!(test.body["delivered"], true, "{:?}", test.body);
+        assert_eq!(test.body["delivered"], true);
     }
     assert_eq!(hits.swap(0, std::sync::atomic::Ordering::SeqCst), 3);
 
-    let (bob, _, _) = h.invite_user("bob", PASSWORD).await;
+    let (bob, _, _) = invite_bob(&mut h).await;
     // An Admin who does not opt in is refused as well.
     for cookie in [admin, bob.clone()] {
         h.cookie = cookie;
@@ -2409,7 +2419,7 @@ async fn only_an_admin_moves_endpoints_under_egress_overrides() {
         ids.push(id_of(&h.create_service(&vault, request).await));
     }
     let admin = h.cookie.clone();
-    let (bob, bob_id, _) = h.invite_user("bob", PASSWORD).await;
+    let (bob, bob_id, _) = invite_bob(&mut h).await;
     h.add_member(&vault, &bob_id, "editor").await;
     h.cookie = bob;
 
@@ -2722,14 +2732,15 @@ async fn oauth_metadata_reports_bounded_scopes_and_flags_sensitive_ones() {
         json!(["from-the-server"]),
     );
     let reply = h.get(&metadata).await.expect_status(StatusCode::OK);
-    assert_eq!(
-        reply,
-        json!({
-            "scopes_supported": ["mail.read", "cards:read", "agentic"],
-            "configured_scopes": [],
-            "configured_scopes_truncated": false,
-            "sensitive_scopes": ["cards:read", "agentic"],
-        })
+    assert!(
+        reply
+            == json!({
+                "scopes_supported": ["mail.read", "cards:read", "agentic"],
+                "configured_scopes": [],
+                "configured_scopes_truncated": false,
+                "sensitive_scopes": ["cards:read", "agentic"],
+            }),
+        "the scope metadata differs"
     );
 
     // Without any there, those of the authorization server count.
@@ -2809,7 +2820,7 @@ async fn oauth_metadata_failures_are_reported_without_upstream_content() {
         .await
         .expect_status(StatusCode::OK);
     let reason = reply["discovery_error"].as_str().unwrap();
-    assert!(reason.contains("egress policy"), "{reason}");
+    assert!(reason.contains("egress policy"));
     assert!(upstream.hits.lock().unwrap().is_empty());
 }
 
@@ -2830,7 +2841,7 @@ async fn oauth_metadata_needs_an_editor_an_oauth_service_and_an_unlocked_vault()
     let admin = h.cookie.take();
     assert_eq!(h.get(&metadata).await.status, StatusCode::UNAUTHORIZED);
     h.cookie = admin.clone();
-    let (bob, bob_id, _) = h.invite_user("bob", PASSWORD).await;
+    let (bob, bob_id, _) = invite_bob(&mut h).await;
     h.cookie = bob.clone();
     assert_eq!(h.get(&metadata).await.status, StatusCode::NOT_FOUND);
     let members = format!("/vaults/{vault}/members");
@@ -3007,7 +3018,7 @@ async fn oauth_metadata_makes_no_request_under_a_withdrawn_policy() {
         if slug == "narrowed" {
             assert_eq!(reply.body["scopes_supported"], json!([]));
             let reason = reply.body["discovery_error"].as_str().unwrap();
-            assert!(reason.contains("egress policy"), "{reason}");
+            assert!(reason.contains("egress policy"));
         }
     }
 }

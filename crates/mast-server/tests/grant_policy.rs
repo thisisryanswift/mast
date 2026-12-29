@@ -83,7 +83,7 @@ impl Harness {
             .unwrap()
             .iter()
             .find(|g| g["id"] == id)
-            .unwrap_or_else(|| panic!("no Grant {id}: {body}"))
+            .unwrap_or_else(|| panic!("no Grant {id}"))
             .clone()
     }
 
@@ -235,8 +235,8 @@ async fn invalid_rules_and_settings_are_refused_whole() {
             )
             .await
             .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(message(&body).starts_with("rules[1]"), "{body}");
-        assert!(message(&body).contains(expected), "{body}");
+        assert!(message(&body).starts_with("rules[1]"));
+        assert!(message(&body).contains(expected));
         assert_eq!(body["error"]["details"]["rule_index"], 1);
     }
     let many: Vec<_> = (0..2001)
@@ -253,7 +253,10 @@ async fn invalid_rules_and_settings_are_refused_whole() {
             .await
             .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    assert_eq!(h.listed_grant(&id_of(&grant)).await, grant);
+    assert!(
+        h.listed_grant(&id_of(&grant)).await == grant,
+        "the Grant changed"
+    );
 }
 
 #[tokio::test]
@@ -326,12 +329,11 @@ async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
         match expected {
             Ok(()) => assert_eq!(
                 body["grant"]["rules"][0]["constraints"]["arg_equals"]["account"],
-                9007199254740995_u64,
-                "{body}"
+                9007199254740995_u64
             ),
             Err(problem) => {
                 assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-                assert!(message(&body).contains(problem), "{body}");
+                assert!(message(&body).contains(problem));
             }
         }
     }
@@ -350,7 +352,7 @@ async fn untouched_constraints_survive_a_client_that_cannot_represent_them() {
         )
         .await
         .body;
-    assert!(message(&body).contains("only one of"), "{body}");
+    assert!(message(&body).contains("only one of"));
 }
 
 #[tokio::test]
@@ -386,11 +388,14 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
             let reply = h.put_rules_text(&grant, body).await;
             assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{number}");
             let error = reply.body;
-            assert!(message(&error).contains("arg_equals.id"), "{error}");
+            assert!(message(&error).contains("arg_equals.id"));
             assert_eq!(error["error"]["details"]["rule_index"], 1);
         }
     }
-    assert_eq!(h.listed_grant(&id_of(&grant)).await, grant);
+    assert!(
+        h.listed_grant(&id_of(&grant)).await == grant,
+        "the Grant changed"
+    );
 
     // Exact decimals below 2^53 and plain 64-bit integers round-trip bit-for-bit without
     // drifting to neighbouring values (F2).
@@ -460,9 +465,9 @@ async fn a_deny_is_never_saved_for_a_rounded_number() {
         )
         .await
         .expect_status(StatusCode::OK);
-    assert_eq!(preview["loosens"], true, "{preview}");
-    assert_eq!(preview["tools"][0]["change"], "looser", "{preview}");
-    assert_eq!(preview["newly_allowed"], json!(["get_a"]), "{preview}");
+    assert_eq!(preview["loosens"], true);
+    assert_eq!(preview["tools"][0]["change"], "looser");
+    assert_eq!(preview["newly_allowed"], json!(["get_a"]));
 }
 
 #[tokio::test]
@@ -491,7 +496,7 @@ async fn copied_constraints_cannot_multiply_past_the_policy_size_limit() {
         .put_rules(&grant, copies(600))
         .await
         .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(message(&body).contains("1048576 bytes"), "{body}");
+    assert!(message(&body).contains("1048576 bytes"));
     let mut preview = copies(600);
     preview["grant_id"] = grant["id"].clone();
     h.preview(&service, preview)
@@ -698,7 +703,10 @@ async fn previewing_a_draft_reports_effective_changes() {
     assert_eq!(get_a["change"], "looser");
     assert_eq!(tool(&preview, "prompt:x")["after"]["refused"], true);
     // Nothing was saved, and an unchanged draft loosens nothing.
-    assert_eq!(h.listed_grant(&id_of(&grant)).await, grant);
+    assert!(
+        h.listed_grant(&id_of(&grant)).await == grant,
+        "the Grant changed"
+    );
     let same = h.preview(&service, draft(json!([ask]))).await.body;
     assert_eq!(same["loosens"], false);
 
@@ -727,7 +735,7 @@ fn tool<'a>(presets: &'a Value, name: &str) -> &'a Value {
         .unwrap()
         .iter()
         .find(|t| t["name"] == name)
-        .unwrap_or_else(|| panic!("no tool {name}: {presets}"))
+        .unwrap_or_else(|| panic!("no tool {name}"))
 }
 
 #[tokio::test]
@@ -824,7 +832,7 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
         .get(&format!("/services/{empty}/presets"))
         .await
         .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(message(&body).contains("sync tools first"), "{body}");
+    assert!(message(&body).contains("sync tools first"));
 
     // Any member may look; everyone else learns nothing.
     let (bob, bob_id, _) = h.invite_user("bob", PASSWORD).await;
@@ -834,7 +842,7 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
     h.add_member(&vault, &bob_id, "member").await;
     h.cookie = bob;
     let shown = h.get(&path).await.expect_status(StatusCode::OK);
-    assert_eq!(shown, presets);
+    assert!(shown == presets, "a member sees other presets");
     h.get(&format!("{path}?grant_id={}", id_of(&grant)))
         .await
         .expect_status(StatusCode::FORBIDDEN);
@@ -900,7 +908,7 @@ async fn the_http_read_only_preset_allows_nested_reads_and_nothing_else() {
             .get(&format!("{path}?preset={preset}"))
             .await
             .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(message(&body).contains("approvals"), "{body}");
+        assert!(message(&body).contains("approvals"));
     }
     h.get(&format!("{path}?preset=everything"))
         .await
@@ -979,7 +987,10 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
     // The reserved name is never callable, so there is nothing to review.
     assert_eq!(grant["unreviewed_tools"], json!(["send", "*"]));
     assert_eq!(grant["unreviewed_tool_count"], 2);
-    assert_eq!(h.listed_grant(&id_of(&grant)).await, grant);
+    assert!(
+        h.listed_grant(&id_of(&grant)).await == grant,
+        "the Grant changed"
+    );
 
     // An explicit Deny is a decision. `\\*` covers the tool `*` and only that.
     let rules = json!([
@@ -998,7 +1009,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
     h.cookie = bob.clone();
     let inbound = h.listed_grant(&id_of(&shared)).await;
     assert_eq!(inbound["direction"], "inbound");
-    assert!(inbound.get("unreviewed_tools").is_none(), "{inbound}");
+    assert!(inbound.get("unreviewed_tools").is_none());
     assert!(inbound.get("unreviewed_tool_count").is_none());
 
     // A plain member sees the Service, but cannot change a Grant the owner made.
@@ -1008,7 +1019,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
     let own_agent = h.listed_grant(&id_of(&shared)).await;
     assert_eq!(own_agent["direction"], "self");
     assert_eq!(own_agent["manageable"], false);
-    assert!(own_agent.get("unreviewed_tools").is_none(), "{own_agent}");
+    assert!(own_agent.get("unreviewed_tools").is_none());
     // Nor do they see the rules of another User's Agent, however they filter.
     for filter in [
         String::new(),
@@ -1022,7 +1033,7 @@ async fn grants_report_uncovered_tools_only_to_users_who_can_act_on_them() {
             .iter()
             .map(id_of)
             .collect();
-        assert!(!ids.contains(&id_of(&grant)), "{filter}: {body}");
+        assert!(!ids.contains(&id_of(&grant)), "{filter}");
     }
     let bob = std::mem::replace(&mut h.cookie, alice.clone());
     let api = h
@@ -1167,7 +1178,7 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
         .post(&sync, json!({}))
         .await
         .expect_status(StatusCode::BAD_GATEWAY);
-    assert!(message(&body).contains("too large"), "{body}");
+    assert!(message(&body).contains("too large"));
 
     // An allowed tool that turns destructive stays allowed, so the change is on record.
     *pages.lock().unwrap() = vec![json!([
@@ -1198,7 +1209,7 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
         .mcp(path, &token, rpc(1, "tools/list", json!({})), None)
         .await
         .body;
-    assert_eq!(listed["result"]["tools"], json!([]), "{listed}");
+    assert_eq!(listed["result"]["tools"], json!([]));
     // Not even with a Lease for exactly that capability.
     let stored = h
         .state
@@ -1252,7 +1263,7 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
         )
         .await
         .body;
-    assert_eq!(called["result"]["isError"], true, "{called}");
+    assert_eq!(called["result"]["isError"], true);
     assert!(called["result"].get("called").is_none());
     let prompt = h
         .mcp(
@@ -1263,7 +1274,7 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
         )
         .await
         .body;
-    assert_eq!(prompt["result"]["called"], "x", "{prompt}");
+    assert_eq!(prompt["result"]["called"], "x");
 }
 
 #[tokio::test]
@@ -1323,15 +1334,12 @@ async fn a_slow_sync_never_replaces_the_result_of_a_newer_one() {
         if via_bundle {
             // The Agent still gets the tools, from the newer catalog.
             let listed = Reply::read(slow).await.body;
-            assert_eq!(listed["result"]["tools"][0]["name"], "s__sweep", "{listed}");
+            assert_eq!(listed["result"]["tools"][0]["name"], "s__sweep");
         } else {
             assert_eq!(slow.status(), StatusCode::CONFLICT);
         }
         let stored = h.stored_service(&service).await;
         let catalog: Value = serde_json::from_str(&stored.discovered_tools_json.unwrap()).unwrap();
-        assert_eq!(
-            catalog[0]["annotations"]["readOnlyHint"], false,
-            "{catalog}"
-        );
+        assert_eq!(catalog[0]["annotations"]["readOnlyHint"], false);
     }
 }

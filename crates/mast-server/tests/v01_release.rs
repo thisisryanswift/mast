@@ -41,7 +41,7 @@ fn find<'a>(list: &'a Value, key: &str, field: &str, value: &str) -> &'a Value {
         .unwrap()
         .iter()
         .find(|x| x[field] == value)
-        .unwrap_or_else(|| panic!("no {key} entry with {field} = {value}: {list}"))
+        .unwrap_or_else(|| panic!("no {key} entry with {field} = {value}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -410,7 +410,7 @@ async fn approvals_sse_stream_and_hold_until() {
         buffer: String::new(),
     };
     let initial = sse.next_pending().await;
-    assert_eq!(initial["pending_count"], 0, "{initial}");
+    assert_eq!(initial["pending_count"], 0);
 
     let path = "/mcp/personal/dns";
     let session = h.mcp_session(path, &token).await;
@@ -421,7 +421,7 @@ async fn approvals_sse_stream_and_hold_until() {
         Some(&session),
     ));
     let created = sse.until_count(1).await;
-    assert_eq!(created["action"], "created", "{created}");
+    assert_eq!(created["action"], "created");
     let approval_id = created["approval_id"].as_str().unwrap().to_owned();
 
     // The Agent is held inline, so the DTO carries a live hold deadline.
@@ -430,7 +430,7 @@ async fn approvals_sse_stream_and_hold_until() {
     let hold_until = pending["hold_until"]
         .as_i64()
         .expect("hold_until while held");
-    assert!(hold_until > now_ms() - 1_000, "{pending}");
+    assert!(hold_until > now_ms() - 1_000);
     h.get(&format!("/approvals/{approval_id}"))
         .await
         .expect_status(StatusCode::OK);
@@ -439,7 +439,7 @@ async fn approvals_sse_stream_and_hold_until() {
         .await
         .expect_status(StatusCode::OK);
     let resolved = sse.until_count(0).await;
-    assert_eq!(resolved["action"], "decided", "{resolved}");
+    assert_eq!(resolved["action"], "decided");
     assert_eq!(resolved["approval_id"], approval_id.as_str());
     let result = ask.await.unwrap();
     assert_eq!(
@@ -447,11 +447,7 @@ async fn approvals_sse_stream_and_hold_until() {
         "the tool call failed"
     );
     let after = h.get(&format!("/approvals/{approval_id}")).await;
-    assert!(
-        after.body["approval"]["hold_until"].is_null(),
-        "{:?}",
-        after.body
-    );
+    assert!(after.body["approval"]["hold_until"].is_null());
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +550,7 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
     h.cookie = bob.clone();
     let bob_grants = h.get("/grants").await;
     let grants = bob_grants.body["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 2, "{grants:?}");
+    assert_eq!(grants.len(), 2);
     let inbound = grants
         .iter()
         .find(|g| g["service_id"] == alice_dns.as_str())
@@ -600,7 +596,7 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
     let tool_names = |reply: &Reply| -> Vec<String> {
         reply.body["result"]["tools"]
             .as_array()
-            .unwrap_or_else(|| panic!("{:?}", reply.body))
+            .expect("a list of tools")
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect()
@@ -616,7 +612,7 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
         let names = tool_names(&reply);
         assert!(
             !names.is_empty() && names.iter().all(|n| n.starts_with(prefix)),
-            "{path}: {names:?}"
+            "{path}"
         );
     }
     for (path, prefix) in [
@@ -720,8 +716,8 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
         .await
         .expect_status(StatusCode::OK);
     assert_eq!(proxied["path"], "/v1/things");
-    assert_eq!(proxied["auth_ok"], true, "{proxied}");
-    assert_eq!(proxied["cookie_ok"], true, "{proxied}");
+    assert_eq!(proxied["auth_ok"], true);
+    assert_eq!(proxied["cookie_ok"], true);
 
     // cookie_value only applies to http_upstream Services.
     h.post(
@@ -997,8 +993,7 @@ async fn wave4_shared_vault_security_regressions() {
             .as_array()
             .unwrap()
             .is_empty(),
-        "removed founder should not see pending approvals: {:?}",
-        alice_pending.body
+        "removed founder should not see pending approvals"
     );
     let alice_decide = h
         .decide(&approval_id, json!({"decision": "approve_once"}))
@@ -1761,7 +1756,7 @@ async fn password_change_keeps_pq_wrapped_vaults_and_revokes_other_sessions() {
     h.set_step_up_age(0).await;
 
     let changed = h.post(CHANGE, body).await.expect_status(StatusCode::OK);
-    assert_eq!(changed, json!({"changed": true}));
+    assert!(changed == json!({"changed": true}), "the reply differs");
 
     assert_eq!(h.get("/auth/me").await.status, StatusCode::OK);
     h.cookie = other;
@@ -2164,7 +2159,10 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     // The badge and the history do not need them.
     let light = h.get("/approvals?status=pending&view=summary").await;
     assert_eq!(light.body["approvals"][0]["id"], listed["id"]);
-    assert_eq!(light.body["approvals"][0]["call_args"], Value::Null);
+    assert!(
+        light.body["approvals"][0]["call_args"].is_null(),
+        "the arguments are still there"
+    );
     assert_eq!(light.body["approvals"][0]["full_args_available"], true);
     assert!(!light.body.to_string().contains(TAIL));
 
@@ -2201,7 +2199,10 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     // Lists leave decided requests light, while the request itself still shows everything.
     let list = h.get("/approvals").await.body["approvals"].clone();
     assert_eq!(list[0]["status"], "denied");
-    assert_eq!(list[0]["call_args"], Value::Null);
+    assert!(
+        list[0]["call_args"].is_null(),
+        "the arguments are still there"
+    );
     assert_eq!(list[0]["full_args_available"], true);
     let detail = h.get(&detail_path).await.body["approval"].clone();
     assert!(
@@ -2217,7 +2218,7 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     assert!(!audit.contains(TAIL) && !audit.contains("not-shown-in-history"));
     let purged = h.get(&detail_path).await.body["approval"].clone();
     for field in ["call_args", "call_args_canonical_json", "args_warnings"] {
-        assert_eq!(purged[field], Value::Null, "{field}");
+        assert!(purged[field].is_null(), "{field} is still there");
     }
     assert_eq!(purged["full_args_available"], false);
     assert!(
@@ -2254,7 +2255,10 @@ async fn arguments_are_out_of_reach_the_moment_their_request_expires() {
         let shown = h.get(&format!("/approvals/{}", expired.id)).await;
         let approval = &shown.body["approval"];
         assert_eq!(approval["full_args_available"], false);
-        assert_eq!(approval["args_warnings"], Value::Null);
+        assert!(
+            approval["args_warnings"].is_null(),
+            "the arguments are still there"
+        );
         assert!(!shown.body.to_string().contains("SENTINEL"));
     }
     let list = h.get("/approvals").await;
@@ -2296,7 +2300,10 @@ async fn a_request_whose_arguments_cannot_be_verified_can_only_be_denied() {
         .await
         .expect_status(StatusCode::OK);
     let find = |id: &ApprovalRequestId| find(&list, "approvals", "id", id.as_str()).clone();
-    assert_eq!(find(&good.id)["call_args"], json!({"zone": "good"}));
+    assert!(
+        find(&good.id)["call_args"] == json!({"zone": "good"}),
+        "the approver sees other arguments"
+    );
     assert_eq!(
         h.get("/approvals?status=denied").await.body["approvals"],
         json!([])
@@ -2309,7 +2316,7 @@ async fn a_request_whose_arguments_cannot_be_verified_can_only_be_denied() {
             assert_eq!(approval["integrity_error"], integrity_error);
             assert_eq!(approval["full_args_available"], false);
             for field in ["call_args", "call_args_canonical_json", "args_warnings"] {
-                assert_eq!(approval[field], Value::Null, "{field}");
+                assert!(approval[field].is_null(), "{field} is still there");
             }
             assert!(!approval.to_string().contains("swapped"));
         }
@@ -2602,8 +2609,8 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     let (actions, text) = seen.lock().unwrap()[0].clone();
     assert!(!text.contains("abc-in"), "the text holds what it must not");
     assert!(!text.contains("Bearer"), "the text holds what it must not");
-    assert!(text.contains("[REDACTED]"), "{text}");
-    assert!(text.contains("[Preview truncated"), "{text}");
+    assert!(text.contains("[REDACTED]"));
+    assert!(text.contains("[Preview truncated"));
     assert!(button_token(&actions, "Approve Once").is_none());
     assert!(button_token(&actions, "Deny").is_some());
 
@@ -2817,7 +2824,10 @@ async fn corrupt_requests_use_up_the_budget_of_a_list_like_any_other() {
     assert_eq!(fields("integrity_error"), [true, false, false]);
     assert_eq!(fields("full_args_available"), [false, true, true]);
     let rest = h.get(&format!("/approvals/{}", ids[0])).await;
-    assert_eq!(rest.body["approval"]["call_args"], json!({ "i": 0 }));
+    assert!(
+        rest.body["approval"]["call_args"] == json!({ "i": 0 }),
+        "the approver sees other arguments"
+    );
 }
 
 #[tokio::test]

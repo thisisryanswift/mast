@@ -246,18 +246,39 @@ impl Harness {
         password: &str,
         role: &str,
     ) -> (Cookie, String, String) {
-        let invite = self.post("/users/invites", json!({ "role": role })).await;
+        let registration = json!({ "username": username, "password": password });
+        self.register_invited(json!({ "role": role }), registration, role)
+            .await
+    }
+
+    /// Like [`Harness::invite_user`], with an invite that names nothing but the address it is
+    /// for. The role is left to the server, which has to choose `member`.
+    pub async fn invite_user_by_email(
+        &mut self,
+        username: &str,
+        password: &str,
+        email: &str,
+    ) -> (Cookie, String, String) {
+        let registration = json!({ "username": username, "password": password, "email": email });
+        self.register_invited(json!({ "email": email }), registration, "member")
+            .await
+    }
+
+    async fn register_invited(
+        &mut self,
+        invite: Value,
+        mut registration: Value,
+        expected_role: &str,
+    ) -> (Cookie, String, String) {
+        let invite = self.post("/users/invites", invite).await;
         let invite = invite.expect_status(StatusCode::CREATED);
         let token = invite["invite_token"].as_str();
-        let token = token.expect("a string invite token");
+        registration["invite_token"] = token.expect("a string invite token").into();
+        registration["display_name"] = registration["username"].clone();
         let admin = self.cookie.take();
-        let registration = json!({
-            "invite_token": token, "username": username,
-            "display_name": username, "password": password,
-        });
         let body = self.post("/auth/register", registration).await;
         let body = body.expect_status(StatusCode::CREATED);
-        assert_eq!(body["user"]["role"], role);
+        assert_eq!(body["user"]["role"], expected_role);
         let cookie = std::mem::replace(&mut self.cookie, admin);
         assert!(cookie.is_some());
         (cookie, id_of(&body["user"]), id_of(&body["default_vault"]))
@@ -316,7 +337,7 @@ impl Harness {
     pub async fn assert_audit_valid(&mut self) {
         let verified = self.post("/audit/verify", json!({})).await;
         let verified = verified.expect_status(StatusCode::OK);
-        assert_eq!(verified["valid"], true, "{verified:?}");
+        assert_eq!(verified["valid"], true);
     }
 }
 

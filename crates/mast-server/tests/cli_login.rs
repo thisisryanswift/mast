@@ -150,7 +150,7 @@ impl Harness {
         let audit = self.get_as("/audit", self.browser_cookie()).await;
         audit.body["events"]
             .as_array()
-            .unwrap_or_else(|| panic!("{}", audit.body))
+            .expect("audit response should contain an events array")
             .iter()
             .filter(|event| event["event_type"] == event_type)
             .cloned()
@@ -190,12 +190,18 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
 
     let pending = server.poll(&login, VERIFIER).await;
     assert_eq!(pending.status, StatusCode::OK);
-    assert_eq!(pending.body, json!({ "status": "pending" }));
+    assert!(
+        pending.body == json!({ "status": "pending" }),
+        "the login is not just pending"
+    );
     assert!(pending.cookie().is_none());
 
     let approved = server.decide_login("approve", &login).await;
     assert_eq!(approved.status, StatusCode::OK);
-    assert_eq!(approved.body, json!({ "status": "approved" }));
+    assert!(
+        approved.body == json!({ "status": "approved" }),
+        "the login is not just approved"
+    );
     assert!(approved.cookie().is_none());
 
     // Neither a wrong verifier nor a second approval disturbs the waiting session.
@@ -233,7 +239,7 @@ async fn an_approved_login_gives_the_verifier_holder_a_session_exactly_once() {
     let events = server.audit_events("cli_login_approved").await;
     assert_eq!(events.len(), 1);
     let event = events[0].to_string();
-    assert!(event.contains("test laptop"), "{event}");
+    assert!(event.contains("test laptop"));
     for secret in [VERIFIER, &cookie[13..], &login.id, &login.code] {
         assert!(!event.contains(secret), "a secret is in the Audit Event");
     }
