@@ -87,12 +87,7 @@ export class MastAdminClient {
   }
   me() {
     // `passkeys` is always sent, but not required: this answer had no such field before.
-    return this.#get<{
-      user: T.UserDto;
-      passkeys?: T.PasskeyDto[];
-      mfa?: T.MfaStatusDto;
-      step_up_valid_until: number | null;
-    }>("/auth/me");
+    return this.#get<Omit<T.MeResponse, "passkeys"> & { passkeys?: T.PasskeyDto[] }>("/auth/me");
   }
   stepUpPassword(password: string) {
     return this.#post<T.StepUpResponse>("/auth/step-up/password", { password });

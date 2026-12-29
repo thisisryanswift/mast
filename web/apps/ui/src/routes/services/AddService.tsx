@@ -20,7 +20,7 @@ import type {
   ServiceKind,
   VaultDto,
 } from "@/lib/types";
-import { OAuthClientFields, oauthClientInput } from "./OAuthClientFields";
+import { OAuthClientFields, createOAuthClientInput } from "./OAuthClientFields";
 import { SshCaKeyPanel } from "./SshCaKey";
 
 type McpAuthChoice = "oauth_dcr" | "oauth_static" | "static_bearer" | "static_header";
@@ -108,7 +108,7 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
         case "oauth_dcr":
           return { ...base, auth_mode: "oauth21" };
         case "oauth_static":
-          return { ...base, auth_mode: "oauth21", oauth_client: oauthClientInput(f) };
+          return { ...base, auth_mode: "oauth21", oauth_client: createOAuthClientInput(f) };
         case "static_bearer":
           return { ...base, auth_mode: "static_bearer", static_secret: { value: f.secret } };
         case "static_header":
@@ -133,7 +133,7 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
           return { ...base, auth_mode: "static_header", static_secret: { header_name: f.header_name.trim(), value: f.secret, ...cookie } };
         case "oauth21":
           // Empty client ID → Dynamic Client Registration on Connect.
-          return { ...base, auth_mode: "oauth21", ...(f.client_id.trim() ? { oauth_client: oauthClientInput(f) } : {}) };
+          return { ...base, auth_mode: "oauth21", ...(f.client_id.trim() ? { oauth_client: createOAuthClientInput(f) } : {}) };
         case "http_basic":
           return { ...base, auth_mode: "http_basic", generic_login: { username: f.basic_username.trim(), password: f.secret } };
       }

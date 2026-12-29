@@ -69,6 +69,19 @@ describe("buildCreateServiceRequest", () => {
     expect(fixed.oauth_client).toEqual({ client_id: "cid", scopes: ["read", "write"] });
   });
 
+  it.each([
+    ["mcp_remote", { auth: "oauth_static" }],
+    ["http_upstream", { http_auth: "oauth21" }],
+  ] as const)("%s refuses an OAuth client with HTTP Basic but no secret", (service_kind, auth) => {
+    const form = { ...base, ...auth, service_kind, upstream_url: "https://x.test", client_id: "cid", token_auth_method: "basic" as const };
+    expect(() => buildCreateServiceRequest(form)).toThrow(/http basic.*requires a client secret/i);
+    expect(buildCreateServiceRequest({ ...form, client_secret: "cs" }).oauth_client).toEqual({
+      client_id: "cid",
+      client_secret: "cs",
+      token_auth_method: "basic",
+    });
+  });
+
   it("http_upstream with HTTP Basic sends a login, not a static secret", () => {
     const r = buildCreateServiceRequest({ ...base, service_kind: "http_upstream", upstream_url: "https://x.test", http_auth: "http_basic", basic_username: "svc", secret: "pw" });
     expect(r).toMatchObject({ auth_mode: "http_basic", generic_login: { username: "svc", password: "pw" } });
@@ -112,6 +125,38 @@ describe("AddServiceDialog", () => {
     const dialog = await screen.findByRole("dialog", { name: /ssh ca ready/i });
     expect(await within(dialog).findByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 AAAAC3Nza mast-ca");
     expect(within(dialog).getAllByText(/TrustedUserCAKeys/).length).toBeGreaterThan(0);
+  });
+
+  it("does not submit an OAuth client with HTTP Basic until it has a secret", async () => {
+    const api = stubApi({ createService: async () => ({ service: service() }) });
+    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
+    await userEvent.type(screen.getByLabelText("Display name"), "Mail");
+    await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://mcp.example.com/mcp");
+    await userEvent.selectOptions(screen.getByLabelText("Authentication"), "oauth_static");
+    await userEvent.type(screen.getByLabelText("Client ID"), "cid");
+    expect(screen.getByLabelText("Client secret (optional)")).not.toBeRequired();
+    await userEvent.selectOptions(screen.getByLabelText("Token auth method"), "basic");
+
+    expect(screen.getByLabelText("Client secret")).toBeRequired();
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    expect(api.createService).not.toHaveBeenCalled();
+
+    await userEvent.type(screen.getByLabelText("Client secret"), "cs");
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    expect(api.createService).toHaveBeenCalledWith(
+      vault().id,
+      expect.objectContaining({ oauth_client: { client_id: "cid", client_secret: "cs", token_auth_method: "basic" } }),
+    );
+  });
+
+  it("asks for no secret while an HTTP Service without a client ID registers its own client", async () => {
+    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
+    await userEvent.click(screen.getByRole("radio", { name: /http/i }));
+    await userEvent.selectOptions(screen.getByLabelText("Credential injection"), "oauth21");
+    await userEvent.selectOptions(screen.getByLabelText("Token auth method"), "basic");
+    expect(screen.getByLabelText("Client secret (optional)")).not.toBeRequired();
+    await userEvent.type(screen.getByLabelText(/client id/i), "cid");
+    expect(screen.getByLabelText("Client secret")).toBeRequired();
   });
 
   it("generic login: break-glass toggle is off by default and must be explicitly enabled", async () => {

@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { splitList } from "@/lib/format";
-import type { OAuthClientInput } from "@/lib/types";
+import type { CreateOAuthClientInput, PatchOAuthClientInput } from "@/lib/types";
 
 /** A pre-registered OAuth client as typed. */
 export type OAuthClientForm = {
@@ -15,18 +15,35 @@ export type OAuthClientForm = {
   issuer: string;
 };
 
-/** The request for `form`. What was left blank is omitted, so that the server's default applies. */
-export function oauthClientInput(form: OAuthClientForm): OAuthClientInput {
+/** What was left blank is omitted, so that the server's default applies. */
+function commonInput(form: OAuthClientForm) {
   const scopes = splitList(form.scopes);
   const [authorize_url, token_url, issuer] = [form.authorize_url.trim(), form.token_url.trim(), form.issuer.trim()];
   return {
     client_id: form.client_id.trim(),
-    ...(form.client_secret ? { client_secret: form.client_secret } : {}),
     ...(scopes.length ? { scopes } : {}),
     ...(authorize_url ? { authorize_url } : {}),
     ...(token_url ? { token_url } : {}),
     ...(issuer ? { issuer } : {}),
-    ...(form.token_auth_method === "basic" ? { token_auth_method: "basic" as const } : {}),
+  };
+}
+
+/** The client of a new Service. Throws for HTTP Basic without a secret, which the server refuses. */
+export function createOAuthClientInput(form: OAuthClientForm): CreateOAuthClientInput {
+  const common = commonInput(form);
+  const { client_secret } = form;
+  if (form.token_auth_method === "post") return { ...common, ...(client_secret ? { client_secret } : {}) };
+  if (!client_secret) throw new Error("HTTP Basic token authentication requires a Client secret.");
+  return { ...common, client_secret, token_auth_method: "basic" };
+}
+
+/** A changed client, which can keep the secret stored for it. */
+export function patchOAuthClientInput(form: OAuthClientForm, keepSecret: boolean): PatchOAuthClientInput {
+  if (!keepSecret) return createOAuthClientInput(form);
+  return {
+    ...commonInput(form),
+    preserve_client_secret: true,
+    ...(form.token_auth_method === "basic" ? { token_auth_method: "basic" } : {}),
   };
 }
 
@@ -45,14 +62,16 @@ export function OAuthClientFields({
   /** Replaces the plain secret field, for a client that may already have one stored. */
   secret?: ReactNode;
 }) {
+  // Without a client ID there is no client to authenticate: MAST registers its own.
+  const secretRequired = value.token_auth_method === "basic" && Boolean(clientIdRequired || value.client_id.trim());
   return (
     <>
       <Field label={clientIdLabel}>
         {(id) => <Input id={id} required={clientIdRequired} value={value.client_id} onChange={(e) => onChange({ client_id: e.target.value })} />}
       </Field>
       {secret ?? (
-        <Field label="Client secret (optional)">
-          {(id) => <Input id={id} type="password" autoComplete="off" value={value.client_secret} onChange={(e) => onChange({ client_secret: e.target.value })} />}
+        <Field label={secretRequired ? "Client secret" : "Client secret (optional)"}>
+          {(id) => <Input id={id} type="password" autoComplete="off" required={secretRequired} value={value.client_secret} onChange={(e) => onChange({ client_secret: e.target.value })} />}
         </Field>
       )}
       <Field label="Scopes" hint="Space or comma separated">

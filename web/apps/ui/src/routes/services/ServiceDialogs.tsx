@@ -19,7 +19,7 @@ import type {
   ServiceDto,
 } from "@/lib/types";
 import { BreakGlassToggle } from "./AddService";
-import { OAuthClientFields, oauthClientInput } from "./OAuthClientFields";
+import { OAuthClientFields, patchOAuthClientInput } from "./OAuthClientFields";
 import { SshCaKeyPanel } from "./SshCaKey";
 
 /** Which credential shape `PUT /services/:id/credential` expects for this Service. */
@@ -164,13 +164,7 @@ function EditServicePanel({
       if (!f.client_id.trim()) {
         throw new Error("Client ID is required when configuring or updating static OAuth client credentials.");
       }
-      if (f.token_auth_method === "basic" && !f.client_secret && !willKeepExistingSecret) {
-        throw new Error("HTTP Basic token authentication requires a Client secret.");
-      }
-      b.oauth_client = {
-        ...oauthClientInput(f),
-        ...(willKeepExistingSecret ? { preserve_client_secret: true } : {}),
-      };
+      b.oauth_client = patchOAuthClientInput(f, willKeepExistingSecret);
     }
 
     if (Object.keys(b).length === 0) return close();

@@ -463,6 +463,9 @@ export type GenericLoginInput = {
 /**
  * `http_upstream` injection & egress settings persisted in `service.config_json`
  * (header prefix, cookie / placeholder substitution, explicit SSRF allowlist).
+ *
+ * These are the contract's names. The server also takes the proxy's own `inject_prefix` for
+ * `header_prefix` and `allow_cidrs` for `allowed_cidrs`, which mean the same and are not typed.
  */
 export type ProxyConfigInput = Partial<EgressPolicy> & {
   /** Overrides `static_secret.header_name`. */
@@ -483,16 +486,28 @@ export type McpProxyConfigInput = Partial<EgressPolicy> & {
   [K in Exclude<keyof ProxyConfigInput, keyof EgressPolicy>]?: never;
 };
 
-export type OAuthClientInput = {
+type OAuthClientFields = {
   client_id: string;
-  client_secret?: string;
-  preserve_client_secret?: boolean;
   scopes?: string[];
   authorize_url?: string;
   token_url?: string;
   issuer?: string;
-  token_auth_method?: "post" | "basic";
 };
+/** HTTP Basic sends the secret to the token endpoint, so it needs one. */
+type OAuthClientSecret =
+  | { token_auth_method?: "post"; client_secret?: string }
+  | { token_auth_method: "basic"; client_secret: string };
+
+/** The static OAuth client of a new Service. */
+export type CreateOAuthClientInput = OAuthClientFields & OAuthClientSecret & { preserve_client_secret?: never };
+
+/** Replaces the static OAuth client of a Service. Fields left out go back to their defaults. */
+export type PatchOAuthClientInput = OAuthClientFields &
+  (
+    | (OAuthClientSecret & { preserve_client_secret?: false })
+    /** Keeps the stored secret. Refused if there is none, or if `client_id` or `token_url` changes. */
+    | { preserve_client_secret: true; client_secret?: string; token_auth_method?: "post" | "basic" }
+  );
 
 type ServiceOptions = {
   mcp_transport?: McpTransport;
@@ -501,13 +516,18 @@ type ServiceOptions = {
   generic_login?: GenericLoginInput;
   /** Generate an Ed25519 OpenSSH CA key on creation. */
   generate_ssh_ca?: boolean;
-  oauth_client?: OAuthClientInput;
+  oauth_client?: CreateOAuthClientInput;
 };
 
 /** `Fields`, and no other option: the server refuses those that do not fit the Service. */
 type Only<Fields extends ServiceOptions> = Fields & { [K in Exclude<keyof ServiceOptions, keyof Fields>]?: never };
 
-type NewService = { slug: string; display_name: string; audit_redaction_mode: AuditRedactionMode };
+type NewService = {
+  slug: string;
+  display_name: string;
+  /** `truncated_scrubbed` if omitted. */
+  audit_redaction_mode?: AuditRedactionMode;
+};
 type WithHeader = { header_name: string };
 type WithoutCookie = { cookie_value?: never };
 
@@ -515,7 +535,7 @@ type McpFields = { mcp_transport?: McpTransport; proxy_config?: McpProxyConfigIn
 type NewMcpService = NewService & { service_kind: "mcp_remote"; upstream_url: string } & (
     | ({ auth_mode: "none" } & Only<McpFields>)
     /** Without `oauth_client`, MAST registers itself when the User connects. */
-    | ({ auth_mode: "oauth21" } & Only<McpFields & { oauth_client?: OAuthClientInput }>)
+    | ({ auth_mode: "oauth21" } & Only<McpFields & { oauth_client?: CreateOAuthClientInput }>)
     | ({ auth_mode: "static_bearer" } & Only<McpFields & { static_secret: StaticSecretInput & WithoutCookie }>)
     | ({ auth_mode: "static_header" } & Only<
         McpFields & { static_secret: StaticSecretInput & WithHeader & WithoutCookie }
@@ -527,7 +547,7 @@ type HttpFields = { proxy_config?: ProxyConfigInput; generic_login?: GenericLogi
 type NewHttpService = NewService & { service_kind: "http_upstream"; upstream_url: string } & (
     /** `static_secret` without an `auth_mode` is for a cookie or placeholder. */
     | ({ auth_mode: "none" } & Only<HttpFields & { static_secret?: StaticSecretInput }>)
-    | ({ auth_mode: "oauth21" } & Only<HttpFields & { oauth_client?: OAuthClientInput }>)
+    | ({ auth_mode: "oauth21" } & Only<HttpFields & { oauth_client?: CreateOAuthClientInput }>)
     | ({ auth_mode: "http_basic" } & Only<HttpFields & { generic_login: GenericLoginInput }>)
     | ({ auth_mode: "static_bearer" } & Only<HttpFields & { static_secret: StaticSecretInput }>)
     /** The header is named with the secret, or by `inject_header`. */
@@ -559,7 +579,7 @@ export type PatchServiceRequest = {
   audit_redaction_mode?: AuditRedactionMode;
   /** Merged with the saved settings. `mcp_remote` accepts only `McpProxyConfigInput`. */
   proxy_config?: ProxyConfigInput;
-  oauth_client?: OAuthClientInput;
+  oauth_client?: PatchOAuthClientInput;
   enabled?: boolean;
 };
 

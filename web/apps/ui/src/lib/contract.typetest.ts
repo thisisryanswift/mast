@@ -20,9 +20,12 @@ type RequestDiffers = {
 type OwnSignature = "login" | "mintToken" | "createInvite" | "oauthMetadata";
 
 const none = <T extends never>(): T[] => [];
-// The SDK's `me` leaves `passkeys` optional for older code. Otherwise it is the same.
 export const answers = none<Exclude<AnswerDiffers, "me">>();
-export const me: Same<Required<Answer<MastAdminClient["me"]>>, Required<Answer<ApiClient["me"]>>> = true;
+// The SDK's `me` leaves `passkeys` optional for older code. That is all that may differ.
+type SdkMe = Answer<MastAdminClient["me"]>;
+type UiMe = Answer<ApiClient["me"]>;
+export const me: Same<Omit<SdkMe, "passkeys">, Omit<UiMe, "passkeys">> = true;
+export const mePasskeys: Same<SdkMe["passkeys"], UiMe["passkeys"] | undefined> = true;
 export const requests = none<Exclude<RequestDiffers, OwnSignature>>();
 // Names both clients use, so that the checks above cannot pass for want of any.
 export const compared: Shared[] = ["me", "oauthStart", "listApprovals", "putGrantRules"];

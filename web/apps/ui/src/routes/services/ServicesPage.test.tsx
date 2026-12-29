@@ -266,6 +266,41 @@ describe("ServicesPage — management", () => {
     });
   });
 
+  it("switches a stored client to HTTP Basic without asking for its secret again", async () => {
+    const stored = service({
+      id: "td5",
+      display_name: "Todoist 5",
+      service_kind: "http_upstream",
+      auth_mode: "oauth21",
+      has_oauth_client: true,
+      oauth_client: {
+        client_id: "cid-existing",
+        has_client_secret: true,
+        scopes: [],
+        authorize_url: "https://app.todoist.com/oauth/authorize",
+        token_url: "https://api.todoist.com/oauth/access_token",
+        issuer: null,
+        token_auth_method: "post",
+      },
+    });
+    const api = renderPage([stored], { patchService: async () => ({ service: stored }) });
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Todoist 5" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 5" });
+    await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
+    await userEvent.selectOptions(within(dialog).getByLabelText("Token auth method"), "basic");
+    await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
+
+    expect(api.patchService).toHaveBeenCalledWith("td5", {
+      oauth_client: {
+        client_id: "cid-existing",
+        preserve_client_secret: true,
+        authorize_url: "https://app.todoist.com/oauth/authorize",
+        token_url: "https://api.todoist.com/oauth/access_token",
+        token_auth_method: "basic",
+      },
+    });
+  });
+
   it("never sends preserve_client_secret when token_url changes on an existing static OAuth client", async () => {
     const prefilled = service({
       id: "td4",

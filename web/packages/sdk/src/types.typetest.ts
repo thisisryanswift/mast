@@ -16,6 +16,7 @@ import type {
   MfaMethod,
   NotificationChannelDto,
   PatchGrantRequest,
+  PatchServiceRequest,
   PolicyPreviewRequest,
   PolicyRuleInput,
   ProxyConfigInput,
@@ -170,6 +171,42 @@ export const httpWithoutLogin: CreateServiceRequest = { ...http, auth_mode: "htt
 export const httpUnusedClient: CreateServiceRequest = { ...http, auth_mode: "none", ...client };
 // @ts-expect-error the server refuses members it does not know
 export const httpUnknown: CreateServiceRequest = { ...http, auth_mode: "none", proxy_config: { follow_redirects: true } };
+
+// OAuth clients. HTTP Basic sends the secret, so there has to be one.
+const oauth = { ...http, auth_mode: "oauth21" } as const;
+export const newClients: CreateServiceRequest[] = [
+  { ...oauth, oauth_client: { client_id: "c", token_auth_method: "post" } },
+  { ...oauth, oauth_client: { client_id: "c", client_secret: "x" } },
+  { ...oauth, oauth_client: { client_id: "c", client_secret: "x", token_auth_method: "basic" } },
+  { ...mcp, auth_mode: "oauth21", oauth_client: { client_id: "c", client_secret: "x", token_auth_method: "basic" } },
+];
+// @ts-expect-error HTTP Basic without a secret
+export const basicWithoutSecret: CreateServiceRequest = { ...oauth, oauth_client: { client_id: "c", token_auth_method: "basic" } };
+// @ts-expect-error for MCP too
+export const mcpBasicWithoutSecret: CreateServiceRequest = { ...mcp, auth_mode: "oauth21", oauth_client: { client_id: "c", token_auth_method: "basic" } };
+// @ts-expect-error a new Service has no stored secret to preserve
+export const preserveOnCreate: CreateServiceRequest = { ...oauth, oauth_client: { client_id: "c", preserve_client_secret: true } };
+
+export const patchedClients: PatchServiceRequest[] = [
+  { oauth_client: { client_id: "c" } },
+  { oauth_client: { client_id: "c", preserve_client_secret: true } },
+  { oauth_client: { client_id: "c", preserve_client_secret: true, token_auth_method: "basic" } },
+  { oauth_client: { client_id: "c", client_secret: "x", token_auth_method: "basic" } },
+];
+// @ts-expect-error HTTP Basic with neither a new nor the stored secret
+export const patchWithoutSecret: PatchServiceRequest = { oauth_client: { client_id: "c", token_auth_method: "basic" } };
+// @ts-expect-error saying outright that the stored one is not kept changes nothing
+export const patchDroppedSecret: PatchServiceRequest = { oauth_client: { client_id: "c", preserve_client_secret: false, token_auth_method: "basic" } };
+
+/** `audit_redaction_mode` has a default. */
+export const defaultRedaction: CreateServiceRequest = { slug: "s", display_name: "S", service_kind: "ssh_target", auth_mode: "none" };
+
+// The contract's names are typed. Its aliases, the proxy's own names, mean the same and are not.
+export const contractNames: ProxyConfigInput = { header_prefix: "Token ", allowed_cidrs: ["2001:db8::/64"] };
+// @ts-expect-error use `header_prefix`
+export const prefixAlias: ProxyConfigInput = { inject_prefix: "Token " };
+// @ts-expect-error use `allowed_cidrs`
+export const cidrsAlias: ProxyConfigInput = { allow_cidrs: ["2001:db8::/64"] };
 
 export const otherServices: CreateServiceRequest[] = [
   { ...ssh, auth_mode: "ssh_ca", generate_ssh_ca: true },
