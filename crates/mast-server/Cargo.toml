@@ -45,9 +45,8 @@ zeroize.workspace = true
 [dev-dependencies]
 aws-lc-rs = "1"
 mast-server = { path = ".", features = ["test-support"] }
+mast-store = { workspace = true, features = ["test-support"] }
 rcgen.workspace = true
 rustls.workspace = true
-# Damages stored rows in tests, which the repository traits cannot do.
-sqlx.workspace = true
 tokio-rustls.workspace = true
 uuid.workspace = true

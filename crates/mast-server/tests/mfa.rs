@@ -12,13 +12,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mast_core::{CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserSession, now_ms};
 use mast_crypto::totp_code_for_step;
 use mast_mcp::{OAuth21ClientSecretPayload, OAuth21TokenPayload};
-use mast_store::{MfaRepo, OAuthFlowRepo, ServiceRepo, SqliteStore, UserRepo};
+use mast_store::{MfaRepo, MfaTestSupport, OAuthFlowRepo, ServiceRepo, UserRepo};
 use reqwest::header::CACHE_CONTROL;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::Connection;
-use sqlx::sqlite::SqliteConnection;
 
 mod common;
 use common::{Harness, PASSWORD, extract_session_cookie};
@@ -1561,10 +1559,7 @@ async fn a_password_change_ends_login_challenges_for_every_factor() {
 /// ahead without knowing. That includes turning the policy off, which always needs a strong one.
 #[tokio::test]
 async fn the_login_policy_does_not_change_while_the_totp_row_is_unreadable() {
-    let dir = std::env::temp_dir().join(format!("mast-mfa-test-{}", SessionId::new()));
-    std::fs::create_dir(&dir).unwrap();
-    let url = format!("sqlite://{}", dir.join("mast.db").display());
-    let mut h = Harness::start_with(SqliteStore::connect(&url).await.unwrap()).await;
+    let mut h = Harness::start().await;
     let (user_id, _) = h.setup_admin().await;
     let passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
     enroll_both_factors(&mut h, &passkey).await;
@@ -1572,14 +1567,12 @@ async fn the_login_policy_does_not_change_while_the_totp_row_is_unreadable() {
     let enabled = h.req(Method::POST, "/auth/mfa/policy", policy(true)).await;
     assert_eq!(enabled.status, StatusCode::OK);
 
-    let mut db = SqliteConnection::connect(&url).await.unwrap();
-    let mut set_suite = async |suite: &str| {
-        let updated = sqlx::query("UPDATE user_totp SET suite_id = ?")
-            .bind(suite)
-            .execute(&mut db)
+    let store = h.state.store.clone();
+    let set_suite = async |suite: &str| {
+        store
+            .overwrite_totp_suite_id(&user_id, suite)
             .await
             .unwrap();
-        assert_eq!(updated.rows_affected(), 1);
     };
     let token = h.cookie.as_deref().unwrap().split_once('=').unwrap().1;
     let hash = mast_server::auth::hash_token(token);
@@ -1619,5 +1612,4 @@ async fn the_login_policy_does_not_change_while_the_totp_row_is_unreadable() {
     let disabled = h.req(Method::POST, "/auth/mfa/policy", policy(false)).await;
     assert_eq!(disabled.status, StatusCode::OK);
     assert_eq!(updates(&mut h).await, [json!(false), json!(true)]);
-    std::fs::remove_dir_all(dir).unwrap();
 }

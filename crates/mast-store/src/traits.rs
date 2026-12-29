@@ -820,6 +820,16 @@ pub trait MfaRepo: Send + Sync {
     ) -> MastResult<bool>;
 }
 
+/// Damage that no other trait can do to a stored TOTP secret, for testing that callers fail
+/// closed. Never part of a production build.
+#[cfg(feature = "test-support")]
+#[async_trait]
+pub trait MfaTestSupport: Send + Sync {
+    /// Stores any text as the `suite_id` of the User's TOTP secret. Reading the secret fails
+    /// until it is a known suite again. `NotFound` if the User has none.
+    async fn overwrite_totp_suite_id(&self, user_id: &UserId, suite_id: &str) -> MastResult<()>;
+}
+
 /// Every repository, for callers that want a single `Arc<dyn Store>`.
 pub trait Store:
     UserRepo

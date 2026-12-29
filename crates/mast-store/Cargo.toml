@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# `MfaTestSupport`, which damages stored rows. Enable it in [dev-dependencies] only.
+test-support = []
+
 [dependencies]
 async-trait.workspace = true
 mast-core.workspace = true
