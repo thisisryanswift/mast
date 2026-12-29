@@ -1486,6 +1486,32 @@ async fn a_static_credential_is_checked_and_audited_as_of_the_end_of_the_hold() 
         if expires {
             assert!(matches!(reply, Err(MastError::UpstreamAuth(_))));
             assert_eq!((calls, event.decision), (0, AuditDecision::Deny));
+            // The approval is still good: once the Credential works, the same call runs on it.
+            let leases = async || {
+                let grant = &fixture.grant.id;
+                let leases = fixture.store.list_active_leases(grant, "review", now_ms());
+                leases.await.unwrap()
+            };
+            let lease = leases().await.pop().unwrap();
+            assert_eq!(lease.remaining_uses, Some(1));
+            let expires_at = Some(now_ms() + 60_000);
+            let stored = fixture
+                .oauth
+                .store_credential(service, kind, &secret, expires_at, now_ms())
+                .await
+                .unwrap();
+            // Its own hook asks for approval, which is not needed.
+            let request = fixture.request(Method::POST, tool_call("review"));
+            let retried = fixture.gateway.handle_streamable_http(request).await;
+            let retried = json_body(retried.unwrap()).await;
+            assert_eq!(retried["result"]["account"], "primary");
+            assert!(fixture.hook.calls.lock().await.is_empty());
+            assert!(leases().await.is_empty());
+            let events = fixture.store.list_all_audit_events_ordered().await.unwrap();
+            let allowed = events.last().unwrap();
+            assert_eq!(allowed.decision, AuditDecision::Allow);
+            assert_eq!(allowed.credential_id, Some(stored.id));
+            assert!(allowed.sanitized_meta_json.contains(lease.id.as_str()));
         } else {
             assert_eq!(
                 json_body(reply.unwrap()).await["result"]["account"],

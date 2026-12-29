@@ -4,7 +4,7 @@ use mast_access::agent::bearer_token;
 use mast_core::*;
 use mast_jit::{
     CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, PendingApproval,
-    decide_capability,
+    PreparedCredential, decide_capability,
 };
 use mast_policy::is_reserved_tool_name;
 use mast_store::Store;
@@ -21,14 +21,8 @@ pub(super) enum Inspection {
     Forward,
     List(Vec<PolicyRule>),
     Catalog(CatalogKind),
-    Tool {
-        event: &'static str,
-        capability: String,
-        record: CallRecord,
-        auth: UpstreamAuthHeader,
-        /// When the call was cleared to run, which can be long after it was made.
-        now_ms: i64,
-    },
+    /// A call that was allowed and recorded, with what it authenticates with upstream.
+    Tool(UpstreamAuthHeader),
     Refusal(McpHttpResponse),
 }
 
@@ -83,51 +77,33 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             event_type: event,
             now_ms: req.now_ms,
         };
-        let decision = decide_capability(&*self.store, &self.keyring, &*self.jit, &call).await?;
-        let record = match decision {
-            CapabilityDecision::Allowed(record) => record,
-            CapabilityDecision::Denied(denial) => {
-                return Ok(Inspection::Refusal(rpc.refuse(denied(denial))));
-            }
+        let prepare = async || {
+            let now = now_ms().max(req.now_ms);
+            let auth = self
+                .oauth
+                .get_valid_upstream_auth_header(&access.service, now)
+                .await?;
+            Ok(PreparedCredential {
+                credential_id: auth.credential_id.clone(),
+                payload: auth,
+            })
+        };
+        let decision = decide_capability(&*self.store, &self.keyring, &*self.jit, &call, prepare);
+        Ok(match decision.await? {
+            CapabilityDecision::Allowed(call) => Inspection::Tool(call.payload),
+            CapabilityDecision::Denied(denial) => Inspection::Refusal(rpc.refuse(denied(denial)?)),
             CapabilityDecision::PendingApproval(approval) => {
-                return Ok(Inspection::Refusal(rpc.refuse(pending(approval))));
+                Inspection::Refusal(rpc.refuse(pending(approval)))
             }
-            CapabilityDecision::NotReady { error, .. } => return Err(error),
-        };
-        // The Credential may have expired while the call was held.
-        let now_ms = now_ms().max(req.now_ms);
-        let auth = self
-            .oauth
-            .get_valid_upstream_auth_header(&access.service, now_ms)
-            .await;
-        let (reason, error) = match auth {
-            Ok(auth) => {
-                return Ok(Inspection::Tool {
-                    event,
-                    capability,
-                    record,
-                    auth,
-                    now_ms,
-                });
-            }
-            Err(error @ MastError::VaultLocked(_)) => ("Vault locked", error),
-            Err(error) => ("Upstream Credential unavailable", error),
-        };
-        let outcome = AuditOutcome::tool(event, &capability, &record, AuditDecision::Deny, reason);
-        self.audit(access, now_ms, outcome).await?;
-        match error {
-            MastError::VaultLocked(_) => {
-                Ok(Inspection::Refusal(rpc.refuse(denied(Denial::VaultLocked))))
-            }
-            error => Err(error),
-        }
+        })
     }
 }
 
-/// The structured refusal an Agent gets as its tool result.
-fn denied(denial: Denial) -> Value {
+/// The structured refusal an Agent gets as its tool result. A Credential that does not work is
+/// no refusal, but an error of the gateway.
+fn denied(denial: Denial) -> MastResult<Value> {
     let policy = |reason: &str| json!({"mast_error": "policy_denied", "reason": reason});
-    match denial {
+    Ok(match denial {
         Denial::Policy { reason } => policy(&reason),
         Denial::Approval {
             reason,
@@ -139,7 +115,8 @@ fn denied(denial: Denial) -> Value {
         Denial::TokenLapsed | Denial::AccessWithdrawn => policy("Grant is no longer active"),
         Denial::ServiceChanged => policy("Service endpoint changed"),
         Denial::VaultLocked => json!({"mast_error": "vault_locked", "reason": "Vault is locked"}),
-    }
+        Denial::CredentialUnavailable(error) => return Err(error),
+    })
 }
 
 fn pending(approval: PendingApproval) -> Value {

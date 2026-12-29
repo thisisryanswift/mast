@@ -56,7 +56,7 @@ async fn concurrent_single_use_lease(s: SqliteStore) {
             capability: "delete_dns".to_string(),
             call_hash: Some(call_hash.clone()),
             remaining_uses: Some(1),
-            expires_at: T0 + 60_000,
+            expires_at: FAR_FUTURE,
             revoked_at: None,
             created_at: T0,
         },

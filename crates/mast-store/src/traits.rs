@@ -643,7 +643,8 @@ pub trait ApprovalRepo: Send + Sync {
     ///
     /// A lease matches if it is for this Grant + capability, unrevoked, unexpired, has
     /// uses remaining, and its `call_hash` is NULL or equals `call_hash`. Exact
-    /// call-bound leases are preferred over TTL leases. Returns the lease with its
+    /// call-bound leases are preferred over TTL leases. The expiry is checked inside the
+    /// transaction against the later of `now_ms` and the real clock. Returns the lease with its
     /// post-consumption `remaining_uses`, or `Ok(None)` if nothing matched.
     async fn try_consume_matching_lease(
         &self,

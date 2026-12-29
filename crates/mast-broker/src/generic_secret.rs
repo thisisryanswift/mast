@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use mast_core::*;
 use mast_crypto::VaultKeyRing;
 use mast_jit::{
-    CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, DisclosureCheck,
-    JitApprovalHook, PendingApproval, decide_capability,
+    CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, JitApprovalHook,
+    PendingApproval, PreparedCredential, Unprepared, decide_capability,
 };
 use mast_store::Store;
 use serde::{Deserialize, Serialize};
@@ -140,20 +140,9 @@ impl<S: Store> GenericSecretBroker<S> {
         // The reason is caller-controlled and can itself contain Credential material: approvers
         // can read it, but history, alerts and Audit Events only get its length.
         let summary = json!({ "reason_length": reason.len() });
-        let undecided = CallRecord::undecided(&summary, service.audit_redaction_mode);
         let grant = match self.checkout_grant(&access, &request).await {
             Ok(grant) => grant,
-            Err(error) => {
-                let refused = Err(error);
-                self.audit(&access, None, &undecided, &refused).await?;
-                return refused;
-            }
-        };
-        let login = StoredLogin {
-            store: &*self.store,
-            keyring: &self.keyring,
-            service: &service,
-            asked_at: now_ms,
+            Err(error) => return self.refuse(&access, &summary, error).await,
         };
         let call = CapabilityCall {
             token: request.token,
@@ -164,29 +153,19 @@ impl<S: Store> GenericSecretBroker<S> {
             capability: CAPABILITY,
             args: &CallArgs::new(json!({ "reason": reason })),
             summary_args: Some(&summary),
-            credential_use: CredentialUse::Disclosed(&login),
+            credential_use: CredentialUse::Disclosed,
             event_type: EVENT,
             now_ms,
         };
-        let decision = decide_capability(&*self.store, &self.keyring, jit, &call).await;
-        // A hold may have passed since.
-        let access = Access {
-            now_ms: login.now_ms(),
-            ..access
-        };
-        let (record, released) = match decision {
-            Ok(CapabilityDecision::Allowed(record)) => (record, login.release().await),
-            Ok(CapabilityDecision::NotReady { error, record }) => (record, Err(error)),
+        let prepare = || self.prepare(&service, now_ms);
+        match decide_capability(&*self.store, &self.keyring, jit, &call, prepare).await {
+            Ok(CapabilityDecision::Allowed(call)) => Ok(Checkout::Released(call.payload)),
             Ok(CapabilityDecision::PendingApproval(approval)) => {
-                return Ok(Checkout::PendingApproval(approval));
+                Ok(Checkout::PendingApproval(approval))
             }
-            Ok(CapabilityDecision::Denied(denial)) => return Err(refusal(denial)),
-            Err(error) => (undecided, Err(error)),
-        };
-        let credential_id = login.find().await.ok().map(|row| row.id);
-        self.audit(&access, credential_id, &record, &released)
-            .await?;
-        released
+            Ok(CapabilityDecision::Denied(denial)) => Err(refusal(denial)),
+            Err(error) => self.refuse(&access, &summary, error).await,
+        }
     }
 
     /// The Grant to check out with, if checkout is enabled at all and the request is valid.
@@ -209,70 +188,59 @@ impl<S: Store> GenericSecretBroker<S> {
         Ok(grant)
     }
 
-    async fn audit(
+    /// The login of `service`, if that may be disclosed at all.
+    async fn prepare(
+        &self,
+        service: &Service,
+        asked_at: i64,
+    ) -> Result<PreparedCredential<GenericLoginCheckout>, Unprepared> {
+        let row = credentials::find(&*self.store, service, CredentialKind::GenericLogin).await?;
+        let credential_id = Some(row.id.clone());
+        let now_ms = mast_core::now_ms().max(asked_at);
+        let login = credentials::read(&self.keyring, row, now_ms).and_then(
+            |mut login: GenericLoginPayload| {
+                if !login.allow_break_glass_checkout || login.password.is_empty() {
+                    return Err(forbidden());
+                }
+                Ok(GenericLoginCheckout {
+                    username: std::mem::take(&mut login.username),
+                    password: std::mem::take(&mut login.password),
+                    url: login.url.take(),
+                    custom_fields: std::mem::take(&mut login.custom_fields),
+                })
+            },
+        );
+        match login {
+            Ok(payload) => Ok(PreparedCredential {
+                credential_id,
+                payload,
+            }),
+            Err(error) => Err(Unprepared {
+                credential_id,
+                error,
+            }),
+        }
+    }
+
+    /// Records a request that never got to a decision.
+    async fn refuse(
         &self,
         access: &Access<'_>,
-        credential_id: Option<CredentialId>,
-        record: &CallRecord,
-        outcome: &MastResult<Checkout>,
-    ) -> MastResult<()> {
-        let mut meta = record.metadata();
+        summary: &Value,
+        error: MastError,
+    ) -> MastResult<Checkout> {
+        let mode = access.service.audit_redaction_mode;
+        let mut meta = CallRecord::undecided(summary, mode).metadata();
         meta["reason"] = json!("[REDACTED]");
+        let refused = Err(error);
+        let access = Access {
+            now_ms: mast_core::now_ms().max(access.now_ms),
+            ..*access
+        };
         access
-            .audit(
-                &*self.store,
-                EVENT,
-                credential_id,
-                CAPABILITY,
-                outcome,
-                meta,
-            )
-            .await
-    }
-}
-
-/// The generic login of a Service, which is only disclosed if it opts into that.
-struct StoredLogin<'a, S> {
-    store: &'a S,
-    keyring: &'a VaultKeyRing,
-    service: &'a Service,
-    asked_at: i64,
-}
-
-impl<S: Store> StoredLogin<'_, S> {
-    fn now_ms(&self) -> i64 {
-        mast_core::now_ms().max(self.asked_at)
-    }
-
-    async fn find(&self) -> MastResult<Credential> {
-        credentials::find(self.store, self.service, CredentialKind::GenericLogin).await
-    }
-
-    async fn read(&self) -> MastResult<GenericLoginPayload> {
-        let row = self.find().await?;
-        let payload: GenericLoginPayload = credentials::read(self.keyring, row, self.now_ms())?;
-        if !payload.allow_break_glass_checkout || payload.password.is_empty() {
-            return Err(forbidden());
-        }
-        Ok(payload)
-    }
-
-    /// Only for a call that was decided to be allowed.
-    async fn release(&self) -> MastResult<Checkout> {
-        let mut payload = self.read().await?;
-        Ok(Checkout::Released(GenericLoginCheckout {
-            username: std::mem::take(&mut payload.username),
-            password: std::mem::take(&mut payload.password),
-            url: payload.url.take(),
-            custom_fields: std::mem::take(&mut payload.custom_fields),
-        }))
-    }
-}
-
-#[async_trait::async_trait]
-impl<S: Store> DisclosureCheck for StoredLogin<'_, S> {
-    async fn ready(&self) -> MastResult<()> {
-        self.read().await.map(drop)
+            .audit(&*self.store, EVENT, None, CAPABILITY, &refused, meta)
+            .await?;
+        refused
     }
 }
 
@@ -290,6 +258,7 @@ fn refusal(denial: Denial) -> MastError {
         Denial::ServiceChanged => {
             MastError::Conflict("service endpoint changed concurrently; retry".into())
         }
-        Denial::VaultLocked => MastError::VaultLocked("vault was locked during checkout".into()),
+        Denial::VaultLocked => MastError::VaultLocked("vault is locked".into()),
+        Denial::CredentialUnavailable(error) => error,
     }
 }

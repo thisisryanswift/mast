@@ -8,8 +8,8 @@ pub mod hook;
 pub mod notify;
 
 pub use capability::{
-    CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial, DisclosureCheck,
-    decide_capability,
+    AuthorizedCall, CallRecord, CapabilityCall, CapabilityDecision, CredentialUse, Denial,
+    PreparedCredential, Unprepared, decide_capability,
 };
 pub use coordinator::{
     ApprovalBroadcastEvent, ApprovalStreamAction, ApprovalStreamEvent, DEFAULT_HOLD_WINDOW,

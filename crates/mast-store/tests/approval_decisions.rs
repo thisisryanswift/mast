@@ -442,6 +442,7 @@ async fn a_lease_for_a_resource_matches_its_uri_without_storing_it() {
     };
     reviewed.capability = URI.into();
     lease.capability = URI.into();
+    lease.expires_at = FAR_FUTURE;
     let decided = p.store.decide_approval_request(decision).await.unwrap();
     assert!(decided.is_some());
 

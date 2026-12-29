@@ -22,7 +22,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const NOW: i64 = 1_800_000_000_000;
+/// Later than the real clock, which expiries are checked against, too.
+const NOW: i64 = 4_000_000_000_000;
 const UPSTREAM_SECRET: &str = "fixture-upstream-credential";
 
 struct Fixture {
@@ -1411,6 +1412,7 @@ async fn a_checkout_that_cannot_be_served_keeps_its_lease_for_a_retry() {
         let decisions: Vec<_> = events.iter().map(|event| event.decision).collect();
         assert_eq!(decisions, [AuditDecision::Deny, AuditDecision::Allow]);
         assert!(events[1].sanitized_meta_json.contains(lease.id.as_str()));
+        assert!(events[1].credential_id.is_some(), "{unready:?}");
         assert!(!format!("{events:?}").contains(UPSTREAM_SECRET));
     }
 }

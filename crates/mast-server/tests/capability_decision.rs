@@ -264,7 +264,10 @@ impl World {
             sanitized_args_json: "{}".into(),
             full_args_enc: None,
             status: ApprovalStatus::Approved,
-            decision_scope: Some(DecisionScope::Once),
+            decision_scope: Some(match exact_reason {
+                Some(_) => DecisionScope::Once,
+                None => DecisionScope::Lease,
+            }),
             decided_by_user_id: Some(self.owner.clone()),
             decided_at: Some(now_ms()),
             consumed_at: None,
@@ -389,10 +392,18 @@ async fn a_single_use_lease_runs_exactly_one_of_two_racing_calls() {
         world.rules(&[PolicyEffect::Ask]).await;
         let lease = world.lease(Some("incident")).await;
         let (a, b) = (world.call("incident"), world.call("incident"));
-        // The loser asks for an approval of its own.
-        let request = world.wait_for_request(&[&a, &b]).await;
-        world.decide(&request.id, DecisionAction::Deny).await;
+        // The loser asks for an approval of its own, except for a checkout that already saw the
+        // Lease: that one is refused. Which it is depends on how close the race was.
+        while !(a.is_finished() && b.is_finished()) {
+            let last = world.approvals().await.pop();
+            if let Some(last) = last.filter(|last| last.status == ApprovalStatus::Pending) {
+                world.decide(&last.id, DecisionAction::Deny).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(caller == Caller::Checkout || world.approvals().await.len() == 1);
         let answers = [a.await.unwrap(), b.await.unwrap()];
+        assert!(answers.contains(&world.denied()), "{answers:?}");
         let executed = answers.iter().filter(|a| **a == Answer::Executed).count();
         assert_eq!((executed, world.executions()), (1, 1), "{answers:?}");
         let approval = world.approval(&lease.approval_request_id).await;
@@ -634,6 +645,8 @@ async fn a_checkout_without_a_credential_can_be_retried_on_the_same_lease() {
     assert_eq!(world.call("incident").await.unwrap(), Answer::Executed);
     let (_, meta) = world.call_events().await.pop().unwrap();
     assert_eq!(meta["lease_id"], lease.id.as_str());
+    let events = store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(events.last().unwrap().credential_id, Some(login.id));
     assert!(world.active_leases().await.is_empty());
     assert!(world.approvals().await.is_empty());
 }

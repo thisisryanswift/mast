@@ -119,6 +119,8 @@ impl SqliteStore {
         now_ms: i64,
     ) -> MastResult<Option<EphemeralLease>> {
         let mut tx = self.begin_immediate().await?;
+        // Waiting for the write lock can outlast the Lease.
+        let now_ms = mast_core::now_ms().max(now_ms);
         let candidate = sqlx::query(
             "SELECT * FROM ephemeral_leases WHERE grant_id = ?1 AND capability = ?2 \
              AND revoked_at IS NULL AND expires_at > ?3 \
