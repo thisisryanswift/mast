@@ -10,370 +10,29 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use mast_core::*;
-use mast_crypto::Key256;
-use mast_server::demo::DemoServers;
-use mast_server::{AppState, ServerConfig};
 use mast_store::{ServiceRepo, SqliteStore, VaultRepo};
-use reqwest::header::{CACHE_CONTROL, COOKIE, LOCATION, SET_COOKIE};
+use reqwest::header::{CACHE_CONTROL, SET_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-const PASSWORD: &str = "correct horse battery staple";
+mod common;
+use common::agents::{initialize, rpc, tool_call};
+use common::upstreams::{demo_servers, serve};
+use common::{Harness, PASSWORD, Reply, id_of, respond, spawn};
+
 const BOB_PASSWORD: &str = "bob's own account password";
 const CAROL_PASSWORD: &str = "carol's own account password";
 /// A throwaway OpenSSH user *public* key (no private material).
 const AGENT_SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyoQOmbsFI4Oym0wkeuL70/J2ECo90BRdVL agent@example.test";
 
-type Cookie = Option<String>;
-
-struct Harness {
-    base: String,
-    client: reqwest::Client,
-    cookie: Cookie,
-    state: AppState,
-    _server: tokio::task::JoinHandle<()>,
-}
-
-#[derive(Debug)]
-struct Reply {
-    status: StatusCode,
-    headers: reqwest::header::HeaderMap,
-    body: Value,
-}
-
-impl Harness {
-    async fn start() -> Self {
-        Self::with_store(SqliteStore::connect_in_memory().await.unwrap()).await
-    }
-
-    async fn with_store(store: SqliteStore) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let mut config = ServerConfig::new(base.clone());
-        config.jit_hold = Duration::from_secs(20);
-        let state = AppState::new(Arc::new(store), Key256::generate(), config).unwrap();
-        let server_state = state.clone();
-        let server = tokio::spawn(async move {
-            mast_server::serve(listener, server_state).await.unwrap();
-        });
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        Self {
-            base,
-            client,
-            cookie: None,
-            state,
-            _server: server,
-        }
-    }
-
-    async fn send(&mut self, method: Method, path: &str, body: Option<Value>, csrf: bool) -> Reply {
-        let mut request = self.client.request(method, format!("{}{path}", self.base));
-        if csrf {
-            request = request.header("X-MAST-CSRF", "1");
-        }
-        if let Some(cookie) = &self.cookie {
-            request = request.header(COOKIE, cookie);
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().await.unwrap();
-        if let Some(cookie) = session_cookie(response.headers()) {
-            self.cookie = (cookie != "mast_session=").then_some(cookie);
-        }
-        to_reply(response).await
-    }
-
-    async fn get(&mut self, path: &str) -> Reply {
-        self.send(Method::GET, path, None, false).await
-    }
-
-    async fn post(&mut self, path: &str, body: Value) -> Reply {
-        self.send(Method::POST, path, Some(body), true).await
-    }
-
-    async fn patch(&mut self, path: &str, body: Value) -> Reply {
-        self.send(Method::PATCH, path, Some(body), true).await
-    }
-
-    async fn delete(&mut self, path: &str) -> Reply {
-        self.send(Method::DELETE, path, None, true).await
-    }
-
-    /// Admin `alice` + default `personal` Vault. Returns the Vault ID.
-    async fn setup_alice(&mut self) -> String {
-        let reply = self
-            .post(
-                "/api/v1/auth/setup",
-                json!({"username": "alice", "display_name": "Alice", "email": "alice@example.test", "password": PASSWORD}),
-            )
-            .await;
-        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
-        reply.body["default_vault"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
-
-    /// Admin (current session) invites `username`, who registers and is logged in.
-    /// Restores the admin session; returns `(cookie, user_id, default_vault_id)`.
-    async fn invite_user(&mut self, username: &str, password: &str) -> (Cookie, String, String) {
-        self.invite_user_with_role(username, password, "member")
-            .await
-    }
-
-    async fn invite_user_with_role(
-        &mut self,
-        username: &str,
-        password: &str,
-        role: &str,
-    ) -> (Cookie, String, String) {
-        let admin = self.cookie.clone();
-        let invite = self
-            .post("/api/v1/users/invites", json!({ "role": role }))
-            .await;
-        assert_eq!(invite.status, StatusCode::CREATED, "{:?}", invite.body);
-        let token = invite.body["invite_token"].as_str().unwrap().to_owned();
-        self.cookie = None;
-        let registered = self
-            .post(
-                "/api/v1/auth/register",
-                json!({"invite_token": token, "username": username, "display_name": username, "password": password}),
-            )
-            .await;
-        assert_eq!(
-            registered.status,
-            StatusCode::CREATED,
-            "{:?}",
-            registered.body
-        );
-        let cookie = self.cookie.clone();
-        self.cookie = admin;
-        (
-            cookie,
-            registered.body["user"]["id"].as_str().unwrap().to_owned(),
-            registered.body["default_vault"]["id"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        )
-    }
-
-    async fn agent_with_token(&mut self, slug: &str) -> (String, String) {
-        let agent = self
-            .post(
-                "/api/v1/agents",
-                json!({"slug": slug, "display_name": slug}),
-            )
-            .await;
-        assert_eq!(agent.status, StatusCode::CREATED, "{:?}", agent.body);
-        let agent_id = agent.body["agent"]["id"].as_str().unwrap().to_owned();
-        let minted = self
-            .post(
-                &format!("/api/v1/agents/{agent_id}/tokens"),
-                json!({"label": "test"}),
-            )
-            .await;
-        assert_eq!(minted.status, StatusCode::CREATED, "{:?}", minted.body);
-        (
-            agent_id,
-            minted.body["plaintext_token"].as_str().unwrap().to_owned(),
-        )
-    }
-
-    async fn try_grant(&mut self, agent_id: &str, service_id: &str, rules: Value) -> Reply {
-        self.post(
-            "/api/v1/grants",
-            json!({"agent_id": agent_id, "service_id": service_id, "unknown_tool_action": "deny", "rules": rules}),
-        )
-        .await
-    }
-
-    async fn grant(&mut self, agent_id: &str, service_id: &str, rules: Value) -> Value {
-        let grant = self.try_grant(agent_id, service_id, rules).await;
-        assert_eq!(grant.status, StatusCode::CREATED, "{:?}", grant.body);
-        grant.body["grant"].clone()
-    }
-
-    /// Agent-plane request (Bearer, no cookies, no CSRF header).
-    async fn agent(&self, method: Method, path: &str, token: &str, body: Option<Value>) -> Reply {
-        let mut request = self
-            .client
-            .request(method, format!("{}{path}", self.base))
-            .bearer_auth(token);
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        to_reply(request.send().await.unwrap()).await
-    }
-
-    async fn mcp(&self, path: &str, token: &str, body: Value, session: Option<&str>) -> Reply {
-        let mut request = self
-            .client
-            .post(format!("{}{path}", self.base))
-            .header("Accept", "application/json, text/event-stream")
-            .bearer_auth(token)
-            .json(&body);
-        if let Some(session) = session {
-            request = request.header("mcp-session-id", session);
-        }
-        to_reply(request.send().await.unwrap()).await
-    }
-
-    /// `initialize` and return the MCP session ID.
-    async fn mcp_session(&self, path: &str, token: &str) -> String {
-        let init = self
-            .mcp(
-                path,
-                token,
-                rpc(
-                    1,
-                    "initialize",
-                    json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
-                ),
-                None,
-            )
-            .await;
-        assert_eq!(init.status, StatusCode::OK, "{path}: {:?}", init.body);
-        init.headers["mcp-session-id"].to_str().unwrap().to_owned()
-    }
-
-    /// Fires a (possibly held) `tools/call` in the background.
-    fn spawn_call(
-        &self,
-        path: &str,
-        token: &str,
-        session: &str,
-        name: &str,
-        args: Value,
-    ) -> tokio::task::JoinHandle<Reply> {
-        let client = self.client.clone();
-        let url = format!("{}{path}", self.base);
-        let (token, session, body) = (
-            token.to_owned(),
-            session.to_owned(),
-            tool_call(9, name, args),
-        );
-        tokio::spawn(async move {
-            to_reply(
-                client
-                    .post(url)
-                    .header("Accept", "application/json, text/event-stream")
-                    .header("mcp-session-id", session)
-                    .bearer_auth(token)
-                    .json(&body)
-                    .send()
-                    .await
-                    .unwrap(),
-            )
-            .await
-        })
-    }
-
-    /// `mcp_remote` Service against the demo upstream with OAuth 2.1 (DCR + PKCE).
-    async fn connect_dns(&mut self, demo: &DemoServers, vault_id: &str, slug: &str) -> String {
-        let dns = self
-            .post(
-                &format!("/api/v1/vaults/{vault_id}/services"),
-                json!({
-                    "slug": slug, "display_name": "Demo DNS", "service_kind": "mcp_remote",
-                    "upstream_url": demo.upstream.mcp_url(), "mcp_transport": "streamable_http",
-                    "auth_mode": "oauth21", "audit_redaction_mode": "truncated_scrubbed"
-                }),
-            )
-            .await;
-        assert_eq!(dns.status, StatusCode::CREATED, "{:?}", dns.body);
-        let dns_id = dns.body["service"]["id"].as_str().unwrap().to_owned();
-        let start = self
-            .post(
-                &format!("/api/v1/services/{dns_id}/oauth/start"),
-                json!({"callback_mode": "server_callback"}),
-            )
-            .await;
-        assert_eq!(start.status, StatusCode::OK, "{:?}", start.body);
-        let response = self
-            .client
-            .get(format!(
-                "{}&auto_approve=1",
-                start.body["authorize_url"].as_str().unwrap()
-            ))
-            .send()
-            .await
-            .unwrap();
-        let callback = response.headers()[LOCATION].to_str().unwrap().to_owned();
-        let done = self.client.get(&callback).send().await.unwrap();
-        assert_eq!(done.status(), StatusCode::SEE_OTHER);
-        dns_id
-    }
-}
-
-fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("mast_session="))
-        .map(|cookie| cookie.split(';').next().unwrap().to_owned())
-}
-
-async fn to_reply(response: reqwest::Response) -> Reply {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let text = response.text().await.unwrap();
-    let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
-    Reply {
-        status,
-        headers,
-        body,
-    }
-}
-
-async fn demo_servers() -> DemoServers {
-    DemoServers::start(
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-    )
-    .await
-    .unwrap()
-}
-
-fn rpc(id: u64, method: &str, params: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-}
-
-fn tool_call(id: u64, name: &str, arguments: Value) -> Value {
-    rpc(
-        id,
-        "tools/call",
-        json!({"name": name, "arguments": arguments}),
-    )
-}
-
 fn dns_record(name: &str) -> Value {
     json!({"zone": "example.com", "type": "TXT", "name": name, "content": "v01"})
 }
 
-async fn wait_for_pending(h: &mut Harness, service_slug: &str) -> Value {
-    for _ in 0..200 {
-        let list = h.get("/api/v1/approvals?status=pending").await;
-        if let Some(approval) = list.body["approvals"]
-            .as_array()
-            .and_then(|a| a.iter().find(|x| x["service_slug"] == service_slug))
-        {
-            return approval.clone();
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("no pending approval for {service_slug}");
-}
-
-async fn assert_audit_valid(h: &mut Harness) {
-    let verify = h.post("/api/v1/audit/verify", json!({})).await;
-    assert_eq!(verify.status, StatusCode::OK, "{:?}", verify.body);
-    assert_eq!(verify.body["valid"], true, "{:?}", verify.body);
+/// The ID of the User that the browser's session belongs to.
+async fn signed_in_user(h: &mut Harness) -> UserId {
+    let me = h.get("/auth/me").await.expect_status(StatusCode::OK);
+    UserId::from(id_of(&me["user"]).as_str())
 }
 
 fn find<'a>(list: &'a Value, key: &str, field: &str, value: &str) -> &'a Value {
@@ -382,7 +41,7 @@ fn find<'a>(list: &'a Value, key: &str, field: &str, value: &str) -> &'a Value {
         .unwrap()
         .iter()
         .find(|x| x[field] == value)
-        .unwrap_or_else(|| panic!("no {key} entry with {field} = {value}: {list}"))
+        .unwrap_or_else(|| panic!("no {key} entry with {field} = {value}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -393,70 +52,56 @@ fn find<'a>(list: &'a Value, key: &str, field: &str, value: &str) -> &'a Value {
 async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    h.setup_alice().await;
+    let (setup_id, _) = h.setup_admin().await;
     let alice = h.cookie.clone();
-    let alice_id = h.get("/api/v1/auth/me").await.body["user"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let alice_id = signed_in_user(&mut h).await;
+    assert_eq!(alice_id, setup_id);
     let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let (carol, carol_id, _) = h.invite_user("carol", CAROL_PASSWORD).await;
 
     // A ram_locked Team Vault needs no separate master password: it is PQ-wrapped to
     // Alice's own ML-KEM-768 + X25519 keypair.
-    let created = h
-        .post(
-            "/api/v1/vaults",
-            json!({"slug": "engineering", "display_name": "Engineering", "lock_policy": "ram_locked"}),
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let vault = created.body["vault"].clone();
+    let vault =
+        json!({"slug": "engineering", "display_name": "Engineering", "lock_policy": "ram_locked"});
+    let vault = h.create_vault(vault).await;
     assert_eq!(vault["my_role"], "owner");
     assert_eq!(vault["member_count"], 1);
     assert_eq!(vault["unmatched_host_policy"], "deny");
-    let eng = vault["id"].as_str().unwrap().to_owned();
+    let eng = id_of(&vault);
     let dns_id = h.connect_dns(&demo, &eng, "dns").await;
 
     // Alice adds Bob (editor) and Carol (member); each gets a PQ wrapper.
-    let members_path = format!("/api/v1/vaults/{eng}/members");
+    let members_path = format!("/vaults/{eng}/members");
     for (user, role) in [(&bob_id, "editor"), (&carol_id, "member")] {
-        let added = h
-            .post(&members_path, json!({"user_id": user, "role": role}))
-            .await;
-        assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
-        assert_eq!(added.body["member"]["role"], role);
-        assert_eq!(added.body["member"]["has_pq_wrapper"], true);
+        let added = h.add_member(&eng, user, role).await;
+        assert_eq!(added["role"], role);
+        assert_eq!(added["has_pq_wrapper"], true);
     }
-    let again = h
-        .post(&members_path, json!({"user_id": bob_id, "role": "member"}))
-        .await;
-    assert_eq!(again.status, StatusCode::CONFLICT);
-    let bad_role = h
-        .post(&members_path, json!({"user_id": bob_id, "role": "god"}))
-        .await;
-    assert_eq!(bad_role.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let members = h.get(&members_path).await;
-    assert_eq!(members.status, StatusCode::OK);
-    assert_eq!(members.body["members"].as_array().unwrap().len(), 3);
-    let bob_member = find(&members.body, "members", "username", "bob");
+    h.post(&members_path, json!({"user_id": bob_id, "role": "member"}))
+        .await
+        .expect_status(StatusCode::CONFLICT);
+    h.post(&members_path, json!({"user_id": bob_id, "role": "god"}))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+    let members = h.get(&members_path).await.expect_status(StatusCode::OK);
+    assert_eq!(members["members"].as_array().unwrap().len(), 3);
+    let bob_member = find(&members, "members", "username", "bob");
     assert_eq!(bob_member["role"], "editor");
     assert_eq!(bob_member["display_name"], "bob");
 
     // Bob sees the Shared Vault with his role; Carol cannot manage members.
     h.cookie = bob.clone();
-    let bob_vaults = h.get("/api/v1/vaults").await;
+    let bob_vaults = h.get("/vaults").await;
     let shared = find(&bob_vaults.body, "vaults", "slug", "engineering");
     assert_eq!(shared["my_role"], "editor");
     assert_eq!(shared["member_count"], 3);
     h.cookie = carol.clone();
     assert_eq!(h.get(&members_path).await.status, StatusCode::OK);
-    let carol_adds = h
-        .post(&members_path, json!({"user_id": carol_id, "role": "owner"}))
-        .await;
-    assert_eq!(carol_adds.status, StatusCode::FORBIDDEN);
+    h.post(&members_path, json!({"user_id": carol_id, "role": "owner"}))
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
     assert_eq!(
-        h.post(&format!("/api/v1/vaults/{eng}/rotate-key"), json!({}))
+        h.post(&format!("/vaults/{eng}/rotate-key"), json!({}))
             .await
             .status,
         StatusCode::FORBIDDEN
@@ -465,43 +110,46 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
     // Lock, then Bob unlocks with HIS OWN account password (per-member PQ unwrap).
     h.cookie = alice.clone();
     let locked = h
-        .post(&format!("/api/v1/vaults/{eng}/lock"), json!({}))
-        .await;
-    assert_eq!(locked.status, StatusCode::OK, "{:?}", locked.body);
-    assert_eq!(locked.body["vault"]["unlocked"], false);
+        .post(&format!("/vaults/{eng}/lock"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(locked["vault"]["unlocked"], false);
     h.cookie = bob.clone();
-    let unlock_path = format!("/api/v1/vaults/{eng}/unlock");
-    let wrong = h
-        .post(&unlock_path, json!({"master_password": PASSWORD}))
-        .await;
-    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{:?}", wrong.body);
+    let unlock_path = format!("/vaults/{eng}/unlock");
+    h.post(&unlock_path, json!({"master_password": PASSWORD}))
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
     let unlocked = h
         .post(&unlock_path, json!({"master_password": BOB_PASSWORD}))
-        .await;
-    assert_eq!(unlocked.status, StatusCode::OK, "{:?}", unlocked.body);
-    assert_eq!(unlocked.body["vault"]["unlocked"], true);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(unlocked["vault"]["unlocked"], true);
 
     // Carol (member): views Services and grants HER OWN Agent, but cannot create or
     // delete Services, grant someone else's Agent, or decide Approvals.
     h.cookie = bob.clone();
     let (bob_agent, _) = h.agent_with_token("bob-bot").await;
     h.cookie = carol.clone();
-    let services = h.get(&format!("/api/v1/vaults/{eng}/services")).await;
-    assert_eq!(services.status, StatusCode::OK, "{:?}", services.body);
-    assert_eq!(services.body["services"][0]["slug"], "dns");
+    let services = h
+        .get(&format!("/vaults/{eng}/services"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(services["services"][0]["slug"], "dns");
     assert_eq!(
-        h.get(&format!("/api/v1/services/{dns_id}")).await.status,
+        h.get(&format!("/services/{dns_id}")).await.status,
         StatusCode::OK
     );
-    let carol_creates = h
-        .post(
-            &format!("/api/v1/vaults/{eng}/services"),
-            json!({"slug": "x", "display_name": "X", "service_kind": "generic_secret", "auth_mode": "none"}),
-        )
-        .await;
-    assert_eq!(carol_creates.status, StatusCode::FORBIDDEN);
+    h.post(
+        &format!("/vaults/{eng}/services"),
+        json!({
+            "slug": "x", "display_name": "X", "service_kind": "generic_secret",
+            "auth_mode": "none",
+        }),
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
     assert_eq!(
-        h.delete(&format!("/api/v1/services/{dns_id}")).await.status,
+        h.delete(&format!("/services/{dns_id}")).await.status,
         StatusCode::FORBIDDEN
     );
     let (carol_agent, carol_token) = h.agent_with_token("carol-bot").await;
@@ -509,8 +157,9 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
         {"capability": "list_zones", "effect": "allow"},
         {"capability": "create_dns_record", "effect": "ask"}
     ]);
-    let foreign = h.try_grant(&bob_agent, &dns_id, rules.clone()).await;
-    assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{:?}", foreign.body);
+    h.try_grant(&bob_agent, &dns_id, rules.clone())
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
     let carol_grant = h.grant(&carol_agent, &dns_id, rules).await;
     assert_eq!(carol_grant["direction"], "self");
     assert_eq!(carol_grant["owner_username"], "alice");
@@ -519,101 +168,87 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
 
     // An `ask` call: Bob (editor) decides atomically; Alice's late decide gets 409.
     let session = h.mcp_session(path, &carol_token).await;
-    let ask = h.spawn_call(
+    let ask = spawn(h.mcp_request(
         path,
         &carol_token,
-        &session,
-        "create_dns_record",
-        dns_record("_one.example.com"),
-    );
+        tool_call(9, "create_dns_record", dns_record("_one.example.com")),
+        Some(&session),
+    ));
     h.cookie = bob.clone();
-    let approval = wait_for_pending(&mut h, "dns").await;
-    let decide_path = format!(
-        "/api/v1/approvals/{}/decide",
-        approval["id"].as_str().unwrap()
-    );
+    let approval = h.wait_for_pending("dns").await;
+    let decide_path = format!("/approvals/{}/decide", approval["id"].as_str().unwrap());
     h.cookie = carol.clone();
     assert!(
-        h.get("/api/v1/approvals?status=pending").await.body["approvals"]
+        h.get("/approvals?status=pending").await.body["approvals"]
             .as_array()
             .unwrap()
             .is_empty()
     );
-    let carol_decides = h
-        .post(&decide_path, json!({"decision": "approve_once"}))
-        .await;
-    assert_eq!(
-        carol_decides.status,
-        StatusCode::FORBIDDEN,
-        "{:?}",
-        carol_decides.body
-    );
+    h.post(&decide_path, json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
     h.cookie = bob.clone();
-    let decided = h
-        .post(&decide_path, json!({"decision": "approve_once"}))
-        .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    h.post(&decide_path, json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::OK);
     h.cookie = alice.clone();
-    let late = h.post(&decide_path, json!({"decision": "deny"})).await;
-    assert_eq!(late.status, StatusCode::CONFLICT, "{:?}", late.body);
+    h.post(&decide_path, json!({"decision": "deny"}))
+        .await
+        .expect_status(StatusCode::CONFLICT);
     let result = ask.await.unwrap();
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
+    );
 
     // Unlock & Approve on the locked Shared Vault with Bob's own password.
-    let locked = h
-        .post(&format!("/api/v1/vaults/{eng}/lock"), json!({}))
-        .await;
-    assert_eq!(locked.status, StatusCode::OK);
-    let ask = h.spawn_call(
+    h.post(&format!("/vaults/{eng}/lock"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    let ask = spawn(h.mcp_request(
         path,
         &carol_token,
-        &session,
-        "create_dns_record",
-        dns_record("_two.example.com"),
-    );
+        tool_call(9, "create_dns_record", dns_record("_two.example.com")),
+        Some(&session),
+    ));
     h.cookie = bob.clone();
-    let approval = wait_for_pending(&mut h, "dns").await;
+    let approval = h.wait_for_pending("dns").await;
     assert_eq!(approval["vault_locked"], true);
-    let decide_path = format!(
-        "/api/v1/approvals/{}/decide",
-        approval["id"].as_str().unwrap()
-    );
-    let needs_password = h
-        .post(&decide_path, json!({"decision": "approve_once"}))
-        .await;
-    assert_eq!(
-        needs_password.status,
-        StatusCode::LOCKED,
-        "{:?}",
-        needs_password.body
-    );
+    let decide_path = format!("/approvals/{}/decide", approval["id"].as_str().unwrap());
+    h.post(&decide_path, json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::LOCKED);
     let decided = h
         .post(
             &decide_path,
             json!({"decision": "approve_once", "vault_master_password": BOB_PASSWORD}),
         )
-        .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
-    assert_eq!(decided.body["vault_unlocked"], true);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(decided["vault_unlocked"], true);
     let result = ask.await.unwrap();
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
+    );
 
     // Bob (editor) sees Carol's Grant on the Shared Vault as outgoing.
-    let bob_grants = h.get("/api/v1/grants").await;
+    let bob_grants = h.get("/grants").await;
     let seen = find(&bob_grants.body, "grants", "agent_slug", "carol-bot");
     assert_eq!(seen["direction"], "outgoing");
 
     // Alice removes Bob and rotates the Vault Key (kek_version 1 → 2).
     h.cookie = alice.clone();
-    let removed = h.delete(&format!("{members_path}/{bob_id}")).await;
-    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{:?}", removed.body);
+    h.delete(&format!("{members_path}/{bob_id}"))
+        .await
+        .expect_status(StatusCode::NO_CONTENT);
     let rotated = h
-        .post(&format!("/api/v1/vaults/{eng}/rotate-key"), json!({}))
-        .await;
-    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
-    assert_eq!(rotated.body["kek_version"], 2);
-    assert_eq!(rotated.body["vault"]["kek_version"], 2);
-    assert!(rotated.body["reencrypted_credentials"].as_u64().unwrap() >= 1);
+        .post(&format!("/vaults/{eng}/rotate-key"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(rotated["kek_version"], 2);
+    assert_eq!(rotated["vault"]["kek_version"], 2);
+    assert!(rotated["reencrypted_credentials"].as_u64().unwrap() >= 1);
     let stored = h
         .state
         .store
@@ -630,9 +265,9 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
             tool_call(20, "list_zones", json!({})),
             Some(&session),
         )
-        .await;
-    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.body);
-    assert_eq!(listed.body["result"]["isError"], false, "{:?}", listed.body);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(listed["result"]["isError"], false, "the tool call failed");
     let members = h.get(&members_path).await;
     assert_eq!(members.body["members"].as_array().unwrap().len(), 2);
     assert!(
@@ -645,53 +280,41 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
 
     // After locking, Bob can no longer unlock; Carol still can with her password.
     assert_eq!(
-        h.post(&format!("/api/v1/vaults/{eng}/lock"), json!({}))
+        h.post(&format!("/vaults/{eng}/lock"), json!({}))
             .await
             .status,
         StatusCode::OK
     );
     h.cookie = bob.clone();
-    let bob_unlock = h
-        .post(&unlock_path, json!({"master_password": BOB_PASSWORD}))
-        .await;
-    assert_eq!(
-        bob_unlock.status,
-        StatusCode::NOT_FOUND,
-        "{:?}",
-        bob_unlock.body
-    );
+    h.post(&unlock_path, json!({"master_password": BOB_PASSWORD}))
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
     h.cookie = carol.clone();
-    let carol_unlock = h
-        .post(&unlock_path, json!({"master_password": CAROL_PASSWORD}))
-        .await;
-    assert_eq!(
-        carol_unlock.status,
-        StatusCode::OK,
-        "{:?}",
-        carol_unlock.body
-    );
+    h.post(&unlock_path, json!({"master_password": CAROL_PASSWORD}))
+        .await
+        .expect_status(StatusCode::OK);
 
     // The last owner can be neither removed nor demoted.
     h.cookie = alice.clone();
-    let last = h.delete(&format!("{members_path}/{alice_id}")).await;
-    assert_eq!(last.status, StatusCode::CONFLICT, "{:?}", last.body);
-    let demote = h
-        .patch(
-            &format!("{members_path}/{alice_id}"),
-            json!({"role": "member"}),
-        )
-        .await;
-    assert_eq!(demote.status, StatusCode::CONFLICT, "{:?}", demote.body);
+    h.delete(&format!("{members_path}/{alice_id}"))
+        .await
+        .expect_status(StatusCode::CONFLICT);
+    h.patch(
+        &format!("{members_path}/{alice_id}"),
+        json!({"role": "member"}),
+    )
+    .await
+    .expect_status(StatusCode::CONFLICT);
     let promoted = h
         .patch(
             &format!("{members_path}/{carol_id}"),
             json!({"role": "editor"}),
         )
-        .await;
-    assert_eq!(promoted.status, StatusCode::OK, "{:?}", promoted.body);
-    assert_eq!(promoted.body["member"]["role"], "editor");
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(promoted["member"]["role"], "editor");
 
-    let audit = h.get("/api/v1/audit?limit=1000").await.body.to_string();
+    let audit = h.get("/audit?limit=1000").await.body.to_string();
     for event in [
         "vault.member_added",
         "vault.member_removed",
@@ -702,7 +325,7 @@ async fn shared_team_vaults_pq_member_unlock_rbac_and_rotation() {
         assert!(audit.contains(event), "missing {event}");
     }
     assert!(!audit.contains(BOB_PASSWORD) && !audit.contains(CAROL_PASSWORD));
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -751,7 +374,7 @@ impl SseReader {
 async fn approvals_sse_stream_and_hold_until() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let personal = h.setup_alice().await;
+    let (_, personal) = h.setup_admin().await;
     let dns_id = h.connect_dns(&demo, &personal, "dns").await;
     let (agent_id, token) = h.agent_with_token("laptop").await;
     h.grant(
@@ -761,19 +384,17 @@ async fn approvals_sse_stream_and_hold_until() {
     )
     .await;
 
-    // Unauthenticated streams are refused.
+    // Unauthenticated streams are refused. An open one has no end, so do not read the body.
     let anonymous = h
         .client
-        .get(format!("{}/api/v1/approvals/stream", h.base))
+        .get(h.url("/api/v1/approvals/stream"))
         .send()
         .await
         .unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 
     let response = h
-        .client
-        .get(format!("{}/api/v1/approvals/stream", h.base))
-        .header(COOKIE, h.cookie.clone().unwrap())
+        .api(Method::GET, "/approvals/stream")
         .send()
         .await
         .unwrap();
@@ -789,49 +410,44 @@ async fn approvals_sse_stream_and_hold_until() {
         buffer: String::new(),
     };
     let initial = sse.next_pending().await;
-    assert_eq!(initial["pending_count"], 0, "{initial}");
+    assert_eq!(initial["pending_count"], 0);
 
     let path = "/mcp/personal/dns";
     let session = h.mcp_session(path, &token).await;
-    let ask = h.spawn_call(
+    let ask = spawn(h.mcp_request(
         path,
         &token,
-        &session,
-        "create_dns_record",
-        dns_record("_sse.example.com"),
-    );
+        tool_call(9, "create_dns_record", dns_record("_sse.example.com")),
+        Some(&session),
+    ));
     let created = sse.until_count(1).await;
-    assert_eq!(created["action"], "created", "{created}");
+    assert_eq!(created["action"], "created");
     let approval_id = created["approval_id"].as_str().unwrap().to_owned();
 
     // The Agent is held inline, so the DTO carries a live hold deadline.
-    let listed = h.get("/api/v1/approvals?status=pending").await;
+    let listed = h.get("/approvals?status=pending").await;
     let pending = find(&listed.body, "approvals", "id", &approval_id);
     let hold_until = pending["hold_until"]
         .as_i64()
         .expect("hold_until while held");
-    assert!(hold_until > now_ms() - 1_000, "{pending}");
-    let single = h.get(&format!("/api/v1/approvals/{approval_id}")).await;
-    assert_eq!(single.status, StatusCode::OK);
+    assert!(hold_until > now_ms() - 1_000);
+    h.get(&format!("/approvals/{approval_id}"))
+        .await
+        .expect_status(StatusCode::OK);
 
-    let decided = h
-        .post(
-            &format!("/api/v1/approvals/{approval_id}/decide"),
-            json!({"decision": "approve_once"}),
-        )
-        .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    h.decide(&approval_id, json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::OK);
     let resolved = sse.until_count(0).await;
-    assert_eq!(resolved["action"], "decided", "{resolved}");
+    assert_eq!(resolved["action"], "decided");
     assert_eq!(resolved["approval_id"], approval_id.as_str());
     let result = ask.await.unwrap();
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
-    let after = h.get(&format!("/api/v1/approvals/{approval_id}")).await;
-    assert!(
-        after.body["approval"]["hold_until"].is_null(),
-        "{:?}",
-        after.body
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
     );
+    let after = h.get(&format!("/approvals/{approval_id}")).await;
+    assert!(after.body["approval"]["hold_until"].is_null());
 }
 
 // ---------------------------------------------------------------------------
@@ -841,17 +457,17 @@ async fn approvals_sse_stream_and_hold_until() {
 #[tokio::test]
 async fn passkey_register_start_key_type_picker() {
     let mut h = Harness::start().await;
-    h.setup_alice().await;
-    let start = "/api/v1/auth/passkeys/register/start";
+    h.setup_admin().await;
+    let start = "/auth/passkeys/register/start";
 
     let security = h
         .post(
             start,
             json!({"label": "YubiKey", "authenticator_type": "security_key"}),
         )
-        .await;
-    assert_eq!(security.status, StatusCode::OK, "{:?}", security.body);
-    let pk = &security.body["publicKey"];
+        .await
+        .expect_status(StatusCode::OK);
+    let pk = &security["publicKey"];
     assert_eq!(
         pk["authenticatorSelection"]["authenticatorAttachment"],
         "cross-platform"
@@ -864,26 +480,27 @@ async fn passkey_register_start_key_type_picker() {
             start,
             json!({"label": "Laptop", "authenticator_type": "platform"}),
         )
-        .await;
-    assert_eq!(platform.status, StatusCode::OK, "{:?}", platform.body);
-    let pk = &platform.body["publicKey"];
+        .await
+        .expect_status(StatusCode::OK);
+    let pk = &platform["publicKey"];
     assert_eq!(
         pk["authenticatorSelection"]["authenticatorAttachment"],
         "platform"
     );
     assert_eq!(pk["hints"], json!(["client-device"]));
 
-    let any = h.post(start, json!({"label": "Any"})).await;
-    assert_eq!(any.status, StatusCode::OK, "{:?}", any.body);
-    assert!(any.body["publicKey"].get("hints").is_none());
+    let any = h
+        .post(start, json!({"label": "Any"}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert!(any["publicKey"].get("hints").is_none());
 
-    let invalid = h
-        .post(
-            start,
-            json!({"label": "Bad", "authenticator_type": "usb-stick"}),
-        )
-        .await;
-    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.post(
+        start,
+        json!({"label": "Bad", "authenticator_type": "usb-stick"}),
+    )
+    .await
+    .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 // ---------------------------------------------------------------------------
@@ -894,7 +511,7 @@ async fn passkey_register_start_key_type_picker() {
 async fn inbound_cross_user_grants_and_per_user_bundles() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let alice_vault = h.setup_alice().await;
+    let (_, alice_vault) = h.setup_admin().await;
     let alice = h.cookie.clone();
     let alice_dns = h.connect_dns(&demo, &alice_vault, "dns").await;
     let (alice_agent, alice_token) = h.agent_with_token("alice-bot").await;
@@ -931,9 +548,9 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
     assert_eq!(granted["mcp_endpoint_path"], "/mcp/u/alice/personal/dns");
 
     h.cookie = bob.clone();
-    let bob_grants = h.get("/api/v1/grants").await;
+    let bob_grants = h.get("/grants").await;
     let grants = bob_grants.body["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 2, "{grants:?}");
+    assert_eq!(grants.len(), 2);
     let inbound = grants
         .iter()
         .find(|g| g["service_id"] == alice_dns.as_str())
@@ -948,45 +565,38 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
     assert_eq!(own["direction"], "self");
     assert_eq!(own["mcp_endpoint_path"], "/mcp/personal/dns");
     // Bob cannot modify Alice's Grant.
-    let tamper = h
-        .patch(
-            &format!("/api/v1/grants/{}", inbound["id"].as_str().unwrap()),
-            json!({"revoked": true}),
-        )
-        .await;
-    assert_eq!(tamper.status, StatusCode::NOT_FOUND);
+    h.patch(
+        &format!("/grants/{}", inbound["id"].as_str().unwrap()),
+        json!({"revoked": true}),
+    )
+    .await
+    .expect_status(StatusCode::NOT_FOUND);
 
     // Both create a Bundle with slug "ops" — per-user uniqueness, no 409.
-    let bob_bundle = h
-        .post(
-            "/api/v1/bundles",
-            json!({"slug": "ops", "display_name": "Bob Ops", "services": [{"service_id": bob_dns, "tool_prefix": "bobdns"}]}),
-        )
-        .await;
-    assert_eq!(
-        bob_bundle.status,
-        StatusCode::CREATED,
-        "{:?}",
-        bob_bundle.body
-    );
+    h.post(
+        "/bundles",
+        json!({
+            "slug": "ops", "display_name": "Bob Ops",
+            "services": [{"service_id": bob_dns, "tool_prefix": "bobdns"}],
+        }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
     h.cookie = alice.clone();
-    let alice_bundle = h
-        .post(
-            "/api/v1/bundles",
-            json!({"slug": "ops", "display_name": "Alice Ops", "services": [{"service_id": alice_dns, "tool_prefix": "alicedns"}]}),
-        )
-        .await;
-    assert_eq!(
-        alice_bundle.status,
-        StatusCode::CREATED,
-        "{:?}",
-        alice_bundle.body
-    );
+    h.post(
+        "/bundles",
+        json!({
+            "slug": "ops", "display_name": "Alice Ops",
+            "services": [{"service_id": alice_dns, "tool_prefix": "alicedns"}],
+        }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
 
     let tool_names = |reply: &Reply| -> Vec<String> {
         reply.body["result"]["tools"]
             .as_array()
-            .unwrap_or_else(|| panic!("{:?}", reply.body))
+            .expect("a list of tools")
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect()
@@ -998,11 +608,11 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
         ("/mcp/u/alice/bundles/ops", "alicedns__"),
     ] {
         let reply = h.mcp(path, &bob_token, list.clone(), None).await;
-        assert_eq!(reply.status, StatusCode::OK, "{path}: {:?}", reply.body);
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
         let names = tool_names(&reply);
         assert!(
             !names.is_empty() && names.iter().all(|n| n.starts_with(prefix)),
-            "{path}: {names:?}"
+            "{path}"
         );
     }
     for (path, prefix) in [
@@ -1010,18 +620,16 @@ async fn inbound_cross_user_grants_and_per_user_bundles() {
         ("/mcp/u/alice/bundles/ops", "alicedns__"),
     ] {
         let reply = h.mcp(path, &alice_token, list.clone(), None).await;
-        assert_eq!(reply.status, StatusCode::OK, "{path}: {:?}", reply.body);
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
         assert!(tool_names(&reply).iter().all(|n| n.starts_with(prefix)));
     }
     // Alice's Agent holds no Grant on Bob's Services: his Bundle looks missing.
-    let hidden = h
-        .mcp("/mcp/u/bob/bundles/ops", &alice_token, list.clone(), None)
-        .await;
-    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
-    let unknown = h
-        .mcp("/mcp/u/nobody/bundles/ops", &alice_token, list, None)
-        .await;
-    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    h.mcp("/mcp/u/bob/bundles/ops", &alice_token, list.clone(), None)
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
+    h.mcp("/mcp/u/nobody/bundles/ops", &alice_token, list, None)
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,19 +655,15 @@ async fn echo_upstream() -> String {
             "cookie_ok": cookie.split("; ").any(|c| c == "sid=echo-cookie-secret"),
         }))
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = axum::Router::new().fallback(any(echo));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    base
+    serve(axum::Router::new().fallback(any(echo))).await
 }
 
 #[tokio::test]
 async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
     let mut h = Harness::start().await;
-    let personal = h.setup_alice().await;
+    let (_, personal) = h.setup_admin().await;
     let upstream = echo_upstream().await;
-    let services = format!("/api/v1/vaults/{personal}/services");
+    let services = format!("/vaults/{personal}/services");
     let echo_body = |prefix: &str| {
         json!({
             "slug": "echo", "display_name": "Echo", "service_kind": "http_upstream",
@@ -1079,18 +683,15 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
         "/%zz",
     ] {
         let reply = h.post(&services, echo_body(bad)).await;
-        assert_eq!(
-            reply.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{bad}: {:?}",
-            reply.body
-        );
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
-    let created = h.post(&services, echo_body("/v1")).await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let text = created.body.to_string();
+    let created = h
+        .post(&services, echo_body("/v1"))
+        .await
+        .expect_status(StatusCode::CREATED);
+    let text = created.to_string();
     assert!(!text.contains("echo-api-token") && !text.contains("echo-cookie-secret"));
-    let echo_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let echo_id = id_of(&created["service"]);
     let stored = h
         .state
         .store
@@ -1111,25 +712,24 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
     )
     .await;
     let proxied = h
-        .agent(Method::GET, "/proxy/personal/echo/v1/things", &token, None)
-        .await;
-    assert_eq!(proxied.status, StatusCode::OK, "{:?}", proxied.body);
-    assert_eq!(proxied.body["path"], "/v1/things");
-    assert_eq!(proxied.body["auth_ok"], true, "{:?}", proxied.body);
-    assert_eq!(proxied.body["cookie_ok"], true, "{:?}", proxied.body);
+        .as_agent(Method::GET, "/proxy/personal/echo/v1/things", &token, None)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(proxied["path"], "/v1/things");
+    assert_eq!(proxied["auth_ok"], true);
+    assert_eq!(proxied["cookie_ok"], true);
 
     // cookie_value only applies to http_upstream Services.
-    let mcp_cookie = h
-        .post(
-            &services,
-            json!({
-                "slug": "mcp-cookie", "display_name": "M", "service_kind": "mcp_remote",
-                "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "static_bearer",
-                "static_secret": {"value": "t", "cookie_value": "c"}
-            }),
-        )
-        .await;
-    assert_eq!(mcp_cookie.status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.post(
+        &services,
+        json!({
+            "slug": "mcp-cookie", "display_name": "M", "service_kind": "mcp_remote",
+            "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "static_bearer",
+            "static_secret": {"value": "t", "cookie_value": "c"}
+        }),
+    )
+    .await
+    .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     // http_upstream accepts auth_mode oauth21 (tokens arrive via Connect / DCR).
     let oauth = h
@@ -1140,41 +740,39 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
                 "upstream_url": "https://api.example.test", "auth_mode": "oauth21"
             }),
         )
-        .await;
-    assert_eq!(oauth.status, StatusCode::CREATED, "{:?}", oauth.body);
-    assert_eq!(oauth.body["service"]["auth_mode"], "oauth21");
-    assert_eq!(oauth.body["service"]["has_credential"], false);
+        .await
+        .expect_status(StatusCode::CREATED);
+    assert_eq!(oauth["service"]["auth_mode"], "oauth21");
+    assert_eq!(oauth["service"]["has_credential"], false);
 
     // unmatched_host_policy persists on VaultDto.
     let egress = h
-        .post(
-            "/api/v1/vaults",
-            json!({"slug": "egress", "display_name": "Egress", "lock_policy": "auto_unlock", "unmatched_host_policy": "passthrough"}),
-        )
+        .create_vault(json!({
+            "slug": "egress", "display_name": "Egress", "lock_policy": "auto_unlock",
+            "unmatched_host_policy": "passthrough",
+        }))
         .await;
-    assert_eq!(egress.status, StatusCode::CREATED, "{:?}", egress.body);
-    assert_eq!(egress.body["vault"]["unmatched_host_policy"], "passthrough");
-    let egress_id = egress.body["vault"]["id"].as_str().unwrap().to_owned();
-    let listed = h.get("/api/v1/vaults").await;
+    assert_eq!(egress["unmatched_host_policy"], "passthrough");
+    let egress_id = id_of(&egress);
+    let listed = h.get("/vaults").await;
     assert_eq!(
         find(&listed.body, "vaults", "slug", "egress")["unmatched_host_policy"],
         "passthrough"
     );
     let patched = h
         .patch(
-            &format!("/api/v1/vaults/{egress_id}"),
+            &format!("/vaults/{egress_id}"),
             json!({"unmatched_host_policy": "deny"}),
         )
-        .await;
-    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
-    assert_eq!(patched.body["vault"]["unmatched_host_policy"], "deny");
-    let invalid = h
-        .patch(
-            &format!("/api/v1/vaults/{egress_id}"),
-            json!({"unmatched_host_policy": "maybe"}),
-        )
-        .await;
-    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(patched["vault"]["unmatched_host_policy"], "deny");
+    h.patch(
+        &format!("/vaults/{egress_id}"),
+        json!({"unmatched_host_policy": "maybe"}),
+    )
+    .await
+    .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     // SshSignResponse carries serial_str alongside serial.
     let bastion = h
@@ -1186,9 +784,9 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
                 "generate_ssh_ca": true
             }),
         )
-        .await;
-    assert_eq!(bastion.status, StatusCode::CREATED, "{:?}", bastion.body);
-    let bastion_id = bastion.body["service"]["id"].as_str().unwrap().to_owned();
+        .await
+        .expect_status(StatusCode::CREATED);
+    let bastion_id = id_of(&bastion["service"]);
     h.grant(
         &agent_id,
         &bastion_id,
@@ -1196,18 +794,20 @@ async fn broker_parity_path_prefix_cookie_oauth21_policy_and_serial_str() {
     )
     .await;
     let signed = h
-        .agent(
+        .as_agent(
             Method::POST,
             &format!("/api/v1/services/{bastion_id}/ssh/sign"),
             &token,
-            Some(json!({"public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 60})),
+            Some(json!({
+                "public_key": AGENT_SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 60,
+            })),
         )
-        .await;
-    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.body);
-    let serial = signed.body["serial"].as_u64().unwrap();
-    assert_eq!(signed.body["serial_str"], serial.to_string());
+        .await
+        .expect_status(StatusCode::OK);
+    let serial = signed["serial"].as_u64().unwrap();
+    assert_eq!(signed["serial_str"], serial.to_string());
 
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,39 +819,27 @@ async fn wave4_shared_vault_security_regressions() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
     let upstream = echo_upstream().await;
-    let _personal = h.setup_alice().await;
+    let (setup_id, _) = h.setup_admin().await;
     let alice = h.cookie.clone();
-    let alice_id = h.get("/api/v1/auth/me").await.body["user"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let alice_id = signed_in_user(&mut h).await;
+    assert_eq!(alice_id, setup_id);
     let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let (carol, carol_id, _) = h.invite_user("carol", CAROL_PASSWORD).await;
 
     // Alice creates Shared Vault `ops` and adds Bob (editor) and Carol (member).
     h.cookie = alice.clone();
     let ops = h
-        .post(
-            "/api/v1/vaults",
-            json!({"slug": "ops", "display_name": "Ops", "lock_policy": "auto_unlock"}),
-        )
+        .create_vault(json!({"slug": "ops", "display_name": "Ops", "lock_policy": "auto_unlock"}))
         .await;
-    assert_eq!(ops.status, StatusCode::CREATED, "{:?}", ops.body);
-    let ops_id = ops.body["vault"]["id"].as_str().unwrap().to_owned();
+    let ops_id = id_of(&ops);
     for (uid, role) in [(&bob_id, "editor"), (&carol_id, "member")] {
-        let added = h
-            .post(
-                &format!("/api/v1/vaults/{ops_id}/members"),
-                json!({"user_id": uid, "role": role}),
-            )
-            .await;
-        assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
+        h.add_member(&ops_id, uid, role).await;
     }
 
     // Create an HTTP upstream Service and an OAuth MCP Service inside `ops`.
     let api_svc = h
-        .post(
-            &format!("/api/v1/vaults/{ops_id}/services"),
+        .create_service(
+            &ops_id,
             json!({
                 "slug": "api", "display_name": "Ops API", "service_kind": "http_upstream",
                 "upstream_url": upstream, "auth_mode": "static_bearer",
@@ -1260,8 +848,7 @@ async fn wave4_shared_vault_security_regressions() {
             }),
         )
         .await;
-    assert_eq!(api_svc.status, StatusCode::CREATED, "{:?}", api_svc.body);
-    let api_svc_id = api_svc.body["service"]["id"].as_str().unwrap().to_owned();
+    let api_svc_id = id_of(&api_svc);
 
     let dns_id = h.connect_dns(&demo, &ops_id, "dns").await;
     let (alice_agent, alice_token) = h.agent_with_token("alice-bot").await;
@@ -1277,59 +864,45 @@ async fn wave4_shared_vault_security_regressions() {
             json!([{"capability": "GET /v1/*", "effect": "allow"}]),
         )
         .await;
-    let bob_grant_id = bob_grant["id"].as_str().unwrap().to_owned();
+    let bob_grant_id = id_of(&bob_grant);
     let proxied = h
-        .agent(
+        .as_agent(
             Method::GET,
             "/proxy/u/alice/ops/api/v1/health",
             &carol_token,
             None,
         )
-        .await;
-    assert_eq!(proxied.status, StatusCode::OK, "{:?}", proxied.body);
-    assert_eq!(proxied.body["auth_ok"], true);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(proxied["auth_ok"], true);
 
     // (2) Plain `member` cannot un-revoke or rewrite rules on an editor/owner Grant
     //     for their own Agent.
-    let revoked = h
-        .patch(
-            &format!("/api/v1/grants/{bob_grant_id}"),
-            json!({"revoked": true}),
-        )
-        .await;
-    assert_eq!(revoked.status, StatusCode::OK, "{:?}", revoked.body);
+    h.patch(&format!("/grants/{bob_grant_id}"), json!({"revoked": true}))
+        .await
+        .expect_status(StatusCode::OK);
     h.cookie = carol.clone();
-    let unrevoke = h
-        .patch(
-            &format!("/api/v1/grants/{bob_grant_id}"),
-            json!({"revoked": false}),
-        )
-        .await;
-    assert_eq!(
-        unrevoke.status,
-        StatusCode::FORBIDDEN,
-        "{:?}",
-        unrevoke.body
-    );
-    let rewrite = h
-        .send(
-            Method::PUT,
-            &format!("/api/v1/grants/{bob_grant_id}/rules"),
-            Some(json!({"rules": [{"capability": "*", "effect": "allow"}]})),
-            true,
-        )
-        .await;
-    assert_eq!(rewrite.status, StatusCode::FORBIDDEN, "{:?}", rewrite.body);
+    h.patch(
+        &format!("/grants/{bob_grant_id}"),
+        json!({"revoked": false}),
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
+    h.put(
+        &format!("/grants/{bob_grant_id}/rules"),
+        json!({"rules": [{"capability": "*", "effect": "allow"}]}),
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
 
     // (3) Shared Vault `editor` can start OAuth enrollment on a Shared Vault Service.
     h.cookie = bob.clone();
-    let oauth_start = h
-        .post(
-            &format!("/api/v1/services/{dns_id}/oauth/start"),
-            json!({"callback_mode": "server_callback"}),
-        )
-        .await;
-    assert_eq!(oauth_start.status, StatusCode::OK, "{:?}", oauth_start.body);
+    h.post(
+        &format!("/services/{dns_id}/oauth/start"),
+        json!({"callback_mode": "server_callback"}),
+    )
+    .await
+    .expect_status(StatusCode::OK);
 
     // (4) Removed founding owner loses direct MCP, Bundle, AND JIT Approval authority.
     h.cookie = alice.clone();
@@ -1339,44 +912,32 @@ async fn wave4_shared_vault_security_regressions() {
         json!([{"capability": "list_zones", "effect": "allow"}]),
     )
     .await;
-    let bundle = h
-        .post(
-            "/api/v1/bundles",
-            json!({
-                "slug": "ops-bundle",
-                "display_name": "Ops Bundle",
-                "services": [{"service_id": dns_id, "tool_prefix": "dns"}]
-            }),
-        )
-        .await;
-    assert_eq!(bundle.status, StatusCode::CREATED, "{:?}", bundle.body);
+    h.post(
+        "/bundles",
+        json!({
+            "slug": "ops-bundle",
+            "display_name": "Ops Bundle",
+            "services": [{"service_id": dns_id, "tool_prefix": "dns"}]
+        }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
 
     // Promote Bob to `owner`, then Bob removes Alice (the founding owner!) from `ops`.
-    let promoted = h
-        .patch(
-            &format!("/api/v1/vaults/{ops_id}/members/{bob_id}"),
-            json!({"role": "owner"}),
-        )
-        .await;
-    assert_eq!(promoted.status, StatusCode::OK, "{:?}", promoted.body);
+    h.patch(
+        &format!("/vaults/{ops_id}/members/{bob_id}"),
+        json!({"role": "owner"}),
+    )
+    .await
+    .expect_status(StatusCode::OK);
     h.cookie = bob.clone();
-    let removed = h
-        .delete(&format!("/api/v1/vaults/{ops_id}/members/{alice_id}"))
-        .await;
-    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{:?}", removed.body);
+    h.delete(&format!("/vaults/{ops_id}/members/{alice_id}"))
+        .await
+        .expect_status(StatusCode::NO_CONTENT);
 
     // Alice's Agent is immediately blocked on both direct MCP and her Bundle.
     let direct_blocked = h
-        .mcp(
-            "/mcp/u/alice/ops/dns",
-            &alice_token,
-            rpc(
-                1,
-                "initialize",
-                json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "a", "version": "1"}}),
-            ),
-            None,
-        )
+        .mcp("/mcp/u/alice/ops/dns", &alice_token, initialize(), None)
         .await;
     assert!(
         matches!(
@@ -1414,33 +975,28 @@ async fn wave4_shared_vault_security_regressions() {
     .await;
     let carol_path = "/mcp/u/alice/ops/dns";
     let carol_session = h.mcp_session(carol_path, &carol_token).await;
-    let ask = h.spawn_call(
+    let ask = spawn(h.mcp_request(
         carol_path,
         &carol_token,
-        &carol_session,
-        "create_dns_record",
-        dns_record("_wave4.example.com"),
-    );
+        tool_call(9, "create_dns_record", dns_record("_wave4.example.com")),
+        Some(&carol_session),
+    ));
 
     h.cookie = bob.clone();
-    let approval = wait_for_pending(&mut h, "dns").await;
-    let approval_id = approval["id"].as_str().unwrap().to_owned();
+    let approval = h.wait_for_pending("dns").await;
+    let approval_id = id_of(&approval);
 
     h.cookie = alice.clone();
-    let alice_pending = h.get("/api/v1/approvals?status=pending").await;
+    let alice_pending = h.get("/approvals?status=pending").await;
     assert!(
         alice_pending.body["approvals"]
             .as_array()
             .unwrap()
             .is_empty(),
-        "removed founder should not see pending approvals: {:?}",
-        alice_pending.body
+        "removed founder should not see pending approvals"
     );
     let alice_decide = h
-        .post(
-            &format!("/api/v1/approvals/{approval_id}/decide"),
-            json!({"decision": "approve_once"}),
-        )
+        .decide(&approval_id, json!({"decision": "approve_once"}))
         .await;
     assert!(
         matches!(
@@ -1452,21 +1008,16 @@ async fn wave4_shared_vault_security_regressions() {
     );
 
     h.cookie = bob.clone();
-    let bob_decide = h
-        .post(
-            &format!("/api/v1/approvals/{approval_id}/decide"),
-            json!({"decision": "approve_once"}),
-        )
-        .await;
-    assert_eq!(bob_decide.status, StatusCode::OK, "{:?}", bob_decide.body);
+    h.decide(&approval_id, json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::OK);
     let call_reply = ask.await.unwrap();
     assert_eq!(
         call_reply.body["result"]["isError"], false,
-        "{:?}",
-        call_reply.body
+        "the tool call failed"
     );
 
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,41 +1027,27 @@ async fn wave4_shared_vault_security_regressions() {
 #[tokio::test]
 async fn an_unlock_that_raced_a_key_rotation_cannot_reinstate_the_old_vault_key() {
     let mut h = Harness::start().await;
-    h.setup_alice().await;
+    h.setup_admin().await;
     let created = h
-        .post(
-            "/api/v1/vaults",
-            json!({"slug": "eng", "display_name": "Eng", "lock_policy": "ram_locked"}),
-        )
+        .create_vault(json!({"slug": "eng", "display_name": "Eng", "lock_policy": "ram_locked"}))
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let vault_id = created.body["vault"]["id"].as_str().unwrap().to_owned();
+    let vault_id = id_of(&created);
 
     // Park the unlock after it has read the current wrapper but before Argon2id.
     let permits = h.state.kdf_semaphore.clone().acquire_many_owned(4).await;
-    let unlock = tokio::spawn(
-        h.client
-            .post(format!("{}/api/v1/vaults/{vault_id}/unlock", h.base))
-            .header("X-MAST-CSRF", "1")
-            .header(COOKIE, h.cookie.clone().unwrap())
-            .json(&json!({ "master_password": PASSWORD }))
-            .send(),
-    );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let rotated = h
-        .post(&format!("/api/v1/vaults/{vault_id}/rotate-key"), json!({}))
-        .await;
-    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
+    let unlock_path = format!("/vaults/{vault_id}/unlock");
+    let body = json!({ "master_password": PASSWORD });
+    let unlock = park(&h, Method::POST, &unlock_path, body).await;
+    h.post(&format!("/vaults/{vault_id}/rotate-key"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
     let id = VaultId::from(vault_id.as_str());
     let current = h.state.keyring.get(&id).unwrap();
     drop(permits);
-    assert_eq!(
-        unlock.await.unwrap().unwrap().status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        h.state.keyring.get(&id).unwrap().as_bytes(),
-        current.as_bytes()
+    assert_eq!(unlock.await.unwrap(), StatusCode::CONFLICT);
+    assert!(
+        h.state.keyring.get(&id).unwrap().as_bytes() == current.as_bytes(),
+        "the old Vault Key is back"
     );
 }
 
@@ -1520,31 +1057,27 @@ async fn an_in_flight_token_refresh_cannot_outlive_an_upstream_url_change() {
     use mast_store::CredentialRepo;
 
     let mut h = Harness::start().await;
-    let personal = h.setup_alice().await;
+    let (_, personal) = h.setup_admin().await;
     let arrived = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let idp = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn({
-        let (arrived, release) = (arrived.clone(), release.clone());
-        async move {
-            let app = axum::Router::new().route(
-                "/token",
-                axum::routing::post(move || async move {
-                    arrived.notify_one();
-                    release.notified().await;
-                    axum::Json(json!({
-                        "access_token": "refreshed", "refresh_token": "next",
-                        "token_type": "Bearer", "expires_in": 3600,
-                    }))
-                }),
-            );
-            axum::serve(listener, app).await.unwrap();
-        }
-    });
+    let idp = axum::Router::new().route(
+        "/token",
+        axum::routing::post({
+            let (arrived, release) = (arrived.clone(), release.clone());
+            move || async move {
+                arrived.notify_one();
+                release.notified().await;
+                axum::Json(json!({
+                    "access_token": "refreshed", "refresh_token": "next",
+                    "token_type": "Bearer", "expires_in": 3600,
+                }))
+            }
+        }),
+    );
+    let idp = serve(idp).await;
     let created = h
-        .post(
-            &format!("/api/v1/vaults/{personal}/services"),
+        .create_service(
+            &personal,
             json!({
                 "slug": "dns", "display_name": "DNS", "service_kind": "mcp_remote",
                 "upstream_url": format!("{idp}/mcp"), "auth_mode": "oauth21",
@@ -1555,8 +1088,7 @@ async fn an_in_flight_token_refresh_cannot_outlive_an_upstream_url_change() {
             }),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let id = ServiceId::from(created.body["service"]["id"].as_str().unwrap());
+    let id = ServiceId::from(created["id"].as_str().unwrap());
     let service = h.state.store.get_service_by_id(&id).await.unwrap().unwrap();
     let expired = now_ms() - 1;
     h.state
@@ -1591,13 +1123,12 @@ async fn an_in_flight_token_refresh_cannot_outlive_an_upstream_url_change() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         release.notify_one();
     });
-    let patched = h
-        .patch(
-            &format!("/api/v1/services/{id}"),
-            json!({ "upstream_url": "https://elsewhere.example.test/mcp" }),
-        )
-        .await;
-    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
+    h.patch(
+        &format!("/services/{id}"),
+        json!({ "upstream_url": "https://elsewhere.example.test/mcp" }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
     releaser.await.unwrap();
     let _ = refresh.await.unwrap();
     let left = h
@@ -1612,6 +1143,11 @@ async fn an_in_flight_token_refresh_cannot_outlive_an_upstream_url_change() {
     );
 }
 
+/// Sends `request` in the background. Finishes as soon as the response starts, with its status.
+fn spawn_until_headers(request: reqwest::RequestBuilder) -> tokio::task::JoinHandle<StatusCode> {
+    tokio::spawn(async move { respond(request).await.status() })
+}
+
 /// Starts a management request without waiting for it, then gives it time to park.
 async fn park(
     h: &Harness,
@@ -1619,14 +1155,7 @@ async fn park(
     path: &str,
     body: Value,
 ) -> tokio::task::JoinHandle<StatusCode> {
-    let request = h
-        .client
-        .request(method, format!("{}{path}", h.base))
-        .header("X-MAST-CSRF", "1")
-        .header(COOKIE, h.cookie.clone().unwrap())
-        .json(&body)
-        .send();
-    let task = tokio::spawn(async move { request.await.unwrap().status() });
+    let task = spawn_until_headers(h.api(method, path).json(&body));
     tokio::time::sleep(Duration::from_millis(300)).await;
     task
 }
@@ -1636,10 +1165,10 @@ async fn service_edits_never_write_back_a_stale_row() {
     use mast_store::CredentialRepo;
 
     let mut h = Harness::start().await;
-    let personal = h.setup_alice().await;
+    let (_, personal) = h.setup_admin().await;
     let created = h
-        .post(
-            &format!("/api/v1/vaults/{personal}/services"),
+        .create_service(
+            &personal,
             json!({
                 "slug": "api", "display_name": "API", "service_kind": "http_upstream",
                 "upstream_url": "https://old.example.test/", "auth_mode": "static_header",
@@ -1647,9 +1176,8 @@ async fn service_edits_never_write_back_a_stale_row() {
             }),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let id = ServiceId::from(created.body["service"]["id"].as_str().unwrap());
-    let path = format!("/api/v1/services/{id}");
+    let id = ServiceId::from(created["id"].as_str().unwrap());
+    let path = format!("/services/{id}");
 
     // Whichever edit goes first, neither may revert the other's field.
     let guard = h.state.oauth.lock_service_credentials(&id).await;
@@ -1711,11 +1239,11 @@ async fn service_edits_never_write_back_a_stale_row() {
 #[tokio::test]
 async fn a_lease_approved_for_one_endpoint_does_not_release_the_next_ones_secret() {
     let mut h = Harness::start().await;
-    let personal = h.setup_alice().await;
+    let (_, personal) = h.setup_admin().await;
     let login = |password: &str| json!({"username": "root", "password": password, "allow_break_glass_checkout": true});
     let created = h
-        .post(
-            &format!("/api/v1/vaults/{personal}/services"),
+        .create_service(
+            &personal,
             json!({
                 "slug": "router", "display_name": "Router", "service_kind": "generic_secret",
                 "upstream_url": "https://old.example.test/", "auth_mode": "none",
@@ -1723,8 +1251,7 @@ async fn a_lease_approved_for_one_endpoint_does_not_release_the_next_ones_secret
             }),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let id = id_of(&created);
     let (agent_id, token) = h.agent_with_token("ops").await;
     h.grant(
         &agent_id,
@@ -1732,48 +1259,40 @@ async fn a_lease_approved_for_one_endpoint_does_not_release_the_next_ones_secret
         json!([{"capability": "secret:checkout", "effect": "ask"}]),
     )
     .await;
+    let checkout_path = format!("/api/v1/services/{id}/secret/checkout");
     let checkout = |h: &Harness| {
-        let request = h
-            .client
-            .post(format!("{}/api/v1/services/{id}/secret/checkout", h.base))
-            .bearer_auth(&token)
-            .json(&json!({"reason": "incident"}))
-            .send();
-        tokio::spawn(async move { to_reply(request.await.unwrap()).await })
+        let request = h.agent_request(Method::POST, &checkout_path, &token);
+        spawn(request.json(&json!({"reason": "incident"})))
     };
 
     let first = checkout(&h);
-    let approval = wait_for_pending(&mut h, "router").await;
-    let decided = h
-        .post(
-            &format!(
-                "/api/v1/approvals/{}/decide",
-                approval["id"].as_str().unwrap()
-            ),
-            json!({"decision": "approve_lease", "lease_ttl_seconds": 900}),
-        )
-        .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
-    assert_eq!(first.await.unwrap().body["password"], "old-password");
+    let approval = h.wait_for_pending("router").await;
+    h.decide(
+        &id_of(&approval),
+        json!({"decision": "approve_lease", "lease_ttl_seconds": 900}),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+    let first = first.await.unwrap();
+    assert!(
+        first.body["password"] == "old-password",
+        "the checkout has another password"
+    );
 
-    let path = format!("/api/v1/services/{id}");
-    let moved = h
-        .patch(&path, json!({"upstream_url": "https://new.example.test/"}))
-        .await;
-    assert_eq!(moved.status, StatusCode::OK, "{:?}", moved.body);
-    let rotated = h
-        .send(
-            Method::PUT,
-            &format!("{path}/credential"),
-            Some(json!({"generic_login": login("new-password")})),
-            true,
-        )
-        .await;
-    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.body);
+    let path = format!("/services/{id}");
+    h.patch(&path, json!({"upstream_url": "https://new.example.test/"}))
+        .await
+        .expect_status(StatusCode::OK);
+    h.put(
+        &format!("{path}/credential"),
+        json!({"generic_login": login("new-password")}),
+    )
+    .await
+    .expect_status(StatusCode::OK);
 
     // The Lease is gone, so the same call has to ask again.
     let second = checkout(&h);
-    wait_for_pending(&mut h, "router").await;
+    h.wait_for_pending("router").await;
     assert!(!second.is_finished());
     second.abort();
 }
@@ -1791,31 +1310,23 @@ async fn legacy_shared_vault(
     bob_id: &str,
 ) -> (VaultId, ServiceId, AgentId, GrantId) {
     let created = h
-        .post(
-            "/api/v1/vaults",
-            json!({"slug": "eng", "display_name": "Eng", "lock_policy": "ram_locked", "master_password": VAULT_PASSWORD}),
-        )
+        .create_vault(json!({
+            "slug": "eng", "display_name": "Eng", "lock_policy": "ram_locked",
+            "master_password": VAULT_PASSWORD,
+        }))
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let vault_id = created.body["vault"]["id"].as_str().unwrap().to_owned();
-    let added = h
-        .post(
-            &format!("/api/v1/vaults/{vault_id}/members"),
-            json!({"user_id": bob_id, "role": "editor"}),
-        )
-        .await;
-    assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
+    let vault_id = id_of(&created);
+    h.add_member(&vault_id, bob_id, "editor").await;
     let service = h
-        .post(
-            &format!("/api/v1/vaults/{vault_id}/services"),
+        .create_service(
+            &vault_id,
             json!({
                 "slug": "dns", "display_name": "DNS", "service_kind": "mcp_remote",
                 "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "none",
             }),
         )
         .await;
-    assert_eq!(service.status, StatusCode::CREATED, "{:?}", service.body);
-    let service_id = service.body["service"]["id"].as_str().unwrap().to_owned();
+    let service_id = id_of(&service);
     let (agent_id, _) = h.agent_with_token("bot").await;
     let grant = h.grant(&agent_id, &service_id, json!([])).await;
     (
@@ -1831,7 +1342,7 @@ type Target = (VaultId, ServiceId, AgentId, GrantId);
 /// Stores a pending Approval Request and returns the path that decides it.
 async fn pending_decision(h: &Harness, target: &Target) -> String {
     let request = pending_request(h, target, json!({}), |_| ()).await;
-    format!("/api/v1/approvals/{}/decide", request.id)
+    format!("/approvals/{}/decide", request.id)
 }
 
 /// Stores a pending Approval Request for a call with `args`, sealed as the coordinator does.
@@ -1879,11 +1390,11 @@ async fn pending_request(
 #[tokio::test]
 async fn both_unlock_paths_accept_and_refuse_the_same_passwords() {
     let mut h = Harness::start().await;
-    h.setup_alice().await;
+    h.setup_admin().await;
     let alice = h.cookie.clone();
     let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let target = legacy_shared_vault(&mut h, &bob_id).await;
-    let unlock_path = format!("/api/v1/vaults/{}/unlock", target.0);
+    let unlock_path = format!("/vaults/{}/unlock", target.0);
 
     for (who, cookie, password, accepted) in [
         ("owner, account password", &alice, PASSWORD, true),
@@ -1910,7 +1421,7 @@ async fn both_unlock_paths_accept_and_refuse_the_same_passwords() {
             } else {
                 StatusCode::FORBIDDEN
             };
-            assert_eq!(reply.status, expected, "{who}: {path}: {:?}", reply.body);
+            assert_eq!(reply.status, expected, "{who}: {path}");
             assert_eq!(
                 h.state.keyring.is_unlocked(&target.0),
                 accepted,
@@ -1919,13 +1430,13 @@ async fn both_unlock_paths_accept_and_refuse_the_same_passwords() {
         }
     }
     h.cookie = alice;
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 #[tokio::test]
 async fn both_unlock_paths_wait_for_the_same_kdf_limit() {
     let mut h = Harness::start().await;
-    h.setup_alice().await;
+    h.setup_admin().await;
     let (_, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let target = legacy_shared_vault(&mut h, &bob_id).await;
     let decide_path = pending_decision(&h, &target).await;
@@ -1940,7 +1451,7 @@ async fn both_unlock_paths_wait_for_the_same_kdf_limit() {
         .await;
     let requests = [
         (
-            format!("/api/v1/vaults/{}/unlock", target.0),
+            format!("/vaults/{}/unlock", target.0),
             json!({ "master_password": PASSWORD }),
         ),
         (
@@ -1948,23 +1459,14 @@ async fn both_unlock_paths_wait_for_the_same_kdf_limit() {
             json!({ "decision": "approve_once", "vault_master_password": PASSWORD }),
         ),
     ]
-    .map(|(path, body)| {
-        tokio::spawn(
-            h.client
-                .post(format!("{}{path}", h.base))
-                .header("X-MAST-CSRF", "1")
-                .header(COOKIE, h.cookie.clone().unwrap())
-                .json(&body)
-                .send(),
-        )
-    });
+    .map(|(path, body)| spawn_until_headers(h.api(Method::POST, &path).json(&body)));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(requests.iter().all(|request| !request.is_finished()));
     assert!(!h.state.keyring.is_unlocked(&target.0));
 
     drop(permits);
     for request in requests {
-        assert_eq!(request.await.unwrap().unwrap().status(), StatusCode::OK);
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
     }
     assert!(h.state.keyring.is_unlocked(&target.0));
 }
@@ -1988,10 +1490,7 @@ async fn ntfy_actions_receiver() -> (String, ActionHeaders) {
             recorded.lock().unwrap().push(actions);
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (base, seen)
+    (serve(app).await, seen)
 }
 
 /// The `n`th alert's `Actions` header, waiting for it to arrive.
@@ -2016,18 +1515,26 @@ fn button_token(actions: &str, label: &str) -> Option<String> {
 
 const QUICK_DECIDE: &str = "/api/v1/approvals/quick-decide";
 
+impl Harness {
+    /// Redeems the token of a notification button. It stands for a User, not for an Agent.
+    async fn quick_decide(&self, token: &str) -> Reply {
+        let request = self.client.post(self.url(QUICK_DECIDE)).bearer_auth(token);
+        Reply::read(respond(request).await).await
+    }
+}
+
 #[tokio::test]
 async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let personal = h.setup_alice().await;
+    let (_, personal) = h.setup_admin().await;
     let secure = h
         .post(
-            "/api/v1/vaults",
+            "/vaults",
             json!({"slug": "secure", "display_name": "Secure", "lock_policy": "ram_locked"}),
         )
         .await;
-    let secure = secure.body["vault"]["id"].as_str().unwrap().to_owned();
+    let secure = id_of(&secure.body["vault"]);
     let dns_id = h.connect_dns(&demo, &personal, "dns").await;
     let locked_id = h.connect_dns(&demo, &secure, "dns-prod").await;
     let (agent_id, token) = h.agent_with_token("laptop").await;
@@ -2049,130 +1556,124 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     ] {
         let created = h
             .post(
-                "/api/v1/notifications/channels",
+                "/notifications/channels",
                 json!({"kind": "ntfy", "display_name": "Phone", "config": config}),
             )
-            .await;
-        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-        channels.push(created.body["channel"].clone());
+            .await
+            .expect_status(StatusCode::CREATED);
+        channels.push(created["channel"].clone());
     }
     assert_eq!(channels[0]["allow_quick_actions"], false);
     assert_eq!(channels[1]["allow_quick_actions"], true);
     let plain = channels[0]["id"].as_str().unwrap();
-    h.delete(&format!("/api/v1/notifications/channels/{plain}"))
-        .await;
+    h.delete(&format!("/notifications/channels/{plain}")).await;
 
     // A test ping has nothing to decide.
     let quick = channels[1]["id"].as_str().unwrap();
-    h.post(
-        &format!("/api/v1/notifications/channels/{quick}/test"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(nth_actions(&seen, 0).await, None);
+    h.post(&format!("/notifications/channels/{quick}/test"), json!({}))
+        .await;
+    assert!(
+        nth_actions(&seen, 0).await.is_none(),
+        "a test ping has buttons"
+    );
 
     // Tapping Approve Once completes the held call in the same turn, with no cookie or
     // CSRF header.
     let path = "/mcp/personal/dns";
     let session = h.mcp_session(path, &token).await;
-    let call = h.spawn_call(
+    let call = spawn(h.mcp_request(
         path,
         &token,
-        &session,
-        "delete_zone",
-        json!({"zone": "example.com"}),
-    );
+        tool_call(9, "delete_zone", json!({"zone": "example.com"})),
+        Some(&session),
+    ));
     let actions = nth_actions(&seen, 1).await.unwrap();
     let approve = button_token(&actions, "Approve Once").unwrap();
     let deny = button_token(&actions, "Deny").unwrap();
     for bad in [&token, "mast_act_short", &format!("{approve}x")] {
-        let refused = h.agent(Method::POST, QUICK_DECIDE, bad, None).await;
-        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        h.quick_decide(bad)
+            .await
+            .expect_status(StatusCode::UNAUTHORIZED);
     }
-    let missing = h
-        .client
-        .post(format!("{}{QUICK_DECIDE}", h.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
-    let decided = h.agent(Method::POST, QUICK_DECIDE, &approve, None).await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
-    assert!(decided.body["lease_id"].is_string());
-    assert_eq!(decided.body["approval"]["decision_scope"], "once");
-    assert_eq!(decided.body["approval"]["status"], "approved");
-    let receipt = decided.body.to_string();
-    assert!(!receipt.contains("example.com"), "{receipt}");
+    let missing = h.anonymous(Method::POST, QUICK_DECIDE, None).await;
+    assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
+    let decided = h.quick_decide(&approve).await.expect_status(StatusCode::OK);
+    assert!(decided["lease_id"].is_string());
+    assert_eq!(decided["approval"]["decision_scope"], "once");
+    assert_eq!(decided["approval"]["status"], "approved");
+    let receipt = decided.to_string();
+    assert!(
+        !receipt.contains("example.com"),
+        "the receipt holds what it must not"
+    );
     assert!(!receipt.contains("args") && !receipt.contains("capability"));
     let result = call.await.unwrap();
-    assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
+    assert_eq!(
+        result.body["result"]["isError"], false,
+        "the tool call failed"
+    );
     for spent in [&approve, &deny] {
-        let replay = h.agent(Method::POST, QUICK_DECIDE, spent, None).await;
-        assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+        h.quick_decide(spent)
+            .await
+            .expect_status(StatusCode::UNAUTHORIZED);
     }
 
     // A decision in the UI also kills the buttons.
-    let call = h.spawn_call(
+    let call = spawn(h.mcp_request(
         path,
         &token,
-        &session,
-        "delete_zone",
-        json!({"zone": "two.example.com"}),
-    );
+        tool_call(9, "delete_zone", json!({"zone": "two.example.com"})),
+        Some(&session),
+    ));
     let actions = nth_actions(&seen, 2).await.unwrap();
-    let approval = wait_for_pending(&mut h, "dns").await;
-    let decide_path = format!(
-        "/api/v1/approvals/{}/decide",
-        approval["id"].as_str().unwrap()
-    );
-    let denied = h.post(&decide_path, json!({"decision": "deny"})).await;
-    assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
+    let approval = h.wait_for_pending("dns").await;
+    let decide_path = format!("/approvals/{}/decide", approval["id"].as_str().unwrap());
+    h.post(&decide_path, json!({"decision": "deny"}))
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(call.await.unwrap().body["result"]["isError"], true);
     let late = button_token(&actions, "Approve Once").unwrap();
-    let late = h.agent(Method::POST, QUICK_DECIDE, &late, None).await;
-    assert_eq!(late.status, StatusCode::UNAUTHORIZED);
+    h.quick_decide(&late)
+        .await
+        .expect_status(StatusCode::UNAUTHORIZED);
 
     // The Vault locks after the alert went out: approving needs the password, denying
     // still works.
     let path = "/mcp/secure/dns-prod";
     let session = h.mcp_session(path, &token).await;
-    let call = h.spawn_call(
+    let call = spawn(h.mcp_request(
         path,
         &token,
-        &session,
-        "delete_zone",
-        json!({"zone": "three.example.com"}),
-    );
+        tool_call(9, "delete_zone", json!({"zone": "three.example.com"})),
+        Some(&session),
+    ));
     let actions = nth_actions(&seen, 3).await.unwrap();
-    h.post(&format!("/api/v1/vaults/{secure}/lock"), json!({}))
-        .await;
+    h.post(&format!("/vaults/{secure}/lock"), json!({})).await;
     let approve = button_token(&actions, "Approve Once").unwrap();
-    let refused = h.agent(Method::POST, QUICK_DECIDE, &approve, None).await;
-    assert_eq!(refused.status, StatusCode::LOCKED, "{:?}", refused.body);
+    h.quick_decide(&approve)
+        .await
+        .expect_status(StatusCode::LOCKED);
     let deny = button_token(&actions, "Deny").unwrap();
-    let decided = h.agent(Method::POST, QUICK_DECIDE, &deny, None).await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
-    assert_eq!(decided.body["approval"]["status"], "denied");
-    assert!(decided.body.get("lease_id").is_none());
+    let decided = h.quick_decide(&deny).await.expect_status(StatusCode::OK);
+    assert_eq!(decided["approval"]["status"], "denied");
+    assert!(decided.get("lease_id").is_none());
     assert_eq!(call.await.unwrap().body["result"]["isError"], true);
 
     // Already locked: an Approve Once token is never minted.
-    let call = h.spawn_call(
+    let call = spawn(h.mcp_request(
         path,
         &token,
-        &session,
-        "delete_zone",
-        json!({"zone": "four.example.com"}),
-    );
+        tool_call(9, "delete_zone", json!({"zone": "four.example.com"})),
+        Some(&session),
+    ));
     let actions = nth_actions(&seen, 4).await.unwrap();
-    assert_eq!(button_token(&actions, "Approve Once"), None);
-    assert!(actions.contains("view, Unlock & Approve, "), "{actions}");
+    assert!(button_token(&actions, "Approve Once").is_none());
+    assert!(actions.contains("view, Unlock & Approve, "));
     let deny = button_token(&actions, "Deny").unwrap();
-    let decided = h.agent(Method::POST, QUICK_DECIDE, &deny, None).await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    h.quick_decide(&deny).await.expect_status(StatusCode::OK);
     call.await.unwrap();
 
-    let audit = h.get("/api/v1/audit?limit=500").await;
+    let audit = h.get("/audit?limit=500").await;
     let events = audit.body["events"].as_array().unwrap();
     let via = |kind: &str, via: &str| {
         events
@@ -2184,40 +1685,41 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     assert_eq!(via("approval.decided", "session"), 1);
     assert!(via("approval.quick_decide_denied", "quick_action") >= 1);
     assert!(!audit.body.to_string().contains("mast_act_"));
-    assert_audit_valid(&mut h).await;
+    h.assert_audit_valid().await;
 }
 
 #[tokio::test]
 async fn password_change_keeps_pq_wrapped_vaults_and_revokes_other_sessions() {
     use mast_store::UserPqKeyRepo;
     const NEW_PASSWORD: &str = "an entirely new passphrase";
-    const CHANGE: &str = "/api/v1/auth/change-password";
+    const CHANGE: &str = "/auth/change-password";
     let login = |password: &str| json!({"username": "alice", "password": password});
 
     let mut h = Harness::start().await;
-    h.setup_alice().await;
+    let (setup_id, _) = h.setup_admin().await;
     let mine = h.cookie.clone();
-    let user_id = h.get("/api/v1/auth/me").await.body["user"]["id"]
-        .as_str()
-        .map(UserId::from)
-        .unwrap();
+    let user_id = signed_in_user(&mut h).await;
+    assert_eq!(user_id, setup_id);
     let vault = h
         .post(
-            "/api/v1/vaults",
+            "/vaults",
             json!({"slug": "eng", "display_name": "Eng", "lock_policy": "ram_locked"}),
         )
         .await;
-    let vault = vault.body["vault"]["id"].as_str().unwrap().to_owned();
+    let vault = id_of(&vault.body["vault"]);
     let public_key = async |h: &Harness| {
         let key = h.state.store.get_user_pq_key(&user_id).await.unwrap();
         key.unwrap().public_key
     };
     let key_before = public_key(&h).await;
     h.cookie = None;
-    let second = h.post("/api/v1/auth/login", login(PASSWORD)).await;
+    let second = h.post("/auth/login", login(PASSWORD)).await;
     assert_eq!(second.status, StatusCode::OK);
     let max_age = second.headers[SET_COOKIE].to_str().unwrap();
-    assert!(max_age.contains("Max-Age=604800"), "{max_age}");
+    assert!(
+        max_age.contains("Max-Age=604800"),
+        "the session has another Max-Age"
+    );
     let other = std::mem::replace(&mut h.cookie, mine.clone());
 
     let body = json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD});
@@ -2238,118 +1740,85 @@ async fn password_change_keeps_pq_wrapped_vaults_and_revokes_other_sessions() {
         assert_eq!(h.post(CHANGE, bad).await.status, expected);
     }
     let no_csrf = h
-        .send(Method::POST, CHANGE, Some(body.clone()), false)
-        .await;
-    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+        .browser(Method::POST, &format!("/api/v1{CHANGE}"))
+        .json(&body);
+    h.send(no_csrf).await.expect_status(StatusCode::FORBIDDEN);
     h.cookie = None;
-    let anonymous = h.post(CHANGE, body.clone()).await;
-    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    h.post(CHANGE, body.clone())
+        .await
+        .expect_status(StatusCode::UNAUTHORIZED);
 
     // A session whose step-up has aged out may not change the password.
     h.cookie = mine.clone();
-    set_step_up(&h, now_ms() - 3_600_000).await;
+    h.set_step_up_age(3_600_000).await;
     let stale = h.post(CHANGE, body.clone()).await;
     assert_eq!(stale.body["error"]["code"], "step_up_required");
-    set_step_up(&h, now_ms()).await;
+    h.set_step_up_age(0).await;
 
-    let changed = h.post(CHANGE, body).await;
-    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
-    assert_eq!(changed.body, json!({"changed": true}));
+    let changed = h.post(CHANGE, body).await.expect_status(StatusCode::OK);
+    assert!(changed == json!({"changed": true}), "the reply differs");
 
-    assert_eq!(h.get("/api/v1/auth/me").await.status, StatusCode::OK);
+    assert_eq!(h.get("/auth/me").await.status, StatusCode::OK);
     h.cookie = other;
-    let revoked = h.get("/api/v1/auth/me").await;
-    assert_eq!(revoked.status, StatusCode::UNAUTHORIZED);
+    h.get("/auth/me")
+        .await
+        .expect_status(StatusCode::UNAUTHORIZED);
     h.cookie = None;
-    let old = h.post("/api/v1/auth/login", login(PASSWORD)).await;
-    assert_eq!(old.status, StatusCode::UNAUTHORIZED);
-    let new = h.post("/api/v1/auth/login", login(NEW_PASSWORD)).await;
-    assert_eq!(new.status, StatusCode::OK, "{:?}", new.body);
+    h.post("/auth/login", login(PASSWORD))
+        .await
+        .expect_status(StatusCode::UNAUTHORIZED);
+    h.post("/auth/login", login(NEW_PASSWORD))
+        .await
+        .expect_status(StatusCode::OK);
 
     // Same keypair, so the Vault wrapped to it opens with the new password only.
     assert_eq!(public_key(&h).await, key_before);
-    h.post(&format!("/api/v1/vaults/{vault}/lock"), json!({}))
-        .await;
-    let unlock = format!("/api/v1/vaults/{vault}/unlock");
-    let old = h.post(&unlock, json!({"master_password": PASSWORD})).await;
-    assert_eq!(old.status, StatusCode::FORBIDDEN);
+    h.post(&format!("/vaults/{vault}/lock"), json!({})).await;
+    let unlock = format!("/vaults/{vault}/unlock");
+    h.post(&unlock, json!({"master_password": PASSWORD}))
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
     let new = h
         .post(&unlock, json!({"master_password": NEW_PASSWORD}))
-        .await;
-    assert_eq!(new.status, StatusCode::OK, "{:?}", new.body);
-    assert_eq!(new.body["vault"]["unlocked"], true);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(new["vault"]["unlocked"], true);
 
-    let audit = h.get("/api/v1/audit?limit=200").await;
+    let audit = h.get("/audit?limit=200").await;
     find(&audit.body, "events", "event_type", "auth.password_changed");
     assert!(!audit.body.to_string().contains(NEW_PASSWORD));
-    assert_audit_valid(&mut h).await;
-}
-
-/// Sets when the current session last stepped up.
-async fn set_step_up(h: &Harness, at: i64) {
-    use mast_store::UserRepo;
-    let cookie = h.cookie.as_deref().unwrap();
-    let hash = mast_server::auth::hash_token(cookie.trim_start_matches("mast_session="));
-    let session = h.state.store.get_session_by_hash(&hash, now_ms()).await;
-    let id = session.unwrap().unwrap().id;
-    h.state
-        .store
-        .update_session_step_up(&id, at, "password")
-        .await
-        .unwrap();
+    h.assert_audit_valid().await;
 }
 
 #[tokio::test]
 async fn v02_security_regressions_quick_action_https_and_stale_unlock() {
     // 1. Plain HTTP non-loopback ntfy server cannot enable quick actions.
     let mut h = Harness::start().await;
-    let _personal = h.setup_alice().await;
-    let bad_ntfy = h
-        .post(
-            "/api/v1/notifications/channels",
-            json!({
-                "kind": "ntfy",
-                "display_name": "cleartext-ntfy",
-                "config": {
-                    "server_url": "http://ntfy.example.test",
-                    "topic": "approvals",
-                    "allow_quick_actions": true
-                },
-                "enabled": true
-            }),
-        )
-        .await;
-    assert_eq!(
-        bad_ntfy.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{:?}",
-        bad_ntfy.body
-    );
+    h.setup_admin().await;
+    h.post(
+        "/notifications/channels",
+        json!({
+            "kind": "ntfy",
+            "display_name": "cleartext-ntfy",
+            "config": {
+                "server_url": "http://ntfy.example.test",
+                "topic": "approvals",
+                "allow_quick_actions": true
+            },
+            "enabled": true
+        }),
+    )
+    .await
+    .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     // 2. Non-HTTPS non-loopback public_base_url refuses allow_quick_actions even for HTTPS ntfy.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
-    let config = ServerConfig::new("http://mast.example.test".to_string());
-    let state = AppState::new(store, Key256::generate(), config).unwrap();
-    let server_state = state.clone();
-    let server = tokio::spawn(async move {
-        mast_server::serve(listener, server_state).await.unwrap();
-    });
-    let mut h_http = Harness {
-        base,
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap(),
-        cookie: None,
-        state,
-        _server: server,
-    };
-    let _ = h_http.setup_alice().await;
-    let bad_public = h_http
+    let mut h_http =
+        Harness::start_with(|config| config.public_base_url = "http://mast.example.test".into())
+            .await;
+    h_http.setup_admin().await;
+    h_http
         .post(
-            "/api/v1/notifications/channels",
+            "/notifications/channels",
             json!({
                 "kind": "ntfy",
                 "display_name": "https-ntfy-http-mast",
@@ -2361,24 +1830,17 @@ async fn v02_security_regressions_quick_action_https_and_stale_unlock() {
                 "enabled": true
             }),
         )
-        .await;
-    assert_eq!(
-        bad_public.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{:?}",
-        bad_public.body
-    );
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     // 3. A Vault key unwrapped under an old password cannot be published after password change.
     use mast_store::UserRepo;
     let vault_reply = h
-        .post(
-            "/api/v1/vaults",
-            json!({"slug": "race-vault", "display_name": "Race Vault", "lock_policy": "ram_locked"}),
-        )
+        .create_vault(json!({
+            "slug": "race-vault", "display_name": "Race Vault", "lock_policy": "ram_locked",
+        }))
         .await;
-    assert_eq!(vault_reply.status, StatusCode::CREATED);
-    let vault_id = VaultId::from_string(vault_reply.body["vault"]["id"].as_str().unwrap());
+    let vault_id = VaultId::from_string(vault_reply["id"].as_str().unwrap());
     let vault = h
         .state
         .store
@@ -2386,11 +1848,8 @@ async fn v02_security_regressions_quick_action_https_and_stale_unlock() {
         .await
         .unwrap()
         .unwrap();
-    h.post(
-        &format!("/api/v1/vaults/{}/lock", vault_id.as_str()),
-        json!({}),
-    )
-    .await;
+    h.post(&format!("/vaults/{}/lock", vault_id.as_str()), json!({}))
+        .await;
     let alice = h
         .state
         .store
@@ -2406,13 +1865,12 @@ async fn v02_security_regressions_quick_action_https_and_stale_unlock() {
         .unwrap();
 
     // Change Alice's password before the stale unwrap reaches publication.
-    let changed = h
-        .post(
-            "/api/v1/auth/change-password",
-            json!({"current_password": PASSWORD, "new_password": "new passphrase after race"}),
-        )
-        .await;
-    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    h.post(
+        "/auth/change-password",
+        json!({"current_password": PASSWORD, "new_password": "new passphrase after race"}),
+    )
+    .await
+    .expect_status(StatusCode::OK);
 
     let err = h
         .state
@@ -2427,9 +1885,11 @@ async fn v02_security_regressions_quick_action_https_and_stale_unlock() {
 
 #[tokio::test]
 async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy() {
+    const GOOGLE_AUTHORIZE_URL: &str =
+        "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent";
     let mut h = Harness::start().await;
-    let vault_id = h.setup_alice().await;
-    let services = format!("/api/v1/vaults/{vault_id}/services");
+    let (_, vault_id) = h.setup_admin().await;
+    let services = format!("/vaults/{vault_id}/services");
 
     // 1. Overly broad wildcard allowed_hosts are rejected on create.
     for bad in ["*", "*.com", "https://slack.com", "slack.com:443"] {
@@ -2450,8 +1910,7 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
         assert_eq!(
             bad_resp.status,
             StatusCode::UNPROCESSABLE_ENTITY,
-            "pattern {bad}: {:?}",
-            bad_resp.body
+            "pattern {bad}"
         );
     }
 
@@ -2474,41 +1933,40 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
                     "client_id": "cid-1",
                     "client_secret": "csec-1",
                     "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
-                    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent",
+                    "authorize_url": GOOGLE_AUTHORIZE_URL,
                     "token_url": "https://oauth2.googleapis.com/token",
                     "token_auth_method": "post"
                 }
             }),
         )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
-    let svc_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+        .await
+        .expect_status(StatusCode::CREATED);
+    let svc_id = id_of(&created["service"]);
     assert_eq!(
-        created.body["service"]["allowed_hosts"],
+        created["service"]["allowed_hosts"],
         json!(["www.googleapis.com", "*.googleapis.com"])
     );
-    assert_eq!(created.body["service"]["path_prefix"], json!("/gmail/v1"));
+    assert_eq!(created["service"]["path_prefix"], json!("/gmail/v1"));
 
     // PATCH with basic auth and missing client_secret is rejected.
-    let bad_basic = h
-        .patch(
-            &format!("/api/v1/services/{svc_id}"),
-            json!({
-                "oauth_client": {
-                    "client_id": "cid-2",
-                    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
-                    "token_url": "https://oauth2.googleapis.com/token",
-                    "token_auth_method": "basic"
-                }
-            }),
-        )
-        .await;
-    assert_eq!(bad_basic.status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.patch(
+        &format!("/services/{svc_id}"),
+        json!({
+            "oauth_client": {
+                "client_id": "cid-2",
+                "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+                "token_url": "https://oauth2.googleapis.com/token",
+                "token_auth_method": "basic"
+            }
+        }),
+    )
+    .await
+    .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     // PATCH updates allowed_hosts and switches oauth_client to basic auth + issuer.
     let patched = h
         .patch(
-            &format!("/api/v1/services/{svc_id}"),
+            &format!("/services/{svc_id}"),
             json!({
                 "proxy_config": {
                     "allowed_hosts": ["gmail.googleapis.com", "*.googleapis.com"]
@@ -2517,25 +1975,23 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
                     "client_id": "cid-2",
                     "client_secret": "csec-2",
                     "scopes": ["openid"],
-                    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent",
+                    "authorize_url": GOOGLE_AUTHORIZE_URL,
                     "token_url": "https://oauth2.googleapis.com/token",
                     "issuer": "https://accounts.google.com",
                     "token_auth_method": "basic"
                 }
             }),
         )
-        .await;
-    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(
-        patched.body["service"]["allowed_hosts"],
+        patched["service"]["allowed_hosts"],
         json!(["gmail.googleapis.com", "*.googleapis.com"])
     );
     // Partial proxy_config merge preserved existing path_prefix.
-    assert_eq!(patched.body["service"]["path_prefix"], json!("/gmail/v1"));
+    assert_eq!(patched["service"]["path_prefix"], json!("/gmail/v1"));
 
     // 3. Reverse proxy `/proxy/...` streams chunked SSE responses end-to-end.
-    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
     let upstream_app = axum::Router::new().route(
         "/events",
         axum::routing::get(|| async {
@@ -2549,8 +2005,7 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
                 .unwrap()
         }),
     );
-    let upstream_task =
-        tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await.unwrap() });
+    let upstream_url = serve(upstream_app).await;
     let sse_svc = h
         .post(
             &services,
@@ -2563,9 +2018,9 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
                 "static_secret": {"value": "sse-secret-token"}
             }),
         )
-        .await;
-    assert_eq!(sse_svc.status, StatusCode::CREATED, "{:?}", sse_svc.body);
-    let sse_svc_id = sse_svc.body["service"]["id"].as_str().unwrap().to_owned();
+        .await
+        .expect_status(StatusCode::CREATED);
+    let sse_svc_id = id_of(&sse_svc["service"]);
     let (agent_id, token) = h.agent_with_token("sse-agent").await;
     h.grant(
         &agent_id,
@@ -2574,9 +2029,7 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
     )
     .await;
     let mut resp = h
-        .client
-        .get(format!("{}/proxy/personal/sse-api/events", h.base))
-        .bearer_auth(&token)
+        .agent_request(Method::GET, "/proxy/personal/sse-api/events", &token)
         .send()
         .await
         .unwrap();
@@ -2602,28 +2055,28 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
                 "proxy_config": {"allowed_hosts": ["api.example.test", "extra.example.test"]}
             }),
         )
-        .await;
-    assert_eq!(multi.status, StatusCode::CREATED);
-    let multi_id = multi.body["service"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(multi.body["service"]["has_credential"], true);
+        .await
+        .expect_status(StatusCode::CREATED);
+    let multi_id = id_of(&multi["service"]);
+    assert_eq!(multi["service"]["has_credential"], true);
     let narrowed = h
         .patch(
-            &format!("/api/v1/services/{multi_id}"),
+            &format!("/services/{multi_id}"),
             json!({"proxy_config": {"allowed_hosts": ["api.example.test"]}}),
         )
-        .await;
-    assert_eq!(narrowed.status, StatusCode::OK);
-    assert_eq!(narrowed.body["service"]["has_credential"], true);
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(narrowed["service"]["has_credential"], true);
     let expanded = h
         .patch(
-            &format!("/api/v1/services/{multi_id}"),
-            json!({"proxy_config": {"allowed_hosts": ["api.example.test", "attacker.example.test"]}}),
+            &format!("/services/{multi_id}"),
+            json!({
+                "proxy_config": {"allowed_hosts": ["api.example.test", "attacker.example.test"]},
+            }),
         )
-        .await;
-    assert_eq!(expanded.status, StatusCode::OK);
-    assert_eq!(expanded.body["service"]["has_credential"], false);
-
-    upstream_task.abort();
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(expanded["service"]["has_credential"], false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2635,18 +2088,12 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     use mast_store::{ApprovalRepo, AuditRepo};
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let vault_id = h.setup_alice().await;
+    let (_, vault_id) = h.setup_admin().await;
     let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let (carol, carol_id, _) = h.invite_user("carol", CAROL_PASSWORD).await;
     let (dave, _, _) = h.invite_user("dave", "dave's own account password").await;
     for (user_id, role) in [(&bob_id, "editor"), (&carol_id, "member")] {
-        let added = h
-            .post(
-                &format!("/api/v1/vaults/{vault_id}/members"),
-                json!({"user_id": user_id, "role": role}),
-            )
-            .await;
-        assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
+        h.add_member(&vault_id, user_id, role).await;
     }
     let dns_id = h.connect_dns(&demo, &vault_id, "dns").await;
     let (agent_id, token) = h.agent_with_token("laptop").await;
@@ -2668,37 +2115,54 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     });
     let path = "/mcp/personal/dns";
     let session = h.mcp_session(path, &token).await;
-    let call = h.spawn_call(path, &token, &session, "create_dns_record", args.clone());
+    let call = spawn(h.mcp_request(
+        path,
+        &token,
+        tool_call(9, "create_dns_record", args.clone()),
+        Some(&session),
+    ));
 
-    let listed = wait_for_pending(&mut h, "dns").await;
-    let detail_path = format!("/api/v1/approvals/{}", listed["id"].as_str().unwrap());
+    let listed = h.wait_for_pending("dns").await;
+    let detail_path = format!("/approvals/{}", listed["id"].as_str().unwrap());
     h.cookie = bob;
     let detail = h.get(&detail_path).await.body["approval"].clone();
     let warnings = json!(["1 right-to-left override", "8 consecutive blank lines"]);
     for approval in [&listed, &detail] {
-        assert_eq!(approval["call_args"], args);
-        assert_eq!(
-            approval["call_args_canonical_json"],
-            canonical_call_json_string(&args)
+        assert!(
+            approval["call_args"] == args,
+            "the approver sees other arguments"
+        );
+        assert!(
+            approval["call_args_canonical_json"] == canonical_call_json_string(&args),
+            "the approver sees other arguments"
         );
         assert_eq!(approval["integrity_error"], false);
         assert_eq!(approval["full_args_available"], true);
         assert_eq!(approval["args_warnings"]["has_warnings"], true);
         assert_eq!(approval["args_warnings"]["summary"], warnings);
         let scrubbed = approval["sanitized_args"].to_string();
-        assert!(!scrubbed.contains(TAIL), "{scrubbed}");
-        assert!(!scrubbed.contains("not-shown-in-history"), "{scrubbed}");
+        assert!(
+            !scrubbed.contains(TAIL),
+            "the summary holds what it must not"
+        );
+        assert!(
+            !scrubbed.contains("not-shown-in-history"),
+            "the summary holds what it must not"
+        );
     }
 
     // Nor are they kept by a browser or a proxy.
-    for path in [detail_path.as_str(), "/api/v1/approvals"] {
+    for path in [detail_path.as_str(), "/approvals"] {
         let reply = h.get(path).await;
         assert_eq!(reply.headers[CACHE_CONTROL], "private, no-store");
     }
     // The badge and the history do not need them.
-    let light = h.get("/api/v1/approvals?status=pending&view=summary").await;
+    let light = h.get("/approvals?status=pending&view=summary").await;
     assert_eq!(light.body["approvals"][0]["id"], listed["id"]);
-    assert_eq!(light.body["approvals"][0]["call_args"], Value::Null);
+    assert!(
+        light.body["approvals"][0]["call_args"].is_null(),
+        "the arguments are still there"
+    );
     assert_eq!(light.body["approvals"][0]["full_args_available"], true);
     assert!(!light.body.to_string().contains(TAIL));
 
@@ -2712,33 +2176,39 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
         let refused = h.get(&detail_path).await;
         assert_eq!(refused.status, status);
         assert!(!refused.body.to_string().contains(TAIL));
-        let list = h.get("/api/v1/approvals").await;
+        let list = h.get("/approvals").await;
         assert!(!list.body.to_string().contains(TAIL));
     }
 
     let login = json!({"username": "alice", "password": PASSWORD});
-    assert_eq!(
-        h.post("/api/v1/auth/login", login).await.status,
-        StatusCode::OK
-    );
+    assert_eq!(h.post("/auth/login", login).await.status, StatusCode::OK);
     let decided = h
         .post(
             &format!("{detail_path}/decide"),
             json!({"decision": "deny"}),
         )
         .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
-    assert_eq!(decided.body["approval"]["call_args"], args);
+    assert_eq!(decided.status, StatusCode::OK);
+    assert!(
+        decided.body["approval"]["call_args"] == args,
+        "the approver sees other arguments"
+    );
     assert_eq!(decided.headers[CACHE_CONTROL], "private, no-store");
     assert_eq!(call.await.unwrap().body["result"]["isError"], true);
 
     // Lists leave decided requests light, while the request itself still shows everything.
-    let list = h.get("/api/v1/approvals").await.body["approvals"].clone();
+    let list = h.get("/approvals").await.body["approvals"].clone();
     assert_eq!(list[0]["status"], "denied");
-    assert_eq!(list[0]["call_args"], Value::Null);
+    assert!(
+        list[0]["call_args"].is_null(),
+        "the arguments are still there"
+    );
     assert_eq!(list[0]["full_args_available"], true);
     let detail = h.get(&detail_path).await.body["approval"].clone();
-    assert_eq!(detail["call_args"], args);
+    assert!(
+        detail["call_args"] == args,
+        "the approver sees other arguments"
+    );
 
     let store = &h.state.store;
     let expires_at = detail["expires_at"].as_i64().unwrap();
@@ -2748,16 +2218,19 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     assert!(!audit.contains(TAIL) && !audit.contains("not-shown-in-history"));
     let purged = h.get(&detail_path).await.body["approval"].clone();
     for field in ["call_args", "call_args_canonical_json", "args_warnings"] {
-        assert_eq!(purged[field], Value::Null, "{field}");
+        assert!(purged[field].is_null(), "{field} is still there");
     }
     assert_eq!(purged["full_args_available"], false);
-    assert_eq!(purged["sanitized_args"], detail["sanitized_args"]);
+    assert!(
+        purged["sanitized_args"] == detail["sanitized_args"],
+        "the summary changed"
+    );
 }
 
 /// One Vault with a Service and a Grant to seed requests for, locked with a password.
 async fn approvals_fixture() -> (Harness, Target) {
     let mut h = Harness::start().await;
-    h.setup_alice().await;
+    h.setup_admin().await;
     let (_, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let target = legacy_shared_vault(&mut h, &bob_id).await;
     (h, target)
@@ -2779,16 +2252,19 @@ async fn arguments_are_out_of_reach_the_moment_their_request_expires() {
             request.expires_at = now_ms() - 1;
         })
         .await;
-        let shown = h.get(&format!("/api/v1/approvals/{}", expired.id)).await;
+        let shown = h.get(&format!("/approvals/{}", expired.id)).await;
         let approval = &shown.body["approval"];
         assert_eq!(approval["full_args_available"], false);
-        assert_eq!(approval["args_warnings"], Value::Null);
+        assert!(
+            approval["args_warnings"].is_null(),
+            "the arguments are still there"
+        );
         assert!(!shown.body.to_string().contains("SENTINEL"));
     }
-    let list = h.get("/api/v1/approvals").await;
+    let list = h.get("/approvals").await;
     assert_eq!(list.body["approvals"].as_array().unwrap().len(), 2);
     assert!(!list.body.to_string().contains("SENTINEL"));
-    let expired = h.get("/api/v1/approvals?status=expired").await;
+    let expired = h.get("/approvals?status=expired").await;
     assert_eq!(expired.body["approvals"].as_array().unwrap().len(), 1);
 
     // The sweep then erases them, but nothing that is still needed.
@@ -2819,51 +2295,52 @@ async fn a_request_whose_arguments_cannot_be_verified_can_only_be_denied() {
     .await;
 
     // The others in a list are unaffected, and so is every other list.
-    let list = h.get("/api/v1/approvals?status=pending").await;
-    assert_eq!(list.status, StatusCode::OK);
-    let find = |id: &ApprovalRequestId| find(&list.body, "approvals", "id", id.as_str()).clone();
-    assert_eq!(find(&good.id)["call_args"], json!({"zone": "good"}));
+    let list = h
+        .get("/approvals?status=pending")
+        .await
+        .expect_status(StatusCode::OK);
+    let find = |id: &ApprovalRequestId| find(&list, "approvals", "id", id.as_str()).clone();
+    assert!(
+        find(&good.id)["call_args"] == json!({"zone": "good"}),
+        "the approver sees other arguments"
+    );
     assert_eq!(
-        h.get("/api/v1/approvals?status=denied").await.body["approvals"],
+        h.get("/approvals?status=denied").await.body["approvals"],
         json!([])
     );
 
     for (request, integrity_error) in [(&bare, false), (&swapped, true)] {
-        let path = format!("/api/v1/approvals/{}", request.id);
-        let detail = h.get(&path).await;
-        assert_eq!(detail.status, StatusCode::OK);
-        for approval in [&detail.body["approval"], &find(&request.id)] {
+        let path = format!("/approvals/{}", request.id);
+        let detail = h.get(&path).await.expect_status(StatusCode::OK);
+        for approval in [&detail["approval"], &find(&request.id)] {
             assert_eq!(approval["integrity_error"], integrity_error);
             assert_eq!(approval["full_args_available"], false);
             for field in ["call_args", "call_args_canonical_json", "args_warnings"] {
-                assert_eq!(approval[field], Value::Null, "{field}");
+                assert!(approval[field].is_null(), "{field} is still there");
             }
             assert!(!approval.to_string().contains("swapped"));
         }
         let refused = h
             .post(&format!("{path}/decide"), approve_with_password())
-            .await;
-        assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
-        assert_eq!(refused.body["error"]["code"], "conflict");
+            .await
+            .expect_status(StatusCode::CONFLICT);
+        assert_eq!(refused["error"]["code"], "conflict");
 
         // Not even with a notification button made for it.
         let token = quick_token(&h, request, QuickDecisionAction::ApproveOnce).await;
-        let refused = h.agent(Method::POST, QUICK_DECIDE, &token, None).await;
-        assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+        h.quick_decide(&token)
+            .await
+            .expect_status(StatusCode::CONFLICT);
 
         let denied = h
             .post(&format!("{path}/decide"), json!({"decision": "deny"}))
-            .await;
-        assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
-        assert_eq!(denied.body["approval"]["status"], "denied");
+            .await
+            .expect_status(StatusCode::OK);
+        assert_eq!(denied["approval"]["status"], "denied");
     }
-    let approved = h
-        .post(
-            &format!("/api/v1/approvals/{}/decide", good.id),
-            approve_with_password(),
-        )
-        .await;
-    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    h.decide(good.id.as_str(), approve_with_password())
+        .await
+        .expect_status(StatusCode::OK);
 }
 
 /// A notification button token for Alice, as minted with an alert.
@@ -2896,9 +2373,10 @@ async fn quick_token(
 #[tokio::test]
 async fn redeeming_a_button_says_nothing_about_the_call() {
     let (mut h, target) = approvals_fixture().await;
-    let unlock = format!("/api/v1/vaults/{}/unlock", target.0);
-    let unlocked = h.post(&unlock, json!({"master_password": PASSWORD})).await;
-    assert_eq!(unlocked.status, StatusCode::OK, "{:?}", unlocked.body);
+    let unlock = format!("/vaults/{}/unlock", target.0);
+    h.post(&unlock, json!({"master_password": PASSWORD}))
+        .await
+        .expect_status(StatusCode::OK);
     for (action, status) in [
         (QuickDecisionAction::ApproveOnce, "approved"),
         (QuickDecisionAction::Deny, "denied"),
@@ -2910,14 +2388,16 @@ async fn redeeming_a_button_says_nothing_about_the_call() {
         })
         .await;
         let token = quick_token(&h, &request, action).await;
-        let decided = h.agent(Method::POST, QUICK_DECIDE, &token, None).await;
-        assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
-        assert_eq!(decided.body["approval"]["status"], status);
-        assert_eq!(decided.body["approval"]["id"], request.id.as_str());
-        assert_eq!(decided.body["lease_id"].is_string(), status == "approved");
-        let receipt = decided.body.to_string();
+        let decided = h.quick_decide(&token).await.expect_status(StatusCode::OK);
+        assert_eq!(decided["approval"]["status"], status);
+        assert_eq!(decided["approval"]["id"], request.id.as_str());
+        assert_eq!(decided["lease_id"].is_string(), status == "approved");
+        let receipt = decided.to_string();
         for leak in ["SENTINEL", "xxx", "args", "capability", "create_dns_record"] {
-            assert!(!receipt.contains(leak), "{receipt}");
+            assert!(
+                !receipt.contains(leak),
+                "the receipt holds what it must not"
+            );
         }
     }
 }
@@ -2926,7 +2406,7 @@ async fn redeeming_a_button_says_nothing_about_the_call() {
 async fn a_vault_locked_by_hand_after_the_alert_is_not_approved_by_its_button() {
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let personal = h.setup_alice().await;
+    let (_, personal) = h.setup_admin().await;
     let dns_id = h.connect_dns(&demo, &personal, "dns").await;
     let (agent_id, token) = h.agent_with_token("laptop").await;
     h.grant(
@@ -2937,57 +2417,59 @@ async fn a_vault_locked_by_hand_after_the_alert_is_not_approved_by_its_button() 
     .await;
     let (ntfy, seen) = ntfy_actions_receiver().await;
     let config = json!({"server_url": ntfy, "topic": "quick", "allow_quick_actions": true, "allow_loopback": true});
-    let created = h
-        .post(
-            "/api/v1/notifications/channels",
-            json!({"kind": "ntfy", "display_name": "Phone", "config": config}),
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    h.post(
+        "/notifications/channels",
+        json!({"kind": "ntfy", "display_name": "Phone", "config": config}),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
 
     let path = "/mcp/personal/dns";
     let session = h.mcp_session(path, &token).await;
     let args = json!({"zone": "example.com"});
-    let call = h.spawn_call(path, &token, &session, "delete_zone", args.clone());
+    let call = spawn(h.mcp_request(
+        path,
+        &token,
+        tool_call(9, "delete_zone", args.clone()),
+        Some(&session),
+    ));
     let actions = nth_actions(&seen, 0).await.unwrap();
     let approve = button_token(&actions, "Approve Once").unwrap();
-    let lock = format!("/api/v1/vaults/{personal}/lock");
+    let lock = format!("/vaults/{personal}/lock");
     let locked = h.post(&lock, json!({})).await;
     assert_eq!(locked.body["vault"]["unlocked"], false);
     assert_eq!(locked.body["vault"]["lock_policy"], "auto_unlock");
 
-    let refused = h.agent(Method::POST, QUICK_DECIDE, &approve, None).await;
-    assert_eq!(refused.status, StatusCode::LOCKED, "{:?}", refused.body);
-    let approval = wait_for_pending(&mut h, "dns").await;
+    h.quick_decide(&approve)
+        .await
+        .expect_status(StatusCode::LOCKED);
+    let approval = h.wait_for_pending("dns").await;
     assert_eq!(approval["vault_locked"], true);
     assert_eq!(approval["vault_lock_policy"], "auto_unlock");
-    let decide = format!(
-        "/api/v1/approvals/{}/decide",
-        approval["id"].as_str().unwrap()
-    );
-    let refused = h.post(&decide, json!({"decision": "approve_once"})).await;
-    assert_eq!(refused.status, StatusCode::LOCKED, "{:?}", refused.body);
+    let decide = format!("/approvals/{}/decide", approval["id"].as_str().unwrap());
+    h.post(&decide, json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::LOCKED);
 
     // Locked before the alert: there is no such button to begin with.
-    let other = h.spawn_call(
+    let other = spawn(h.mcp_request(
         path,
         &token,
-        &session,
-        "delete_zone",
-        json!({"zone": "other.example.com"}),
-    );
+        tool_call(9, "delete_zone", json!({"zone": "other.example.com"})),
+        Some(&session),
+    ));
     let actions = nth_actions(&seen, 1).await.unwrap();
-    assert_eq!(button_token(&actions, "Approve Once"), None);
+    assert!(button_token(&actions, "Approve Once").is_none());
     let deny = button_token(&actions, "Deny").unwrap();
-    let denied = h.agent(Method::POST, QUICK_DECIDE, &deny, None).await;
-    assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
+    h.quick_decide(&deny).await.expect_status(StatusCode::OK);
     other.await.unwrap();
 
     // Unlocking first makes it an ordinary approval.
-    let unlock = format!("/api/v1/vaults/{personal}/unlock");
+    let unlock = format!("/vaults/{personal}/unlock");
     assert_eq!(h.post(&unlock, json!({})).await.status, StatusCode::OK);
-    let approved = h.post(&decide, json!({"decision": "approve_once"})).await;
-    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    h.post(&decide, json!({"decision": "approve_once"}))
+        .await
+        .expect_status(StatusCode::OK);
     assert_eq!(call.await.unwrap().body["result"]["isError"], false);
 }
 
@@ -3001,7 +2483,7 @@ async fn long_lists_come_in_pages_and_carry_a_bounded_amount_of_arguments() {
         ids.push(request.id.to_string());
     }
     ids.reverse();
-    let list = h.get("/api/v1/approvals?status=pending").await;
+    let list = h.get("/approvals?status=pending").await;
     let approvals = list.body["approvals"].as_array().unwrap().clone();
     assert_eq!(list.body["next_before"], Value::Null);
     assert_eq!(list.body["total_pending"], 4);
@@ -3012,22 +2494,23 @@ async fn long_lists_come_in_pages_and_carry_a_bounded_amount_of_arguments() {
     assert_eq!(shown, [true, true, false, false]);
     assert!(approvals.iter().all(|a| a["full_args_available"] == true));
     // Each one can still be read by itself.
-    let last = h.get(&format!("/api/v1/approvals/{}", ids[3])).await;
+    let last = h.get(&format!("/approvals/{}", ids[3])).await;
     assert_eq!(last.body["approval"]["call_args"]["i"], 0);
 
-    let page = h.get("/api/v1/approvals?view=summary&limit=3").await;
+    let page = h.get("/approvals?view=summary&limit=3").await;
     assert_eq!(page.body["approvals"].as_array().unwrap().len(), 3);
     assert_eq!(page.body["next_before"], ids[2].as_str());
     let rest = h
         .get(&format!(
-            "/api/v1/approvals?view=summary&limit=3&before={}",
+            "/approvals?view=summary&limit=3&before={}",
             ids[2]
         ))
         .await;
     assert_eq!(rest.body["approvals"][0]["id"], ids[3].as_str());
     assert_eq!(rest.body["next_before"], Value::Null);
-    let unknown = h.get("/api/v1/approvals?view=everything").await;
-    assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
+    h.get("/approvals?view=everything")
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 /// An ntfy stand-in recording the `Actions` header and the text of every alert.
@@ -3043,10 +2526,7 @@ async fn ntfy_receiver() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>
             recorded.lock().unwrap().push(alert);
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (base, seen)
+    (serve(app).await, seen)
 }
 
 /// Text that looks like a credential is what an approver most needs to see, and what must be
@@ -3056,7 +2536,7 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     use mast_store::AuditRepo;
     let mut h = Harness::start().await;
     let demo = demo_servers().await;
-    let vault_id = h.setup_alice().await;
+    let (_, vault_id) = h.setup_admin().await;
     let dns_id = h.connect_dns(&demo, &vault_id, "dns").await;
     let (agent_id, token) = h.agent_with_token("laptop").await;
     h.grant(
@@ -3067,13 +2547,12 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     .await;
     let (ntfy, seen) = ntfy_receiver().await;
     let config = json!({"server_url": ntfy, "topic": "quick", "allow_quick_actions": true, "allow_loopback": true});
-    let created = h
-        .post(
-            "/api/v1/notifications/channels",
-            json!({"kind": "ntfy", "display_name": "Phone", "config": config}),
-        )
-        .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    h.post(
+        "/notifications/channels",
+        json!({"kind": "ntfy", "display_name": "Phone", "config": config}),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
 
     let args = json!({
         "zone": "example.com",
@@ -3084,24 +2563,41 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     });
     let path = "/mcp/personal/dns";
     let session = h.mcp_session(path, &token).await;
-    let call = h.spawn_call(path, &token, &session, "create_dns_record", args.clone());
-    let listed = wait_for_pending(&mut h, "dns").await;
+    let call = spawn(h.mcp_request(
+        path,
+        &token,
+        tool_call(9, "create_dns_record", args.clone()),
+        Some(&session),
+    ));
+    let listed = h.wait_for_pending("dns").await;
 
     // In full for the approver, character for character.
-    let detail_path = format!("/api/v1/approvals/{}", listed["id"].as_str().unwrap());
+    let detail_path = format!("/approvals/{}", listed["id"].as_str().unwrap());
     let detail = h.get(&detail_path).await.body["approval"].clone();
-    assert_eq!(detail["call_args"], args);
+    assert!(
+        detail["call_args"] == args,
+        "the approver sees other arguments"
+    );
     let canonical = detail["call_args_canonical_json"].as_str().unwrap();
-    assert_eq!(canonical, canonical_call_json_string(&args));
+    assert!(
+        canonical == canonical_call_json_string(&args),
+        "the approver sees other arguments"
+    );
     assert_eq!(canonical.matches("Bearer abc").count(), 3);
 
     // Masked in the summary that is kept.
     let summary = &detail["sanitized_args"];
     assert_eq!(summary["zone"], "example.com");
     assert_eq!(summary["type"], "[string: 3 chars]");
-    assert_eq!(summary["name"], "[REDACTED]");
-    assert_eq!(summary["content"], "[REDACTED]");
-    assert_eq!(summary["headers"], "[object: 1 key]");
+    assert!(summary["name"] == "[REDACTED]", "the summary is not masked");
+    assert!(
+        summary["content"] == "[REDACTED]",
+        "the summary is not masked"
+    );
+    assert!(
+        summary["headers"] == "[object: 1 key]",
+        "the summary is not masked"
+    );
 
     // Masked in the alert, which therefore offers no one-tap approval.
     for _ in 0..200 {
@@ -3111,29 +2607,34 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let (actions, text) = seen.lock().unwrap()[0].clone();
-    assert!(!text.contains("abc-in"), "{text}");
-    assert!(!text.contains("Bearer"), "{text}");
-    assert!(text.contains("[REDACTED]"), "{text}");
-    assert!(text.contains("[Preview truncated"), "{text}");
-    assert_eq!(button_token(&actions, "Approve Once"), None);
+    assert!(!text.contains("abc-in"), "the text holds what it must not");
+    assert!(!text.contains("Bearer"), "the text holds what it must not");
+    assert!(text.contains("[REDACTED]"));
+    assert!(text.contains("[Preview truncated"));
+    assert!(button_token(&actions, "Approve Once").is_none());
     assert!(button_token(&actions, "Deny").is_some());
 
     // And in every Audit Event, including the one of the call that was then made.
-    let decided = h
-        .post(
-            &format!("{detail_path}/decide"),
-            json!({"decision": "approve_once"}),
-        )
-        .await;
-    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    h.post(
+        &format!("{detail_path}/decide"),
+        json!({"decision": "approve_once"}),
+    )
+    .await
+    .expect_status(StatusCode::OK);
     assert_eq!(call.await.unwrap().body["result"]["isError"], false);
     let events = h.state.store.list_all_audit_events_ordered().await.unwrap();
     assert!(events.iter().any(|e| e.event_type == "approval.requested"));
     let made = events.iter().find(|e| e.event_type == "mcp.tool_call");
     let made: Value = serde_json::from_str(&made.unwrap().sanitized_meta_json).unwrap();
-    assert_eq!(made["arguments"], *summary);
+    assert!(
+        made["arguments"] == *summary,
+        "the Audit Event has other arguments"
+    );
     let audit = serde_json::to_string(&events).unwrap();
-    assert!(!audit.contains("abc-in"), "{audit}");
+    assert!(
+        !audit.contains("abc-in"),
+        "the audit log holds what it must not"
+    );
 }
 
 /// Everything in the database that is text, or in a blob that is not encrypted.
@@ -3160,18 +2661,18 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("mast.db");
     let store = SqliteStore::connect(path.to_str().unwrap()).await.unwrap();
-    let mut h = Harness::with_store(store).await;
-    let vault_id = h.setup_alice().await;
+    let mut h = Harness::start_on(store, |_| {}).await;
+    let (_, vault_id) = h.setup_admin().await;
     let created = h
         .post(
-            &format!("/api/v1/vaults/{vault_id}/services"),
+            &format!("/vaults/{vault_id}/services"),
             json!({
                 "slug": "docs", "display_name": "Docs", "service_kind": "mcp_remote",
                 "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "none",
             }),
         )
         .await;
-    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let service_id = id_of(&created.body["service"]);
     let (agent_id, token) = h.agent_with_token("laptop").await;
     h.grant(
         &agent_id,
@@ -3181,41 +2682,43 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
     .await;
 
     // A real `resources/read`, held until it is denied.
-    let call = {
-        let (client, url) = (h.client.clone(), format!("{}/mcp/personal/docs", h.base));
-        tokio::spawn(async move {
-            let request = client
-                .post(url)
-                .header("Accept", "application/json, text/event-stream")
-                .bearer_auth(token)
-                .json(&rpc(7, "resources/read", json!({ "uri": URI })));
-            to_reply(request.send().await.unwrap()).await
-        })
-    };
-    let live = wait_for_pending(&mut h, "docs").await;
-    let id = live["id"].as_str().unwrap().to_owned();
-    let detail_path = format!("/api/v1/approvals/{id}");
+    let read = rpc(7, "resources/read", json!({ "uri": URI }));
+    let call = spawn(h.mcp_request("/mcp/personal/docs", &token, read, None));
+    let live = h.wait_for_pending("docs").await;
+    let id = id_of(&live);
+    let detail_path = format!("/approvals/{id}");
     // Exact where the arguments are shown, and nowhere else.
     let detail = h.get(&detail_path).await.body["approval"].clone();
     for approval in [&live, &detail] {
-        assert_eq!(approval["capability"], format!("resource:{URI}"));
-        assert_eq!(approval["call_args"], json!({ "uri": URI }));
+        assert!(
+            approval["capability"] == format!("resource:{URI}"),
+            "the approver sees another URI"
+        );
+        assert!(
+            approval["call_args"] == json!({ "uri": URI }),
+            "the approver sees another URI"
+        );
     }
-    let summaries = h.get("/api/v1/approvals?status=pending&view=summary").await;
-    assert_eq!(summaries.body["approvals"][0]["capability"], SAFE);
+    let summaries = h.get("/approvals?status=pending&view=summary").await;
+    assert!(
+        summaries.body["approvals"][0]["capability"] == SAFE,
+        "the URI is not masked"
+    );
     assert!(!summaries.body.to_string().contains(MARKER));
 
-    let denied = h
-        .post(
-            &format!("{detail_path}/decide"),
-            json!({"decision": "deny"}),
-        )
-        .await;
-    assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
+    h.post(
+        &format!("{detail_path}/decide"),
+        json!({"decision": "deny"}),
+    )
+    .await
+    .expect_status(StatusCode::OK);
     call.await.unwrap();
     // The history lists it, but does not say what it was.
-    let history = h.get("/api/v1/approvals").await;
-    assert_eq!(history.body["approvals"][0]["capability"], SAFE);
+    let history = h.get("/approvals").await;
+    assert!(
+        history.body["approvals"][0]["capability"] == SAFE,
+        "the URI is not masked"
+    );
     assert!(!history.body.to_string().contains(MARKER));
 
     // Expired, but not swept yet.
@@ -3256,29 +2759,38 @@ async fn a_resource_uri_is_gone_once_its_request_expires() {
             assert_eq!(store.purge_expired_full_args(later).await.unwrap(), 2);
         }
         for (id, length) in [(&expired.id, URI.len()), (&legacy.id, LEGACY.len())] {
-            let shown = h.get(&format!("/api/v1/approvals/{id}")).await;
-            assert_eq!(shown.body["approval"]["capability"], SAFE);
+            let shown = h.get(&format!("/approvals/{id}")).await;
+            assert!(
+                shown.body["approval"]["capability"] == SAFE,
+                "the URI is not masked"
+            );
             assert_eq!(shown.body["approval"]["full_args_available"], false);
             let summary = json!({ "uri": format!("[string: {} chars]", length) });
-            assert_eq!(shown.body["approval"]["sanitized_args"], summary);
+            assert!(
+                shown.body["approval"]["sanitized_args"] == summary,
+                "the summary is not masked"
+            );
             let body = shown.body.to_string();
             for gone in [MARKER, "legacy_uri_marker_7x9q", "report.pdf"] {
-                assert!(!body.contains(gone), "{body}");
+                assert!(!body.contains(gone), "the approval holds what it must not");
             }
         }
-        let all = h.get("/api/v1/approvals").await.body.to_string();
+        let all = h.get("/approvals").await.body.to_string();
         for gone in [MARKER, "legacy_uri_marker_7x9q", "report.pdf"] {
-            assert!(!all.contains(gone), "{all}");
+            assert!(!all.contains(gone), "the list holds what it must not");
         }
     }
     let shown = h.get(&detail_path).await;
-    assert_eq!(shown.body["approval"]["capability"], SAFE);
+    assert!(
+        shown.body["approval"]["capability"] == SAFE,
+        "the URI is not masked"
+    );
 
     // Neither the rows, nor any Audit Event, nor anything else in the database has it.
     let store = &h.state.store;
     let row = store.get_approval_request(&id.as_str().into()).await;
     let row = row.unwrap().unwrap();
-    assert_eq!(row.capability, SAFE);
+    assert!(row.capability == SAFE, "the URI is not masked");
     assert!(row.full_args_enc.is_none());
     let events = store.list_all_audit_events_ordered().await.unwrap();
     assert!(events.iter().any(|e| e.capability.as_deref() == Some(SAFE)));
@@ -3304,15 +2816,18 @@ async fn corrupt_requests_use_up_the_budget_of_a_list_like_any_other() {
         ids.push(request.id);
     }
     // Newest first: the second corrupt one no longer fits, nor does anything after it.
-    let list = h.get("/api/v1/approvals?status=pending").await;
+    let list = h.get("/approvals?status=pending").await;
     let fields = |field: &str| -> Vec<bool> {
         let approvals = list.body["approvals"].as_array().unwrap();
         approvals.iter().map(|a| a[field] == true).collect()
     };
     assert_eq!(fields("integrity_error"), [true, false, false]);
     assert_eq!(fields("full_args_available"), [false, true, true]);
-    let rest = h.get(&format!("/api/v1/approvals/{}", ids[0])).await;
-    assert_eq!(rest.body["approval"]["call_args"], json!({ "i": 0 }));
+    let rest = h.get(&format!("/approvals/{}", ids[0])).await;
+    assert!(
+        rest.body["approval"]["call_args"] == json!({ "i": 0 }),
+        "the approver sees other arguments"
+    );
 }
 
 #[tokio::test]
@@ -3330,13 +2845,13 @@ async fn lists_say_how_many_requests_are_pending_beyond_their_pages() {
         })
         .await;
     }
-    let first = h.get("/api/v1/approvals?status=pending&view=summary").await;
+    let first = h.get("/approvals?status=pending&view=summary").await;
     assert_eq!(first.body["approvals"].as_array().unwrap().len(), 200);
     assert_eq!(first.body["total_pending"], 201);
     // Of one that is not on this page.
     assert_eq!(first.body["earliest_pending_expires_at"], soonest);
     let before = first.body["next_before"].as_str().unwrap();
-    let path = format!("/api/v1/approvals?status=pending&view=summary&before={before}");
+    let path = format!("/approvals?status=pending&view=summary&before={before}");
     let second = h.get(&path).await;
     assert_eq!(second.body["approvals"].as_array().unwrap().len(), 1);
     assert_eq!(second.body["next_before"], Value::Null);
@@ -3353,7 +2868,7 @@ async fn an_oversized_resource_name_does_not_inflate_summaries() {
         })
         .await;
     }
-    let list = h.get("/api/v1/approvals?view=summary").await;
+    let list = h.get("/approvals?view=summary").await;
     assert_eq!(
         list.body["approvals"][0]["capability"],
         "resource:https:[redacted]"
