@@ -8,7 +8,7 @@ use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{CliSessionApproval, CliSessionOutcome, PasswordChange, UserRepo};
+use crate::traits::{CliSessionApproval, CliSessionOutcome, LoginProof, PasswordChange, UserRepo};
 
 async fn delete_other_sessions(
     conn: &mut SqliteConnection,
@@ -40,6 +40,62 @@ async fn insert_session(conn: &mut SqliteConnection, s: &UserSession) -> MastRes
         .execute(conn)
         .await,
     )
+}
+
+/// Whether `proof` is still enough to log the User of `s` in, recording the use of a Passkey.
+/// Only means something, and may only be kept, in the write transaction that inserts `s`.
+async fn proof_holds(
+    conn: &mut SqliteConnection,
+    s: &UserSession,
+    proof: &LoginProof<'_>,
+) -> MastResult<bool> {
+    let user = map_opt(
+        sqlx::query("SELECT * FROM users WHERE id = ? AND disabled_at IS NULL")
+            .bind(s.user_id.as_str())
+            .fetch_optional(&mut *conn)
+            .await,
+        rows::user,
+    )?;
+    let Some(user) = user else {
+        return Ok(false);
+    };
+    let proved_password = match proof {
+        LoginProof::Password { hash } => Some(*hash),
+        LoginProof::Code { password_hash, .. } => Some(*password_hash),
+        LoginProof::Passkey { password_hash, .. } => *password_hash,
+    };
+    if proved_password.is_some() && proved_password != user.password_hash.as_deref() {
+        return Ok(false);
+    }
+    match proof {
+        LoginProof::Password { .. } => {
+            let totp_enabled: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM user_totp WHERE user_id = ? AND enabled = 1)",
+            )
+            .bind(user.id.as_str())
+            .fetch_one(conn)
+            .await
+            .map_err(map_sqlx)?;
+            Ok(!totp_enabled && !user.require_strong_auth)
+        }
+        LoginProof::Code { .. } => Ok(true),
+        // The sign counter is part of the serialized Passkey, so that comparing it refuses a
+        // Passkey that was used since.
+        LoginProof::Passkey { used, .. } => affected(
+            sqlx::query(
+                "UPDATE user_passkeys SET passkey_json = ?, last_used_at = ? \
+                 WHERE id = ? AND user_id = ? AND passkey_json = ?",
+            )
+            .bind(&used.next_json)
+            .bind(s.created_at)
+            .bind(used.id.as_str())
+            .bind(user.id.as_str())
+            .bind(&used.previous_json)
+            .execute(conn)
+            .await,
+        )
+        .map(|n| n > 0),
+    }
 }
 
 #[async_trait]
@@ -300,106 +356,19 @@ impl UserRepo for SqliteStore {
         insert_session(&mut conn, s).await
     }
 
-    async fn create_session_if_password_matches(
+    async fn create_session_with_proof(
         &self,
         s: &UserSession,
-        expected_password_hash: &str,
+        proof: &LoginProof<'_>,
     ) -> MastResult<bool> {
-        affected(
-            sqlx::query(
-                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
-                 expires_at, created_at) \
-                 SELECT ?, ?, ?, ?, ?, ?, ? \
-                 FROM users u \
-                 WHERE u.id = ? AND u.disabled_at IS NULL AND u.password_hash = ? \
-                   AND u.require_strong_auth = 0 \
-                   AND NOT EXISTS (SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.enabled = 1)",
-            )
-            .bind(s.id.as_str())
-            .bind(s.user_id.as_str())
-            .bind(&s.token_hash)
-            .bind(s.step_up_at)
-            .bind(&s.step_up_method)
-            .bind(s.expires_at)
-            .bind(s.created_at)
-            .bind(s.user_id.as_str())
-            .bind(expected_password_hash)
-            .execute(self.pool())
-            .await,
-        )
-        .map(|n| n > 0)
-    }
-
-    async fn create_session_after_mfa(
-        &self,
-        s: &UserSession,
-        expected_password_hash: &str,
-    ) -> MastResult<bool> {
-        affected(
-            sqlx::query(
-                "INSERT INTO user_sessions (id, user_id, token_hash, step_up_at, step_up_method, \
-                 expires_at, created_at) \
-                 SELECT ?, ?, ?, ?, ?, ?, ? \
-                 FROM users \
-                 WHERE id = ? AND disabled_at IS NULL AND password_hash = ?",
-            )
-            .bind(s.id.as_str())
-            .bind(s.user_id.as_str())
-            .bind(&s.token_hash)
-            .bind(s.step_up_at)
-            .bind(&s.step_up_method)
-            .bind(s.expires_at)
-            .bind(s.created_at)
-            .bind(s.user_id.as_str())
-            .bind(expected_password_hash)
-            .execute(self.pool())
-            .await,
-        )
-        .map(|n| n > 0)
-    }
-
-    async fn complete_passkey_login_session(
-        &self,
-        passkey_id: &PasskeyId,
-        expected_passkey_json: &str,
-        new_passkey_json: &str,
-        expected_password_hash: Option<&str>,
-        s: &UserSession,
-        now_ms: i64,
-    ) -> MastResult<bool> {
-        let mut tx = self.begin_immediate().await?;
-        let user_ok: Option<i64> = match expected_password_hash {
-            Some(expected_hash) => sqlx::query_scalar(
-                "SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL AND password_hash = ?",
-            )
-            .bind(s.user_id.as_str())
-            .bind(expected_hash)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?,
-            None => sqlx::query_scalar("SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL")
-                .bind(s.user_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx)?,
-        };
-        if user_ok.is_none() {
-            return Ok(false);
+        if s.step_up_method.as_deref() != Some(proof.step_up_method()) {
+            return Err(MastError::Validation(
+                "session step-up does not match the login proof".to_string(),
+            ));
         }
-        let updated = affected(
-            sqlx::query(
-                "UPDATE user_passkeys SET passkey_json = ?, last_used_at = ? \
-                 WHERE id = ? AND user_id = ? AND passkey_json = ?",
-            )
-            .bind(new_passkey_json)
-            .bind(now_ms)
-            .bind(passkey_id.as_str())
-            .bind(s.user_id.as_str())
-            .bind(expected_passkey_json)
-            .execute(&mut *tx)
-            .await,
-        )?;
-        if updated == 0 {
+        // Every early return below drops, and so rolls back, the transaction.
+        let mut tx = self.begin_immediate().await?;
+        if !proof_holds(&mut tx, s, proof).await? {
             return Ok(false);
         }
         insert_session(&mut tx, s).await?;

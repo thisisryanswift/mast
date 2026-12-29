@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
-use mast_store::UserRepo;
+use mast_store::{LoginProof, PasskeyUse, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
@@ -15,7 +15,7 @@ use webauthn_rs::prelude::{
 };
 
 use super::ApiJson;
-use crate::auth::{AuthUser, LoginProof, PasskeyUse, log_in, require_factor_step_up};
+use crate::auth::{AuthUser, log_in, require_factor_step_up};
 use crate::dto::passkey_dto;
 use crate::error::{ApiError, ApiResult};
 use crate::mfa_login::{LoginAttempt, SecondFactor, challenged_user};

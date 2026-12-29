@@ -5,10 +5,10 @@
 //! of wrong answers, no more than one login, and none once the account changed.
 
 use mast_core::*;
-use mast_store::UserRepo;
+use mast_store::{LoginProof, MfaFactor, PasskeyUse, UserRepo};
 use serde_json::{Value, json};
 
-use crate::auth::{LoginProof, PasskeyUse, SignedIn, log_in};
+use crate::auth::{SignedIn, log_in};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, MfaChallengeBeginError, MfaChallengeLease};
 use crate::vault_keys::audit_user;
@@ -18,10 +18,7 @@ const PASSWORD_CHANGED: &str = "Credentials changed; please sign in again";
 
 /// The factor that was verified.
 pub enum SecondFactor<'a> {
-    /// A TOTP or recovery code; `method` says which.
-    Code {
-        method: &'a str,
-    },
+    Code(MfaFactor),
     Passkey(&'a PasskeyUse),
 }
 
@@ -111,10 +108,10 @@ impl LoginAttempt {
             return Err(ApiError::mfa_challenge_expired("Invalid MFA challenge"));
         }
         let (proof, changed) = match factor {
-            SecondFactor::Code { method } => (
+            SecondFactor::Code(factor) => (
                 LoginProof::Code {
                     password_hash: &password_hash,
-                    method,
+                    factor,
                 },
                 PASSWORD_CHANGED,
             ),

@@ -9,10 +9,17 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use mast_core::{CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserSession, now_ms};
+use mast_core::{
+    CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserId, UserSession, now_ms,
+};
 use mast_crypto::totp_code_for_step;
 use mast_mcp::{OAuth21ClientSecretPayload, OAuth21TokenPayload};
-use mast_store::{MfaRepo, MfaTestSupport, OAuthFlowRepo, ServiceRepo, UserRepo};
+use mast_server::error::ApiError;
+use mast_server::mfa_login::{LoginAttempt, SecondFactor};
+use mast_store::{
+    LoginProof, MfaFactor, MfaRepo, MfaTestSupport, OAuthFlowRepo, PasskeyUse, ServiceRepo,
+    UserRepo,
+};
 use reqwest::header::CACHE_CONTROL;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -1239,13 +1246,16 @@ async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
     let committed = h
         .state
         .store
-        .complete_passkey_login_session(
-            &pk_row.id,
-            &pk_row.passkey_json,
-            &pk_row.passkey_json,
-            user.password_hash.as_deref(),
+        .create_session_with_proof(
             &race_session,
-            now_ms(),
+            &LoginProof::Passkey {
+                used: &PasskeyUse {
+                    id: pk_row.id.clone(),
+                    previous_json: pk_row.passkey_json.clone(),
+                    next_json: pk_row.passkey_json.clone(),
+                },
+                password_hash: user.password_hash.as_deref(),
+            },
         )
         .await
         .unwrap();
@@ -1612,4 +1622,83 @@ async fn the_login_policy_does_not_change_while_the_totp_row_is_unreadable() {
     let disabled = h.req(Method::POST, "/auth/mfa/policy", policy(false)).await;
     assert_eq!(disabled.status, StatusCode::OK);
     assert_eq!(updates(&mut h).await, [json!(false), json!(true)]);
+}
+
+/// Begins one attempt per kind of second factor, each on its own challenge, and has `change`
+/// happen before they complete. Returns what each ended with, by the factor it used.
+async fn complete_after(
+    h: &mut Harness,
+    user_id: &UserId,
+    change: impl AsyncFnOnce(&mut Harness),
+) -> Vec<(&'static str, Result<(), ApiError>)> {
+    let state = h.state.clone();
+    let user = state.store.get_user_by_id(user_id).await.unwrap().unwrap();
+    let hash = user.password_hash.unwrap();
+    let passkeys = state.store.list_passkeys_for_user(user_id).await.unwrap();
+    let used = PasskeyUse {
+        id: passkeys[0].id.clone(),
+        previous_json: passkeys[0].passkey_json.clone(),
+        next_json: passkeys[0].passkey_json.clone(),
+    };
+    let factors = [
+        ("totp", SecondFactor::Code(MfaFactor::Totp)),
+        ("recovery_code", SecondFactor::Code(MfaFactor::RecoveryCode)),
+        ("passkey", SecondFactor::Passkey(&used)),
+    ];
+    let mut attempts = Vec::new();
+    for (name, factor) in factors {
+        let id = state
+            .insert_mfa_challenge(user_id.clone(), hash.clone())
+            .unwrap();
+        let attempt = LoginAttempt::begin(&state, &id, now_ms()).await.unwrap();
+        attempts.push((name, id, attempt, factor));
+    }
+    change(h).await;
+    let mut results = Vec::new();
+    for (name, id, attempt, factor) in attempts {
+        results.push((name, attempt.complete(factor).await.map(|_| ())));
+        assert!(state.peek_mfa_challenge(&id).is_none(), "{name} is used up");
+    }
+    results
+}
+
+fn assert_sign_in_again(name: &str, result: Result<(), ApiError>, message: &str) {
+    let error = result.expect_err(name);
+    assert_eq!(error.status, StatusCode::UNAUTHORIZED, "{name}");
+    assert_eq!(error.code, "unauthorized", "{name}");
+    assert_eq!(error.message, message, "{name}");
+    assert_eq!(
+        error.details,
+        json!({ "challenge_expired": true }),
+        "{name}"
+    );
+}
+
+#[tokio::test]
+async fn a_password_change_during_an_attempt_refuses_every_verified_factor() {
+    let mut h = Harness::start().await;
+    let (user_id, _) = h.setup_admin().await;
+    let passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+
+    let unchanged = complete_after(&mut h, &user_id, async |_| {}).await;
+    for (name, result) in unchanged {
+        assert!(result.is_ok(), "{name}: {result:?}");
+    }
+
+    let refused = complete_after(&mut h, &user_id, async |h| {
+        let body = json!({ "current_password": PASSWORD, "new_password": NEW_PASSWORD });
+        let changed = h
+            .req(Method::POST, "/auth/change-password", Some(body))
+            .await;
+        assert_eq!(changed.status, StatusCode::OK);
+    })
+    .await;
+    for (name, result) in refused {
+        let message = match name {
+            "passkey" => "Credentials or Passkey changed; please sign in again",
+            _ => "Credentials changed; please sign in again",
+        };
+        assert_sign_in_again(name, result, message);
+    }
 }

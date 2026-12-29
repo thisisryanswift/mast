@@ -9,7 +9,7 @@ use http::request::Parts;
 use http::{HeaderMap, HeaderValue, Method};
 use mast_core::*;
 use mast_crypto::generate_session_token;
-use mast_store::{MfaRepo, UserRepo};
+use mast_store::{LoginProof, MfaRepo, UserRepo};
 use serde_json::json;
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
@@ -109,30 +109,6 @@ impl SignedIn {
     }
 }
 
-/// What a User proved to log in. The store checks it again in the transaction that creates
-/// the session, so that a concurrent change to the account cannot race the login.
-pub enum LoginProof<'a> {
-    /// The password alone, which is not enough with TOTP or a strong-auth policy.
-    Password { hash: &'a str },
-    /// The password and a TOTP or recovery code; `method` says which.
-    Code {
-        password_hash: &'a str,
-        method: &'a str,
-    },
-    /// A Passkey, whose use is recorded with the session, after a password if one was needed.
-    Passkey {
-        used: &'a PasskeyUse,
-        password_hash: Option<&'a str>,
-    },
-}
-
-/// A verified Passkey assertion, and what it changes on the stored Passkey.
-pub struct PasskeyUse {
-    pub id: PasskeyId,
-    pub previous_json: String,
-    pub next_json: String,
-}
-
 /// A session for `user`, stepped up just now by `method`, and its token.
 fn new_session(state: &AppState, user: &User, method: &str) -> (SecretString, UserSession) {
     let (token, token_hash) = generate_session_token();
@@ -166,49 +142,19 @@ pub async fn create_session(state: &AppState, user: &User, method: &str) -> ApiR
 }
 
 /// Signs `user` in with `proof`, or returns `None` if it no longer holds: the User was
-/// disabled, or the password, Passkey or login policy changed since it was verified.
+/// disabled, or what `proof` relied on changed since it was verified. The store checks that in
+/// the transaction that creates the session, so no concurrent change can race the login.
 pub async fn log_in(
     state: &AppState,
     user: &User,
     proof: LoginProof<'_>,
 ) -> ApiResult<Option<SignedIn>> {
-    let method = match &proof {
-        LoginProof::Password { .. } => "password",
-        LoginProof::Code { method, .. } => method,
-        LoginProof::Passkey { .. } => "passkey",
-    };
-    let (token, session) = new_session(state, user, method);
-    let created = match proof {
-        LoginProof::Password { hash } => {
-            state
-                .store
-                .create_session_if_password_matches(&session, hash)
-                .await?
-        }
-        LoginProof::Code { password_hash, .. } => {
-            state
-                .store
-                .create_session_after_mfa(&session, password_hash)
-                .await?
-        }
-        LoginProof::Passkey {
-            used,
-            password_hash,
-        } => {
-            state
-                .store
-                .complete_passkey_login_session(
-                    &used.id,
-                    &used.previous_json,
-                    &used.next_json,
-                    password_hash,
-                    &session,
-                    session.created_at,
-                )
-                .await?
-        }
-    };
-    if !created {
+    let (token, session) = new_session(state, user, proof.step_up_method());
+    if !state
+        .store
+        .create_session_with_proof(&session, &proof)
+        .await?
+    {
         return Ok(None);
     }
     signed_in(state, &token, &session).map(Some)
