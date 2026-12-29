@@ -58,11 +58,15 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let capability = capability.as_str();
         let call_args = CallArgs::new(args);
         let args = call_args.value();
-        let call_hash = call_args.hash(
-            access.agent.id.as_str(),
-            access.service.id.as_str(),
-            capability,
-        );
+        // Empty beyond the limits: then no Lease for one exact call can match, and approving is
+        // refused, but the call is still subject to every other rule.
+        let call_hash = call_args
+            .hash(
+                access.agent.id.as_str(),
+                access.service.id.as_str(),
+                capability,
+            )
+            .unwrap_or_default();
         let rules = self.store.list_policy_rules(&access.grant.id).await?;
         let mut audit = ToolAudit {
             event,
@@ -150,7 +154,6 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         service: access.service.clone(),
                         vault: access.vault.clone(),
                         capability: capability.to_owned(),
-                        call_hash: call_hash.clone(),
                         args: call_args.clone(),
                         vault_locked,
                     })

@@ -9,25 +9,31 @@ import { useSharedVaults } from "./useSharedVaults";
 
 export function ApprovePage() {
   const { id = "" } = useParams();
-  const api = useApi();
-  const r = useResource(() => api.getApproval(id).then((x) => x.approval), [id]);
-  const shared = useSharedVaults();
   return (
     <div className="mx-auto max-w-2xl">
       <Link to="/approvals" className="mb-3 inline-flex items-center gap-1 text-xs text-muted hover:text-fg">
         <ChevronLeft className="h-3 w-3" /> Approvals
       </Link>
       <h1 className="mb-4 text-[32px] leading-none">Approval Request</h1>
-      {r.error && <Alert tone="danger">{r.error}</Alert>}
-      {r.loading && !r.data && <p className="text-sm text-muted">Loading…</p>}
-      {r.data && (
-        <ApprovalCard
-          key={r.data.id}
-          approval={r.data}
-          sharedVault={shared.has(r.data.vault_id)}
-          onExpired={() => r.setData((a) => a && withoutArgs(a))}
-        />
-      )}
+      {/* Nothing of one request may stay on the page of another, least of all its buttons. */}
+      <OneApproval key={id} id={id} />
     </div>
+  );
+}
+
+function OneApproval({ id }: { id: string }) {
+  const api = useApi();
+  const r = useResource(() => api.getApproval(id).then((x) => x.approval), [id]);
+  const shared = useSharedVaults();
+  const approval = r.data?.id === id ? r.data : undefined;
+  if (r.error) return <Alert tone="danger">{r.error}</Alert>;
+  if (r.data && !approval) return <Alert tone="danger">MAST answered with another request. Reload the page.</Alert>;
+  if (!approval) return <p className="text-sm text-muted">Loading…</p>;
+  return (
+    <ApprovalCard
+      approval={approval}
+      sharedVault={shared.has(approval.vault_id)}
+      onExpired={() => r.setData((a) => a && withoutArgs(a))}
+    />
   );
 }

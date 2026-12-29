@@ -130,13 +130,9 @@ pub fn inspect_call_args(args: &Value) -> ArgsInspection {
 
 /// Writes hidden and misleading characters as visible `\u{...}` escapes.
 pub fn escape_hidden_chars(text: &str) -> String {
-    escape(text, |c| classify(c).is_some())
-}
-
-pub(crate) fn escape(text: &str, hide: impl Fn(char) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if hide(c) {
+        if classify(c).is_some() {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);

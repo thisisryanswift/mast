@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpCircle, Bot, Check, Clock, Hash, Lock, Timer, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -7,12 +7,17 @@ import { Input, Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
-import { useNow } from "@/lib/hooks";
+import { plainLabel } from "@/lib/argsInspect";
+import { useExpired, useNearViewport, useNow } from "@/lib/hooks";
+import { createRequestQueue } from "@/lib/requestQueue";
 import { errorMessage } from "@/lib/api";
 import { countdown, formatTime, truncateHash } from "@/lib/format";
 import type { ApprovalRequestDto, DecideRequest, DecideResponse, Decision } from "@/lib/types";
 import { ApprovalArgsView, ArgsBoundary, StringValue } from "./ApprovalArgsView";
-import { readArgs, withoutArgs } from "./exactArgs";
+import { readArgs, reconcile, withoutArgs, type Loaded } from "./exactArgs";
+
+/** Shared by all cards, so that a long Inbox does not ask for everything at once. */
+const enqueueDetail = createRequestQueue(4);
 
 export const LEASE_OPTIONS = [
   { label: "15m", seconds: 900 },
@@ -45,42 +50,47 @@ export function ApprovalCard({
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<DecideResponse | null>(null);
 
-  const [detail, setDetail] = useState<ApprovalRequestDto | null>(null);
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [displayFailed, setDisplayFailed] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
+  const [card, near] = useNearViewport<HTMLDivElement>();
 
-  const latest = result?.approval ?? approval;
-  const expired = latest.expires_at <= now;
-  const a = useMemo(() => {
-    if (expired) return withoutArgs(latest);
-    if (result || !detail) return latest;
-    // Lists are refreshed often, but never contain what was loaded here.
-    const { call_args, call_args_canonical_json, full_args_available, integrity_error, args_warnings } = detail;
-    return { ...latest, call_args, call_args_canonical_json, full_args_available, integrity_error, args_warnings };
-  }, [latest, detail, result, expired]);
+  // What the server said last, and what else it said about this request before.
+  const merged = useMemo(() => {
+    if (result) return result.approval;
+    return loaded ? reconcile(approval, loaded) : approval;
+  }, [approval, loaded, result]);
+  const latest = merged ?? withoutArgs(approval);
+  const expired = useExpired(latest.expires_at);
+  const a = useMemo(() => (expired ? withoutArgs(latest) : latest), [latest, expired]);
   const read = useMemo(() => readArgs(a), [a]);
-  // A complete answer that still leaves them out is no better than a malformed one.
-  const args = read.status === "omitted" && detail ? ({ status: "invalid" } as const) : read;
+  // An answer about another call is of no use, nor is a complete one that still leaves it out.
+  const args =
+    !expired && (!merged || (read.status === "omitted" && loaded)) ? ({ status: "invalid" } as const) : read;
 
-  const shouldLoad = !expired && !detail && (args.status === "omitted" || attempt > 0);
+  const shouldLoad = near && !expired && !loaded && !result && (args.status === "omitted" || attempt > 0);
+  const listed = useRef(approval);
+  listed.current = approval;
   useEffect(() => {
     if (!shouldLoad) return;
-    let active = true;
+    const abort = new AbortController();
     setLoadError(null);
-    api.getApproval(approval.id).then(
-      (r) => active && setDetail(r.approval),
-      (e: unknown) => active && setLoadError(errorMessage(e)),
+    enqueueDetail((signal) => api.getApproval(approval.id, signal), abort.signal).then(
+      (r) => {
+        if (!abort.signal.aborted) setLoaded({ approval: r.approval, basis: listed.current });
+      },
+      (e: unknown) => {
+        if (!abort.signal.aborted) setLoadError(errorMessage(e));
+      },
     );
-    return () => {
-      active = false;
-    };
+    return () => abort.abort();
   }, [api, approval.id, shouldLoad, attempt]);
 
   useEffect(() => {
     if (!expired) return;
-    setDetail(null);
+    setLoaded(null);
     setResult((r) => r && { ...r, approval: withoutArgs(r.approval) });
     onExpired?.(approval.id);
     // Once, whatever the identity of `onExpired`.
@@ -140,7 +150,7 @@ export function ApprovalCard({
   };
 
   const reload = useCallback(() => {
-    setDetail(null);
+    setLoaded(null);
     setLoadError(null);
     setAttempt((n) => n + 1);
   }, []);
@@ -148,7 +158,7 @@ export function ApprovalCard({
   const approveVerb = needsPassword ? "Unlock & Approve" : "Approve";
 
   return (
-    <Card variant="plate" aria-label={`Approval request ${a.capability}`}>
+    <Card ref={card} variant="plate" aria-label={`Approval request ${plainLabel(a.capability)}`}>
       <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-2/50 px-4 py-2.5">
         <Badge tone={statusTone[a.status]}>{expired && a.status === "pending" ? "expired" : a.status}</Badge>
         {a.status === "pending" && (

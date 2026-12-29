@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mast_core::*;
-use mast_jit::open_full_args;
-use mast_store::{AgentRepo, CredentialRepo, ServiceRepo, Store, VaultMemberRepo, VaultRepo};
+use mast_jit::{ExactCall, open_call};
+use mast_store::{ApprovalDisplay, CredentialRepo, ServiceRepo, Store, VaultMemberRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -400,28 +400,28 @@ pub async fn grant_dto_with<S: Store + ?Sized>(
     Ok(out)
 }
 
-/// What an Approval Request says about its exact arguments. Only a signed-in User who may
-/// decide the request may ever get [`ArgsView::Exact`].
-pub enum ArgsView {
-    Exact(CallArgs),
-    /// Left out. They can be read elsewhere if they are `stored`.
+/// What an Approval Request says about its exact call. Only a signed-in User who may decide the
+/// request may ever get [`CallView::Exact`].
+pub enum CallView {
+    Exact(ExactCall),
+    /// Left out. It can be read elsewhere if it is `stored`.
     Omitted {
         stored: bool,
     },
-    /// Stored, but they do not decrypt or do not match the call hash. The request can only be
+    /// Stored, but it does not decrypt or does not match the call hash. The request can only be
     /// denied.
     IntegrityError,
 }
 
-impl ArgsView {
-    /// Opens the arguments of `approval`. They are out of reach from its `expires_at` on, even
-    /// if the sweep has not erased them yet.
+impl CallView {
+    /// Opens the exact call of `approval`. It is out of reach from its `expires_at` on, even if
+    /// the sweep has not erased it yet.
     pub fn open(state: &AppState, approval: &ApprovalRequest) -> Self {
         if approval.expires_at <= now_ms() {
             return Self::Omitted { stored: false };
         }
-        match open_full_args(&state.host_key, approval) {
-            Ok(Some(args)) => Self::Exact(args),
+        match open_call(&state.host_key, approval) {
+            Ok(Some(call)) => Self::Exact(call),
             Ok(None) => Self::Omitted { stored: false },
             Err(error) => {
                 tracing::error!(%error, "exact arguments withheld");
@@ -431,19 +431,12 @@ impl ArgsView {
     }
 }
 
-pub async fn approval_dto(
+pub fn approval_dto(
     state: &AppState,
     approval: &ApprovalRequest,
-    args: ArgsView,
+    display: &ApprovalDisplay,
+    call: CallView,
 ) -> ApiResult<Value> {
-    let store = &*state.store;
-    let agent = store.get_agent_by_id(&approval.agent_id).await?;
-    let service = store.get_service_by_id(&approval.service_id).await?;
-    let vault = match &service {
-        Some(service) => store.get_vault_by_id(&service.vault_id).await?,
-        None => None,
-    };
-    let vault_locked = vault.as_ref().is_some_and(|v| !state.is_vault_unlocked(v));
     let live = approval.expires_at > now_ms();
     // Pending requests past their TTL are reported as expired.
     let status = if approval.status == ApprovalStatus::Pending && !live {
@@ -451,37 +444,47 @@ pub async fn approval_dto(
     } else {
         approval.status
     };
-    let integrity_error = matches!(args, ArgsView::IntegrityError);
+    let integrity_error = matches!(call, CallView::IntegrityError);
     let mut full_args_available = false;
     let mut warnings = None;
     let (mut call_args, mut canonical_json) = (None, None);
-    match args {
-        ArgsView::Exact(args) if live => {
+    // Requests from before capabilities were stored in their safe form can hold a whole URI.
+    let safe_capability = if approval.capability.starts_with("resource:") {
+        mast_policy::safe_capability(&approval.capability)
+    } else {
+        approval.capability.clone()
+    };
+    let mut exact_capability = None;
+    match call {
+        CallView::Exact(call) if live => {
             full_args_available = true;
             warnings = Some(mast_policy::inspect_call(
-                &approval.capability,
-                args.value(),
+                &call.capability,
+                call.args.value(),
             ));
-            let (value, json) = args
+            let (value, json) = call
+                .args
                 .into_value_and_json()
                 .map_err(|_| ApiError::internal())?;
             (call_args, canonical_json) = (Some(value), Some(json));
+            exact_capability = Some(call.capability);
         }
-        ArgsView::Omitted { stored } => full_args_available = stored && live,
-        ArgsView::Exact(_) | ArgsView::IntegrityError => {}
+        CallView::Omitted { stored } => full_args_available = stored && live,
+        CallView::Exact(_) | CallView::IntegrityError => {}
     }
     Ok(json!({
         "id": approval.id,
         "grant_id": approval.grant_id,
         "agent_id": approval.agent_id,
-        "agent_slug": agent.map(|a| a.slug).unwrap_or_default(),
+        "agent_slug": display.agent_slug,
         "service_id": approval.service_id,
-        "service_slug": service.as_ref().map(|s| s.slug.clone()).unwrap_or_default(),
-        "vault_id": vault.as_ref().map(|v| v.id.to_string()).unwrap_or_default(),
-        "vault_slug": vault.as_ref().map(|v| v.slug.clone()).unwrap_or_default(),
-        "vault_locked": vault_locked,
-        "vault_lock_policy": vault.as_ref().map(|v| v.lock_policy.as_str()),
-        "capability": approval.capability,
+        "service_slug": display.service_slug,
+        "vault_id": display.vault_id,
+        "vault_slug": display.vault_slug,
+        "vault_locked": !state.keyring.is_unlocked(&display.vault_id),
+        "vault_lock_policy": display.vault_lock_policy.as_str(),
+        "capability": exact_capability.as_ref().unwrap_or(&safe_capability),
+        "safe_capability": safe_capability,
         "call_hash_hex": hex::encode(&approval.call_hash),
         "sanitized_args": serde_json::from_str::<Value>(&approval.sanitized_args_json).unwrap_or_else(|_| json!({})),
         "call_args": call_args,

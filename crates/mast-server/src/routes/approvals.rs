@@ -13,7 +13,7 @@ use mast_access::agent::bearer_token;
 use mast_core::*;
 use mast_jit::{ApprovalStreamEvent, DecideInput, DecideOutput, DecisionAction, DecisionVia};
 use mast_store::{
-    ApprovalActionTokenRepo, ApprovalListFilter, ApprovalRepo, AuditRepo, ServiceRepo, UserRepo,
+    ApprovalActionTokenRepo, ApprovalDisplay, ApprovalListFilter, ApprovalRepo, AuditRepo, UserRepo,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::{ApiJson, role_on_vault};
 use crate::auth::{AuthUser, require_step_up};
-use crate::dto::{ArgsView, approval_dto, decision_receipt_dto};
+use crate::dto::{CallView, approval_dto, decision_receipt_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -29,8 +29,10 @@ const DEFAULT_LEASE_TTL_SECONDS: i64 = 900;
 
 const DEFAULT_LIST_LIMIT: u32 = 200;
 const MAX_LIST_LIMIT: u32 = 500;
-/// How much canonical JSON of exact arguments one list may carry. A single request always fits.
-const MAX_LISTED_ARGS_BYTES: usize = 4 * 1024 * 1024;
+/// How much sealed data one list may open, whether or not that succeeds. An envelope is about
+/// 3.6 times as large as the call in it, so this is some 4 MiB of exact arguments, and any
+/// single request fits.
+const MAX_LISTED_SEALED_BYTES: i64 = 15_000_000;
 
 /// Responses that can contain the exact arguments of a call must not outlive it anywhere.
 type Private = ([(HeaderName, &'static str); 1], Json<Value>);
@@ -60,8 +62,8 @@ pub async fn list(
             ApprovalStatus::parse(&s).ok_or_else(|| ApiError::validation("unknown approval status"))
         })
         .transpose()?;
-    let mut args_budget = match query.view.as_deref() {
-        None | Some("" | "full") => MAX_LISTED_ARGS_BYTES,
+    let mut budget = match query.view.as_deref() {
+        None | Some("" | "full") => MAX_LISTED_SEALED_BYTES,
         Some("summary") => 0,
         Some(_) => return Err(ApiError::validation("view must be full or summary")),
     };
@@ -88,48 +90,66 @@ pub async fn list(
         .flatten();
     let mut approvals = Vec::with_capacity(summaries.len());
     for summary in summaries {
-        let approval = &summary.request;
-        let pending = approval.status == ApprovalStatus::Pending && approval.expires_at > now;
-        let mut args = ArgsView::Omitted {
-            stored: summary.has_full_args,
+        let sealed = summary.sealed_bytes;
+        let mut request = summary.request;
+        let mut call = CallView::Omitted {
+            stored: sealed.is_some(),
         };
-        if pending && summary.has_full_args && args_budget > 0 {
-            let full = state.store.get_approval_request(&approval.id).await?;
-            let opened = full.map(|full| ArgsView::open(&state, &full));
-            let bytes = match &opened {
-                Some(ArgsView::Exact(args)) => args.canonical_json().map_or(0, str::len),
-                _ => 0,
-            };
-            if bytes > args_budget {
-                args_budget = 0;
-            } else if let Some(opened) = opened {
-                args_budget -= bytes;
-                args = opened;
+        let pending = request.status == ApprovalStatus::Pending && request.expires_at > now;
+        if pending && let Some(sealed) = sealed {
+            // Once one does not fit, the rest is left out, too.
+            budget -= sealed;
+            if budget >= 0 {
+                // Everything below comes from this one row. It may have been decided since the
+                // list was made.
+                let Some(full) = state.store.get_approval_request(&request.id).await? else {
+                    continue;
+                };
+                request = full;
+                if request.status != ApprovalStatus::Pending {
+                    if status.is_some() {
+                        continue;
+                    }
+                    call = CallView::Omitted {
+                        stored: request.full_args_enc.is_some(),
+                    };
+                } else {
+                    call = CallView::open(&state, &request);
+                }
             }
         }
-        approvals.push(approval_dto(&state, approval, args).await?);
+        approvals.push(approval_dto(&state, &request, &summary.display, call)?);
     }
-    Ok(private(
-        json!({ "approvals": approvals, "next_before": next_before }),
-    ))
+    let total_pending = state
+        .store
+        .count_pending_approvals_for_approver(&auth.user.id, now_ms())
+        .await?;
+    Ok(private(json!({
+        "approvals": approvals,
+        "next_before": next_before,
+        "total_pending": total_pending,
+    })))
 }
 
 /// An Approval Request the caller may view and decide: strictly any current
 /// `owner`/`editor` of the Service's Vault (ADR-0006). Others get `403`/`404`.
-async fn owned_approval(state: &AppState, auth: &AuthUser, id: &str) -> ApiResult<ApprovalRequest> {
+async fn owned_approval(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+) -> ApiResult<(ApprovalRequest, ApprovalDisplay)> {
     let not_found = || ApiError::not_found("Approval request not found");
-    let approval = state
+    let id = ApprovalRequestId::from(id);
+    let summary = state
         .store
-        .get_approval_request(&ApprovalRequestId::from(id))
+        .get_approval_summary(&id)
         .await?
         .ok_or_else(not_found)?;
-    let service = state
-        .store
-        .get_service_by_id(&approval.service_id)
-        .await?
-        .ok_or_else(not_found)?;
-    match role_on_vault(state, &auth.user.id, &service.vault_id).await? {
-        Some(role) if role.can_approve() => Ok(approval),
+    match role_on_vault(state, &auth.user.id, &summary.display.vault_id).await? {
+        Some(role) if role.can_approve() => {
+            let approval = state.store.get_approval_request(&id).await?;
+            Ok((approval.ok_or_else(not_found)?, summary.display))
+        }
         Some(_) => Err(ApiError::forbidden(
             "Vault owner or editor role required to decide Approval Requests",
         )),
@@ -242,9 +262,9 @@ pub async fn get(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Private> {
-    let approval = owned_approval(&state, &auth, &id).await?;
-    let args = ArgsView::open(&state, &approval);
-    let dto = approval_dto(&state, &approval, args).await?;
+    let (approval, display) = owned_approval(&state, &auth, &id).await?;
+    let call = CallView::open(&state, &approval);
+    let dto = approval_dto(&state, &approval, &display, call)?;
     Ok(private(json!({ "approval": dto })))
 }
 
@@ -262,7 +282,7 @@ pub async fn decide(
     ApiJson(body): ApiJson<DecideBody>,
 ) -> ApiResult<Private> {
     require_step_up(&auth, state.jit_step_up_window_ms)?;
-    let approval = owned_approval(&state, &auth, &id).await?;
+    let (approval, display) = owned_approval(&state, &auth, &id).await?;
     let password = body
         .vault_master_password
         .filter(|p| !p.is_empty())
@@ -303,8 +323,8 @@ pub async fn decide(
         }
         other => other.into(),
     })?;
-    let args = ArgsView::open(&state, &output.approval);
-    let dto = approval_dto(&state, &output.approval, args).await?;
+    let call = CallView::open(&state, &output.approval);
+    let dto = approval_dto(&state, &output.approval, &display, call)?;
     Ok(decision_response(dto, &output))
 }
 

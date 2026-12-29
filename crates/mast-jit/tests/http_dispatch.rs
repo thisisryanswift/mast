@@ -491,7 +491,9 @@ async fn quick_action_alert(lock_policy: VaultLockPolicy) -> (Harness, String, A
         egress: loopback(),
     })
     .await;
-    let id = h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    let id = h
+        .pending_ticket("delete_dns", json!({"zone": "a.example"}))
+        .await;
     let got = wait_for(&inbox, 1).await;
     let actions = header(&got[0], "Actions").to_owned();
     (h, actions, id)
@@ -754,7 +756,7 @@ async fn approve_once_is_offered_only_if_the_alert_shows_the_whole_call() {
         "[Warning: hidden or misleading characters detected — inspect before approving]";
     let s = TruncatedScrubbed;
     let name = "send_mail";
-    let long_name = "x".repeat(121);
+    let long_name = "x".repeat(129);
     for (mode, capability, args, truncated, hidden) in [
         (
             s,
@@ -764,7 +766,17 @@ async fn approve_once_is_offered_only_if_the_alert_shows_the_whole_call() {
             false,
         ),
         (s, name, json!({}), false, false),
-        (KeysOnly, name, json!({"zone": "a"}), true, false),
+        (KeysOnly, name, json!({"zone": "a.example"}), true, false),
+        // A single word can be a title or a token, whatever the field is called.
+        (
+            s,
+            name,
+            json!({"page_token": "example-next-page"}),
+            true,
+            false,
+        ),
+        (s, name, json!({"name": "Sample_Title"}), true, false),
+        (s, name, json!({"path": "/reports"}), true, false),
         // Content is never in an alert, however short.
         (s, name, json!({"body": "hi"}), true, false),
         (s, name, json!({"to": ["a@example.com"]}), true, false),
@@ -857,7 +869,16 @@ async fn no_alert_or_stored_summary_carries_content_from_a_call() {
             "send_mail",
             json!({"SENTINEL": 1, "the SENTINEL is a key": true}),
         ),
-        ("send_mail", json!({"name": "SENTINEL in a routing field"})),
+        (
+            "list_docs",
+            json!({"page_token": "SENTINEL-next-page", "name": "SENTINEL_Title"}),
+        ),
+        (
+            "list_docs",
+            json!({"cursor": "SENTINEL", "path": "/SENTINEL", "zone": "SENTINEL"}),
+        ),
+        ("SENTINEL in a tool name", json!({})),
+        ("prompt:Bearer SENTINEL", json!({})),
         (
             "resource:https://user:SENTINEL@example.com/SENTINEL?token=SENTINEL",
             json!({"uri": "https://user:SENTINEL@example.com/SENTINEL?token=SENTINEL"}),
@@ -895,7 +916,8 @@ async fn a_vault_locked_by_hand_gets_no_approve_once_button() {
     let h = harness(Options::default()).await;
     h.add_quick_ntfy().await;
     h.keyring.lock(&h.vault.id);
-    h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    h.pending_ticket("delete_dns", json!({"zone": "a.example"}))
+        .await;
     h.dispatcher.wait_for(1).await;
     let alert = h.dispatcher.sent.lock().unwrap()[0].1.clone();
     assert!(alert.vault_locked);
@@ -911,7 +933,8 @@ async fn a_vault_locked_while_an_alert_is_prepared_gets_no_approve_once_button()
     let h = harness(Options::default()).await;
     h.add_quick_ntfy().await;
     let guard = h.key_lock.lock().await;
-    h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    h.pending_ticket("delete_dns", json!({"zone": "a.example"}))
+        .await;
     assert_eq!(h.dispatcher.count(), 0, "minted without the guard");
     h.keyring.lock(&h.vault.id);
     drop(guard);
@@ -933,7 +956,9 @@ async fn a_request_decided_before_its_alert_goes_out_gets_no_buttons() {
     let h = harness(Options::default()).await;
     h.add_quick_ntfy().await;
     let guard = h.key_lock.lock().await;
-    let id = h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    let id = h
+        .pending_ticket("delete_dns", json!({"zone": "a.example"}))
+        .await;
     h.coordinator
         .decide_approval(h.decide(&id, DecisionAction::Deny), now_ms())
         .await
@@ -974,5 +999,43 @@ async fn an_unshown_call_gets_no_approve_once_button_even_with_a_token() {
         assert!(!actions.contains("Approve Once"), "{actions}");
         assert!(actions.contains("http, Deny, "), "{actions}");
         assert!(actions.contains("view, Inspect, "), "{actions}");
+    }
+}
+
+#[tokio::test]
+async fn an_alert_held_up_until_its_request_expired_is_not_sent() {
+    for quick in [true, false] {
+        let h = harness(Options {
+            hold_window: Duration::from_millis(10),
+            ..Default::default()
+        })
+        .await;
+        if quick {
+            h.add_quick_ntfy().await;
+        } else {
+            h.add_default_ntfy().await;
+        }
+        // Alerts with buttons wait for this guard. The caller's clock is so far behind that the
+        // request has expired once it is released, or from the start.
+        let guard = h.key_lock.lock().await;
+        let ttl = i64::try_from(DEFAULT_REQUEST_TTL.as_millis()).unwrap();
+        let left = if quick { 200 } else { -1 };
+        let outcome = h
+            .coordinator
+            .request_approval(
+                h.input("delete_dns", json!({"zone": "a.example"})),
+                now_ms() - ttl + left,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(outcome, JitOutcome::PendingTicket { .. }),
+            quick,
+            "{outcome:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(guard);
+        h.settle().await;
+        assert_eq!(h.dispatcher.count(), 0);
     }
 }

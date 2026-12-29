@@ -6,6 +6,7 @@ import { ApiProvider } from "@/app/ApiContext";
 import { AuthProvider } from "@/app/AuthContext";
 import type { ApiClient } from "@/lib/api";
 import type {
+  ApprovalListResponse,
   ApprovalRequestDto,
   AuthStatusDto,
   BundleDto,
@@ -154,6 +155,7 @@ export function approval(over: Partial<ApprovalRequestDto> = {}): ApprovalReques
     vault_locked: false,
     vault_lock_policy: "ram_locked",
     capability: "create_issue",
+    safe_capability: over.capability ?? "create_issue",
     call_hash_hex: "a".repeat(64) + "b".repeat(64),
     sanitized_args: { repo: "acme/widgets", title: "Bug" },
     call_args: { repo: "acme/widgets", title: "Bug" },
@@ -168,6 +170,11 @@ export function approval(over: Partial<ApprovalRequestDto> = {}): ApprovalReques
     decided_at: null,
     ...over,
   };
+}
+
+/** An answer of `GET /approvals`. By default everything there is fits into it. */
+export function approvalList(approvals: ApprovalRequestDto[], over: Partial<ApprovalListResponse> = {}): ApprovalListResponse {
+  return { approvals, next_before: null, total_pending: approvals.length, ...over };
 }
 
 /** A classified tool with the effects the server gives an unflagged tool of its category. */

@@ -43,12 +43,15 @@ struct Reply {
 
 impl Harness {
     async fn start() -> Self {
+        Self::with_store(SqliteStore::connect_in_memory().await.unwrap()).await
+    }
+
+    async fn with_store(store: SqliteStore) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
         let mut config = ServerConfig::new(base.clone());
         config.jit_hold = Duration::from_secs(20);
-        let state = AppState::new(store, Key256::generate(), config).unwrap();
+        let state = AppState::new(Arc::new(store), Key256::generate(), config).unwrap();
         let server_state = state.clone();
         let server = tokio::spawn(async move {
             mast_server::serve(listener, server_state).await.unwrap();
@@ -1844,7 +1847,8 @@ async fn pending_request(
     let call_hash = compute_call_hash(agent_id.as_str(), service_id.as_str(), capability, &args);
     let id = ApprovalRequestId::new();
     let json = canonical_call_json_string(&args);
-    let sealed = mast_jit::seal_full_args(&h.state.host_key, &id, &call_hash, &json).unwrap();
+    let host_key = &h.state.host_key;
+    let sealed = mast_jit::seal_call(host_key, &id, &call_hash, capability, &json).unwrap();
     let mut request = ApprovalRequest {
         id,
         grant_id: grant_id.clone(),
@@ -2808,7 +2812,8 @@ async fn a_request_whose_arguments_cannot_be_verified_can_only_be_denied() {
     let host_key = h.state.host_key.clone();
     let swapped = pending_request(&h, &target, json!({"n": 2}), |request| {
         let json = r#"{"swapped":"arguments"}"#;
-        let sealed = mast_jit::seal_full_args(&host_key, &request.id, &request.call_hash, json);
+        let (id, hash, name) = (&request.id, &request.call_hash, &request.capability);
+        let sealed = mast_jit::seal_call(&host_key, id, hash, name, json);
         request.full_args_enc = Some(sealed.unwrap());
     })
     .await;
@@ -2999,6 +3004,7 @@ async fn long_lists_come_in_pages_and_carry_a_bounded_amount_of_arguments() {
     let list = h.get("/api/v1/approvals?status=pending").await;
     let approvals = list.body["approvals"].as_array().unwrap().clone();
     assert_eq!(list.body["next_before"], Value::Null);
+    assert_eq!(list.body["total_pending"], 4);
     let shown: Vec<bool> = approvals
         .iter()
         .map(|a| a["call_args"].is_object())
@@ -3092,6 +3098,7 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     // Masked in the summary that is kept.
     let summary = &detail["sanitized_args"];
     assert_eq!(summary["zone"], "example.com");
+    assert_eq!(summary["type"], "[string: 3 chars]");
     assert_eq!(summary["name"], "[REDACTED]");
     assert_eq!(summary["content"], "[REDACTED]");
     assert_eq!(summary["headers"], "[object: 1 key]");
@@ -3127,4 +3134,195 @@ async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
     assert_eq!(made["arguments"], *summary);
     let audit = serde_json::to_string(&events).unwrap();
     assert!(!audit.contains("abc-in"), "{audit}");
+}
+
+/// Everything in the database that is text, or in a blob that is not encrypted.
+async fn database_text(path: &std::path::Path) -> String {
+    let mut text = String::new();
+    for suffix in ["", "-wal"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        if let Ok(bytes) = std::fs::read(file) {
+            text += &String::from_utf8_lossy(&bytes);
+        }
+    }
+    text
+}
+
+#[tokio::test]
+async fn a_resource_uri_is_gone_once_its_request_expires() {
+    use mast_store::{ApprovalRepo, AuditRepo};
+    const URI: &str = "https://example.com/private/report.pdf?token=secret123";
+    const SAFE: &str = "resource:https://example.com/[redacted]";
+    let dir = std::env::temp_dir().join(format!("mast-resource-{}", UserId::new()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("mast.db");
+    let store = SqliteStore::connect(path.to_str().unwrap()).await.unwrap();
+    let mut h = Harness::with_store(store).await;
+    let vault_id = h.setup_alice().await;
+    let created = h
+        .post(
+            &format!("/api/v1/vaults/{vault_id}/services"),
+            json!({
+                "slug": "docs", "display_name": "Docs", "service_kind": "mcp_remote",
+                "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "none",
+            }),
+        )
+        .await;
+    let service_id = created.body["service"]["id"].as_str().unwrap().to_owned();
+    let (agent_id, token) = h.agent_with_token("laptop").await;
+    h.grant(
+        &agent_id,
+        &service_id,
+        json!([{"capability": "resource:**", "effect": "ask"}]),
+    )
+    .await;
+
+    // A real `resources/read`, held until it is denied.
+    let call = {
+        let (client, url) = (h.client.clone(), format!("{}/mcp/personal/docs", h.base));
+        tokio::spawn(async move {
+            let request = client
+                .post(url)
+                .header("Accept", "application/json, text/event-stream")
+                .bearer_auth(token)
+                .json(&rpc(7, "resources/read", json!({ "uri": URI })));
+            to_reply(request.send().await.unwrap()).await
+        })
+    };
+    let live = wait_for_pending(&mut h, "docs").await;
+    let id = live["id"].as_str().unwrap().to_owned();
+    let detail_path = format!("/api/v1/approvals/{id}");
+    // Exact where the arguments are shown, and nowhere else.
+    let detail = h.get(&detail_path).await.body["approval"].clone();
+    for approval in [&live, &detail] {
+        assert_eq!(approval["capability"], format!("resource:{URI}"));
+        assert_eq!(approval["call_args"], json!({ "uri": URI }));
+    }
+    let summaries = h.get("/api/v1/approvals?status=pending&view=summary").await;
+    assert_eq!(summaries.body["approvals"][0]["capability"], SAFE);
+    assert!(!summaries.body.to_string().contains("secret123"));
+
+    let denied = h
+        .post(
+            &format!("{detail_path}/decide"),
+            json!({"decision": "deny"}),
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
+    call.await.unwrap();
+    // The history lists it, but does not say what it was.
+    let history = h.get("/api/v1/approvals").await;
+    assert_eq!(history.body["approvals"][0]["capability"], SAFE);
+    assert!(!history.body.to_string().contains("secret123"));
+
+    // Expired, but not swept yet.
+    let now = now_ms();
+    let mut expired = h
+        .state
+        .store
+        .get_approval_request(&id.as_str().into())
+        .await
+        .unwrap()
+        .unwrap();
+    expired.id = ApprovalRequestId::new();
+    expired.expires_at = now - 1;
+    h.state
+        .store
+        .create_approval_request(&expired, Some("https://mcp.example.test/mcp"))
+        .await
+        .unwrap();
+    // And one from before capabilities were stored in their safe form.
+    let legacy = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        capability: format!("resource:{}", URI.replace("secret123", "legacy123")),
+        full_args_enc: None,
+        ..expired.clone()
+    };
+    h.state
+        .store
+        .create_approval_request(&legacy, Some("https://mcp.example.test/mcp"))
+        .await
+        .unwrap();
+    for swept in [false, true] {
+        if swept {
+            // As if the sweep ran after the first request expired, too.
+            let later = detail["expires_at"].as_i64().unwrap();
+            let store = &h.state.store;
+            assert_eq!(store.purge_expired_full_args(later).await.unwrap(), 2);
+        }
+        for id in [&expired.id, &legacy.id] {
+            let shown = h.get(&format!("/api/v1/approvals/{id}")).await;
+            assert_eq!(shown.body["approval"]["capability"], SAFE);
+            assert_eq!(shown.body["approval"]["full_args_available"], false);
+            assert!(!shown.body.to_string().contains("123"), "{:?}", shown.body);
+        }
+        let all = h.get("/api/v1/approvals").await.body.to_string();
+        assert!(!all.contains("report.pdf"), "{all}");
+    }
+    let shown = h.get(&detail_path).await;
+    assert_eq!(shown.body["approval"]["capability"], SAFE);
+
+    // Neither the rows, nor any Audit Event, nor anything else in the database has it.
+    let store = &h.state.store;
+    let row = store.get_approval_request(&id.as_str().into()).await;
+    let row = row.unwrap().unwrap();
+    assert_eq!(row.capability, SAFE);
+    assert!(row.full_args_enc.is_none());
+    let events = store.list_all_audit_events_ordered().await.unwrap();
+    assert!(events.iter().any(|e| e.capability.as_deref() == Some(SAFE)));
+    let text = database_text(&path).await;
+    assert!(text.contains(SAFE));
+    assert!(!text.contains("secret123"));
+    drop(h);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_requests_use_up_the_budget_of_a_list_like_any_other() {
+    let (mut h, target) = approvals_fixture().await;
+    let mut ids = Vec::new();
+    for i in 0..3_i64 {
+        let request = pending_request(&h, &target, json!({ "i": i }), |request| {
+            request.created_at += i;
+            if i > 0 {
+                request.full_args_enc = Some(SecretBytes::new(vec![0; 7_600_000]));
+            }
+        })
+        .await;
+        ids.push(request.id);
+    }
+    // Newest first: the second corrupt one no longer fits, nor does anything after it.
+    let list = h.get("/api/v1/approvals?status=pending").await;
+    let fields = |field: &str| -> Vec<bool> {
+        let approvals = list.body["approvals"].as_array().unwrap();
+        approvals.iter().map(|a| a[field] == true).collect()
+    };
+    assert_eq!(fields("integrity_error"), [true, false, false]);
+    assert_eq!(fields("full_args_available"), [false, true, true]);
+    let rest = h.get(&format!("/api/v1/approvals/{}", ids[0])).await;
+    assert_eq!(rest.body["approval"]["call_args"], json!({ "i": 0 }));
+}
+
+#[tokio::test]
+async fn lists_say_how_many_requests_are_pending_beyond_their_pages() {
+    let (mut h, target) = approvals_fixture().await;
+    for i in 0..203_i64 {
+        pending_request(&h, &target, json!({ "i": i }), |request| {
+            request.created_at += i;
+            if i < 2 {
+                request.expires_at = now_ms() - 1;
+            }
+        })
+        .await;
+    }
+    let first = h.get("/api/v1/approvals?status=pending&view=summary").await;
+    assert_eq!(first.body["approvals"].as_array().unwrap().len(), 200);
+    assert_eq!(first.body["total_pending"], 201);
+    let before = first.body["next_before"].as_str().unwrap();
+    let path = format!("/api/v1/approvals?status=pending&view=summary&before={before}");
+    let second = h.get(&path).await;
+    assert_eq!(second.body["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(second.body["next_before"], Value::Null);
+    assert_eq!(second.body["total_pending"], 201);
 }

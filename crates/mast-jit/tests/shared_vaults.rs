@@ -258,7 +258,8 @@ async fn hold_until_is_visible_only_while_an_inline_hold_is_active() {
         .coordinator
         .hold_until_ms(&created.approval_id)
         .expect("active hold");
-    assert_eq!(until, started + 400);
+    // Counted from when the hold began, shortly after the call came in.
+    assert!((started + 400..started + 5_000).contains(&until), "{until}");
 
     h.coordinator
         .decide_approval(

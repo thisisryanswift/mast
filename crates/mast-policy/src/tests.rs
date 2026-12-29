@@ -357,29 +357,33 @@ fn tools_list_preserves_visible_tools_and_applies_unconditional_denies() {
 }
 
 #[test]
-fn summaries_show_routing_fields_and_only_describe_the_rest() {
+fn summaries_show_flags_and_counts_and_only_describe_the_rest() {
     let args = json!({
-        "zone": "example.com", "dryRun": true, "page": 2, "path": "/v1/items",
+        "zone": "example.com", "dryRun": true, "page": 2, "method": "POST", "cc": null,
         "body": "hi", "to": ["a@example.com", "b@example.com"], "options": {"x": 1},
-        "Subject": "One word", "amount": 5, "value": null,
-        "password": "hunter2", "accessToken": "abc", "text": "Bearer fake-token",
+        "Subject": "One word", "amount": 5, "limit": 5_000_000, "offset": -0.0,
+        "password": "hunter2", "accessToken": true, "text": "Bearer fake-token",
+        "unheard_of": 1,
     });
     assert_eq!(
         scrub_arguments(&args, AuditRedactionMode::TruncatedScrubbed),
         json!({
-            "zone": "example.com", "dryRun": true, "page": 2, "path": "/v1/items",
+            "zone": "example.com", "dryRun": true, "page": 2, "method": "POST", "cc": null,
             "body": "[string: 2 chars]", "to": "[array: 2 items]", "options": "[object: 1 key]",
-            "Subject": "[string: 8 chars]", "amount": "[number]", "value": "[null]",
-            "password": "[REDACTED]", "text": "[REDACTED]",
-            "[other fields]": 1,
+            "Subject": "[string: 8 chars]", "amount": "[number]", "limit": "[number]",
+            "offset": "[number]", "password": "[REDACTED]", "accessToken": "[REDACTED]",
+            "text": "[REDACTED]", "[other fields]": 1,
         })
     );
     assert_eq!(
         scrub_arguments(
-            &json!({"zone": "a", "body": ["b"], "mine": 1}),
+            &json!({"zone": "example.com", "page": 1, "body": ["b"], "mine": 1}),
             AuditRedactionMode::KeysOnly
         ),
-        json!({"zone": "[REDACTED]", "body": "[REDACTED]", "[other fields]": 1})
+        json!({
+            "zone": "[REDACTED]", "page": "[REDACTED]", "body": "[REDACTED]",
+            "[other fields]": 1,
+        })
     );
     assert_eq!(
         scrub_arguments(&json!(["a", "b"]), AuditRedactionMode::TruncatedScrubbed),
@@ -387,42 +391,78 @@ fn summaries_show_routing_fields_and_only_describe_the_rest() {
     );
 }
 
+/// Every name a summary knows, as it is written there.
+fn known_fields() -> Vec<String> {
+    let source = include_str!("scrubber.rs");
+    let lists = &source[source.find("const COUNT_FIELDS").unwrap()..];
+    let lists = &lists[..lists.find("enum Field").unwrap()];
+    let names = lists.split('"').skip(1).step_by(2);
+    names.chain(["method", "zone"]).map(str::to_owned).collect()
+}
+
 #[test]
-fn routing_fields_do_not_carry_content_or_secrets() {
-    for value in [
-        "meet me at noon",
-        "line\nbreak",
-        "sam@example.com",
-        "/items?token=abc",
-        "caf\u{e9}",
-        "a\u{202e}b",
-        "sk-example",
-        "ghp_example",
-        "AKIA0123456789ABCDEF",
-        "eyJhbGciOiJIUzI1NiJ9.e30.example",
-        &"x".repeat(65),
+fn no_known_field_shows_words_tokens_or_large_numbers() {
+    let fields = known_fields();
+    assert!(fields.len() > 150);
+    for field in &fields {
+        for value in [
+            json!("example-next-page"),
+            json!("Sample_Title"),
+            json!("confidential"),
+            json!("Quarterly.Report"),
+            json!("a1b2c3d4e5f6"),
+            json!("/reports/plan.txt"),
+            json!("ghp_example"),
+            json!(9_007_199_254_740_993_u64),
+            json!(0.125),
+            json!(["confidential"]),
+            json!({"confidential": 1}),
+        ] {
+            let summary = scrub_arguments(
+                &json!({ (field.as_str()): value }),
+                AuditRedactionMode::TruncatedScrubbed,
+            );
+            let shown = summary[field.as_str()]
+                .as_str()
+                .unwrap_or_else(|| panic!("{summary}"));
+            assert!(
+                shown == "[REDACTED]"
+                    || shown == "[number]"
+                    || shown.starts_with("[string: ")
+                    || shown.starts_with("[array: ")
+                    || shown.starts_with("[object: "),
+                "{field}: {summary}"
+            );
+        }
+    }
+    for zone in [
+        "localhost",
+        "Example.com",
+        "a b.com",
+        "example.com?q=1",
+        "sk-abc.com",
+        "-a.com",
     ] {
         let summary = scrub_arguments(
-            &json!({ "id": value, "name": [value], "ref": {"id": value} }),
+            &json!({ "zone": zone }),
             AuditRedactionMode::TruncatedScrubbed,
         );
-        assert!(!summary.to_string().contains(value), "{summary}");
+        assert_ne!(summary["zone"], zone);
     }
 }
 
 #[test]
-fn no_shape_of_arguments_gets_much_text_into_a_summary() {
-    let word = "sentinel";
-    let names = |n: usize| (0..n).map(|i| format!("{word}{i}"));
-    let split: serde_json::Map<_, _> = [
-        "id", "name", "repo", "owner", "project", "path", "ref", "tag", "slug", "zone", "kind",
-        "type", "mode", "state", "status", "table", "region",
-    ]
-    .map(|key| (key.to_owned(), json!("x".repeat(60))))
-    .into_iter()
-    .collect();
+fn summaries_are_bounded_whatever_the_arguments_are() {
+    let object = |fields: Vec<(String, Value)>| Value::Object(fields.into_iter().collect());
+    let known = known_fields()
+        .into_iter()
+        .map(|key| (key, json!("x")))
+        .collect();
+    let unknown = (0..5_000)
+        .map(|i| (format!("sentinel{i}"), json!(1)))
+        .collect();
     // Many spellings of one known name.
-    let spellings: serde_json::Map<_, _> = (0..256_u32)
+    let spellings = (0..256_u32)
         .map(|bits| {
             let key = "metadata".chars().enumerate().map(|(i, c)| {
                 if bits >> i & 1 == 1 {
@@ -431,38 +471,47 @@ fn no_shape_of_arguments_gets_much_text_into_a_summary() {
                     c
                 }
             });
-            (key.collect(), json!(1))
+            (key.collect(), json!(true))
         })
         .collect();
-    let keys: serde_json::Map<_, _> = names(5_000).map(|key| (key, json!(1))).collect();
-    for (args, forbidden) in [
-        (json!({ "body": word }), word),
-        (json!({ "text": { "deep": [[word]] } }), word),
-        (json!({ "parts": names(50).collect::<Vec<_>>() }), word),
-        (json!({ "the sentinel is in this key": 1 }), word),
-        (json!({ "id": { "sentinel": 1 } }), word),
-        (Value::Object(keys), word),
-        (Value::Object(spellings), "\u{0}"),
-        (Value::Object(split), &"x".repeat(201)),
+    for args in [
+        object(known),
+        object(unknown),
+        object(spellings),
+        json!({ "the sentinel is in this key": 1 }),
+        json!({ "id": { "sentinel": 1 }, "parts": vec!["sentinel"; 50] }),
     ] {
         for mode in [
             AuditRedactionMode::TruncatedScrubbed,
             AuditRedactionMode::KeysOnly,
         ] {
             let summary = scrub_arguments(&args, mode).to_string();
-            assert!(!summary.contains(forbidden), "{summary}");
+            assert!(!summary.contains("sentinel"), "{summary}");
             assert!(summary.len() <= 1_000, "{summary}");
-            assert!(summary.matches('x').count() <= 205, "{summary}");
         }
     }
 }
 
 #[test]
-fn capabilities_are_shown_without_document_names_or_hidden_characters() {
+fn capabilities_are_kept_without_document_names_credentials_or_free_text() {
+    let longest = "x".repeat(128);
+    for name in [
+        "send_mail",
+        "prompt:review",
+        "dns__list.zones-v2",
+        "a/b:c",
+        &longest,
+    ] {
+        assert_eq!(safe_capability(name), name);
+    }
     for (capability, safe) in [
-        ("send_mail", "send_mail"),
-        ("prompt:review", "prompt:review"),
-        ("a\u{202e}b\nc\u{e9}", "a\\u{202e}b\\u{a}c\\u{e9}"),
+        ("a\u{202e}b\nc", "[unusual name: 5 chars]"),
+        ("envoy\u{e9}", "[unusual name: 6 chars]"),
+        ("the plan for monday", "[unusual name: 19 chars]"),
+        ("prompt:two words", "prompt:[unusual name: 9 chars]"),
+        ("Bearer abc", "[REDACTED]"),
+        ("call-ghp_example", "[REDACTED]"),
+        ("prompt:sk-example", "prompt:[REDACTED]"),
         (
             "resource:https://user:pw@example.com:8443/secret?token=abc",
             "resource:https://example.com:8443/[redacted]",
@@ -481,10 +530,15 @@ fn capabilities_are_shown_without_document_names_or_hidden_characters() {
         ("resource:my secret: x", "resource:[redacted]"),
     ] {
         assert_eq!(safe_capability(capability), safe);
+        if capability.starts_with("resource:") {
+            // Rows from before can be reduced when they are read.
+            assert_eq!(safe_capability(safe), safe);
+        }
     }
-    let long = safe_capability(&"x".repeat(500));
-    assert_eq!(long.chars().count(), 120);
-    assert!(long.ends_with('…'));
+    assert_eq!(
+        safe_capability(&"x".repeat(129)),
+        "[unusual name: 129 chars]"
+    );
 }
 
 #[test]

@@ -270,7 +270,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     // §5 Approvals & Notifications
     listApprovals: (status?: T.ApprovalStatus, page: T.ApprovalListOptions = {}) =>
       get<T.ApprovalListResponse>(`/approvals${qs({ status, ...page })}`),
-    getApproval: (id: string) => get<{ approval: T.ApprovalRequestDto }>(`/approvals/${enc(id)}`),
+    getApproval: (id: string, signal?: AbortSignal) =>
+      get<{ approval: T.ApprovalRequestDto }>(`/approvals/${enc(id)}`, signal),
     decideApproval: (id: string, b: T.DecideRequest) => post<T.DecideResponse>(`/approvals/${enc(id)}/decide`, b),
     /** SSE stream URL for `pending_changed` events (consumed via `EventSource`). */
     approvalsStreamUrl: () => `${base}/approvals/stream`,

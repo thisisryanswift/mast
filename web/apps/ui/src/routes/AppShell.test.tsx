@@ -6,7 +6,7 @@ import { ApiProvider } from "@/app/ApiContext";
 import { AuthProvider } from "@/app/AuthContext";
 import { ThemeProvider } from "@/app/ThemeContext";
 import { emitVaultsChanged } from "@/lib/events";
-import { authStatus, stubApi, user, vault } from "@/test/utils";
+import { approvalList, authStatus, stubApi, user, vault } from "@/test/utils";
 import { AppShell } from "./AppShell";
 
 function renderApp(initialRoute: string, api = baseApi()) {
@@ -36,7 +36,7 @@ function baseApi(vaults = [
 ]) {
   return stubApi({
     authStatus: async () => authStatus({ authenticated: true, user: user() }),
-    listApprovals: async () => ({ approvals: [] }),
+    listApprovals: async () => approvalList([]),
     approvalsStreamUrl: () => "/api/v1/approvals/stream",
     listVaults: async () => ({ vaults }),
   });
@@ -50,7 +50,7 @@ describe("AppShell expanding sidebar", () => {
     ];
     const api = stubApi({
       authStatus: async () => authStatus({ authenticated: true, user: user() }),
-      listApprovals: async () => ({ approvals: [] }),
+      listApprovals: async () => approvalList([]),
       approvalsStreamUrl: () => "/api/v1/approvals/stream",
       listVaults: async () => ({ vaults: list }),
     });

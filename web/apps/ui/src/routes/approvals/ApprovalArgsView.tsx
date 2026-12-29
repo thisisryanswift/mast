@@ -4,7 +4,7 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/CopyButton";
-import { AnomalyCounts, isCommon, readTokens, START, type TextToken } from "@/lib/argsInspect";
+import { AnomalyCounts, cutAt, isCommon, readTokens, START, type TextToken } from "@/lib/argsInspect";
 import { formatJsonNode, jsonTexts, type JsonNode } from "@/lib/jsonNode";
 import { PAGE_SIZE, planInitialView, type ArgsState } from "./exactArgs";
 
@@ -442,6 +442,26 @@ function ExactText({ children }: { children: ReactNode }) {
 /** A short `text` with everything hidden or misleading in it marked. */
 export function InspectedText({ text, singleLine = false }: { text: string; singleLine?: boolean }) {
   return <Tokens tokens={readTokens(text, START, PART_TOKENS, PART_LENGTH, singleLine).tokens} />;
+}
+
+/** A preview of a single-line `text`. Says if something is left out, and if that hides anything. */
+export function InspectedPreview({ text, max }: { text: string; max: number }) {
+  const { start, rest } = useMemo(() => {
+    const start = cutAt(text, max);
+    return { start, rest: text.slice(start.length) };
+  }, [text, max]);
+  const flagged = useMemo(() => new AnomalyCounts().add(rest, true).any, [rest]);
+  return (
+    <>
+      <InspectedText text={start} singleLine />
+      {rest && <span title={`${number(rest.length)} more characters`}>…</span>}
+      {flagged && (
+        <mark className="ml-1 rounded-sm bg-deny-fill px-1 font-sans text-[11px] font-medium text-on-deny-fill">
+          hidden characters
+        </mark>
+      )}
+    </>
+  );
 }
 
 const Tokens = memo(function Tokens({ tokens }: { tokens: TextToken[] }) {

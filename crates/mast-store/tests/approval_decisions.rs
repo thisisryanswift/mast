@@ -409,9 +409,12 @@ async fn lists_and_lookups_leave_the_sealed_arguments_where_they_are() {
     assert_eq!(count(&p.user.id, T0 + 100).await, 2);
     assert_eq!(count(&UserId::new(), T0).await, 0);
 
-    for (id, has_full_args) in [(&first, true), (&bare, false)] {
+    for (id, sealed_bytes) in [(&first, Some(32)), (&bare, None)] {
         let summary = p.store.get_approval_summary(id).await.unwrap().unwrap();
-        assert_eq!(summary.has_full_args, has_full_args);
+        assert_eq!(summary.sealed_bytes, sealed_bytes);
+        assert_eq!(summary.display.agent_slug, "workstation");
+        assert_eq!(summary.display.service_slug, "dns");
+        assert_eq!(summary.display.vault_slug, "personal");
         assert!(summary.request.full_args_enc.is_none());
     }
     // A retry only joins a request that can still be approved.
@@ -425,4 +428,51 @@ async fn lists_and_lookups_leave_the_sealed_arguments_where_they_are() {
     assert_eq!(found(&[1; 64], T0 + 100).await, Some(first));
     assert_eq!(found(&[1; 64], FAR_FUTURE).await, None);
     assert_eq!(found(&[2; 64], T0).await, None);
+}
+
+#[tokio::test]
+async fn a_lease_for_a_resource_matches_its_uri_without_storing_it() {
+    const URI: &str = "resource:https://example.com/private/report.pdf?token=secret123";
+    let p = pending().await;
+    let mut decision = approve(&p.request, &p.user.id, T0 + 1);
+    let ApprovalOutcome::Approved {
+        reviewed, lease, ..
+    } = &mut decision.outcome
+    else {
+        unreachable!()
+    };
+    reviewed.capability = URI.into();
+    lease.capability = URI.into();
+    let decided = p.store.decide_approval_request(decision).await.unwrap();
+    assert!(decided.is_some());
+
+    let mut conn = SqliteConnection::connect(&p.url).await.unwrap();
+    let stored: String = sqlx::query_scalar("SELECT capability FROM ephemeral_leases")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert!(stored.starts_with("resource:sha512:"), "{stored}");
+
+    let grant = &p.grant.id;
+    for other in [
+        stored.as_str(),
+        "resource:https://example.com/private/report.pdf",
+    ] {
+        let listed = p.store.list_active_leases(grant, other, T0).await.unwrap();
+        assert!(listed.is_empty());
+        let claimed = p
+            .store
+            .try_consume_matching_lease(grant, other, &[1; 64], T0)
+            .await
+            .unwrap();
+        assert!(claimed.is_none());
+    }
+    let listed = p.store.list_active_leases(grant, URI, T0).await.unwrap();
+    assert_eq!(listed[0].capability, URI);
+    let claimed = p
+        .store
+        .try_consume_matching_lease(grant, URI, &[1; 64], T0)
+        .await
+        .unwrap();
+    assert_eq!(claimed.unwrap().capability, URI);
 }

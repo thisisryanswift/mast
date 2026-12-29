@@ -1,64 +1,76 @@
 //! Summaries of a call that are safe to keep for good or to send out of MAST.
 //!
-//! The Agent chooses both the names and the values of a call's arguments, so a summary shows
-//! only values of well-known, low-sensitivity fields that also look like identifiers. Everything
-//! else is described by type and size. Approvers read the exact arguments elsewhere.
+//! The Agent chooses both the names and the values of a call's arguments, and even a single
+//! word can be a document title or an opaque token. So a summary shows only values that cannot
+//! be either: flags, small counts, HTTP methods and DNS zones, each under a well-known name.
+//! Everything else is described by type and size. Approvers read the exact arguments elsewhere.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use mast_core::AuditRedactionMode;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::args_inspect::escape;
-
 const REDACTED: &str = "[REDACTED]";
 /// Stands in for all fields whose names are not well known.
 const OTHER_FIELDS: &str = "[other fields]";
 /// How many fields a summary lists.
 const MAX_FIELDS: usize = 24;
-/// The longest single value a summary shows, and the most characters of values in total.
-const MAX_VALUE_CHARS: usize = 64;
-const MAX_SHOWN_CHARS: usize = 200;
-/// The longest capability shown outside of MAST.
-const MAX_CAPABILITY_CHARS: usize = 120;
+/// The longest DNS zone a summary shows.
+const MAX_ZONE_CHARS: usize = 64;
+/// The largest number a summary shows.
+const MAX_COUNT: u64 = 1_000_000;
+/// The longest tool or prompt name that MCP recommends.
+const MAX_NAME_CHARS: usize = 128;
 
-/// Fields that route or shape a call. Their values are shown if they look like identifiers.
+/// Counts and positions, shown if they are small whole numbers.
 #[rustfmt::skip]
-const ROUTING_FIELDS: &[&str] = &[
-    "account_id", "action", "branch", "calendar_id", "channel_id", "count", "cursor", "database",
-    "dataset", "direction", "document_id", "domain", "draft_id", "dry_run", "environment",
-    "event_id", "file_id", "folder_id", "format", "host", "id", "index", "issue_number", "key_id",
-    "kind", "label_id", "language", "limit", "locale", "message_id", "method", "mode", "name",
-    "namespace", "number", "offset", "order", "order_by", "org", "organization", "owner", "page",
-    "page_size", "page_token", "path", "per_page", "port", "priority", "project", "project_id",
-    "proxied", "pull_number", "query_type", "range", "reason_length", "record_id", "ref",
-    "region", "repo", "repository", "resource_id", "schema", "service", "sha", "sheet_id",
-    "slug", "sort", "sort_by", "spreadsheet_id", "stage", "state", "status", "table", "tag",
-    "task_id", "team_id", "thread_id", "timezone", "ttl", "type", "unit", "user_id", "version",
-    "visibility", "workspace", "workspace_id", "zone", "zone_id",
+const COUNT_FIELDS: &[&str] = &[
+    "count", "depth", "index", "issue_number", "limit", "max_results", "number", "offset", "page",
+    "page_size", "per_page", "port", "priority", "pull_number", "reason_length", "ttl",
 ];
 
-/// Fields with content. Only their names are shown, never what is in them.
+/// Other well-known fields. Their names are shown, and their values if they are flags.
 #[rustfmt::skip]
-const CONTENT_FIELDS: &[&str] = &[
-    "address", "amount", "api_key", "arguments", "attachments", "attendees", "authorization",
-    "bcc", "blocks", "body", "caption", "cc", "code", "command", "comment", "comments", "content",
-    "contents", "cookie", "credential", "credentials", "data", "date", "description", "document",
-    "email", "end", "events", "expression", "fields", "file", "files", "filter", "from",
-    "headers", "html", "input", "instructions", "items", "labels", "location", "markdown",
-    "message", "messages", "metadata", "note", "notes", "options", "params", "parameters",
-    "password", "patch", "payload", "phone", "private_key", "prompt", "properties", "q", "query",
-    "reason", "recipient", "recipients", "records", "reply", "rows", "script", "search",
-    "secret", "snippet", "source", "sql", "start", "subject", "summary", "tags", "target",
-    "text", "time", "title", "to", "token", "topic", "uri", "url", "value", "values",
+const NAMED_FIELDS: &[&str] = &[
+    "access_token", "account_id", "action", "address", "amount", "api_key", "api_token", "archived",
+    "arguments", "attachments", "attendees", "authorization", "bcc", "blocks", "body", "branch",
+    "calendar_id", "caption", "cc", "channel_id", "code", "command", "comment", "comments",
+    "content", "contents", "cookie", "credential", "credentials", "cursor", "data", "database",
+    "dataset", "date", "description", "direction", "document", "document_id", "domain", "draft",
+    "draft_id", "dry_run", "email", "end", "environment", "event_id", "events", "expression",
+    "fields", "file", "file_id", "files", "filter", "folder_id", "force", "format", "from",
+    "headers", "host", "html", "id", "input", "instructions", "items", "key_id", "kind",
+    "label_id", "labels", "language", "locale", "location", "markdown", "message", "message_id",
+    "messages", "metadata", "mode", "name", "namespace", "note", "notes", "options", "order",
+    "order_by", "org", "organization", "owner", "page_token", "parameters", "params", "password",
+    "patch", "path", "payload", "phone", "private", "private_key", "project", "project_id",
+    "prompt", "properties", "proxied", "q", "query", "query_type", "range", "reason", "recipient",
+    "recipients", "record_id", "records", "recursive", "ref", "refresh_token", "region", "reply",
+    "repo", "repository", "resource_id", "rows", "schema", "script", "search", "secret", "service",
+    "sha", "sheet_id", "slug", "snippet", "sort", "sort_by", "source", "spreadsheet_id", "sql",
+    "stage", "start", "state", "status", "subject", "summary", "table", "tag", "tags", "target",
+    "task_id", "team_id", "text", "thread_id", "time", "timezone", "title", "to", "token",
+    "topic", "type", "unit", "uri", "url", "user_id", "value", "values", "version", "visibility",
+    "workspace", "workspace_id", "zone_id",
 ];
 
-static ROUTING: LazyLock<HashSet<&str>> =
-    LazyLock::new(|| ROUTING_FIELDS.iter().copied().collect());
-static CONTENT: LazyLock<HashSet<&str>> =
-    LazyLock::new(|| CONTENT_FIELDS.iter().copied().collect());
+/// How the value of a well-known field may be shown.
+#[derive(Clone, Copy)]
+enum Field {
+    Count,
+    Method,
+    Zone,
+    Named,
+}
+
+static FIELDS: LazyLock<HashMap<&str, Field>> = LazyLock::new(|| {
+    let mut fields = HashMap::from([("method", Field::Method), ("zone", Field::Zone)]);
+    fields.extend(COUNT_FIELDS.iter().map(|name| (*name, Field::Count)));
+    fields.extend(NAMED_FIELDS.iter().map(|name| (*name, Field::Named)));
+    fields
+});
 static CAMEL_CASE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([a-z0-9])([A-Z])").expect("valid camel case pattern"));
 static SENSITIVE_KEY: LazyLock<Regex> = LazyLock::new(|| {
@@ -77,9 +89,10 @@ static SECRET_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid secret value pattern")
 });
-/// No whitespace, so no prose, and nothing that starts a query string or an email address.
-static IDENTIFIER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_./:!+*=,-]+$").expect("valid identifier pattern"));
+static DNS_ZONE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[a-z0-9_](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
+        .expect("valid DNS zone pattern")
+});
 
 /// Summarizes the arguments of a call for Audit Events, history and alerts. The result is
 /// bounded whatever the arguments are.
@@ -89,7 +102,6 @@ pub fn scrub_arguments(args: &Value, mode: AuditRedactionMode) -> Value {
     };
     let mut summary = Map::new();
     let mut other = 0_usize;
-    let mut shown_chars = 0;
     for (key, value) in fields {
         // Longer names cannot be known ones.
         let name = if key.len() <= 32 {
@@ -97,22 +109,20 @@ pub fn scrub_arguments(args: &Value, mode: AuditRedactionMode) -> Value {
         } else {
             String::new()
         };
-        let routing = ROUTING.contains(name.as_str());
-        if summary.len() == MAX_FIELDS || !(routing || CONTENT.contains(name.as_str())) {
+        let field = FIELDS
+            .get(name.as_str())
+            .filter(|_| summary.len() < MAX_FIELDS);
+        let Some(field) = field else {
             other += 1;
             continue;
-        }
-        let shown = (routing && mode == AuditRedactionMode::TruncatedScrubbed)
-            .then(|| identifier(value))
-            .flatten()
-            .filter(|(_, chars)| shown_chars + chars <= MAX_SHOWN_CHARS);
-        let value = match shown {
-            Some((value, chars)) => {
-                shown_chars += chars;
-                value
-            }
-            None if SENSITIVE_KEY.is_match(&name) => REDACTED.into(),
-            None => describe(value, mode),
+        };
+        // Before anything else, whatever the value looks like.
+        let value = if SENSITIVE_KEY.is_match(&name) {
+            REDACTED.into()
+        } else if mode == AuditRedactionMode::TruncatedScrubbed && is_harmless(*field, value) {
+            value.clone()
+        } else {
+            describe(value, mode)
         };
         summary.insert(key.clone(), value);
     }
@@ -122,57 +132,73 @@ pub fn scrub_arguments(args: &Value, mode: AuditRedactionMode) -> Value {
     Value::Object(summary)
 }
 
-/// `value` with its length, if it is a scalar that cannot be content.
-fn identifier(value: &Value) -> Option<(Value, usize)> {
-    let chars = match value {
-        Value::String(text)
-            if text.len() <= MAX_VALUE_CHARS
-                && IDENTIFIER.is_match(text)
-                && !SECRET_VALUE.is_match(text) =>
-        {
-            text.len()
+/// Whether `value` can be shown, because `field` leaves no room for content in it.
+fn is_harmless(field: Field, value: &Value) -> bool {
+    match (field, value) {
+        (_, Value::Bool(_) | Value::Null) => true,
+        (Field::Count, Value::Number(number)) => number.as_u64().is_some_and(|n| n <= MAX_COUNT),
+        (Field::Method, Value::String(method)) => matches!(
+            method.as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE"
+        ),
+        (Field::Zone, Value::String(zone)) => {
+            zone.len() <= MAX_ZONE_CHARS && DNS_ZONE.is_match(zone) && !SECRET_VALUE.is_match(zone)
         }
-        Value::Number(number) => number.to_string().len(),
-        Value::Bool(_) | Value::Null => 0,
-        _ => return None,
-    };
-    Some((value.clone(), chars))
+        _ => false,
+    }
 }
 
 fn describe(value: &Value, mode: AuditRedactionMode) -> Value {
     if mode == AuditRedactionMode::KeysOnly {
         return REDACTED.into();
     }
-    let count =
-        |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
     match value {
         Value::Null => "[null]".into(),
         Value::Bool(_) => "[boolean]".into(),
         Value::Number(_) => "[number]".into(),
         Value::String(text) if SECRET_VALUE.is_match(text) => REDACTED.into(),
-        Value::String(text) => format!("[string: {}]", count(text.chars().count(), "char")).into(),
-        Value::Array(items) => format!("[array: {}]", count(items.len(), "item")).into(),
-        Value::Object(fields) => format!("[object: {}]", count(fields.len(), "key")).into(),
+        Value::String(text) => {
+            format!("[string: {}]", counted(text.chars().count(), "char")).into()
+        }
+        Value::Array(items) => format!("[array: {}]", counted(items.len(), "item")).into(),
+        Value::Object(fields) => format!("[object: {}]", counted(fields.len(), "key")).into(),
     }
 }
 
-/// The form of a capability for Audit Events and alerts. Tool and prompt names keep their
-/// printable ASCII, with everything else escaped, and are cut if they are very long. A
-/// resource is identified only by scheme and, for the web, host: the rest of its URI can hold
-/// document names, queries and tokens.
+/// The form of a capability for storage, Audit Events and alerts.
+///
+/// A resource is identified only by scheme and, for the web, host: the rest of its URI can hold
+/// document names, queries and tokens. Tool and prompt names stay as they are if they follow
+/// MCP's recommendation and do not look like a credential. Any other name could hold anything,
+/// so it is only described.
 ///
 /// Policy Rules, Leases and the approver always use the exact capability.
 pub fn safe_capability(capability: &str) -> String {
-    let safe = match capability.strip_prefix("resource:") {
-        Some(uri) => format!("resource:{}", safe_uri(uri)),
-        None => capability.to_owned(),
-    };
-    let mut safe = escape(&safe, |c| !matches!(c, ' '..='~'));
-    if safe.len() > MAX_CAPABILITY_CHARS {
-        safe.truncate(MAX_CAPABILITY_CHARS - 1);
-        safe.push('…');
+    if let Some(uri) = capability.strip_prefix("resource:") {
+        return format!("resource:{}", safe_uri(uri));
     }
-    safe
+    let (prefix, name) = match capability.strip_prefix("prompt:") {
+        Some(name) => ("prompt:", name),
+        None => ("", capability),
+    };
+    let ordinary = name.len() <= MAX_NAME_CHARS
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./:".contains(&b));
+    if SECRET_VALUE.is_match(name) {
+        format!("{prefix}{REDACTED}")
+    } else if ordinary {
+        capability.to_owned()
+    } else {
+        format!(
+            "{prefix}[unusual name: {}]",
+            counted(name.chars().count(), "char")
+        )
+    }
+}
+
+fn counted(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 fn safe_uri(uri: &str) -> String {

@@ -14,13 +14,13 @@ use mast_core::{
     VaultLockPolicy, canonical_json_string,
 };
 use mast_crypto::Key256;
-use mast_store::{ApprovalDecision, ApprovalOutcome, ReviewedArgs, Store};
+use mast_store::{ApprovalDecision, ApprovalOutcome, ReviewedCall, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
-use crate::full_args::{open_full_args, seal_full_args};
+use crate::full_args::{open_call, seal_call};
 use crate::notify::{
     ApprovalAlert, NotificationDispatcher, QuickActionTokens, decrypt_channel_config,
 };
@@ -337,9 +337,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             args,
             summary_args,
         } = input;
-        let call_hash = args.hash(agent.id.as_str(), service.id.as_str(), &capability);
         let shown_capability = mast_policy::safe_capability(&capability);
-        let call_hash_hex = hex::encode(&call_hash);
         let audit =
             |event_type: &str, decision: AuditDecision, reason: &str, meta: Value| NewAuditEvent {
                 id: AuditEventId::new(),
@@ -358,9 +356,10 @@ impl<S: Store + 'static> JitCoordinator<S> {
             };
 
         // An approver has to be able to see all of what they approve.
-        let canonical_args = match args.canonical_json() {
-            Ok(canonical) => canonical,
-            Err(limit) => {
+        let hashed = args.hash(agent.id.as_str(), service.id.as_str(), &capability);
+        let (canonical_args, call_hash) = match (args.canonical_json(), hashed) {
+            (Ok(canonical), Ok(hash)) => (canonical, hash),
+            (Err(limit), _) | (_, Err(limit)) => {
                 self.store
                     .append_audit_event(audit(
                         "approval.args_too_large",
@@ -368,7 +367,6 @@ impl<S: Store + 'static> JitCoordinator<S> {
                         "arguments are too large for approval",
                         json!({
                             "grant_id": grant.id,
-                            "call_hash": call_hash_hex,
                             "limit": limit.to_string(),
                         }),
                     ))
@@ -379,6 +377,8 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 });
             }
         };
+
+        let call_hash_hex = hex::encode(&call_hash);
 
         // 1. Denial cooldown: an identical call denied recently is refused silently.
         let cooldown_ms = grant.deny_cooldown_seconds.max(0).saturating_mul(1000);
@@ -420,15 +420,17 @@ impl<S: Store + 'static> JitCoordinator<S> {
             .await?
             .map(|summary| summary.request);
 
-        let hold_ms = i64::try_from(self.config.hold_window.as_millis()).unwrap_or(i64::MAX);
+        let hold_window_ms = i64::try_from(self.config.hold_window.as_millis()).unwrap_or(i64::MAX);
+        // Never beyond the request itself, by the real clock: the caller's may be behind.
+        let hold_until = |approval: &ApprovalRequest| {
+            let now = mast_core::now_ms().max(now_ms);
+            now.saturating_add(hold_window_ms).min(approval.expires_at)
+        };
         let (approval, _hold) = match existing {
             Some(approval) => {
                 drop(ticket_guard);
-                let hold = HoldGuard::register(
-                    &self.active_holds,
-                    &approval.id,
-                    now_ms.saturating_add(hold_ms),
-                );
+                let hold =
+                    HoldGuard::register(&self.active_holds, &approval.id, hold_until(&approval));
                 (approval, hold)
             }
             None => {
@@ -464,10 +466,11 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     service.audit_redaction_mode,
                 );
                 let approval_id = ApprovalRequestId::new();
-                let full_args_enc = seal_full_args(
+                let full_args_enc = seal_call(
                     &self.config.channel_enc_key,
                     &approval_id,
                     &call_hash,
+                    &capability,
                     canonical_args,
                 )?;
                 let ttl_ms =
@@ -478,7 +481,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     agent_id: agent.id.clone(),
                     service_id: service.id.clone(),
                     approver_user_id: vault.owner_user_id.clone(),
-                    capability: capability.clone(),
+                    capability: shown_capability.clone(),
                     call_hash: call_hash.clone(),
                     sanitized_args_json: sanitized.to_string(),
                     full_args_enc: Some(full_args_enc),
@@ -511,11 +514,8 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     .await?;
 
                 // Visible to live streams before any alert or event goes out.
-                let hold = HoldGuard::register(
-                    &self.active_holds,
-                    &approval.id,
-                    now_ms.saturating_add(hold_ms),
-                );
+                let hold =
+                    HoldGuard::register(&self.active_holds, &approval.id, hold_until(&approval));
 
                 // 6. Fire-and-forget alerts to every approver of the Vault.
                 let approvers = self.approvers(&vault).await?;
@@ -555,7 +555,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
 
         // 7. Hold the call open for an inline decision.
         let started = Instant::now();
-        let deadline = started + self.config.hold_window;
+        let hold_ms = hold_until(&approval) - mast_core::now_ms();
+        let deadline = started
+            + Duration::from_millis(hold_ms.max(0).unsigned_abs()).min(self.config.hold_window);
         let decided = loop {
             match tokio::time::timeout_at(deadline, events.recv()).await {
                 Ok(Ok(event)) if event.approval_id == approval.id => {
@@ -570,7 +572,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     let Some(stored) = stored.map(|summary| summary.request) else {
                         break Some((ApprovalStatus::Expired, None, now_ms));
                     };
-                    if stored.status != ApprovalStatus::Pending {
+                    // An expired request stays `pending` in the store.
+                    let expired = stored.expires_at <= mast_core::now_ms().max(now_ms);
+                    if stored.status != ApprovalStatus::Pending || expired {
                         break Some((
                             stored.status,
                             stored.decision_scope,
@@ -613,7 +617,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 ),
                 ApprovalStatus::Consumed => denied("approved lease is no longer available", None),
                 ApprovalStatus::Pending | ApprovalStatus::Expired => {
-                    denied("approval request is no longer pending", None)
+                    denied("approval request expired or was cancelled", None)
                 }
             });
         }
@@ -713,7 +717,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
         }
 
         let reviewed = if approving {
-            Some(self.reviewed_args(&approval)?)
+            Some(self.reviewed_call(&approval)?)
         } else {
             None
         };
@@ -784,13 +788,18 @@ impl<S: Store + 'static> JitCoordinator<S> {
             None
         };
 
+        // Only the verified envelope has the exact capability.
+        let exact_capability = reviewed
+            .as_ref()
+            .map_or(String::new(), |reviewed| reviewed.capability.clone());
+
         // 3. Decide, materialize the decision, and audit it in one transaction.
         let new_lease = |call_hash, remaining_uses, expires_at| {
             Box::new(EphemeralLease {
                 id: LeaseId::new(),
                 approval_request_id: approval.id.clone(),
                 grant_id: approval.grant_id.clone(),
-                capability: approval.capability.clone(),
+                capability: exact_capability.clone(),
                 call_hash,
                 remaining_uses,
                 expires_at,
@@ -831,7 +840,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     id: PolicyRuleId::new(),
                     grant_id: grant.id.clone(),
                     // The Agent chose this name: allow it literally, never as a wildcard.
-                    capability: mast_policy::escape_capability(&approval.capability),
+                    capability: mast_policy::escape_capability(&exact_capability),
                     effect: PolicyEffect::Allow,
                     constraints_json: "{}".into(),
                     priority: 0,
@@ -946,7 +955,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
 
     /// What the approver of `approval` was shown. Fails if they cannot have seen the exact
     /// arguments: then only denying is left.
-    fn reviewed_args(&self, approval: &ApprovalRequest) -> MastResult<ReviewedArgs> {
+    fn reviewed_call(&self, approval: &ApprovalRequest) -> MastResult<ReviewedCall> {
         let Some(full_args_enc) = approval.full_args_enc.clone() else {
             return Err(MastError::Conflict(
                 "the exact arguments of this request are not available, so it can only be \
@@ -954,15 +963,18 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     .into(),
             ));
         };
-        open_full_args(&self.config.channel_enc_key, approval).map_err(|error| {
-            tracing::error!(%error, "refused to approve");
-            MastError::Conflict(
-                "the arguments of this request failed their integrity check, so it can only \
-                 be denied"
-                    .into(),
-            )
-        })?;
-        Ok(ReviewedArgs {
+        let call = open_call(&self.config.channel_enc_key, approval)
+            .and_then(|call| call.ok_or_else(|| MastError::Internal("no arguments".into())))
+            .map_err(|error| {
+                tracing::error!(%error, "refused to approve");
+                MastError::Conflict(
+                    "the arguments of this request failed their integrity check, so it can only \
+                     be denied"
+                        .into(),
+                )
+            })?;
+        Ok(ReviewedCall {
+            capability: call.capability,
             call_hash: approval.call_hash.clone(),
             full_args_enc,
         })
@@ -1048,6 +1060,10 @@ impl<S: Store + 'static> JitCoordinator<S> {
                         }
                     }
                 }
+                // Whatever held this up, a request that expired is no news anymore.
+                if alert.expires_at <= mast_core::now_ms() {
+                    return;
+                }
                 let failure = match dispatcher.send(&config, &alert).await {
                     Ok(result) if result.delivered => None,
                     Ok(result) => Some(result.detail),
@@ -1132,7 +1148,7 @@ fn user_event(
         vault_id: Some(vault.id.clone()),
         service_id: Some(approval.service_id.clone()),
         credential_id: None,
-        capability: Some(mast_policy::safe_capability(&approval.capability)),
+        capability: Some(approval.capability.clone()),
         decision,
         reason: reason.into(),
         sanitized_meta_json: meta.to_string(),

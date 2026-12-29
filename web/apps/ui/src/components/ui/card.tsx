@@ -1,11 +1,11 @@
-import type { HTMLAttributes } from "react";
+import type { ComponentProps, HTMLAttributes } from "react";
 import { cn } from "@/lib/cn";
 
 export function Card({
   className,
   variant = "default",
   ...props
-}: HTMLAttributes<HTMLDivElement> & { variant?: "default" | "plate" }) {
+}: ComponentProps<"div"> & { variant?: "default" | "plate" }) {
   return (
     <div
       className={cn(

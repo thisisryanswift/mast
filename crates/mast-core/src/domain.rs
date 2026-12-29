@@ -616,12 +616,13 @@ pub struct ApprovalRequest {
     pub agent_id: AgentId,
     pub service_id: ServiceId,
     pub approver_user_id: UserId,
+    /// In its safe form, which can differ from the exact one in `full_args_enc`.
     pub capability: String,
     pub call_hash: Vec<u8>,
-    /// Scrubbed and truncated: for history, previews and Audit Events.
+    /// A summary for history, previews and Audit Events that holds no content.
     pub sanitized_args_json: String,
-    /// The exact canonical arguments behind `call_hash`, sealed with the host key. `None` for
-    /// rows older than migration 0007 and once purged after `expires_at`.
+    /// The exact capability and canonical arguments behind `call_hash`, sealed with the host
+    /// key. `None` for rows older than migration 0007 and once purged after `expires_at`.
     #[serde(skip)]
     pub full_args_enc: Option<SecretBytes>,
     pub status: ApprovalStatus,

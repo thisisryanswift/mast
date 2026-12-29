@@ -29,7 +29,10 @@ pub(super) async fn invalidate_for_approval(
 #[async_trait]
 impl ApprovalActionTokenRepo for SqliteStore {
     async fn create_approval_action_token(&self, t: &ApprovalActionToken) -> MastResult<bool> {
-        affected(
+        let mut tx = self.begin_immediate().await?;
+        // Not before: minting or waiting for the lock may have outlasted the request.
+        let now = mast_core::now_ms().max(t.created_at);
+        let inserted = affected(
             sqlx::query(
                 "INSERT INTO approval_action_tokens (id, token_hash, approval_request_id, \
                  user_id, action, call_hash, expires_at, used_at, created_at) \
@@ -48,11 +51,12 @@ impl ApprovalActionTokenRepo for SqliteStore {
             .bind(t.created_at)
             .bind(t.approval_request_id.as_str())
             .bind(&t.call_hash)
-            .bind(t.created_at)
-            .execute(self.pool())
+            .bind(now)
+            .execute(&mut *tx)
             .await,
-        )
-        .map(|inserted| inserted > 0)
+        )?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(inserted > 0)
     }
 
     async fn consume_approval_action_token(

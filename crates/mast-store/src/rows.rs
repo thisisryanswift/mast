@@ -5,7 +5,7 @@ use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
 use crate::error::{corrupt, map_sqlx};
-use crate::traits::ApprovalSummary;
+use crate::traits::{ApprovalDisplay, ApprovalSummary};
 
 fn get<'r, T>(row: &'r SqliteRow, col: &str) -> MastResult<T>
 where
@@ -270,7 +270,14 @@ pub(crate) fn approval_request(row: &SqliteRow) -> MastResult<ApprovalRequest> {
 pub(crate) fn approval_summary(row: &SqliteRow) -> MastResult<ApprovalSummary> {
     Ok(ApprovalSummary {
         request: approval_request(row)?,
-        has_full_args: get(row, "has_full_args")?,
+        sealed_bytes: get(row, "sealed_bytes")?,
+        display: ApprovalDisplay {
+            agent_slug: get(row, "agent_slug")?,
+            service_slug: get(row, "service_slug")?,
+            vault_id: id(row, "vault_id")?,
+            vault_slug: get(row, "vault_slug")?,
+            vault_lock_policy: parse_enum(row, "vault_lock_policy", VaultLockPolicy::parse)?,
+        },
     })
 }
 

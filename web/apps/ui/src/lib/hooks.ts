@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState, type RefObject } from "react";
 import { errorMessage } from "./api";
 
 export type Resource<T> = {
@@ -86,4 +86,49 @@ export function useAction<A extends unknown[], R>(fn: (...args: A) => Promise<R>
     [fn],
   );
   return { run, pending, error, setError };
+}
+
+/** The longest delay `setTimeout` takes. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+/**
+ * Whether `at` (Unix ms) has passed. Changes at that very moment instead of with the next tick of
+ * a clock, and catches up when a page that was in the background is looked at again.
+ */
+export function useExpired(at: number): boolean {
+  const [, recheck] = useReducer((n: number) => n + 1, 0);
+  const expired = Date.now() >= at;
+  useEffect(() => {
+    if (expired) return;
+    const t = setTimeout(recheck, Math.min(Math.max(0, at - Date.now()), MAX_TIMEOUT_MS));
+    window.addEventListener("focus", recheck);
+    document.addEventListener("visibilitychange", recheck);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener("focus", recheck);
+      document.removeEventListener("visibilitychange", recheck);
+    };
+  }, [at, expired]);
+  return expired;
+}
+
+/**
+ * Whether the element is, or has been, near the visible part of the page. Always true where
+ * `IntersectionObserver` is missing.
+ */
+export function useNearViewport<E extends Element>(margin = "600px"): [RefObject<E | null>, boolean] {
+  const ref = useRef<E>(null);
+  const [near, setNear] = useState(() => typeof globalThis.IntersectionObserver !== "function");
+  useEffect(() => {
+    if (near || !ref.current) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) setNear(true);
+      },
+      { rootMargin: margin },
+    );
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [near, margin]);
+  return [ref, near];
 }

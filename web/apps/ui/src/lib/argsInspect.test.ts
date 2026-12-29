@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { AnomalyCounts, classify, readTokens, START, type TextToken } from "./argsInspect";
+import { AnomalyCounts, classify, cutAt, plainLabel, readTokens, START, type TextToken } from "./argsInspect";
 import { formatJsonNode, jsonTexts, parseJsonNode } from "./jsonNode";
 
 // Vitest runs in `web/apps/ui`.
@@ -147,6 +147,23 @@ describe("readTokens", () => {
       expect(readTokens(huge, START, 1_000, 20_000).tokens.length).toBeLessThanOrEqual(1_000);
       expect(new AnomalyCounts().add(huge).total).toBeGreaterThanOrEqual(0);
     }
+  });
+});
+
+describe("cutting texts", () => {
+  it("never cuts through what a reader sees as one character", () => {
+    expect(cutAt("abc", 5)).toBe("abc");
+    expect(cutAt("abc", 2)).toBe("ab");
+    expect(cutAt("a🚀b", 2)).toBe("a🚀");
+    expect(cutAt("a👩\u200d💻b", 2)).toBe("a👩\u200d💻");
+    expect(cutAt("ae\u0301x", 2)).toBe("ae\u0301");
+  });
+
+  it("writes hidden characters out and says what is missing", () => {
+    expect(plainLabel("send_mail")).toBe("send_mail");
+    expect(plainLabel("a\u202eb\nc")).toBe("a[U+202E RLO]b[U+000A LF]c");
+    expect(plainLabel("x".repeat(9), 4)).toBe("xxxx… (cut)");
+    expect(plainLabel(`${"x".repeat(4)}y\ufe00`, 4)).toBe("xxxx… (cut, contains hidden characters)");
   });
 });
 

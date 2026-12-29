@@ -89,6 +89,14 @@ async fn tokens_are_only_made_for_requests_that_are_still_pending() {
     };
     assert!(!create(&s, &late(&|t| t.call_hash = vec![8; 64])).await);
     assert!(!create(&s, &late(&|t| t.created_at = FAR_FUTURE)).await);
+    // Expired by now, whatever the minting code thought the time was.
+    let mut lapsed = approval(&f.grant, &f.user.id, vec![9; 64]);
+    lapsed.expires_at = now_ms() - 1;
+    s.create_approval_request(&lapsed, f.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+    assert!(!create(&s, &late(&|t| t.approval_request_id = lapsed.id.clone())).await);
+    assert!(create(&s, &late(&|t| t.token_hash = vec![4; 64])).await);
     s.decide_approval_request(deny(&request, &f.user.id, T0 + 1))
         .await
         .unwrap()

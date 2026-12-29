@@ -10,7 +10,7 @@ pub use coordinator::{
     JitCoordinator, JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS, ONCE_LEASE_WINDOW_MS,
     review_path,
 };
-pub use full_args::{open_full_args, seal_full_args};
+pub use full_args::{ExactCall, open_call, seal_call};
 pub use notify::{
     ApprovalAlert, ChannelConfig, ChannelEgress, DeliveryResult, HttpNotificationDispatcher,
     NotificationDispatcher, QuickActionTokens, SIGNATURE_HEADER, decrypt_channel_config,

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { ApiProvider } from "@/app/ApiContext";
 import { approval, renderWithApi, stubApi } from "@/test/utils";
 import type { ApprovalRequestDto, ArgsInspectionDto } from "@/lib/types";
 import { ApprovalCard } from "./ApprovalCard";
@@ -282,8 +283,10 @@ describe("ApprovalArgsView", () => {
     show(listed, api);
     expect(screen.getByText("Loading exact arguments…")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^approve once$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+    await waitFor(() => expect(api.getApproval).toHaveBeenCalled());
     await act(async () => answer({ approval: exact({ to: "sam@example.com" }) }));
-    expect(screen.getByText("sam@example.com")).toBeInTheDocument();
+    expect(await screen.findByText("sam@example.com")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^approve once$/i })).toBeEnabled();
     expect(api.getApproval).toHaveBeenCalledTimes(1);
   });
@@ -305,21 +308,120 @@ describe("ApprovalArgsView", () => {
   });
 
   describe("at the deadline", () => {
-    afterEach(() => vi.useRealTimers());
-
-    it("takes the exact arguments off the page and lets its owner drop them", () => {
+    const EXACT = "https://example.com/private/report.pdf?token=secret123";
+    const SAFE = "resource:https://example.com/[redacted]";
+    const renderDueIn = (ms: number) => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
       const onExpired = vi.fn();
-      const request = exact({ body: "for your eyes only" }, { expires_at: Date.now() + 2_000 });
+      const request = exact(
+        { uri: EXACT },
+        { expires_at: Date.now() + ms, capability: `resource:${EXACT}`, safe_capability: SAFE },
+      );
       renderWithApi(<ApprovalCard approval={request} onExpired={onExpired} />, stubApi({}));
-      expect(screen.getByText("for your eyes only")).toBeInTheDocument();
-      expect(onExpired).not.toHaveBeenCalled();
-      act(() => vi.advanceTimersByTime(2_000));
-      expect(screen.queryByText("for your eyes only")).not.toBeInTheDocument();
-      expect(document.body.innerHTML).not.toContain("for your eyes only");
+      expect(screen.getAllByText(/secret123/)).toHaveLength(2);
+      return onExpired;
+    };
+    const expectGone = () => {
+      expect(document.body.innerHTML).not.toContain("secret123");
+      expect(screen.getByText(SAFE)).toBeInTheDocument();
       expect(screen.getByText("Scrubbed summary (truncated — full arguments not stored)")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: APPROVE })).not.toBeInTheDocument();
+    };
+    afterEach(() => vi.useRealTimers());
+
+    it("takes the exact call off the page at once, not with the next tick of the countdown", () => {
+      const onExpired = renderDueIn(125);
+      act(() => vi.advanceTimersByTime(124));
+      expect(onExpired).not.toHaveBeenCalled();
+      expect(screen.getAllByText(/secret123/)).toHaveLength(2);
+      act(() => vi.advanceTimersByTime(1));
+      expectGone();
       expect(onExpired).toHaveBeenCalledExactlyOnceWith("01APPROVAL");
     });
+
+    it.each([
+      ["focus", () => window.dispatchEvent(new Event("focus"))],
+      ["visibilitychange", () => document.dispatchEvent(new Event("visibilitychange"))],
+    ])("catches up on %s if the browser had stopped its timers", (_, wake) => {
+      renderDueIn(60_000);
+      // Time passes, but no timer runs.
+      vi.setSystemTime(Date.now() + 60_000);
+      expect(screen.getAllByText(/secret123/)).toHaveLength(2);
+      act(() => void wake());
+      expectGone();
+    });
+  });
+
+  describe("when the list and the loaded request disagree", () => {
+    const listed = (over: Partial<ApprovalRequestDto> = {}) =>
+      exact({}, { call_args: null, call_args_canonical_json: null, ...over });
+    const loading = (detail: ApprovalRequestDto) => denyStub({ getApproval: async () => ({ approval: detail }) });
+    const card = (request: ApprovalRequestDto, api: ReturnType<typeof stubApi>) => (
+      <ApiProvider client={api}>
+        <ApprovalCard approval={request} />
+      </ApiProvider>
+    );
+
+    it("believes a newer answer that somebody else decided", async () => {
+      show(listed(), loading(exact({ to: "sam@example.com" }, { status: "denied", decided_at: 1 })));
+      expect(await screen.findByText("denied")).toBeInTheDocument();
+      expect(screen.getByText("sam@example.com")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: APPROVE })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
+    });
+
+    it("takes over a newer lock state and an earlier expiry", async () => {
+      const soon = Date.now() + 30_000;
+      show(listed(), loading(exact({ to: "sam@example.com" }, { vault_locked: true, expires_at: soon })));
+      expect(await screen.findByText(/vault “personal” is locked/i)).toBeInTheDocument();
+      expect(screen.getByRole("timer")).toHaveTextContent(/00:(30|2\d)/);
+    });
+
+    it("follows the list again once that is refreshed, but keeps what it loaded", async () => {
+      const api = loading(exact({ to: "sam@example.com" }, { vault_locked: true }));
+      const { rerender } = render(card(listed(), api));
+      expect(await screen.findByText(/vault “personal” is locked/i)).toBeInTheDocument();
+      rerender(card(listed({ vault_locked: false }), api));
+      expect(screen.queryByText(/is locked/i)).not.toBeInTheDocument();
+      expect(screen.getByText("sam@example.com")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^approve once$/i })).toBeEnabled();
+      // An answer that was still under way when somebody decided does not undo that.
+      rerender(card(listed({ status: "approved" }), api));
+      expect(screen.getByText("approved")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: APPROVE })).not.toBeInTheDocument();
+      expect(api.getApproval).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["are gone", { full_args_available: false }, "The exact arguments are not available"],
+      ["failed their check", { integrity_error: true }, "The stored arguments failed their integrity check"],
+    ])("drops what it loaded once the list says the arguments %s", async (_, over, message) => {
+      const api = loading(exact({ to: "sam@example.com" }));
+      const { rerender } = render(card(listed(), api));
+      expect(await screen.findByText("sam@example.com")).toBeInTheDocument();
+      rerender(card(listed(over), api));
+      expect(screen.queryByText("sam@example.com")).not.toBeInTheDocument();
+      expect(screen.getByText(message)).toBeInTheDocument();
+      await expectDenyOnly(api);
+    });
+
+    it.each([
+      ["request", { id: "02OTHER" }],
+      ["call", { call_hash_hex: "c".repeat(128) }],
+    ])("never combines the answer for another %s", async (_, over) => {
+      const api = loading(exact({ to: "sam@example.com" }, over));
+      show(listed(), api);
+      expect(await screen.findByText("The exact arguments could not be read")).toBeInTheDocument();
+      expect(screen.queryByText("sam@example.com")).not.toBeInTheDocument();
+      await expectDenyOnly(api);
+    });
+  });
+
+  it("has an accessible name without raw hidden characters", () => {
+    show(exact({}, { capability: `send\u202eliam${"x".repeat(200)}\ufe00` }));
+    const name = screen.getByLabelText(/^Approval request/).getAttribute("aria-label")!;
+    expect(name).toMatch(/^Approval request send\[U\+202E RLO\]liamx+… \(cut, contains hidden characters\)$/);
+    expect(name.length).toBeLessThan(220);
   });
 });

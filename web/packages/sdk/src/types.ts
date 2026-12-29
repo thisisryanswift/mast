@@ -531,6 +531,8 @@ export type ApprovalListResponse = {
   /** Newest first. */
   approvals: ApprovalRequestDto[];
   next_before: string | null;
+  /** How many unexpired requests are pending altogether, whatever this list contains. */
+  total_pending: number;
 };
 
 /** How often each kind of hidden or misleading content occurs in a call: its capability and arguments. */
@@ -563,8 +565,14 @@ export type ApprovalRequestDto = {
   vault_slug: string;
   vault_locked: boolean;
   /** A locked `auto_unlock` Vault has no password: it must be unlocked before approving. */
-  vault_lock_policy: "auto_unlock" | "ram_locked" | null;
+  vault_lock_policy: "auto_unlock" | "ram_locked";
+  /**
+   * Exact whenever `call_args` is there. Otherwise a safe form: resources without path and query,
+   * and only a description of unusual names.
+   */
   capability: string;
+  /** Always the safe form, which is all that is left of `capability` from `expires_at` on. */
+  safe_capability: string;
   call_hash_hex: string;
   /** Only well-known identifiers; everything else is described by type and size. */
   sanitized_args: Record<string, unknown>;

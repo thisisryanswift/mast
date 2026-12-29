@@ -5,13 +5,20 @@ import type { ApprovalRequestDto } from "@/lib/types";
 
 export const APPROVALS_FALLBACK_POLL_MS = 5_000;
 
+/** How soon to ask again about a request that should have expired, but was still listed. */
+const EXPIRY_RETRY_MS = 5_000;
+
 export type ApprovalsState = {
-  /** Pending Approval Requests relevant to the signed-in User. */
+  /** The newest pending Approval Requests relevant to the signed-in User. */
   pending: ApprovalRequestDto[];
+  /** How many there are altogether, as the server counts them. */
   pendingCount: number;
+  /** Whether `loadMore` has older ones to add to `pending`. */
+  hasMore: boolean;
+  loadMore: () => Promise<void>;
   loading: boolean;
   error: string | null;
-  /** Re-fetch `GET /approvals?status=pending&view=summary` once. */
+  /** Re-fetch every page of `GET /approvals?status=pending&view=summary` that is shown. */
   refresh: () => Promise<void>;
 };
 
@@ -27,20 +34,35 @@ const ApprovalsContext = createContext<ApprovalsState | null>(null);
  */
 export function ApprovalsProvider({ children }: { children: ReactNode }) {
   const api = useApi();
-  const [pending, setPending] = useState<ApprovalRequestDto[]>([]);
+  const [{ pending, pendingCount, hasMore }, setList] = useState({
+    pending: [] as ApprovalRequestDto[],
+    pendingCount: 0,
+    hasMore: false,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const alive = useRef(true);
   const seq = useRef(0);
+  const pages = useRef(1);
 
   const refresh = useCallback(async () => {
     const mine = ++seq.current;
     try {
-      // Without arguments: each card of the Inbox loads its own.
-      const r = await api.listApprovals("pending", { view: "summary" });
-      // Drop out-of-order responses so a slow stale fetch cannot overwrite a newer one.
-      if (!alive.current || mine !== seq.current) return;
-      setPending(r.approvals);
+      // Without arguments: each card of the Inbox loads its own. Always from the start, because
+      // requests come and go, and a page depends on the ones before it.
+      const found = new Map<string, ApprovalRequestDto>();
+      let before: string | null | undefined;
+      let total = 0;
+      for (let page = 0; page < pages.current; page++) {
+        const r = await api.listApprovals("pending", { view: "summary", ...(before ? { before } : {}) });
+        // Drop out-of-order responses so a slow stale fetch cannot overwrite a newer one.
+        if (!alive.current || mine !== seq.current) return;
+        for (const a of r.approvals) found.set(a.id, a);
+        total = r.total_pending;
+        before = r.next_before;
+        if (!before) break;
+      }
+      setList({ pending: [...found.values()], pendingCount: total, hasMore: !!before });
       setError(null);
     } catch (e) {
       if (alive.current && mine === seq.current) setError(errorMessage(e));
@@ -95,9 +117,23 @@ export function ApprovalsProvider({ children }: { children: ReactNode }) {
     };
   }, [api, refresh]);
 
+  // Nothing announces an expiry, so ask again when the next one is due.
+  useEffect(() => {
+    if (!pending.length) return;
+    const now = Date.now();
+    const delays = pending.map((a) => (a.expires_at > now ? a.expires_at - now : EXPIRY_RETRY_MS));
+    const t = setTimeout(() => void refresh(), Math.min(...delays));
+    return () => clearTimeout(t);
+  }, [pending, refresh]);
+
+  const loadMore = useCallback(() => {
+    pages.current += 1;
+    return refresh();
+  }, [refresh]);
+
   const value = useMemo<ApprovalsState>(
-    () => ({ pending, pendingCount: pending.length, loading, error, refresh }),
-    [pending, loading, error, refresh],
+    () => ({ pending, pendingCount, hasMore, loadMore, loading, error, refresh }),
+    [pending, pendingCount, hasMore, loadMore, loading, error, refresh],
   );
   return <ApprovalsContext.Provider value={value}>{children}</ApprovalsContext.Provider>;
 }

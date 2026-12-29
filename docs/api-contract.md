@@ -485,8 +485,8 @@ type GrantDto = {
 
 ## 5. JIT Approvals & Notification Channels (Slice 2)
 
-- `GET /api/v1/approvals` (optional `?status=pending|approved|denied|expired|consumed&view=full|summary&limit=200&before=<id>`) → `{ "approvals": ApprovalRequestDto[], "next_before": string | null }`
-  Newest first, at most `limit` (1 to 500, default 200) requests. `next_before` is the `before` of the next page. `view=summary` leaves out all exact arguments.
+- `GET /api/v1/approvals` (optional `?status=pending|approved|denied|expired|consumed&view=full|summary&limit=200&before=<id>`) → `{ "approvals": ApprovalRequestDto[], "next_before": string | null, "total_pending": number }`
+  Newest first, at most `limit` (1 to 500, default 200) requests. `next_before` is the `before` of the next page. `view=summary` leaves out all exact arguments. `total_pending` counts every unexpired pending request the User may decide, whatever the list contains.
 - `GET /api/v1/approvals/:id` → `{ "approval": ApprovalRequestDto }`
 - `POST /api/v1/approvals/:id/decide` (step-up required)
   Body:
@@ -499,13 +499,14 @@ type GrantDto = {
   ```
   Response `200 OK`: `{ "approval": ApprovalRequestDto, "lease_id"?: string, "vault_unlocked"?: boolean }`
 - **Exact arguments (`call_args`):** only an `owner` / `editor` of the Service's Vault can read an Approval Request, and so its arguments. All of these responses carry `Cache-Control: private, no-store`.
-  - Returned by `GET /api/v1/approvals/:id`, by `decide`, and for `pending` requests in `GET /api/v1/approvals` unless `view=summary`. One list carries at most 4 MiB of them; further requests have `call_args: null` with `full_args_available: true`, and can be read one by one.
-  - They are stored encrypted from the request until `expires_at`, whatever the decision, and readable while the Vault is locked. From `expires_at` on they are not returned anymore, even if the periodic sweep has not erased them yet: `call_args`, `call_args_canonical_json` and `args_warnings` are `null`, `full_args_available` is `false`, and only `sanitized_args` is left.
+  - Returned by `GET /api/v1/approvals/:id`, by `decide`, and for `pending` requests in `GET /api/v1/approvals` unless `view=summary`. One list opens at most 15 MB of sealed data (about 4 MiB of arguments), counting requests that fail their check; further requests have `call_args: null` with `full_args_available: true`, and can be read one by one.
+  - `capability` is part of the exact call, too: a resource is read by its whole URI. It is exact whenever `call_args` is there. Otherwise, and always in `safe_capability`, it has the safe form of §12, which is all that is stored outside of the encrypted call.
+  - They are stored encrypted from the request until `expires_at`, whatever the decision, and readable while the Vault is locked. From `expires_at` on they are not returned anymore, even if the periodic sweep has not erased them yet: `call_args`, `call_args_canonical_json` and `args_warnings` are `null`, `full_args_available` is `false`, and only `sanitized_args` and `safe_capability` are left.
   - The server recomputes the call hash from them on every read. If it differs, or they do not decrypt, the request has `integrity_error: true` and no arguments. Other requests in the same list are unaffected.
   - **Without verified exact arguments a request can only be denied.** Any approval, from the UI or a button, is then refused with `409 conflict`. Requests that were pending before this feature are expired by its migration.
   - `call_args_canonical_json` is the text the call hash covers and the authoritative form: `JSON.parse` rounds integers above `2^53` and does not tell `0`, `0.0` and `-0.0` apart, which are different calls.
   - A call whose canonical arguments exceed 2 MiB, 64 levels or 50,000 values is refused as `policy_denied`, audited as `approval.args_too_large`, and creates no Approval Request.
-- **`sanitized_args`** and the arguments in Audit Events are a summary that is safe to keep: values of well-known routing fields (`id`, `zone`, `repo`, `page`, ...) that look like identifiers, and for other well-known fields only type and size, such as `"[string: 42 chars]"`. Anything that looks like a credential is `"[REDACTED]"`. Fields with unknown names are only counted, under `"[other fields]"`. With `audit_redaction_mode: "keys_only"` every value is `"[REDACTED]"`.
+- **`sanitized_args`** and the arguments in Audit Events are a summary that is safe to keep. It shows only values that cannot be content or a token: `true`, `false` and `null`, whole numbers up to 1,000,000 in count fields (`limit`, `page`, `count`, `offset`, ...), HTTP methods in `method`, and DNS names in `zone`. Fields with a sensitive name and anything that looks like a credential are `"[REDACTED]"`, before any other rule. Other well-known fields are described by type and size, such as `"[string: 42 chars]"`, and fields with unknown names are only counted, under `"[other fields]"`. With `audit_redaction_mode: "keys_only"` every value is `"[REDACTED]"`.
 - **Locked Vaults:** approving needs the Vault Key, whatever the lock policy. For a `ram_locked` Vault, send `vault_master_password`. An `auto_unlock` Vault that was locked by hand has no password: unlock it with `POST /api/v1/vaults/:id/unlock` first, or approving is refused with `423 vault_locked`.
 - `GET /api/v1/notifications/channels` → `{ "channels": NotificationChannelDto[] }`
 - `POST /api/v1/notifications/channels` (step-up required)
@@ -526,8 +527,9 @@ type ApprovalRequestDto = {
   vault_id: string;
   vault_slug: string;
   vault_locked: boolean;
-  vault_lock_policy: "auto_unlock" | "ram_locked" | null;
-  capability: string;
+  vault_lock_policy: "auto_unlock" | "ram_locked";
+  capability: string; // exact if call_args is, else safe_capability
+  safe_capability: string;
   call_hash_hex: string;
   sanitized_args: Record<string, unknown>; // a safe summary, see above
   call_args: Record<string, unknown> | null; // exact and verified, see above
@@ -822,7 +824,7 @@ type VaultMemberDto = {
     - Vault unlocked and the whole call shown: `Approve Once`, `Deny`, and an `Inspect` link to the review page.
     - If the alert does not show the whole call (`preview_truncated`) or the call has hidden characters (`has_hidden_chars`): `Deny` and `Inspect` only. No `approve_once` token is minted.
     - Vault locked, by its policy or by hand: `Deny` and an `Unlock & Approve` link only. No `approve_once` token is minted.
-  - Alerts of every kind describe the call with at most 200 characters of its `sanitized_args` and a safe form of its capability: at most 120 characters, everything but printable ASCII escaped, and resources reduced to `resource:<scheme>://<host>/[redacted]` (only the scheme unless it is `http` or `https`). Audit Events use the same form. `preview_truncated` is `true` whenever this differs from the exact call in any way. ntfy, Slack and Matrix alerts say so if `preview_truncated` or `has_hidden_chars` is set; webhooks receive both as booleans in `approval`.
+  - Alerts of every kind describe the call with at most 200 characters of its `sanitized_args` and a safe form of its capability: resources are reduced to `resource:<scheme>://<host>/[redacted]` (only the scheme unless it is `http` or `https`), names that look like a credential are `[REDACTED]`, and names that are longer than 128 characters or contain anything but letters, digits and `_-./:` become `[unusual name: 23 chars]`. Audit Events use the same form. No alert is sent for a request that expired before it could go out. `preview_truncated` is `true` whenever this differs from the exact call in any way. ntfy, Slack and Matrix alerts say so if `preview_truncated` or `has_hidden_chars` is set; webhooks receive both as booleans in `approval`.
   - `approve_lease` and `promote_allow` are never available as quick actions. `POST /api/v1/notifications/channels/:id/test` never sends action buttons.
   - Each button holds its own opaque `mast_act_<base64url>` token (256-bit, stored only as a SHA-512 digest) bound to one Approval Request, `call_hash`, recipient User, and action. It expires with the Approval Request and works once.
   - **Transport & trust requirements:** enabling `allow_quick_actions` requires HTTPS (or loopback `http://127.0.0.1` / `localhost` / `[::1]` for local testing) on both the ntfy server URL and MAST's `public_base_url`; otherwise creation returns `422 validation_error` and delivery refuses to send action tokens. A button skips Passkey / password step-up: anyone who can read the ntfy topic, including the ntfy server operator, can use it. Enable this only for a private, access-controlled topic. Deleting a channel does not revoke tokens already sent; they end when their Approval Request is decided or expires.

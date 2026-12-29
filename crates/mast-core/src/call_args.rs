@@ -65,18 +65,16 @@ impl CallArgs {
         self.canonical.as_deref().map_err(|limit| *limit)
     }
 
-    /// The `call_hash` of a call with these arguments. Defined beyond the limits too, since
-    /// calls that need no approval have none.
-    pub fn hash(&self, agent_id: &str, service_id: &str, capability: &str) -> Vec<u8> {
-        match &self.canonical {
-            Ok(canonical) => hash_call(agent_id, service_id, capability, canonical),
-            Err(_) => hash_call(
-                agent_id,
-                service_id,
-                capability,
-                &canonical_call_json_string(&self.value),
-            ),
-        }
+    /// The `call_hash` of a call with these arguments. There is none beyond the limits: such a
+    /// call can neither be approved nor match a Lease for one exact call.
+    pub fn hash(
+        &self,
+        agent_id: &str,
+        service_id: &str,
+        capability: &str,
+    ) -> Result<Vec<u8>, CallArgsLimit> {
+        let canonical = self.canonical_json()?;
+        Ok(hash_call(agent_id, service_id, capability, canonical))
     }
 
     pub fn into_value_and_json(self) -> Result<(Value, String), CallArgsLimit> {
@@ -90,8 +88,9 @@ impl fmt::Debug for CallArgs {
     }
 }
 
-/// The canonical text of a call's arguments, whatever their size: keys sorted by UTF-16 code
-/// units (RFC 8785), no whitespace, and numbers as `serde_json` forwards them.
+/// The canonical text of a call's arguments: keys sorted by UTF-16 code units (RFC 8785), no
+/// whitespace, and numbers as `serde_json` forwards them. Without limits, so only for arguments
+/// that MAST made itself or already accepted; [`CallArgs`] is for those of an Agent.
 pub fn canonical_call_json_string(value: &Value) -> String {
     let mut writer = Writer {
         out: String::new(),
@@ -121,12 +120,38 @@ impl Writer {
         Ok(())
     }
 
+    /// Escapes like `serde_json`, straight into `out`, so that nothing beyond the limit is ever
+    /// written anywhere.
     fn string(&mut self, text: &str) -> Result<(), CallArgsLimit> {
-        // Checked first, so that an oversized string is not even copied.
+        // Escaping never makes a text shorter.
         if text.len() > self.bytes - self.out.len() {
             return Err(CallArgsLimit::Bytes);
         }
-        self.push(&serde_json::to_string(text).expect("string JSON encoding never fails"))
+        self.push("\"")?;
+        let mut plain = 0;
+        for (at, byte) in text.bytes().enumerate() {
+            let mut unicode = *b"\\u0000";
+            let escaped = match byte {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                0x08 => "\\b",
+                0x0c => "\\f",
+                0..=0x1f => {
+                    unicode[4] += byte >> 4;
+                    unicode[5] = b"0123456789abcdef"[usize::from(byte & 0xf)];
+                    std::str::from_utf8(&unicode).expect("ASCII")
+                }
+                _ => continue,
+            };
+            self.push(&text[plain..at])?;
+            self.push(escaped)?;
+            plain = at + 1;
+        }
+        self.push(&text[plain..])?;
+        self.push("\"")
     }
 
     fn value(&mut self, value: &Value) -> Result<(), CallArgsLimit> {
@@ -256,14 +281,59 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_does_not_depend_on_the_limits() {
-        let value = json!(vec![1; MAX_CALL_ARGS_NODES]);
-        let args = CallArgs::new(value.clone());
-        assert!(args.canonical_json().is_err());
+    fn strings_are_escaped_like_serde_json_does() {
+        let every: String = ('\0'..='\u{2100}')
+            .chain(['\u{ffff}', '🚀', '\u{e0061}'])
+            .collect();
+        for text in ["", "\"", "\\", "a\nb", "\u{1f}", &every] {
+            let value = Value::String(text.to_owned());
+            assert_eq!(canonical_call_json_string(&value), value.to_string());
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_or_visited_beyond_a_limit() {
+        // Each of these characters is written as six.
+        let escaped = Value::String("\u{1}".repeat(MAX_CALL_ARGS_BYTES));
+        let mut writer = Writer {
+            out: String::new(),
+            bytes: 100,
+            depth: 10,
+            nodes: 10,
+        };
         assert_eq!(
-            args.hash("a", "s", "c"),
+            writer.string("ab\u{1}".repeat(20).as_str()),
+            Err(CallArgsLimit::Bytes)
+        );
+        assert!(writer.out.len() <= 100 && writer.out.len() > 90);
+        assert_eq!(
+            CallArgs::new(escaped).canonical_json(),
+            Err(CallArgsLimit::Bytes)
+        );
+
+        let mut writer = Writer {
+            out: String::new(),
+            bytes: usize::MAX,
+            depth: 10,
+            nodes: 10,
+        };
+        assert_eq!(
+            writer.value(&json!(vec![1; 1_000])),
+            Err(CallArgsLimit::Nodes)
+        );
+        assert_eq!(writer.out, "[1,1,1,1,1,1,1,1,1,");
+    }
+
+    #[test]
+    fn there_is_no_hash_beyond_the_limits() {
+        let value = json!([1, "a"]);
+        let args = CallArgs::new(value.clone());
+        assert_eq!(
+            args.hash("a", "s", "c").unwrap(),
             compute_call_hash("a", "s", "c", &value)
         );
+        let args = CallArgs::new(json!(vec![1; MAX_CALL_ARGS_NODES]));
+        assert_eq!(args.hash("a", "s", "c"), Err(CallArgsLimit::Nodes));
         assert!(!format!("{:?}", CallArgs::new(json!("secret"))).contains("secret"));
     }
 }

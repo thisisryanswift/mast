@@ -13,7 +13,7 @@ import { useAction, useNow, useResource } from "@/lib/hooks";
 import { countdown, relativeTime } from "@/lib/format";
 import { ApprovalCard } from "./ApprovalCard";
 import { ChannelsPanel } from "./ChannelsPanel";
-import { InspectedText } from "./ApprovalArgsView";
+import { InspectedPreview } from "./ApprovalArgsView";
 import { withoutArgs } from "./exactArgs";
 import { useSharedVaults } from "./useSharedVaults";
 
@@ -45,7 +45,8 @@ export function ApprovalsPage() {
 }
 
 function PendingInbox() {
-  const { pending, loading, error, refresh } = useApprovals();
+  const { pending, pendingCount, hasMore, loadMore, loading, error, refresh } = useApprovals();
+  const more = useAction(loadMore);
   // Keep just-decided cards visible (with their result) after they leave the pending list.
   const [decided, setDecided] = useState<ApprovalRequestDto[]>([]);
   const shared = useSharedVaults();
@@ -78,6 +79,16 @@ function PendingInbox() {
           />
         </li>
       ))}
+      {hasMore && (
+        <li className="flex flex-wrap items-center gap-3 text-sm text-muted">
+          <span>
+            Showing the newest {pending.length} of {pendingCount} pending requests.
+          </span>
+          <Button size="sm" loading={more.pending} onClick={() => more.run()}>
+            Load more
+          </Button>
+        </li>
+      )}
     </ul>
   );
 }
@@ -104,7 +115,7 @@ function History() {
             <Badge tone={tone[a.status]}>{a.status}</Badge>
             <div className="min-w-0 flex-1">
               <code className="block truncate font-mono text-[15px] [unicode-bidi:isolate]">
-                <InspectedText text={a.capability.slice(0, 200)} singleLine />
+                <InspectedPreview text={a.capability} max={200} />
               </code>
               <span className="text-[13px] text-muted">
                 {a.agent_slug} → {a.vault_slug}/{a.service_slug} · {relativeTime(a.created_at, now)}

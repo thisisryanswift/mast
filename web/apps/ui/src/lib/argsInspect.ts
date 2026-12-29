@@ -296,3 +296,30 @@ export class AnomalyCounts {
 export function isCommon(kind: HiddenKind): boolean {
   return COMMON_KINDS.has(kind);
 }
+
+/** The first `max` characters of `text`, counting what a reader sees as one character once. */
+export function cutAt(text: string, max: number): string {
+  // Longer than any `max` of them in practice, and keeps huge texts cheap.
+  const start = text.slice(0, max * 16);
+  let end = 0;
+  let count = 0;
+  for (const { segment, index } of new Intl.Segmenter().segment(start)) {
+    if (count === max) break;
+    count += 1;
+    end = index + segment.length;
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * `text` for places that only take plain text, such as `aria-label`: hidden characters are
+ * written out, and a long text is cut visibly.
+ */
+export function plainLabel(text: string, max = 120): string {
+  const start = cutAt(text, max);
+  const { tokens } = readTokens(start, START, Infinity, Infinity, true);
+  const label = tokens.map((t) => (t.type === "text" ? t.text : t.type === "hidden" ? `[${t.label}]` : "")).join("");
+  if (start === text) return label;
+  const flagged = new AnomalyCounts().add(text.slice(start.length), true).any;
+  return `${label}… (cut${flagged ? ", contains hidden characters" : ""})`;
+}

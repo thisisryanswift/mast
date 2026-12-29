@@ -50,10 +50,44 @@ export function readArgs(approval: ApprovalRequestDto): ArgsState {
   }
 }
 
+/** What was loaded for one request, and the listed form of it that was current at that time. */
+export type Loaded = { approval: ApprovalRequestDto; basis: ApprovalRequestDto };
+
+/**
+ * One request out of its listed form and what was loaded for it. Of two answers from different
+ * times, the newer one tells its state, but a decision is never undone by an older one. The exact
+ * call only comes from what was loaded, and only if both still agree that it is there.
+ *
+ * `null` if they are not about the same call.
+ */
+export function reconcile(listed: ApprovalRequestDto, loaded: Loaded): ApprovalRequestDto | null {
+  const detail = loaded.approval;
+  if (detail.id !== listed.id || detail.call_hash_hex !== listed.call_hash_hex) return null;
+  const [newer, older] = loaded.basis === listed ? [detail, listed] : [listed, detail];
+  const decided = [newer, older].find((r) => r.status !== "pending");
+  const state = decided
+    ? { status: decided.status, decision_scope: decided.decision_scope, decided_at: decided.decided_at }
+    : {};
+  const merged = { ...newer, ...state, expires_at: Math.min(newer.expires_at, older.expires_at) };
+  // Listed forms do not check the stored call, so only a missing one says anything.
+  if (!listed.full_args_available && !listed.integrity_error && loaded.basis !== listed) return withoutArgs(merged);
+  return {
+    ...merged,
+    capability: detail.capability,
+    call_args: detail.call_args,
+    call_args_canonical_json: detail.call_args_canonical_json,
+    full_args_available: detail.full_args_available,
+    integrity_error: detail.integrity_error || newer.integrity_error,
+    args_warnings: detail.args_warnings,
+  };
+}
+
 /** The request as it is from `expires_at` on: nothing may show or keep its exact arguments. */
 export function withoutArgs(approval: ApprovalRequestDto): ApprovalRequestDto {
   return {
     ...approval,
+    // A resource's URI is an argument, too.
+    capability: approval.safe_capability,
     call_args: null,
     call_args_canonical_json: null,
     full_args_available: false,

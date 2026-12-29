@@ -179,10 +179,15 @@ async fn the_full_args_migration_ends_what_can_no_longer_be_reviewed_and_keeps_h
         );
     }
     setup += "INSERT INTO ephemeral_leases VALUES ('once', 'approved', 'g', 'c', x'00', 1, 9, NULL, 0);
-         INSERT INTO ephemeral_leases VALUES ('ttl', 'approved', 'g', 'c', NULL, NULL, 9, NULL, 0);";
+         INSERT INTO ephemeral_leases VALUES ('ttl', 'approved', 'g', 'c', NULL, NULL, 9, NULL, 0);
+         INSERT INTO ephemeral_leases VALUES ('uri', 'approved', 'g', 'resource:https://example.com/a', NULL, NULL, 9, NULL, 0);";
     for sql in [
         include_str!("../migrations/0001_initial.sql"),
+        include_str!("../migrations/0002_slices_3_and_4.sql"),
+        include_str!("../migrations/0003_shared_vaults_and_parity.sql"),
         include_str!("../migrations/0004_approval_action_tokens.sql"),
+        include_str!("../migrations/0005_user_mfa.sql"),
+        include_str!("../migrations/0006_inbound_oauth_cimd.sql"),
         &setup,
         include_str!("../migrations/0007_approval_full_args.sql"),
     ] {

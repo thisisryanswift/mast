@@ -1,5 +1,5 @@
--- Exact canonical arguments of a JIT-approved call, so the approver sees all of what they
--- approve. A versioned envelope sealed with the host key and bound to the request's id and
+-- Exact capability and canonical arguments of a JIT-approved call, so the approver sees all of
+-- what they approve. A versioned envelope sealed with the host key and bound to the request's id and
 -- call_hash. NULL for older rows, and again once the request's expires_at has passed.
 ALTER TABLE approval_requests ADD COLUMN full_args_enc BLOB;
 
@@ -8,7 +8,7 @@ ALTER TABLE approval_requests ADD COLUMN full_args_enc BLOB;
 UPDATE approval_action_tokens SET used_at = unixepoch() * 1000 WHERE used_at IS NULL;
 UPDATE approval_requests SET status = 'expired' WHERE status = 'pending';
 
--- call_hash now tells 0, 0.0 and -0.0 apart (mast-call-v2). A Lease bound to an older hash
--- matches no call anymore.
+-- call_hash now tells 0, 0.0 and -0.0 apart (mast-call-v2), and Leases for resources store a
+-- digest instead of the URI. Older ones match no call anymore.
 UPDATE ephemeral_leases SET revoked_at = unixepoch() * 1000
-WHERE call_hash IS NOT NULL AND revoked_at IS NULL;
+WHERE revoked_at IS NULL AND (call_hash IS NOT NULL OR capability LIKE 'resource:%');

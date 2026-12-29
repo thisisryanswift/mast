@@ -13,14 +13,18 @@ use crate::traits::{
     ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
 };
 
-/// Selects everything but the sealed arguments, of which it only tells whether there are any.
+/// Selects everything but the sealed arguments, of which it only tells the size. SQLite reads
+/// that from the row's header.
 macro_rules! select_summary {
     () => {
         "SELECT ar.id, ar.grant_id, ar.agent_id, ar.service_id, ar.approver_user_id, \
          ar.capability, ar.call_hash, ar.sanitized_args_json, NULL AS full_args_enc, \
-         ar.full_args_enc IS NOT NULL AS has_full_args, ar.status, ar.decision_scope, \
-         ar.decided_by_user_id, ar.decided_at, ar.consumed_at, ar.expires_at, ar.created_at \
-         FROM approval_requests ar"
+         length(ar.full_args_enc) AS sealed_bytes, ar.status, ar.decision_scope, \
+         ar.decided_by_user_id, ar.decided_at, ar.consumed_at, ar.expires_at, ar.created_at, \
+         ag.slug AS agent_slug, s.slug AS service_slug, v.id AS vault_id, v.slug AS vault_slug, \
+         v.lock_policy AS vault_lock_policy \
+         FROM approval_requests ar JOIN agents ag ON ag.id = ar.agent_id \
+         JOIN services s ON s.id = ar.service_id JOIN vaults v ON v.id = s.vault_id"
     };
 }
 
@@ -70,7 +74,7 @@ async fn insert_lease(
         .bind(l.id.as_str())
         .bind(l.approval_request_id.as_str())
         .bind(l.grant_id.as_str())
-        .bind(&l.capability)
+        .bind(lease_capability_key(l.grant_id.as_str(), &l.capability))
         .bind(&l.call_hash)
         .bind(l.remaining_uses)
         .bind(l.expires_at)
@@ -177,8 +181,7 @@ impl ApprovalRepo for SqliteStore {
         map_all(
             sqlx::query(concat!(
                 select_summary!(),
-                " JOIN services s ON s.id = ar.service_id \
-                 JOIN vault_members vm ON vm.vault_id = s.vault_id AND vm.user_id = ? \
+                " JOIN vault_members vm ON vm.vault_id = s.vault_id AND vm.user_id = ? \
                  WHERE vm.role IN ('owner', 'editor') \
                    AND (? IS NULL OR ? = CASE \
                        WHEN ar.status = 'pending' AND ar.expires_at <= ? THEN 'expired' \
@@ -340,12 +343,13 @@ impl ApprovalRepo for SqliteStore {
             lease,
             upstream_url,
             promoted_rule,
+            reviewed,
             ..
         } = &outcome
         {
             if lease.approval_request_id != decided.id
                 || lease.grant_id != decided.grant_id
-                || lease.capability != decided.capability
+                || lease.capability != reviewed.capability
                 || promoted_rule
                     .as_ref()
                     .is_some_and(|rule| rule.grant_id != decided.grant_id)
@@ -413,7 +417,7 @@ impl ApprovalRepo for SqliteStore {
         capability: &str,
         now_ms: i64,
     ) -> MastResult<Vec<EphemeralLease>> {
-        map_all(
+        let mut leases = map_all(
             sqlx::query(
                 "SELECT * FROM ephemeral_leases WHERE grant_id = ? AND capability = ? \
                  AND revoked_at IS NULL AND expires_at > ? \
@@ -421,12 +425,16 @@ impl ApprovalRepo for SqliteStore {
                  ORDER BY expires_at, id",
             )
             .bind(grant_id.as_str())
-            .bind(capability)
+            .bind(lease_capability_key(grant_id.as_str(), capability))
             .bind(now_ms)
             .fetch_all(self.pool())
             .await,
             rows::lease,
-        )
+        )?;
+        for lease in &mut leases {
+            lease.capability = capability.to_owned();
+        }
+        Ok(leases)
     }
 
     async fn try_consume_matching_lease(
@@ -445,7 +453,7 @@ impl ApprovalRepo for SqliteStore {
              ORDER BY (call_hash IS NULL), expires_at, id LIMIT 1",
         )
         .bind(grant_id.as_str())
-        .bind(capability)
+        .bind(lease_capability_key(grant_id.as_str(), capability))
         .bind(now_ms)
         .bind(call_hash)
         .fetch_optional(&mut *tx)
@@ -455,6 +463,7 @@ impl ApprovalRepo for SqliteStore {
             return Ok(None);
         };
         let mut lease = rows::lease(&row)?;
+        lease.capability = capability.to_owned();
         if let Some(uses) = lease.remaining_uses {
             // Guarded decrement: even outside IMMEDIATE this cannot go below zero.
             let n = affected(

@@ -612,7 +612,8 @@ async fn stored_and_alerted_arguments_are_scrubbed() {
         assert!(!text.contains("sk-live"), "{text}");
         assert!(!text.contains("xyz"), "{text}");
         assert!(text.contains("[REDACTED]"));
-        assert!(text.contains("db"));
+        assert!(!text.contains("db"));
+        assert!(text.contains("[string: 2 chars]"));
     }
     assert_eq!(alert.review_url, format!("{BASE_URL}/approve/{id}"));
     assert_eq!(alert.call_hash_short.len(), 12);
@@ -924,10 +925,10 @@ async fn exact_arguments_are_sealed_and_bound_to_their_request() {
     let envelope: EncryptedEnvelope = serde_json::from_slice(sealed.expose_secret()).unwrap();
     assert_eq!(envelope.suite_id, CryptoSuiteId::XChaCha20Poly1305V1);
 
-    let opened = open_full_args(&h.channel_key, &stored).unwrap().unwrap();
-    assert_eq!(opened.value(), &args);
+    let opened = open_call(&h.channel_key, &stored).unwrap().unwrap();
+    assert_eq!(opened.args.value(), &args);
     assert_eq!(
-        opened.canonical_json().unwrap(),
+        opened.args.canonical_json().unwrap(),
         canonical_call_json_string(&args)
     );
     assert!(!format!("{opened:?}").contains("the end"));
@@ -938,17 +939,38 @@ async fn exact_arguments_are_sealed_and_bound_to_their_request() {
     let forged = |change: &dyn Fn(&mut ApprovalRequest)| {
         let mut row = stored.clone();
         change(&mut row);
-        open_full_args(&h.channel_key, &row).unwrap_err()
+        open_call(&h.channel_key, &row).unwrap_err()
     };
     let key = mast_crypto::Key256::generate();
-    assert!(open_full_args(&key, &stored).is_err());
+    assert!(open_call(&key, &stored).is_err());
     forged(&|row| row.id = other.id.clone());
     forged(&|row| row.call_hash = other.call_hash.clone());
     forged(&|row| row.full_args_enc = other.full_args_enc.clone());
     // Neither do intact arguments of a different call.
-    forged(&|row| row.capability = "delete_mail".into());
+    forged(&|row| row.agent_id = AgentId::new());
     forged(&|row| {
-        let sealed = seal_full_args(&h.channel_key, &row.id, &row.call_hash, r#"{"to":[]}"#);
+        let sealed = seal_call(
+            &h.channel_key,
+            &row.id,
+            &row.call_hash,
+            "delete_mail",
+            opened.args.canonical_json().unwrap(),
+        );
+        row.full_args_enc = Some(sealed.unwrap());
+    });
+    forged(&|row| {
+        // Cut short, or with a length that does not fit.
+        let sealed = mast_crypto::encrypt_blob(&h.channel_key, b"", 1, &[0xff; 9]).unwrap();
+        row.full_args_enc = Some(SecretBytes::new(sealed));
+    });
+    forged(&|row| {
+        let sealed = seal_call(
+            &h.channel_key,
+            &row.id,
+            &row.call_hash,
+            "send_mail",
+            r#"{"to":[]}"#,
+        );
         row.full_args_enc = Some(sealed.unwrap());
     });
 }
@@ -1018,8 +1040,8 @@ async fn summary_arguments_replace_the_exact_ones_everywhere_but_for_approvers()
     let stored = stored.unwrap();
     assert_eq!(stored.sanitized_args_json, r#"{"reason_length":17}"#);
     assert_eq!(stored.call_hash, h.call_hash("secret:checkout", &args));
-    let opened = open_full_args(&h.channel_key, &stored).unwrap().unwrap();
-    assert_eq!(opened.value(), &args);
+    let opened = open_call(&h.channel_key, &stored).unwrap().unwrap();
+    assert_eq!(opened.args.value(), &args);
 }
 
 #[tokio::test]
@@ -1172,7 +1194,8 @@ async fn a_held_call_learns_of_a_decision_it_was_never_told_about() {
         let request = h.store.get_approval_request(&id).await.unwrap().unwrap();
         let outcome = if approve {
             ApprovalOutcome::Approved {
-                reviewed: Box::new(ReviewedArgs {
+                reviewed: Box::new(ReviewedCall {
+                    capability: request.capability.clone(),
                     call_hash: request.call_hash.clone(),
                     full_args_enc: request.full_args_enc.clone().unwrap(),
                 }),
@@ -1231,7 +1254,7 @@ async fn a_held_call_learns_of_a_decision_it_was_never_told_about() {
 #[tokio::test]
 async fn a_request_without_its_arguments_can_only_be_denied() {
     let h = harness(Options::default()).await;
-    let args = json!({"zone": "a"});
+    let args = json!({"zone": "a.example"});
     let id = h.pending_ticket("delete_dns", args.clone()).await;
     let complete = h.store.get_approval_request(&id).await.unwrap().unwrap();
     h.coordinator
@@ -1288,7 +1311,9 @@ async fn a_request_without_its_arguments_can_only_be_denied() {
 #[tokio::test]
 async fn a_hand_locked_auto_unlock_vault_is_locked_for_approvals_too() {
     let h = harness(Options::default()).await;
-    let id = h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    let id = h
+        .pending_ticket("delete_dns", json!({"zone": "a.example"}))
+        .await;
     h.keyring.lock(&h.vault.id);
     for password in [None, Some(SecretString::new(MASTER_PASSWORD))] {
         let mut input = h.decide(&id, DecisionAction::ApproveOnce);
@@ -1314,9 +1339,9 @@ async fn an_approval_for_one_zero_does_not_cover_another() {
         let args = |zero: &str| serde_json::from_str(&format!(r#"{{"offset":{zero}}}"#)).unwrap();
         let id = h.pending_ticket("scroll", args(approved)).await;
         let stored = h.store.get_approval_request(&id).await.unwrap().unwrap();
-        let shown = open_full_args(&h.channel_key, &stored).unwrap().unwrap();
+        let shown = open_call(&h.channel_key, &stored).unwrap().unwrap();
         assert_eq!(
-            shown.canonical_json().unwrap(),
+            shown.args.canonical_json().unwrap(),
             format!(r#"{{"offset":{approved}}}"#)
         );
         h.coordinator
@@ -1362,4 +1387,94 @@ async fn calls_too_complex_to_show_are_refused_without_a_ticket() {
             .iter()
             .all(|e| !e.sanitized_meta_json.contains("sentinel"))
     );
+}
+
+#[tokio::test]
+async fn a_held_call_ends_with_its_request() {
+    let mut h = harness(Options {
+        hold_window: Duration::from_secs(30),
+        ..Default::default()
+    })
+    .await;
+    // The caller read the clock long ago: the request has 300 ms left.
+    let ttl = i64::try_from(DEFAULT_REQUEST_TTL.as_millis()).unwrap();
+    let asked_at = now_ms() - ttl + 300;
+    let started = std::time::Instant::now();
+    let call = h
+        .coordinator
+        .request_approval(h.input("delete_dns", json!({})), asked_at);
+    let held = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let request = &h.approvals(None).await[0].request;
+        let until = h.coordinator.hold_until_ms(&request.id);
+        assert_eq!(until, Some(request.expires_at));
+    };
+    let (outcome, ()) = tokio::join!(call, held);
+    assert!(
+        matches!(outcome.as_ref().unwrap(), JitOutcome::Denied { reason, cooldown_until: None }
+            if reason.contains("expired")),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // Joining a request that is about to expire is no different, and trying again after that
+    // makes a new one.
+    h.grant.deny_cooldown_seconds = 0;
+    let asked_at = now_ms() - ttl + 400;
+    let input = || h.input("delete_dns", json!({"page": 1}));
+    let (first, second) = tokio::join!(
+        h.coordinator.request_approval(input(), asked_at),
+        h.coordinator.request_approval(input(), asked_at),
+    );
+    for outcome in [first.unwrap(), second.unwrap()] {
+        assert!(matches!(outcome, JitOutcome::Denied { .. }), "{outcome:?}");
+    }
+    assert_eq!(h.approvals(None).await.len(), 2);
+    assert_eq!(h.approvals(Some(ApprovalStatus::Pending)).await.len(), 0);
+}
+
+#[tokio::test]
+async fn the_exact_capability_exists_only_in_the_sealed_call() {
+    const URI: &str = "resource:https://example.com/private/report.pdf?token=secret123";
+    for decision in [
+        DecisionAction::ApproveOnce,
+        DecisionAction::ApproveLease { ttl_seconds: 60 },
+        DecisionAction::PromoteAllow,
+    ] {
+        let h = harness(Options::default()).await;
+        let args = json!({"uri": &URI["resource:".len()..]});
+        let id = h.pending_ticket(URI, args.clone()).await;
+        let stored = h.store.get_approval_request(&id).await.unwrap().unwrap();
+        assert_eq!(stored.capability, "resource:https://example.com/[redacted]");
+        assert!(!format!("{stored:?}").contains("secret123"));
+        let opened = open_call(&h.channel_key, &stored).unwrap().unwrap();
+        assert_eq!(opened.capability, URI);
+        // The same call joins it, another resource on the same host does not.
+        assert_eq!(h.pending_ticket(URI, args.clone()).await, id);
+        let other = "resource:https://example.com/other";
+        assert_ne!(h.pending_ticket(other, args.clone()).await, id);
+
+        // What is approved is the exact resource, and only that.
+        h.coordinator
+            .decide_approval(h.decide(&id, decision), now_ms())
+            .await
+            .unwrap();
+        let claim = async |capability: &str| {
+            let hash = h.call_hash(capability, &args);
+            h.coordinator
+                .consume_approved_call(&h.grant.id, capability, &hash, now_ms())
+                .await
+                .unwrap()
+                .is_some()
+        };
+        assert!(!claim(other).await);
+        assert!(!claim(&stored.capability).await);
+        assert!(claim(URI).await);
+        let rules = h.store.list_policy_rules(&h.grant.id).await.unwrap();
+        if decision == DecisionAction::PromoteAllow {
+            assert_eq!(rules[0].capability, mast_policy::escape_capability(URI));
+        } else {
+            assert!(rules.is_empty());
+        }
+    }
 }

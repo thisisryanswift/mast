@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { ApiProvider } from "@/app/ApiContext";
+import { ApprovalsProvider, useApprovals } from "@/app/ApprovalsContext";
 import { AuthProvider } from "@/app/AuthContext";
 import { AppShell } from "@/routes/AppShell";
 import { ApprovalsPage } from "@/routes/approvals/ApprovalsPage";
 import type { ApiClient } from "@/lib/api";
 import type { ApprovalRequestDto } from "@/lib/types";
-import { approval, authStatus, stubApi, user } from "@/test/utils";
+import { approvalList, approval, authStatus, stubApi, user } from "@/test/utils";
 
 /** Minimal controllable EventSource double. */
 class FakeEventSource {
@@ -54,7 +55,7 @@ function renderShell(api: ApiClient) {
 function shellApi(pending: () => ApprovalRequestDto[]) {
   return stubApi({
     authStatus: async () => authStatus({ authenticated: true, user: user() }),
-    listApprovals: async () => ({ approvals: pending() }),
+    listApprovals: async () => approvalList(pending()),
     approvalsStreamUrl: () => "/api/v1/approvals/stream",
     listVaults: async () => ({ vaults: [] }),
   });
@@ -140,5 +141,94 @@ describe("ApprovalsProvider — live SSE approvals", () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
     expect(vi.mocked(api.listApprovals).mock.calls.length).toBe(base + 2);
+  });
+
+  /** Pages of `size` over what `pending` returns, like the server's. */
+  function pagedApi(pending: () => ApprovalRequestDto[], size: number) {
+    return stubApi({
+      authStatus: async () => authStatus({ authenticated: true, user: user() }),
+      approvalsStreamUrl: () => "/api/v1/approvals/stream",
+      listVaults: async () => ({ vaults: [] }),
+      listApprovals: async (_: unknown, { before }: { before?: string }) => {
+        const all = pending();
+        const from = before ? all.findIndex((a) => a.id === before) + 1 : 0;
+        const page = all.slice(from, from + size);
+        const more = from + size < all.length;
+        return approvalList(page, { next_before: more ? page.at(-1)!.id : null, total_pending: all.length });
+      },
+    });
+  }
+  /** What the Inbox is made from, without the cost of 200 cards. */
+  function Probe() {
+    const { pending, pendingCount, hasMore, loadMore } = useApprovals();
+    return (
+      <>
+        <output aria-label="count">{pendingCount}</output>
+        <output aria-label="listed">{pending.map((a) => a.id).join(" ")}</output>
+        {hasMore && <button onClick={() => void loadMore()}>more</button>}
+      </>
+    );
+  }
+  const listed = () => screen.getByLabelText("listed").textContent!.split(" ");
+
+  it("counts what the server counts, and loads the 201st request on demand", async () => {
+    let pending = Array.from({ length: 201 }, (_, i) => approval({ id: `a${i}` }));
+    render(
+      <ApiProvider client={pagedApi(() => pending, 200)}>
+        <ApprovalsProvider>
+          <Probe />
+        </ApprovalsProvider>
+      </ApiProvider>,
+    );
+    await waitFor(() => expect(listed()).toHaveLength(200));
+    expect(screen.getByLabelText("count")).toHaveTextContent("201");
+    act(() => screen.getByRole("button", { name: "more" }).click());
+    await waitFor(() => expect(listed()).toEqual(pending.map((a) => a.id)));
+    expect(screen.queryByRole("button", { name: "more" })).not.toBeInTheDocument();
+
+    // Requests come and go, which moves the others along: none is lost or listed twice.
+    pending = [approval({ id: "new1" }), approval({ id: "new2" }), ...pending.slice(1)];
+    act(() => FakeEventSource.instances[0]!.emit("pending_changed", { pending_count: 202, action: "created" }));
+    await waitFor(() => expect(listed()).toEqual(pending.map((a) => a.id)));
+    expect(screen.getByLabelText("count")).toHaveTextContent("202");
+  });
+
+  it("offers older requests in the Inbox while the badges show the full count", async () => {
+    const pending = [1, 2, 3].map((i) => approval({ id: `a${i}`, capability: `tool_${i}` }));
+    renderShell(pagedApi(() => pending, 2));
+    expect(await screen.findByRole("link", { name: "Pending approvals: 3" })).toBeInTheDocument();
+    expect(await screen.findByText("Showing the newest 2 of 3 pending requests.")).toBeInTheDocument();
+    expect(screen.queryByText("tool_3")).not.toBeInTheDocument();
+    act(() => screen.getByRole("button", { name: "Load more" }).click());
+    expect(await screen.findByText("tool_3")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
+  });
+
+  it("notices a request that expires without any event", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const all = [
+      approval({ id: "a1", expires_at: Date.now() + 30_000 }),
+      approval({ id: "a2", expires_at: Date.now() + 90_000 }),
+    ];
+    const api = shellApi(() => all.filter((a) => a.expires_at > Date.now()));
+    renderShell(api);
+    expect(await screen.findByRole("link", { name: "Pending approvals: 2" })).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(screen.getByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument();
+    expect(api.listApprovals).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not hammer the server if its clock is behind", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const api = shellApi(() => [approval({ id: "a1", expires_at: Date.now() - 1_000 })]);
+    renderShell(api);
+    expect(await screen.findByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument();
+    const base = vi.mocked(api.listApprovals).mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+    expect(vi.mocked(api.listApprovals).mock.calls.length).toBeLessThanOrEqual(base + 3);
   });
 });

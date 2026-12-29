@@ -80,6 +80,22 @@ pub(crate) fn hash_call(
     hasher.finalize().to_vec()
 }
 
+/// What a Lease stores instead of a capability that names a document. A `resource:<uri>` can
+/// hold paths, queries and tokens, which must not outlive the Approval Request in plain text.
+pub fn lease_capability_key(grant_id: &str, capability: &str) -> String {
+    if !capability.starts_with("resource:") {
+        return capability.to_owned();
+    }
+    let digest = Sha512::new()
+        .chain_update(b"mast-lease-capability-v1\0")
+        .chain_update(grant_id.as_bytes())
+        .chain_update(b"\0")
+        .chain_update(capability.as_bytes())
+        .finalize();
+    let hex: String = digest[..32].iter().map(|b| format!("{b:02x}")).collect();
+    format!("resource:sha512:{hex}")
+}
+
 /// Opaque identity of everything that decides what a Grant permits: its settings, revocation,
 /// expiry and rule set, including an empty one. Rule order does not matter. Clients send it
 /// back to make a write conditional on the Grant they reviewed.

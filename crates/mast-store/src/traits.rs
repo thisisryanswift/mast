@@ -474,19 +474,34 @@ pub trait GrantRepo: Send + Sync {
     async fn list_policy_rules(&self, grant_id: &GrantId) -> MastResult<Vec<PolicyRule>>;
 }
 
-/// The exact arguments an approval was given for, as stored when they were verified.
+/// The exact call an approval was given for, as stored when it was verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReviewedArgs {
+pub struct ReviewedCall {
+    /// The exact capability, which the Lease is for. The request only stores its safe form.
+    pub capability: String,
     pub call_hash: Vec<u8>,
     pub full_args_enc: SecretBytes,
 }
 
-/// An Approval Request without its sealed arguments, which can be megabytes.
+/// An Approval Request without its sealed arguments, which can be megabytes, and with what is
+/// shown next to it.
 #[derive(Clone, Debug)]
 pub struct ApprovalSummary {
-    /// Its `full_args_enc` is always `None`; see `has_full_args`.
+    /// Its `full_args_enc` is always `None`; see `sealed_bytes`.
     pub request: ApprovalRequest,
-    pub has_full_args: bool,
+    /// Size of the sealed arguments, if there are any.
+    pub sealed_bytes: Option<i64>,
+    pub display: ApprovalDisplay,
+}
+
+/// The current names around an Approval Request.
+#[derive(Clone, Debug)]
+pub struct ApprovalDisplay {
+    pub agent_slug: String,
+    pub service_slug: String,
+    pub vault_id: VaultId,
+    pub vault_slug: String,
+    pub vault_lock_policy: VaultLockPolicy,
 }
 
 /// Which Approval Requests to list, newest first.
@@ -508,7 +523,7 @@ pub enum ApprovalOutcome {
     Denied,
     Approved {
         /// What the approver was shown. The request must still hold exactly this.
-        reviewed: Box<ReviewedArgs>,
+        reviewed: Box<ReviewedCall>,
         scope: DecisionScope,
         lease: Box<EphemeralLease>,
         /// The Service endpoint the decision was made for.
@@ -604,7 +619,8 @@ pub trait ApprovalRepo: Send + Sync {
     async fn purge_expired_full_args(&self, now_ms: i64) -> MastResult<u64>;
 
     /// `upstream_url` is the endpoint the decision was made for; `Conflict` if the Service
-    /// has since moved.
+    /// has since moved. Stores [`lease_capability_key`] in place of the capability; matching
+    /// takes and returns the exact one.
     async fn create_lease(
         &self,
         lease: &EphemeralLease,
@@ -640,8 +656,9 @@ pub trait ApprovalRepo: Send + Sync {
 /// ([`ApprovalRepo::decide_approval_request`]) invalidates its tokens too.
 #[async_trait]
 pub trait ApprovalActionTokenRepo: Send + Sync {
-    /// Stores a token if its Approval Request is still pending at `token.created_at`.
-    /// Otherwise it could never be used, and the result is `false`.
+    /// Stores a token if its Approval Request is still pending and unexpired, by the later of
+    /// `token.created_at` and the real clock once the write lock is held. Otherwise it could
+    /// never be used, and the result is `false`.
     async fn create_approval_action_token(&self, token: &ApprovalActionToken) -> MastResult<bool>;
     /// Atomically marks an unused, unexpired token as used and returns it. `Ok(None)` if it
     /// is unknown, already used or invalidated, or expired.

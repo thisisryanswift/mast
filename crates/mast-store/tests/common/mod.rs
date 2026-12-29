@@ -274,7 +274,8 @@ pub fn approve(request: &ApprovalRequest, by: &UserId, now_ms: i64) -> ApprovalD
         approval_id: request.id.clone(),
         decided_by: by.clone(),
         outcome: ApprovalOutcome::Approved {
-            reviewed: Box::new(ReviewedArgs {
+            reviewed: Box::new(ReviewedCall {
+                capability: request.capability.clone(),
                 call_hash: request.call_hash.clone(),
                 full_args_enc: request
                     .full_args_enc

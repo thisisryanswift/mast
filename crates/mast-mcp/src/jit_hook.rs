@@ -9,8 +9,7 @@ pub struct JitCallContext {
     pub service: Service,
     pub vault: Vault,
     pub capability: String,
-    pub call_hash: Vec<u8>,
-    /// The exact arguments `call_hash` covers.
+    /// The exact arguments.
     pub args: CallArgs,
     pub vault_locked: bool,
 }
