@@ -1001,11 +1001,13 @@ fn hosts_manifest(hosts: &[&str]) -> std::path::PathBuf {
 }
 
 /// Runs `mast` on a terminal of its own, where the User types `answer` once asked. Returns
-/// whether it succeeded and what the terminal showed.
+/// whether it succeeded and what the terminal showed. Fails the test, and leaves nothing
+/// running, if `mast` waits for longer than it ever should.
 #[cfg(unix)]
 async fn run_mast_on_terminal(base: &str, args: &[&str], answer: &'static str) -> (bool, String) {
     use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    const PATIENCE: Duration = Duration::from_secs(30);
     let (mut master, mut slave) = (0, 0);
     let null = std::ptr::null_mut::<libc::c_void>();
     // SAFETY: `openpty` writes two new descriptors, which the `File`s then own.
@@ -1029,23 +1031,47 @@ async fn run_mast_on_terminal(base: &str, args: &[&str], answer: &'static str) -
         .env("MAST_PASSWORD", ADMIN_PASS)
         .stdin(slave.try_clone().unwrap())
         .stdout(std::process::Stdio::null())
-        .stderr(slave);
+        .stderr(slave)
+        .kill_on_drop(true);
     let mut child = command.spawn().unwrap();
     // Closes this process's copies of the terminal, so that reading ends with the child.
     drop(command);
     let user = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + PATIENCE;
         let (mut seen, mut buffer, mut answered) = (Vec::new(), [0; 1024], false);
-        while let Ok(n @ 1..) = master.read(&mut buffer) {
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let mut ready = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: passes one valid `pollfd`, whose descriptor `master` keeps open.
+            let polled = unsafe { libc::poll(&mut ready, 1, left.as_millis() as libc::c_int) };
+            if polled != 1 {
+                break;
+            }
+            let Ok(n @ 1..) = master.read(&mut buffer) else {
+                break;
+            };
             seen.extend_from_slice(&buffer[..n]);
             if !answered && seen.ends_with(b"[y/N] ") {
                 master.write_all(answer.as_bytes()).unwrap();
                 answered = true;
             }
         }
-        String::from_utf8(seen).unwrap()
+        // Returned too: closing it would hang up on a child that is still there.
+        (String::from_utf8_lossy(&seen).into_owned(), master)
     });
-    let status = child.wait().await.unwrap();
-    (status.success(), user.await.unwrap())
+    let status = tokio::time::timeout(PATIENCE, child.wait()).await;
+    if status.is_err() {
+        child.kill().await.unwrap();
+    }
+    let (seen, _master) = user.await.unwrap();
+    let Ok(status) = status else {
+        panic!("mast {args:?} did not finish; the terminal showed:\n{seen}");
+    };
+    (status.unwrap().success(), seen)
 }
 
 #[cfg(unix)]
@@ -1053,7 +1079,6 @@ async fn run_mast_on_terminal(base: &str, args: &[&str], answer: &'static str) -
 async fn apply_says_what_an_edit_costs_before_saving_it() {
     let (base, _server, store) = start_server_with_store().await;
     granted_http_service(&base).await;
-    add_lease(&store).await;
     let api = async || {
         run_mast_json(&base, &["service", "list", "--vault", "personal"], &[]).await["services"][0]
             .clone()
@@ -1063,11 +1088,24 @@ async fn apply_says_what_an_edit_costs_before_saving_it() {
     let apply = ["apply", "-f", wider.to_str().unwrap()];
     let dry_run = [&apply[..], &["--dry-run"]].concat();
 
+    // Reaching a new host is worth a question even if there is nothing to lose.
+    let (saved, seen) = run_mast_on_terminal(&base, &apply, "n\n").await;
+    assert!(!saved, "{seen}");
+    let reaches = "lets it reach a host it cannot reach now";
+    assert!(seen.contains(reaches), "{seen}");
+    assert!(
+        !seen.contains("deletes") && !seen.contains("revokes"),
+        "{seen}"
+    );
+    assert_eq!(api().await, before);
+
+    add_lease(&store).await;
     let plan = run_mast_json(&base, &dry_run, &[]).await;
     let impact = json!({
         "service_revision": before["service_revision"],
         "hosts_widened": true,
         "credentials_invalidated": false,
+        "invalidated_credential_kinds": [],
         "oauth_client_cleared": false,
         "oauth_flows_cleared": false,
         "discovered_tools_cleared": false,
@@ -1081,7 +1119,7 @@ async fn apply_says_what_an_edit_costs_before_saving_it() {
     let (shown, _) = run_mast(&base, &dry_run, &[]).await;
     let costs = [
         "update personal/api (allowed_hosts)",
-        "lets it reach a host it cannot reach now",
+        reaches,
         "revokes 1 active Lease",
         "expires 1 pending Approval Request",
     ];
@@ -1129,6 +1167,40 @@ async fn apply_says_what_an_edit_costs_before_saving_it() {
     for file in [wider, narrower] {
         std::fs::remove_file(file).unwrap();
     }
+}
+
+/// `has_credential` is about OAuth tokens here, so only the server can tell what is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_names_each_kind_of_credential_an_edit_deletes() {
+    let (base, _server) = start_server().await;
+    let add = "service add --vault personal --slug api --name API --kind http_upstream \
+               --auth-mode oauth21 --upstream-url https://api.example.test \
+               --login-username user --login-password-env LOGIN_PASSWORD";
+    let add: Vec<_> = add.split_whitespace().collect();
+    let created = run_mast_json(&base, &add, &[("LOGIN_PASSWORD", SECRET_API_TOKEN)]).await;
+    assert_eq!(created["service"]["has_credential"], false);
+    let manifest = hosts_manifest(&["api.example.test", "more.example.test"]);
+    let apply = ["apply", "-f", manifest.to_str().unwrap()];
+    let dry_run = [&apply[..], &["--dry-run"]].concat();
+    let plan = run_mast_json(&base, &dry_run, &[]).await;
+    let impact = &plan["services"][0]["impact"];
+    assert_eq!(
+        impact["invalidated_credential_kinds"],
+        json!(["generic_login"])
+    );
+    let (shown, _) = run_mast(&base, &dry_run, &[]).await;
+    assert!(
+        shown.contains("deletes its stored generic login"),
+        "{shown}"
+    );
+    assert!(!shown.contains("OAuth"), "{shown}");
+    // Without a terminal it is a warning.
+    let (_, warned) = run_mast(&base, &apply, &[]).await;
+    assert!(
+        warned.contains("deletes its stored generic login"),
+        "{warned}"
+    );
+    std::fs::remove_file(manifest).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1891,12 +1963,20 @@ mod sessions {
     async fn apply_saves_nothing_if_an_edit_cannot_be_previewed_and_keeps_its_secret_back() {
         const SECRET: &str = "client-secret-never-previewed";
         let incomplete = json!({ "service_revision": "r", "credentials_invalidated": false });
+        let contradictory = json!({
+            "service_revision": "r", "hosts_widened": false, "credentials_invalidated": false,
+            "invalidated_credential_kinds": ["generic_login"], "oauth_client_cleared": false,
+            "oauth_flows_cleared": false, "discovered_tools_cleared": false,
+            "active_leases_revoked": 0, "pending_approvals_expired": 0,
+        });
         for (status, answer) in [
             (
                 404,
                 r#"{"error":{"code":"not_found","message":"Route not found"}}"#.to_owned(),
             ),
             (200, incomplete.to_string()),
+            (200, "{}".to_owned()),
+            (200, contradictory.to_string()),
         ] {
             let previews = Requests::default();
             let seen = previews.clone();

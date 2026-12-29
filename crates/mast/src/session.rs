@@ -742,19 +742,39 @@ impl Session {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, String> {
-        let error = match self.send(method, path, body).await {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
+        match self.send(method, path, body).await {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self.explain(path, error).await),
+        }
+    }
+
+    /// [`Self::call_json`] for a body that borrows its secrets instead of copying them into a
+    /// [`Value`]. `secrets` are those that must not come back in an error message.
+    pub(crate) async fn call_with_secrets<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &B,
+        secrets: &[&str],
+    ) -> Result<Value, String> {
+        let sent = self.request(method, path, Some(body), None, secrets).await;
+        match sent {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self.explain(path, error).await),
+        }
+    }
+
+    /// What to tell the User about a request that failed.
+    async fn explain(&self, path: &str, error: CallError) -> String {
         let reused = self.origin != Origin::Ephemeral;
         if error.status == Some(401) && reused && self.forget_if_ended().await {
-            return Err(self.ended());
+            return self.ended();
         }
         let message = error.describe(path);
         if error.code == "step_up_required" && reused {
-            return Err(format!("{message}; {}", self.login_hint()));
+            return format!("{message}; {}", self.login_hint());
         }
-        Err(message)
+        message
     }
 
     /// Ends the session on the server.

@@ -3,7 +3,7 @@
 //! Designed to be both human-friendly and agent-friendly (`--json`), while keeping
 //! secret values strictly in environment variables (never CLI arguments or stdout logs).
 
-use mast_core::now_ms;
+use mast_core::{SecretString, now_ms};
 use mast_policy::GrantPreset;
 use reqwest::Method;
 use serde::Deserialize;
@@ -310,8 +310,11 @@ pub(crate) fn build_service_payload(args: &ServiceAddArgs) -> Result<Value, Stri
         payload["proxy_config"] = Value::Object(proxy_cfg);
     }
 
-    if let Some(oauth_client) = build_oauth_client_payload(args)? {
-        payload["oauth_client"] = oauth_client;
+    if let Some(OAuthClient { mut fields, secret }) = oauth_client(args)? {
+        if let Some(secret) = secret {
+            fields.insert("client_secret".into(), json!(secret.expose_secret()));
+        }
+        payload["oauth_client"] = Value::Object(fields);
     }
 
     if args.generate_ssh_ca {
@@ -320,7 +323,13 @@ pub(crate) fn build_service_payload(args: &ServiceAddArgs) -> Result<Value, Stri
     Ok(payload)
 }
 
-pub(crate) fn build_oauth_client_payload(args: &ServiceAddArgs) -> Result<Option<Value>, String> {
+/// A static OAuth client as configured. The secret stays apart from what may be copied.
+pub(crate) struct OAuthClient {
+    pub fields: Map<String, Value>,
+    pub secret: Option<SecretString>,
+}
+
+pub(crate) fn oauth_client(args: &ServiceAddArgs) -> Result<Option<OAuthClient>, String> {
     let Some(id_env) = &args.oauth_client_id_env else {
         if args.oauth_client_secret_env.is_some()
             || args.oauth_authorize_url.is_some()
@@ -338,10 +347,8 @@ pub(crate) fn build_oauth_client_payload(args: &ServiceAddArgs) -> Result<Option
     let client_id = read_secret_env(id_env)?;
     let mut obj = Map::new();
     obj.insert("client_id".into(), json!(client_id.expose_secret()));
-    if let Some(secret_env) = &args.oauth_client_secret_env {
-        let client_secret = read_secret_env(secret_env)?;
-        obj.insert("client_secret".into(), json!(client_secret.expose_secret()));
-    }
+    let secret_env = args.oauth_client_secret_env.as_deref();
+    let secret = secret_env.map(read_secret_env).transpose()?;
     if !args.oauth_scopes.is_empty() {
         obj.insert("scopes".into(), json!(args.oauth_scopes));
     }
@@ -357,7 +364,10 @@ pub(crate) fn build_oauth_client_payload(args: &ServiceAddArgs) -> Result<Option
     if let Some(method) = &args.oauth_token_auth_method {
         obj.insert("token_auth_method".into(), json!(method));
     }
-    Ok(Some(Value::Object(obj)))
+    Ok(Some(OAuthClient {
+        fields: obj,
+        secret,
+    }))
 }
 
 pub async fn service_add(cfg: &RemoteConfig, args: ServiceAddArgs) -> Result<(), String> {

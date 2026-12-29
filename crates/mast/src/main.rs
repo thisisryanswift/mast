@@ -312,8 +312,8 @@ enum Command {
         /// its Credential, and save nothing. The rest of the manifest is not checked.
         #[arg(long)]
         dry_run: bool,
-        /// Do not ask before edits that delete Credentials, revoke Leases or expire Approval
-        /// Requests. Without a terminal there is only a warning.
+        /// Do not ask before edits that delete Credentials, revoke Leases, expire Approval
+        /// Requests or reach new hosts. Without a terminal there is only a warning.
         #[arg(long, conflicts_with = "dry_run")]
         yes: bool,
         #[command(flatten)]

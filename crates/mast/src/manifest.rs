@@ -2,14 +2,15 @@
 
 use std::path::Path;
 
+use mast_core::CredentialKind;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::grant_plan::ask_to_apply;
 use crate::remote::{
-    GrantSave, ServiceAddArgs, VaultCreateArgs, build_oauth_client_payload, build_service_payload,
-    build_vault_payload, deny, find_grant, save_grant,
+    GrantSave, OAuthClient, ServiceAddArgs, VaultCreateArgs, build_service_payload,
+    build_vault_payload, deny, find_grant, oauth_client, save_grant,
 };
 use crate::session::{RemoteConfig, Session, StepUp, id_of, with_session};
 use crate::terminal::{emit_json, printable};
@@ -94,6 +95,7 @@ struct EditImpact {
     service_revision: String,
     hosts_widened: bool,
     credentials_invalidated: bool,
+    invalidated_credential_kinds: Vec<CredentialKind>,
     oauth_client_cleared: bool,
     oauth_flows_cleared: bool,
     discovered_tools_cleared: bool,
@@ -110,6 +112,92 @@ struct ServiceEdit {
     impact: EditImpact,
 }
 
+/// The changes to an existing Service.
+struct ServicePatch {
+    proxy_config: Option<Value>,
+    oauth_client: Option<OAuthClient>,
+}
+
+/// How a request carries the secret of an OAuth client.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SentSecret<'a> {
+    ClientSecret(&'a str),
+    /// For a preview, which only has to know that there is one.
+    ClientSecretWithheld(bool),
+}
+
+#[derive(Serialize)]
+struct SentClient<'a> {
+    #[serde(flatten)]
+    fields: &'a Map<String, Value>,
+    #[serde(flatten)]
+    secret: Option<SentSecret<'a>>,
+}
+
+/// The body of a `PATCH` or its preview. Borrows everything, so that sending a secret is the
+/// only time it leaves its [`mast_core::SecretString`].
+#[derive(Serialize)]
+struct SentPatch<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_config: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oauth_client: Option<SentClient<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_service_revision: Option<&'a str>,
+}
+
+impl ServicePatch {
+    fn body<'a>(
+        &'a self,
+        expected_service_revision: Option<&'a str>,
+        secret: impl Fn(&'a OAuthClient) -> Option<SentSecret<'a>>,
+    ) -> SentPatch<'a> {
+        SentPatch {
+            proxy_config: self.proxy_config.as_ref(),
+            oauth_client: self.oauth_client.as_ref().map(|client| SentClient {
+                fields: &client.fields,
+                secret: secret(client),
+            }),
+            expected_service_revision,
+        }
+    }
+
+    /// Asks what saving this would cost. Does not send the client secret.
+    async fn preview(&self, session: &Session, id: &str) -> Result<Value, String> {
+        let body = self.body(None, |client| {
+            let withheld = SentSecret::ClientSecretWithheld(true);
+            client.secret.as_ref().map(|_| withheld)
+        });
+        let path = format!("/services/{id}/edit-preview");
+        session
+            .call_with_secrets(Method::POST, &path, &body, &self.secrets())
+            .await
+    }
+
+    /// Saves this, unless the Service is not at `revision` anymore.
+    async fn save(&self, session: &Session, id: &str, revision: &str) -> Result<Value, String> {
+        let body = self.body(Some(revision), |client| {
+            let secret = client.secret.as_ref()?;
+            Some(SentSecret::ClientSecret(secret.expose_secret()))
+        });
+        let path = format!("/services/{id}");
+        session
+            .call_with_secrets(Method::PATCH, &path, &body, &self.secrets())
+            .await
+    }
+
+    /// What the server's messages must not repeat.
+    fn secrets(&self) -> Vec<&str> {
+        let Some(client) = &self.oauth_client else {
+            return Vec::new();
+        };
+        let id = client.fields.get("client_id").and_then(Value::as_str);
+        let secret = client.secret.as_ref().map(|s| s.expose_secret());
+        id.into_iter().chain(secret).collect()
+    }
+}
+
 /// What the manifest means for one Service, decided before anything is saved.
 enum ServicePlan {
     Create,
@@ -119,8 +207,7 @@ enum ServicePlan {
     },
     Edit {
         service: Value,
-        /// The body of the `PATCH`. May hold a client secret.
-        patch: Value,
+        patch: ServicePatch,
         edit: ServiceEdit,
     },
 }
@@ -298,7 +385,10 @@ async fn plan_edit(
     ms: &ServiceAddArgs,
     service: Value,
 ) -> Result<ServicePlan, String> {
-    let mut patch = Map::new();
+    let mut patch = ServicePatch {
+        proxy_config: None,
+        oauth_client: None,
+    };
     let mut changes = Vec::new();
     if ms.service_kind == "http_upstream" {
         let mut proxy_patch = Map::new();
@@ -326,35 +416,26 @@ async fn plan_edit(
             changes.push("path_prefix");
         }
         if !proxy_patch.is_empty() {
-            patch.insert("proxy_config".into(), Value::Object(proxy_patch));
+            patch.proxy_config = Some(Value::Object(proxy_patch));
         }
     }
     if needs_enrollment(&service)
         && ms.oauth_client_id_env.is_some()
-        && let Some(oauth_client) = build_oauth_client_payload(ms)?
+        && let Some(client) = oauth_client(ms)?
     {
-        patch.insert("oauth_client".into(), oauth_client);
+        patch.oauth_client = Some(client);
         changes.push("oauth_client");
     }
-    if patch.is_empty() {
+    if changes.is_empty() {
         return Ok(ServicePlan::Keep { service });
     }
-    let mut patch = Value::Object(patch);
-    let sid = id_of(&service, "service")?;
-    let preview = session
-        .call_json(
-            Method::POST,
-            &format!("/services/{sid}/edit-preview"),
-            Some(&without_client_secret(&patch)),
-        )
-        .await?;
-    let impact: EditImpact = serde_json::from_value(preview).map_err(|_| {
+    let preview = patch.preview(session, id_of(&service, "service")?).await?;
+    let impact = EditImpact::parse(preview).ok_or_else(|| {
         format!(
             "the server did not say what editing {} costs; nothing was saved",
             printable(&service_name(ms))
         )
     })?;
-    patch["expected_service_revision"] = json!(impact.service_revision);
     Ok(ServicePlan::Edit {
         service,
         patch,
@@ -366,47 +447,56 @@ async fn plan_edit(
     })
 }
 
-/// `patch` as a preview gets it, which only has to know whether there is a client secret.
-fn without_client_secret(patch: &Value) -> Value {
-    let mut preview = patch.clone();
-    let client = preview.get_mut("oauth_client");
-    if let Some(client) = client.and_then(Value::as_object_mut)
-        && client.remove("client_secret").is_some()
-    {
-        client.insert("client_secret_withheld".into(), json!(true));
-    }
-    preview
-}
-
 fn needs_enrollment(service: &Value) -> bool {
     service["auth_mode"] == "oauth21" && !service["has_credential"].as_bool().unwrap_or(false)
 }
 
+fn kind_name(kind: CredentialKind) -> &'static str {
+    match kind {
+        CredentialKind::Oauth21Tokens => "OAuth 2.1 tokens",
+        CredentialKind::Oauth21Client => "static OAuth client",
+        CredentialKind::StaticSecret => "static secret",
+        CredentialKind::SshCaKey => "SSH CA key",
+        CredentialKind::GenericLogin => "generic login",
+    }
+}
+
 impl EditImpact {
-    /// What saving takes away, if anything.
-    fn losses(&self) -> Vec<String> {
+    /// `None` if anything is missing, mistyped or contradictory.
+    fn parse(preview: Value) -> Option<Self> {
+        let impact: Self = serde_json::from_value(preview).ok()?;
+        let kinds = &impact.invalidated_credential_kinds;
+        let consistent = !impact.service_revision.trim().is_empty()
+            && impact.credentials_invalidated != kinds.is_empty()
+            && impact.oauth_client_cleared == kinds.contains(&CredentialKind::Oauth21Client);
+        consistent.then_some(impact)
+    }
+
+    /// Everything a User has to know before saving, if there is anything.
+    fn effects(&self) -> Vec<String> {
         let count = |n: u64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
-        let mut losses = Vec::new();
-        if self.oauth_client_cleared {
-            losses.push("deletes its stored Credentials, including the static OAuth client".into());
-        } else if self.credentials_invalidated {
-            losses.push("deletes its stored Credential, which has to be set up again".into());
+        let mut effects = Vec::new();
+        if self.hosts_widened {
+            effects.push("lets it reach a host it cannot reach now".into());
+        }
+        for kind in &self.invalidated_credential_kinds {
+            effects.push(format!("deletes its stored {}", kind_name(*kind)));
         }
         if self.active_leases_revoked > 0 {
             let leases = count(self.active_leases_revoked, "active Lease");
-            losses.push(format!("revokes {leases}"));
+            effects.push(format!("revokes {leases}"));
         }
         if self.pending_approvals_expired > 0 {
             let requests = count(self.pending_approvals_expired, "pending Approval Request");
-            losses.push(format!("expires {requests}"));
+            effects.push(format!("expires {requests}"));
         }
         if self.oauth_flows_cleared {
-            losses.push("cancels the OAuth 2.1 enrollment in progress".into());
+            effects.push("cancels the OAuth 2.1 enrollment in progress".into());
         }
         if self.discovered_tools_cleared {
-            losses.push("clears its discovered tools until they are synced again".into());
+            effects.push("clears its discovered tools until they are synced again".into());
         }
-        losses
+        effects
     }
 }
 
@@ -414,12 +504,9 @@ impl ServiceEdit {
     fn describe(&self) -> String {
         let name = printable(&self.service);
         let mut out = format!("update {name} ({})", self.changes.join(", "));
-        if self.impact.hosts_widened {
-            out.push_str("\n  - lets it reach a host it cannot reach now");
-        }
-        for loss in self.impact.losses() {
+        for effect in self.impact.effects() {
             out.push_str("\n  - ");
-            out.push_str(&loss);
+            out.push_str(&effect);
         }
         out
     }
@@ -460,21 +547,21 @@ fn show_plans(
     Ok(())
 }
 
-/// Warns about every edit that takes something away, and asks on a terminal. Without one, the
+/// Warns about every edit that takes something away or reaches a new host, and asks on a terminal. Without one, the
 /// manifest is applied as written.
 fn accept_edits(plans: &[ServicePlan], yes: bool) -> Result<(), String> {
     use std::io::IsTerminal;
-    let costly: Vec<_> = plans
+    let notable: Vec<_> = plans
         .iter()
         .filter_map(|plan| match plan {
-            ServicePlan::Edit { edit, .. } if !edit.impact.losses().is_empty() => Some(edit),
+            ServicePlan::Edit { edit, .. } if !edit.impact.effects().is_empty() => Some(edit),
             _ => None,
         })
         .collect();
-    if costly.is_empty() {
+    if notable.is_empty() {
         return Ok(());
     }
-    for edit in costly {
+    for edit in notable {
         eprintln!("warning: {}", edit.describe());
     }
     if yes || !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
@@ -518,10 +605,9 @@ async fn apply_services(
                 patch,
                 edit,
             } => {
-                let path = format!("/services/{}", id_of(&service, "service")?);
-                let saved = session
-                    .call_json(Method::PATCH, &path, Some(&patch))
-                    .await?;
+                let sid = id_of(&service, "service")?;
+                let revision = &edit.impact.service_revision;
+                let saved = patch.save(session, sid, revision).await?;
                 summary.services_updated += 1;
                 summary.services_existing += 1;
                 summary.service_edits.push(edit);
