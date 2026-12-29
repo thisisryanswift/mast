@@ -392,8 +392,8 @@ async fn a_single_use_lease_runs_exactly_one_of_two_racing_calls() {
         world.rules(&[PolicyEffect::Ask]).await;
         let lease = world.lease(Some("incident")).await;
         let (a, b) = (world.call("incident"), world.call("incident"));
-        // The loser asks for an approval of its own, except for a checkout that already saw the
-        // Lease: that one is refused. Which it is depends on how close the race was.
+        // The loser asks for an approval of its own. If it already saw the Lease, a checkout is
+        // refused instead, and an MCP call is not held. That depends on how close the race was.
         while !(a.is_finished() && b.is_finished()) {
             let last = world.approvals().await.pop();
             if let Some(last) = last.filter(|last| last.status == ApprovalStatus::Pending) {
@@ -403,7 +403,11 @@ async fn a_single_use_lease_runs_exactly_one_of_two_racing_calls() {
         }
         assert!(caller == Caller::Checkout || world.approvals().await.len() == 1);
         let answers = [a.await.unwrap(), b.await.unwrap()];
-        assert!(answers.contains(&world.denied()), "{answers:?}");
+        let lost = |answer: &Answer| match answer {
+            Answer::Pending(_) => caller == Caller::Mcp,
+            answer => *answer == world.denied(),
+        };
+        assert!(answers.iter().any(lost), "{answers:?}");
         let executed = answers.iter().filter(|a| **a == Answer::Executed).count();
         assert_eq!((executed, world.executions()), (1, 1), "{answers:?}");
         let approval = world.approval(&lease.approval_request_id).await;

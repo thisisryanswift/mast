@@ -27,6 +27,8 @@ pub struct JitCallContext {
     /// much there. An adapter that cannot honor it must refuse the call.
     pub summary_args: Option<Value>,
     pub vault_locked: bool,
+    /// Whether the call may be held open. If not, only a ticket is of use, never an approval.
+    pub may_hold: bool,
 }
 
 impl fmt::Debug for JitCallContext {
@@ -39,6 +41,7 @@ impl fmt::Debug for JitCallContext {
             .field("capability", &safe_capability(&self.capability))
             .field("args", &self.args)
             .field("vault_locked", &self.vault_locked)
+            .field("may_hold", &self.may_hold)
             .finish_non_exhaustive()
     }
 }
@@ -55,6 +58,8 @@ pub enum JitResolution {
     Denied {
         reason: String,
         cooldown_until: Option<i64>,
+        /// The request that this was decided by, unless there never was one.
+        approval_id: Option<ApprovalRequestId>,
     },
     RateLimited {
         reason: String,
@@ -77,6 +82,7 @@ impl JitApprovalHook for RejectAskJitHook {
         Ok(JitResolution::Denied {
             reason: "human approval required (JIT coordinator not enabled)".into(),
             cooldown_until: None,
+            approval_id: None,
         })
     }
 }
@@ -92,6 +98,7 @@ impl<S: Store + 'static> JitApprovalHook for JitCoordinator<S> {
             capability: ctx.capability,
             args: ctx.args,
             summary_args: ctx.summary_args,
+            may_hold: ctx.may_hold,
         };
         Ok(match self.request_approval(input, now_ms()).await? {
             JitOutcome::ApprovedInline {
@@ -105,9 +112,11 @@ impl<S: Store + 'static> JitApprovalHook for JitCoordinator<S> {
             JitOutcome::Denied {
                 reason,
                 cooldown_until,
+                approval_id,
             } => JitResolution::Denied {
                 reason,
                 cooldown_until,
+                approval_id,
             },
             JitOutcome::RateLimited { reason } => JitResolution::RateLimited { reason },
         })

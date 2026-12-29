@@ -1364,6 +1364,7 @@ async fn a_checkout_that_cannot_be_served_keeps_its_lease_for_a_retry() {
             args: CallArgs::new(json!({"reason": "incident"})),
             summary_args: None,
             vault_locked: false,
+            may_hold: true,
         };
         let lease = approve_once(store, &context, service).await;
         let token = fixture.token().await.plaintext;

@@ -77,7 +77,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             event_type: event,
             now_ms: req.now_ms,
         };
-        let prepare = async || {
+        let prepare = async {
             let now = now_ms().max(req.now_ms);
             let auth = self
                 .oauth

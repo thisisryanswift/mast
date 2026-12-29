@@ -157,7 +157,7 @@ impl<S: Store> GenericSecretBroker<S> {
             event_type: EVENT,
             now_ms,
         };
-        let prepare = || self.prepare(&service, now_ms);
+        let prepare = self.prepare(&service, now_ms);
         match decide_capability(&*self.store, &self.keyring, jit, &call, prepare).await {
             Ok(CapabilityDecision::Allowed(call)) => Ok(Checkout::Released(call.payload)),
             Ok(CapabilityDecision::PendingApproval(approval)) => {

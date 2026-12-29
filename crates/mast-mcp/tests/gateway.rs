@@ -18,12 +18,13 @@ async fn default_jit_hook_denies_without_a_coordinator() {
             args: CallArgs::new(serde_json::json!({})),
             summary_args: None,
             vault_locked: false,
+            may_hold: true,
         })
         .await
         .unwrap();
     assert!(matches!(
         result,
-        JitResolution::Denied { reason, cooldown_until: None }
+        JitResolution::Denied { reason, cooldown_until: None, approval_id: None }
             if reason == "human approval required (JIT coordinator not enabled)"
     ));
 }

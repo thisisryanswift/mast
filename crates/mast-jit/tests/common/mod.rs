@@ -231,6 +231,7 @@ impl Harness {
             capability: capability.into(),
             args: CallArgs::new(args),
             summary_args: None,
+            may_hold: true,
         }
     }
 

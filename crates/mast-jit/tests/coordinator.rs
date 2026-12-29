@@ -1392,7 +1392,7 @@ async fn a_held_call_ends_with_its_request() {
     };
     let (outcome, ()) = tokio::join!(call, held);
     assert!(
-        matches!(outcome.as_ref().unwrap(), JitOutcome::Denied { reason, cooldown_until: None }
+        matches!(outcome.as_ref().unwrap(), JitOutcome::Denied { reason, cooldown_until: None, .. }
             if reason.contains("expired")),
         "{outcome:?}"
     );
@@ -1458,4 +1458,35 @@ async fn the_exact_capability_exists_only_in_the_sealed_call() {
             assert!(rules.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn a_call_that_may_not_be_held_gets_its_ticket_at_once() {
+    let h = harness(Options {
+        hold_window: Duration::from_secs(60),
+        ..Default::default()
+    })
+    .await;
+    h.add_default_ntfy().await;
+    let mut stream = h.coordinator.subscribe_stream();
+    let mut tickets = Vec::new();
+    // Also when it joins a request that is pending already.
+    for _ in 0..2 {
+        let input = JitRequestInput {
+            may_hold: false,
+            ..h.input("delete_dns", json!({"id": 7}))
+        };
+        let outcome = h.coordinator.request_approval(input, now_ms());
+        let outcome = tokio::time::timeout(Duration::from_secs(10), outcome).await;
+        let JitOutcome::PendingTicket(ticket) = outcome.expect("held").unwrap() else {
+            panic!("expected PendingTicket");
+        };
+        assert_eq!(h.coordinator.hold_until_ms(&ticket.approval_id), None);
+        tickets.push(ticket);
+    }
+    assert_eq!(tickets[0], tickets[1]);
+    // Approvers hear of it like of any other.
+    h.dispatcher.wait_for(1).await;
+    let created = stream.recv().await.unwrap();
+    assert_eq!(created.approval_id, tickets[0].approval_id);
 }

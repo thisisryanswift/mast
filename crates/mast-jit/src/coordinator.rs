@@ -98,6 +98,8 @@ pub struct JitRequestInput {
     /// Scrubbed and shown in place of `args` in history and alerts, if even scrubbed `args`
     /// would say too much there.
     pub summary_args: Option<Value>,
+    /// Whether to wait for an inline decision. If not, the ticket is returned at once.
+    pub may_hold: bool,
 }
 
 impl fmt::Debug for JitRequestInput {
@@ -137,6 +139,8 @@ pub enum JitOutcome {
     Denied {
         reason: String,
         cooldown_until: Option<i64>,
+        /// The request that this was decided by, unless there never was one.
+        approval_id: Option<ApprovalRequestId>,
     },
     RateLimited {
         reason: String,
@@ -345,6 +349,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             capability,
             args,
             summary_args,
+            may_hold,
         } = input;
         let shown_capability = mast_policy::safe_capability(&capability);
         let audit =
@@ -383,6 +388,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 return Ok(JitOutcome::Denied {
                     reason: format!("the arguments are too large for approval: {limit}"),
                     cooldown_until: None,
+                    approval_id: None,
                 });
             }
         };
@@ -415,6 +421,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             return Ok(JitOutcome::Denied {
                 reason: "an identical call was denied recently; cooldown in effect".into(),
                 cooldown_until: Some(cooldown_until),
+                approval_id: Some(denied.id),
             });
         }
 
@@ -435,11 +442,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
             let now = mast_core::now_ms().max(now_ms);
             now.saturating_add(hold_window_ms).min(approval.expires_at)
         };
+        let register = |approval: &ApprovalRequest| {
+            may_hold.then(|| {
+                HoldGuard::register(&self.active_holds, &approval.id, hold_until(approval))
+            })
+        };
         let (approval, _hold) = match existing {
             Some(approval) => {
                 drop(ticket_guard);
-                let hold =
-                    HoldGuard::register(&self.active_holds, &approval.id, hold_until(&approval));
+                let hold = register(&approval);
                 (approval, hold)
             }
             None => {
@@ -523,8 +534,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     .await?;
 
                 // Visible to live streams before any alert or event goes out.
-                let hold =
-                    HoldGuard::register(&self.active_holds, &approval.id, hold_until(&approval));
+                let hold = register(&approval);
 
                 // 6. Fire-and-forget alerts to every approver of the Vault.
                 let approvers = self.approvers(&vault).await?;
@@ -568,6 +578,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
         let deadline = started
             + Duration::from_millis(hold_ms.max(0).unsigned_abs()).min(self.config.hold_window);
         let decided = loop {
+            if !may_hold {
+                break None;
+            }
             match tokio::time::timeout_at(deadline, events.recv()).await {
                 Ok(Ok(event)) if event.approval_id == approval.id => {
                     break Some((event.status, event.decision_scope, event.decided_at));
@@ -604,6 +617,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             let denied = |reason: &str, cooldown_until| JitOutcome::Denied {
                 reason: reason.into(),
                 cooldown_until,
+                approval_id: Some(approval.id.clone()),
             };
             return Ok(match status {
                 ApprovalStatus::Approved => {
