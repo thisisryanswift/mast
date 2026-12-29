@@ -493,7 +493,8 @@ async fn whatever_was_withdrawn_during_the_hold_refuses_the_approved_call() {
     join_all(cases).await;
 }
 
-/// `checkout` is the status a checkout is refused with. An MCP refusal is a tool result.
+/// `checkout` is the status a checkout is refused with. An MCP refusal is a tool result, unless
+/// it is about the token.
 async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
     use Change::*;
     let world = World::new(caller).await;
@@ -527,8 +528,12 @@ async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
     let context = format!("{caller:?} {change:?}: {answer:?}");
     assert_eq!(world.executions(), 0, "{context}");
     match (caller, &answer) {
-        (Caller::Mcp, Answer::Refused(_, got)) => {
-            assert_eq!(got, "policy_denied", "{context}");
+        (Caller::Mcp, Answer::Refused(status, got)) => {
+            let expected = match change {
+                TokenRevoked => (StatusCode::UNAUTHORIZED, "unauthorized"),
+                _ => (StatusCode::OK, "policy_denied"),
+            };
+            assert_eq!((*status, got.as_str()), expected, "{context}");
         }
         (Caller::Checkout, Answer::Refused(got, _)) => {
             assert_eq!(*got, checkout, "{context}");

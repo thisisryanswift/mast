@@ -99,8 +99,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     }
 }
 
-/// The structured refusal an Agent gets as its tool result. A Credential that does not work is
-/// no refusal, but an error of the gateway.
+/// The structured refusal an Agent gets as its tool result. A token that lapsed and a Credential
+/// that does not work are HTTP errors instead, as for any other request.
 fn denied(denial: Denial) -> MastResult<Value> {
     let policy = |reason: &str| json!({"mast_error": "policy_denied", "reason": reason});
     Ok(match denial {
@@ -112,7 +112,8 @@ fn denied(denial: Denial) -> MastResult<Value> {
             "mast_error": "policy_denied", "reason": reason, "cooldown_until": cooldown_until,
         }),
         Denial::RateLimited { reason } => json!({"mast_error": "rate_limited", "reason": reason}),
-        Denial::TokenLapsed | Denial::AccessWithdrawn => policy("Grant is no longer active"),
+        Denial::TokenLapsed => return Err(unauthorized()),
+        Denial::AccessWithdrawn => policy("Grant is no longer active"),
         Denial::ServiceChanged => policy("Service endpoint changed"),
         Denial::VaultLocked => json!({"mast_error": "vault_locked", "reason": "Vault is locked"}),
         Denial::CredentialUnavailable(error) => return Err(error),

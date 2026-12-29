@@ -5,9 +5,9 @@
 //! everything the call was authorized on once more, because the human may have taken a minute.
 //! Only then is the Credential prepared, and only then a Lease spent and the call recorded.
 //!
-//! Preparing can take a while, too. So what authorizes a call in the end is either a Lease that
-//! was just claimed, which replacing the Policy Rules would have revoked, or Policy Rules that
-//! were read after the Credential was prepared.
+//! Preparing can take a while, too. So everything is checked again after it and before a Lease is
+//! spent. A Lease that is then claimed proves that the Policy Rules were not replaced since, as
+//! that revokes it. If there is none to claim, only what is read after that counts.
 //!
 //! Callers translate the [`CapabilityDecision`] into their wire format.
 
@@ -219,6 +219,29 @@ pub async fn decide_capability<S: Store + ?Sized, T>(
 trait Prepare<T>: Future<Output = Result<PreparedCredential<T>, Unprepared>> {}
 impl<T, F: Future<Output = Result<PreparedCredential<T>, Unprepared>>> Prepare<T> for F {}
 
+/// The rows a call is authorized by.
+struct Access {
+    agent: Agent,
+    vault: Vault,
+    service: Service,
+    grant: Grant,
+}
+
+/// What it means for a call that no Policy Rule matches and its Grant denies such calls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingRule {
+    /// Also if the rule was removed meanwhile, which narrows the policy like a `deny`.
+    Refuses,
+    /// Its Lease is about to be claimed, and covers that (architecture §4.3).
+    LeaseStandsIn,
+}
+
+/// What the current Policy Rules make of a call without a Lease.
+enum ByRule<T> {
+    Decided(CapabilityDecision<T>),
+    Asks(Box<Access>),
+}
+
 struct Decision<'a, S: ?Sized> {
     store: &'a S,
     keyring: &'a VaultKeyRing,
@@ -245,6 +268,13 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 Ok(payload) => payload,
                 Err(denied) => return Ok(denied),
             };
+            let missing_rule = match call.credential_use {
+                CredentialUse::Brokered => MissingRule::LeaseStandsIn,
+                CredentialUse::Disclosed => MissingRule::Refuses,
+            };
+            if let Err(denied) = self.recheck(missing_rule).await? {
+                return Ok(denied);
+            }
             let claimed = self
                 .store
                 .try_consume_matching_lease(
@@ -260,10 +290,12 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             }
             // Another call used it up, or it expired or was revoked.
             return match (self.allow_by_rule(payload).await?, call.credential_use) {
-                (Some(decision), _) => Ok(decision),
+                (ByRule::Decided(decision), _) => Ok(decision),
                 // Whoever had a Lease was approved already, so nobody is asked a second time.
-                (None, CredentialUse::Disclosed) => self.lease_gone().await,
-                (None, CredentialUse::Brokered) => self.ask_for_ticket(jit, vault_locked).await,
+                (ByRule::Asks(_), CredentialUse::Disclosed) => self.lease_gone().await,
+                (ByRule::Asks(access), CredentialUse::Brokered) => {
+                    self.ask_for_ticket(jit, *access).await
+                }
             };
         }
         self.record_rule(&policy);
@@ -274,14 +306,22 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                     Err(denied) => return Ok(denied),
                 };
                 match self.allow_by_rule(payload).await? {
-                    Some(decision) => Ok(decision),
-                    None => self.ask_for_ticket(jit, vault_locked).await,
+                    ByRule::Decided(decision) => Ok(decision),
+                    ByRule::Asks(access) => self.ask_for_ticket(jit, *access).await,
                 }
             }
             PolicyDecision::Deny { reason, .. } => {
                 self.deny("Policy denied", Denial::Policy { reason }).await
             }
-            PolicyDecision::Ask { .. } => self.ask(jit, vault_locked, Some(prepare)).await,
+            PolicyDecision::Ask { .. } => {
+                let access = Access {
+                    agent: call.agent.clone(),
+                    vault: call.vault.clone(),
+                    service: call.service.clone(),
+                    grant: call.grant.clone(),
+                };
+                self.ask(jit, access, vault_locked, Some(prepare)).await
+            }
         }
     }
 
@@ -323,31 +363,33 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             }))
     }
 
-    /// For a call that has already used up its `prepare`. An approval during a hold would need
-    /// it again, so there is none: the Agent retries once the ticket is approved.
+    /// Never holds, as an approval would need a second `prepare` or a Credential kept meanwhile.
+    /// Only for a Lease or `allow` lost during `prepare`: any other `ask` is held (ADR 0004).
     async fn ask_for_ticket<T>(
         &mut self,
         jit: &dyn JitApprovalHook,
-        vault_locked: bool,
+        access: Access,
     ) -> MastResult<CapabilityDecision<T>> {
         self.credential_id = None;
         let prepare = None::<std::future::Pending<Result<PreparedCredential<T>, Unprepared>>>;
-        self.ask(jit, vault_locked, prepare).await
+        // The recheck that found this `access` found its Vault unlocked.
+        self.ask(jit, access, false, prepare).await
     }
 
     /// Holds the call only if it can still `prepare`.
     async fn ask<T>(
         &mut self,
         jit: &dyn JitApprovalHook,
+        access: Access,
         vault_locked: bool,
         prepare: Option<impl Prepare<T>>,
     ) -> MastResult<CapabilityDecision<T>> {
         let call = self.call;
         let context = JitCallContext {
-            grant: call.grant.clone(),
-            agent: call.agent.clone(),
-            service: call.service.clone(),
-            vault: call.vault.clone(),
+            grant: access.grant,
+            agent: access.agent,
+            service: access.service,
+            vault: access.vault,
             capability: call.capability.to_owned(),
             args: call.args.clone(),
             summary_args: call.summary_args.cloned(),
@@ -398,13 +440,16 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         prepare: impl Prepare<T>,
     ) -> MastResult<CapabilityDecision<T>> {
         let call = self.call;
-        if let Err(denied) = self.recheck().await? {
+        if let Err(denied) = self.recheck(MissingRule::Refuses).await? {
             return Ok(denied);
         }
         let payload = match self.prepare(prepare).await? {
             Ok(payload) => payload,
             Err(denied) => return Ok(denied),
         };
+        if let Err(denied) = self.recheck(MissingRule::Refuses).await? {
+            return Ok(denied);
+        }
         // Everything still holds, so now the approval may be used up: its own Lease, never
         // another one that would match, too.
         if let Some(lease) = &lease {
@@ -425,14 +470,18 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             }
         }
         match self.allow_by_rule(payload).await? {
-            Some(decision) => Ok(decision),
-            None => self.lease_gone().await,
+            ByRule::Decided(decision) => Ok(decision),
+            ByRule::Asks(_) => self.lease_gone().await,
         }
     }
 
     /// Whether the call would still be permitted, apart from a Lease: by the token, Agent,
-    /// Grant, Service, Policy Rules and Vault as they are now. Never `Ok` with a `Deny`.
-    async fn recheck<T>(&mut self) -> MastResult<Result<PolicyDecision, CapabilityDecision<T>>> {
+    /// Grant and its granter, Service, Policy Rules and Vault as they are now. `Ok` with a
+    /// `Deny` only if no Policy Rule matches and [`MissingRule::LeaseStandsIn`].
+    async fn recheck<T>(
+        &mut self,
+        missing_rule: MissingRule,
+    ) -> MastResult<Result<(PolicyDecision, Access), CapabilityDecision<T>>> {
         let call = self.call;
         let now = self.now();
         let verified = verify_token(self.store, call.token.expose_secret(), now).await?;
@@ -446,19 +495,22 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 return Ok(Err(CapabilityDecision::Denied(Denial::TokenLapsed)));
             }
         };
-        let Some((service, grant)) = self.current_grant(&agent, now).await? else {
+        let Some(access) = self.current_access(agent, now).await? else {
             let reason = "Grant is no longer active";
             return self.deny(reason, Denial::AccessWithdrawn).await.map(Err);
         };
-        if !same_service(&service, call.service) {
+        if !same_service(&access.service, call.service) {
             let reason = "Service endpoint changed";
             return self.deny(reason, Denial::ServiceChanged).await.map(Err);
         }
-        let rules = self.store.list_policy_rules(&grant.id).await?;
-        let policy = self.evaluate(&grant, &rules, None, now);
-        // Someone narrowed the policy if nothing asks or allows anymore: that refuses the call,
-        // too, not only an explicit `deny`.
-        if let PolicyDecision::Deny { reason, .. } = &policy {
+        let rules = self.store.list_policy_rules(&access.grant.id).await?;
+        let policy = self.evaluate(&access.grant, &rules, None, now);
+        if let PolicyDecision::Deny {
+            reason,
+            matched_rule_id,
+        } = &policy
+            && (matched_rule_id.is_some() || missing_rule == MissingRule::Refuses)
+        {
             self.record_rule(&policy);
             let (why, reason) = ("Denied by updated Policy Rule", reason.clone());
             return self.deny(why, Denial::Policy { reason }).await.map(Err);
@@ -469,20 +521,20 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 .await
                 .map(Err);
         }
-        Ok(Ok(policy))
+        Ok(Ok((policy, access)))
     }
 
     /// Decides a call that has its Credential, but no Lease, by the Policy Rules as they are
-    /// now. `None` if they ask, and then the Credential is gone.
-    async fn allow_by_rule<T>(&mut self, payload: T) -> MastResult<Option<CapabilityDecision<T>>> {
-        let policy = match self.recheck().await? {
-            Ok(policy) => policy,
-            Err(denied) => return Ok(Some(denied)),
+    /// now. If they ask, the Credential is gone.
+    async fn allow_by_rule<T>(&mut self, payload: T) -> MastResult<ByRule<T>> {
+        let (policy, access) = match self.recheck(MissingRule::Refuses).await? {
+            Ok(current) => current,
+            Err(denied) => return Ok(ByRule::Decided(denied)),
         };
         self.record_rule(&policy);
         match policy {
-            PolicyDecision::Allow { .. } => self.allow(payload).await.map(Some),
-            _ => Ok(None),
+            PolicyDecision::Allow { .. } => self.allow(payload).await.map(ByRule::Decided),
+            _ => Ok(ByRule::Asks(Box::new(access))),
         }
     }
 
@@ -532,18 +584,23 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         })
     }
 
-    /// The Service as it is now, if the Agent still holds the same Grant to use it.
-    async fn current_grant(&self, agent: &Agent, now: i64) -> MastResult<Option<(Service, Grant)>> {
+    /// What `agent` has access to now, if that still is through the same Grant.
+    async fn current_access(&self, agent: Agent, now: i64) -> MastResult<Option<Access>> {
         let Some(service) = self.store.get_service_by_id(&self.call.service.id).await? else {
             return Ok(None);
         };
         let Some(vault) = self.store.get_vault_by_id(&service.vault_id).await? else {
             return Ok(None);
         };
-        let grant = authorize_service(self.store, agent, &vault, &service, now).await?;
+        let grant = authorize_service(self.store, &agent, &vault, &service, now).await?;
         Ok(grant
             .filter(|grant| grant.id == self.call.grant.id)
-            .map(|grant| (service, grant)))
+            .map(|grant| Access {
+                agent,
+                vault,
+                service,
+                grant,
+            }))
     }
 
     fn record_rule(&mut self, policy: &PolicyDecision) {

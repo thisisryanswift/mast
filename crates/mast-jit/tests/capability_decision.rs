@@ -476,6 +476,7 @@ enum During {
     RuleRemoved,
     GrantRevoked,
     GrantExpired,
+    GranterRemoved,
     TokenRevoked,
     AgentDeleted,
     ServiceDisabled,
@@ -504,6 +505,12 @@ impl During {
             Self::RuleRemoved => world.rules(&[]).await,
             Self::GrantRevoked => grant.revoked_at = Some(now_ms()),
             Self::GrantExpired => grant.expires_at = Some(now_ms()),
+            Self::GranterRemoved => {
+                // A Vault never loses its last owner.
+                h.add_member("successor", VaultMemberRole::Owner).await;
+                let removed = h.store.remove_vault_member(&h.vault.id, &h.user.id).await;
+                assert!(removed.unwrap());
+            }
             Self::TokenRevoked => {
                 let revoked = h.store.revoke_agent_token(&world.token_id, now_ms()).await;
                 assert!(revoked.unwrap());
@@ -543,6 +550,7 @@ async fn an_approval_is_rechecked_against_everything_that_changed_during_the_hol
         (During::RuleRemoved, Some(default)),
         (During::GrantRevoked, Some(withdrawn)),
         (During::GrantExpired, Some(withdrawn)),
+        (During::GranterRemoved, Some(withdrawn)),
         (During::TokenRevoked, Some(lapsed)),
         (During::AgentDeleted, Some(lapsed)),
         (During::ServiceDisabled, Some(withdrawn)),
@@ -902,20 +910,86 @@ async fn an_allow_that_is_withdrawn_during_the_preparation_does_not_count() {
     }
 }
 
-/// Also what else a call was authorized on.
+/// Also what else a call was authorized on. A Lease outlives most of it, so a claim would not
+/// notice.
 #[tokio::test]
-async fn access_that_is_withdrawn_during_the_preparation_refuses_an_allowed_call() {
-    for during in [
-        During::GrantRevoked,
-        During::TokenRevoked,
-        During::ServiceDisabled,
-        During::ConfigChanged,
-        During::VaultLocked,
-    ] {
-        let world = World::new(&[PolicyEffect::Allow]).await;
+async fn access_that_is_withdrawn_during_the_preparation_spends_no_lease() {
+    for credential_use in USES {
+        for path in [Path::ByRule, Path::MatchingLease, Path::NamedLease] {
+            for during in [
+                During::TokenRevoked,
+                During::GrantExpired,
+                During::GrantRevoked,
+                During::GranterRemoved,
+                During::ServiceDisabled,
+                During::ConfigChanged,
+                During::VaultLocked,
+            ] {
+                let world = World::new(&[match path {
+                    Path::ByRule => PolicyEffect::Allow,
+                    _ => PolicyEffect::Ask,
+                }])
+                .await;
+                let lease = match path {
+                    Path::MatchingLease => Some(world.lease(Some(&json!({"id": 7}))).await),
+                    _ => None,
+                };
+                let jit = Approver::new(&world, During::Nothing);
+                let check = Check::new(true);
+                let prepare = async {
+                    let prepared = check.prepare().await;
+                    during.happen(&world).await;
+                    prepared
+                };
+                let decision = world
+                    .decide_with(credential_use, &jit, json!({"id": 7}), None, prepare)
+                    .await;
+                let context = format!("{credential_use:?} {path:?} {during:?}: {decision:?}");
+                let denial = denial(decision);
+                let expected = match during {
+                    During::TokenRevoked => matches!(denial, Denial::TokenLapsed),
+                    During::ConfigChanged => matches!(denial, Denial::ServiceChanged),
+                    During::VaultLocked => matches!(denial, Denial::VaultLocked),
+                    _ => matches!(denial, Denial::AccessWithdrawn),
+                };
+                assert!(expected, "{context}");
+                assert_eq!(check.runs(), 1, "{context}");
+
+                let made = jit.made.lock().unwrap().clone();
+                assert_eq!(made.is_some(), path == Path::NamedLease, "{context}");
+                if let Some(lease) = lease.or(made) {
+                    world.assert_unspent(&lease).await;
+                    let request = world
+                        .h
+                        .store
+                        .get_approval_request(&lease.approval_request_id);
+                    let request = request.await.unwrap().unwrap();
+                    assert_eq!(request.status, ApprovalStatus::Approved, "{context}");
+                }
+                let event = world.last_event().await;
+                assert_eq!(event.decision, AuditDecision::Deny, "{context}");
+                let about_token = matches!(during, During::TokenRevoked);
+                let event_type = if about_token { "auth.denied" } else { EVENT };
+                assert_eq!(event.event_type, event_type, "{context}");
+                assert_eq!(event.credential_id, Some(CREDENTIAL.into()), "{context}");
+                let meta: Value = serde_json::from_str(&event.sanitized_meta_json).unwrap();
+                assert_eq!(meta["lease_id"], Value::Null, "{context}");
+            }
+        }
+    }
+}
+
+/// The Lease of a brokered call may stand in for a missing rule, but not for anything else.
+#[tokio::test]
+async fn a_lease_without_a_rule_does_not_outlast_the_token() {
+    for revoked in [false, true] {
+        let world = World::new(&[]).await;
+        let lease = world.lease(Some(&json!({"id": 7}))).await;
         let check = Check::new(true);
         let prepare = async {
-            during.happen(&world).await;
+            if revoked {
+                During::TokenRevoked.happen(&world).await;
+            }
             check.prepare().await
         };
         let args = json!({"id": 7});
@@ -928,8 +1002,74 @@ async fn access_that_is_withdrawn_during_the_preparation_refuses_an_allowed_call
                 prepare,
             )
             .await;
-        denial(decision);
-        assert_eq!(world.last_event().await.decision, AuditDecision::Deny);
+        if revoked {
+            assert!(matches!(denial(decision), Denial::TokenLapsed));
+            world.assert_unspent(&lease).await;
+        } else {
+            assert_eq!(metadata(decision)["lease_id"], lease.id.as_str());
+        }
+    }
+}
+
+/// What an ask after the preparation is subject to is the Grant as it is then.
+#[tokio::test]
+async fn an_ask_after_the_preparation_follows_the_updated_grant() {
+    for path in [Path::ByRule, Path::MatchingLease] {
+        for lowered in [false, true] {
+            let world = World::new(&[match path {
+                Path::ByRule => PolicyEffect::Allow,
+                _ => PolicyEffect::Ask,
+            }])
+            .await;
+            let h = &world.h;
+            // One request is pending already, of the three that the Grant permits.
+            let input = JitRequestInput {
+                may_hold: false,
+                ..h.input(CAPABILITY, json!({"id": 1}))
+            };
+            h.coordinator
+                .request_approval(input, now_ms())
+                .await
+                .unwrap();
+            if path == Path::MatchingLease {
+                world.lease(Some(&json!({"id": 7}))).await;
+            }
+            let check = Check::new(true);
+            let prepare = async {
+                match path {
+                    Path::MatchingLease => world.spend_lease().await,
+                    _ => world.rules(&[PolicyEffect::Ask]).await,
+                }
+                if lowered {
+                    let grant = Grant {
+                        max_pending_approvals: 1,
+                        ..h.grant.clone()
+                    };
+                    h.store.update_grant(&grant).await.unwrap();
+                }
+                check.prepare().await
+            };
+            let args = json!({"id": 7});
+            let decision = world
+                .decide_with(
+                    CredentialUse::Brokered,
+                    &*h.coordinator,
+                    args,
+                    None,
+                    prepare,
+                )
+                .await;
+            let pending = h.approvals(Some(ApprovalStatus::Pending)).await.len();
+            if lowered {
+                let limited = matches!(denial(decision), Denial::RateLimited { .. });
+                assert!(limited, "{path:?}");
+                assert_eq!(pending, 1, "{path:?}");
+            } else {
+                let ticket = matches!(decision, CapabilityDecision::PendingApproval(_));
+                assert!(ticket, "{path:?}: {decision:?}");
+                assert_eq!(pending, 2, "{path:?}");
+            }
+        }
     }
 }
 

@@ -1577,18 +1577,19 @@ async fn access_withdrawn_while_a_call_is_held_blocks_the_approved_call() {
                 revoke_token: revoke.then_some(token_id),
             }),
         );
-        let reply = json_body(
-            gateway
-                .handle_streamable_http(fixture.request(Method::POST, tool_call("review")))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(
-            reply["result"]["structuredContent"],
-            json!({"mast_error": "policy_denied", "reason": "Grant is no longer active"}),
-            "revoke_token={revoke}"
-        );
+        let reply = gateway
+            .handle_streamable_http(fixture.request(Method::POST, tool_call("review")))
+            .await;
+        if revoke {
+            // About the Agent's token, so it is answered like any other request with it.
+            let error = reply.err().expect("refused");
+            assert!(matches!(error, MastError::Unauthorized(_)), "{error:?}");
+        } else {
+            assert_eq!(
+                json_body(reply.unwrap()).await["result"]["structuredContent"],
+                json!({"mast_error": "policy_denied", "reason": "Grant is no longer active"}),
+            );
+        }
         assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
     }
 }
