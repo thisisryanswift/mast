@@ -4,11 +4,14 @@ use std::fmt;
 
 use url::Url;
 
+use crate::scrubber::{authority, has_credential};
+
 /// Shorter ntfy topics are hidden completely: a prefix would give away too much of them.
 const MIN_PREVIEWED_TOPIC: usize = 12;
 
 /// Names a channel's target by scheme and host. Paths, queries and user information of its URL can
-/// all be credentials, so every constructor drops them, whatever it is given.
+/// all be credentials, so every constructor drops them, whatever it is given. So it does with a
+/// host that looks like a credential.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelTargetPreview(String);
 
@@ -49,6 +52,12 @@ impl fmt::Display for ChannelTargetPreview {
 fn origin(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(url) => match (url.host_str(), url.port()) {
+            // Parsing changes the case, so the host is checked as it was written, too.
+            (Some(host), _)
+                if has_credential(host) || authority(raw).is_some_and(has_credential) =>
+            {
+                format!("{}://[redacted]", url.scheme())
+            }
             (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
             (Some(host), None) => format!("{}://{host}", url.scheme()),
             _ => "[invalid url]".into(),

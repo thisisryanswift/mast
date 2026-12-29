@@ -411,3 +411,77 @@ fn texts_for_people_are_kept_unless_they_carry_a_url_or_a_credential() {
         assert_eq!(safe_text(text), "[REDACTED]", "{text}");
     }
 }
+
+#[test]
+fn a_name_that_is_a_url_only_shows_its_origin() {
+    for (name, safe) in [
+        (
+            "https://hooks.example.test/secret/path",
+            "https://hooks.example.test/[redacted]",
+        ),
+        (
+            "HTTPS://user:pw@hooks.example.test:8443/x?y=z",
+            "HTTPS://hooks.example.test:8443/[redacted]",
+        ),
+        (
+            "prompt:https://hooks.example.test/secret",
+            "prompt:https://hooks.example.test/[redacted]",
+        ),
+        ("https://", "[unusual name: 8 chars]"),
+        ("https:/x/secret", "[unusual name: 15 chars]"),
+        ("notes://private/plan", "[unusual name: 20 chars]"),
+        ("open notes://private", "[unusual name: 20 chars]"),
+    ] {
+        assert_eq!(safe_capability(name), safe);
+        // As a rule for this one name is spelled.
+        assert_eq!(safe_rule_capability(&name.replace('?', "\\?")), safe);
+        // Approval Requests store this form, and it is checked again when read.
+        assert_eq!(rescrub_capability(name), safe);
+        assert_eq!(rescrub_capability(safe), safe);
+    }
+    for name in ["dns/list", "mcp:ping", "a/b:c", "http_get", "prompt:https"] {
+        assert_eq!(safe_capability(name), name);
+        assert_eq!(rescrub_capability(name), name);
+    }
+}
+
+#[test]
+fn http_basic_credentials_are_told_apart_from_the_word_basic() {
+    for text in [
+        "Basic dXNlcjpwYXNz",
+        "my laptop, basic  dXNlcjpwYXNz.",
+        "Basic dXNlcjpwYXNz-",
+        "Basic dXNlcjpwYXNz-old",
+        // A password may be Latin-1.
+        "BASIC dXNlcjrkcOlzcw",
+        "Basic dXNlcjpwYXNzd29yZA==",
+        // Not a valid pair, but nothing else looks like this.
+        "Basic c2VjcmV0dG9rZW4=",
+        "Basic Zm9vYmFyc2VjcmV0MTIz",
+    ] {
+        assert_eq!(safe_text(text), "[REDACTED]", "{text}");
+    }
+    let summary = scrub_arguments(
+        &json!({ "text": "Basic dXNlcjpwYXNz" }),
+        AuditRedactionMode::TruncatedScrubbed,
+    );
+    assert_eq!(summary, json!({ "text": "[REDACTED]" }));
+    for text in [
+        "Basic laptop",
+        "Basic key",
+        "Basic notebook",
+        "Basic keyboard",
+        "Basic Authentication",
+        // Decodes to something with a colon.
+        "Basic azobenzene",
+        "Basic NOTEBOOK",
+        "Basic PlayStation",
+        "Basic MacBookPro",
+        "Basic laptop-2024",
+        "Basic read/write",
+        "Visual Basic",
+        "Basic",
+    ] {
+        assert_eq!(safe_text(text), text);
+    }
+}

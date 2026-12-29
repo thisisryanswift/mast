@@ -9,6 +9,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, Engine, GeneralPurpose, GeneralPurposeConfig};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -98,6 +100,10 @@ static SECRET_VALUE: LazyLock<Regex> = LazyLock::new(|| {
         r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*",
     ];
     Regex::new(&known.join("|")).expect("valid secret value pattern")
+});
+/// What may be HTTP Basic credentials, or another word after "basic".
+static BASIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i:\bbasic)[ \t]+([A-Za-z0-9+/=_-]{8,})").expect("valid basic pattern")
 });
 /// A URL, or part of one that can hold a credential, in a text for people. Harmless URLs match,
 /// too: what looks like a path or a query can still be a secret.
@@ -275,6 +281,46 @@ fn summarize(
     Some(Value::Object(summary))
 }
 
+/// Whether `text` has something in it that looks like a credential.
+pub(crate) fn has_credential(text: &str) -> bool {
+    SECRET_VALUE.is_match(text)
+        || BASIC
+            .captures_iter(text)
+            .any(|found| is_basic_credential(&found[1]))
+}
+
+/// Words can be valid base64, too, so apart from mixed case this looks for the colon between user
+/// name and password. Tokens without one count if they are padded, or long and as mixed as no word
+/// is. `token` is not empty.
+fn is_basic_credential(token: &str) -> bool {
+    let letters = token.as_bytes();
+    if letters[1..].iter().all(u8::is_ascii_lowercase) || letters.iter().all(u8::is_ascii_uppercase)
+    {
+        return false;
+    }
+    let has = |of: fn(&u8) -> bool| letters.iter().any(of);
+    let mixed =
+        has(u8::is_ascii_digit) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase);
+    if token.ends_with('=') || (token.len() >= 16 && mixed) {
+        return true;
+    }
+    let config = GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    let mut token = token.replace('-', "+").replace('_', "/");
+    if token.len() % 4 == 1 {
+        // No base64 has this length, so what follows the credentials is still attached to them.
+        token.pop();
+    }
+    let Ok(pair) = GeneralPurpose::new(&alphabet::STANDARD, config).decode(token) else {
+        return false;
+    };
+    // The password can be in any encoding.
+    let user = pair.split(|byte| *byte == b':').next().unwrap_or_default();
+    user.len() < pair.len()
+        && std::str::from_utf8(user).is_ok_and(|user| !user.contains(char::is_control))
+}
+
 fn show(field: Field, value: &Value, mode: AuditRedactionMode) -> Value {
     if mode == AuditRedactionMode::TruncatedScrubbed && is_harmless(field, value) {
         value.clone()
@@ -290,7 +336,7 @@ fn is_harmless(field: Field, value: &Value) -> bool {
         (Field::Count, Value::Number(number)) => number.as_u64().is_some_and(|n| n <= MAX_COUNT),
         (Field::Method, Value::String(method)) => HTTP_METHODS.contains(&method.as_str()),
         (Field::Zone, Value::String(zone)) => {
-            zone.len() <= MAX_ZONE_CHARS && DNS_ZONE.is_match(zone) && !SECRET_VALUE.is_match(zone)
+            zone.len() <= MAX_ZONE_CHARS && DNS_ZONE.is_match(zone) && !has_credential(zone)
         }
         _ => false,
     }
@@ -304,7 +350,7 @@ fn describe(value: &Value, mode: AuditRedactionMode) -> Value {
         Value::Null => "[null]".into(),
         Value::Bool(_) => "[boolean]".into(),
         Value::Number(_) => "[number]".into(),
-        Value::String(text) if SECRET_VALUE.is_match(text) => REDACTED.into(),
+        Value::String(text) if has_credential(text) => REDACTED.into(),
         Value::String(text) => {
             format!("[string: {}]", counted(text.chars().count(), "char")).into()
         }
@@ -318,7 +364,7 @@ fn describe(value: &Value, mode: AuditRedactionMode) -> Value {
 /// A resource is identified only by scheme and, for the web, host: the rest of its URI can hold
 /// document names, queries and tokens. Tool and prompt names stay as they are if they follow
 /// MCP's recommendation and do not look like a credential. Any other name could hold anything,
-/// so it is only described.
+/// so it is only described. A name that is a URL is shown like a resource.
 ///
 /// Policy Rules, Leases and the approver always use the exact capability.
 pub fn safe_capability(capability: &str) -> String {
@@ -333,8 +379,11 @@ pub fn safe_capability(capability: &str) -> String {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-./:".contains(&b));
-    if SECRET_VALUE.is_match(name) {
+    if has_credential(name) {
         format!("{prefix}{REDACTED}")
+    } else if is_url(name) {
+        let origin = web_origin(name).map(|origin| format!("{origin}/[redacted]"));
+        format!("{prefix}{}", origin.unwrap_or_else(|| unusual_name(name)))
     } else if ordinary {
         capability.to_owned()
     } else {
@@ -378,7 +427,7 @@ pub fn safe_rule_capability(pattern: &str) -> String {
         && names
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.*?[]{},!".contains(&b));
-    if SECRET_VALUE.is_match(names) {
+    if has_credential(names) {
         format!("{prefix}{REDACTED}")
     } else if ordinary {
         pattern.to_owned()
@@ -402,7 +451,7 @@ pub fn rescrub_capability(stored: &str) -> String {
 /// label. It stays as it is unless it has a URL in it or looks like a credential. Then nothing
 /// of it is kept, as there is no telling where the credential ends.
 pub fn safe_text(text: &str) -> &str {
-    if SECRET_VALUE.is_match(text) || URL_OR_CREDENTIAL.is_match(text) {
+    if has_credential(text) || URL_OR_CREDENTIAL.is_match(text) {
         REDACTED
     } else {
         text
@@ -428,7 +477,15 @@ fn counted(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
+fn is_url(name: &str) -> bool {
+    let scheme = name.split_once(':').map_or("", |(scheme, _)| scheme);
+    name.contains("://") || matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+}
+
 fn safe_uri(uri: &str) -> String {
+    if let Some(origin) = web_origin(uri) {
+        return format!("{origin}/[redacted]");
+    }
     let scheme = uri.split_once(':').map(|(scheme, _)| scheme).filter(|s| {
         s.len() <= 16
             && s.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -438,18 +495,23 @@ fn safe_uri(uri: &str) -> String {
     let Some(scheme) = scheme else {
         return "[redacted]".into();
     };
-    let web = matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https");
-    let host = uri[scheme.len() + 1..]
-        .strip_prefix("//")
-        .filter(|_| web)
-        .and_then(|rest| rest.split(['/', '?', '#', '\\']).next())
-        // Without user name and password.
-        .and_then(|authority| authority.rsplit('@').next())
-        .filter(|host| {
-            host.len() <= MAX_HOST_CHARS && WEB_HOST.is_match(host) && !SECRET_VALUE.is_match(host)
-        });
-    match host {
-        Some(host) => format!("{scheme}://{host}/[redacted]"),
-        None => format!("{scheme}:[redacted]"),
-    }
+    format!("{scheme}:[redacted]")
+}
+
+/// Scheme, host and port of `url`, if it is for the web and they are fit to be shown.
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once("://")?;
+    let host = authority(url)?;
+    let shown = matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        && host.len() <= MAX_HOST_CHARS
+        && WEB_HOST.is_match(host)
+        && !has_credential(host);
+    shown.then(|| format!("{scheme}://{host}"))
+}
+
+/// Host and port of `url` as they are written, without user name and password.
+pub(crate) fn authority(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    authority.rsplit('@').next()
 }

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 ipnet.workspace = true
 regex.workspace = true
 serde.workspace = true

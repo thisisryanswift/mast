@@ -2300,6 +2300,9 @@ fn labels_and_client_names_that_look_like_credentials_are_not_recorded() {
         (&format!("mast_ag_{SECRET}"), "[REDACTED]"),
         (&format!("laptop ghp_{SECRET}"), "[REDACTED]"),
         (&format!("Bearer {SECRET}"), "[REDACTED]"),
+        ("Basic dXNlcjpwYXNz", "[REDACTED]"),
+        ("Basic laptop", "Basic laptop"),
+        ("Basic notebook", "Basic notebook"),
         ("Work Laptop", "Work Laptop"),
         ("YubiKey 5C", "YubiKey 5C"),
         ("Claude Code", "Claude Code"),
@@ -2503,5 +2506,108 @@ fn a_call_cannot_claim_how_many_fields_were_left_out() {
             record: &CallRecord::undecided("list_zones", &args, mode),
         });
         assert_eq!(meta(&event)["arguments"], json!({ "[other fields]": 1 }));
+    }
+}
+
+#[test]
+fn names_that_are_urls_are_recorded_by_their_origin_only() {
+    let w = world();
+    let url = format!("https://hooks.example.test/{SECRET}");
+    let safe = "https://hooks.example.test/[redacted]";
+
+    let changes = CatalogChanges {
+        added: vec![url.clone(), "dns/list".into(), "mcp:ping".into()],
+        ..CatalogChanges::default()
+    };
+    // The API still reports exact names.
+    assert_eq!(json!(changes)["added"][0], url);
+    let synced = stored(AuditRecord::ServiceToolsSynced {
+        actor: &w.user.id,
+        service: &w.service,
+        tool_count: 3,
+        changes: &changes,
+    });
+    let added = json!([safe, "dns/list", "mcp:ping"]);
+    assert_eq!(meta(&synced)["changes"]["added"], added);
+
+    let rules = [url.as_str(), "mcp:ping"].map(|capability| PolicyRule {
+        capability: capability.into(),
+        ..w.rule.clone()
+    });
+    let created = stored(AuditRecord::GrantCreated {
+        grant: &w.grant,
+        vault: &w.vault.id,
+        cross_user: false,
+        rules: &rules,
+    });
+    assert_eq!(
+        meta(&created)["rules"],
+        json!([
+            { "capability": safe, "effect": "allow" },
+            { "capability": "mcp:ping", "effect": "allow" },
+        ])
+    );
+
+    let mode = AuditRedactionMode::TruncatedScrubbed;
+    for (name, recorded) in [
+        (url.clone(), safe.to_owned()),
+        (format!("prompt:{url}"), format!("prompt:{safe}")),
+        ("dns/list".into(), "dns/list".into()),
+    ] {
+        let called = stored(AuditRecord::CapabilityDecided {
+            kind: CapabilityKind::McpTool,
+            target: target(&w),
+            credential: None,
+            outcome: CallOutcome::Allowed,
+            record: &CallRecord::undecided(&name, &json!({}), mode),
+        });
+        assert_eq!(called.capability.as_ref(), Some(&recorded));
+        // Both what older versions stored, and what is stored now.
+        for capability in [name, recorded.clone()] {
+            let decided = stored(AuditRecord::ApprovalDecided {
+                by: &w.user.id,
+                vault: &w.vault,
+                approval: &ApprovalRequest {
+                    capability,
+                    ..w.approval.clone()
+                },
+                approved: None,
+                vault_unlocked: false,
+                via: DecisionVia::Session,
+            });
+            assert_eq!(decided.capability.as_ref(), Some(&recorded));
+        }
+    }
+}
+
+#[test]
+fn a_channel_host_that_looks_like_a_credential_is_not_recorded() {
+    let w = world();
+    for (host, recorded) in [
+        ("ntfy.example.test", "webhook https://ntfy.example.test/…"),
+        (
+            "ghp_s3ntinelexample.example.test:8443",
+            "webhook https://[redacted]/…",
+        ),
+        // URLs are parsed into lowercase, which would hide this one.
+        (
+            "u:p@AKIAS3NTINELEXAMPLE1.example.test",
+            "webhook https://[redacted]/…",
+        ),
+    ] {
+        let target = ChannelTargetPreview::webhook(&format!("https://{host}/x"), false);
+        assert_eq!(target.as_str(), recorded);
+        let record = AuditRecord::ChannelCreated {
+            channel: &w.channel,
+            target: &target,
+            allow_quick_actions: false,
+            allowed_cidrs: &[],
+            allow_loopback: false,
+        };
+        for shown in [format!("{target:?}"), format!("{record:?}")] {
+            assert!(shown.contains(recorded), "{shown}");
+            assert!(!shown.to_lowercase().contains("s3ntinel"), "{shown}");
+        }
+        assert_eq!(meta(&stored(record))["target"], recorded);
     }
 }
