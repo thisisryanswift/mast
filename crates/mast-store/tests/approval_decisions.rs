@@ -265,3 +265,46 @@ async fn a_request_that_expired_while_the_decision_waited_is_not_decided() {
     }
     assert_eq!(p.stored().await, UNTOUCHED);
 }
+
+#[tokio::test]
+async fn sealed_arguments_survive_a_decision_and_are_purged_at_expiry() {
+    let p = pending().await;
+    let url = service(&VaultId::new(), "any").upstream_url;
+    let sealed = SecretBytes::new(vec![9; 40]);
+    let request = |expires_at| ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        full_args_enc: Some(sealed.clone()),
+        expires_at,
+        ..p.request.clone()
+    };
+    let (early, late) = (request(FAR_FUTURE), request(FAR_FUTURE + 1));
+    for request in [&early, &late] {
+        p.store
+            .create_approval_request(request, url.as_deref())
+            .await
+            .unwrap();
+    }
+    assert!(!format!("{early:?}").contains("9, 9"));
+    assert!(!serde_json::to_string(&early).unwrap().contains("full_args"));
+
+    let decided = p
+        .store
+        .decide_approval_request(deny(&early, &p.user.id, T0 + 1))
+        .await
+        .unwrap();
+    assert_eq!(decided.unwrap().full_args_enc.as_ref(), Some(&sealed));
+
+    let stored = async |id| {
+        let row = p.store.get_approval_request(id).await.unwrap().unwrap();
+        row.full_args_enc.is_some()
+    };
+    for (now, purged, left) in [
+        (FAR_FUTURE - 1, 0, (true, true)),
+        (FAR_FUTURE, 1, (false, true)),
+        (FAR_FUTURE, 0, (false, true)),
+        (FAR_FUTURE + 1, 1, (false, false)),
+    ] {
+        assert_eq!(p.store.purge_expired_full_args(now).await.unwrap(), purged);
+        assert_eq!((stored(&early.id).await, stored(&late.id).await), left);
+    }
+}

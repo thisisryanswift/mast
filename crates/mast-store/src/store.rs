@@ -83,10 +83,16 @@ impl SqliteStore {
 
     /// Starts a write transaction that takes the RESERVED lock up front so
     /// read-then-write sequences serialize across connections.
+    ///
+    /// Runs in its own task, because sqlx 0.8 is not cancellation-safe here: a caller dropped
+    /// (say, by a disconnecting client) just after SQLite ran a custom `BEGIN` would return the
+    /// connection to the pool with the transaction still open, locking out every later writer.
+    /// A finished task whose caller is gone drops the `Transaction` instead, which rolls back.
     pub(crate) async fn begin_immediate(&self) -> MastResult<Transaction<'static, Sqlite>> {
-        self.pool
-            .begin_with("BEGIN IMMEDIATE")
+        let pool = self.pool.clone();
+        tokio::spawn(async move { pool.begin_with("BEGIN IMMEDIATE").await })
             .await
+            .map_err(|_| MastError::Storage("write transaction could not start".into()))?
             .map_err(map_sqlx)
     }
 

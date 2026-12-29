@@ -611,6 +611,7 @@ async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
                 capability: "secret:checkout".into(),
                 call_hash: call_hash.clone(),
                 sanitized_args_json: "{}".into(),
+                full_args_enc: None,
                 status: ApprovalStatus::Approved,
                 decision_scope: Some(DecisionScope::Once),
                 decided_by_user_id: Some(fixture.vault.owner_user_id.clone()),

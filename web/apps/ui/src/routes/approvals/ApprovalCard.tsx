@@ -5,13 +5,13 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Input, Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
-import { JsonBlock } from "@/components/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
 import { useNow } from "@/lib/hooks";
 import { errorMessage } from "@/lib/api";
 import { countdown, formatTime, truncateHash } from "@/lib/format";
 import type { ApprovalRequestDto, DecideRequest, DecideResponse, Decision } from "@/lib/types";
+import { ApprovalArgsView, InspectedText } from "./ApprovalArgsView";
 
 export const LEASE_OPTIONS = [
   { label: "15m", seconds: 900 },
@@ -113,7 +113,9 @@ export function ApprovalCard({
         )}
         <div className="flex flex-col gap-1">
           <p className="text-[13px] font-medium text-muted">Capability</p>
-          <code className="break-all font-mono text-lg font-medium text-ask-ink">{a.capability}</code>
+          <code className="break-all font-mono text-lg font-medium text-ask-ink [unicode-bidi:isolate]">
+            <InspectedText text={a.capability} />
+          </code>
         </div>
         <dl className="grid grid-cols-2 gap-3.5 text-sm">
           <div>
@@ -135,10 +137,7 @@ export function ApprovalCard({
             </dd>
           </div>
         </dl>
-        <div className="flex flex-col gap-1.5">
-          <p className="text-[13px] font-medium text-muted">Arguments (scrubbed)</p>
-          <JsonBlock value={a.sanitized_args} label="Sanitized arguments" />
-        </div>
+        <ApprovalArgsView approval={a} />
 
         {actionable && needsUnlock && (
           <div className="flex flex-col gap-2 rounded-sm border border-deny/40 bg-deny/5 p-3">

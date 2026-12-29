@@ -519,6 +519,22 @@ export type PatchGrantRequest = GrantSettingsInput &
   );
 
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";
+/** How often each kind of hidden or misleading content occurs in a call's arguments. */
+export type ArgsInspectionDto = {
+  has_warnings: boolean;
+  right_to_left_overrides: number;
+  bidi_controls: number;
+  zero_width_chars: number;
+  tag_chars: number;
+  invisible_chars: number;
+  control_chars: number;
+  unusual_spaces: number;
+  blank_line_runs: number;
+  longest_blank_line_run: number;
+  /** One readable line per kind found, such as `2 right-to-left overrides`. */
+  summary: string[];
+};
+
 export type ApprovalRequestDto = {
   id: string;
   grant_id: string;
@@ -532,6 +548,14 @@ export type ApprovalRequestDto = {
   capability: string;
   call_hash_hex: string;
   sanitized_args: Record<string, unknown>;
+  /** The exact arguments, checked against the call hash. `null` in lists once decided. */
+  call_args: Record<string, unknown> | null;
+  /** The very text the call hash covers. Unlike `call_args` it keeps every digit of a number. */
+  call_args_canonical_json: string | null;
+  /** Whether the exact arguments are still stored: they are erased after `expires_at`. */
+  full_args_available: boolean;
+  /** Hidden or misleading content in `call_args`; `null` whenever that is. */
+  args_warnings: ArgsInspectionDto | null;
   status: ApprovalStatus;
   decision_scope: "once" | "lease" | "promote_allow" | null;
   expires_at: number;

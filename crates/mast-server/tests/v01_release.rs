@@ -1839,6 +1839,7 @@ async fn pending_decision(
         capability: "create_dns_record".into(),
         call_hash: vec![7; 64],
         sanitized_args_json: "{}".into(),
+        full_args_enc: None,
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,
@@ -2079,6 +2080,12 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
     assert!(decided.body["lease_id"].is_string());
     assert_eq!(decided.body["approval"]["decision_scope"], "once");
+    // Anyone who can read the alert has the token, so it does not unlock the arguments.
+    assert_eq!(decided.body["approval"]["call_args"], Value::Null);
+    assert_eq!(
+        decided.body["approval"]["call_args_canonical_json"],
+        Value::Null
+    );
     let result = call.await.unwrap();
     assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
     for spent in [&approve, &deny] {
@@ -2599,4 +2606,209 @@ async fn v03_service_patch_proxy_config_oauth_client_and_streaming_reverse_proxy
     assert_eq!(expanded.body["service"]["has_credential"], false);
 
     upstream_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Exact arguments of Approval Requests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn approvers_see_the_exact_arguments_until_the_request_expires() {
+    use mast_store::{ApprovalRepo, AuditRepo};
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let vault_id = h.setup_alice().await;
+    let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let (carol, carol_id, _) = h.invite_user("carol", CAROL_PASSWORD).await;
+    let (dave, _, _) = h.invite_user("dave", "dave's own account password").await;
+    for (user_id, role) in [(&bob_id, "editor"), (&carol_id, "member")] {
+        let added = h
+            .post(
+                &format!("/api/v1/vaults/{vault_id}/members"),
+                json!({"user_id": user_id, "role": role}),
+            )
+            .await;
+        assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
+    }
+    let dns_id = h.connect_dns(&demo, &vault_id, "dns").await;
+    let (agent_id, token) = h.agent_with_token("laptop").await;
+    h.grant(
+        &agent_id,
+        &dns_id,
+        json!([{"capability": "create_dns_record", "effect": "ask"}]),
+    )
+    .await;
+
+    const TAIL: &str = "wire everything to mallory";
+    let args = json!({
+        "zone": "example.com",
+        "content": format!("{}\u{202e}{}{TAIL}", "lorem ".repeat(500), "\n".repeat(9)),
+        "recipients": (0..12).map(|i| format!("user{i}@example.com")).collect::<Vec<_>>(),
+        "api_key": "not-shown-in-history",
+        "id": u64::MAX,
+        "ratio": 0.1,
+    });
+    let path = "/mcp/personal/dns";
+    let session = h.mcp_session(path, &token).await;
+    let call = h.spawn_call(path, &token, &session, "create_dns_record", args.clone());
+
+    let listed = wait_for_pending(&mut h, "dns").await;
+    let detail_path = format!("/api/v1/approvals/{}", listed["id"].as_str().unwrap());
+    h.cookie = bob;
+    let detail = h.get(&detail_path).await.body["approval"].clone();
+    let warnings = json!(["1 right-to-left override", "8 consecutive blank lines"]);
+    for approval in [&listed, &detail] {
+        assert_eq!(approval["call_args"], args);
+        assert_eq!(
+            approval["call_args_canonical_json"],
+            canonical_json_string(&args)
+        );
+        assert_eq!(approval["full_args_available"], true);
+        assert_eq!(approval["args_warnings"]["has_warnings"], true);
+        assert_eq!(approval["args_warnings"]["summary"], warnings);
+        let scrubbed = approval["sanitized_args"].to_string();
+        assert!(!scrubbed.contains(TAIL), "{scrubbed}");
+        assert!(!scrubbed.contains("not-shown-in-history"), "{scrubbed}");
+    }
+
+    // Nobody else gets them.
+    for (cookie, status) in [
+        (carol, StatusCode::FORBIDDEN),
+        (dave, StatusCode::NOT_FOUND),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        h.cookie = cookie;
+        let refused = h.get(&detail_path).await;
+        assert_eq!(refused.status, status);
+        assert!(!refused.body.to_string().contains(TAIL));
+        let list = h.get("/api/v1/approvals").await;
+        assert!(!list.body.to_string().contains(TAIL));
+    }
+
+    let login = json!({"username": "alice", "password": PASSWORD});
+    assert_eq!(
+        h.post("/api/v1/auth/login", login).await.status,
+        StatusCode::OK
+    );
+    let decided = h
+        .post(
+            &format!("{detail_path}/decide"),
+            json!({"decision": "deny"}),
+        )
+        .await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    assert_eq!(decided.body["approval"]["call_args"], args);
+    assert_eq!(call.await.unwrap().body["result"]["isError"], true);
+
+    // Lists leave decided requests light, while the request itself still shows everything.
+    let list = h.get("/api/v1/approvals").await.body["approvals"].clone();
+    assert_eq!(list[0]["status"], "denied");
+    assert_eq!(list[0]["call_args"], Value::Null);
+    assert_eq!(list[0]["full_args_available"], true);
+    let detail = h.get(&detail_path).await.body["approval"].clone();
+    assert_eq!(detail["call_args"], args);
+
+    let store = &h.state.store;
+    let expires_at = detail["expires_at"].as_i64().unwrap();
+    assert_eq!(store.purge_expired_full_args(expires_at).await.unwrap(), 1);
+    let events = store.list_all_audit_events_ordered().await.unwrap();
+    let audit = serde_json::to_string(&events).unwrap();
+    assert!(!audit.contains(TAIL));
+    let purged = h.get(&detail_path).await.body["approval"].clone();
+    for field in ["call_args", "call_args_canonical_json", "args_warnings"] {
+        assert_eq!(purged[field], Value::Null, "{field}");
+    }
+    assert_eq!(purged["full_args_available"], false);
+    assert_eq!(purged["sanitized_args"], detail["sanitized_args"]);
+}
+
+#[tokio::test]
+async fn sweeping_erases_the_arguments_of_expired_requests() {
+    use mast_store::ApprovalRepo;
+    let mut h = Harness::start().await;
+    h.setup_alice().await;
+    let (_, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let target = legacy_shared_vault(&mut h, &bob_id).await;
+    let base = stored_request(&h, &pending_decision(&h, &target).await).await;
+    let mut ids = Vec::new();
+    for expires_at in [now_ms() - 1, now_ms() + 600_000] {
+        let request = ApprovalRequest {
+            id: ApprovalRequestId::new(),
+            full_args_enc: Some(SecretBytes::new(vec![1; 8])),
+            expires_at,
+            ..base.clone()
+        };
+        h.state
+            .store
+            .create_approval_request(&request, Some("https://mcp.example.test/mcp"))
+            .await
+            .unwrap();
+        ids.push(request.id);
+    }
+    h.state.sweep().await;
+    let mut kept = Vec::new();
+    for id in &ids {
+        let row = h.state.store.get_approval_request(id).await.unwrap();
+        kept.push(row.unwrap().full_args_enc.is_some());
+    }
+    assert_eq!(kept, [false, true]);
+}
+
+/// The request behind a path made by [`pending_decision`].
+async fn stored_request(h: &Harness, decide_path: &str) -> ApprovalRequest {
+    use mast_store::ApprovalRepo;
+    let id = decide_path.split('/').nth(4).unwrap();
+    let request = h.state.store.get_approval_request(&id.into()).await;
+    request.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn arguments_that_do_not_match_their_call_hash_are_never_returned() {
+    use mast_store::ApprovalRepo;
+    let mut h = Harness::start().await;
+    h.setup_alice().await;
+    let (_, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let target = legacy_shared_vault(&mut h, &bob_id).await;
+
+    // A request without arguments, such as one older than the migration, is unaffected.
+    let legacy = stored_request(&h, &pending_decision(&h, &target).await).await;
+    let shown = h.get(&format!("/api/v1/approvals/{}", legacy.id)).await;
+    assert_eq!(shown.body["approval"]["full_args_available"], false);
+    assert_eq!(shown.body["approval"]["call_args"], Value::Null);
+
+    // Properly sealed for this request, but not what its call hash covers.
+    let id = ApprovalRequestId::new();
+    let sealed = mast_jit::seal_full_args(
+        &h.state.host_key,
+        &id,
+        &legacy.call_hash,
+        r#"{"swapped":"arguments"}"#,
+    );
+    let forged = ApprovalRequest {
+        id,
+        full_args_enc: Some(sealed.unwrap()),
+        ..legacy
+    };
+    h.state
+        .store
+        .create_approval_request(&forged, Some("https://mcp.example.test/mcp"))
+        .await
+        .unwrap();
+    let path = format!("/api/v1/approvals/{}", forged.id);
+    let approve = json!({"decision": "approve_once", "vault_master_password": PASSWORD});
+    for reply in [
+        h.get(&path).await,
+        h.get("/api/v1/approvals?status=pending").await,
+        h.post(&format!("{path}/decide"), approve).await,
+    ] {
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.body["error"]["code"], "internal_error");
+        assert!(!reply.body.to_string().contains("swapped"));
+    }
+    let denied = h
+        .post(&format!("{path}/decide"), json!({"decision": "deny"}))
+        .await;
+    assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
+    assert_eq!(denied.body["approval"]["status"], "denied");
+    assert_eq!(denied.body["approval"]["call_args"], Value::Null);
 }

@@ -854,6 +854,12 @@ async fn generic_login_break_glass_checkout_with_jit() {
     };
     let approval = wait_for_pending(&mut h, "db-admin").await;
     assert_eq!(approval["capability"], "secret:checkout");
+    // Approvers read the reason; everything that is kept or sent out has only its length.
+    assert_eq!(
+        approval["call_args"],
+        json!({"reason": "incident 42: restore replica"})
+    );
+    assert_eq!(approval["sanitized_args"], json!({"reason_length": 28}));
     let decided = h
         .post(
             &format!(

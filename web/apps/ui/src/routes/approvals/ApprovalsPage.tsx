@@ -66,7 +66,7 @@ function PendingInbox() {
       </EmptyState>
     );
   return (
-    <ul aria-label="Pending approvals inbox" className="mx-auto flex max-w-lg flex-col gap-7">
+    <ul aria-label="Pending approvals inbox" className="mx-auto flex max-w-2xl flex-col gap-7">
       {items.map((a) => (
         <li key={a.id}>
           <ApprovalCard

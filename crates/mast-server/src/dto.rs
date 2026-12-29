@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mast_core::*;
+use mast_jit::open_full_args;
 use mast_store::{AgentRepo, CredentialRepo, ServiceRepo, Store, VaultMemberRepo, VaultRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -399,7 +400,21 @@ pub async fn grant_dto_with<S: Store + ?Sized>(
     Ok(out)
 }
 
-pub async fn approval_dto(state: &AppState, approval: &ApprovalRequest) -> ApiResult<Value> {
+/// Which Approval Requests come with their exact arguments. Only a signed-in User who may
+/// decide the request may ever get them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowArgs {
+    Always,
+    WhilePending,
+    Never,
+}
+
+/// Fails if the request's exact arguments are to be shown but do not match its call hash.
+pub async fn approval_dto(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    show_args: ShowArgs,
+) -> ApiResult<Value> {
     let store = &*state.store;
     let agent = store.get_agent_by_id(&approval.agent_id).await?;
     let service = store.get_service_by_id(&approval.service_id).await?;
@@ -414,6 +429,20 @@ pub async fn approval_dto(state: &AppState, approval: &ApprovalRequest) -> ApiRe
     } else {
         approval.status
     };
+    let show_args = match show_args {
+        ShowArgs::Always => true,
+        ShowArgs::WhilePending => status == ApprovalStatus::Pending,
+        ShowArgs::Never => false,
+    };
+    let args = if show_args {
+        open_full_args(&state.host_key, approval)?
+    } else {
+        None
+    };
+    let args_warnings = args
+        .as_ref()
+        .map(|args| mast_policy::inspect_call_args(&args.value));
+    let (call_args, canonical_json) = args.map(|args| (args.value, args.canonical_json)).unzip();
     Ok(json!({
         "id": approval.id,
         "grant_id": approval.grant_id,
@@ -427,6 +456,10 @@ pub async fn approval_dto(state: &AppState, approval: &ApprovalRequest) -> ApiRe
         "capability": approval.capability,
         "call_hash_hex": hex::encode(&approval.call_hash),
         "sanitized_args": serde_json::from_str::<Value>(&approval.sanitized_args_json).unwrap_or_else(|_| json!({})),
+        "call_args": call_args,
+        "call_args_canonical_json": canonical_json,
+        "full_args_available": approval.full_args_enc.is_some(),
+        "args_warnings": args_warnings,
         "status": status.as_str(),
         "decision_scope": approval.decision_scope.map(|s| s.as_str()),
         "expires_at": approval.expires_at,

@@ -150,7 +150,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         vault: access.vault.clone(),
                         capability: capability.to_owned(),
                         call_hash: call_hash.clone(),
-                        sanitized_args: audit.args.clone(),
+                        args: args.clone(),
                         vault_locked,
                     })
                     .await?

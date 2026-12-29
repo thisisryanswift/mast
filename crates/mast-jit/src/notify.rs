@@ -44,6 +44,10 @@ pub struct ApprovalAlert {
     pub service_slug: String,
     pub capability: String,
     pub sanitized_args_preview: String,
+    /// The preview is not the exact arguments: it was cut, redacted or scrubbed.
+    pub preview_truncated: bool,
+    /// The exact arguments contain hidden or misleading characters, or long blank gaps.
+    pub has_hidden_chars: bool,
     pub call_hash_short: String,
     pub vault_locked: bool,
     pub review_url: String,
@@ -52,6 +56,14 @@ pub struct ApprovalAlert {
     /// `Actions` header can carry the tokens.
     #[serde(skip)]
     pub quick_actions: Option<QuickActionTokens>,
+}
+
+impl ApprovalAlert {
+    /// Whether this alert may offer a one-tap `Approve Once`: only if it shows all of the call,
+    /// and approving needs no password.
+    pub fn allows_approve_once(&self) -> bool {
+        !(self.vault_locked || self.preview_truncated || self.has_hidden_chars)
+    }
 }
 
 /// Plaintext single-use tokens minted for one recipient on one channel. `Debug` redacts
@@ -624,6 +636,14 @@ pub fn ntfy_body(alert: &ApprovalAlert) -> String {
     if alert.vault_locked {
         body.push_str("\n[Vault Locked]");
     }
+    if alert.preview_truncated {
+        body.push_str("\n[Preview truncated — open Inspect to view full arguments]");
+    }
+    if alert.has_hidden_chars {
+        body.push_str(
+            "\n[Warning: hidden or misleading characters detected — inspect before approving]",
+        );
+    }
     body
 }
 
@@ -639,8 +659,8 @@ fn slack_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// ntfy's `Actions` header (at most three actions). A locked Vault never gets an
-/// `Approve Once` button, because approving needs its password.
+/// ntfy's `Actions` header (at most three actions). There is no `Approve Once` button unless
+/// [`ApprovalAlert::allows_approve_once`], even if a token for it exists.
 fn ntfy_actions(
     alert: &ApprovalAlert,
     tokens: &QuickActionTokens,
@@ -661,7 +681,7 @@ fn ntfy_actions(
             }
         }
     };
-    if !alert.vault_locked {
+    if alert.allows_approve_once() {
         push_decision(
             "Approve Once",
             &tokens.approve_once_url,
@@ -719,6 +739,8 @@ pub async fn test_channel(
         service_slug: "test-service".into(),
         capability: "notification.test".into(),
         sanitized_args_preview: "{}".into(),
+        preview_truncated: false,
+        has_hidden_chars: false,
         call_hash_short: "000000000000".into(),
         vault_locked: false,
         review_url: format!("{}/approvals", public_base_url.trim_end_matches('/')),

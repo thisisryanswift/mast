@@ -1,5 +1,6 @@
 //! Fail-closed 3-state policy engine, argument scrubber, canonical call_hash, and tools/list filter.
 pub mod access;
+pub mod args_inspect;
 pub mod evaluator;
 pub mod mcp_filter;
 mod predicate;
@@ -12,6 +13,7 @@ pub use access::{
     RuleRef, TooExpensive, ToolAccess, ToolChange, compare_policies, json_text_len,
     uncovered_tools,
 };
+pub use args_inspect::{ArgsInspection, escape_hidden_chars, inspect_call_args};
 pub use evaluator::{
     PolicyDecision, PolicyInput, capability_matches, constraints_match, escape_capability,
     evaluate_policy, is_glob, validate_constraints_json,

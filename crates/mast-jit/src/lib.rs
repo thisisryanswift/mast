@@ -1,6 +1,7 @@
 //! Slice 2 Hybrid wait-then-ticket JIT Approval coordinator, leases, cooldowns, and alert dispatchers.
 
 pub mod coordinator;
+pub mod full_args;
 pub mod notify;
 
 pub use coordinator::{
@@ -9,6 +10,7 @@ pub use coordinator::{
     JitCoordinator, JitOutcome, JitRequestInput, MAX_LEASE_TTL_SECONDS, ONCE_LEASE_WINDOW_MS,
     review_path,
 };
+pub use full_args::{ExactArgs, MAX_FULL_ARGS_BYTES, open_full_args, seal_full_args};
 pub use notify::{
     ApprovalAlert, ChannelConfig, ChannelEgress, DeliveryResult, HttpNotificationDispatcher,
     NotificationDispatcher, QuickActionTokens, SIGNATURE_HEADER, decrypt_channel_config,

@@ -333,6 +333,7 @@ CREATE TABLE approval_requests (
     capability              TEXT NOT NULL,
     call_hash               BLOB NOT NULL,         -- SHA-512(agent_id, service_id, capability, canonical_args)
     sanitized_args_json     TEXT NOT NULL,
+    full_args_enc           BLOB,                  -- exact canonical args, sealed; NULL once expires_at has passed
     status                  TEXT NOT NULL
                             CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'consumed')),
     decision_scope          TEXT                   -- 'once' | 'lease' | 'promote_allow'
@@ -489,9 +490,16 @@ sequenceDiagram
 
 ### Guardrails & Abuse Prevention
 - **Canonical Call-Hash Binding:** `call_hash = SHA-512(agent_id || service_id || capability || RFC-8785-canonical-JSON(args))`. One-off approval consumes atomically (`remaining_uses: 1 -> 0`); any argument change fails closed.
+- **Exact Arguments for the Approver:** `sanitized_args_json` is scrubbed and truncated, so nobody could judge an email from it. The canonical arguments behind `call_hash` are therefore stored too, in `approval_requests.full_args_enc`:
+  - Sealed with the **host key** (`XChaCha20-Poly1305`, versioned envelope with `suite_id`), with an AAD made of the domain `mast.approval_full_args.v1`, the request's ID and its `call_hash`. The host key is deliberate: with the Vault Key, the approver of a `ram_locked` Vault would have to unlock it before seeing what for.
+  - On every read, and before every approval, MAST recomputes `call_hash` from the decrypted arguments and fails closed on a mismatch.
+  - Kept until the request's `expires_at` (10 minutes by default) even if it is decided earlier, then erased by the periodic sweep. Moving a Service cancels its pending requests and erases theirs at once.
+  - They go only to Users who may decide the request. Audit Events, logs, notifications and `quick-decide` responses never contain them. For a break-glass checkout the approver sees the Agent's reason, while everything else gets its length.
+  - Calls with more than 2 MiB of arguments are refused, because they could not be shown whole.
+- **Hidden Text:** `mast-policy::inspect_call_args` finds bidirectional controls, zero-width, tag and other invisible characters, control characters, unusual whitespace and long runs of blank lines in every key and string. The UI warns about them, marks each one inline, isolates text direction, and does not fold away values that contain any.
 - **Anti-Spam Controls:** Per-grant cap on concurrent pending requests (`max_pending_approvals`, default 3) and automatic cooldown (`deny_cooldown_seconds`, default 300s) after a User taps **Deny** on a `(grant_id, call_hash)` pair.
 - **Locked Vault Handling:** If the target Vault is `ram_locked` and currently locked, the PWA approval card surfaces an **Unlock & Approve** flow requiring the User's master password/Passkey in one step, unlocking the Vault Key into memory (or just-in-time for that single execution if the User selects single-call unlock) and executing the call without returning any credential to the Agent.
-- **Notification Dispatchers:** Pluggable `NotificationDispatcher` trait shipping with **`ntfy`** (first-class, supporting auth tokens, priority, tags, and click URLs), Matrix webhook/bot push, Slack webhook, and generic signed JSON webhook. Dispatchers carry **no approval authority**—only sanitized summaries and deep links to the PWA.
+- **Notification Dispatchers:** Pluggable `NotificationDispatcher` trait shipping with **`ntfy`** (first-class, supporting auth tokens, priority, tags, and click URLs), Matrix webhook/bot push, Slack webhook, and generic signed JSON webhook. Dispatchers carry **no approval authority**—only sanitized summaries (at most 200 characters of arguments) and deep links to the PWA. The opt-in ntfy `Approve Once` button is the exception, and it is left out whenever the Vault is locked, the summary is not the exact call, or the call contains hidden characters.
 
 ---
 

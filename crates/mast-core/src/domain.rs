@@ -1,5 +1,6 @@
 use crate::crypto_types::{CryptoSuiteId, UnmatchedHostPolicy, VaultLockPolicy, WrapperKind};
 use crate::id::*;
+use crate::secret::SecretBytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -617,7 +618,12 @@ pub struct ApprovalRequest {
     pub approver_user_id: UserId,
     pub capability: String,
     pub call_hash: Vec<u8>,
+    /// Scrubbed and truncated: for history, previews and Audit Events.
     pub sanitized_args_json: String,
+    /// The exact canonical arguments behind `call_hash`, sealed with the host key. `None` for
+    /// rows older than migration 0007 and once purged after `expires_at`.
+    #[serde(skip)]
+    pub full_args_enc: Option<SecretBytes>,
     pub status: ApprovalStatus,
     pub decision_scope: Option<DecisionScope>,
     pub decided_by_user_id: Option<UserId>,

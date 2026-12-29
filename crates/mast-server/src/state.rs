@@ -19,7 +19,8 @@ use mast_mcp::{
     BundleGateway, JitApprovalHook, JitCallContext, JitResolution, McpGateway, OAuthManager,
 };
 use mast_store::{
-    ApprovalActionTokenRepo, InboundOAuthRepo, OAuthFlowRepo, SqliteStore, UserRepo, VaultRepo,
+    ApprovalActionTokenRepo, ApprovalRepo, InboundOAuthRepo, OAuthFlowRepo, SqliteStore, UserRepo,
+    VaultRepo,
 };
 use serde::{Deserialize, Deserializer};
 use url::Url;
@@ -348,8 +349,8 @@ impl JitApprovalHook for JitCoordinatorHook {
                     service: ctx.service,
                     vault: ctx.vault,
                     capability: ctx.capability,
-                    args: ctx.sanitized_args,
-                    call_hash_override: Some(ctx.call_hash),
+                    args: ctx.args,
+                    summary_args: None,
                 },
                 now_ms(),
             )
@@ -664,6 +665,9 @@ impl AppState {
         }
         if let Err(error) = self.store.purge_expired_approval_action_tokens(now).await {
             tracing::warn!(%error, "approval action token sweep failed");
+        }
+        if let Err(error) = self.store.purge_expired_full_args(now).await {
+            tracing::warn!(%error, "approval argument sweep failed");
         }
         let instant = Instant::now();
         self.challenges_write()

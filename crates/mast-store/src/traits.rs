@@ -551,6 +551,9 @@ pub trait ApprovalRepo: Send + Sync {
     /// Transitions `approved` → `consumed`. Returns `false` if not currently `approved`.
     async fn mark_approval_consumed(&self, id: &ApprovalRequestId, now_ms: i64)
     -> MastResult<bool>;
+    /// Erases the sealed exact arguments of every request, decided or not, with
+    /// `expires_at <= now_ms`; returns how many had any.
+    async fn purge_expired_full_args(&self, now_ms: i64) -> MastResult<u64>;
 
     /// `upstream_url` is the endpoint the decision was made for; `Conflict` if the Service
     /// has since moved.

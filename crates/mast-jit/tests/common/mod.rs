@@ -227,7 +227,7 @@ impl Harness {
             vault: self.vault.clone(),
             capability: capability.into(),
             args,
-            call_hash_override: None,
+            summary_args: None,
         }
     }
 

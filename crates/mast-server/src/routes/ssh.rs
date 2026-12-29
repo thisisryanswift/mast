@@ -179,9 +179,8 @@ pub async fn checkout(
                 // The broker atomically consumes the matching Lease.
                 return checkout(false).await;
             }
-            // Never persist or broadcast raw caller-controlled checkout reasons
-            // (which could contain secret material); bind approval to the exact
-            // call via `call_hash_override` instead.
+            // The caller-controlled reason could contain secret material: approvers can read
+            // it, but history and alerts only get its length.
             let outcome = state
                 .jit
                 .request_approval(
@@ -191,8 +190,8 @@ pub async fn checkout(
                         service: service.clone(),
                         vault: vault.clone(),
                         capability: CHECKOUT_CAPABILITY.into(),
-                        args: json!({ "reason_length": reason.len() }),
-                        call_hash_override: Some(call_hash),
+                        args,
+                        summary_args: Some(json!({ "reason_length": reason.len() })),
                     },
                     now,
                 )

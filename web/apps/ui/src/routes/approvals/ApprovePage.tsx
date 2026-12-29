@@ -10,7 +10,7 @@ export function ApprovePage() {
   const api = useApi();
   const r = useResource(() => api.getApproval(id).then((x) => x.approval), [id]);
   return (
-    <div className="mx-auto max-w-lg">
+    <div className="mx-auto max-w-2xl">
       <Link to="/approvals" className="mb-3 inline-flex items-center gap-1 text-xs text-muted hover:text-fg">
         <ChevronLeft className="h-3 w-3" /> Approvals
       </Link>

@@ -16,7 +16,7 @@ async fn default_jit_hook_denies_without_a_coordinator() {
             vault: fixture.vault,
             capability: "review".into(),
             call_hash: vec![],
-            sanitized_args: serde_json::json!({}),
+            args: serde_json::json!({}),
             vault_locked: false,
         })
         .await
@@ -697,7 +697,8 @@ async fn streamable_http_filters_and_brokers_calls_with_jit_and_audit() {
         let calls = fixture.hook.calls.lock().await;
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].capability, "review");
-        assert!(!calls[0].sanitized_args.to_string().contains("mock-input"));
+        assert_eq!(calls[0].args, json!({"password": "mock-input"}));
+        assert!(!format!("{:?}", calls[0]).contains("mock-input"));
         assert_eq!(
             calls[0].call_hash,
             compute_call_hash(
@@ -1211,6 +1212,7 @@ async fn only_one_retry_can_execute_with_an_exact_call_lease() {
         capability: capability.into(),
         call_hash: call_hash.clone(),
         sanitized_args_json: "{}".into(),
+        full_args_enc: None,
         status: ApprovalStatus::Approved,
         decision_scope: Some(DecisionScope::Once),
         decided_by_user_id: Some(fixture.user.id.clone()),

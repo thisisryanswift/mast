@@ -61,7 +61,11 @@ impl Server {
         let mut server = Self {
             base,
             state,
-            client: reqwest::Client::new(),
+            // A stuck server must fail the test, not hang it.
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap(),
             browser: String::new(),
         };
         let setup = server
@@ -587,22 +591,58 @@ async fn malformed_verifiers_are_refused_without_disturbing_the_login() {
     );
 }
 
+/// Runs `handler` as the server would and drops it, as when its client disconnects, once it was
+/// polled up to `polls` times. Returns its response if it finished before that.
+async fn disconnect_after<T: Send + 'static>(
+    polls: usize,
+    handler: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let task = tokio::spawn(handler);
+    for _ in 0..polls {
+        // The test runtime has one thread: this lets the task run until it has to wait.
+        tokio::task::yield_now().await;
+    }
+    task.abort();
+    match task.await {
+        Ok(response) => Some(response),
+        Err(error) => {
+            assert!(error.is_cancelled(), "{error}");
+            None
+        }
+    }
+}
+
 #[tokio::test]
 async fn disconnecting_clients_leave_no_half_made_decision_or_pickup() {
+    let test = async {
+        let server = Server::start().await;
+        let mut interrupted = 0;
+        for polls in 1..=6 {
+            interrupted += usize::from(disconnect_during_login(&server, polls).await);
+        }
+        assert!(interrupted > 0, "no pickup was ever interrupted");
+        assert_eq!(server.audit_events("cli_login_approved").await.len(), 6);
+    };
+    tokio::time::timeout(Duration::from_secs(60), test)
+        .await
+        .expect("a disconnected client blocked the server");
+}
+
+/// Disconnects during the approval and then during the pickup of one login. Returns whether the
+/// pickup was cut short.
+async fn disconnect_during_login(server: &Server, polls: usize) -> bool {
     use axum::extract::State;
-    use futures::FutureExt;
     use mast_server::routes::ApiJson;
     use mast_server::routes::cli_login;
 
-    let server = Server::start().await;
     let login = server.start_login().await;
     let auth = server.auth_user().await;
     let body = server.decision(&login, &server.browser).await;
     let body = serde_json::from_value(body).unwrap();
-    // Polled once, then dropped.
-    let _ = cli_login::approve(State(server.state.clone()), auth, ApiJson(body)).now_or_never();
+    let state = State(server.state.clone());
+    disconnect_after(polls, cli_login::approve(state, auth, ApiJson(body))).await;
     let mut approved = false;
-    for _ in 0..100 {
+    for _ in 0..250 {
         if server.is_approved(&login) {
             approved = true;
             break;
@@ -610,17 +650,22 @@ async fn disconnecting_clients_leave_no_half_made_decision_or_pickup() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(approved, "the approval was abandoned");
-    assert_eq!(server.audit_events("cli_login_approved").await.len(), 1);
 
     let body = json!({ "login_id": login.id, "code_verifier": VERIFIER });
     let body = serde_json::from_value(body).unwrap();
     let state = State(server.state.clone());
-    let dropped = cli_login::poll(state, cli_login::PollQuota, ApiJson(body)).now_or_never();
-    assert!(dropped.is_none());
+    let pickup = cli_login::poll(state, cli_login::PollQuota, ApiJson(body));
+    let finished = disconnect_after(polls, pickup).await;
     let collected = server.poll(&login, VERIFIER).await;
+    if finished.is_some() {
+        // Its client has the session, so there is no second one.
+        assert_eq!(collected.status, StatusCode::NOT_FOUND);
+        return false;
+    }
     assert_eq!(collected.body["status"], "approved", "{}", collected.body);
     let cookie = collected.session_cookie().unwrap();
     assert_eq!(server.get("/auth/me", &cookie).await.status, StatusCode::OK);
+    true
 }
 
 #[tokio::test]

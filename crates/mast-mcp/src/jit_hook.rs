@@ -1,7 +1,9 @@
+use std::fmt;
+
 use mast_core::{Agent, ApprovalRequestId, Grant, LeaseId, MastResult, Service, Vault};
 use serde_json::Value;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JitCallContext {
     pub grant: Grant,
     pub agent: Agent,
@@ -9,8 +11,23 @@ pub struct JitCallContext {
     pub vault: Vault,
     pub capability: String,
     pub call_hash: Vec<u8>,
-    pub sanitized_args: Value,
+    /// The exact arguments `call_hash` covers. Not scrubbed: never log or audit them.
+    pub args: Value,
     pub vault_locked: bool,
+}
+
+impl fmt::Debug for JitCallContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JitCallContext")
+            .field("grant", &self.grant.id)
+            .field("agent", &self.agent.id)
+            .field("service", &self.service.id)
+            .field("vault", &self.vault.id)
+            .field("capability", &self.capability)
+            .field("args", &"[REDACTED]")
+            .field("vault_locked", &self.vault_locked)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug)]

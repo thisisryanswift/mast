@@ -148,6 +148,7 @@ pub fn approval(g: &Grant, approver: &UserId, call_hash: Vec<u8>) -> ApprovalReq
         capability: "delete_dns".to_string(),
         call_hash,
         sanitized_args_json: "{}".to_string(),
+        full_args_enc: None,
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,

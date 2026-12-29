@@ -910,3 +910,151 @@ async fn racing_deciders_store_exactly_one_complete_decision() {
         ["approval.requested", "approval.decided"]
     );
 }
+
+#[tokio::test]
+async fn exact_arguments_are_sealed_and_bound_to_their_request() {
+    let h = harness(Options {
+        max_pending_approvals: 10,
+        ..Default::default()
+    })
+    .await;
+    let args = json!({
+        "to": ["a@example.com", "b@example.com"],
+        "body": format!("{}the end", "long ".repeat(1_000)),
+        "ratio": 0.1,
+        "id": u64::MAX,
+    });
+    let id = h.pending_ticket("send_mail", args.clone()).await;
+    let stored = h.store.get_approval_request(&id).await.unwrap().unwrap();
+    assert!(!stored.sanitized_args_json.contains("the end"));
+
+    let sealed = stored.full_args_enc.as_ref().unwrap();
+    let envelope: EncryptedEnvelope = serde_json::from_slice(sealed.expose_secret()).unwrap();
+    assert_eq!(envelope.suite_id, CryptoSuiteId::XChaCha20Poly1305V1);
+
+    let opened = open_full_args(&h.channel_key, &stored).unwrap().unwrap();
+    assert_eq!(opened.value, args);
+    assert_eq!(opened.canonical_json, canonical_json_string(&args));
+    assert!(!format!("{opened:?}").contains("the end"));
+
+    // Another key, request or call hash does not open it.
+    let other = h.pending_ticket("send_mail", json!({"to": []})).await;
+    let other = h.store.get_approval_request(&other).await.unwrap().unwrap();
+    let forged = |change: &dyn Fn(&mut ApprovalRequest)| {
+        let mut row = stored.clone();
+        change(&mut row);
+        open_full_args(&h.channel_key, &row).unwrap_err()
+    };
+    let key = mast_crypto::Key256::generate();
+    assert!(open_full_args(&key, &stored).is_err());
+    forged(&|row| row.id = other.id.clone());
+    forged(&|row| row.call_hash = other.call_hash.clone());
+    forged(&|row| row.full_args_enc = other.full_args_enc.clone());
+    // Neither do intact arguments of a different call.
+    forged(&|row| row.capability = "delete_mail".into());
+    forged(&|row| {
+        let sealed = seal_full_args(&h.channel_key, &row.id, &row.call_hash, r#"{"to":[]}"#);
+        row.full_args_enc = Some(sealed.unwrap());
+    });
+}
+
+#[tokio::test]
+async fn arguments_too_large_to_show_are_refused_without_a_ticket() {
+    let h = harness(Options::default()).await;
+    h.add_default_ntfy().await;
+    let args = |len: usize| {
+        let text = "x".repeat(len - r#"{"b":""}"#.len());
+        json!({ "b": text })
+    };
+    h.pending_ticket("send_mail", args(MAX_FULL_ARGS_BYTES))
+        .await;
+    h.dispatcher.wait_for(1).await;
+
+    let outcome = h
+        .coordinator
+        .request_approval(
+            h.input("send_mail", args(MAX_FULL_ARGS_BYTES + 1)),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, JitOutcome::Denied { reason, .. } if reason.contains("too large")),
+        "{outcome:?}"
+    );
+    let pending = h
+        .store
+        .count_pending_approvals_for_grant(&h.grant.id, now_ms())
+        .await
+        .unwrap();
+    assert_eq!(pending, 1);
+    assert_eq!(h.dispatcher.count(), 1);
+    let events = h.store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(events.last().unwrap().event_type, "approval.args_too_large");
+    assert!(
+        events
+            .iter()
+            .all(|e| !e.sanitized_meta_json.contains("xxx"))
+    );
+}
+
+#[tokio::test]
+async fn summary_arguments_replace_the_exact_ones_everywhere_but_for_approvers() {
+    let h = harness(Options::default()).await;
+    h.add_default_ntfy().await;
+    let args = json!({ "reason": "the pager says so" });
+    let mut input = h.input("secret:checkout", args.clone());
+    input.summary_args = Some(json!({ "reason_length": 17 }));
+    assert!(!format!("{input:?}").contains("pager"));
+    let JitOutcome::PendingTicket { approval_id, .. } = h
+        .coordinator
+        .request_approval(input, now_ms())
+        .await
+        .unwrap()
+    else {
+        panic!("expected a ticket");
+    };
+    h.dispatcher.wait_for(1).await;
+    let alert = h.dispatcher.sent.lock().unwrap()[0].1.clone();
+    assert_eq!(alert.sanitized_args_preview, r#"{"reason_length":17}"#);
+    assert!(alert.preview_truncated);
+
+    let stored = h.store.get_approval_request(&approval_id).await.unwrap();
+    let stored = stored.unwrap();
+    assert_eq!(stored.sanitized_args_json, r#"{"reason_length":17}"#);
+    assert_eq!(stored.call_hash, h.call_hash("secret:checkout", &args));
+    let opened = open_full_args(&h.channel_key, &stored).unwrap().unwrap();
+    assert_eq!(opened.value, args);
+}
+
+#[tokio::test]
+async fn arguments_that_fail_their_check_can_be_denied_but_not_approved() {
+    let h = harness(Options::default()).await;
+    let id = h.pending_ticket("send_mail", json!({"to": "a"})).await;
+    let mut forged = h.store.get_approval_request(&id).await.unwrap().unwrap();
+    forged.id = ApprovalRequestId::new();
+    h.store
+        .create_approval_request(&forged, h.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+    for decision in [
+        DecisionAction::ApproveOnce,
+        DecisionAction::ApproveLease { ttl_seconds: 60 },
+        DecisionAction::PromoteAllow,
+    ] {
+        let refused = h
+            .coordinator
+            .decide_approval(h.decide(&forged.id, decision), now_ms())
+            .await;
+        assert!(
+            matches!(refused, Err(MastError::Internal(_))),
+            "{refused:?}"
+        );
+    }
+    let denied = h
+        .coordinator
+        .decide_approval(h.decide(&forged.id, DecisionAction::Deny), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(denied.approval.status, ApprovalStatus::Denied);
+}

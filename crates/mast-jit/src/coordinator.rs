@@ -1,6 +1,7 @@
 //! Hybrid wait-then-ticket JIT Approval coordinator (ADR 0004, architecture §6).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
+use crate::full_args::{MAX_FULL_ARGS_BYTES, open_full_args, seal_full_args};
 use crate::notify::{
     ApprovalAlert, NotificationDispatcher, QuickActionTokens, decrypt_channel_config,
 };
@@ -32,7 +34,8 @@ pub const ONCE_LEASE_WINDOW_MS: i64 = 300_000;
 /// Maximum `approve_lease` TTL (24h).
 pub const MAX_LEASE_TTL_SECONDS: i64 = 86_400;
 
-const ARGS_PREVIEW_MAX_CHARS: usize = 300;
+/// Alerts leave MAST, so they only ever carry this much of the scrubbed arguments.
+const ARGS_PREVIEW_MAX_CHARS: usize = 200;
 const BROADCAST_CAPACITY: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -41,7 +44,8 @@ pub struct JitConfig {
     pub default_request_ttl: Duration,
     /// Origin of the MAST PWA, used for deep links `{public_base_url}/approve/{id}`.
     pub public_base_url: String,
-    /// Host key encrypting `notification_channels.config_enc`.
+    /// Host key encrypting `notification_channels.config_enc` and
+    /// `approval_requests.full_args_enc`.
     pub channel_enc_key: Key256,
 }
 
@@ -80,18 +84,32 @@ pub fn review_path(approval_id: &ApprovalRequestId) -> String {
 
 /// A call that hit an `ask` decision. The caller has already resolved and
 /// authenticated these rows; the coordinator re-checks their consistency.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JitRequestInput {
     pub grant: Grant,
     pub agent: Agent,
     pub service: Service,
     pub vault: Vault,
     pub capability: String,
-    /// Raw or scrubbed tool arguments. If `call_hash_override` is `None`, `args` is
-    /// hashed into `call_hash`; otherwise `call_hash_override` (computed from pre-scrub
-    /// arguments by the gateway) is used directly while `args` is scrubbed for display.
+    /// The exact arguments, not scrubbed. `call_hash` is computed from them, and only
+    /// approvers see them.
     pub args: Value,
-    pub call_hash_override: Option<Vec<u8>>,
+    /// Scrubbed and shown in place of `args` in history and alerts, if even scrubbed `args`
+    /// would say too much there.
+    pub summary_args: Option<Value>,
+}
+
+impl fmt::Debug for JitRequestInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JitRequestInput")
+            .field("grant", &self.grant.id)
+            .field("agent", &self.agent.id)
+            .field("service", &self.service.id)
+            .field("vault", &self.vault.id)
+            .field("capability", &self.capability)
+            .field("args", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,11 +350,11 @@ impl<S: Store + 'static> JitCoordinator<S> {
             vault,
             capability,
             args,
-            call_hash_override,
+            summary_args,
         } = input;
-        let call_hash = call_hash_override.unwrap_or_else(|| {
-            compute_call_hash(agent.id.as_str(), service.id.as_str(), &capability, &args)
-        });
+        let call_hash =
+            compute_call_hash(agent.id.as_str(), service.id.as_str(), &capability, &args);
+        let canonical_args = canonical_json_string(&args);
         let call_hash_hex = hex::encode(&call_hash);
         let audit =
             |event_type: &str, decision: AuditDecision, reason: &str, meta: Value| NewAuditEvent {
@@ -354,6 +372,29 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 reason: reason.into(),
                 sanitized_meta_json: meta.to_string(),
             };
+
+        // An approver has to be able to see all of what they approve.
+        if canonical_args.len() > MAX_FULL_ARGS_BYTES {
+            self.store
+                .append_audit_event(audit(
+                    "approval.args_too_large",
+                    AuditDecision::Deny,
+                    "arguments are too large for approval",
+                    json!({
+                        "grant_id": grant.id,
+                        "call_hash": call_hash_hex,
+                        "args_bytes": canonical_args.len(),
+                        "max_args_bytes": MAX_FULL_ARGS_BYTES,
+                    }),
+                ))
+                .await?;
+            return Ok(JitOutcome::Denied {
+                reason: format!(
+                    "the arguments are too large for approval (max {MAX_FULL_ARGS_BYTES} bytes)"
+                ),
+                cooldown_until: None,
+            });
+        }
 
         // 1. Denial cooldown: an identical call denied recently is refused silently.
         let cooldown_ms = grant.deny_cooldown_seconds.max(0).saturating_mul(1000);
@@ -436,12 +477,22 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     });
                 }
 
-                // 4. Persist the durable ticket with scrubbed arguments only.
-                let sanitized = mast_policy::scrub_arguments(&args, service.audit_redaction_mode);
+                // 4. Persist the durable ticket: scrubbed arguments, and the exact ones sealed.
+                let sanitized = mast_policy::scrub_arguments(
+                    summary_args.as_ref().unwrap_or(&args),
+                    service.audit_redaction_mode,
+                );
+                let approval_id = ApprovalRequestId::new();
+                let full_args_enc = seal_full_args(
+                    &self.config.channel_enc_key,
+                    &approval_id,
+                    &call_hash,
+                    &canonical_args,
+                )?;
                 let ttl_ms =
                     i64::try_from(self.config.default_request_ttl.as_millis()).unwrap_or(i64::MAX);
                 let approval = ApprovalRequest {
-                    id: ApprovalRequestId::new(),
+                    id: approval_id,
                     grant_id: grant.id.clone(),
                     agent_id: agent.id.clone(),
                     service_id: service.id.clone(),
@@ -449,6 +500,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     capability: capability.clone(),
                     call_hash: call_hash.clone(),
                     sanitized_args_json: sanitized.to_string(),
+                    full_args_enc: Some(full_args_enc),
                     status: ApprovalStatus::Pending,
                     decision_scope: None,
                     decided_by_user_id: None,
@@ -486,13 +538,16 @@ impl<S: Store + 'static> JitCoordinator<S> {
 
                 // 6. Fire-and-forget alerts to every approver of the Vault.
                 let approvers = self.approvers(&vault).await?;
+                let sanitized_args_preview = args_preview(&sanitized);
                 let alert = ApprovalAlert {
                     approval_id: approval.id.to_string(),
                     agent_slug: agent.slug.clone(),
                     vault_slug: vault.slug.clone(),
                     service_slug: service.slug.clone(),
                     capability: capability.clone(),
-                    sanitized_args_preview: args_preview(&sanitized),
+                    preview_truncated: sanitized_args_preview != canonical_args,
+                    has_hidden_chars: mast_policy::inspect_call_args(&args).has_warnings,
+                    sanitized_args_preview,
                     call_hash_short: call_hash_hex[..12].to_string(),
                     vault_locked: self.vault_is_locked(&vault),
                     review_url: self.config.review_url(&approval.id),
@@ -674,6 +729,10 @@ impl<S: Store + 'static> JitCoordinator<S> {
             && (grant.revoked_at.is_some() || grant.expires_at.is_some_and(|e| e <= now_ms))
         {
             return Err(MastError::Forbidden("grant is no longer active".into()));
+        }
+        // Nobody can have reviewed arguments that do not match their call hash.
+        if approving {
+            open_full_args(&self.config.channel_enc_key, &approval)?;
         }
 
         // 2. Unlock + Approve: verify the password before deciding, but only publish the
@@ -954,7 +1013,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                         &approval,
                         &user_id,
                         url,
-                        currently_locked,
+                        alert.allows_approve_once(),
                         now_ms,
                     )
                     .await
@@ -988,14 +1047,14 @@ impl<S: Store + 'static> JitCoordinator<S> {
     }
 }
 
-/// Mints this recipient's single-use button tokens, storing only their digests. A locked
-/// Vault gets no `approve_once` token: approving it needs a password.
+/// Mints this recipient's single-use button tokens, storing only their digests. There is an
+/// `approve_once` token only if the alert may offer that button.
 async fn mint_quick_actions<S: Store>(
     store: &S,
     approval: &ApprovalRequest,
     user_id: &UserId,
     url: String,
-    vault_locked: bool,
+    approve_once: bool,
     now_ms: i64,
 ) -> MastResult<QuickActionTokens> {
     let mint = async |action| {
@@ -1018,7 +1077,7 @@ async fn mint_quick_actions<S: Store>(
     let mut tokens = QuickActionTokens::default();
     tokens.deny_token = Some(mint(QuickDecisionAction::Deny).await?);
     tokens.deny_url = Some(url.clone());
-    if !vault_locked {
+    if approve_once {
         tokens.approve_once_token = Some(mint(QuickDecisionAction::ApproveOnce).await?);
         tokens.approve_once_url = Some(url);
     }
@@ -1083,12 +1142,15 @@ fn validate_request(input: &JitRequestInput, now_ms: i64) -> MastResult<()> {
     Ok(())
 }
 
+/// At most [`ARGS_PREVIEW_MAX_CHARS`] characters, in which hidden ones are escaped: a phone
+/// would render them.
 fn args_preview(sanitized: &Value) -> String {
-    let canonical = canonical_json_string(sanitized);
-    match canonical.char_indices().nth(ARGS_PREVIEW_MAX_CHARS) {
-        Some((end, _)) => format!("{}…", &canonical[..end]),
-        None => canonical,
+    let mut preview = mast_policy::escape_hidden_chars(&canonical_json_string(sanitized));
+    if preview.chars().count() > ARGS_PREVIEW_MAX_CHARS {
+        preview = preview.chars().take(ARGS_PREVIEW_MAX_CHARS - 1).collect();
+        preview.push('…');
     }
+    preview
 }
 
 fn elapsed_ms(started: Instant) -> i64 {

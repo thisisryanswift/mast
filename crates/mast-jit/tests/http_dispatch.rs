@@ -86,6 +86,8 @@ fn sample_alert(locked: bool) -> ApprovalAlert {
         service_slug: "cloudflare".into(),
         capability: "delete_dns".into(),
         sanitized_args_preview: r#"{"zone":"example.com"}"#.into(),
+        preview_truncated: false,
+        has_hidden_chars: false,
         call_hash_short: "abcdef012345".into(),
         vault_locked: locked,
         review_url: format!("{BASE_URL}/approve/01APPROVAL"),
@@ -728,5 +730,117 @@ fn short_ntfy_topics_are_hidden_completely() {
         let preview = format!("ntfy https://ntfy.example.test/{shown}…");
         assert_eq!(config.redacted_target_preview(), preview);
         assert_eq!(format!("{config:?}"), format!("ChannelConfig({preview})"));
+    }
+}
+
+/// The alert for a call with `args` on a channel that opted in to quick actions.
+async fn recorded_alert(mode: AuditRedactionMode, args: Value) -> ApprovalAlert {
+    let mut h = harness(Options::default()).await;
+    h.service.audit_redaction_mode = mode;
+    h.add_channel(ChannelConfig::Ntfy {
+        base_url: "https://ntfy.example.test".into(),
+        topic: "t".into(),
+        bearer_token: None,
+        priority: None,
+        tags: vec![],
+        allow_quick_actions: true,
+        egress: ChannelEgress::default(),
+    })
+    .await;
+    h.pending_ticket("send_mail", args).await;
+    h.dispatcher.wait_for(1).await;
+    let alert = h.dispatcher.sent.lock().unwrap()[0].1.clone();
+    assert!(alert.sanitized_args_preview.chars().count() <= 200);
+    alert
+}
+
+#[tokio::test]
+async fn approve_once_is_offered_only_if_the_alert_shows_the_whole_call() {
+    use AuditRedactionMode::{KeysOnly, TruncatedScrubbed};
+    const CUT: &str = "[Preview truncated — open Inspect to view full arguments]";
+    const HIDDEN: &str =
+        "[Warning: hidden or misleading characters detected — inspect before approving]";
+    let many: Vec<String> = (0..40).map(|i| format!("user{i}@example.com")).collect();
+    for (mode, args, truncated, hidden) in [
+        (
+            TruncatedScrubbed,
+            json!({"zone": "example.com"}),
+            false,
+            false,
+        ),
+        (
+            TruncatedScrubbed,
+            json!({"body": "x".repeat(161)}),
+            true,
+            false,
+        ),
+        // No single value is cut, but the whole is too long.
+        (TruncatedScrubbed, json!({ "to": many }), true, false),
+        (TruncatedScrubbed, json!({"api_key": "abc"}), true, false),
+        (KeysOnly, json!({"zone": "a"}), true, false),
+        (TruncatedScrubbed, json!({"to": "a\u{202e}b"}), true, true),
+        (TruncatedScrubbed, json!({"a": "1\n\n\n\n2"}), false, true),
+        // The hidden character is past everything the preview shows.
+        (
+            TruncatedScrubbed,
+            json!({"body": format!("{}\u{200b}", "x".repeat(5_000))}),
+            true,
+            true,
+        ),
+    ] {
+        let alert = recorded_alert(mode, args.clone()).await;
+        assert_eq!(alert.preview_truncated, truncated, "{alert:?}");
+        assert_eq!(alert.has_hidden_chars, hidden, "{alert:?}");
+        assert!(
+            !alert
+                .sanitized_args_preview
+                .contains(['\u{202e}', '\u{200b}'])
+        );
+        let body = notify::ntfy_body(&alert);
+        assert_eq!(body.contains(CUT), truncated, "{body}");
+        assert_eq!(body.contains(HIDDEN), hidden, "{body}");
+
+        // An unused token is not even minted.
+        let tokens = alert.quick_actions.as_ref().unwrap();
+        assert!(tokens.deny_token.is_some());
+        assert_eq!(
+            tokens.approve_once_token.is_some(),
+            !truncated && !hidden,
+            "{alert:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unshown_call_gets_no_approve_once_button_even_with_a_token() {
+    let (base, inbox) = mock_receiver().await;
+    let config = ChannelConfig::Ntfy {
+        base_url: base,
+        topic: "t".into(),
+        bearer_token: None,
+        priority: None,
+        tags: vec![],
+        allow_quick_actions: true,
+        egress: loopback(),
+    };
+    let dispatcher = HttpNotificationDispatcher::new().unwrap();
+    for (truncated, hidden) in [(true, false), (false, true)] {
+        let mut alert = sample_alert(false);
+        alert.preview_truncated = truncated;
+        alert.has_hidden_chars = hidden;
+        let url = Some(format!("{BASE_URL}/q"));
+        alert.quick_actions = Some(QuickActionTokens {
+            approve_once_url: url.clone(),
+            approve_once_token: Some(SecretString::new("mast_act_a")),
+            deny_url: url,
+            deny_token: Some(SecretString::new("mast_act_d")),
+        });
+        dispatcher.send(&config, &alert).await.unwrap();
+    }
+    for captured in wait_for(&inbox, 2).await {
+        let actions = header(&captured, "Actions");
+        assert!(!actions.contains("Approve Once"), "{actions}");
+        assert!(actions.contains("http, Deny, "), "{actions}");
+        assert!(actions.contains("view, Inspect, "), "{actions}");
     }
 }

@@ -1328,6 +1328,7 @@ async fn syncing_stores_annotations_records_drift_and_refuses_ambiguous_catalogs
         capability: "prompt:x".into(),
         call_hash: vec![0; 64],
         sanitized_args_json: "{}".into(),
+        full_args_enc: None,
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,

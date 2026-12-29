@@ -18,7 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::{ApiJson, role_on_vault};
 use crate::auth::{AuthUser, require_step_up};
-use crate::dto::approval_dto;
+use crate::dto::{ShowArgs, approval_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::vault_keys::audit_user;
@@ -48,7 +48,7 @@ pub async fn list(
         .list_approval_requests_for_approver(&auth.user.id, None)
         .await?
     {
-        let dto = approval_dto(&state, &approval).await?;
+        let dto = approval_dto(&state, &approval, ShowArgs::WhilePending).await?;
         if wanted.is_none_or(|w| dto["status"] == w.as_str()) {
             approvals.push(dto);
         }
@@ -200,9 +200,8 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let approval = owned_approval(&state, &auth, &id).await?;
-    Ok(Json(
-        json!({ "approval": approval_dto(&state, &approval).await? }),
-    ))
+    let dto = approval_dto(&state, &approval, ShowArgs::Always).await?;
+    Ok(Json(json!({ "approval": dto })))
 }
 
 #[derive(Deserialize)]
@@ -275,11 +274,23 @@ pub async fn decide(
         )
         .await?;
     }
-    decision_response(&state, &output).await
+    decision_response(&state, &output, ShowArgs::Always).await
 }
 
-async fn decision_response(state: &AppState, output: &DecideOutput) -> ApiResult<Json<Value>> {
-    let mut response = json!({ "approval": approval_dto(state, &output.approval).await? });
+async fn decision_response(
+    state: &AppState,
+    output: &DecideOutput,
+    show_args: ShowArgs,
+) -> ApiResult<Json<Value>> {
+    let approval = &output.approval;
+    let dto = match approval_dto(state, approval, show_args).await {
+        // The decision is made (a denial does not need intact arguments), so report it.
+        Err(_) if show_args != ShowArgs::Never => {
+            approval_dto(state, approval, ShowArgs::Never).await?
+        }
+        dto => dto?,
+    };
+    let mut response = json!({ "approval": dto });
     if let Some(lease_id) = &output.lease_id {
         response["lease_id"] = lease_id.to_string().into();
     }
@@ -351,7 +362,8 @@ pub async fn quick_decide(
         .await;
     match decided {
         // The decision's transaction already invalidated every sibling token.
-        Ok(output) => decision_response(&state, &output).await,
+        // Whoever can read the alert can use its token, and must not learn more from it.
+        Ok(output) => decision_response(&state, &output, ShowArgs::Never).await,
         Err(error) => {
             audit_quick_denied(&state, Some(&token), error.api_code()).await?;
             Err(match error {

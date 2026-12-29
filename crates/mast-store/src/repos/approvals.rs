@@ -100,9 +100,9 @@ impl ApprovalRepo for SqliteStore {
         let inserted = affected(
             sqlx::query(
                 "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, \
-                 approver_user_id, capability, call_hash, sanitized_args_json, status, \
-                 decision_scope, decided_by_user_id, decided_at, consumed_at, expires_at, \
-                 created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 approver_user_id, capability, call_hash, sanitized_args_json, full_args_enc, \
+                 status, decision_scope, decided_by_user_id, decided_at, consumed_at, \
+                 expires_at, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
                  WHERE EXISTS (SELECT 1 FROM services WHERE id = ? AND upstream_url IS ?)",
             )
             .bind(r.id.as_str())
@@ -113,6 +113,7 @@ impl ApprovalRepo for SqliteStore {
             .bind(&r.capability)
             .bind(&r.call_hash)
             .bind(&r.sanitized_args_json)
+            .bind(r.full_args_enc.as_ref().map(SecretBytes::expose_secret))
             .bind(r.status.as_str())
             .bind(r.decision_scope.map(|s| s.as_str()))
             .bind(r.decided_by_user_id.as_ref().map(|u| u.as_str()))
@@ -300,6 +301,18 @@ impl ApprovalRepo for SqliteStore {
             .await,
         )
         .map(|n| n > 0)
+    }
+
+    async fn purge_expired_full_args(&self, now_ms: i64) -> MastResult<u64> {
+        affected(
+            sqlx::query(
+                "UPDATE approval_requests SET full_args_enc = NULL \
+                 WHERE full_args_enc IS NOT NULL AND expires_at <= ?",
+            )
+            .bind(now_ms)
+            .execute(self.pool())
+            .await,
+        )
     }
 
     async fn create_lease(

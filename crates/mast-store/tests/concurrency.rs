@@ -4,6 +4,8 @@
 mod common;
 
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use common::*;
 use mast_core::*;
@@ -149,4 +151,42 @@ async fn concurrent_oauth_consume_returns_flow_once() {
         }
     }
     assert_eq!(wins, 1);
+}
+
+/// A client can disconnect while its handler waits for `BEGIN IMMEDIATE`. Whenever that
+/// happens, the abandoned transaction must not keep the write lock.
+async fn abandoned_writes_release_the_lock(s: SqliteStore) {
+    for round in 0..1_500_u32 {
+        // Busy polling reaches every await point; each round gives up after a few more polls.
+        let mut polls_left = round % 300;
+        let mut write = Box::pin(s.append_audit_event(audit_event("abandoned")));
+        std::future::poll_fn(|cx| {
+            if polls_left == 0 || write.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            polls_left -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+        drop(write);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            s.append_audit_event(audit_event("next")),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: the write lock was never released"))
+        .unwrap_or_else(|error| panic!("round {round}: {error}"));
+    }
+}
+
+#[tokio::test]
+async fn abandoned_writes_release_the_lock_in_memory() {
+    abandoned_writes_release_the_lock(store().await).await;
+}
+
+#[tokio::test]
+async fn abandoned_writes_release_the_lock_on_file_backed_wal() {
+    let db = TempDb::new();
+    abandoned_writes_release_the_lock(SqliteStore::connect(&db.url()).await.unwrap()).await;
 }

@@ -135,7 +135,7 @@ impl ServiceRepo for SqliteStore {
         if moved {
             // Approvers decided on calls to the previous endpoint.
             sqlx::query(
-                "UPDATE approval_requests SET status = 'expired' \
+                "UPDATE approval_requests SET status = 'expired', full_args_enc = NULL \
                  WHERE service_id = ? AND status = 'pending'",
             )
             .bind(s.id.as_str())
@@ -293,7 +293,7 @@ impl ServiceRepo for SqliteStore {
         }
         if moved || expire_approvals_and_leases {
             sqlx::query(
-                "UPDATE approval_requests SET status = 'expired' \
+                "UPDATE approval_requests SET status = 'expired', full_args_enc = NULL \
                  WHERE service_id = ? AND status = 'pending'",
             )
             .bind(s.id.as_str())
