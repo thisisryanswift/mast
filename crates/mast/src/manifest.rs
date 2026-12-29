@@ -179,8 +179,11 @@ async fn apply_vaults(
     Ok(())
 }
 
-/// Creates missing Services, and updates the hosts, path prefix and missing OAuth client of
-/// existing ones. Stored Credentials are never replaced.
+/// Creates missing Services, and updates the hosts and path prefix of existing ones.
+///
+/// An existing OAuth Service that has no upstream tokens yet also gets the manifest's OAuth
+/// client, which replaces one registered earlier. No other secret in the manifest is sent for a
+/// Service that exists, but the server drops tokens and static secrets if its hosts widen.
 async fn apply_services(
     session: &Session,
     wanted: &[ServiceAddArgs],
