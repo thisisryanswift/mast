@@ -115,6 +115,7 @@ impl World {
         let next = User {
             id: UserId::new(),
             username: "next".into(),
+            email: None,
             ..former
         };
         store.create_user(&next).await.unwrap();
