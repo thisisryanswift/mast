@@ -8,11 +8,11 @@ import { Alert } from "@/components/ui/alert";
 import { Field, Input } from "@/components/ui/input";
 import { useApi } from "@/app/ApiContext";
 import { useResource, type Resource } from "@/lib/hooks";
-import { errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
 import { createPasskey, isWebAuthnAvailable } from "@/lib/webauthn";
 import { cn } from "@/lib/cn";
 import type { MeResponse, PasskeyAuthenticatorType, PasskeyDto } from "@/lib/types";
+import { useAccountChange } from "./useAccountChange";
 
 const AUTHENTICATOR_TYPES: { value: PasskeyAuthenticatorType; label: string; hint: string }[] = [
   { value: "any", label: "Any Passkey", hint: "Synced password managers, device biometrics, or keys" },
@@ -35,9 +35,7 @@ export function PasskeysSection({
   const api = useApi();
   const [label, setLabel] = useState("");
   const [authType, setAuthType] = useState<PasskeyAuthenticatorType>("any");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { busy, error, notice, setNotice, attempt } = useAccountChange();
   const [deleting, setDeleting] = useState<PasskeyDto | null>(null);
   const webauthn = isWebAuthnAvailable();
   const passkeys = me.data?.passkeys ?? [];
@@ -45,19 +43,6 @@ export function PasskeysSection({
   useEffect(() => {
     onDirtyChange?.(busy);
   }, [busy, onDirtyChange]);
-
-  const attempt = async (change: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await change();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const register = (e: FormEvent) => {
     e.preventDefault();

@@ -9,9 +9,9 @@ import { Field, Input } from "@/components/ui/input";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
 import { useResource, type Resource } from "@/lib/hooks";
-import { errorMessage } from "@/lib/api";
 import { encodeQrMatrix } from "@/lib/qrcode";
 import type { MeResponse, TotpSetupResponse } from "@/lib/types";
+import { useAccountChange } from "./useAccountChange";
 
 function QrSvg({ value }: { value: string }) {
   const matrix = useMemo(() => {
@@ -126,9 +126,7 @@ export function TwoFactorSection({
   const [disabling, setDisabling] = useState(false);
   /** Typed for whichever of the two is open. */
   const [factorCode, setFactorCode] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { busy, error, notice, setError, setNotice, attempt } = useAccountChange();
 
   const mfa = me.data?.mfa;
   const enabled = mfa?.totp_enabled ?? false;
@@ -160,19 +158,6 @@ export function TwoFactorSection({
     setAckCodes(false);
     setNotice("Two-factor authentication is active and your recovery codes have been saved.");
     onDoneRecovery?.();
-  };
-
-  const attempt = async (change: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await change();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
   };
 
   const updateMfa = (change: Partial<NonNullable<MeResponse["mfa"]>>) =>
