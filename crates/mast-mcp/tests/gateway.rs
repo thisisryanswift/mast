@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Server, TestHook, create_agent, grant_for, json_body};
+use common::{Server, TestHook, approve_once, create_agent, grant_for, json_body};
 
 use mast_core::*;
 use mast_mcp::*;
@@ -16,13 +16,15 @@ async fn default_jit_hook_denies_without_a_coordinator() {
             vault: fixture.vault,
             capability: "review".into(),
             args: CallArgs::new(serde_json::json!({})),
+            summary_args: None,
             vault_locked: false,
+            may_hold: true,
         })
         .await
         .unwrap();
     assert!(matches!(
         result,
-        JitResolution::Denied { reason, cooldown_until: None }
+        JitResolution::Denied { reason, cooldown_until: None, approval_id: None }
             if reason == "human approval required (JIT coordinator not enabled)"
     ));
 }
@@ -74,7 +76,7 @@ impl Fixture {
         let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
         let keyring = Arc::new(VaultKeyRing::new());
         let oauth = Arc::new(OAuthManager::new(store.clone(), keyring.clone()).unwrap());
-        let hook = Arc::new(TestHook::default());
+        let hook = TestHook::new(&store);
         let gateway = McpGateway::new(store.clone(), keyring.clone(), oauth.clone(), hook.clone());
         let now = now_ms();
         let user = User {
@@ -1431,20 +1433,124 @@ async fn http_upstream_oauth_services_get_singleflight_refreshed_bearer_tokens()
     ));
 }
 
+/// Approves every call, but only once the Credential has expired or is about to.
+struct SlowHook {
+    store: Arc<SqliteStore>,
+    until: i64,
+}
+
+#[async_trait::async_trait]
+impl JitApprovalHook for SlowHook {
+    async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
+        let left = u64::try_from(self.until - now_ms()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(left + 5)).await;
+        Ok(approve_once(&self.store, &ctx).await)
+    }
+}
+
+#[tokio::test]
+async fn a_static_credential_is_checked_and_audited_as_of_the_end_of_the_hold() {
+    for expires in [true, false] {
+        let mut fixture = Fixture::new().await;
+        fixture.service.auth_mode = AuthMode::StaticBearer;
+        let service = &fixture.service;
+        fixture.store.update_service(service).await.unwrap();
+        let until = now_ms() + 300;
+        let expires_at = if expires { until } else { until + 60_000 };
+        let secret = StaticSecretPayload {
+            header_name: None,
+            value: "primary-access".into(),
+        };
+        let kind = CredentialKind::StaticSecret;
+        fixture
+            .oauth
+            .store_credential(service, kind, &secret, Some(expires_at), now_ms())
+            .await
+            .unwrap();
+        let gateway = McpGateway::new(
+            fixture.store.clone(),
+            fixture.keyring.clone(),
+            fixture.oauth.clone(),
+            Arc::new(SlowHook {
+                store: fixture.store.clone(),
+                until,
+            }),
+        );
+        let request = fixture.request(Method::POST, tool_call("review"));
+        assert!(request.now_ms < until, "valid when the call was made");
+        let reply = gateway.handle_streamable_http(request).await;
+        let calls = fixture.mock.calls.load(Ordering::SeqCst);
+        let events = fixture.store.list_all_audit_events_ordered().await.unwrap();
+        let event = events.last().unwrap();
+        assert_eq!(event.event_type, "mcp.tool_call");
+        assert!(event.occurred_at >= until, "recorded when it was decided");
+        if expires {
+            assert!(matches!(reply, Err(MastError::UpstreamAuth(_))));
+            assert_eq!((calls, event.decision), (0, AuditDecision::Deny));
+            // The approval is still good: once the Credential works, the same call runs on it.
+            let leases = async || {
+                let grant = &fixture.grant.id;
+                let leases = fixture.store.list_active_leases(grant, "review", now_ms());
+                leases.await.unwrap()
+            };
+            let lease = leases().await.pop().unwrap();
+            assert_eq!(lease.remaining_uses, Some(1));
+            let expires_at = Some(now_ms() + 60_000);
+            let stored = fixture
+                .oauth
+                .store_credential(service, kind, &secret, expires_at, now_ms())
+                .await
+                .unwrap();
+            // Its own hook asks for approval, which is not needed.
+            let request = fixture.request(Method::POST, tool_call("review"));
+            let retried = fixture.gateway.handle_streamable_http(request).await;
+            let retried = json_body(retried.unwrap()).await;
+            assert_eq!(retried["result"]["account"], "primary");
+            assert!(fixture.hook.calls.lock().await.is_empty());
+            assert!(leases().await.is_empty());
+            let events = fixture.store.list_all_audit_events_ordered().await.unwrap();
+            let allowed = events.last().unwrap();
+            assert_eq!(allowed.decision, AuditDecision::Allow);
+            assert_eq!(allowed.credential_id, Some(stored.id));
+            assert!(allowed.sanitized_meta_json.contains(lease.id.as_str()));
+        } else {
+            assert_eq!(
+                json_body(reply.unwrap()).await["result"]["account"],
+                "primary"
+            );
+            assert_eq!((calls, event.decision), (1, AuditDecision::Allow));
+        }
+    }
+}
+
 /// Approves every call, but only after withdrawing the Agent's access mid-hold.
 struct WithdrawingHook {
     store: Arc<SqliteStore>,
-    revoke_token: Option<AgentTokenId>,
+    withdrawn: Withdrawn,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Withdrawn {
+    Token,
+    Grant,
+    Service,
 }
 
 #[async_trait::async_trait]
 impl JitApprovalHook for WithdrawingHook {
     async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
-        match &self.revoke_token {
-            Some(id) => {
-                self.store.revoke_agent_token(id, now_ms()).await?;
+        match self.withdrawn {
+            Withdrawn::Token => {
+                for token in self.store.list_tokens_for_agent(&ctx.agent.id).await? {
+                    self.store.revoke_agent_token(&token.id, now_ms()).await?;
+                }
             }
-            None => {
+            Withdrawn::Grant => {
+                let mut grant = ctx.grant;
+                grant.revoked_at = Some(now_ms());
+                self.store.update_grant(&grant).await?;
+            }
+            Withdrawn::Service => {
                 let mut service = ctx.service;
                 service.enabled = false;
                 self.store.update_service(&service).await?;
@@ -1459,7 +1565,7 @@ impl JitApprovalHook for WithdrawingHook {
 
 #[tokio::test]
 async fn access_withdrawn_while_a_call_is_held_blocks_the_approved_call() {
-    for revoke in [true, false] {
+    for withdrawn in [Withdrawn::Token, Withdrawn::Grant, Withdrawn::Service] {
         let fixture = Fixture::new().await;
         fixture
             .seed_tokens(
@@ -1469,33 +1575,27 @@ async fn access_withdrawn_while_a_call_is_held_blocks_the_approved_call() {
                 now_ms() + 3_600_000,
             )
             .await;
-        let token_id = fixture
-            .store
-            .list_tokens_for_agent(&fixture.agent.id)
-            .await
-            .unwrap()[0]
-            .id
-            .clone();
         let gateway = McpGateway::new(
             fixture.store.clone(),
             fixture.keyring.clone(),
             fixture.oauth.clone(),
             Arc::new(WithdrawingHook {
                 store: fixture.store.clone(),
-                revoke_token: revoke.then_some(token_id),
+                withdrawn,
             }),
         );
-        let reply = json_body(
-            gateway
-                .handle_streamable_http(fixture.request(Method::POST, tool_call("review")))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(
-            reply["result"]["structuredContent"]["mast_error"], "policy_denied",
-            "revoke_token={revoke}: {reply}"
-        );
+        let reply = gateway
+            .handle_streamable_http(fixture.request(Method::POST, tool_call("review")))
+            .await;
+        // Not a tool result: any other request of this Agent would fail like that, too.
+        let error = reply.err().expect("refused");
+        let expected = match withdrawn {
+            Withdrawn::Token => matches!(error, MastError::Unauthorized(_)),
+            Withdrawn::Grant | Withdrawn::Service => matches!(error, MastError::Forbidden(_)),
+        };
+        assert!(expected, "{withdrawn:?}: {error:?}");
+        let events = fixture.store.list_all_audit_events_ordered().await.unwrap();
+        assert_eq!(events.last().unwrap().decision, AuditDecision::Deny);
         assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
     }
 }
@@ -1686,8 +1786,8 @@ async fn a_held_call_never_sends_new_credentials_to_the_previous_endpoint() {
     .await;
     assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0, "{reply}");
     assert_eq!(
-        reply["result"]["structuredContent"]["mast_error"], "policy_denied",
-        "{reply}"
+        reply["result"]["structuredContent"],
+        json!({"mast_error": "policy_denied", "reason": "Service endpoint changed"})
     );
 
     // The same holds for any request that loaded the Service before it moved.
@@ -2161,8 +2261,8 @@ async fn a_held_call_is_refused_if_egress_was_narrowed_meanwhile() {
     let request = fixture.request(Method::POST, tool_call("review"));
     let reply = json_body(gateway.handle_streamable_http(request).await.unwrap()).await;
     assert_eq!(
-        reply["result"]["structuredContent"]["mast_error"], "policy_denied",
-        "{reply}"
+        reply["result"]["structuredContent"],
+        json!({"mast_error": "policy_denied", "reason": "Service endpoint changed"})
     );
     assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
 }

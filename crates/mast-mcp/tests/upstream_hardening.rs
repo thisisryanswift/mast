@@ -80,7 +80,7 @@ impl Fixture {
             store.clone(),
             keyring.clone(),
             oauth.clone(),
-            Arc::new(TestHook::default()),
+            TestHook::new(&store),
         ));
         let now = now_ms();
         let user = User {

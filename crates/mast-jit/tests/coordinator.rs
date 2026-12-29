@@ -9,7 +9,7 @@ use mast_store::*;
 use serde_json::json;
 
 #[tokio::test]
-async fn inline_approval_within_hold_window_returns_approved_and_consumes_single_use_lease() {
+async fn inline_approval_within_hold_window_names_its_unspent_lease() {
     let h = harness(Options {
         hold_window: Duration::from_millis(500),
         ..Default::default()
@@ -56,25 +56,11 @@ async fn inline_approval_within_hold_window_returns_approved_and_consumes_single
         other => panic!("expected ApprovedInline, got {other:?}"),
     }
 
-    // Replay of the exact same call must not find a usable lease.
+    // Whoever runs the call spends the Lease, after rechecking what may have changed.
     let hash = h.call_hash("delete_dns", &args);
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let stored = h
-        .store
-        .get_approval_request(&decided.approval.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.status, ApprovalStatus::Consumed);
-
-    let types = h.audit_types().await;
-    assert_eq!(types, vec!["approval.requested", "approval.decided"]);
+    let claim = async || h.claim("delete_dns", &hash, now_ms()).await;
+    assert_eq!(claim().await.map(|lease| lease.id), decided.lease_id);
+    assert!(claim().await.is_none());
 }
 
 #[tokio::test]
@@ -89,12 +75,12 @@ async fn hold_window_expiry_returns_pending_ticket_and_later_approval_allows_exa
         .await
         .unwrap();
     assert!(started.elapsed() >= Duration::from_millis(50));
-    let JitOutcome::PendingTicket {
+    let JitOutcome::PendingTicket(PendingApproval {
         approval_id,
         review_path,
         expires_at,
         retry_hint,
-    } = outcome
+    }) = outcome
     else {
         panic!("expected PendingTicket, got {outcome:?}");
     };
@@ -126,38 +112,15 @@ async fn hold_window_expiry_returns_pending_ticket_and_later_approval_allows_exa
 
     let hash = h.call_hash("delete_dns", &args);
     let tampered = h.call_hash("delete_dns", &json!({"zone": "example.com", "record": "*"}));
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "delete_dns", &tampered, now_ms())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(h.claim("delete_dns", &tampered, now_ms()).await.is_none());
     let lease = h
-        .coordinator
-        .consume_approved_call(&h.grant.id, "delete_dns", &hash, now_ms())
+        .claim("delete_dns", &hash, now_ms())
         .await
-        .unwrap()
         .expect("first retry succeeds");
     assert_eq!(lease.id, lease_id);
     assert_eq!(lease.remaining_uses, Some(0));
     assert!(lease.expires_at <= now_ms() + ONCE_LEASE_WINDOW_MS);
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "delete_dns", &hash, now_ms())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        h.store
-            .get_approval_request(&approval_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        ApprovalStatus::Consumed
-    );
+    assert!(h.claim("delete_dns", &hash, now_ms()).await.is_none());
 }
 
 #[tokio::test]
@@ -197,32 +160,18 @@ async fn ttl_lease_allows_repeated_calls_until_expiry() {
     for zone in ["a.example", "b.example", "c.example"] {
         let hash = h.call_hash("list_records", &json!({"zone": zone}));
         let lease = h
-            .store
-            .try_consume_matching_lease(&h.grant.id, "list_records", &hash, now + 1_000)
+            .claim("list_records", &hash, now + 1_000)
             .await
-            .unwrap()
             .expect("lease reusable");
         assert_eq!(lease.remaining_uses, None);
         assert_eq!(Some(lease.id), out.lease_id);
     }
     // Other capabilities are not covered.
     let other = h.call_hash("delete_dns", &json!({}));
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "delete_dns", &other, now + 1_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(h.claim("delete_dns", &other, now + 1_000).await.is_none());
     // Expired after ttl.
     let hash = h.call_hash("list_records", &json!({"zone": "a.example"}));
-    assert!(
-        h.store
-            .try_consume_matching_lease(&h.grant.id, "list_records", &hash, now + 60_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(h.claim("list_records", &hash, now + 60_000).await.is_none());
 }
 
 #[tokio::test]
@@ -399,10 +348,7 @@ async fn denial_blocks_identical_call_during_cooldown_without_dispatching() {
         .request_approval(h.input("delete_dns", args), denied_at + 300_001)
         .await
         .unwrap();
-    assert!(
-        matches!(later, JitOutcome::PendingTicket { .. }),
-        "{later:?}"
-    );
+    assert!(matches!(later, JitOutcome::PendingTicket(_)), "{later:?}");
 }
 
 #[tokio::test]
@@ -693,7 +639,9 @@ async fn concurrent_identical_calls_share_one_ticket_and_one_alert() {
     let mut tickets = std::collections::HashSet::new();
     for call in calls {
         match call.await.unwrap().unwrap() {
-            JitOutcome::PendingTicket { approval_id, .. } => tickets.insert(approval_id),
+            JitOutcome::PendingTicket(PendingApproval { approval_id, .. }) => {
+                tickets.insert(approval_id)
+            }
             other => panic!("expected PendingTicket, got {other:?}"),
         };
     }
@@ -1023,7 +971,7 @@ async fn summary_arguments_replace_the_exact_ones_everywhere_but_for_approvers()
     let mut input = h.input("secret:checkout", args.clone());
     input.summary_args = Some(json!({ "reason_length": 17 }));
     assert!(!format!("{input:?}").contains("pager"));
-    let JitOutcome::PendingTicket { approval_id, .. } = h
+    let JitOutcome::PendingTicket(PendingApproval { approval_id, .. }) = h
         .coordinator
         .request_approval(input, now_ms())
         .await
@@ -1350,11 +1298,7 @@ async fn an_approval_for_one_zero_does_not_cover_another() {
             .unwrap();
         let claim = async |zero: &str| {
             let hash = h.call_hash("scroll", &args(zero));
-            h.coordinator
-                .consume_approved_call(&h.grant.id, "scroll", &hash, now_ms())
-                .await
-                .unwrap()
-                .is_some()
+            h.claim("scroll", &hash, now_ms()).await.is_some()
         };
         for other in zeros.into_iter().filter(|zero| *zero != approved) {
             assert!(!claim(other).await, "{approved} covered {other}");
@@ -1411,7 +1355,7 @@ async fn a_held_call_ends_with_its_request() {
     };
     let (outcome, ()) = tokio::join!(call, held);
     assert!(
-        matches!(outcome.as_ref().unwrap(), JitOutcome::Denied { reason, cooldown_until: None }
+        matches!(outcome.as_ref().unwrap(), JitOutcome::Denied { reason, cooldown_until: None, .. }
             if reason.contains("expired")),
         "{outcome:?}"
     );
@@ -1461,11 +1405,7 @@ async fn the_exact_capability_exists_only_in_the_sealed_call() {
             .unwrap();
         let claim = async |capability: &str| {
             let hash = h.call_hash(capability, &args);
-            h.coordinator
-                .consume_approved_call(&h.grant.id, capability, &hash, now_ms())
-                .await
-                .unwrap()
-                .is_some()
+            h.claim(capability, &hash, now_ms()).await.is_some()
         };
         assert!(!claim(other).await);
         assert!(!claim(&stored.capability).await);
@@ -1477,4 +1417,35 @@ async fn the_exact_capability_exists_only_in_the_sealed_call() {
             assert!(rules.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn a_call_that_may_not_be_held_gets_its_ticket_at_once() {
+    let h = harness(Options {
+        hold_window: Duration::from_secs(60),
+        ..Default::default()
+    })
+    .await;
+    h.add_default_ntfy().await;
+    let mut stream = h.coordinator.subscribe_stream();
+    let mut tickets = Vec::new();
+    // Also when it joins a request that is pending already.
+    for _ in 0..2 {
+        let input = JitRequestInput {
+            may_hold: false,
+            ..h.input("delete_dns", json!({"id": 7}))
+        };
+        let outcome = h.coordinator.request_approval(input, now_ms());
+        let outcome = tokio::time::timeout(Duration::from_secs(10), outcome).await;
+        let JitOutcome::PendingTicket(ticket) = outcome.expect("held").unwrap() else {
+            panic!("expected PendingTicket");
+        };
+        assert_eq!(h.coordinator.hold_until_ms(&ticket.approval_id), None);
+        tickets.push(ticket);
+    }
+    assert_eq!(tickets[0], tickets[1]);
+    // Approvers hear of it like of any other.
+    h.dispatcher.wait_for(1).await;
+    let created = stream.recv().await.unwrap();
+    assert_eq!(created.approval_id, tickets[0].approval_id);
 }

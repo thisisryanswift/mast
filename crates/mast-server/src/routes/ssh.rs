@@ -9,11 +9,9 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, StatusCode};
-use mast_broker::SshSignRequest;
+use mast_access::agent::bearer_token;
+use mast_broker::{Checkout, CheckoutRequest, SshSignRequest};
 use mast_core::*;
-use mast_jit::{JitOutcome, JitRequestInput};
-use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy};
-use mast_store::{ApprovalRepo, GrantRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -25,7 +23,6 @@ use crate::state::AppState;
 
 const SSH_MIN_TTL: u64 = 60;
 const SSH_MAX_TTL: u64 = 900;
-const CHECKOUT_CAPABILITY: &str = "secret:checkout";
 
 /// `GET /api/v1/services/{id}/ssh/ca-pubkey`: owning human session OR granted Agent.
 pub async fn ca_pubkey(
@@ -106,131 +103,35 @@ pub async fn checkout(
     let path = format!("/api/v1/services/{id}/secret/checkout");
     let agent = authenticate_agent(&state, &headers, &path, now).await?;
     let (vault, service, grant) = granted_service_by_id(&state, &agent, &id, now).await?;
-    let reason = body.reason;
-    let checkout = |approved: bool| {
-        let state = state.clone();
-        let (agent, vault, service, grant, reason) = (
-            agent.clone(),
-            vault.clone(),
-            service.clone(),
-            grant.clone(),
-            reason.clone(),
-        );
-        async move {
-            let result = state
-                .secret_broker
-                .checkout_break_glass(
-                    &agent,
-                    &vault,
-                    &service,
-                    &grant,
-                    &reason,
-                    approved,
-                    now_ms(),
-                )
-                .await
-                .map_err(broker_error)?;
-            let value = serde_json::to_value(&result).map_err(|_| ApiError::internal())?;
-            ApiResult::Ok((StatusCode::OK, Json(value)).into_response())
-        }
-    };
-    let config: Value = serde_json::from_str(&service.config_json).unwrap_or(Value::Null);
-    let enabled = config["allow_break_glass_checkout"].as_bool() == Some(true);
-    if !enabled
-        || reason.trim().is_empty()
-        || reason.len() > 4096
-        || reason.chars().any(char::is_control)
-    {
-        // The broker re-checks, audits the refusal, and fails closed (403 / 422)
-        // before any approval request or notification is created.
-        return checkout(false).await;
-    }
-    let args = json!({ "reason": reason });
-    let rules = state.store.list_policy_rules(&grant.id).await?;
-    let decision = evaluate_policy(PolicyInput {
-        grant: Some(&grant),
-        rules: &rules,
-        active_lease: None,
-        capability: CHECKOUT_CAPABILITY,
-        args: &args,
+    let request = CheckoutRequest {
+        token: &bearer_token(&headers).ok_or_else(ApiError::agent_unauthorized)?,
+        agent: &agent,
+        vault: &vault,
+        service: &service,
+        grant: &grant,
+        reason: &body.reason,
         now_ms: now,
-    });
-    match decision {
-        PolicyDecision::Allow { .. } | PolicyDecision::Deny { .. } => checkout(false).await,
-        PolicyDecision::Ask { .. } => {
-            let call_hash = compute_call_hash(
-                agent.id.as_str(),
-                service.id.as_str(),
-                CHECKOUT_CAPABILITY,
-                &args,
-            );
-            let has_lease = state
-                .store
-                .list_active_leases(&grant.id, CHECKOUT_CAPABILITY, now)
-                .await?
-                .iter()
-                .any(|lease| {
-                    lease
-                        .call_hash
-                        .as_deref()
-                        .is_none_or(|hash| hash == call_hash.as_slice())
-                });
-            if has_lease {
-                // The broker atomically consumes the matching Lease.
-                return checkout(false).await;
-            }
-            // The caller-controlled reason could contain secret material: approvers can read
-            // it, but history and alerts only get its length.
-            let outcome = state
-                .jit
-                .request_approval(
-                    JitRequestInput {
-                        grant: grant.clone(),
-                        agent: agent.clone(),
-                        service: service.clone(),
-                        vault: vault.clone(),
-                        capability: CHECKOUT_CAPABILITY.into(),
-                        args: CallArgs::new(args),
-                        summary_args: Some(json!({ "reason_length": reason.len() })),
-                    },
-                    now,
-                )
-                .await?;
-            match outcome {
-                JitOutcome::ApprovedInline { .. } => {
-                    // The hold can last a minute: the token may have lapsed meanwhile. The
-                    // broker re-checks everything else, but never sees the token.
-                    let current = authenticate_agent(&state, &headers, &path, now_ms()).await?;
-                    if current.id != agent.id {
-                        return Err(ApiError::agent_unauthorized());
-                    }
-                    checkout(true).await
-                }
-                JitOutcome::PendingTicket {
-                    approval_id,
-                    review_path,
-                    expires_at,
-                    retry_hint,
-                } => Ok((
-                    StatusCode::ACCEPTED,
-                    Json(json!({
-                        "status": "pending_approval",
-                        "approval_id": approval_id,
-                        "review_path": review_path,
-                        "expires_at": expires_at,
-                        "retry_hint": retry_hint,
-                    })),
-                )
-                    .into_response()),
-                JitOutcome::Denied { .. } => Err(ApiError::forbidden("Checkout denied")),
-                JitOutcome::RateLimited { reason } => Err(ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limited",
-                    reason,
-                )),
-            }
-        }
-    }
+    };
+    let checkout = state
+        .secret_broker
+        .checkout_break_glass(&*state.jit, request)
+        .await
+        .map_err(broker_error)?;
+    Ok(match checkout {
+        // Serialized directly: a `Value` would leave copies of the secrets in memory.
+        Checkout::Released(login) => (StatusCode::OK, Json(login)).into_response(),
+        Checkout::PendingApproval(approval) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "pending_approval",
+                "approval_id": approval.approval_id,
+                "review_path": approval.review_path,
+                "expires_at": approval.expires_at,
+                "retry_hint": approval.retry_hint,
+            })),
+        )
+            .into_response(),
+    })
 }
 
 /// Broker refusals map onto the API envelope. A missing Credential is reported as a

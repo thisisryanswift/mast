@@ -9,8 +9,8 @@ use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
     ActorKind, Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest,
     ApprovalRequestId, ApprovalStatus, AuditDecision, AuditEventId, CallArgs, DecisionScope,
-    EphemeralLease, Grant, GrantId, LeaseId, MastError, MastResult, NewAuditEvent, PolicyEffect,
-    PolicyRule, PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId, Vault, VaultId,
+    EphemeralLease, Grant, LeaseId, MastError, MastResult, NewAuditEvent, PolicyEffect, PolicyRule,
+    PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId, Vault, VaultId,
     VaultLockPolicy, canonical_json_string,
 };
 use mast_crypto::Key256;
@@ -98,6 +98,8 @@ pub struct JitRequestInput {
     /// Scrubbed and shown in place of `args` in history and alerts, if even scrubbed `args`
     /// would say too much there.
     pub summary_args: Option<Value>,
+    /// Whether to wait for an inline decision. If not, the ticket is returned at once.
+    pub may_hold: bool,
 }
 
 impl fmt::Debug for JitRequestInput {
@@ -107,27 +109,38 @@ impl fmt::Debug for JitRequestInput {
             .field("agent", &self.agent.id)
             .field("service", &self.service.id)
             .field("vault", &self.vault.id)
-            .field("capability", &self.capability)
+            .field(
+                "capability",
+                &mast_policy::safe_capability(&self.capability),
+            )
             .field("args", &self.args)
             .finish_non_exhaustive()
     }
 }
 
+/// The ticket an Agent gets for a call nobody has decided about yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub approval_id: ApprovalRequestId,
+    pub review_path: String,
+    pub expires_at: i64,
+    pub retry_hint: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JitOutcome {
+    /// Approved, with a Lease that is still to be claimed. There may be none left if the
+    /// approval also added an `allow` Policy Rule.
     ApprovedInline {
         approval_id: ApprovalRequestId,
         lease_id: Option<LeaseId>,
     },
-    PendingTicket {
-        approval_id: ApprovalRequestId,
-        review_path: String,
-        expires_at: i64,
-        retry_hint: String,
-    },
+    PendingTicket(PendingApproval),
     Denied {
         reason: String,
         cooldown_until: Option<i64>,
+        /// The request that this was decided by, unless there never was one.
+        approval_id: Option<ApprovalRequestId>,
     },
     RateLimited {
         reason: String,
@@ -336,6 +349,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             capability,
             args,
             summary_args,
+            may_hold,
         } = input;
         let shown_capability = mast_policy::safe_capability(&capability);
         let audit =
@@ -374,6 +388,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 return Ok(JitOutcome::Denied {
                     reason: format!("the arguments are too large for approval: {limit}"),
                     cooldown_until: None,
+                    approval_id: None,
                 });
             }
         };
@@ -406,6 +421,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             return Ok(JitOutcome::Denied {
                 reason: "an identical call was denied recently; cooldown in effect".into(),
                 cooldown_until: Some(cooldown_until),
+                approval_id: Some(denied.id),
             });
         }
 
@@ -426,11 +442,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
             let now = mast_core::now_ms().max(now_ms);
             now.saturating_add(hold_window_ms).min(approval.expires_at)
         };
+        let register = |approval: &ApprovalRequest| {
+            may_hold.then(|| {
+                HoldGuard::register(&self.active_holds, &approval.id, hold_until(approval))
+            })
+        };
         let (approval, _hold) = match existing {
             Some(approval) => {
                 drop(ticket_guard);
-                let hold =
-                    HoldGuard::register(&self.active_holds, &approval.id, hold_until(&approval));
+                let hold = register(&approval);
                 (approval, hold)
             }
             None => {
@@ -514,8 +534,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     .await?;
 
                 // Visible to live streams before any alert or event goes out.
-                let hold =
-                    HoldGuard::register(&self.active_holds, &approval.id, hold_until(&approval));
+                let hold = register(&approval);
 
                 // 6. Fire-and-forget alerts to every approver of the Vault.
                 let approvers = self.approvers(&vault).await?;
@@ -559,6 +578,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
         let deadline = started
             + Duration::from_millis(hold_ms.max(0).unsigned_abs()).min(self.config.hold_window);
         let decided = loop {
+            if !may_hold {
+                break None;
+            }
             match tokio::time::timeout_at(deadline, events.recv()).await {
                 Ok(Ok(event)) if event.approval_id == approval.id => {
                     break Some((event.status, event.decision_scope, event.decided_at));
@@ -595,13 +617,20 @@ impl<S: Store + 'static> JitCoordinator<S> {
             let denied = |reason: &str, cooldown_until| JitOutcome::Denied {
                 reason: reason.into(),
                 cooldown_until,
+                approval_id: Some(approval.id.clone()),
             };
             return Ok(match status {
                 ApprovalStatus::Approved => {
-                    let at = now_ms + elapsed_ms(started);
-                    let lease = self
-                        .consume_approved_call(&grant.id, &capability, &call_hash, at)
+                    // Only named here. Whoever runs the call spends it, after rechecking what
+                    // may have changed during the hold.
+                    let at = mast_core::now_ms().max(now_ms);
+                    let leases = self
+                        .store
+                        .list_active_leases(&grant.id, &capability, at)
                         .await?;
+                    let lease = leases
+                        .into_iter()
+                        .find(|lease| lease.approval_request_id == approval.id);
                     if lease.is_none() && scope != Some(DecisionScope::PromoteAllow) {
                         denied("approved lease is no longer available", None)
                     } else {
@@ -629,36 +658,12 @@ impl<S: Store + 'static> JitCoordinator<S> {
              argument requires a new approval.",
             self.config.review_url(&approval.id)
         );
-        Ok(JitOutcome::PendingTicket {
+        Ok(JitOutcome::PendingTicket(PendingApproval {
             approval_id: approval.id,
             review_path,
             expires_at: approval.expires_at,
             retry_hint,
-        })
-    }
-
-    /// Atomically claims one use of a Lease matching this exact call (used for the
-    /// inline path and for idempotent retries after a `PendingTicket`). When a
-    /// single-use Lease is exhausted its Approval Request is marked `consumed`.
-    pub async fn consume_approved_call(
-        &self,
-        grant_id: &GrantId,
-        capability: &str,
-        call_hash: &[u8],
-        now_ms: i64,
-    ) -> MastResult<Option<EphemeralLease>> {
-        let lease = self
-            .store
-            .try_consume_matching_lease(grant_id, capability, call_hash, now_ms)
-            .await?;
-        if let Some(lease) = &lease
-            && lease.remaining_uses == Some(0)
-        {
-            self.store
-                .mark_approval_consumed(&lease.approval_request_id, now_ms)
-                .await?;
-        }
-        Ok(lease)
+        }))
     }
 
     /// Applies an authenticated User's decision to a pending Approval Request.
@@ -1197,10 +1202,6 @@ fn args_preview(sanitized: &Value) -> String {
         preview.push('…');
     }
     preview
-}
-
-fn elapsed_ms(started: Instant) -> i64 {
-    i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
 fn delivery_failed_event(

@@ -56,7 +56,7 @@ async fn concurrent_single_use_lease(s: SqliteStore) {
             capability: "delete_dns".to_string(),
             call_hash: Some(call_hash.clone()),
             remaining_uses: Some(1),
-            expires_at: T0 + 60_000,
+            expires_at: FAR_FUTURE,
             revoked_at: None,
             created_at: T0,
         },
@@ -70,13 +70,9 @@ async fn concurrent_single_use_lease(s: SqliteStore) {
     let tasks: Vec<_> = (0..10)
         .map(|_| {
             let s = Arc::clone(&s);
-            let grant_id = f.grant.id.clone();
+            let grant = f.grant.clone();
             let call_hash = Arc::clone(&call_hash);
-            tokio::spawn(async move {
-                s.try_consume_matching_lease(&grant_id, "delete_dns", &call_hash, T0)
-                    .await
-                    .unwrap()
-            })
+            tokio::spawn(async move { claim_any(&s, &grant, "delete_dns", &call_hash, T0).await })
         })
         .collect();
     let mut wins = 0;

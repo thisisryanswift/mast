@@ -782,7 +782,7 @@ async fn leases_prefer_exact_call_and_respect_ttl_and_revocation() {
         capability: "delete_dns".to_string(),
         call_hash: None,
         remaining_uses: None,
-        expires_at: T0 + 1000,
+        expires_at: FAR_FUTURE,
         revoked_at: None,
         created_at: T0,
     };
@@ -811,20 +811,16 @@ async fn leases_prefer_exact_call_and_respect_ttl_and_revocation() {
         2
     );
 
-    let first = s
-        .try_consume_matching_lease(&f.grant.id, "delete_dns", &[1; 64], T0)
+    let first = claim_any(&s, &f.grant, "delete_dns", &[1; 64], T0)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(first.id, exact.id, "exact call-bound lease preferred");
     assert_eq!(first.remaining_uses, Some(0));
 
     // Exhausted exact lease falls through to the unlimited TTL lease.
     for _ in 0..3 {
-        let next = s
-            .try_consume_matching_lease(&f.grant.id, "delete_dns", &[1; 64], T0)
+        let next = claim_any(&s, &f.grant, "delete_dns", &[1; 64], T0)
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(next.id, ttl.id);
         assert_eq!(next.remaining_uses, None);
@@ -838,17 +834,341 @@ async fn leases_prefer_exact_call_and_respect_ttl_and_revocation() {
     );
 
     assert!(
-        s.try_consume_matching_lease(&f.grant.id, "delete_dns", &[1; 64], T0 + 1000)
+        claim_any(&s, &f.grant, "delete_dns", &[1; 64], FAR_FUTURE)
             .await
-            .unwrap()
             .is_none(),
         "expired leases never match"
     );
     assert!(
-        s.try_consume_matching_lease(&f.grant.id, "other_tool", &[1; 64], T0)
+        claim_any(&s, &f.grant, "other_tool", &[1; 64], T0)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_claim_only_ever_spends_one_of_its_candidates() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let stranger = fixture(&s, "bob").await;
+    let url = f.service.upstream_url.as_deref();
+    let hash = vec![1; 64];
+    let mut leases = Vec::new();
+    for expires_at in [FAR_FUTURE, FAR_FUTURE + 1] {
+        let req = approval(&f.grant, &f.user.id, hash.clone());
+        s.create_approval_request(&req, url).await.unwrap();
+        let lease = EphemeralLease {
+            id: LeaseId::new(),
+            approval_request_id: req.id,
+            grant_id: f.grant.id.clone(),
+            capability: "delete_dns".to_string(),
+            call_hash: Some(hash.clone()),
+            remaining_uses: Some(1),
+            expires_at,
+            revoked_at: None,
+            created_at: T0,
+        };
+        s.create_lease(&lease, url).await.unwrap();
+        leases.push(lease);
+    }
+    let [other, wanted] = leases.try_into().unwrap();
+    let left = async || {
+        let left = s.list_active_leases(&f.grant.id, "delete_dns", T0).await;
+        left.unwrap()
+    };
+    let good = new_token(&s, &f.agent.id, None).await;
+    let expired = new_token(&s, &f.agent.id, Some(T0 + 1)).await;
+    let revoked = new_token(&s, &f.agent.id, None).await;
+    assert!(s.revoke_agent_token(&revoked, T0).await.unwrap());
+    let foreign = new_token(&s, &stranger.agent.id, None).await;
+    let named = [lease_ref(&wanted)];
+    let ask = rule(&f.grant.id, "delete_dns", PolicyEffect::Ask, 0);
+    s.append_policy_rule(&ask).await.unwrap();
+    let rules = [ask.clone()];
+    let claim = LeaseClaim {
+        leases: &named,
+        token_id: &good,
+        grant: &f.grant,
+        service: &f.service,
+        rules: &rules,
+        capability: "delete_dns",
+        call_hash: &hash,
+        now_ms: T0,
+    };
+
+    // Every part has to match. The other Lease would match the call, but is no candidate.
+    let mixed = [LeaseRef {
+        lease_id: wanted.id.clone(),
+        approval_id: other.approval_request_id.clone(),
+    }];
+    let unknown = [LeaseRef {
+        lease_id: LeaseId::new(),
+        approval_id: wanted.approval_request_id.clone(),
+    }];
+    let edited = [PolicyRule {
+        constraints_json: r#"{"arg_equals":{"zone":"a"}}"#.into(),
+        ..ask.clone()
+    }];
+    let recreated = [PolicyRule {
+        id: PolicyRuleId::new(),
+        ..ask
+    }];
+    let no_token = AgentTokenId::new();
+    #[rustfmt::skip]
+    let refused = [
+        ("no candidate", LeaseClaim { leases: &[], ..claim }),
+        ("unknown Lease", LeaseClaim { leases: &unknown, ..claim }),
+        ("other approval", LeaseClaim { leases: &mixed, ..claim }),
+        ("other Grant", LeaseClaim { grant: &stranger.grant, ..claim }),
+        ("other Service", LeaseClaim { service: &stranger.service, ..claim }),
+        ("no Policy Rules", LeaseClaim { rules: &[], ..claim }),
+        ("edited Policy Rule", LeaseClaim { rules: &edited, ..claim }),
+        ("recreated Policy Rule", LeaseClaim { rules: &recreated, ..claim }),
+        ("other capability", LeaseClaim { capability: "other_tool", ..claim }),
+        ("other call", LeaseClaim { call_hash: &[9; 64], ..claim }),
+        ("expired Lease", LeaseClaim { now_ms: FAR_FUTURE + 1, ..claim }),
+        ("unknown token", LeaseClaim { token_id: &no_token, ..claim }),
+        ("expired token", LeaseClaim { token_id: &expired, ..claim }),
+        ("revoked token", LeaseClaim { token_id: &revoked, ..claim }),
+        ("other Agent's token", LeaseClaim { token_id: &foreign, ..claim }),
+    ];
+    for (case, claim) in refused {
+        assert!(s.claim_lease(claim).await.unwrap().is_none(), "{case}");
+        assert_eq!(left().await.len(), 2, "{case}");
+    }
+    for ended in [
+        Grant {
+            revoked_at: Some(T0),
+            ..f.grant.clone()
+        },
+        Grant {
+            expires_at: Some(T0 + 1),
+            ..f.grant.clone()
+        },
+        Grant {
+            unknown_tool_action: UnknownToolAction::Ask,
+            ..f.grant.clone()
+        },
+    ] {
+        s.update_grant(&ended).await.unwrap();
+        assert!(s.claim_lease(claim).await.unwrap().is_none());
+        assert_eq!(left().await.len(), 2);
+    }
+    s.update_grant(&f.grant).await.unwrap();
+    #[rustfmt::skip]
+    let changed = [
+        Service { enabled: false, ..f.service.clone() },
+        Service { auth_mode: AuthMode::None, ..f.service.clone() },
+        Service { config_json: r#"{"allow_loopback":true}"#.into(), ..f.service.clone() },
+    ];
+    for service in changed {
+        s.update_service(&service).await.unwrap();
+        assert!(s.claim_lease(claim).await.unwrap().is_none());
+        assert_eq!(left().await.len(), 2);
+    }
+    // What does not concern the call may change.
+    let renamed = Service {
+        display_name: "Renamed".into(),
+        ..f.service.clone()
+    };
+    s.update_service(&renamed).await.unwrap();
+
+    let claimed = s.claim_lease(claim).await.unwrap().unwrap();
+    assert_eq!(claimed.id, wanted.id);
+    assert_eq!(claimed.remaining_uses, Some(0));
+    assert!(s.claim_lease(claim).await.unwrap().is_none(), "used up");
+    assert_eq!(left().await.len(), 1);
+    assert_eq!(left().await[0].id, other.id);
+    s.revoke_leases_for_grant(&f.grant.id, T0).await.unwrap();
+    let both = [lease_ref(&other), lease_ref(&wanted)];
+    let claim = LeaseClaim {
+        leases: &both,
+        ..claim
+    };
+    assert!(s.claim_lease(claim).await.unwrap().is_none(), "revoked");
+}
+
+/// The rows of `f`, but granted by `granter`.
+async fn regrant(s: &SqliteStore, f: &Fixture, granter: &UserId) -> Grant {
+    s.delete_grant(&f.grant.id).await.unwrap();
+    let grant = Grant {
+        granted_by_user_id: granter.clone(),
+        ..f.grant.clone()
+    };
+    s.create_grant(&grant).await.unwrap();
+    grant
+}
+
+/// The same as `mast_access::agent::grant_is_effective`, and the granter has to be enabled.
+#[tokio::test]
+async fn a_claim_needs_a_granter_who_may_still_grant_the_agent() {
+    use VaultMemberRole::*;
+    let db = TempDb::new();
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
+    let raw = sqlx::SqlitePool::connect(&db.url()).await.unwrap();
+    let f = fixture(&s, "alice").await;
+    let bob = user("bob");
+    s.create_user(&bob).await.unwrap();
+    let hash = vec![1; 64];
+    // Alice owns the Vault and the Agent. Bob owns another Agent.
+    let bobs = agent(&bob.id, "bobs");
+    s.create_agent(&bobs).await.unwrap();
+    let foreign = regrant(&s, &f, &bob.id).await;
+    let own = Grant {
+        id: GrantId::new(),
+        agent_id: bobs.id.clone(),
+        ..foreign.clone()
+    };
+    s.create_grant(&own).await.unwrap();
+
+    for (role, may_grant_foreign, may_grant_own) in [
+        (Some(Owner), true, true),
+        (Some(Editor), true, true),
+        (Some(Member), false, true),
+        (None, false, false),
+    ] {
+        s.remove_vault_member(&f.vault.id, &bob.id).await.unwrap();
+        if let Some(role) = role {
+            let member = VaultMember {
+                vault_id: f.vault.id.clone(),
+                user_id: bob.id.clone(),
+                role,
+                added_by_user_id: Some(f.user.id.clone()),
+                created_at: T0,
+                updated_at: T0,
+            };
+            s.upsert_vault_member(&member).await.unwrap();
+        }
+        for (grant, may_grant) in [(&foreign, may_grant_foreign), (&own, may_grant_own)] {
+            for disabled in [false, true] {
+                let disabled_at = disabled.then_some(T0);
+                sqlx::query("UPDATE users SET disabled_at = ? WHERE id = ?")
+                    .bind(disabled_at)
+                    .bind(bob.id.as_str())
+                    .execute(&raw)
+                    .await
+                    .unwrap();
+                let req = approval(grant, &f.user.id, hash.clone());
+                let url = f.service.upstream_url.as_deref();
+                s.create_approval_request(&req, url).await.unwrap();
+                let lease = EphemeralLease {
+                    id: LeaseId::new(),
+                    approval_request_id: req.id,
+                    grant_id: grant.id.clone(),
+                    capability: "delete_dns".to_string(),
+                    call_hash: Some(hash.clone()),
+                    remaining_uses: Some(1),
+                    expires_at: FAR_FUTURE,
+                    revoked_at: None,
+                    created_at: T0,
+                };
+                s.create_lease(&lease, url).await.unwrap();
+                let claimed = claim_any(&s, grant, "delete_dns", &hash, T0).await;
+                let expected = may_grant && !disabled;
+                let own = grant.id == own.id;
+                let context = format!("{role:?} own={own} disabled={disabled}");
+                assert_eq!(claimed.is_some(), expected, "{context}");
+                let left = s.list_active_leases(&grant.id, "delete_dns", T0).await;
+                assert_eq!(left.unwrap().len(), usize::from(!expected), "{context}");
+                s.revoke_leases_for_grant(&grant.id, T0).await.unwrap();
+            }
+        }
+    }
+}
+
+/// What ends while a claim waits for the write lock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    Nothing,
+    Lease,
+    Token,
+    Grant,
+}
+
+/// `BEGIN IMMEDIATE` can wait for another writer until the Lease, the token or the Grant is over.
+#[tokio::test]
+async fn nothing_that_ends_while_a_claim_waits_for_the_write_lock_is_good_enough() {
+    let case = async |ends: Ends, named: bool| {
+        let db = TempDb::new();
+        let s = SqliteStore::connect(&db.url()).await.unwrap();
+        let raw = sqlx::SqlitePool::connect(&db.url()).await.unwrap();
+        let f = fixture(&s, "alice").await;
+        let url = f.service.upstream_url.as_deref();
+        let hash = vec![1; 64];
+        let asked_at = now_ms();
+        let soon = asked_at + 1_000;
+        let until = |what: Ends| if ends == what { soon } else { FAR_FUTURE };
+        let mut leases = Vec::new();
+        for _ in 0..2 {
+            let req = approval(&f.grant, &f.user.id, hash.clone());
+            s.create_approval_request(&req, url).await.unwrap();
+            let lease = EphemeralLease {
+                id: LeaseId::new(),
+                approval_request_id: req.id,
+                grant_id: f.grant.id.clone(),
+                capability: "delete_dns".to_string(),
+                call_hash: Some(hash.clone()),
+                remaining_uses: Some(1),
+                expires_at: until(Ends::Lease),
+                revoked_at: None,
+                created_at: asked_at,
+            };
+            s.create_lease(&lease, url).await.unwrap();
+            leases.push(lease_ref(&lease));
+        }
+        let token_id = new_token(&s, &f.agent.id, Some(until(Ends::Token))).await;
+        let grant = Grant {
+            expires_at: Some(until(Ends::Grant)),
+            ..f.grant.clone()
+        };
+        s.update_grant(&grant).await.unwrap();
+
+        // Either the one that an approval named, or all that match the call.
+        let candidates = if named { &leases[1..] } else { &leases[..] };
+        let writer = raw.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let claim = async {
+            assert!(now_ms() < soon, "all still good when it was asked for");
+            s.claim_lease(LeaseClaim {
+                leases: candidates,
+                token_id: &token_id,
+                grant: &grant,
+                service: &f.service,
+                rules: &[],
+                capability: "delete_dns",
+                call_hash: &hash,
+                now_ms: asked_at,
+            })
             .await
             .unwrap()
-            .is_none()
+        };
+        let release = async {
+            let left = u64::try_from(soon - now_ms()).unwrap_or(0);
+            tokio::time::sleep(std::time::Duration::from_millis(left + 50)).await;
+            writer.rollback().await.unwrap();
+        };
+        let (claimed, ()) = tokio::join!(claim, release);
+        let context = format!("{ends:?} named={named}");
+        assert_eq!(claimed.is_some(), ends == Ends::Nothing, "{context}");
+        // As of then, so that an expired one is listed, too.
+        let left = s
+            .list_active_leases(&grant.id, "delete_dns", asked_at)
+            .await;
+        let left = left.unwrap();
+        assert_eq!(left.len(), 2 - usize::from(claimed.is_some()), "{context}");
+        assert!(left.iter().all(|lease| lease.remaining_uses == Some(1)));
+        if let Some(claimed) = claimed.filter(|_| named) {
+            assert_eq!(claimed.id, leases[1].lease_id);
+        }
+    };
+    tokio::join!(
+        case(Ends::Nothing, false),
+        case(Ends::Nothing, true),
+        case(Ends::Lease, false),
+        case(Ends::Lease, true),
+        case(Ends::Token, false),
+        case(Ends::Token, true),
+        case(Ends::Grant, false),
+        case(Ends::Grant, true),
     );
 }
 
@@ -868,7 +1188,7 @@ async fn exact_lease_does_not_match_a_different_call() {
             capability: "delete_dns".to_string(),
             call_hash: Some(vec![1; 64]),
             remaining_uses: Some(1),
-            expires_at: T0 + 1000,
+            expires_at: FAR_FUTURE,
             revoked_at: None,
             created_at: T0,
         },
@@ -877,9 +1197,8 @@ async fn exact_lease_does_not_match_a_different_call() {
     .await
     .unwrap();
     assert!(
-        s.try_consume_matching_lease(&f.grant.id, "delete_dns", &[9; 64], T0)
+        claim_any(&s, &f.grant, "delete_dns", &[9; 64], T0)
             .await
-            .unwrap()
             .is_none()
     );
 }

@@ -11,13 +11,8 @@ use mast_broker::{GenericSecretBroker, HttpBroker, HttpOAuthTokenProvider, MitmC
 use mast_core::*;
 use mast_crypto::{Key256, VaultKeyRing};
 use mast_egress::EgressClientPool;
-use mast_jit::{
-    HttpNotificationDispatcher, JitConfig, JitCoordinator, JitOutcome, JitRequestInput,
-    NotificationDispatcher,
-};
-use mast_mcp::{
-    BundleGateway, JitApprovalHook, JitCallContext, JitResolution, McpGateway, OAuthManager,
-};
+use mast_jit::{HttpNotificationDispatcher, JitConfig, JitCoordinator, NotificationDispatcher};
+use mast_mcp::{BundleGateway, McpGateway, OAuthManager};
 use mast_store::{
     ApprovalActionTokenRepo, ApprovalRepo, InboundOAuthRepo, OAuthFlowRepo, SqliteStore, UserRepo,
     VaultRepo,
@@ -326,65 +321,6 @@ pub fn is_valid_challenge_id_shape(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Bridges the gateway's `ask` hook to the Slice 2 JIT coordinator.
-pub struct JitCoordinatorHook {
-    jit: Arc<JitCoordinator<SqliteStore>>,
-}
-
-impl JitCoordinatorHook {
-    pub fn new(jit: Arc<JitCoordinator<SqliteStore>>) -> Self {
-        Self { jit }
-    }
-}
-
-#[async_trait::async_trait]
-impl JitApprovalHook for JitCoordinatorHook {
-    async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
-        let outcome = self
-            .jit
-            .request_approval(
-                JitRequestInput {
-                    grant: ctx.grant,
-                    agent: ctx.agent,
-                    service: ctx.service,
-                    vault: ctx.vault,
-                    capability: ctx.capability,
-                    args: ctx.args,
-                    summary_args: None,
-                },
-                now_ms(),
-            )
-            .await?;
-        Ok(match outcome {
-            // The coordinator already atomically claimed the inline Lease use, so the
-            // gateway must not try to claim it a second time.
-            JitOutcome::ApprovedInline { approval_id, .. } => JitResolution::Approved {
-                approval_id,
-                lease_id: None,
-            },
-            JitOutcome::PendingTicket {
-                approval_id,
-                review_path,
-                expires_at,
-                retry_hint,
-            } => JitResolution::Pending {
-                approval_id,
-                review_path,
-                expires_at,
-                retry_hint,
-            },
-            JitOutcome::Denied {
-                reason,
-                cooldown_until,
-            } => JitResolution::Denied {
-                reason,
-                cooldown_until,
-            },
-            JitOutcome::RateLimited { reason } => JitResolution::RateLimited { reason },
-        })
-    }
-}
-
 /// Lets the HTTP broker inject auto-refreshed upstream OAuth 2.1 access tokens for
 /// `http_upstream` Services with `auth_mode: "oauth21"`, reusing the MCP gateway's
 /// token store and refresh logic.
@@ -561,7 +497,7 @@ impl AppState {
             store.clone(),
             keyring.clone(),
             oauth.clone(),
-            Arc::new(JitCoordinatorHook::new(jit.clone())),
+            jit.clone(),
         ));
         let http_broker = Arc::new(
             HttpBroker::new(store.clone(), keyring.clone())

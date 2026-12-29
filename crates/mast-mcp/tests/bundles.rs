@@ -370,7 +370,7 @@ impl Fixture {
         let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
         let keyring = Arc::new(VaultKeyRing::new());
         let oauth = Arc::new(OAuthManager::new(store.clone(), keyring.clone()).unwrap());
-        let hook = Arc::new(TestHook::default());
+        let hook = TestHook::new(&store);
         let gateway = Arc::new(McpGateway::new(
             store.clone(),
             keyring.clone(),

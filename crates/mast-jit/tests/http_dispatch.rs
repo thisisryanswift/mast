@@ -1037,7 +1037,7 @@ async fn an_alert_held_up_until_its_request_expired_is_not_sent() {
             .await
             .unwrap();
         assert_eq!(
-            matches!(outcome, JitOutcome::PendingTicket { .. }),
+            matches!(outcome, JitOutcome::PendingTicket(_)),
             quick,
             "{outcome:?}"
         );

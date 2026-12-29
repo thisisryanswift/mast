@@ -89,7 +89,10 @@ async fn find_grant(conn: &mut SqliteConnection, id: &GrantId) -> MastResult<Gra
     .ok_or_else(|| MastError::NotFound("grant not found".to_string()))
 }
 
-async fn rules_of(conn: &mut SqliteConnection, grant_id: &GrantId) -> MastResult<Vec<PolicyRule>> {
+pub(super) async fn rules_of(
+    conn: &mut SqliteConnection,
+    grant_id: &GrantId,
+) -> MastResult<Vec<PolicyRule>> {
     map_all(
         sqlx::query(
             "SELECT * FROM policy_rules WHERE grant_id = ? ORDER BY priority, created_at, id",

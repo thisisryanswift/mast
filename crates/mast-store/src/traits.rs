@@ -602,6 +602,30 @@ pub struct ApprovalDecision {
     pub now_ms: i64,
 }
 
+/// A Lease, and the Approval Request that left it.
+#[derive(Clone, Debug)]
+pub struct LeaseRef {
+    pub lease_id: LeaseId,
+    pub approval_id: ApprovalRequestId,
+}
+
+/// One call that is about to run on a Lease, with the rows it was checked against. A claim
+/// passes only if these still say the same.
+#[derive(Clone, Copy)]
+pub struct LeaseClaim<'a> {
+    /// The Leases the caller found before that check. No other Lease is ever claimed.
+    pub leases: &'a [LeaseRef],
+    /// What the Agent authenticated with.
+    pub token_id: &'a AgentTokenId,
+    pub grant: &'a Grant,
+    pub service: &'a Service,
+    /// All Policy Rules of the Grant, as [`GrantRepo::list_policy_rules`] returned them.
+    pub rules: &'a [PolicyRule],
+    pub capability: &'a str,
+    pub call_hash: &'a [u8],
+    pub now_ms: i64,
+}
+
 #[async_trait]
 pub trait ApprovalRepo: Send + Sync {
     /// `upstream_url` is the endpoint the call was made for; `Conflict` if the Service has
@@ -691,19 +715,22 @@ pub trait ApprovalRepo: Send + Sync {
         capability: &str,
         now_ms: i64,
     ) -> MastResult<Vec<EphemeralLease>>;
-    /// Atomically claims one use of a matching active lease inside `BEGIN IMMEDIATE`.
+    /// Atomically claims one use of one of `claim.leases` inside `BEGIN IMMEDIATE`.
     ///
-    /// A lease matches if it is for this Grant + capability, unrevoked, unexpired, has
-    /// uses remaining, and its `call_hash` is NULL or equals `call_hash`. Exact
-    /// call-bound leases are preferred over TTL leases. Returns the lease with its
-    /// post-consumption `remaining_uses`, or `Ok(None)` if nothing matched.
-    async fn try_consume_matching_lease(
-        &self,
-        grant_id: &GrantId,
-        capability: &str,
-        call_hash: &[u8],
-        now_ms: i64,
-    ) -> MastResult<Option<EphemeralLease>>;
+    /// The Lease has to be for this Grant + capability, unrevoked, unexpired, with uses
+    /// remaining, and its `call_hash` NULL or equal to the call's. Call-bound Leases are
+    /// preferred over TTL Leases. Everything the call is authorized by must still hold, too:
+    /// - the Agent token and the Grant are neither revoked nor expired, and the Agent is enabled;
+    /// - the User who granted it is enabled and still a Vault member who may grant this Agent;
+    /// - the Service is enabled, and goes to the same endpoint with the same configuration;
+    /// - the Policy Rules and the Grant's action for unknown tools are the ones in `claim`.
+    ///
+    /// All of that is checked once the write lock is held, against the later of `now_ms` and the
+    /// real clock.
+    ///
+    /// Returns the Lease with its post-consumption `remaining_uses`, or `Ok(None)` without
+    /// having spent anything.
+    async fn claim_lease(&self, claim: LeaseClaim<'_>) -> MastResult<Option<EphemeralLease>>;
     /// Revokes all unrevoked leases on `grant_id`.
     async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64>;
     /// Revokes all unrevoked leases on any Grant targeting a Service in `vault_id`.

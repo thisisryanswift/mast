@@ -442,6 +442,7 @@ async fn a_lease_for_a_resource_matches_its_uri_without_storing_it() {
     };
     reviewed.capability = URI.into();
     lease.capability = URI.into();
+    lease.expires_at = FAR_FUTURE;
     let decided = p.store.decide_approval_request(decision).await.unwrap();
     assert!(decided.is_some());
 
@@ -453,25 +454,35 @@ async fn a_lease_for_a_resource_matches_its_uri_without_storing_it() {
     assert!(stored.starts_with("resource:sha512:"), "{stored}");
 
     let grant = &p.grant.id;
+    let listed = p.store.list_active_leases(grant, URI, T0).await.unwrap();
+    let leases = [lease_ref(&listed[0])];
+    let token_id = new_token(&p.store, &p.grant.agent_id, None).await;
+    let service = p.store.get_service_by_id(&p.grant.service_id).await;
+    let service = service.unwrap().unwrap();
+    let claim = async |capability: &str| {
+        let claim = LeaseClaim {
+            leases: &leases,
+            token_id: &token_id,
+            grant: &p.grant,
+            service: &service,
+            rules: &[],
+            capability,
+            call_hash: &[1; 64],
+            now_ms: T0,
+        };
+        p.store.claim_lease(claim).await.unwrap()
+    };
     for other in [
         stored.as_str(),
         "resource:https://example.com/private/report.pdf",
     ] {
         let listed = p.store.list_active_leases(grant, other, T0).await.unwrap();
         assert!(listed.is_empty());
-        let claimed = p
-            .store
-            .try_consume_matching_lease(grant, other, &[1; 64], T0)
-            .await
-            .unwrap();
+        let claimed = claim(other).await;
         assert!(claimed.is_none());
     }
     let listed = p.store.list_active_leases(grant, URI, T0).await.unwrap();
     assert_eq!(listed[0].capability, URI);
-    let claimed = p
-        .store
-        .try_consume_matching_lease(grant, URI, &[1; 64], T0)
-        .await
-        .unwrap();
+    let claimed = claim(URI).await;
     assert_eq!(claimed.unwrap().capability, URI);
 }

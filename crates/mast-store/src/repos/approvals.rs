@@ -4,14 +4,14 @@ use sqlx::SqliteConnection;
 
 use super::action_tokens::invalidate_for_approval;
 use super::audit::append_event;
-use super::grants::insert_policy_rule;
+use super::grants::{insert_policy_rule, rules_of};
 use super::{affected, map_all, map_opt};
 use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
     ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
-    PendingOverview,
+    LeaseClaim, PendingOverview,
 };
 
 /// Selects everything but the sealed arguments, of which it only tells the size. SQLite reads
@@ -442,31 +442,77 @@ impl ApprovalRepo for SqliteStore {
         Ok(leases)
     }
 
-    async fn try_consume_matching_lease(
-        &self,
-        grant_id: &GrantId,
-        capability: &str,
-        call_hash: &[u8],
-        now_ms: i64,
-    ) -> MastResult<Option<EphemeralLease>> {
+    async fn claim_lease(&self, claim: LeaseClaim<'_>) -> MastResult<Option<EphemeralLease>> {
+        let LeaseClaim {
+            leases,
+            token_id,
+            grant,
+            service,
+            rules,
+            capability,
+            call_hash,
+            now_ms,
+        } = claim;
+        let candidates: Vec<_> = leases
+            .iter()
+            .map(|lease| [lease.lease_id.as_str(), lease.approval_id.as_str()])
+            .collect();
+        let candidates = serde_json::json!(candidates).to_string();
         let mut tx = self.begin_immediate().await?;
-        let candidate = sqlx::query(
-            "SELECT * FROM ephemeral_leases WHERE grant_id = ? AND capability = ? \
-             AND revoked_at IS NULL AND expires_at > ? \
-             AND (remaining_uses IS NULL OR remaining_uses > 0) \
-             AND (call_hash IS NULL OR call_hash = ?) \
-             ORDER BY (call_hash IS NULL), expires_at, id LIMIT 1",
+        // Waiting for the write lock can outlast the Lease, the token and the Grant.
+        let now_ms = mast_core::now_ms().max(now_ms);
+        let claimable = sqlx::query(
+            "SELECT l.* FROM ephemeral_leases l \
+             JOIN grants g ON g.id = l.grant_id \
+             JOIN agents a ON a.id = g.agent_id \
+             JOIN agent_tokens t ON t.agent_id = a.id \
+             JOIN services s ON s.id = g.service_id \
+             JOIN vault_members m ON m.vault_id = s.vault_id \
+                 AND m.user_id = g.granted_by_user_id \
+             JOIN users u ON u.id = m.user_id \
+             WHERE l.grant_id = ?1 AND l.capability = ?2 \
+             AND l.revoked_at IS NULL AND l.expires_at > ?3 \
+             AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
+             AND (l.call_hash IS NULL OR l.call_hash = ?4) \
+             AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?3) \
+             AND g.unknown_tool_action = ?7 \
+             AND a.disabled_at IS NULL \
+             AND t.id = ?5 AND t.revoked_at IS NULL \
+             AND (t.expires_at IS NULL OR t.expires_at > ?3) \
+             AND u.disabled_at IS NULL \
+             AND (m.role IN ('owner', 'editor') OR a.owner_user_id = m.user_id) \
+             AND s.enabled = 1 AND s.id = ?8 AND s.vault_id = ?9 AND s.service_kind = ?10 \
+             AND s.auth_mode = ?11 AND s.upstream_url IS ?12 AND s.config_json = ?13 \
+             AND EXISTS (SELECT 1 FROM json_each(?6) c \
+                 WHERE json_extract(c.value, '$[0]') = l.id \
+                 AND json_extract(c.value, '$[1]') = l.approval_request_id) \
+             ORDER BY (l.call_hash IS NULL), l.expires_at, l.id LIMIT 1",
         )
-        .bind(grant_id.as_str())
-        .bind(lease_capability_key(grant_id.as_str(), capability))
+        .bind(grant.id.as_str())
+        .bind(lease_capability_key(grant.id.as_str(), capability))
         .bind(now_ms)
         .bind(call_hash)
+        .bind(token_id.as_str())
+        .bind(candidates)
+        .bind(grant.unknown_tool_action.as_str())
+        .bind(service.id.as_str())
+        .bind(service.vault_id.as_str())
+        .bind(service.service_kind.as_str())
+        .bind(service.auth_mode.as_str())
+        .bind(&service.upstream_url)
+        .bind(&service.config_json)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        let Some(row) = candidate else {
+        let Some(row) = claimable else {
             return Ok(None);
         };
+        // Appending a rule does not revoke the Leases, unlike replacing all of them.
+        let current = rules_of(&mut tx, &grant.id).await?;
+        let same = |(a, b): (&PolicyRule, &PolicyRule)| a.id == b.id && a.content() == b.content();
+        if current.len() != rules.len() || !current.iter().zip(rules).all(same) {
+            return Ok(None);
+        }
         let mut lease = rows::lease(&row)?;
         lease.capability = capability.to_owned();
         if let Some(uses) = lease.remaining_uses {
