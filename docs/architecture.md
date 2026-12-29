@@ -1,10 +1,12 @@
 # MAST Architecture Specification
 
-**Status:** Accepted (Pre-Implementation Blueprint)  
-**Date:** 2026-12-19  
-**Working Name:** `mast` — **M**CP, **A**ccess & **S**ecrets **T**rust  
-**Vocabulary:** See [`GLOSSARY.md`](../GLOSSARY.md)  
+**Status:** Accepted (Slices 1–4 implemented)\
+**Date:** 2026-12-19\
+**Working Name:** `mast` — **M**CP, **A**ccess & **S**ecrets **T**rust\
+**Vocabulary:** See [`GLOSSARY.md`](../GLOSSARY.md)\
 **Decision Records:** [`docs/adr/0001`–`0006`](./adr/)
+
+This began as the pre-implementation blueprint. For exact requests and responses, [`api-contract.md`](./api-contract.md) is authoritative; for the exact schema, `crates/mast-store/migrations/`. These design targets are **not implemented yet**: MAST-owned `Ed25519 + ML-DSA-65` signatures and signed audit checkpoints, JSONL audit export, a direct TLS listener, `systemd-creds` sealing, Passkey PRF unlock, `age1pq1`-compatible Recovery Kit encoding (kits use MAST's own `mast-pq1-` key format), the lock-only token, and the SSH agent / command execution broker.
 
 ---
 
@@ -77,7 +79,7 @@ See [ADR 0002](./adr/0002-post-quantum-cryptography-and-vault-locking.md). MAST 
 | Record AEAD (`DEK`) | `XChaCha20-Poly1305` (256-bit key, 192-bit random nonce) | 128-bit (Grover) | Bound via AAD: `(schema_v, suite_id, vault_id, credential_id, key_version, field)` |
 | Vault Key (`VK`) | 256-bit random symmetric key per Vault | 128-bit (Grover) | Wrapped per configured unseal mechanism in `vault_key_wrappers` |
 | Password KDF | `Argon2id` (memory-hard, tuned params stored per wrapper) → 256-bit KEK | 128-bit (Grover) | Used for RAM-Locked Vaults and user password hashing |
-| Key Derivation | `HKDF-SHA-512` / `BLAKE3` (256/512-bit domain-separated subkeys) | 128–256-bit | Distinct info labels per purpose |
+| Key Derivation | `HKDF-SHA-512` (domain-separated 256-bit subkeys) | 128–256-bit | Distinct info labels per purpose |
 | Audit Hash Chain | `SHA-512` over canonical JSON + `prev_hash` | 256-bit | Verifiable offline via `mast audit verify` |
 | Agent Bearer Tokens | 256-bit CSPRNG opaque token (`mast_ag_<prefix>_<secret>`), stored as `SHA-512` digest | 256-bit (Shor-immune) | Constant-time lookup by prefix + digest verification |
 | Transport TLS | `rustls` + `aws-lc-rs` with `X25519MLKEM768` (FIPS 203 hybrid) | Hybrid PQ KEX | Mandatory default for outbound MCP/HTTP clients, optional direct TLS, and Slice 3 CONNECT MITM |
@@ -131,6 +133,8 @@ event_hash = SHA-512(
 ## 3. SQLite (`WAL` + `STRICT`) Schema Blueprint
 
 All tables use `STRICT` mode, explicit foreign keys (`PRAGMA foreign_keys = ON`), `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, and UTC ISO-8601 / Unix-ms integer timestamps. The schema is multi-user and cross-user ready from Slice 1.
+
+The blueprint below covers the core tables. Later migrations add `user_invites`, `bundles`, `bundle_services`, `inbound_oauth_clients`, `inbound_oauth_codes` and `oidc_identities` (`0002`, `0006`), `vault_members` and `user_pq_keys` (`0003`), and `approval_action_tokens` (`0004`).
 
 ```sql
 -- 1. Human Principals & Authentication
@@ -210,8 +214,9 @@ CREATE TABLE vault_key_wrappers (
     id              TEXT PRIMARY KEY,
     vault_id        TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
     wrapper_kind    TEXT NOT NULL
-                    CHECK (wrapper_kind IN ('host_sealed', 'master_password', 'pq_recovery')),
-    suite_id        TEXT NOT NULL,                 -- e.g. 'argon2id-xchacha20poly1305-v1', 'age1pq1-v1'
+                    CHECK (wrapper_kind IN ('host_sealed', 'master_password', 'pq_recovery', 'user_pq_wrapped')),
+    user_id         TEXT REFERENCES users(id) ON DELETE CASCADE, -- 'user_pq_wrapped' only (migration 0003)
+    suite_id        TEXT NOT NULL,                 -- e.g. 'argon2id-xchacha20poly1305-v1'
     kek_version     INTEGER NOT NULL,
     kdf_params_json TEXT,                          -- Argon2id salt/m/t/p or recipient fingerprint
     wrapped_vk      BLOB NOT NULL,
@@ -432,7 +437,7 @@ See [ADR 0005](./adr/0005-dual-mode-http-and-ssh-brokering.md).
 ### 5.2 Upstream Transports
 - **Streamable HTTP (`POST` / `GET` / `DELETE`):**
   - MAST maps downstream client `Mcp-Session-Id` headers to isolated upstream sessions keyed by `(agent_id, service_id, downstream_session_id)`—never sharing upstream session state across Agents.
-  - Long-lived `text/event-stream` responses stream chunk-by-chunk with no premature server read/write timeout (using HTTP/2 / keep-alive pings and explicit upstream connect timeouts only).
+  - Long-lived `text/event-stream` responses stream chunk-by-chunk with no server read/write timeout (only the upstream connect phase is bounded).
 - **Legacy SSE (`GET /sse` + `POST /messages`):**
   - MAST proxies the upstream SSE stream and rewrites the upstream `event: endpoint` URL so all client JSON-RPC `POST` calls route back through MAST's authenticated `/mcp/<vault>/<service>/...` endpoint.
 
@@ -471,7 +476,7 @@ sequenceDiagram
     Agent->>MAST: tools/call (hits 'ask' policy)
     MAST->>MAST: Compute SHA-512 call_hash + check cooldown/caps
     MAST->>Ntfy: Fire-and-forget alert + deep link (/approve/:id)
-    Note over MAST: Hold connection up to ~20s (configurable)
+    Note over MAST: Hold connection open (60s by default, --jit-hold-secs)
     alt Approved within hold window
         Human->>MAST: Passkey step-up (+ Unlock Vault if RAM-locked)
         MAST->>Up: Execute single approved call with owner credential
@@ -531,13 +536,13 @@ mast/
 │   ├── mast-jit/                  # Slice 2: Wait-then-ticket coordinator, Leases, cooldowns, ntfy/webhook dispatchers
 │   ├── mast-broker/               # Slice 3: Dual-mode HTTP proxy, OpenSSH CA, generic credential brokering
 │   ├── mast-server/               # Axum HTTP router, WebAuthn/Passkeys, admin API, rust-embed SPA, rustls/aws-lc-rs
-│   └── mast/                      # Single CLI + server binary (mast serve | init | audit | vault | recovery)
+│   └── mast/                      # Single CLI + server binary (see CLI Surface below)
 ├── web/                           # pnpm workspace
 │   ├── package.json
 │   ├── apps/
-│   │   └── ui/                    # React + Vite + TypeScript + Tailwind + shadcn/ui (embedded into mast-server)
+│   │   └── ui/                    # React + Vite + TypeScript + Tailwind (embedded into mast-server)
 │   └── packages/
-│       └── sdk/                   # Optional thin TypeScript SDK (Slice 2/3)
+│       └── sdk/                   # @mast/sdk: zero-dependency TypeScript client
 ├── docs/
 │   ├── api-contract.md
 │   ├── architecture.md
@@ -551,23 +556,30 @@ mast/
 - `mast init` — Bootstrap initial admin User, host sealed keyfile, and offline hybrid PQ Recovery Kit.
 - `mast login` / `mast logout` / `mast whoami` — Keep a User session for later commands in a `0600` file. `--browser` has it approved in the Web UI over a PKCE-bound handoff, for Passkeys, SSO and headless machines.
 - `mast audit verify` — Verify the entire SQLite `SHA-512` audit hash chain offline.
-- `mast vault lock <slug>` / `mast vault panic-lock` — Lock RAM-Locked vaults locally or against a remote MAST instance.
+- `mast vault list | create | unlock | lock | panic-lock` — Manage and lock Vaults on a running MAST instance.
+- `mast service` / `mast agent` / `mast bundle` — Manage Services and OAuth 2.1 enrollments, Agents and their tokens, and curated MCP Bundles.
 - `mast grant set` — Create or replace a Grant, optionally from a Grant Preset (`--preset`, `--new-only` for uncovered MCP tools). `--dry-run` prints the effective decision per tool, the changes and a plan digest. A plan that allows calls, drops rules or restores a revoked Grant is confirmed on the terminal, or applied unattended with `--plan-digest <digest>`, which aborts if planning again gives anything else.
 - `mast apply -f <manifest>` — Reconcile a manifest. A revoked Grant stops the run unless `--restore-revoked` is given.
-- `mast recovery export` / `mast recovery restore` — Export/restore Vault Keys using hybrid `ML-KEM-768 + X25519` (`age1pq1`).
+- `mast recovery export` / `mast recovery restore` — Export/restore Vault Keys using hybrid `ML-KEM-768 + X25519`.
+- `mast mfa disable` — Offline break-glass 2FA reset on the SQLite database.
 
 ### Web UI Routes (`web/apps/ui`)
-- `/login` & `/setup` — Local password + WebAuthn/Passkey login and first-run onboarding.
+- `/login` & `/setup` — Password (with 2FA), Passkey and OIDC SSO login, and first-run onboarding.
+- `/register` — Account creation from a single-use invite.
+- `/cli-login` — Approval page for `mast login --browser`.
 - `/vaults` — Vault list with lock status badges, one-tap Lock/Unlock, Panic Lock, and Recovery Kit management.
 - `/vaults/:slug/services` — Service catalog, OAuth 2.1 connect (HTTPS callback + paste-redirect modal), discovered tools viewer.
 - `/agents` — Agent list, opaque Bearer token minting/rotation/revocation, Grant & 3-state Policy Rule editor.
 - `/approvals` & `/approve/:id` — Mobile-first PWA JIT Approval inbox and single-tap Passkey step-up approval card (Slice 2).
 - `/audit` — Filterable allow + refusal audit log viewer with chain verification status.
+- `/bundles` — Curated MCP Bundle editor.
+- `/users` — User list and invites (Admin).
+- `/account` — Passkeys, 2FA and recovery codes, and password change.
 
 ### Verification Strategy
-- **Unit & property tests:** `mast-crypto` (envelope AAD tamper tests, zeroize/lock state tests, PQ recovery round-trip), `mast-policy` (precedence matrix, fail-closed unknown tools, RFC 3986 path canonicalization), `mast-store` (in-memory SQLite migration & audit chain tamper detection).
+- **Unit & property tests:** `mast-crypto` (envelope AAD tamper tests, zeroize/lock state tests, PQ recovery round-trip), `mast-policy` (precedence matrix, fail-closed unknown tools), `mast-broker` (RFC 3986 path canonicalization, SSRF guard), `mast-store` (in-memory SQLite migration & audit chain tamper detection).
 - **Protocol integration tests:** Mock upstream MCP servers (Streamable HTTP, legacy SSE, rotating OAuth 2.1 DCR + PKCE + concurrent singleflight refresh race test, multi-account isolation test, fail-closed auth & refusal audit tests).
-- **Frontend checks:** TypeScript strict mode, Vitest unit tests, Playwright smoke checks for auth, OAuth enrollment, policy editor, and mobile PWA approval card.
+- **Frontend checks:** TypeScript strict mode, Vitest unit and component tests (jsdom) for auth, OAuth enrollment, policy editor, and the approval card.
 
 ---
 
@@ -579,7 +591,7 @@ mast/
 - Human local password + WebAuthn/Passkey auth; Agent opaque 256-bit Bearer tokens (`mast-server`).
 - Full remote MCP Gateway (`/mcp/<vault>/<service>`): Streamable HTTP (`Mcp-Session-Id` mapping + streaming), legacy SSE rewrite, upstream OAuth 2.1 (RFC 9728/8414/7591 DCR + PKCE + RFC 9207 + static keys + singleflight refresh), HTTPS callback + paste-redirect fallback (`mast-mcp`).
 - 3-state Policy Engine (`allow`/`deny` enforced, `ask` returning structured refusal stub), `tools/list` filtering, `tools/call` enforcement, `SHA-512` hash-chained audit log + `mast audit verify`.
-- Embedded React + Vite + Tailwind + shadcn/ui SPA covering setup, vaults/locking, services/OAuth enrollment, tool policy editor, agents/tokens, and audit viewer.
+- Embedded React + Vite + Tailwind SPA covering setup, vaults/locking, services/OAuth enrollment, tool policy editor, agents/tokens, and audit viewer.
 
 ### Slice 2 — JIT One-Off Human Approvals & Mobile PWA Step-Up
 - Hybrid wait-then-ticket approval coordinator (`mast-jit`), `SHA-512` canonical call-hash binding, one-off & short-TTL Leases, promote-to-allow, per-agent pending caps & denial cooldowns, and one-step Unlock + Approve for locked vaults.

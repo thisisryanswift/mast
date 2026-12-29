@@ -28,11 +28,11 @@ services:
       # Explicit CONNECT proxy listener for http_upstream Services; its Root CA is
       # persisted under /data/ca and served at /api/v1/ca/cert.
       # MAST_PROXY_BIND: "0.0.0.0:8446"
-      # Inline JIT hold before an `ask` call falls back to a pending ticket.
       # Browser session lifetime in hours (1-720; default 168 = 7 days). Step-up stays short.
       # MAST_SESSION_TTL_HOURS: "168"
       # Idle-read timeout in seconds for proxied upstream HTTP requests and streams (5-3600).
       # MAST_PROXY_TIMEOUT_SECS: "120"
+      # Inline JIT hold before an `ask` call falls back to a pending ticket.
       # MAST_JIT_HOLD_SECS: "60"
       # Optional OIDC SSO providers (JSON array); mount the file read-only.
       # MAST_OIDC_CONFIG: "/config/oidc.json"

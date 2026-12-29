@@ -574,7 +574,7 @@ type AuditEventDto = {
 Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401` on missing/invalid/revoked token):
 - `POST | GET | DELETE /mcp/:vault/:service` (Streamable HTTP)
 - `GET /mcp/:vault/:service/sse` & `POST /mcp/:vault/:service/messages` (legacy SSE)
-- `POST | GET | DELETE /mcp/u/:username/:vault/:service` (explicit multi-user disambiguation)
+- `POST | GET | DELETE /mcp/u/:username/:vault/:service`, with `GET .../sse` and `POST .../messages` (explicit multi-user disambiguation)
 - **Capabilities:** a tool's capability is its name, a prompt's is `prompt:<name>` and a resource's is `resource:<uri>`. Tools whose own name starts with `prompt:` or `resource:` are left out of `tools/list` and refused by `tools/call`, so a rule for a prompt or resource can never authorize a tool.
 - **Upstream responses:** `2xx` bodies are passed on. For anything else the upstream's body is discarded, because error pages can repeat the injected Credential:
   - `401`, `403` and `407` (after one refresh and retry for OAuth) → `502 upstream_auth_failed`; `3xx` → `502 internal_error`. Redirects are never followed.
