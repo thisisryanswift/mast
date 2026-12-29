@@ -16,7 +16,7 @@ use http::{HeaderMap, Method};
 use mast_broker::BrokerHttpRequest;
 use mast_core::*;
 
-use super::agent_auth::{AgentTarget, authenticate_agent, resolve_agent_target};
+use super::agent_auth::{AgentEndpoint, Plane};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -48,29 +48,9 @@ async fn dispatch(
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = now_ms();
-    let username = params.get("username").map(String::as_str);
-    let (Some(vault_slug), Some(service_slug)) = (params.get("vault"), params.get("service"))
-    else {
-        return Err(ApiError::not_found("Proxy service not found"));
-    };
-    let endpoint = match username {
-        Some(user) => format!("/proxy/u/{user}/{vault_slug}/{service_slug}"),
-        None => format!("/proxy/{vault_slug}/{service_slug}"),
-    };
-    let agent = authenticate_agent(state, &headers, &endpoint, now).await?;
-    let (_vault, service) = resolve_agent_target(
-        state,
-        &agent,
-        &AgentTarget {
-            username,
-            vault: vault_slug,
-            service: service_slug,
-        },
-        "Proxy service not found",
-        now,
-    )
-    .await?;
-    let raw_path = raw_suffix(uri.path(), username.is_some());
+    let endpoint = AgentEndpoint::from_params(Plane::Proxy, params)?;
+    let (agent, service) = endpoint.admit(state, &headers, now).await?;
+    let raw_path = raw_suffix(uri.path(), endpoint.names_user());
     let response = state
         .http_broker
         .broker_http_stream(BrokerHttpRequest {

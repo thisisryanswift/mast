@@ -188,11 +188,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{vault}/{service}", any(mcp::streamable))
         .route("/{vault}/{service}/sse", get(mcp::sse))
         .route("/{vault}/{service}/messages", post(mcp::messages))
-        .route("/u/{username}/{vault}/{service}", any(mcp::streamable_user))
-        .route("/u/{username}/{vault}/{service}/sse", get(mcp::sse_user))
+        .route("/u/{username}/{vault}/{service}", any(mcp::streamable))
+        .route("/u/{username}/{vault}/{service}/sse", get(mcp::sse))
         .route(
             "/u/{username}/{vault}/{service}/messages",
-            post(mcp::messages_user),
+            post(mcp::messages),
         )
         .route("/bundles/{bundle}", any(mcp::bundle))
         .route("/u/{username}/bundles/{bundle}", any(mcp::bundle_user))
