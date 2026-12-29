@@ -293,7 +293,7 @@ pub async fn verify_login(
     )
     .await?;
 
-    Ok(signed_in.respond(&user, json!({ "recovery_codes_remaining": remaining })))
+    Ok(signed_in.respond(&user, Some(remaining)))
 }
 
 /// `POST /api/v1/auth/mfa/totp/setup`: creates a pending encrypted TOTP secret for enrollment.

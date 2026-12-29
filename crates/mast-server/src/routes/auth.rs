@@ -230,7 +230,7 @@ pub async fn login(
         json!({ "method": "password" }),
     )
     .await?;
-    Ok(signed_in.respond(&user, json!({})))
+    Ok(signed_in.respond(&user, None))
 }
 
 async fn audit_login_failure(state: &AppState, username: &str) -> ApiResult<()> {

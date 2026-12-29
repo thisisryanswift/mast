@@ -10,7 +10,7 @@ use http::{HeaderMap, HeaderValue, Method};
 use mast_core::*;
 use mast_crypto::generate_session_token;
 use mast_store::{MfaRepo, UserRepo};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
@@ -95,14 +95,15 @@ pub struct SignedIn {
 }
 
 impl SignedIn {
-    /// The `200` every completed login answers with: the User, and `extra` fields if any.
-    pub fn respond(self, user: &User, extra: Value) -> Response {
+    /// The `200` every completed login answers with. `recovery_codes_remaining` is reported
+    /// only by logins with a TOTP or recovery code.
+    pub fn respond(self, user: &User, recovery_codes_remaining: Option<i64>) -> Response {
         let mut body = json!({
             "user": user_dto(user),
             "step_up_valid_until": self.step_up_valid_until,
         });
-        if let (Some(body), Value::Object(extra)) = (body.as_object_mut(), extra) {
-            body.extend(extra);
+        if let Some(remaining) = recovery_codes_remaining {
+            body["recovery_codes_remaining"] = json!(remaining);
         }
         (set_cookie_headers(self.cookie), Json(body)).into_response()
     }

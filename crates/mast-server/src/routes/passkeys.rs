@@ -365,7 +365,7 @@ pub async fn login_finish(
         json!({ "method": "passkey" }),
     )
     .await?;
-    Ok(signed_in.respond(&user, json!({})))
+    Ok(signed_in.respond(&user, None))
 }
 
 pub async fn step_up_start(
@@ -554,5 +554,5 @@ pub async fn mfa_passkey_finish(
     )
     .await?;
 
-    Ok(signed_in.respond(&user, json!({})))
+    Ok(signed_in.respond(&user, None))
 }
