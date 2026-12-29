@@ -35,10 +35,11 @@ fn webauthn_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::unauthorized("Passkey verification failed")
 }
 
+/// The parseable Passkeys of `user_id`, and in the same order the rows they came from.
 async fn load_passkeys(
     state: &AppState,
     user_id: &UserId,
-) -> ApiResult<Vec<(UserPasskey, Passkey)>> {
+) -> ApiResult<(Vec<UserPasskey>, Vec<Passkey>)> {
     Ok(state
         .store
         .list_passkeys_for_user(user_id)
@@ -53,12 +54,13 @@ async fn load_passkeys(
                 }
             },
         )
-        .collect())
+        .unzip())
 }
 
 /// Returns whether `user_id` has at least one parseable Passkey row.
 pub(crate) async fn has_usable_passkey(state: &AppState, user_id: &UserId) -> ApiResult<bool> {
-    Ok(!load_passkeys(state, user_id).await?.is_empty())
+    let (_, passkeys) = load_passkeys(state, user_id).await?;
+    Ok(!passkeys.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -96,11 +98,8 @@ pub async fn register_start(
         return Err(ApiError::validation("label must be 1-64 characters"));
     }
     let preference = authenticator_preference(body.authenticator_type.as_deref())?;
-    let exclude: Vec<CredentialID> = load_passkeys(&state, &auth.user.id)
-        .await?
-        .iter()
-        .map(|(_, passkey)| passkey.cred_id().clone())
-        .collect();
+    let (_, registered) = load_passkeys(&state, &auth.user.id).await?;
+    let exclude: Vec<CredentialID> = registered.iter().map(|p| p.cred_id().clone()).collect();
     let (options, registration) = state
         .webauthn
         .start_passkey_registration(
@@ -252,8 +251,7 @@ pub async fn login_start(
         .await?
         .filter(|u| u.disabled_at.is_none())
         .ok_or_else(unavailable)?;
-    let (rows, passkeys): (Vec<_>, Vec<_>) =
-        load_passkeys(&state, &user.id).await?.into_iter().unzip();
+    let (rows, passkeys) = load_passkeys(&state, &user.id).await?;
     if passkeys.is_empty() {
         return Err(unavailable());
     }
@@ -393,11 +391,7 @@ pub async fn step_up_start(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
-    let passkeys: Vec<Passkey> = load_passkeys(&state, &auth.user.id)
-        .await?
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
+    let (_, passkeys) = load_passkeys(&state, &auth.user.id).await?;
     if passkeys.is_empty() {
         return Err(ApiError::validation(
             "No passkeys are registered for this account",
@@ -468,8 +462,7 @@ pub async fn mfa_passkey_start(
         return Err(ApiError::validation("challenge_id is required"));
     }
     let user = challenged_user(&state, challenge_id, now_ms()).await?;
-    let (rows, passkeys): (Vec<_>, Vec<_>) =
-        load_passkeys(&state, &user.id).await?.into_iter().unzip();
+    let (rows, passkeys) = load_passkeys(&state, &user.id).await?;
     if passkeys.is_empty() {
         return Err(ApiError::mfa_challenge_expired(
             "Passkey verification is unavailable for this account",
