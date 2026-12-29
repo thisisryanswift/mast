@@ -9,6 +9,7 @@ pub mod dto;
 pub mod error;
 pub mod mfa_login;
 pub mod routes;
+pub mod service_config;
 pub mod spa;
 pub mod state;
 pub mod vault_keys;

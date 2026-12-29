@@ -6,15 +6,14 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use http::StatusCode;
-use mast_broker::{GenericLoginPayload, HttpServiceConfig, canonicalize_request_path};
+use mast_broker::GenericLoginPayload;
 use mast_core::*;
-use mast_egress::{EgressPolicy, embedded_ipv4};
 use mast_mcp::{
     ClientMetadataDocument, OAuth21ClientSecretPayload, OAuthCallbackMode, OAuthFlowOptions,
     ServiceCredentialGuard, StaticSecretPayload, service_egress_policy, static_client_scopes,
 };
 use mast_store::{CredentialInvalidation, OAuthFlowRepo, ServicePatch, ServiceRepo, UserRepo};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -24,6 +23,10 @@ use super::{
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{discovered_tools, service_dto, tool_dto};
 use crate::error::{ApiError, ApiResult};
+use crate::service_config::{
+    self, InjectionDefaults, ProxyConfigBody, is_loopback, require_egress_admin,
+    require_loopback_admin,
+};
 use crate::state::AppState;
 use crate::vault_keys::{audit_user, validate_slug};
 
@@ -107,50 +110,6 @@ fn validate_oauth_url(field: &str, raw: &str) -> ApiResult<String> {
     Ok(url.to_string())
 }
 
-/// `http_upstream` injection & egress settings persisted in `service.config_json`.
-/// `mcp_remote` accepts the egress settings only.
-/// Both the Web UI names (`header_prefix`, `allowed_cidrs`) and the broker names
-/// (`inject_prefix`, `allow_cidrs`) are accepted.
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct ProxyConfigBody {
-    header_prefix: Option<String>,
-    inject_prefix: Option<String>,
-    inject_header: Option<String>,
-    inject_suffix: Option<String>,
-    cookie_name: Option<String>,
-    placeholder: Option<String>,
-    allowed_cidrs: Option<Vec<String>>,
-    allow_cidrs: Option<Vec<String>>,
-    allowed_hosts: Option<Vec<String>>,
-    allow_loopback: Option<bool>,
-    allow_set_cookie: Option<bool>,
-    path_prefix: Option<String>,
-}
-
-/// `proxy_config.path_prefix`: empty, or a `/`-rooted literal (optional trailing `*`)
-/// of at most 256 characters with no `..` segments or control characters.
-fn validate_path_prefix(raw: Option<String>) -> ApiResult<Option<String>> {
-    let Some(prefix) = raw.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()) else {
-        return Ok(None);
-    };
-    if prefix.len() > 256
-        || !prefix.starts_with('/')
-        || prefix.contains("..")
-        || prefix
-            .chars()
-            .any(|c| c.is_control() || c == '?' || c == '#')
-        // The broker re-canonicalizes this on every request, and one Service it cannot
-        // parse would fail routing for the whole Vault.
-        || canonicalize_request_path(prefix.strip_suffix('*').unwrap_or(&prefix)).is_err()
-    {
-        return Err(ApiError::validation(
-            "proxy_config.path_prefix must be a valid URL path starting with '/', be at most 256 characters, and not contain '..'",
-        ));
-    }
-    Ok(Some(prefix))
-}
-
 /// Generic login item. Moved straight into a zeroizing [`GenericLoginPayload`].
 #[derive(Deserialize)]
 pub struct GenericLoginBody {
@@ -228,160 +187,6 @@ fn parse_service_url(kind: ServiceKind, raw: &str) -> ApiResult<String> {
     } else {
         parse_upstream_url(raw)
     }
-}
-
-fn upstream_is_loopback(upstream_url: Option<&str>) -> bool {
-    upstream_url
-        .and_then(|raw| Url::parse(raw).ok())
-        .is_some_and(|url| is_loopback(&url))
-}
-
-/// Accepts exactly what the egress guard can parse later.
-fn clean_cidrs(raw: Vec<String>) -> ApiResult<Vec<String>> {
-    let cidrs: Vec<String> = raw
-        .into_iter()
-        .map(|c| c.trim().to_owned())
-        .filter(|c| !c.is_empty())
-        .collect();
-    if cidrs.len() > 64 || EgressPolicy::parse(&cidrs, false).is_err() {
-        return Err(ApiError::validation(
-            "proxy_config.allowed_cidrs must be valid CIDR blocks",
-        ));
-    }
-    Ok(cidrs)
-}
-
-/// The whole `config_json` of an `mcp_remote` Service, read by
-/// [`mast_mcp::service_egress_policy`].
-#[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
-struct McpEgressConfig {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    allow_cidrs: Vec<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    allow_loopback: bool,
-}
-
-impl McpEgressConfig {
-    fn from_service(service: &Service) -> ApiResult<Self> {
-        serde_json::from_str(&service.config_json).map_err(|_| ApiError::internal())
-    }
-
-    /// Applies a request's `proxy_config`, of which MCP Services support only egress.
-    fn merge(self, patch: ProxyConfigBody) -> ApiResult<Self> {
-        let ProxyConfigBody {
-            allowed_cidrs,
-            allow_cidrs,
-            allow_loopback,
-            header_prefix: None,
-            inject_prefix: None,
-            inject_header: None,
-            inject_suffix: None,
-            cookie_name: None,
-            placeholder: None,
-            allowed_hosts: None,
-            allow_set_cookie: None,
-            path_prefix: None,
-        } = patch
-        else {
-            return Err(ApiError::validation(
-                "mcp_remote services support only allowed_cidrs and allow_loopback in proxy_config",
-            ));
-        };
-        Ok(Self {
-            allow_cidrs: match allowed_cidrs.or(allow_cidrs) {
-                Some(raw) => clean_cidrs(raw)?,
-                None => self.allow_cidrs,
-            },
-            allow_loopback: allow_loopback.unwrap_or(self.allow_loopback),
-        })
-    }
-
-    fn has_overrides(&self) -> bool {
-        self.allow_loopback || !self.allow_cidrs.is_empty()
-    }
-}
-
-fn require_egress_admin(auth: &AuthUser, has_overrides: bool) -> ApiResult<()> {
-    if has_overrides && auth.user.role != UserRole::Admin {
-        return Err(ApiError::forbidden(
-            "Private or loopback egress overrides require an administrator",
-        ));
-    }
-    Ok(())
-}
-
-fn clean_opt(value: Option<String>) -> Option<String> {
-    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
-}
-
-/// Builds the persisted `HttpServiceConfig` from the create request.
-fn build_http_config(
-    proxy: ProxyConfigBody,
-    static_header: Option<&str>,
-    allow_break_glass_checkout: bool,
-    upstream_url: Option<&str>,
-) -> ApiResult<HttpServiceConfig> {
-    let allow_cidrs = clean_cidrs(
-        proxy
-            .allowed_cidrs
-            .or(proxy.allow_cidrs)
-            .unwrap_or_default(),
-    )?;
-    let allowed_hosts: Vec<String> = proxy
-        .allowed_hosts
-        .unwrap_or_default()
-        .into_iter()
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-        .collect();
-    if allowed_hosts.len() > 64
-        || allowed_hosts
-            .iter()
-            .any(|h| !mast_broker::is_valid_allowed_host_pattern(h))
-    {
-        return Err(ApiError::validation(
-            "proxy_config.allowed_hosts entries must be valid hostnames, IPs, or *.domain.tld wildcards",
-        ));
-    }
-    let inject_header = clean_opt(proxy.inject_header)
-        .or_else(|| static_header.map(str::to_owned))
-        .map(|h| h.to_ascii_lowercase());
-    if inject_header
-        .as_deref()
-        .is_some_and(|h| http::HeaderName::from_bytes(h.as_bytes()).is_err())
-    {
-        return Err(ApiError::validation("inject header name is invalid"));
-    }
-    let placeholder = clean_opt(proxy.placeholder);
-    if placeholder.as_ref().is_some_and(|p| p.len() > 256) {
-        return Err(ApiError::validation(
-            "proxy_config.placeholder must be 1-256 characters",
-        ));
-    }
-    let prefix = proxy.header_prefix.or(proxy.inject_prefix);
-    for value in [&prefix, &proxy.inject_suffix].into_iter().flatten() {
-        if value.len() > 256 || value.chars().any(char::is_control) {
-            return Err(ApiError::validation("inject prefix/suffix is invalid"));
-        }
-    }
-    let allow_loopback = proxy
-        .allow_loopback
-        .unwrap_or_else(|| upstream_is_loopback(upstream_url));
-    let path_prefix = validate_path_prefix(proxy.path_prefix)?;
-    Ok(HttpServiceConfig {
-        allowed_hosts,
-        path_prefix,
-        inject_header,
-        inject_prefix: prefix.filter(|p| !p.is_empty()),
-        inject_suffix: proxy.inject_suffix.filter(|p| !p.is_empty()),
-        cookie_name: clean_opt(proxy.cookie_name),
-        placeholder,
-        allow_cidrs,
-        allow_loopback,
-        allow_break_glass_checkout,
-        allow_set_cookie: proxy.allow_set_cookie.unwrap_or(false),
-    })
 }
 
 fn supported_auth_mode(kind: ServiceKind, mode: AuthMode) -> bool {
@@ -495,8 +300,7 @@ pub async fn create(
             let proxy_header = body
                 .proxy_config
                 .as_ref()
-                .and_then(|p| p.inject_header.as_deref())
-                .is_some_and(|h| !h.trim().is_empty());
+                .is_some_and(ProxyConfigBody::names_header);
             if auth_mode == AuthMode::StaticHeader
                 && static_header.is_none()
                 && !(service_kind == ServiceKind::HttpUpstream && proxy_header)
@@ -552,35 +356,16 @@ pub async fn create(
         .as_ref()
         .and_then(|g| g.allow_break_glass_checkout)
         .unwrap_or(false);
-    let config_json = match service_kind {
-        ServiceKind::HttpUpstream | ServiceKind::GenericSecret => {
-            let config = build_http_config(
-                body.proxy_config.unwrap_or_default(),
-                static_header.as_deref(),
-                allow_break_glass,
-                upstream_url.as_deref(),
-            )?;
-            require_egress_admin(
-                &auth,
-                !config.allow_cidrs.is_empty() || config.allow_loopback,
-            )?;
-            serde_json::to_string(&config).map_err(|_| ApiError::internal())?
-        }
-        ServiceKind::McpRemote | ServiceKind::SshTarget => {
-            require_loopback_admin(&auth, upstream_url.as_deref())?;
-            if service_kind == ServiceKind::SshTarget {
-                "{}".to_owned()
-            } else {
-                let config = McpEgressConfig {
-                    allow_cidrs: Vec::new(),
-                    allow_loopback: upstream_is_loopback(upstream_url.as_deref()),
-                }
-                .merge(body.proxy_config.unwrap_or_default())?;
-                require_egress_admin(&auth, config.has_overrides())?;
-                serde_json::to_string(&config).map_err(|_| ApiError::internal())?
-            }
-        }
-    };
+    let config_json = service_config::initial(
+        &auth,
+        service_kind,
+        upstream_url.as_deref(),
+        body.proxy_config,
+        InjectionDefaults {
+            static_header,
+            allow_break_glass_checkout: allow_break_glass,
+        },
+    )?;
 
     let now = now_ms();
     let service = Service {
@@ -861,101 +646,6 @@ async fn store_oauth_client(
     Ok(())
 }
 
-/// Applies partial `proxy_config` updates onto an existing `HttpServiceConfig`.
-fn merge_http_config(
-    existing: HttpServiceConfig,
-    patch: ProxyConfigBody,
-) -> ApiResult<HttpServiceConfig> {
-    let allow_cidrs = match patch.allowed_cidrs.or(patch.allow_cidrs) {
-        Some(list) => clean_cidrs(list)?,
-        None => existing.allow_cidrs,
-    };
-    let allowed_hosts = match patch.allowed_hosts {
-        Some(list) => {
-            let cleaned: Vec<String> = list
-                .into_iter()
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty())
-                .collect();
-            if cleaned.len() > 64
-                || cleaned
-                    .iter()
-                    .any(|h| !mast_broker::is_valid_allowed_host_pattern(h))
-            {
-                return Err(ApiError::validation(
-                    "proxy_config.allowed_hosts entries must be valid hostnames, IPs, or *.domain.tld wildcards",
-                ));
-            }
-            cleaned
-        }
-        None => existing.allowed_hosts,
-    };
-    let inject_header = match patch.inject_header {
-        Some(raw) => {
-            let cleaned = clean_opt(Some(raw)).map(|h| h.to_ascii_lowercase());
-            if cleaned
-                .as_deref()
-                .is_some_and(|h| http::HeaderName::from_bytes(h.as_bytes()).is_err())
-            {
-                return Err(ApiError::validation("inject header name is invalid"));
-            }
-            cleaned
-        }
-        None => existing.inject_header,
-    };
-    let inject_prefix = match patch.header_prefix.or(patch.inject_prefix) {
-        Some(value) => {
-            if value.len() > 256 || value.chars().any(char::is_control) {
-                return Err(ApiError::validation("inject prefix/suffix is invalid"));
-            }
-            (!value.is_empty()).then_some(value)
-        }
-        None => existing.inject_prefix,
-    };
-    let inject_suffix = match patch.inject_suffix {
-        Some(value) => {
-            if value.len() > 256 || value.chars().any(char::is_control) {
-                return Err(ApiError::validation("inject prefix/suffix is invalid"));
-            }
-            (!value.is_empty()).then_some(value)
-        }
-        None => existing.inject_suffix,
-    };
-    let cookie_name = match patch.cookie_name {
-        Some(raw) => clean_opt(Some(raw)),
-        None => existing.cookie_name,
-    };
-    let placeholder = match patch.placeholder {
-        Some(raw) => {
-            let cleaned = clean_opt(Some(raw));
-            if cleaned.as_ref().is_some_and(|p| p.len() > 256) {
-                return Err(ApiError::validation(
-                    "proxy_config.placeholder must be 1-256 characters",
-                ));
-            }
-            cleaned
-        }
-        None => existing.placeholder,
-    };
-    let path_prefix = match patch.path_prefix {
-        Some(raw) => validate_path_prefix(Some(raw))?,
-        None => existing.path_prefix,
-    };
-    Ok(HttpServiceConfig {
-        allowed_hosts,
-        path_prefix,
-        inject_header,
-        inject_prefix,
-        inject_suffix,
-        cookie_name,
-        placeholder,
-        allow_cidrs,
-        allow_loopback: patch.allow_loopback.unwrap_or(existing.allow_loopback),
-        allow_break_glass_checkout: existing.allow_break_glass_checkout,
-        allow_set_cookie: patch.allow_set_cookie.unwrap_or(existing.allow_set_cookie),
-    })
-}
-
 pub async fn get(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -1035,65 +725,11 @@ pub async fn patch(
     let proxy_config_updated = body.proxy_config.is_some();
     let mut hosts_widened = false;
     if let Some(proxy_patch) = body.proxy_config {
-        if service.service_kind == ServiceKind::McpRemote {
-            let merged = McpEgressConfig::from_service(&service)?.merge(proxy_patch)?;
-            require_egress_admin(&auth, merged.has_overrides())?;
-            service.config_json =
-                serde_json::to_string(&merged).map_err(|_| ApiError::internal())?;
-        } else {
-            if service.service_kind != ServiceKind::HttpUpstream {
-                return Err(ApiError::validation(
-                    "proxy_config is only supported for http_upstream and mcp_remote services",
-                ));
-            }
-            let existing: HttpServiceConfig =
-                serde_json::from_str(&service.config_json).unwrap_or_default();
-            let prev_hosts: std::collections::HashSet<String> = if existing.allowed_hosts.is_empty()
-            {
-                service
-                    .upstream_url
-                    .as_deref()
-                    .and_then(|u| Url::parse(u).ok())
-                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                    .into_iter()
-                    .collect()
-            } else {
-                existing
-                    .allowed_hosts
-                    .iter()
-                    .map(|h| h.trim().to_ascii_lowercase())
-                    .collect()
-            };
-            let merged = merge_http_config(existing, proxy_patch)?;
-            require_egress_admin(
-                &auth,
-                !merged.allow_cidrs.is_empty() || merged.allow_loopback,
-            )?;
-            let next_hosts: Vec<String> = if merged.allowed_hosts.is_empty() {
-                service
-                    .upstream_url
-                    .as_deref()
-                    .and_then(|u| Url::parse(u).ok())
-                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                    .into_iter()
-                    .collect()
-            } else {
-                merged
-                    .allowed_hosts
-                    .iter()
-                    .map(|h| h.trim().to_ascii_lowercase())
-                    .collect()
-            };
-            // Expanding allowed_hosts adds new egress targets; invalidate pre-existing
-            // access/refresh tokens or static secrets so they cannot be redirected to newly
-            // added hosts (while preserving any static OAuth client registration unless the
-            // upstream URL itself changed).
-            if next_hosts.iter().any(|h| !prev_hosts.contains(h)) {
-                hosts_widened = true;
-            }
-            service.config_json =
-                serde_json::to_string(&merged).map_err(|_| ApiError::internal())?;
-        }
+        let patched = service_config::patched(&auth, &service, proxy_patch)?;
+        service.config_json = patched.config_json;
+        // New egress targets: tokens and static secrets bound to the old ones must not reach
+        // them. A static OAuth client registration survives unless the upstream URL changed.
+        hosts_widened = patched.hosts_widened;
     }
     let now = now_ms();
     let replacement_credential = match body.oauth_client {
@@ -1243,38 +879,6 @@ pub async fn oauth_metadata(
         body["discovery_error"] = json!(reason);
     }
     Ok(Json(body))
-}
-
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(d)) => d == "localhost",
-        None => false,
-    }
-}
-
-/// Stricter than [`is_loopback`], which also decides where plain HTTP is acceptable: covers
-/// IPv4 loopback written inside an IPv6 address and every name RFC 6761 maps to loopback.
-fn require_loopback_admin(auth: &AuthUser, upstream_url: Option<&str>) -> ApiResult<()> {
-    let Some(url) = upstream_url.and_then(|raw| Url::parse(raw).ok()) else {
-        return Ok(());
-    };
-    let loopback = is_loopback(&url)
-        || match url.host() {
-            Some(url::Host::Ipv6(ip)) => embedded_ipv4(ip).iter().any(|ip| ip.is_loopback()),
-            Some(url::Host::Domain(d)) => {
-                let d = d.trim_end_matches('.');
-                d == "localhost" || d.ends_with(".localhost")
-            }
-            _ => false,
-        };
-    if loopback && auth.user.role != UserRole::Admin {
-        return Err(ApiError::forbidden(
-            "Loopback upstream URLs require an administrator",
-        ));
-    }
-    Ok(())
 }
 
 pub async fn oauth_start(
