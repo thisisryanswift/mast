@@ -1,4 +1,18 @@
-// DTOs mirroring docs/api-contract.md. Timestamps are Unix ms; IDs are ULIDs.
+// The TypeScript source of truth for the MAST HTTP API, mirroring docs/api-contract.md. The Web
+// UI uses these types too. Timestamps are Unix ms; IDs are ULIDs.
+
+/** Every `code` the server puts in its error envelope. */
+export type ErrorCode =
+  | "unauthorized"
+  | "forbidden"
+  | "step_up_required"
+  | "vault_locked"
+  | "not_found"
+  | "conflict"
+  | "validation_error"
+  | "rate_limited"
+  | "upstream_auth_failed"
+  | "internal_error";
 
 // §8 SSH Certificate Authority & break-glass checkout (Agent Plane)
 export type SshSignRequest = {
@@ -42,18 +56,46 @@ export type SecretCheckoutOutcome =
   | ({ status: "ok" } & SecretCheckoutResponse)
   | SecretCheckoutPending;
 
-// Management plane (subset used by scripts)
+// §1 Health & Auth
+export type HealthDto = { status: "ok"; version: string; pq_tls_enabled: boolean };
+
+export type UserRole = "admin" | "member";
+
 export type UserDto = {
   id: string;
   username: string;
   display_name: string;
   email: string | null;
-  role: "admin" | "member";
+  role: UserRole;
   mfa_enabled?: boolean;
   totp_enabled?: boolean;
   require_strong_auth?: boolean;
   created_at: number;
 };
+
+export type PasskeyDto = {
+  id: string;
+  label: string;
+  cose_alg: number;
+  last_used_at: number | null;
+  created_at: number;
+};
+
+export type AuthStatusDto = {
+  initialized: boolean;
+  authenticated: boolean;
+  user: UserDto | null;
+  step_up_valid_until: number | null;
+};
+
+export type SetupRequest = {
+  username: string;
+  display_name: string;
+  email?: string;
+  password: string;
+};
+export type SetupResponse = { user: UserDto; default_vault: VaultDto };
+export type LoginRequest = { username: string; password: string };
 
 export type MfaMethod = "totp" | "recovery_code" | "passkey";
 export type MfaStatusDto = {
@@ -76,7 +118,7 @@ export type LoginResponse = LoginSuccessResponse | LoginMfaRequiredResponse;
 export type MfaVerifyRequest = { challenge_id: string; code: string };
 export type MfaPasskeyStartResponse = {
   webauthn_challenge_id: string;
-  publicKey: Record<string, unknown>;
+  publicKey: JsonRequestOptions;
 };
 export type MfaPasskeyFinishRequest = {
   challenge_id: string;
@@ -84,22 +126,68 @@ export type MfaPasskeyFinishRequest = {
   credential: object;
 };
 export type MfaPolicyResponse = { require_strong_auth: boolean };
+export type TotpSetupResponse = {
+  secret_base32: string;
+  otpauth_uri: string;
+  issuer: string;
+  account: string;
+  digits: number;
+  period: number;
+};
+export type TotpConfirmResponse = { totp_enabled: true; recovery_codes: string[] };
+export type TotpDisableResponse = { totp_enabled: false };
+export type RecoveryCodesResponse = { recovery_codes: string[] };
+export type MeResponse = {
+  user: UserDto;
+  passkeys: PasskeyDto[];
+  mfa?: MfaStatusDto;
+  step_up_valid_until: number | null;
+};
+export type ChangePasswordRequest = { current_password: string; new_password: string };
+export type ChangePasswordResponse = { changed: true };
 
+// §15 CLI login, as the approving browser sees it
+export type CliLoginRef = { login_id: string; user_code: string };
+export type CliLoginDto = {
+  status: "pending";
+  /** What the CLI calls its computer. Validated as plain text, but only a claim. */
+  label: string | null;
+  expires_in: number;
+  /** Who would approve it: the User this answer was given to. */
+  user: Pick<UserDto, "id" | "username" | "role">;
+  /** Send it with the decision. It counts only for this User in this session. */
+  consent_token: string;
+};
+export type CliLoginDecision = CliLoginRef & { consent_token: string };
+
+export type StepUpResponse = { step_up_valid_until: number };
+
+/** JSON form of WebAuthn options as served by the server (binary fields are base64url). */
+export type JsonCreationOptions = Record<string, unknown>;
+export type JsonRequestOptions = Record<string, unknown>;
+
+export type PasskeyAuthenticatorType = "any" | "security_key" | "platform";
+export type PasskeyRegisterStart = { challenge_id: string; publicKey: JsonCreationOptions };
+export type PasskeyAssertionStart = { challenge_id: string; publicKey: JsonRequestOptions };
+
+// §2 & §11 Vaults
+export type LockPolicy = "auto_unlock" | "ram_locked";
 export type VaultMemberRole = "owner" | "editor" | "member";
 export type UnmatchedHostPolicy = "deny" | "passthrough";
-export type PasskeyAuthenticatorType = "any" | "security_key" | "platform";
 
 export type VaultDto = {
   id: string;
   owner_user_id: string;
   slug: string;
   display_name: string;
-  lock_policy: "auto_unlock" | "ram_locked";
+  lock_policy: LockPolicy;
   auto_lock_seconds: number | null;
   unlocked: boolean;
   service_count: number;
   kek_version: number;
+  /** Explicit HTTP/CONNECT proxy traffic to unmatched hosts (default `deny`). */
   unmatched_host_policy?: UnmatchedHostPolicy;
+  /** The caller's Vault Membership role. */
   my_role?: VaultMemberRole;
   member_count?: number;
   created_at: number;
@@ -118,8 +206,34 @@ export type VaultMemberDto = {
 export type AddVaultMemberRequest = { user_id: string; role: VaultMemberRole };
 export type RotateVaultKeyResponse = { vault: VaultDto; kek_version: number; reencrypted_credentials: number };
 
+export type CreateVaultRequest = {
+  slug: string;
+  display_name: string;
+  lock_policy: LockPolicy;
+  auto_lock_seconds?: number | null;
+  master_password?: string;
+  unmatched_host_policy?: UnmatchedHostPolicy;
+};
+export type PatchVaultRequest = {
+  display_name?: string;
+  auto_lock_seconds?: number | null;
+  unmatched_host_policy?: UnmatchedHostPolicy;
+};
+
+export type RecoveryKitResponse = {
+  suite_id: "mlkem768-x25519-xchacha20poly1305-v1";
+  recipient_public_key: string;
+  /** Only if MAST generated the keypair. Returned once. */
+  recovery_secret_key?: string;
+  armored_kit: string;
+  created_at: number;
+};
+
+// §3 Services
 export type ServiceKind = "mcp_remote" | "http_upstream" | "ssh_target" | "generic_secret";
+export type McpTransport = "streamable_http" | "legacy_sse" | "auto";
 export type AuthMode = "oauth21" | "static_bearer" | "static_header" | "http_basic" | "ssh_ca" | "none";
+export type AuditRedactionMode = "keys_only" | "truncated_scrubbed";
 
 export type OAuthClientSummaryDto = {
   client_id: string;
@@ -249,7 +363,7 @@ export type HttpServicePresets = ServicePresetsBase & {
 export type ServicePresetsResponse = McpServicePresets | HttpServicePresets;
 
 /** A draft for an existing Grant may keep its rules' constraints. One for a new Grant cannot. */
-export type PolicyPreviewRequest = { unknown_tool_action?: "deny" | "ask" } & (
+export type PolicyPreviewRequest = { unknown_tool_action?: UnknownToolAction } & (
   | { grant_id: string; rules: PolicyRuleInput[] }
   | { grant_id?: undefined; rules: NewPolicyRuleInput[] }
 );
@@ -276,8 +390,8 @@ export type PolicyPreviewResponse = {
    * prompts, resources, paths and future tools.
    */
   rules: (RuleRef & { change: "kept" | "added" | "removed"; loosens: boolean })[];
-  fallback_before: "deny" | "ask" | null;
-  fallback_after: "deny" | "ask";
+  fallback_before: UnknownToolAction | null;
+  fallback_after: UnknownToolAction;
   /** Tools some call of which would no longer need approval. */
   newly_allowed: string[];
   /** Tools for which that could not be ruled out, because several conditions interact. */
@@ -294,9 +408,9 @@ export type ServiceDto = {
   display_name: string;
   service_kind: ServiceKind;
   upstream_url: string | null;
-  mcp_transport: "streamable_http" | "legacy_sse" | "auto" | null;
+  mcp_transport: McpTransport | null;
   auth_mode: AuthMode;
-  audit_redaction_mode: "keys_only" | "truncated_scrubbed";
+  audit_redaction_mode: AuditRedactionMode;
   has_credential: boolean;
   has_oauth_client?: boolean;
   oauth_client?: OAuthClientSummaryDto;
@@ -306,6 +420,9 @@ export type ServiceDto = {
   static_header_name?: string | null;
   allowed_hosts?: string[];
   path_prefix?: string | null;
+  /** Egress exceptions, like `allow_loopback`. Otherwise only public addresses are reached. */
+  allowed_cidrs: string[];
+  allow_loopback: boolean;
   mcp_endpoint_path: string;
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
@@ -314,6 +431,81 @@ export type ServiceDto = {
   enabled: boolean;
   created_at: number;
 };
+
+export type StaticSecretInput = {
+  header_name?: string;
+  value: string;
+  /** Separate injected cookie value alongside a placeholder secret. */
+  cookie_value?: string;
+};
+
+/** §8 generic login item (1Password-style). Raw checkout stays OFF unless explicitly opted in. */
+export type GenericLoginInput = {
+  username: string;
+  password: string;
+  url?: string;
+  notes?: string;
+  custom_fields?: Record<string, string>;
+  allow_break_glass_checkout?: boolean;
+};
+
+/**
+ * `http_upstream` injection & egress settings persisted in `service.config_json`
+ * (header prefix, cookie / placeholder substitution, explicit SSRF allowlist).
+ */
+export type ProxyConfigInput = {
+  /** Overrides `static_secret.header_name`. */
+  inject_header?: string;
+  header_prefix?: string;
+  inject_suffix?: string;
+  cookie_name?: string;
+  placeholder?: string;
+  allowed_hosts?: string[];
+  /**
+   * Egress exceptions, like `allow_loopback`: only an Admin may allow private addresses.
+   * `mcp_remote` Services accept these two members and no others.
+   */
+  allowed_cidrs?: string[];
+  allow_loopback?: boolean;
+  /** Pass the upstream's `Set-Cookie` on to the Agent. */
+  allow_set_cookie?: boolean;
+  /** Literal path prefix; longest match wins when Services share a host in a Vault. */
+  path_prefix?: string;
+};
+
+export type OAuthClientInput = {
+  client_id: string;
+  client_secret?: string;
+  preserve_client_secret?: boolean;
+  scopes?: string[];
+  authorize_url?: string;
+  token_url?: string;
+  issuer?: string;
+  token_auth_method?: "post" | "basic";
+};
+
+export type CreateServiceRequest = {
+  slug: string;
+  display_name: string;
+  service_kind: ServiceKind;
+  upstream_url?: string;
+  mcp_transport?: McpTransport;
+  auth_mode: AuthMode;
+  audit_redaction_mode: AuditRedactionMode;
+  static_secret?: StaticSecretInput;
+  generic_login?: GenericLoginInput;
+  proxy_config?: ProxyConfigInput;
+  /** `ssh_target`: generate an Ed25519 OpenSSH CA key on creation. */
+  generate_ssh_ca?: boolean;
+  oauth_client?: OAuthClientInput;
+};
+export type CreateServiceResponse = { service: ServiceDto; ssh_ca_public_key?: string };
+export type PatchServiceRequest = Partial<
+  Pick<
+    CreateServiceRequest,
+    "display_name" | "upstream_url" | "mcp_transport" | "audit_redaction_mode" | "proxy_config" | "oauth_client"
+  >
+> & { enabled?: boolean };
 
 export type OAuthCallbackMode = "server_callback" | "paste_redirect";
 export type OAuthStartRequest = {
@@ -348,20 +540,21 @@ export type OAuthMetadataResponse = {
   discovery_error?: string;
 };
 
+export type OAuthPasteRedirectResponse = {
+  service: ServiceDto;
+  oauth_connected: true;
+  tools_discovered: number;
+};
+
+// §8 Credential rotation
 export type RotateCredentialRequest = {
-  static_secret?: { header_name?: string; value: string };
-  generic_login?: {
-    username: string;
-    password: string;
-    url?: string;
-    notes?: string;
-    custom_fields?: Record<string, string>;
-    allow_break_glass_checkout?: boolean;
-  };
+  static_secret?: StaticSecretInput;
+  generic_login?: GenericLoginInput;
   generate_ssh_ca?: boolean;
 };
 export type RotateCredentialResponse = { service: ServiceDto; ssh_ca_public_key?: string };
 
+// §4 Agents, Tokens, Grants & Policy Rules
 export type AgentTokenDto = {
   id: string;
   label: string;
@@ -383,7 +576,13 @@ export type AgentDto = {
   created_at: number;
 };
 
+export type CreateAgentRequest = { slug: string; display_name: string; description?: string };
+export type MintTokenRequest = { label: string; expires_at?: number | null };
+export type MintTokenResponse = { token: AgentTokenDto; plaintext_token: string };
+
 export type PolicyEffect = "allow" | "ask" | "deny";
+export type UnknownToolAction = "deny" | "ask";
+
 type PolicyRuleFields = {
   capability: string;
   effect: PolicyEffect;
@@ -431,7 +630,7 @@ export type GrantDto = {
   service_id: string;
   service_slug: string;
   vault_slug: string;
-  unknown_tool_action: "deny" | "ask";
+  unknown_tool_action: UnknownToolAction;
   max_pending_approvals: number;
   deny_cooldown_seconds: number;
   revoked_at: number | null;
@@ -443,7 +642,9 @@ export type GrantDto = {
   /** Identifies the settings, status and rules. Send it back as `expected_grant_revision`. */
   grant_revision: string;
   rules: PolicyRuleDto[];
+  /** Owner of the target Vault. */
   owner_username?: string;
+  /** Relative to the authenticated caller. */
   direction?: "outgoing" | "inbound" | "self";
   mcp_endpoint_path?: string;
   /**
@@ -458,7 +659,7 @@ export type GrantDto = {
 export type CreateGrantRequest = {
   agent_id: string;
   service_id: string;
-  unknown_tool_action?: "deny" | "ask";
+  unknown_tool_action?: UnknownToolAction;
   max_pending_approvals?: number;
   deny_cooldown_seconds?: number;
   rules?: NewPolicyRuleInput[];
@@ -468,7 +669,7 @@ export type CreateGrantRequest = {
 
 /** Settings to save with the rules. Omitted ones keep their value. */
 type GrantSettingsInput = {
-  unknown_tool_action?: "deny" | "ask";
+  unknown_tool_action?: UnknownToolAction;
   max_pending_approvals?: number;
   deny_cooldown_seconds?: number;
 };
@@ -518,7 +719,11 @@ export type PatchGrantRequest = GrantSettingsInput &
     | { revoked: false; expected_grant_revision: string; expected_service_revision: string }
   );
 
+// §5 Approvals & Notification Channels
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";
+export type DecisionScope = "once" | "lease" | "promote_allow";
+export type Decision = "approve_once" | "approve_lease" | "promote_allow" | "deny";
+
 export type ApprovalListOptions = {
   /** `summary` leaves out all exact arguments. */
   view?: "full" | "summary";
@@ -567,7 +772,7 @@ export type ApprovalRequestDto = {
   vault_slug: string;
   vault_locked: boolean;
   /** A locked `auto_unlock` Vault has no password: it must be unlocked before approving. */
-  vault_lock_policy: "auto_unlock" | "ram_locked";
+  vault_lock_policy: LockPolicy;
   /**
    * Exact whenever `call_args` is there. Otherwise a safe form: resources without path and query,
    * and only a description of unusual names.
@@ -589,7 +794,7 @@ export type ApprovalRequestDto = {
   /** Hidden or misleading content in the call; `null` whenever `call_args` is. */
   args_warnings: ArgsInspectionDto | null;
   status: ApprovalStatus;
-  decision_scope: "once" | "lease" | "promote_allow" | null;
+  decision_scope: DecisionScope | null;
   expires_at: number;
   /** Unix ms until the Agent's inline HTTP hold expires (live "Agent waiting"). */
   hold_until?: number | null;
@@ -597,36 +802,16 @@ export type ApprovalRequestDto = {
   decided_at: number | null;
 };
 
-// §10 Users, Invites & Bundles
-export type DirectoryResponse = {
-  users: { id: string; username: string; display_name: string }[];
-  agents: { id: string; slug: string; display_name: string; owner_username: string }[];
+export type DecideRequest = {
+  decision: Decision;
+  lease_ttl_seconds?: number;
+  vault_master_password?: string;
 };
-
-export type UserInviteDto = {
-  id: string;
-  email: string | null;
-  role: "admin" | "member";
-  created_by_user_id: string;
-  accepted_by_user_id: string | null;
-  expires_at: number;
-  accepted_at: number | null;
-  created_at: number;
+export type DecideResponse = {
+  approval: ApprovalRequestDto;
+  lease_id?: string;
+  vault_unlocked?: boolean;
 };
-
-export type CreateInviteRequest = { email?: string; role?: "admin" | "member"; expires_in_hours?: number };
-export type CreateInviteResponse = { invite: UserInviteDto; invite_token: string };
-
-export type RegisterRequest = {
-  invite_token: string;
-  username: string;
-  display_name: string;
-  email?: string;
-  password: string;
-};
-
-export type ChangePasswordRequest = { current_password: string; new_password: string };
-export type ChangePasswordResponse = { changed: true };
 
 export type ChannelKind = "ntfy" | "matrix" | "slack" | "webhook";
 export type NotificationChannelDto = {
@@ -637,8 +822,82 @@ export type NotificationChannelDto = {
   enabled: boolean;
   /** ntfy only: notifications carry one-tap Approve Once / Deny buttons. */
   allow_quick_actions?: boolean;
+  /** Egress exceptions, like `allow_loopback`. Otherwise only public addresses are reached. */
+  allowed_cidrs: string[];
+  allow_loopback: boolean;
   created_at: number;
 };
+export type CreateChannelRequest = {
+  kind: ChannelKind;
+  display_name: string;
+  config: Record<string, unknown>;
+  enabled?: boolean;
+};
+export type ChannelTestResponse = { delivered: boolean; detail: string };
+
+// §6 Audit
+export type AuditDecision = "allow" | "ask" | "deny" | "error" | "info";
+export type AuditEventDto = {
+  seq: number;
+  id: string;
+  occurred_at: number;
+  event_type: string;
+  actor_kind: "user" | "agent" | "system";
+  actor_id: string | null;
+  vault_id: string | null;
+  service_id: string | null;
+  credential_id: string | null;
+  capability: string | null;
+  decision: AuditDecision;
+  reason: string;
+  sanitized_meta: Record<string, unknown>;
+  event_hash_hex: string;
+};
+export type AuditQuery = {
+  limit?: number;
+  before_seq?: number;
+  decision?: AuditDecision;
+  service_id?: string;
+  agent_id?: string;
+};
+export type AuditListResponse = { events: AuditEventDto[]; next_before_seq: number | null };
+export type AuditVerifyResponse = {
+  valid: boolean;
+  checked_count: number;
+  first_invalid_seq: number | null;
+  head_hash_hex: string | null;
+};
+
+// §9 OIDC SSO
+export type OidcProviderDto = { id: string; display_name: string };
+
+// §10 Users, Invites, Directory & Bundles
+export type DirectoryUserDto = { id: string; username: string; display_name: string };
+export type DirectoryAgentDto = { id: string; slug: string; display_name: string; owner_username: string };
+export type DirectoryResponse = { users: DirectoryUserDto[]; agents: DirectoryAgentDto[] };
+
+export type UserInviteDto = {
+  id: string;
+  email: string | null;
+  role: UserRole;
+  created_by_user_id: string;
+  accepted_by_user_id: string | null;
+  expires_at: number;
+  accepted_at: number | null;
+  created_at: number;
+};
+
+export type CreateInviteRequest = { email?: string; role?: UserRole; expires_in_hours?: number };
+export type CreateInviteResponse = { invite: UserInviteDto; invite_token: string };
+
+export type RegisterRequest = {
+  invite_token: string;
+  username: string;
+  display_name: string;
+  email?: string;
+  password: string;
+};
+export type RegisterResponse = { user: UserDto; default_vault: VaultDto };
 
 export type BundleServiceDto = { service_id: string; vault_slug: string; service_slug: string; tool_prefix: string };
 export type BundleDto = {

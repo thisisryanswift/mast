@@ -1,14 +1,8 @@
-/** Error codes from the MAST error envelope (docs/api-contract.md §Conventions). */
+import type { ErrorCode } from "./types.js";
+
+/** The server's error codes (docs/api-contract.md §Conventions) and those the SDK adds. */
 export type MastErrorCode =
-  | "unauthorized"
-  | "forbidden"
-  | "step_up_required"
-  | "vault_locked"
-  | "not_found"
-  | "conflict"
-  | "validation_error"
-  | "rate_limited"
-  | "internal_error"
+  | ErrorCode
   /** SDK-side: upstream answered a JSON-RPC `error` object. */
   | "mcp_error"
   /** SDK-side: the response could not be parsed as the expected shape. */
@@ -22,7 +16,7 @@ export type ErrorEnvelope = {
   error: { code: string; message: string; details?: Record<string, unknown> };
 };
 
-const FALLBACK_CODES: Record<number, MastErrorCode> = {
+const FALLBACK_CODES: Record<number, ErrorCode> = {
   400: "validation_error",
   401: "unauthorized",
   403: "forbidden",
@@ -32,6 +26,31 @@ const FALLBACK_CODES: Record<number, MastErrorCode> = {
   423: "vault_locked",
   429: "rate_limited",
 };
+
+/** What a non-2xx response says went wrong. */
+export type ErrorResponse = {
+  status: number;
+  code: ErrorCode;
+  message: string;
+  details: Record<string, unknown>;
+};
+
+/** Reads the `{ error }` envelope of a non-2xx response, or derives the error from its status. */
+export async function readErrorResponse(res: Response): Promise<ErrorResponse> {
+  let body: unknown = null;
+  try {
+    body = await res.json();
+  } catch {
+    /* non-JSON body */
+  }
+  const error = isEnvelope(body) ? body.error : null;
+  return {
+    status: res.status,
+    code: error ? (error.code as ErrorCode) : (FALLBACK_CODES[res.status] ?? "internal_error"),
+    message: error?.message || res.statusText || `Request failed (${res.status})`,
+    details: error?.details ?? {},
+  };
+}
 
 /**
  * Typed error raised by every SDK call. Messages come from the server's error
@@ -52,22 +71,8 @@ export class MastSdkError extends Error {
 
   /** Build an error from a non-2xx response carrying (or lacking) the `{ error }` envelope. */
   static async fromResponse(res: Response): Promise<MastSdkError> {
-    let body: unknown = null;
-    try {
-      body = await res.json();
-    } catch {
-      /* non-JSON body */
-    }
-    if (isEnvelope(body)) {
-      return new MastSdkError(
-        res.status,
-        body.error.code as MastErrorCode,
-        body.error.message || res.statusText || `Request failed (${res.status})`,
-        body.error.details ?? {},
-      );
-    }
-    const code = FALLBACK_CODES[res.status] ?? "internal_error";
-    return new MastSdkError(res.status, code, res.statusText || `Request failed (${res.status})`);
+    const e = await readErrorResponse(res);
+    return new MastSdkError(e.status, e.code, e.message, e.details);
   }
 }
 

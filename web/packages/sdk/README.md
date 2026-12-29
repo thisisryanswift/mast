@@ -38,6 +38,12 @@ The token is sent only as `Authorization: Bearer`. Cookies are never sent, and t
 
 `MastAdminClient` wraps `/api/v1` (Vaults, Services, credential rotation, Agents, Grants, Users/Invites, Bundles). It sends `X-MAST-CSRF: 1` on every mutating request. In Node it keeps the `mast_session` cookie it receives from `login()`/`register()`.
 
+## Types
+
+`src/types.ts` is the single TypeScript definition of the HTTP API in [`docs/api-contract.md`](../../../docs/api-contract.md). The Web UI re-exports it, so change a request or response type here only.
+
+A client that handles sessions and step-up itself can reuse `managementRequest` (CSRF header, session cookie, JSON body), `readErrorResponse` and `queryString`, as the Web UI does.
+
 ## Errors
 
 Non-2xx responses throw `MastSdkError` (`status`, `code`, `message`, `details`), parsed from the `{ error: { code, message, details } }` envelope.

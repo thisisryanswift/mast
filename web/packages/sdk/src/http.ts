@@ -23,6 +23,27 @@ export function resolveFetch(f?: FetchLike): FetchLike {
 
 export const enc = encodeURIComponent;
 
+export type HttpMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+
+/**
+ * A JSON request to the management API (`/api/v1`), as the contract requires it: with the
+ * browser's session cookie, and with `X-MAST-CSRF: 1` on every mutating method.
+ */
+export function managementRequest(
+  method: HttpMethod,
+  body?: unknown,
+): RequestInit & { headers: Record<string, string> } {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (method !== "GET") headers["X-MAST-CSRF"] = "1";
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  return {
+    method,
+    headers,
+    credentials: "include",
+    body: body === undefined ? undefined : JSON.stringify(body),
+  };
+}
+
 /** Parse a JSON 2xx body (204/empty → undefined) or throw `MastSdkError` for non-2xx. */
 export async function readJson<R>(res: Response): Promise<R> {
   if (!res.ok) throw await MastSdkError.fromResponse(res);
@@ -36,7 +57,8 @@ export async function readJson<R>(res: Response): Promise<R> {
   }
 }
 
-export function query(params: Record<string, string | number | boolean | undefined | null>): string {
+/** `?a=1&b=2`, leaving out empty values, or an empty string if nothing is left. */
+export function queryString(params: Record<string, string | number | boolean | undefined | null>): string {
   const sp = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== "") sp.set(k, String(v));

@@ -1,8 +1,17 @@
-import { enc, normalizeBaseUrl, query, readJson, resolveFetch, type FetchLike, type HttpOptions } from "./http.js";
+import {
+  enc,
+  managementRequest,
+  normalizeBaseUrl,
+  queryString,
+  readJson,
+  resolveFetch,
+  type FetchLike,
+  type HttpMethod,
+  type HttpOptions,
+} from "./http.js";
 import type * as T from "./types.js";
 
 const SESSION_COOKIE = "mast_session";
-type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
 
 export type MastAdminClientOptions = HttpOptions & {
   /**
@@ -36,17 +45,10 @@ export class MastAdminClient {
     return !!this.#cookie;
   }
 
-  async #request<R>(method: Method, path: string, body?: unknown): Promise<R> {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (method !== "GET") headers["X-MAST-CSRF"] = "1";
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    if (this.#cookie) headers.Cookie = `${SESSION_COOKIE}=${this.#cookie}`;
-    const res = await this.#fetch(`${this.baseUrl}/api/v1${path}`, {
-      method,
-      headers,
-      credentials: "include",
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+  async #request<R>(method: HttpMethod, path: string, body?: unknown): Promise<R> {
+    const init = managementRequest(method, body);
+    if (this.#cookie) init.headers.Cookie = `${SESSION_COOKIE}=${this.#cookie}`;
+    const res = await this.#fetch(`${this.baseUrl}/api/v1${path}`, init);
     this.#captureSession(res);
     return readJson<R>(res);
   }
@@ -84,13 +86,13 @@ export class MastAdminClient {
     return this.#post<void>("/auth/logout");
   }
   me() {
-    return this.#get<{ user: T.UserDto; mfa?: T.MfaStatusDto; step_up_valid_until: number | null }>("/auth/me");
+    return this.#get<T.MeResponse>("/auth/me");
   }
   stepUpPassword(password: string) {
-    return this.#post<{ step_up_valid_until: number }>("/auth/step-up/password", { password });
+    return this.#post<T.StepUpResponse>("/auth/step-up/password", { password });
   }
   stepUpTotp(code: string) {
-    return this.#post<{ step_up_valid_until: number }>("/auth/step-up/totp", { code });
+    return this.#post<T.StepUpResponse>("/auth/step-up/totp", { code });
   }
   updateMfaPolicy(require_strong_auth: boolean) {
     return this.#post<T.MfaPolicyResponse>("/auth/mfa/policy", { require_strong_auth });
@@ -100,7 +102,7 @@ export class MastAdminClient {
     return this.#post<T.ChangePasswordResponse>("/auth/change-password", b);
   }
   register(b: T.RegisterRequest) {
-    return this.#post<{ user: T.UserDto; default_vault: T.VaultDto }>("/auth/register", b);
+    return this.#post<T.RegisterResponse>("/auth/register", b);
   }
 
   // Vaults & Services
@@ -126,7 +128,7 @@ export class MastAdminClient {
   }
   /** Rules each Grant Preset suggests. With `grant_id`, also which saved rule decides each tool. */
   getServicePresets(id: string, q: { grant_id?: string; preset?: T.GrantPreset } = {}) {
-    return this.#get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${query(q)}`);
+    return this.#get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${queryString(q)}`);
   }
   /** Evaluates a whole draft with the server's policy engine. Saves nothing. */
   previewPolicy(serviceId: string, b: T.PolicyPreviewRequest) {
@@ -159,13 +161,13 @@ export class MastAdminClient {
     return this.#get<{ agents: T.AgentDto[] }>("/agents");
   }
   mintToken(agentId: string, label: string, expires_at: number | null = null) {
-    return this.#post<{ token: T.AgentTokenDto; plaintext_token: string }>(`/agents/${enc(agentId)}/tokens`, {
+    return this.#post<T.MintTokenResponse>(`/agents/${enc(agentId)}/tokens`, {
       label,
       expires_at,
     });
   }
   listGrants(q: { agent_id?: string; service_id?: string } = {}) {
-    return this.#get<{ grants: T.GrantDto[] }>(`/grants${query(q)}`);
+    return this.#get<{ grants: T.GrantDto[] }>(`/grants${queryString(q)}`);
   }
   createGrant(b: T.CreateGrantRequest) {
     return this.#post<{ grant: T.GrantDto }>("/grants", b);
@@ -179,7 +181,7 @@ export class MastAdminClient {
 
   // Approvals
   listApprovals(status?: T.ApprovalStatus, page: T.ApprovalListOptions = {}) {
-    return this.#get<T.ApprovalListResponse>(`/approvals${query({ status, ...page })}`);
+    return this.#get<T.ApprovalListResponse>(`/approvals${queryString({ status, ...page })}`);
   }
 
   // Users, Invites & directory (§10)
