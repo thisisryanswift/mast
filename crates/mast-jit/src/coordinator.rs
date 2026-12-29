@@ -8,19 +8,19 @@ use std::time::Duration;
 use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
     ActorKind, Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest,
-    ApprovalRequestId, ApprovalStatus, AuditDecision, AuditEventId, DecisionScope, EphemeralLease,
-    Grant, GrantId, LeaseId, MastError, MastResult, NewAuditEvent, PolicyEffect, PolicyRule,
-    PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId, Vault, VaultId,
-    VaultLockPolicy, canonical_json_string, compute_call_hash,
+    ApprovalRequestId, ApprovalStatus, AuditDecision, AuditEventId, CallArgs, DecisionScope,
+    EphemeralLease, Grant, GrantId, LeaseId, MastError, MastResult, NewAuditEvent, PolicyEffect,
+    PolicyRule, PolicyRuleId, QuickDecisionAction, SecretString, Service, UserId, Vault, VaultId,
+    VaultLockPolicy, canonical_json_string,
 };
 use mast_crypto::Key256;
-use mast_store::{ApprovalDecision, ApprovalOutcome, Store};
+use mast_store::{ApprovalDecision, ApprovalOutcome, ReviewedArgs, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
-use crate::full_args::{MAX_FULL_ARGS_BYTES, open_full_args, seal_full_args};
+use crate::full_args::{open_full_args, seal_full_args};
 use crate::notify::{
     ApprovalAlert, NotificationDispatcher, QuickActionTokens, decrypt_channel_config,
 };
@@ -36,6 +36,7 @@ pub const MAX_LEASE_TTL_SECONDS: i64 = 86_400;
 
 /// Alerts leave MAST, so they only ever carry this much of the scrubbed arguments.
 const ARGS_PREVIEW_MAX_CHARS: usize = 200;
+const MAX_SLUG_CHARS: usize = 64;
 const BROADCAST_CAPACITY: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -93,7 +94,7 @@ pub struct JitRequestInput {
     pub capability: String,
     /// The exact arguments, not scrubbed. `call_hash` is computed from them, and only
     /// approvers see them.
-    pub args: Value,
+    pub args: CallArgs,
     /// Scrubbed and shown in place of `args` in history and alerts, if even scrubbed `args`
     /// would say too much there.
     pub summary_args: Option<Value>,
@@ -107,7 +108,7 @@ impl fmt::Debug for JitRequestInput {
             .field("service", &self.service.id)
             .field("vault", &self.vault.id)
             .field("capability", &self.capability)
-            .field("args", &"[REDACTED]")
+            .field("args", &self.args)
             .finish_non_exhaustive()
     }
 }
@@ -320,22 +321,6 @@ impl<S: Store + 'static> JitCoordinator<S> {
         Ok(approvers)
     }
 
-    fn publish_stream(
-        &self,
-        approval_id: &ApprovalRequestId,
-        vault: &Vault,
-        approver_user_ids: Vec<UserId>,
-        action: ApprovalStreamAction,
-    ) {
-        // No subscribers is fine.
-        let _ = self.stream_tx.send(ApprovalStreamEvent {
-            approval_id: approval_id.clone(),
-            vault_id: vault.id.clone(),
-            approver_user_ids,
-            action,
-        });
-    }
-
     /// Runs the hybrid wait-then-ticket protocol for an `ask` call.
     pub async fn request_approval(
         &self,
@@ -352,9 +337,8 @@ impl<S: Store + 'static> JitCoordinator<S> {
             args,
             summary_args,
         } = input;
-        let call_hash =
-            compute_call_hash(agent.id.as_str(), service.id.as_str(), &capability, &args);
-        let canonical_args = canonical_json_string(&args);
+        let call_hash = args.hash(agent.id.as_str(), service.id.as_str(), &capability);
+        let shown_capability = mast_policy::safe_capability(&capability);
         let call_hash_hex = hex::encode(&call_hash);
         let audit =
             |event_type: &str, decision: AuditDecision, reason: &str, meta: Value| NewAuditEvent {
@@ -367,34 +351,34 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 vault_id: Some(vault.id.clone()),
                 service_id: Some(service.id.clone()),
                 credential_id: None,
-                capability: Some(capability.clone()),
+                capability: Some(shown_capability.clone()),
                 decision,
                 reason: reason.into(),
                 sanitized_meta_json: meta.to_string(),
             };
 
         // An approver has to be able to see all of what they approve.
-        if canonical_args.len() > MAX_FULL_ARGS_BYTES {
-            self.store
-                .append_audit_event(audit(
-                    "approval.args_too_large",
-                    AuditDecision::Deny,
-                    "arguments are too large for approval",
-                    json!({
-                        "grant_id": grant.id,
-                        "call_hash": call_hash_hex,
-                        "args_bytes": canonical_args.len(),
-                        "max_args_bytes": MAX_FULL_ARGS_BYTES,
-                    }),
-                ))
-                .await?;
-            return Ok(JitOutcome::Denied {
-                reason: format!(
-                    "the arguments are too large for approval (max {MAX_FULL_ARGS_BYTES} bytes)"
-                ),
-                cooldown_until: None,
-            });
-        }
+        let canonical_args = match args.canonical_json() {
+            Ok(canonical) => canonical,
+            Err(limit) => {
+                self.store
+                    .append_audit_event(audit(
+                        "approval.args_too_large",
+                        AuditDecision::Deny,
+                        "arguments are too large for approval",
+                        json!({
+                            "grant_id": grant.id,
+                            "call_hash": call_hash_hex,
+                            "limit": limit.to_string(),
+                        }),
+                    ))
+                    .await?;
+                return Ok(JitOutcome::Denied {
+                    reason: format!("the arguments are too large for approval: {limit}"),
+                    cooldown_until: None,
+                });
+            }
+        };
 
         // 1. Denial cooldown: an identical call denied recently is refused silently.
         let cooldown_ms = grant.deny_cooldown_seconds.max(0).saturating_mul(1000);
@@ -404,6 +388,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 .find_recent_denied_approval(&grant.id, &call_hash, now_ms - cooldown_ms)
                 .await?
         {
+            let denied = denied.request;
             let cooldown_until = denied.decided_at.unwrap_or(now_ms) + cooldown_ms;
             self.store
                 .append_audit_event(audit(
@@ -431,13 +416,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
         // Idempotent retry while still pending: reuse the ticket, no new alert.
         let existing = self
             .store
-            .list_approval_requests_for_approver(
-                &vault.owner_user_id,
-                Some(ApprovalStatus::Pending),
-            )
+            .find_pending_approval(&grant.id, &call_hash, now_ms)
             .await?
-            .into_iter()
-            .find(|r| r.grant_id == grant.id && r.call_hash == call_hash && r.expires_at > now_ms);
+            .map(|summary| summary.request);
 
         let hold_ms = i64::try_from(self.config.hold_window.as_millis()).unwrap_or(i64::MAX);
         let (approval, _hold) = match existing {
@@ -479,7 +460,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
 
                 // 4. Persist the durable ticket: scrubbed arguments, and the exact ones sealed.
                 let sanitized = mast_policy::scrub_arguments(
-                    summary_args.as_ref().unwrap_or(&args),
+                    summary_args.as_ref().unwrap_or(args.value()),
                     service.audit_redaction_mode,
                 );
                 let approval_id = ApprovalRequestId::new();
@@ -487,7 +468,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     &self.config.channel_enc_key,
                     &approval_id,
                     &call_hash,
-                    &canonical_args,
+                    canonical_args,
                 )?;
                 let ttl_ms =
                     i64::try_from(self.config.default_request_ttl.as_millis()).unwrap_or(i64::MAX);
@@ -539,14 +520,17 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 // 6. Fire-and-forget alerts to every approver of the Vault.
                 let approvers = self.approvers(&vault).await?;
                 let sanitized_args_preview = args_preview(&sanitized);
+                let clip = |slug: &str| slug.chars().take(MAX_SLUG_CHARS).collect::<String>();
                 let alert = ApprovalAlert {
                     approval_id: approval.id.to_string(),
-                    agent_slug: agent.slug.clone(),
-                    vault_slug: vault.slug.clone(),
-                    service_slug: service.slug.clone(),
-                    capability: capability.clone(),
-                    preview_truncated: sanitized_args_preview != canonical_args,
-                    has_hidden_chars: mast_policy::inspect_call_args(&args).has_warnings,
+                    agent_slug: clip(&agent.slug),
+                    vault_slug: clip(&vault.slug),
+                    service_slug: clip(&service.slug),
+                    preview_truncated: sanitized_args_preview != canonical_args
+                        || shown_capability != capability,
+                    has_hidden_chars: mast_policy::inspect_call(&capability, args.value())
+                        .has_warnings,
+                    capability: shown_capability.clone(),
                     sanitized_args_preview,
                     call_hash_short: call_hash_hex[..12].to_string(),
                     vault_locked: self.vault_is_locked(&vault),
@@ -558,12 +542,13 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     self.dispatch_alerts(user_id, &vault, &approval, &alert, now_ms)
                         .await;
                 }
-                self.publish_stream(
-                    &approval.id,
-                    &vault,
-                    approvers,
-                    ApprovalStreamAction::Created,
-                );
+                // No subscribers is fine.
+                let _ = self.stream_tx.send(ApprovalStreamEvent {
+                    approval_id: approval.id.clone(),
+                    vault_id: vault.id.clone(),
+                    approver_user_ids: approvers,
+                    action: ApprovalStreamAction::Created,
+                });
                 (approval, hold)
             }
         };
@@ -571,75 +556,68 @@ impl<S: Store + 'static> JitCoordinator<S> {
         // 7. Hold the call open for an inline decision.
         let started = Instant::now();
         let deadline = started + self.config.hold_window;
-        loop {
-            let event = match tokio::time::timeout_at(deadline, events.recv()).await {
-                Err(_elapsed) => break,
-                Ok(Ok(event)) => event,
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    // Missed events: re-read the durable state instead.
-                    match self.store.get_approval_request(&approval.id).await? {
-                        Some(r) if r.status != ApprovalStatus::Pending => ApprovalBroadcastEvent {
-                            approval_id: r.id.clone(),
-                            approver_user_id: r.approver_user_id.clone(),
-                            status: r.status,
-                            decision_scope: r.decision_scope,
-                            lease_id: None,
-                            decided_at: r.decided_at.unwrap_or(now_ms),
-                        },
-                        _ => continue,
+        let decided = loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Ok(event)) if event.approval_id == approval.id => {
+                    break Some((event.status, event.decision_scope, event.decided_at));
+                }
+                Ok(Ok(_)) => continue,
+                // Missed events, the end of the hold window, or no more events: only the
+                // stored request tells what happened. It also ends without any event, when its
+                // Service moves.
+                lagged_or_over => {
+                    let stored = self.store.get_approval_summary(&approval.id).await?;
+                    let Some(stored) = stored.map(|summary| summary.request) else {
+                        break Some((ApprovalStatus::Expired, None, now_ms));
+                    };
+                    if stored.status != ApprovalStatus::Pending {
+                        break Some((
+                            stored.status,
+                            stored.decision_scope,
+                            stored.decided_at.unwrap_or(now_ms),
+                        ));
+                    }
+                    let lagged = matches!(
+                        lagged_or_over,
+                        Ok(Err(broadcast::error::RecvError::Lagged(_)))
+                    );
+                    if !lagged {
+                        break None;
                     }
                 }
-                Ok(Err(broadcast::error::RecvError::Closed)) => break,
-            };
-            if event.approval_id != approval.id {
-                continue;
             }
-            let at = now_ms + elapsed_ms(started);
-            return match event.status {
+        };
+        if let Some((status, scope, decided_at)) = decided {
+            let denied = |reason: &str, cooldown_until| JitOutcome::Denied {
+                reason: reason.into(),
+                cooldown_until,
+            };
+            return Ok(match status {
                 ApprovalStatus::Approved => {
+                    let at = now_ms + elapsed_ms(started);
                     let lease = self
                         .consume_approved_call(&grant.id, &capability, &call_hash, at)
                         .await?;
-                    match (lease, event.decision_scope) {
-                        (Some(lease), _) => Ok(JitOutcome::ApprovedInline {
+                    if lease.is_none() && scope != Some(DecisionScope::PromoteAllow) {
+                        denied("approved lease is no longer available", None)
+                    } else {
+                        JitOutcome::ApprovedInline {
                             approval_id: approval.id,
-                            lease_id: Some(lease.id),
-                        }),
-                        (None, Some(DecisionScope::PromoteAllow)) => {
-                            Ok(JitOutcome::ApprovedInline {
-                                approval_id: approval.id,
-                                lease_id: None,
-                            })
+                            lease_id: lease.map(|lease| lease.id),
                         }
-                        (None, _) => Ok(JitOutcome::Denied {
-                            reason: "approved lease is no longer available".into(),
-                            cooldown_until: None,
-                        }),
                     }
                 }
-                ApprovalStatus::Denied => Ok(JitOutcome::Denied {
-                    reason: "denied by vault approver".into(),
-                    cooldown_until: (cooldown_ms > 0).then(|| event.decided_at + cooldown_ms),
-                }),
-                _ => Ok(JitOutcome::Denied {
-                    reason: "approval request is no longer pending".into(),
-                    cooldown_until: None,
-                }),
-            };
-        }
-
-        // Moving the Service cancels its tickets without a decision event.
-        if self
-            .store
-            .get_approval_request(&approval.id)
-            .await?
-            .is_none_or(|r| r.status == ApprovalStatus::Expired)
-        {
-            return Ok(JitOutcome::Denied {
-                reason: "approval request is no longer pending".into(),
-                cooldown_until: None,
+                ApprovalStatus::Denied => denied(
+                    "denied by vault approver",
+                    (cooldown_ms > 0).then(|| decided_at + cooldown_ms),
+                ),
+                ApprovalStatus::Consumed => denied("approved lease is no longer available", None),
+                ApprovalStatus::Pending | ApprovalStatus::Expired => {
+                    denied("approval request is no longer pending", None)
+                }
             });
         }
+
         let review_path = review_path(&approval.id);
         let retry_hint = format!(
             "Approval is pending. Ask a vault approver to review {}; after approval, retry the \
@@ -717,6 +695,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
             ));
         }
 
+        if approval.status != ApprovalStatus::Pending || approval.expires_at <= now_ms {
+            return Err(already_decided());
+        }
         let approving = input.decision != DecisionAction::Deny;
         if let DecisionAction::ApproveLease { ttl_seconds } = input.decision
             && !(1..=MAX_LEASE_TTL_SECONDS).contains(&ttl_seconds)
@@ -730,15 +711,23 @@ impl<S: Store + 'static> JitCoordinator<S> {
         {
             return Err(MastError::Forbidden("grant is no longer active".into()));
         }
-        // Nobody can have reviewed arguments that do not match their call hash.
-        if approving {
-            open_full_args(&self.config.channel_enc_key, &approval)?;
-        }
+
+        let reviewed = if approving {
+            Some(self.reviewed_args(&approval)?)
+        } else {
+            None
+        };
 
         // 2. Unlock + Approve: verify the password before deciding, but only publish the
         // Vault Key into the keyring once the decision has succeeded.
         let mut pending_unlock = None;
         if approving && self.vault_is_locked(&vault) {
+            // Locked by hand: there is no password to unlock it with, only the Unlock action.
+            if vault.lock_policy == VaultLockPolicy::AutoUnlock {
+                return Err(MastError::VaultLocked(
+                    "vault is locked; unlock it before approving".into(),
+                ));
+            }
             let Some(password) = input.vault_master_password.as_ref() else {
                 return Err(MastError::VaultLocked(
                     "vault is locked; provide master password to unlock and approve".into(),
@@ -783,7 +772,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
         // Serialize against Vault Lock / Panic Lock: if an already-unlocked Vault was
         // locked while we awaited above, refuse with VaultLocked instead of committing
         // a Lease after Panic Lock cleared active Leases.
-        let _lock_guard = if approving && pending_unlock.is_none() {
+        let lock_guard = if approving && pending_unlock.is_none() {
             let guard = self.unlocker.acquire_key_lock().await;
             if self.vault_is_locked(&vault) {
                 return Err(MastError::VaultLocked(
@@ -816,20 +805,26 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 now_ms + ONCE_LEASE_WINDOW_MS,
             )
         };
-        let approved = |scope, lease, promoted_rule| ApprovalOutcome::Approved {
+        let approved = |reviewed, scope, lease, promoted_rule| ApprovalOutcome::Approved {
+            reviewed: Box::new(reviewed),
             scope,
             lease,
             upstream_url: service.upstream_url.clone(),
             promoted_rule,
         };
-        let outcome = match input.decision {
-            DecisionAction::ApproveOnce => approved(DecisionScope::Once, once_lease(), None),
-            DecisionAction::ApproveLease { ttl_seconds } => approved(
+        let outcome = match (input.decision, reviewed) {
+            (DecisionAction::Deny, _) | (_, None) => ApprovalOutcome::Denied,
+            (DecisionAction::ApproveOnce, Some(reviewed)) => {
+                approved(reviewed, DecisionScope::Once, once_lease(), None)
+            }
+            (DecisionAction::ApproveLease { ttl_seconds }, Some(reviewed)) => approved(
+                reviewed,
                 DecisionScope::Lease,
                 new_lease(None, None, now_ms + ttl_seconds * 1000),
                 None,
             ),
-            DecisionAction::PromoteAllow => approved(
+            (DecisionAction::PromoteAllow, Some(reviewed)) => approved(
+                reviewed,
                 DecisionScope::PromoteAllow,
                 once_lease(),
                 Some(PolicyRule {
@@ -844,7 +839,6 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     updated_at: now_ms,
                 }),
             ),
-            DecisionAction::Deny => ApprovalOutcome::Denied,
         };
         let (status, scope, lease_id) = match &outcome {
             ApprovalOutcome::Approved { scope, lease, .. } => (
@@ -894,40 +888,48 @@ impl<S: Store + 'static> JitCoordinator<S> {
             }),
             now_ms,
         ));
-        let decided = self
-            .store
-            .decide_approval_request(ApprovalDecision {
-                approval_id: approval.id.clone(),
-                decided_by: input.approver_user_id.clone(),
-                outcome,
-                audit_events,
-                now_ms,
-            })
-            .await?
-            .ok_or_else(|| {
-                MastError::Conflict("Approval request already decided or expired".into())
-            })?;
+        let decision = ApprovalDecision {
+            approval_id: approval.id.clone(),
+            decided_by: input.approver_user_id.clone(),
+            outcome,
+            audit_events,
+            now_ms,
+        };
 
-        // 4. Only a committed decision publishes the Vault Key.
-        if let Some(unlock) = pending_unlock {
-            unlock.publish();
-        }
-
-        // 5. Wake any inline waiter (no receivers is fine).
-        let _ = self.events_tx.send(ApprovalBroadcastEvent {
-            approval_id: decided.id.clone(),
-            approver_user_id: decided.approver_user_id.clone(),
-            status: decided.status,
-            decision_scope: decided.decision_scope,
-            lease_id: lease_id.clone(),
-            decided_at: decided.decided_at.unwrap_or(now_ms),
-        });
-        self.publish_stream(
-            &decided.id,
-            &vault,
-            approvers,
-            ApprovalStreamAction::Decided,
-        );
+        // 4. From here on a disconnecting client must not matter: once the decision is stored,
+        // its Vault Key is published and its waiters are woken.
+        let store = Arc::clone(&self.store);
+        let (events_tx, stream_tx) = (self.events_tx.clone(), self.stream_tx.clone());
+        let woken_lease = lease_id.clone();
+        let decided = tokio::spawn(async move {
+            let _lock_guard = lock_guard;
+            let decided = store
+                .decide_approval_request(decision)
+                .await?
+                .ok_or_else(already_decided)?;
+            // Only a committed decision publishes the Vault Key.
+            if let Some(unlock) = pending_unlock {
+                unlock.publish();
+            }
+            // No receivers is fine.
+            let _ = events_tx.send(ApprovalBroadcastEvent {
+                approval_id: decided.id.clone(),
+                approver_user_id: decided.approver_user_id.clone(),
+                status: decided.status,
+                decision_scope: decided.decision_scope,
+                lease_id: woken_lease,
+                decided_at: decided.decided_at.unwrap_or(now_ms),
+            });
+            let _ = stream_tx.send(ApprovalStreamEvent {
+                approval_id: decided.id.clone(),
+                vault_id: vault.id,
+                approver_user_ids: approvers,
+                action: ApprovalStreamAction::Decided,
+            });
+            MastResult::Ok(decided)
+        })
+        .await
+        .map_err(|_| MastError::Internal("approval decision failed".into()))??;
 
         Ok(DecideOutput {
             approval: decided,
@@ -936,9 +938,34 @@ impl<S: Store + 'static> JitCoordinator<S> {
         })
     }
 
+    /// Whether the Vault Key is absent, whatever the lock policy: an `auto_unlock` Vault can be
+    /// locked by hand, too.
     fn vault_is_locked(&self, vault: &Vault) -> bool {
-        vault.lock_policy == VaultLockPolicy::RamLocked
-            && !self.unlocker.keyring().is_unlocked(&vault.id)
+        !self.unlocker.keyring().is_unlocked(&vault.id)
+    }
+
+    /// What the approver of `approval` was shown. Fails if they cannot have seen the exact
+    /// arguments: then only denying is left.
+    fn reviewed_args(&self, approval: &ApprovalRequest) -> MastResult<ReviewedArgs> {
+        let Some(full_args_enc) = approval.full_args_enc.clone() else {
+            return Err(MastError::Conflict(
+                "the exact arguments of this request are not available, so it can only be \
+                 denied; have the Agent retry the call"
+                    .into(),
+            ));
+        };
+        open_full_args(&self.config.channel_enc_key, approval).map_err(|error| {
+            tracing::error!(%error, "refused to approve");
+            MastError::Conflict(
+                "the arguments of this request failed their integrity check, so it can only \
+                 be denied"
+                    .into(),
+            )
+        })?;
+        Ok(ReviewedArgs {
+            call_hash: approval.call_hash.clone(),
+            full_args_enc,
+        })
     }
 
     async fn dispatch_alerts(
@@ -980,35 +1007,28 @@ impl<S: Store + 'static> JitCoordinator<S> {
             };
             let store = Arc::clone(&self.store);
             let dispatcher = Arc::clone(&self.dispatcher);
-            let keyring = Arc::clone(self.unlocker.keyring());
+            let unlocker = Arc::clone(&self.unlocker);
             let mut alert = alert.clone();
             let user_id = user_id.clone();
             let quick = (config.allows_quick_actions()
                 && crate::notify::is_quick_action_safe_url(&self.config.public_base_url))
             .then(|| {
                 (
-                    approval.clone(),
+                    ApprovalRequest {
+                        full_args_enc: None,
+                        ..approval.clone()
+                    },
                     vault.clone(),
                     self.config.quick_decide_url(),
                 )
             });
             tokio::spawn(async move {
                 if let Some((approval, vault, url)) = quick {
-                    // Re-check live approval & lock state right before minting buttons so
-                    // delayed tasks never mint stale tokens after a decision or Vault Lock.
-                    let still_pending = store
-                        .get_approval_request(&approval.id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|a| a.status == ApprovalStatus::Pending);
-                    if !still_pending {
-                        return;
-                    }
-                    let currently_locked = vault.lock_policy == VaultLockPolicy::RamLocked
-                        && !keyring.is_unlocked(&vault.id);
-                    alert.vault_locked = currently_locked;
-                    match mint_quick_actions(
+                    // Vaults are locked under this guard, so no `approve_once` token is minted
+                    // for a Vault that was locked meanwhile.
+                    let guard = unlocker.acquire_key_lock().await;
+                    alert.vault_locked = !unlocker.keyring().is_unlocked(&vault.id);
+                    let minted = mint_quick_actions(
                         &*store,
                         &approval,
                         &user_id,
@@ -1016,9 +1036,12 @@ impl<S: Store + 'static> JitCoordinator<S> {
                         alert.allows_approve_once(),
                         now_ms,
                     )
-                    .await
-                    {
-                        Ok(tokens) => alert.quick_actions = Some(tokens),
+                    .await;
+                    drop(guard);
+                    match minted {
+                        Ok(Some(tokens)) => alert.quick_actions = Some(tokens),
+                        // Decided already: there is nothing to alert about.
+                        Ok(None) => return,
                         // The alert still links to the review page.
                         Err(error) => {
                             tracing::warn!(channel_id = %channel.id, %error, "quick action tokens unavailable");
@@ -1048,7 +1071,8 @@ impl<S: Store + 'static> JitCoordinator<S> {
 }
 
 /// Mints this recipient's single-use button tokens, storing only their digests. There is an
-/// `approve_once` token only if the alert may offer that button.
+/// `approve_once` token only if the alert may offer that button. `None` if the request is no
+/// longer pending.
 async fn mint_quick_actions<S: Store>(
     store: &S,
     approval: &ApprovalRequest,
@@ -1056,10 +1080,10 @@ async fn mint_quick_actions<S: Store>(
     url: String,
     approve_once: bool,
     now_ms: i64,
-) -> MastResult<QuickActionTokens> {
+) -> MastResult<Option<QuickActionTokens>> {
     let mint = async |action| {
         let (token, token_hash) = mast_crypto::generate_action_token();
-        store
+        let stored = store
             .create_approval_action_token(&ApprovalActionToken {
                 id: ApprovalActionTokenId::new(),
                 token_hash,
@@ -1072,16 +1096,18 @@ async fn mint_quick_actions<S: Store>(
                 created_at: now_ms,
             })
             .await?;
-        MastResult::Ok(token)
+        MastResult::Ok(stored.then_some(token))
     };
     let mut tokens = QuickActionTokens::default();
-    tokens.deny_token = Some(mint(QuickDecisionAction::Deny).await?);
+    tokens.deny_token = mint(QuickDecisionAction::Deny).await?;
     tokens.deny_url = Some(url.clone());
     if approve_once {
-        tokens.approve_once_token = Some(mint(QuickDecisionAction::ApproveOnce).await?);
+        tokens.approve_once_token = mint(QuickDecisionAction::ApproveOnce).await?;
         tokens.approve_once_url = Some(url);
     }
-    Ok(tokens)
+    let complete =
+        tokens.deny_token.is_some() && (tokens.approve_once_token.is_some() || !approve_once);
+    Ok(complete.then_some(tokens))
 }
 
 /// An Audit Event attributed to the User deciding `approval`.
@@ -1106,11 +1132,15 @@ fn user_event(
         vault_id: Some(vault.id.clone()),
         service_id: Some(approval.service_id.clone()),
         credential_id: None,
-        capability: Some(approval.capability.clone()),
+        capability: Some(mast_policy::safe_capability(&approval.capability)),
         decision,
         reason: reason.into(),
         sanitized_meta_json: meta.to_string(),
     }
+}
+
+fn already_decided() -> MastError {
+    MastError::Conflict("Approval request already decided or expired".into())
 }
 
 fn validate_request(input: &JitRequestInput, now_ms: i64) -> MastResult<()> {

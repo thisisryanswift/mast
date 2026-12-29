@@ -93,7 +93,7 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     expect(screen.getByLabelText("2 pending approvals")).toHaveTextContent("2");
     expect(within(screen.getByRole("list", { name: "Pending approvals inbox" })).getByText("delete_repo")).toBeInTheDocument();
     expect(api.listApprovals).toHaveBeenCalledTimes(2);
-    expect(api.listApprovals).toHaveBeenLastCalledWith("pending");
+    expect(api.listApprovals).toHaveBeenLastCalledWith("pending", { view: "summary" });
   });
 
   it("closes the stream on unmount", async () => {

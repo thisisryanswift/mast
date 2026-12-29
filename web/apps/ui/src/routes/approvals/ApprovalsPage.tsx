@@ -4,14 +4,18 @@ import { ChevronRight } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
 import { useApprovals } from "@/app/ApprovalsContext";
 import type { ApprovalRequestDto } from "@/lib/types";
-import { useNow, useResource } from "@/lib/hooks";
+import { useAction, useNow, useResource } from "@/lib/hooks";
 import { countdown, relativeTime } from "@/lib/format";
 import { ApprovalCard } from "./ApprovalCard";
 import { ChannelsPanel } from "./ChannelsPanel";
+import { InspectedText } from "./ApprovalArgsView";
+import { withoutArgs } from "./exactArgs";
+import { useSharedVaults } from "./useSharedVaults";
 
 type Tab = "pending" | "history" | "channels";
 
@@ -41,16 +45,10 @@ export function ApprovalsPage() {
 }
 
 function PendingInbox() {
-  const api = useApi();
   const { pending, loading, error, refresh } = useApprovals();
   // Keep just-decided cards visible (with their result) after they leave the pending list.
   const [decided, setDecided] = useState<ApprovalRequestDto[]>([]);
-  // Shared Vaults unlock with the member's own account password (ADR-0006).
-  const vaults = useResource(() => api.listVaults().then((r) => r.vaults).catch(() => []), []);
-  const shared = useMemo(
-    () => new Set((vaults.data ?? []).filter((v) => (v.member_count ?? 1) > 1).map((v) => v.id)),
-    [vaults.data],
-  );
+  const shared = useSharedVaults();
 
   const items = useMemo(() => {
     const ids = new Set(pending.map((a) => a.id));
@@ -76,6 +74,7 @@ function PendingInbox() {
               setDecided((prev) => [...prev.filter((d) => d.id !== r.approval.id), r.approval]);
               void refresh();
             }}
+            onExpired={(id) => setDecided((prev) => prev.map((d) => (d.id === id ? withoutArgs(d) : d)))}
           />
         </li>
       ))}
@@ -88,18 +87,25 @@ const tone = { pending: "ask", approved: "allow", consumed: "allow", denied: "de
 function History() {
   const api = useApi();
   const now = useNow();
-  const r = useResource(() => api.listApprovals().then((x) => x.approvals), []);
+  const r = useResource(() => api.listApprovals(undefined, { view: "summary" }), []);
+  const more = useAction(async (before: string) => {
+    const page = await api.listApprovals(undefined, { view: "summary", before });
+    r.setData((prev) => prev && { ...page, approvals: [...prev.approvals, ...page.approvals] });
+  });
+  const nextBefore = r.data?.next_before;
   if (r.error) return <Alert tone="danger">{r.error}</Alert>;
   if (r.loading && !r.data) return <p className="text-sm text-muted">Loading…</p>;
   return (
     <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
-      {r.data?.length === 0 && <li className="p-5 text-sm text-muted">No Approval Requests yet.</li>}
-      {r.data?.map((a) => (
+      {r.data?.approvals.length === 0 && <li className="p-5 text-sm text-muted">No Approval Requests yet.</li>}
+      {r.data?.approvals.map((a) => (
         <li key={a.id}>
           <Link to={`/approve/${encodeURIComponent(a.id)}`} className="flex items-center gap-3 px-5 py-3.5 hover:bg-surface-2">
             <Badge tone={tone[a.status]}>{a.status}</Badge>
             <div className="min-w-0 flex-1">
-              <code className="block truncate font-mono text-[15px]">{a.capability}</code>
+              <code className="block truncate font-mono text-[15px] [unicode-bidi:isolate]">
+                <InspectedText text={a.capability.slice(0, 200)} singleLine />
+              </code>
               <span className="text-[13px] text-muted">
                 {a.agent_slug} → {a.vault_slug}/{a.service_slug} · {relativeTime(a.created_at, now)}
               </span>
@@ -110,6 +116,14 @@ function History() {
           </Link>
         </li>
       ))}
+      {nextBefore && (
+        <li className="flex items-center gap-3 px-5 py-3.5">
+          <Button size="sm" loading={more.pending} onClick={() => more.run(nextBefore)}>
+            Show older requests
+          </Button>
+          {more.error && <span className="text-sm text-deny-ink">{more.error}</span>}
+        </li>
+      )}
     </ul>
   );
 }

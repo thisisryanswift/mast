@@ -9,7 +9,20 @@ use super::{affected, map_all, map_opt};
 use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{ApprovalDecision, ApprovalOutcome, ApprovalRepo};
+use crate::traits::{
+    ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
+};
+
+/// Selects everything but the sealed arguments, of which it only tells whether there are any.
+macro_rules! select_summary {
+    () => {
+        "SELECT ar.id, ar.grant_id, ar.agent_id, ar.service_id, ar.approver_user_id, \
+         ar.capability, ar.call_hash, ar.sanitized_args_json, NULL AS full_args_enc, \
+         ar.full_args_enc IS NOT NULL AS has_full_args, ar.status, ar.decision_scope, \
+         ar.decided_by_user_id, ar.decided_at, ar.consumed_at, ar.expires_at, ar.created_at \
+         FROM approval_requests ar"
+    };
+}
 
 /// Inserts are conditional on the Service still having the caller's `upstream_url`.
 fn require_current_endpoint(inserted: u64) -> MastResult<()> {
@@ -142,26 +155,89 @@ impl ApprovalRepo for SqliteStore {
         )
     }
 
-    async fn list_approval_requests_for_approver(
+    async fn get_approval_summary(
+        &self,
+        id: &ApprovalRequestId,
+    ) -> MastResult<Option<ApprovalSummary>> {
+        map_opt(
+            sqlx::query(concat!(select_summary!(), " WHERE ar.id = ?"))
+                .bind(id.as_str())
+                .fetch_optional(self.pool())
+                .await,
+            rows::approval_summary,
+        )
+    }
+
+    async fn list_approvals_for_approver(
         &self,
         approver_user_id: &UserId,
-        status: Option<ApprovalStatus>,
-    ) -> MastResult<Vec<ApprovalRequest>> {
+        filter: &ApprovalListFilter,
+    ) -> MastResult<Vec<ApprovalSummary>> {
+        let before = filter.before.as_ref().map(|id| id.as_str());
         map_all(
-            sqlx::query(
-                "SELECT ar.* FROM approval_requests ar \
-                 JOIN services s ON s.id = ar.service_id \
+            sqlx::query(concat!(
+                select_summary!(),
+                " JOIN services s ON s.id = ar.service_id \
                  JOIN vault_members vm ON vm.vault_id = s.vault_id AND vm.user_id = ? \
                  WHERE vm.role IN ('owner', 'editor') \
-                   AND (? IS NULL OR ar.status = ?) \
-                 ORDER BY ar.created_at DESC, ar.id DESC",
-            )
+                   AND (? IS NULL OR ? = CASE \
+                       WHEN ar.status = 'pending' AND ar.expires_at <= ? THEN 'expired' \
+                       ELSE ar.status END) \
+                   AND (? IS NULL OR (ar.created_at, ar.id) < \
+                       (SELECT created_at, id FROM approval_requests WHERE id = ?)) \
+                 ORDER BY ar.created_at DESC, ar.id DESC LIMIT ?"
+            ))
             .bind(approver_user_id.as_str())
-            .bind(status.map(|s| s.as_str()))
-            .bind(status.map(|s| s.as_str()))
+            .bind(filter.status.map(|s| s.as_str()))
+            .bind(filter.status.map(|s| s.as_str()))
+            .bind(filter.now_ms)
+            .bind(before)
+            .bind(before)
+            .bind(filter.limit)
             .fetch_all(self.pool())
             .await,
-            rows::approval_request,
+            rows::approval_summary,
+        )
+    }
+
+    async fn count_pending_approvals_for_approver(
+        &self,
+        approver_user_id: &UserId,
+        now_ms: i64,
+    ) -> MastResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM approval_requests ar \
+             JOIN services s ON s.id = ar.service_id \
+             JOIN vault_members vm ON vm.vault_id = s.vault_id AND vm.user_id = ? \
+             WHERE vm.role IN ('owner', 'editor') AND ar.status = 'pending' AND ar.expires_at > ?",
+        )
+        .bind(approver_user_id.as_str())
+        .bind(now_ms)
+        .fetch_one(self.pool())
+        .await
+        .map_err(map_sqlx)
+    }
+
+    async fn find_pending_approval(
+        &self,
+        grant_id: &GrantId,
+        call_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<ApprovalSummary>> {
+        map_opt(
+            // Uses `idx_approvals_status_grant`.
+            sqlx::query(concat!(
+                select_summary!(),
+                " WHERE ar.status = 'pending' AND ar.grant_id = ? AND ar.call_hash = ? \
+                 AND ar.expires_at > ? AND ar.full_args_enc IS NOT NULL \
+                 ORDER BY ar.created_at DESC, ar.id DESC LIMIT 1"
+            ))
+            .bind(grant_id.as_str())
+            .bind(call_hash)
+            .bind(now_ms)
+            .fetch_optional(self.pool())
+            .await,
+            rows::approval_summary,
         )
     }
 
@@ -186,18 +262,19 @@ impl ApprovalRepo for SqliteStore {
         grant_id: &GrantId,
         call_hash: &[u8],
         since_ms: i64,
-    ) -> MastResult<Option<ApprovalRequest>> {
+    ) -> MastResult<Option<ApprovalSummary>> {
         map_opt(
-            sqlx::query(
-                "SELECT * FROM approval_requests WHERE status = 'denied' AND grant_id = ? \
-                 AND call_hash = ? AND decided_at >= ? ORDER BY decided_at DESC, id DESC LIMIT 1",
-            )
+            sqlx::query(concat!(
+                select_summary!(),
+                " WHERE ar.status = 'denied' AND ar.grant_id = ? AND ar.call_hash = ? \
+                 AND ar.decided_at >= ? ORDER BY ar.decided_at DESC, ar.id DESC LIMIT 1"
+            ))
             .bind(grant_id.as_str())
             .bind(call_hash)
             .bind(since_ms)
             .fetch_optional(self.pool())
             .await,
-            rows::approval_request,
+            rows::approval_summary,
         )
     }
 
@@ -212,9 +289,11 @@ impl ApprovalRepo for SqliteStore {
             audit_events,
             now_ms,
         } = decision;
-        let (status, scope) = match &outcome {
-            ApprovalOutcome::Denied => (ApprovalStatus::Denied, None),
-            ApprovalOutcome::Approved { scope, .. } => (ApprovalStatus::Approved, Some(*scope)),
+        let (status, scope, reviewed) = match &outcome {
+            ApprovalOutcome::Denied => (ApprovalStatus::Denied, None, None),
+            ApprovalOutcome::Approved {
+                scope, reviewed, ..
+            } => (ApprovalStatus::Approved, Some(*scope), Some(reviewed)),
         };
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
@@ -225,6 +304,7 @@ impl ApprovalRepo for SqliteStore {
                 "UPDATE approval_requests SET status = ?, decision_scope = ?, \
                  decided_by_user_id = ?, decided_at = ? \
                  WHERE id = ? AND status = 'pending' AND expires_at > ? \
+                   AND (? = 'denied' OR (call_hash = ? AND full_args_enc = ?)) \
                    AND EXISTS ( \
                        SELECT 1 FROM users u \
                        WHERE u.id = ? AND u.disabled_at IS NULL \
@@ -244,6 +324,9 @@ impl ApprovalRepo for SqliteStore {
             .bind(now_ms)
             .bind(approval_id.as_str())
             .bind(checked_at)
+            .bind(status.as_str())
+            .bind(reviewed.map(|r| r.call_hash.as_slice()))
+            .bind(reviewed.map(|r| r.full_args_enc.expose_secret()))
             .bind(decided_by.as_str())
             .bind(decided_by.as_str())
             .fetch_optional(&mut *tx)

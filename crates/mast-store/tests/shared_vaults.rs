@@ -122,7 +122,7 @@ async fn shared_vault_members_pq_keys_approvers_and_per_user_bundles() {
         capability: "create_dns_record".into(),
         call_hash: vec![7; 64],
         sanitized_args_json: "{}".into(),
-        full_args_enc: None,
+        full_args_enc: Some(SecretBytes::new(vec![5; 32])),
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,
@@ -138,10 +138,8 @@ async fn shared_vault_members_pq_keys_approvers_and_per_user_bundles() {
 
     // Carol (member) does not see it in approver inbox and cannot decide it.
     assert!(
-        store
-            .list_approval_requests_for_approver(&carol.id, Some(ApprovalStatus::Pending))
+        common::listed(&store, &carol.id, Some(ApprovalStatus::Pending))
             .await
-            .unwrap()
             .is_empty()
     );
     assert!(
@@ -154,10 +152,8 @@ async fn shared_vault_members_pq_keys_approvers_and_per_user_bundles() {
 
     // Bob (editor) sees it and wins the atomic decision; Alice's subsequent attempt gets None.
     assert_eq!(
-        store
-            .list_approval_requests_for_approver(&bob.id, Some(ApprovalStatus::Pending))
+        common::listed(&store, &bob.id, Some(ApprovalStatus::Pending))
             .await
-            .unwrap()
             .len(),
         1
     );

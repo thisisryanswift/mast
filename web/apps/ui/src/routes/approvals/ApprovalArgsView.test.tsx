@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { approval, renderWithApi, stubApi } from "@/test/utils";
 import type { ApprovalRequestDto, ArgsInspectionDto } from "@/lib/types";
@@ -18,7 +18,26 @@ function exact(args: Record<string, unknown>, over: Partial<ApprovalRequestDto> 
   });
 }
 
-const show = (a: ApprovalRequestDto) => renderWithApi(<ApprovalCard approval={a} />, stubApi({}));
+const show = (a: ApprovalRequestDto, api = stubApi({})) => renderWithApi(<ApprovalCard approval={a} />, api);
+
+const APPROVE = /^(unlock & )?(approve once|lease|promote)/i;
+
+/** Every way to approve is off, while denying still works. */
+async function expectDenyOnly(api: ReturnType<typeof stubApi>) {
+  const approve = screen.getAllByRole("button", { name: APPROVE });
+  expect(approve).toHaveLength(4);
+  for (const button of approve) expect(button).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "Deny" }));
+  expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "deny" });
+}
+
+const denyStub = (extra: Parameters<typeof stubApi>[0] = {}) =>
+  stubApi({ decideApproval: async () => ({ approval: approval({ status: "denied" }) }), ...extra });
+
+/** A request without exact arguments. */
+function gone(over: Partial<ApprovalRequestDto> = {}) {
+  return approval({ call_args: null, call_args_canonical_json: null, full_args_available: false, ...over });
+}
 
 /** The rendered value of the top-level argument `key`. */
 function valueOf(key: string) {
@@ -38,6 +57,7 @@ describe("ApprovalArgsView", () => {
     expect(screen.queryByText(/scrubbed summary/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /show all/i })).not.toBeInTheDocument();
+    for (const button of screen.getAllByRole("button", { name: APPROVE })) expect(button).toBeEnabled();
   });
 
   it("says how much of a long value is hidden and shows all of it in one click", async () => {
@@ -105,12 +125,63 @@ describe("ApprovalArgsView", () => {
     expect(value.getByText("Contains hidden or misleading content")).toBeInTheDocument();
   });
 
-  it("folds, but flags, a value with too many hidden characters to mark up at once", () => {
-    show(exact({ body: "a\u200bb\u200c".repeat(2_000) }));
+  it("shows a very dense text part by part and keeps the card usable", async () => {
+    // 80,000 pairs once overflowed the stack, taking the Deny button with it.
+    const api = denyStub();
+    show(exact({ body: "a\u200b".repeat(80_000), after: "still here" }), api);
+    expect(screen.getByRole("alert")).toHaveTextContent("80000 zero-width characters");
     const value = valueOf("body");
+    const chips = () => value.getAllByText("[U+200B ZWSP]").length;
+    expect(chips()).toBe(500);
+    expect(value.getByText("Showing the first 1,000 of 160,000 characters — more hidden")).toBeInTheDocument();
     expect(value.getByText("Contains hidden or misleading content")).toBeInTheDocument();
-    expect(value.getByText(/more hidden/)).toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent("4000 zero-width characters");
+    await userEvent.click(value.getByRole("button", { name: "Show more" }));
+    expect(chips()).toBe(1_000);
+    expect(valueOf("after").getByText("still here")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Raw JSON" }));
+    expect(screen.getAllByText("[U+200B ZWSP]").length).toBeLessThanOrEqual(500);
+    await userEvent.click(screen.getByRole("button", { name: "Deny" }));
+    expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "deny" });
+  });
+
+  it("shows long lists in pages, saying what is left and whether it hides something", async () => {
+    const to = Array.from({ length: 250 }, (_, i) => `user${i}@example.com`);
+    to[220] += "\u202e";
+    show(exact({ to }));
+    const list = valueOf("to");
+    expect(list.getAllByRole("listitem")).toHaveLength(100);
+    expect(list.getByText("Showing 100 of 250 items — more hidden")).toBeInTheDocument();
+    expect(list.getByText("Contains hidden or misleading content")).toBeInTheDocument();
+    await userEvent.click(list.getByRole("button", { name: "Show next 100" }));
+    await userEvent.click(list.getByRole("button", { name: "Show next 50" }));
+    expect(list.getAllByRole("listitem")).toHaveLength(250);
+    expect(list.queryByText(/more hidden/)).not.toBeInTheDocument();
+    expect(list.getByText("[U+202E RLO]")).toBeInTheDocument();
+  });
+
+  it("bounds what a wide and deep call renders at first", async () => {
+    const wide = Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [`k${i}`, Array.from({ length: 100 }, () => [1, 2, 3])]),
+    );
+    const { container } = show(exact(wide));
+    expect(container.querySelectorAll("*").length).toBeLessThan(20_000);
+    const last = valueOf("k99");
+    expect(last.getByText("100 items not shown")).toBeInTheDocument();
+    await userEvent.click(last.getByRole("button", { name: "Show" }));
+    expect(last.queryByText("100 items not shown")).not.toBeInTheDocument();
+  });
+
+  it("shows deeply nested values, and lets a call nobody can display only be denied", async () => {
+    const nest = (depth: number) => `${'{"a":'.repeat(depth)}"the bottom"${"}".repeat(depth)}`;
+    const at = (json: string) => approval({ call_args: {}, call_args_canonical_json: json });
+    const { unmount } = show(at(nest(64)));
+    expect(screen.getByText("the bottom")).toBeInTheDocument();
+    unmount();
+
+    const api = denyStub();
+    show(at(nest(200_000)), api);
+    expect(screen.getByText("The exact arguments could not be read")).toBeInTheDocument();
+    await expectDenyOnly(api);
   });
 
   it("combines the server's warnings with its own without repeating them", () => {
@@ -121,6 +192,23 @@ describe("ApprovalArgsView", () => {
     show(exact({ body: "a\u202eb" }, { args_warnings }));
     const items = within(screen.getByRole("alert")).getAllByRole("listitem");
     expect(items.map((i) => i.textContent)).toEqual(["1 right-to-left override", "found by the server only"]);
+  });
+
+  it("does not raise the alarm over joined emoji and CJK spacing", () => {
+    show(exact({ body: "👩\u200d💻 你\u3000好" }));
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Invisible characters in this call");
+    expect(alert).toHaveTextContent("1 zero-width joiner (normal inside joined emoji)");
+    expect(alert).not.toHaveTextContent("misleading");
+    expect(valueOf("body").getByText("[U+200D ZWJ]")).toBeInTheDocument();
+  });
+
+  it("inspects the capability like the arguments", () => {
+    show(exact({}, { capability: "send\u202eliam\nnow" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("1 right-to-left override");
+    expect(screen.getByRole("alert")).toHaveTextContent("1 unexpected control character");
+    expect(screen.getByText("[U+202E RLO]").parentElement).toHaveClass("[unicode-bidi:isolate]");
+    expect(screen.getByText("[U+000A LF]")).toBeInTheDocument();
   });
 
   it("offers the complete JSON, marked up and exactly as the call hash covers it", async () => {
@@ -143,15 +231,95 @@ describe("ApprovalArgsView", () => {
   });
 
   it("labels the scrubbed summary once the exact arguments are gone", () => {
-    show(approval({ status: "approved", sanitized_args: { body: "Hello…[truncated]" } }));
+    const summary = { body: "[string: 42 chars]" };
+    show(gone({ status: "approved", sanitized_args: summary }));
     expect(screen.getByText("Scrubbed summary (truncated — full arguments not stored)")).toBeInTheDocument();
-    expect(screen.getByLabelText("Sanitized arguments")).toHaveTextContent('"body": "Hello…[truncated]"');
+    expect(screen.getByLabelText("Sanitized arguments")).toHaveTextContent('"body": "[string: 42 chars]"');
     expect(screen.queryByText(/^exact arguments$/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/verified/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/can only be denied/i)).not.toBeInTheDocument();
   });
 
-  it("does not claim that arguments are gone when they were only left out", () => {
-    show(approval({ full_args_available: true }));
-    expect(screen.getByText(/scrubbed summary \(truncated — reopen this request/i)).toBeInTheDocument();
+  it.each([
+    ["were never stored", gone(), "The exact arguments are not available"],
+    [
+      "failed their integrity check",
+      gone({ integrity_error: true }),
+      "The stored arguments failed their integrity check",
+    ],
+    [
+      "only arrived as parsed numbers",
+      exact({ id: 9007199254740992 }, { call_args_canonical_json: null }),
+      "The exact arguments could not be read",
+    ],
+    ["are not valid JSON", exact({}, { call_args_canonical_json: '{"id":' }), "The exact arguments could not be read"],
+    [
+      "are not text",
+      exact({}, { call_args_canonical_json: {} as unknown as string }),
+      "The exact arguments could not be read",
+    ],
+  ])("allows only denying if the exact arguments %s", async (_, request, message) => {
+    const api = denyStub();
+    show(request, api);
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByText(/verified/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("9007199254740992")).not.toBeInTheDocument();
+    await expectDenyOnly(api);
+  });
+
+  it("can ask again for arguments that arrived malformed", async () => {
+    const api = denyStub({ getApproval: async () => ({ approval: exact({ to: "sam@example.com" }) }) });
+    show(exact({}, { call_args_canonical_json: null }), api);
+    await userEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(await screen.findByText("sam@example.com")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^approve once$/i })).toBeEnabled();
+  });
+
+  it("loads arguments that a list left out before anything can be approved", async () => {
+    let answer: (r: { approval: ApprovalRequestDto }) => void = () => {};
+    const api = denyStub({ getApproval: () => new Promise((resolve) => (answer = resolve)) });
+    const listed = exact({}, { call_args: null, call_args_canonical_json: null });
+    show(listed, api);
+    expect(screen.getByText("Loading exact arguments…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^approve once$/i })).toBeDisabled();
+    await act(async () => answer({ approval: exact({ to: "sam@example.com" }) }));
+    expect(screen.getByText("sam@example.com")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^approve once$/i })).toBeEnabled();
+    expect(api.getApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers to retry, and denying, if they cannot be loaded", async () => {
+    let fail = true;
+    const api = denyStub({
+      getApproval: async () => {
+        if (fail) throw new Error("offline");
+        return { approval: exact({ to: "sam@example.com" }) };
+      },
+    });
+    show(exact({}, { call_args: null, call_args_canonical_json: null }), api);
+    expect(await screen.findByText("The exact arguments could not be loaded")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^approve once$/i })).toBeDisabled();
+    fail = false;
+    await userEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(await screen.findByText("sam@example.com")).toBeInTheDocument();
+  });
+
+  describe("at the deadline", () => {
+    afterEach(() => vi.useRealTimers());
+
+    it("takes the exact arguments off the page and lets its owner drop them", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const onExpired = vi.fn();
+      const request = exact({ body: "for your eyes only" }, { expires_at: Date.now() + 2_000 });
+      renderWithApi(<ApprovalCard approval={request} onExpired={onExpired} />, stubApi({}));
+      expect(screen.getByText("for your eyes only")).toBeInTheDocument();
+      expect(onExpired).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(2_000));
+      expect(screen.queryByText("for your eyes only")).not.toBeInTheDocument();
+      expect(document.body.innerHTML).not.toContain("for your eyes only");
+      expect(screen.getByText("Scrubbed summary (truncated — full arguments not stored)")).toBeInTheDocument();
+      expect(onExpired).toHaveBeenCalledExactlyOnceWith("01APPROVAL");
+    });
   });
 });

@@ -55,12 +55,13 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         rpc: &Rpc<'_>,
     ) -> MastResult<Inspection> {
         let (event, capability, args) = capability_call(rpc)?;
-        let (capability, args) = (capability.as_str(), &args);
-        let call_hash = compute_call_hash(
+        let capability = capability.as_str();
+        let call_args = CallArgs::new(args);
+        let args = call_args.value();
+        let call_hash = call_args.hash(
             access.agent.id.as_str(),
             access.service.id.as_str(),
             capability,
-            args,
         );
         let rules = self.store.list_policy_rules(&access.grant.id).await?;
         let mut audit = ToolAudit {
@@ -150,7 +151,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         vault: access.vault.clone(),
                         capability: capability.to_owned(),
                         call_hash: call_hash.clone(),
-                        args: args.clone(),
+                        args: call_args.clone(),
                         vault_locked,
                     })
                     .await?

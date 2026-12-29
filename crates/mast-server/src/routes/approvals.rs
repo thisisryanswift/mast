@@ -5,55 +5,113 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderName};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::Stream;
 use mast_access::agent::bearer_token;
 use mast_core::*;
 use mast_jit::{ApprovalStreamEvent, DecideInput, DecideOutput, DecisionAction, DecisionVia};
-use mast_store::{ApprovalActionTokenRepo, ApprovalRepo, AuditRepo, ServiceRepo, UserRepo};
+use mast_store::{
+    ApprovalActionTokenRepo, ApprovalListFilter, ApprovalRepo, AuditRepo, ServiceRepo, UserRepo,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::{ApiJson, role_on_vault};
 use crate::auth::{AuthUser, require_step_up};
-use crate::dto::{ShowArgs, approval_dto};
+use crate::dto::{ArgsView, approval_dto, decision_receipt_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::audit_user;
 
 const DEFAULT_LEASE_TTL_SECONDS: i64 = 900;
+
+const DEFAULT_LIST_LIMIT: u32 = 200;
+const MAX_LIST_LIMIT: u32 = 500;
+/// How much canonical JSON of exact arguments one list may carry. A single request always fits.
+const MAX_LISTED_ARGS_BYTES: usize = 4 * 1024 * 1024;
+
+/// Responses that can contain the exact arguments of a call must not outlive it anywhere.
+type Private = ([(HeaderName, &'static str); 1], Json<Value>);
+
+fn private(body: Value) -> Private {
+    ([(CACHE_CONTROL, "private, no-store")], Json(body))
+}
 
 #[derive(Deserialize)]
 pub struct ListQuery {
     status: Option<String>,
+    /// `summary` leaves out all exact arguments.
+    view: Option<String>,
+    limit: Option<u32>,
+    before: Option<String>,
 }
 
 pub async fn list(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(query): Query<ListQuery>,
-) -> ApiResult<Json<Value>> {
-    let wanted = query
+) -> ApiResult<Private> {
+    let status = query
         .status
         .filter(|s| !s.is_empty())
         .map(|s| {
             ApprovalStatus::parse(&s).ok_or_else(|| ApiError::validation("unknown approval status"))
         })
         .transpose()?;
-    let mut approvals = Vec::new();
-    for approval in state
+    let mut args_budget = match query.view.as_deref() {
+        None | Some("" | "full") => MAX_LISTED_ARGS_BYTES,
+        Some("summary") => 0,
+        Some(_) => return Err(ApiError::validation("view must be full or summary")),
+    };
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
+    let now = now_ms();
+    let filter = ApprovalListFilter {
+        status,
+        now_ms: now,
+        before: query
+            .before
+            .filter(|id| !id.is_empty())
+            .map(ApprovalRequestId::from),
+        limit,
+    };
+    let summaries = state
         .store
-        .list_approval_requests_for_approver(&auth.user.id, None)
-        .await?
-    {
-        let dto = approval_dto(&state, &approval, ShowArgs::WhilePending).await?;
-        if wanted.is_none_or(|w| dto["status"] == w.as_str()) {
-            approvals.push(dto);
+        .list_approvals_for_approver(&auth.user.id, &filter)
+        .await?;
+    let next_before = (summaries.len() == limit as usize)
+        .then(|| summaries.last().map(|s| s.request.id.clone()))
+        .flatten();
+    let mut approvals = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let approval = &summary.request;
+        let pending = approval.status == ApprovalStatus::Pending && approval.expires_at > now;
+        let mut args = ArgsView::Omitted {
+            stored: summary.has_full_args,
+        };
+        if pending && summary.has_full_args && args_budget > 0 {
+            let full = state.store.get_approval_request(&approval.id).await?;
+            let opened = full.map(|full| ArgsView::open(&state, &full));
+            let bytes = match &opened {
+                Some(ArgsView::Exact(args)) => args.canonical_json().map_or(0, str::len),
+                _ => 0,
+            };
+            if bytes > args_budget {
+                args_budget = 0;
+            } else if let Some(opened) = opened {
+                args_budget -= bytes;
+                args = opened;
+            }
         }
+        approvals.push(approval_dto(&state, approval, args).await?);
     }
-    Ok(Json(json!({ "approvals": approvals })))
+    Ok(private(
+        json!({ "approvals": approvals, "next_before": next_before }),
+    ))
 }
 
 /// An Approval Request the caller may view and decide: strictly any current
@@ -79,31 +137,16 @@ async fn owned_approval(state: &AppState, auth: &AuthUser, id: &str) -> ApiResul
     }
 }
 
-async fn approval_vault(state: &AppState, approval: &ApprovalRequest) -> ApiResult<Option<Vault>> {
-    use mast_store::VaultRepo;
-    let Some(service) = state.store.get_service_by_id(&approval.service_id).await? else {
-        return Ok(None);
-    };
-    Ok(state.store.get_vault_by_id(&service.vault_id).await?)
-}
-
-async fn pending_count(state: &AppState, user_id: &UserId) -> MastResult<usize> {
-    let now = now_ms();
-    Ok(state
-        .store
-        .list_approval_requests_for_approver(user_id, Some(ApprovalStatus::Pending))
-        .await?
-        .iter()
-        .filter(|a| a.expires_at > now)
-        .count())
-}
-
 async fn pending_event(
     state: &AppState,
     user_id: &UserId,
     source: Option<&ApprovalStreamEvent>,
 ) -> Event {
-    let count = pending_count(state, user_id).await.unwrap_or_else(|error| {
+    let count = state
+        .store
+        .count_pending_approvals_for_approver(user_id, now_ms())
+        .await;
+    let count = count.unwrap_or_else(|error| {
         tracing::warn!(%error, "approval stream count failed");
         0
     });
@@ -198,10 +241,11 @@ pub async fn get(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Private> {
     let approval = owned_approval(&state, &auth, &id).await?;
-    let dto = approval_dto(&state, &approval, ShowArgs::Always).await?;
-    Ok(Json(json!({ "approval": dto })))
+    let args = ArgsView::open(&state, &approval);
+    let dto = approval_dto(&state, &approval, args).await?;
+    Ok(private(json!({ "approval": dto })))
 }
 
 #[derive(Deserialize)]
@@ -216,7 +260,7 @@ pub async fn decide(
     auth: AuthUser,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<DecideBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Private> {
     require_step_up(&auth, state.jit_step_up_window_ms)?;
     let approval = owned_approval(&state, &auth, &id).await?;
     let password = body
@@ -259,54 +303,26 @@ pub async fn decide(
         }
         other => other.into(),
     })?;
-    if output.vault_unlocked
-        && let Some(vault) = approval_vault(&state, &output.approval).await?
-    {
-        audit_user(
-            &*state.store,
-            &auth.user.id,
-            "vault.unlocked",
-            AuditDecision::Info,
-            "vault unlocked during approval",
-            Some(&vault.id),
-            Some(&approval.service_id),
-            json!({ "approval_id": approval.id, "slug": vault.slug }),
-        )
-        .await?;
-    }
-    decision_response(&state, &output, ShowArgs::Always).await
+    let args = ArgsView::open(&state, &output.approval);
+    let dto = approval_dto(&state, &output.approval, args).await?;
+    Ok(decision_response(dto, &output))
 }
 
-async fn decision_response(
-    state: &AppState,
-    output: &DecideOutput,
-    show_args: ShowArgs,
-) -> ApiResult<Json<Value>> {
-    let approval = &output.approval;
-    let dto = match approval_dto(state, approval, show_args).await {
-        // The decision is made (a denial does not need intact arguments), so report it.
-        Err(_) if show_args != ShowArgs::Never => {
-            approval_dto(state, approval, ShowArgs::Never).await?
-        }
-        dto => dto?,
-    };
-    let mut response = json!({ "approval": dto });
+fn decision_response(approval: Value, output: &DecideOutput) -> Private {
+    let mut response = json!({ "approval": approval });
     if let Some(lease_id) = &output.lease_id {
         response["lease_id"] = lease_id.to_string().into();
     }
     if output.vault_unlocked {
         response["vault_unlocked"] = true.into();
     }
-    Ok(Json(response))
+    private(response)
 }
 
 /// `POST /api/v1/approvals/quick-decide`: redeems a single-use `mast_act_...` token from a
 /// notification button. The token fixes the User, the request, and the decision; the
 /// request body is ignored. A token is spent even if its decision is then refused.
-pub async fn quick_decide(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
+pub async fn quick_decide(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Private> {
     let now = now_ms();
     // Bound unauthenticated admission before touching SQLite or the serialized audit writer.
     state.auth_limiter.check_and_record("quick_decide", now)?;
@@ -332,9 +348,9 @@ pub async fn quick_decide(
     }
     let matches_request = state
         .store
-        .get_approval_request(&token.approval_request_id)
+        .get_approval_summary(&token.approval_request_id)
         .await?
-        .is_some_and(|a| a.id == token.approval_request_id && a.call_hash == token.call_hash);
+        .is_some_and(|a| a.request.call_hash == token.call_hash);
     if !matches_request {
         return deny_quick(
             &state,
@@ -362,8 +378,10 @@ pub async fn quick_decide(
         .await;
     match decided {
         // The decision's transaction already invalidated every sibling token.
-        // Whoever can read the alert can use its token, and must not learn more from it.
-        Ok(output) => decision_response(&state, &output, ShowArgs::Never).await,
+        Ok(output) => Ok(decision_response(
+            decision_receipt_dto(&output.approval),
+            &output,
+        )),
         Err(error) => {
             audit_quick_denied(&state, Some(&token), error.api_code()).await?;
             Err(match error {
@@ -380,7 +398,7 @@ async fn deny_quick(
     state: &AppState,
     token: Option<&ApprovalActionToken>,
     reason: &str,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Private> {
     audit_quick_denied(state, token, reason).await?;
     Err(ApiError::unauthorized("Invalid or expired action token"))
 }

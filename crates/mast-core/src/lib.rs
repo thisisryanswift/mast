@@ -1,3 +1,4 @@
+pub mod call_args;
 pub mod canonical;
 pub mod crypto_types;
 pub mod domain;
@@ -6,6 +7,10 @@ pub mod hashing;
 pub mod id;
 pub mod secret;
 
+pub use call_args::{
+    CallArgs, CallArgsLimit, MAX_CALL_ARGS_BYTES, MAX_CALL_ARGS_DEPTH, MAX_CALL_ARGS_NODES,
+    canonical_call_json_string,
+};
 pub use canonical::canonical_json_string;
 pub use crypto_types::{
     CryptoSuiteId, EncryptedEnvelope, UnmatchedHostPolicy, VaultLockPolicy, WrapperKind,

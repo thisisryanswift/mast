@@ -519,15 +519,32 @@ export type PatchGrantRequest = GrantSettingsInput &
   );
 
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed";
-/** How often each kind of hidden or misleading content occurs in a call's arguments. */
+export type ApprovalListOptions = {
+  /** `summary` leaves out all exact arguments. */
+  view?: "full" | "summary";
+  /** At most 500; 200 by default. */
+  limit?: number;
+  /** `next_before` of the previous page. */
+  before?: string;
+};
+export type ApprovalListResponse = {
+  /** Newest first. */
+  approvals: ApprovalRequestDto[];
+  next_before: string | null;
+};
+
+/** How often each kind of hidden or misleading content occurs in a call: its capability and arguments. */
 export type ArgsInspectionDto = {
   has_warnings: boolean;
   right_to_left_overrides: number;
   bidi_controls: number;
   zero_width_chars: number;
+  zero_width_joiners: number;
+  variation_selectors: number;
   tag_chars: number;
   invisible_chars: number;
   control_chars: number;
+  ideographic_spaces: number;
   unusual_spaces: number;
   blank_line_runs: number;
   longest_blank_line_run: number;
@@ -545,16 +562,21 @@ export type ApprovalRequestDto = {
   vault_id: string;
   vault_slug: string;
   vault_locked: boolean;
+  /** A locked `auto_unlock` Vault has no password: it must be unlocked before approving. */
+  vault_lock_policy: "auto_unlock" | "ram_locked" | null;
   capability: string;
   call_hash_hex: string;
+  /** Only well-known identifiers; everything else is described by type and size. */
   sanitized_args: Record<string, unknown>;
-  /** The exact arguments, checked against the call hash. `null` in lists once decided. */
+  /** The exact arguments, checked against the call hash. `null` if `view` or a list's size limit leaves them out. */
   call_args: Record<string, unknown> | null;
   /** The very text the call hash covers. Unlike `call_args` it keeps every digit of a number. */
   call_args_canonical_json: string | null;
-  /** Whether the exact arguments are still stored: they are erased after `expires_at`. */
+  /** Whether `GET /approvals/:id` returns the exact arguments. Never from `expires_at` on. */
   full_args_available: boolean;
-  /** Hidden or misleading content in `call_args`; `null` whenever that is. */
+  /** The stored arguments do not match the call hash. The request can only be denied. */
+  integrity_error: boolean;
+  /** Hidden or misleading content in the call; `null` whenever `call_args` is. */
   args_warnings: ArgsInspectionDto | null;
   status: ApprovalStatus;
   decision_scope: "once" | "lease" | "promote_allow" | null;

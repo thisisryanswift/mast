@@ -733,24 +733,16 @@ fn short_ntfy_topics_are_hidden_completely() {
     }
 }
 
-/// The alert for a call with `args` on a channel that opted in to quick actions.
-async fn recorded_alert(mode: AuditRedactionMode, args: Value) -> ApprovalAlert {
+/// The alert for a call on a channel that opted in to quick actions.
+async fn recorded_alert(mode: AuditRedactionMode, capability: &str, args: Value) -> ApprovalAlert {
     let mut h = harness(Options::default()).await;
     h.service.audit_redaction_mode = mode;
-    h.add_channel(ChannelConfig::Ntfy {
-        base_url: "https://ntfy.example.test".into(),
-        topic: "t".into(),
-        bearer_token: None,
-        priority: None,
-        tags: vec![],
-        allow_quick_actions: true,
-        egress: ChannelEgress::default(),
-    })
-    .await;
-    h.pending_ticket("send_mail", args).await;
+    h.add_quick_ntfy().await;
+    h.pending_ticket(capability, args).await;
     h.dispatcher.wait_for(1).await;
     let alert = h.dispatcher.sent.lock().unwrap()[0].1.clone();
     assert!(alert.sanitized_args_preview.chars().count() <= 200);
+    assert!(notify::ntfy_body(&alert).chars().count() <= 1_000);
     alert
 }
 
@@ -760,45 +752,47 @@ async fn approve_once_is_offered_only_if_the_alert_shows_the_whole_call() {
     const CUT: &str = "[Preview truncated — open Inspect to view full arguments]";
     const HIDDEN: &str =
         "[Warning: hidden or misleading characters detected — inspect before approving]";
-    let many: Vec<String> = (0..40).map(|i| format!("user{i}@example.com")).collect();
-    for (mode, args, truncated, hidden) in [
+    let s = TruncatedScrubbed;
+    let name = "send_mail";
+    let long_name = "x".repeat(121);
+    for (mode, capability, args, truncated, hidden) in [
         (
-            TruncatedScrubbed,
-            json!({"zone": "example.com"}),
+            s,
+            name,
+            json!({"zone": "example.com", "page": 2}),
             false,
             false,
         ),
-        (
-            TruncatedScrubbed,
-            json!({"body": "x".repeat(161)}),
-            true,
-            false,
-        ),
-        // No single value is cut, but the whole is too long.
-        (TruncatedScrubbed, json!({ "to": many }), true, false),
-        (TruncatedScrubbed, json!({"api_key": "abc"}), true, false),
-        (KeysOnly, json!({"zone": "a"}), true, false),
-        (TruncatedScrubbed, json!({"to": "a\u{202e}b"}), true, true),
-        (TruncatedScrubbed, json!({"a": "1\n\n\n\n2"}), false, true),
-        // The hidden character is past everything the preview shows.
-        (
-            TruncatedScrubbed,
-            json!({"body": format!("{}\u{200b}", "x".repeat(5_000))}),
-            true,
-            true,
-        ),
+        (s, name, json!({}), false, false),
+        (KeysOnly, name, json!({"zone": "a"}), true, false),
+        // Content is never in an alert, however short.
+        (s, name, json!({"body": "hi"}), true, false),
+        (s, name, json!({"to": ["a@example.com"]}), true, false),
+        (s, name, json!({"unknown_field": 1}), true, false),
+        (s, name, json!({"name": "two words"}), true, false),
+        (s, name, json!({"api_key": "abc"}), true, false),
+        (s, name, json!({"id": "a\u{202e}b"}), true, true),
+        (s, name, json!({"id": "a\u{fe00}\u{17b4}"}), true, true),
+        (s, name, json!({"a\u{200b}": 1}), true, true),
+        (s, name, json!({"id": "1\n\n\n\n2"}), true, true),
+        (s, name, json!({"id": "1\n\u{fe00}\n\n\n2"}), true, true),
+        // The capability is part of the call.
+        (s, "send\u{202e}liam", json!({}), true, true),
+        (s, "send\nService: other", json!({}), true, true),
+        (s, "envoy\u{e9}", json!({}), true, false),
+        (s, &long_name, json!({}), true, false),
+        (s, "resource:https://example.com/", json!({}), true, false),
     ] {
-        let alert = recorded_alert(mode, args.clone()).await;
+        let alert = recorded_alert(mode, capability, args).await;
         assert_eq!(alert.preview_truncated, truncated, "{alert:?}");
         assert_eq!(alert.has_hidden_chars, hidden, "{alert:?}");
-        assert!(
-            !alert
-                .sanitized_args_preview
-                .contains(['\u{202e}', '\u{200b}'])
-        );
         let body = notify::ntfy_body(&alert);
         assert_eq!(body.contains(CUT), truncated, "{body}");
         assert_eq!(body.contains(HIDDEN), hidden, "{body}");
+        for hidden in ['\u{202e}', '\u{200b}', '\u{fe00}', '\u{17b4}'] {
+            assert!(!body.contains(hidden), "{body}");
+        }
+        assert_eq!(body.matches("\nService: ").count(), 1, "{body}");
 
         // An unused token is not even minted.
         let tokens = alert.quick_actions.as_ref().unwrap();
@@ -809,6 +803,144 @@ async fn approve_once_is_offered_only_if_the_alert_shows_the_whole_call() {
             "{alert:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn no_alert_or_stored_summary_carries_content_from_a_call() {
+    let (base, inbox) = mock_receiver().await;
+    let h = harness_with(
+        Options {
+            max_pending_approvals: 20,
+            ..Default::default()
+        },
+        Some(Arc::new(HttpNotificationDispatcher::new().unwrap())),
+    )
+    .await;
+    for config in [
+        ChannelConfig::Ntfy {
+            base_url: base.clone(),
+            topic: "t".into(),
+            bearer_token: None,
+            priority: None,
+            tags: vec![],
+            allow_quick_actions: true,
+            egress: loopback(),
+        },
+        ChannelConfig::Slack {
+            webhook_url: format!("{base}/slack"),
+            egress: loopback(),
+        },
+        ChannelConfig::Matrix {
+            webhook_url: format!("{base}/matrix"),
+            access_token: None,
+            egress: loopback(),
+        },
+        ChannelConfig::Webhook {
+            url: format!("{base}/hook"),
+            signing_secret: None,
+            egress: loopback(),
+        },
+    ] {
+        h.add_channel(config).await;
+    }
+    let calls = [
+        ("send_mail", json!({"body": "SENTINEL"})),
+        (
+            "send_mail",
+            json!({"text": {"html": ["SENTINEL"]}, "to": ["SENTINEL"]}),
+        ),
+        (
+            "send_mail",
+            json!({"line1": "SENTINEL", "line2": "SENTINEL"}),
+        ),
+        (
+            "send_mail",
+            json!({"SENTINEL": 1, "the SENTINEL is a key": true}),
+        ),
+        ("send_mail", json!({"name": "SENTINEL in a routing field"})),
+        (
+            "resource:https://user:SENTINEL@example.com/SENTINEL?token=SENTINEL",
+            json!({"uri": "https://user:SENTINEL@example.com/SENTINEL?token=SENTINEL"}),
+        ),
+    ];
+    for (n, (capability, args)) in calls.iter().enumerate() {
+        let id = h.pending_ticket(capability, args.clone()).await;
+        let stored = h.store.get_approval_request(&id).await.unwrap().unwrap();
+        assert!(
+            !stored.sanitized_args_json.contains("SENTINEL"),
+            "{stored:?}"
+        );
+        wait_for(&inbox, 4 * (n + 1)).await;
+        h.coordinator
+            .decide_approval(h.decide(&id, DecisionAction::Deny), now_ms())
+            .await
+            .unwrap();
+    }
+    for captured in inbox.lock().unwrap().iter() {
+        assert!(!format!("{:?}", captured.headers).contains("SENTINEL"));
+        let body = String::from_utf8(captured.body.to_vec()).unwrap();
+        assert!(!body.contains("SENTINEL"), "{body}");
+    }
+    let events = h.store.list_all_audit_events_ordered().await.unwrap();
+    assert!(!serde_json::to_string(&events).unwrap().contains("SENTINEL"));
+    assert!(
+        events.iter().any(|e| {
+            e.capability.as_deref() == Some("resource:https://example.com/[redacted]")
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_vault_locked_by_hand_gets_no_approve_once_button() {
+    let h = harness(Options::default()).await;
+    h.add_quick_ntfy().await;
+    h.keyring.lock(&h.vault.id);
+    h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    h.dispatcher.wait_for(1).await;
+    let alert = h.dispatcher.sent.lock().unwrap()[0].1.clone();
+    assert!(alert.vault_locked);
+    assert!(!alert.preview_truncated);
+    let tokens = alert.quick_actions.as_ref().unwrap();
+    assert!(tokens.approve_once_token.is_none());
+    assert!(tokens.deny_token.is_some());
+}
+
+/// Locking takes the same guard as minting, so it cannot fall between the check and the token.
+#[tokio::test]
+async fn a_vault_locked_while_an_alert_is_prepared_gets_no_approve_once_button() {
+    let h = harness(Options::default()).await;
+    h.add_quick_ntfy().await;
+    let guard = h.key_lock.lock().await;
+    h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    assert_eq!(h.dispatcher.count(), 0, "minted without the guard");
+    h.keyring.lock(&h.vault.id);
+    drop(guard);
+    h.dispatcher.wait_for(1).await;
+    let alert = h.dispatcher.sent.lock().unwrap()[0].1.clone();
+    assert!(alert.vault_locked);
+    assert!(
+        alert
+            .quick_actions
+            .as_ref()
+            .unwrap()
+            .approve_once_token
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_request_decided_before_its_alert_goes_out_gets_no_buttons() {
+    let h = harness(Options::default()).await;
+    h.add_quick_ntfy().await;
+    let guard = h.key_lock.lock().await;
+    let id = h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    h.coordinator
+        .decide_approval(h.decide(&id, DecisionAction::Deny), now_ms())
+        .await
+        .unwrap();
+    drop(guard);
+    h.settle().await;
+    assert_eq!(h.dispatcher.count(), 0);
 }
 
 #[tokio::test]

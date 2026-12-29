@@ -16,7 +16,7 @@ async fn default_jit_hook_denies_without_a_coordinator() {
             vault: fixture.vault,
             capability: "review".into(),
             call_hash: vec![],
-            args: serde_json::json!({}),
+            args: CallArgs::new(serde_json::json!({})),
             vault_locked: false,
         })
         .await
@@ -697,7 +697,7 @@ async fn streamable_http_filters_and_brokers_calls_with_jit_and_audit() {
         let calls = fixture.hook.calls.lock().await;
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].capability, "review");
-        assert_eq!(calls[0].args, json!({"password": "mock-input"}));
+        assert_eq!(calls[0].args.value(), &json!({"password": "mock-input"}));
         assert!(!format!("{:?}", calls[0]).contains("mock-input"));
         assert_eq!(
             calls[0].call_hash,

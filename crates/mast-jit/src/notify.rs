@@ -42,11 +42,13 @@ pub struct ApprovalAlert {
     pub agent_slug: String,
     pub vault_slug: String,
     pub service_slug: String,
+    /// In its safe form, see [`mast_policy::safe_capability`].
     pub capability: String,
     pub sanitized_args_preview: String,
-    /// The preview is not the exact arguments: it was cut, redacted or scrubbed.
+    /// This is not the exact call: its arguments or capability were cut, redacted, summarized or
+    /// escaped.
     pub preview_truncated: bool,
-    /// The exact arguments contain hidden or misleading characters, or long blank gaps.
+    /// The exact call contains hidden or misleading characters, or long blank gaps.
     pub has_hidden_chars: bool,
     pub call_hash_short: String,
     pub vault_locked: bool,

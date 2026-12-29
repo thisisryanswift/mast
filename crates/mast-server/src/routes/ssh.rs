@@ -190,7 +190,7 @@ pub async fn checkout(
                         service: service.clone(),
                         vault: vault.clone(),
                         capability: CHECKOUT_CAPABILITY.into(),
-                        args,
+                        args: CallArgs::new(args),
                         summary_args: Some(json!({ "reason_length": reason.len() })),
                     },
                     now,

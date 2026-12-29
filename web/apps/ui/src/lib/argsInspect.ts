@@ -1,25 +1,45 @@
 /**
  * Finds characters and layout tricks that can hide part of a call from the User approving it,
- * and splits text so that each of them can be shown. The server counts the same things: keep
- * `crates/mast-policy/src/args_inspect.rs` in step.
+ * and splits text so that each of them can be shown.
+ *
+ * `crates/mast-policy/src/args_inspect.rs` warns about the same things. Both are tested against
+ * `crates/mast-policy/tests/fixtures/hidden_chars.json`.
  */
 
 /** This many line breaks with nothing visible between them can push text out of view. */
 const MIN_LINE_BREAKS = 4;
 
-type HiddenKind = "rtl" | "bidi" | "zeroWidth" | "tag" | "invisible" | "control" | "space";
+export type HiddenKind =
+  | "right_to_left_override"
+  | "bidi"
+  | "zero_width"
+  | "joiner"
+  | "variation_selector"
+  | "tag"
+  | "invisible"
+  | "control"
+  | "ideographic_space"
+  | "space";
 
-const KIND_LABELS: [HiddenKind, string][] = [
-  ["rtl", "right-to-left override"],
-  ["bidi", "bidirectional control character"],
-  ["zeroWidth", "zero-width character"],
-  ["tag", "invisible Unicode tag character"],
-  ["invisible", "other invisible character"],
-  ["control", "unexpected control character"],
-  ["space", "unusual whitespace character"],
+/** Singular name and note, in the order they are listed. The notes keep ordinary emoji and CJK
+ * text from looking like an attack. */
+const KINDS: [HiddenKind, string, string][] = [
+  ["right_to_left_override", "right-to-left override", ""],
+  ["bidi", "bidirectional control character", ""],
+  ["zero_width", "zero-width character", ""],
+  ["joiner", "zero-width joiner", " (normal inside joined emoji)"],
+  ["variation_selector", "variation selector", " (normal after some emoji)"],
+  ["tag", "invisible Unicode tag character", ""],
+  ["invisible", "other invisible character", ""],
+  ["control", "unexpected control character", ""],
+  ["ideographic_space", "ideographic space", " (normal in Chinese and Japanese text)"],
+  ["space", "unusual whitespace character", ""],
 ];
 
-/** `[first, last, kind, short name]` */
+/** Kinds that ordinary text contains, too. */
+const COMMON_KINDS: ReadonlySet<HiddenKind> = new Set(["joiner", "variation_selector", "ideographic_space"]);
+
+/** `[first, last, kind, short name]`, sorted. */
 const RANGES: [number, number, HiddenKind, string][] = [
   [0x00, 0x00, "control", "NUL"],
   [0x01, 0x08, "control", "CTRL"],
@@ -37,11 +57,15 @@ const RANGES: [number, number, HiddenKind, string][] = [
   [0x34f, 0x34f, "invisible", "CGJ"],
   [0x61c, 0x61c, "bidi", "ALM"],
   [0x115f, 0x1160, "invisible", "FILLER"],
+  [0x1680, 0x1680, "space", "SPACE"],
+  [0x17b4, 0x17b5, "invisible", "INVISIBLE"],
+  [0x180b, 0x180d, "variation_selector", "VS"],
   [0x180e, 0x180e, "invisible", "MVS"],
+  [0x180f, 0x180f, "variation_selector", "VS"],
   [0x2000, 0x200a, "space", "SPACE"],
-  [0x200b, 0x200b, "zeroWidth", "ZWSP"],
-  [0x200c, 0x200c, "zeroWidth", "ZWNJ"],
-  [0x200d, 0x200d, "zeroWidth", "ZWJ"],
+  [0x200b, 0x200b, "zero_width", "ZWSP"],
+  [0x200c, 0x200c, "zero_width", "ZWNJ"],
+  [0x200d, 0x200d, "joiner", "ZWJ"],
   [0x200e, 0x200e, "bidi", "LRM"],
   [0x200f, 0x200f, "bidi", "RLM"],
   [0x2028, 0x2028, "control", "LINE SEP"],
@@ -50,162 +74,225 @@ const RANGES: [number, number, HiddenKind, string][] = [
   [0x202b, 0x202b, "bidi", "RLE"],
   [0x202c, 0x202c, "bidi", "PDF"],
   [0x202d, 0x202d, "bidi", "LRO"],
-  [0x202e, 0x202e, "rtl", "RLO"],
+  [0x202e, 0x202e, "right_to_left_override", "RLO"],
   [0x202f, 0x202f, "space", "NNBSP"],
   [0x205f, 0x205f, "space", "MMSP"],
-  [0x2060, 0x2060, "zeroWidth", "WJ"],
+  [0x2060, 0x2060, "zero_width", "WJ"],
   [0x2061, 0x2065, "invisible", "INVISIBLE"],
   [0x2066, 0x2066, "bidi", "LRI"],
   [0x2067, 0x2067, "bidi", "RLI"],
   [0x2068, 0x2068, "bidi", "FSI"],
   [0x2069, 0x2069, "bidi", "PDI"],
   [0x206a, 0x206f, "invisible", "INVISIBLE"],
-  [0x3000, 0x3000, "space", "IDEOGRAPHIC SPACE"],
+  [0x2800, 0x2800, "space", "BLANK"],
+  [0x3000, 0x3000, "ideographic_space", "IDSP"],
   [0x3164, 0x3164, "invisible", "FILLER"],
-  [0xfeff, 0xfeff, "zeroWidth", "BOM"],
+  [0xfe00, 0xfe0f, "variation_selector", "VS"],
+  [0xfeff, 0xfeff, "zero_width", "BOM"],
   [0xffa0, 0xffa0, "invisible", "FILLER"],
-  [0xfff9, 0xfffb, "invisible", "ANNOTATION"],
+  [0xfff0, 0xfffb, "invisible", "INVISIBLE"],
+  [0x1bca0, 0x1bca3, "invisible", "INVISIBLE"],
+  [0x1d173, 0x1d17a, "invisible", "INVISIBLE"],
   [0xe0000, 0xe007f, "tag", "TAG"],
-  [0xe0100, 0xe01ef, "invisible", "VARIATION SELECTOR"],
+  [0xe0080, 0xe00ff, "invisible", "INVISIBLE"],
+  [0xe0100, 0xe01ef, "variation_selector", "VS"],
+  [0xe01f0, 0xe0fff, "invisible", "INVISIBLE"],
 ];
 
-function classify(codePoint: number): { kind: HiddenKind; name: string } | null {
+export function classify(codePoint: number): { kind: HiddenKind; name: string } | null {
   // Printable ASCII is by far the most common.
   if (codePoint >= 0x20 && codePoint < 0x7f) return null;
-  for (const [first, last, kind, name] of RANGES) {
-    if (codePoint < first) return null;
-    if (codePoint <= last) return { kind, name };
+  let low = 0;
+  let high = RANGES.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const [first, last, kind, name] = RANGES[middle]!;
+    if (codePoint < first) high = middle - 1;
+    else if (codePoint > last) low = middle + 1;
+    else return { kind, name };
   }
   return null;
 }
 
-export type HiddenToken = {
-  type: "hidden";
-  kind: HiddenKind;
-  /** For example `U+202E RLO`. */
-  label: string;
-  /** How many of this very character follow each other. */
-  count: number;
-};
+const LINE_CHARS: Record<number, string> = { 0x09: "TAB", 0x0a: "LF", 0x0d: "CR" };
 
-export type TextToken =
-  | { type: "text"; text: string }
-  | HiddenToken
-  /** A long run of blank lines, with whatever hidden characters it contains. */
-  | { type: "blank"; lines: number; hidden: HiddenToken[] };
-
-type BlankRun = { start: number; end: number; lines: number };
+/** In text that is meant to be a single line, a tab or line break is out of place, too. */
+function classifyIn(codePoint: number, singleLine: boolean) {
+  if (singleLine && codePoint in LINE_CHARS) return { kind: "control" as const, name: LINE_CHARS[codePoint]! };
+  return classify(codePoint);
+}
 
 function isLineBreak(codePoint: number): boolean {
   return (
-    codePoint === 0x0a ||
-    codePoint === 0x0d ||
-    codePoint === 0x0b ||
-    codePoint === 0x0c ||
-    codePoint === 0x85 ||
-    codePoint === 0x2028 ||
-    codePoint === 0x2029
+    (codePoint >= 0x0a && codePoint <= 0x0d) || codePoint === 0x85 || codePoint === 0x2028 || codePoint === 0x2029
   );
 }
 
-/** Runs of at least `MIN_LINE_BREAKS` line breaks with only invisible content between them. */
-function blankRuns(text: string): BlankRun[] {
-  const runs: BlankRun[] = [];
-  let breaks = 0;
-  let firstBreak = 0;
-  let afterLastBreak = 0;
-  let atStart = true;
-  let previous = -1;
-  const endRun = (atEnd: boolean) => {
-    if (breaks >= MIN_LINE_BREAKS) {
-      runs.push({
-        start: atStart ? 0 : firstBreak,
-        end: atEnd ? text.length : afterLastBreak,
-        // n line breaks between two visible lines enclose n - 1 blank ones; at either end of
-        // the text there is one more.
-        lines: breaks - 1 + (atStart ? 1 : 0) + (atEnd ? 1 : 0),
-      });
+const size = (codePoint: number) => (codePoint > 0xffff ? 2 : 1);
+
+export type TextToken =
+  | { type: "text"; text: string }
+  | {
+      type: "hidden";
+      kind: HiddenKind;
+      /** For example `U+202E RLO`. */
+      label: string;
+      /** How many of this very character follow each other. */
+      count: number;
     }
-    breaks = 0;
-  };
-  for (let i = 0; i < text.length; ) {
-    const codePoint = text.codePointAt(i)!;
-    const next = i + (codePoint > 0xffff ? 2 : 1);
+  /** A long run of blank lines. Hidden characters inside of it follow as tokens of their own. */
+  | { type: "blank"; lines: number };
+
+/** Where in a text reading continues. */
+export type Cursor = {
+  at: number;
+  /** End of the blank run being read, whose plain whitespace is left out. */
+  runEnd: number;
+  /** Whether nothing visible came before. */
+  blankSoFar: boolean;
+};
+
+export const START: Cursor = { at: 0, runEnd: 0, blankSoFar: true };
+
+/**
+ * The run of line breaks starting at `start`, with everything invisible in between. `lines` is 0
+ * if it is too short to matter.
+ */
+function measureRun(text: string, start: number, atStart: boolean): { end: number; next: number; lines: number } {
+  let breaks = 0;
+  let end = start;
+  let at = start;
+  let previous = -1;
+  while (at < text.length) {
+    const codePoint = text.codePointAt(at)!;
     if (isLineBreak(codePoint)) {
-      if (!(codePoint === 0x0a && previous === 0x0d)) {
-        if (breaks === 0) firstBreak = i;
-        breaks += 1;
-      }
-      afterLastBreak = next;
+      if (!(codePoint === 0x0a && previous === 0x0d)) breaks += 1;
+      end = at + 1;
     } else if (!classify(codePoint) && !/\s/.test(String.fromCodePoint(codePoint))) {
-      endRun(false);
-      atStart = false;
+      break;
     }
     previous = codePoint;
-    i = next;
+    at += size(codePoint);
   }
-  endRun(true);
-  return runs;
+  const atEnd = at >= text.length;
+  // n line breaks between two visible lines enclose n - 1 blank ones; at either end of the text
+  // there is one more.
+  const lines = breaks < MIN_LINE_BREAKS ? 0 : breaks - 1 + (atStart ? 1 : 0) + (atEnd ? 1 : 0);
+  return { end: atEnd ? at : end, next: at, lines };
 }
 
-function splitHidden(text: string): (HiddenToken | { type: "text"; text: string })[] {
-  const tokens: (HiddenToken | { type: "text"; text: string })[] = [];
-  let textStart = 0;
-  for (let i = 0; i < text.length; ) {
-    const codePoint = text.codePointAt(i)!;
-    const next = i + (codePoint > 0xffff ? 2 : 1);
-    const found = classify(codePoint);
+/**
+ * Reads tokens from `cursor` on, until there are `maxTokens` or they cover `maxLength` UTF-16
+ * units. `next` is where to continue, or `null` at the end.
+ *
+ * Works in a single pass and in constant stack, so that no input can keep a request from being
+ * shown.
+ */
+export function readTokens(
+  text: string,
+  cursor: Cursor,
+  maxTokens: number,
+  maxLength: number,
+  singleLine = false,
+): { tokens: TextToken[]; next: Cursor | null } {
+  const tokens: TextToken[] = [];
+  let { at, runEnd, blankSoFar } = cursor;
+  const limit = at + maxLength;
+  let textStart = at;
+  // Up to here line breaks are known not to start a long run.
+  let checkedTo = at;
+  const flush = (end: number) => {
+    if (end > textStart) tokens.push({ type: "text", text: text.slice(textStart, end) });
+  };
+  while (at < text.length && at < limit && tokens.length < maxTokens) {
+    const codePoint = text.codePointAt(at)!;
+    if (!singleLine && at >= runEnd && at >= checkedTo && isLineBreak(codePoint)) {
+      const run = measureRun(text, at, blankSoFar);
+      if (run.lines) {
+        flush(at);
+        tokens.push({ type: "blank", lines: run.lines });
+        runEnd = run.end;
+        textStart = at;
+        continue;
+      }
+      checkedTo = run.next;
+    }
+    const inRun = at < runEnd;
+    const next = at + size(codePoint);
+    const found = classifyIn(codePoint, singleLine);
     if (found) {
-      if (i > textStart) tokens.push({ type: "text", text: text.slice(textStart, i) });
-      textStart = next;
+      if (!inRun) flush(at);
       const label = `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")} ${found.name}`;
       const last = tokens.at(-1);
-      if (last?.type === "hidden" && last.label === label) last.count += 1;
+      if (last?.type === "hidden" && last.label === label && textStart === at) last.count += 1;
       else tokens.push({ type: "hidden", kind: found.kind, label, count: 1 });
+      textStart = next;
+    } else if (inRun) {
+      textStart = next;
+    } else if (blankSoFar && !/\s/.test(String.fromCodePoint(codePoint))) {
+      blankSoFar = false;
     }
-    i = next;
+    at = next;
   }
-  if (textStart < text.length) tokens.push({ type: "text", text: text.slice(textStart) });
-  return tokens;
+  if (at >= runEnd) flush(at);
+  return { tokens, next: at < text.length ? { at, runEnd, blankSoFar } : null };
 }
 
-/** Splits `text` into plain text and the hidden or misleading parts that must be marked. */
-export function tokenize(text: string): TextToken[] {
-  const tokens: TextToken[] = [];
-  let position = 0;
-  for (const run of blankRuns(text)) {
-    tokens.push(...splitHidden(text.slice(position, run.start)));
-    const hidden = splitHidden(text.slice(run.start, run.end)).filter((t) => t.type === "hidden");
-    tokens.push({ type: "blank", lines: run.lines, hidden });
-    position = run.end;
-  }
-  tokens.push(...splitHidden(text.slice(position)));
-  return tokens;
-}
+/** How often each kind of anomaly occurs in some texts. */
+export class AnomalyCounts {
+  readonly #hidden = new Map<HiddenKind, number>();
+  #runs = 0;
+  #longestRun = 0;
 
-/** One line per kind of anomaly in any of `texts`, worded as the server does. */
-export function summarizeAnomalies(texts: Iterable<string>): string[] {
-  const counts = new Map<HiddenKind, number>();
-  let runs = 0;
-  let longest = 0;
-  const add = (token: TextToken) => {
-    if (token.type === "hidden") counts.set(token.kind, (counts.get(token.kind) ?? 0) + token.count);
-  };
-  for (const text of texts) {
-    for (const token of tokenize(text)) {
-      add(token);
-      if (token.type === "blank") {
-        token.hidden.forEach(add);
-        runs += 1;
-        longest = Math.max(longest, token.lines);
+  /** Counts without collecting anything, however long the text is. */
+  add(text: string, singleLine = false): this {
+    let blankSoFar = true;
+    let checkedTo = 0;
+    for (let at = 0; at < text.length; ) {
+      const codePoint = text.codePointAt(at)!;
+      if (!singleLine && at >= checkedTo && isLineBreak(codePoint)) {
+        const run = measureRun(text, at, blankSoFar);
+        if (run.lines) {
+          this.#runs += 1;
+          this.#longestRun = Math.max(this.#longestRun, run.lines);
+        }
+        checkedTo = run.next;
       }
+      const found = classifyIn(codePoint, singleLine);
+      if (found) this.#hidden.set(found.kind, (this.#hidden.get(found.kind) ?? 0) + 1);
+      else if (blankSoFar && !/\s/.test(String.fromCodePoint(codePoint))) blankSoFar = false;
+      at += size(codePoint);
     }
+    return this;
   }
-  const summary = KIND_LABELS.flatMap(([kind, label]) => {
-    const count = counts.get(kind) ?? 0;
-    return count ? [`${count} ${label}${count === 1 ? "" : "s"}`] : [];
-  });
-  if (runs === 1) summary.push(`${longest} consecutive blank lines`);
-  if (runs > 1) summary.push(`${runs} runs of blank lines (longest: ${longest} consecutive blank lines)`);
-  return summary;
+
+  get any(): boolean {
+    return this.#hidden.size > 0 || this.#runs > 0;
+  }
+
+  get total(): number {
+    return [...this.#hidden.values()].reduce((sum, count) => sum + count, this.#runs);
+  }
+
+  /** Whether everything found also occurs in ordinary text, such as joined emoji. */
+  get onlyCommon(): boolean {
+    return this.#runs === 0 && [...this.#hidden.keys()].every((kind) => COMMON_KINDS.has(kind));
+  }
+
+  /** One line per kind, worded as the server does. */
+  summary(): string[] {
+    const summary = KINDS.flatMap(([kind, label, note]) => {
+      const count = this.#hidden.get(kind) ?? 0;
+      return count ? [`${count} ${label}${count === 1 ? "" : "s"}${note}`] : [];
+    });
+    if (this.#runs === 1) summary.push(`${this.#longestRun} consecutive blank lines`);
+    if (this.#runs > 1) {
+      summary.push(`${this.#runs} runs of blank lines (longest: ${this.#longestRun} consecutive blank lines)`);
+    }
+    return summary;
+  }
+}
+
+export function isCommon(kind: HiddenKind): boolean {
+  return COMMON_KINDS.has(kind);
 }

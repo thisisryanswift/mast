@@ -13,7 +13,7 @@ pub use access::{
     RuleRef, TooExpensive, ToolAccess, ToolChange, compare_policies, json_text_len,
     uncovered_tools,
 };
-pub use args_inspect::{ArgsInspection, escape_hidden_chars, inspect_call_args};
+pub use args_inspect::{ArgsInspection, escape_hidden_chars, inspect_call, inspect_call_args};
 pub use evaluator::{
     PolicyDecision, PolicyInput, capability_matches, constraints_match, escape_capability,
     evaluate_policy, is_glob, validate_constraints_json,
@@ -26,7 +26,7 @@ pub use presets::{
     printable_name,
 };
 pub use scopes::is_sensitive_scope;
-pub use scrubber::scrub_arguments;
+pub use scrubber::{safe_capability, scrub_arguments};
 
 #[cfg(test)]
 mod access_tests;

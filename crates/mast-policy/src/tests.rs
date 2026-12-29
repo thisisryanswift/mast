@@ -357,51 +357,134 @@ fn tools_list_preserves_visible_tools_and_applies_unconditional_denies() {
 }
 
 #[test]
-fn keys_only_preserves_container_shapes() {
-    assert_eq!(
-        scrub_arguments(
-            &json!({"query":"hello","password":{"parts":[1,true,null]}}),
-            AuditRedactionMode::KeysOnly
-        ),
-        json!({"query":"[REDACTED]","password":{"parts":["[REDACTED]","[REDACTED]","[REDACTED]"]}})
-    );
-}
-
-#[test]
-fn truncated_scrubbed_removes_secret_shapes_before_truncating() {
-    let long = "é".repeat(161);
-    let secrets = [
-        "Bearer fake-token",
-        "mast_ag_example",
-        "xoxp-example",
-        "xoxb-example",
-        "-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "eyJhbGciOiJIUzI1NiJ9.e30.example",
-        "sk-example",
-        "ghp_example",
-        "gho_example",
-        "AKIA0123456789ABCDEF",
-    ];
+fn summaries_show_routing_fields_and_only_describe_the_rest() {
     let args = json!({
-        "query":"find docs",
-        "nested":{"PASSWORD":"fake-password","client-secret":{"value":"hidden"}},
-        "values":secrets,
-        "long":long,
-        "late_secret":format!("{long} Bearer fake-token"),
-        "count":2,
+        "zone": "example.com", "dryRun": true, "page": 2, "path": "/v1/items",
+        "body": "hi", "to": ["a@example.com", "b@example.com"], "options": {"x": 1},
+        "Subject": "One word", "amount": 5, "value": null,
+        "password": "hunter2", "accessToken": "abc", "text": "Bearer fake-token",
     });
     assert_eq!(
         scrub_arguments(&args, AuditRedactionMode::TruncatedScrubbed),
         json!({
-            "query":"find docs",
-            "nested":{"PASSWORD":"[REDACTED]","client-secret":"[REDACTED]"},
-            "values":vec!["[REDACTED]";secrets.len()],
-            "long":format!("{}…[truncated]", "é".repeat(160)),
-            "late_secret":"[REDACTED]",
-            "count":2,
+            "zone": "example.com", "dryRun": true, "page": 2, "path": "/v1/items",
+            "body": "[string: 2 chars]", "to": "[array: 2 items]", "options": "[object: 1 key]",
+            "Subject": "[string: 8 chars]", "amount": "[number]", "value": "[null]",
+            "password": "[REDACTED]", "text": "[REDACTED]",
+            "[other fields]": 1,
         })
     );
+    assert_eq!(
+        scrub_arguments(
+            &json!({"zone": "a", "body": ["b"], "mine": 1}),
+            AuditRedactionMode::KeysOnly
+        ),
+        json!({"zone": "[REDACTED]", "body": "[REDACTED]", "[other fields]": 1})
+    );
+    assert_eq!(
+        scrub_arguments(&json!(["a", "b"]), AuditRedactionMode::TruncatedScrubbed),
+        json!("[array: 2 items]")
+    );
+}
+
+#[test]
+fn routing_fields_do_not_carry_content_or_secrets() {
+    for value in [
+        "meet me at noon",
+        "line\nbreak",
+        "sam@example.com",
+        "/items?token=abc",
+        "caf\u{e9}",
+        "a\u{202e}b",
+        "sk-example",
+        "ghp_example",
+        "AKIA0123456789ABCDEF",
+        "eyJhbGciOiJIUzI1NiJ9.e30.example",
+        &"x".repeat(65),
+    ] {
+        let summary = scrub_arguments(
+            &json!({ "id": value, "name": [value], "ref": {"id": value} }),
+            AuditRedactionMode::TruncatedScrubbed,
+        );
+        assert!(!summary.to_string().contains(value), "{summary}");
+    }
+}
+
+#[test]
+fn no_shape_of_arguments_gets_much_text_into_a_summary() {
+    let word = "sentinel";
+    let names = |n: usize| (0..n).map(|i| format!("{word}{i}"));
+    let split: serde_json::Map<_, _> = [
+        "id", "name", "repo", "owner", "project", "path", "ref", "tag", "slug", "zone", "kind",
+        "type", "mode", "state", "status", "table", "region",
+    ]
+    .map(|key| (key.to_owned(), json!("x".repeat(60))))
+    .into_iter()
+    .collect();
+    // Many spellings of one known name.
+    let spellings: serde_json::Map<_, _> = (0..256_u32)
+        .map(|bits| {
+            let key = "metadata".chars().enumerate().map(|(i, c)| {
+                if bits >> i & 1 == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            });
+            (key.collect(), json!(1))
+        })
+        .collect();
+    let keys: serde_json::Map<_, _> = names(5_000).map(|key| (key, json!(1))).collect();
+    for (args, forbidden) in [
+        (json!({ "body": word }), word),
+        (json!({ "text": { "deep": [[word]] } }), word),
+        (json!({ "parts": names(50).collect::<Vec<_>>() }), word),
+        (json!({ "the sentinel is in this key": 1 }), word),
+        (json!({ "id": { "sentinel": 1 } }), word),
+        (Value::Object(keys), word),
+        (Value::Object(spellings), "\u{0}"),
+        (Value::Object(split), &"x".repeat(201)),
+    ] {
+        for mode in [
+            AuditRedactionMode::TruncatedScrubbed,
+            AuditRedactionMode::KeysOnly,
+        ] {
+            let summary = scrub_arguments(&args, mode).to_string();
+            assert!(!summary.contains(forbidden), "{summary}");
+            assert!(summary.len() <= 1_000, "{summary}");
+            assert!(summary.matches('x').count() <= 205, "{summary}");
+        }
+    }
+}
+
+#[test]
+fn capabilities_are_shown_without_document_names_or_hidden_characters() {
+    for (capability, safe) in [
+        ("send_mail", "send_mail"),
+        ("prompt:review", "prompt:review"),
+        ("a\u{202e}b\nc\u{e9}", "a\\u{202e}b\\u{a}c\\u{e9}"),
+        (
+            "resource:https://user:pw@example.com:8443/secret?token=abc",
+            "resource:https://example.com:8443/[redacted]",
+        ),
+        (
+            "resource:https://example.com?q=1",
+            "resource:https://example.com/[redacted]",
+        ),
+        ("resource:file:///home/plan.txt", "resource:file:[redacted]"),
+        (
+            "resource:notes://my-secret-plan",
+            "resource:notes:[redacted]",
+        ),
+        ("resource:https://my secret/x", "resource:https:[redacted]"),
+        ("resource:my secret", "resource:[redacted]"),
+        ("resource:my secret: x", "resource:[redacted]"),
+    ] {
+        assert_eq!(safe_capability(capability), safe);
+    }
+    let long = safe_capability(&"x".repeat(500));
+    assert_eq!(long.chars().count(), 120);
+    assert!(long.ends_with('…'));
 }
 
 #[test]

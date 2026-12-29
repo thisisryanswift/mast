@@ -35,11 +35,13 @@ async fn request_with_tokens(s: &SqliteStore, f: &Fixture) -> ApprovalRequest {
         (QuickDecisionAction::ApproveOnce, 1),
         (QuickDecisionAction::Deny, 2),
     ] {
-        s.create_approval_action_token(&token(&request, &f.user.id, action, hash))
-            .await
-            .unwrap();
+        assert!(create(s, &token(&request, &f.user.id, action, hash)).await);
     }
     request
+}
+
+async fn create(s: &SqliteStore, token: &ApprovalActionToken) -> bool {
+    s.create_approval_action_token(token).await.unwrap()
 }
 
 async fn consume(s: &SqliteStore, hash: u8, now: i64) -> Option<ApprovalActionToken> {
@@ -76,6 +78,26 @@ async fn action_tokens_are_single_use_even_under_concurrency() {
 }
 
 #[tokio::test]
+async fn tokens_are_only_made_for_requests_that_are_still_pending() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let request = request_with_tokens(&s, &f).await;
+    let late = |change: &dyn Fn(&mut ApprovalActionToken)| {
+        let mut token = token(&request, &f.user.id, QuickDecisionAction::Deny, 3);
+        change(&mut token);
+        token
+    };
+    assert!(!create(&s, &late(&|t| t.call_hash = vec![8; 64])).await);
+    assert!(!create(&s, &late(&|t| t.created_at = FAR_FUTURE)).await);
+    s.decide_approval_request(deny(&request, &f.user.id, T0 + 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!create(&s, &late(&|_| ())).await);
+    assert!(consume(&s, 3, T0 + 2).await.is_none());
+}
+
+#[tokio::test]
 async fn expired_action_tokens_are_refused_and_purged() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
@@ -106,9 +128,13 @@ async fn invalidation_and_any_decision_spend_every_token_of_that_request_only() 
         .await
         .unwrap();
     for hash in [3, 4] {
-        s.create_approval_action_token(&token(&other, &f.user.id, QuickDecisionAction::Deny, hash))
+        assert!(
+            create(
+                &s,
+                &token(&other, &f.user.id, QuickDecisionAction::Deny, hash)
+            )
             .await
-            .unwrap();
+        );
     }
 
     s.invalidate_approval_action_tokens(&first.id, T0)

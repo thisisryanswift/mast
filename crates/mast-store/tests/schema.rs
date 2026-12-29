@@ -151,3 +151,67 @@ async fn the_cimd_migration_keeps_registered_clients_and_names_their_codes() {
     .unwrap();
     assert_eq!(row, ("dcr".into(), None, "App".into()));
 }
+
+#[tokio::test]
+async fn the_full_args_migration_ends_what_can_no_longer_be_reviewed_and_keeps_history() {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    let mut setup = String::from(
+        "INSERT INTO users (id, username, display_name, role, created_at, updated_at)
+         VALUES ('u', 'alice', 'Alice', 'member', 0, 0);
+         INSERT INTO vaults (id, owner_user_id, slug, display_name, lock_policy, created_at, updated_at)
+         VALUES ('v', 'u', 'v', 'V', 'auto_unlock', 0, 0);
+         INSERT INTO services (id, vault_id, slug, display_name, service_kind, auth_mode, created_at, updated_at)
+         VALUES ('s', 'v', 's', 'S', 'mcp_remote', 'none', 0, 0);
+         INSERT INTO agents (id, owner_user_id, slug, display_name, created_at, updated_at)
+         VALUES ('a', 'u', 'agent', 'Agent', 0, 0);
+         INSERT INTO grants (id, agent_id, service_id, granted_by_user_id, created_at, updated_at)
+         VALUES ('g', 'a', 's', 'u', 0, 0);",
+    );
+    let statuses = ["pending", "approved", "denied", "expired", "consumed"];
+    for status in statuses {
+        setup += &format!(
+            "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, approver_user_id,
+                 capability, call_hash, sanitized_args_json, status, expires_at, created_at)
+             VALUES ('{status}', 'g', 'a', 's', 'u', 'c', x'00', '{{}}', '{status}', 9, 0);
+             INSERT INTO approval_action_tokens
+             VALUES ('t-{status}', x'{:02x}', '{status}', 'u', 'approve_once', x'00', 9, NULL, 0);",
+            status.len() * 10 + usize::from(status.as_bytes()[0] & 7),
+        );
+    }
+    setup += "INSERT INTO ephemeral_leases VALUES ('once', 'approved', 'g', 'c', x'00', 1, 9, NULL, 0);
+         INSERT INTO ephemeral_leases VALUES ('ttl', 'approved', 'g', 'c', NULL, NULL, 9, NULL, 0);";
+    for sql in [
+        include_str!("../migrations/0001_initial.sql"),
+        include_str!("../migrations/0004_approval_action_tokens.sql"),
+        &setup,
+        include_str!("../migrations/0007_approval_full_args.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
+    }
+    let rows: Vec<(String, String, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT id, status, full_args_enc FROM approval_requests ORDER BY rowid")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    let expected = statuses.map(|status| {
+        let now = if status == "pending" {
+            "expired"
+        } else {
+            status
+        };
+        (status.to_owned(), now.to_owned(), None)
+    });
+    assert_eq!(rows, expected);
+    let usable: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM approval_action_tokens WHERE used_at IS NULL")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(usable, 0);
+    let leases: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM ephemeral_leases WHERE revoked_at IS NULL")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(leases, [("ttl".to_owned(),)]);
+}

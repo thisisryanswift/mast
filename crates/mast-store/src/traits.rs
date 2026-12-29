@@ -474,12 +474,41 @@ pub trait GrantRepo: Send + Sync {
     async fn list_policy_rules(&self, grant_id: &GrantId) -> MastResult<Vec<PolicyRule>>;
 }
 
+/// The exact arguments an approval was given for, as stored when they were verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewedArgs {
+    pub call_hash: Vec<u8>,
+    pub full_args_enc: SecretBytes,
+}
+
+/// An Approval Request without its sealed arguments, which can be megabytes.
+#[derive(Clone, Debug)]
+pub struct ApprovalSummary {
+    /// Its `full_args_enc` is always `None`; see `has_full_args`.
+    pub request: ApprovalRequest,
+    pub has_full_args: bool,
+}
+
+/// Which Approval Requests to list, newest first.
+#[derive(Clone, Debug)]
+pub struct ApprovalListFilter {
+    /// The effective status: at `now_ms`, a `pending` request past its `expires_at` counts as
+    /// `expired`.
+    pub status: Option<ApprovalStatus>,
+    pub now_ms: i64,
+    /// Only requests listed after this one.
+    pub before: Option<ApprovalRequestId>,
+    pub limit: u32,
+}
+
 /// What a decision does to its Approval Request. An approval cannot be expressed without
 /// the Lease that makes it usable.
 #[derive(Clone, Debug)]
 pub enum ApprovalOutcome {
     Denied,
     Approved {
+        /// What the approver was shown. The request must still hold exactly this.
+        reviewed: Box<ReviewedArgs>,
         scope: DecisionScope,
         lease: Box<EphemeralLease>,
         /// The Service endpoint the decision was made for.
@@ -513,12 +542,30 @@ pub trait ApprovalRepo: Send + Sync {
         &self,
         id: &ApprovalRequestId,
     ) -> MastResult<Option<ApprovalRequest>>;
-    /// Newest first.
-    async fn list_approval_requests_for_approver(
+    async fn get_approval_summary(
+        &self,
+        id: &ApprovalRequestId,
+    ) -> MastResult<Option<ApprovalSummary>>;
+    /// The requests `approver_user_id` may decide.
+    async fn list_approvals_for_approver(
         &self,
         approver_user_id: &UserId,
-        status: Option<ApprovalStatus>,
-    ) -> MastResult<Vec<ApprovalRequest>>;
+        filter: &ApprovalListFilter,
+    ) -> MastResult<Vec<ApprovalSummary>>;
+    /// How many unexpired pending requests `approver_user_id` may decide.
+    async fn count_pending_approvals_for_approver(
+        &self,
+        approver_user_id: &UserId,
+        now_ms: i64,
+    ) -> MastResult<i64>;
+    /// The unexpired pending request for this exact call, if it has the arguments an approver
+    /// needs.
+    async fn find_pending_approval(
+        &self,
+        grant_id: &GrantId,
+        call_hash: &[u8],
+        now_ms: i64,
+    ) -> MastResult<Option<ApprovalSummary>>;
     /// Pending requests on the Grant that have not expired at `now_ms`.
     async fn count_pending_approvals_for_grant(
         &self,
@@ -531,13 +578,14 @@ pub trait ApprovalRepo: Send + Sync {
         grant_id: &GrantId,
         call_hash: &[u8],
         since_ms: i64,
-    ) -> MastResult<Option<ApprovalRequest>>;
+    ) -> MastResult<Option<ApprovalSummary>>;
     /// Decides a request, writes its Lease, promoted Policy Rule, and Audit Events, and
     /// invalidates its remaining quick-action tokens in one `BEGIN IMMEDIATE` transaction:
     /// either all of it is stored or none is.
     ///
     /// Returns the updated row, or `Ok(None)` if the request is no longer `pending`, has
-    /// expired, or `decided_by` is not an `owner` / `editor` of its Vault. An approval
+    /// expired, or `decided_by` is not an `owner` / `editor` of its Vault, or if an approval
+    /// was given for other arguments than the request holds now. An approval
     /// fails with `Forbidden` if its Grant was revoked or has expired. Both expiries are
     /// checked inside the transaction against the later of `now_ms` and the real clock,
     /// because the caller may have waited since reading `now_ms`.
@@ -592,7 +640,9 @@ pub trait ApprovalRepo: Send + Sync {
 /// ([`ApprovalRepo::decide_approval_request`]) invalidates its tokens too.
 #[async_trait]
 pub trait ApprovalActionTokenRepo: Send + Sync {
-    async fn create_approval_action_token(&self, token: &ApprovalActionToken) -> MastResult<()>;
+    /// Stores a token if its Approval Request is still pending at `token.created_at`.
+    /// Otherwise it could never be used, and the result is `false`.
+    async fn create_approval_action_token(&self, token: &ApprovalActionToken) -> MastResult<bool>;
     /// Atomically marks an unused, unexpired token as used and returns it. `Ok(None)` if it
     /// is unknown, already used or invalidated, or expired.
     async fn consume_approval_action_token(

@@ -728,25 +728,11 @@ async fn approvals_decide_only_once_and_only_by_approver() {
     assert_eq!(got.status, ApprovalStatus::Consumed);
     assert_eq!(got.consumed_at, Some(T0 + 3));
 
-    assert_eq!(
-        s.list_approval_requests_for_approver(&f.user.id, None)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
-    let pending = s
-        .list_approval_requests_for_approver(&f.user.id, Some(ApprovalStatus::Pending))
-        .await
-        .unwrap();
+    assert_eq!(listed(&s, &f.user.id, None).await.len(), 2);
+    let pending = listed(&s, &f.user.id, Some(ApprovalStatus::Pending)).await;
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].id, expired.id);
-    assert!(
-        s.list_approval_requests_for_approver(&mallory.id, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(pending[0].request.id, expired.id);
+    assert!(listed(&s, &mallory.id, None).await.is_empty());
 }
 
 #[tokio::test]
@@ -766,7 +752,7 @@ async fn recent_denials_are_found_by_exact_call_hash_within_window() {
         .find_recent_denied_approval(&f.grant.id, &[2; 64], T0)
         .await
         .unwrap();
-    assert_eq!(found.unwrap().id, req.id);
+    assert_eq!(found.unwrap().request.id, req.id);
     assert!(
         s.find_recent_denied_approval(&f.grant.id, &[2; 64], T0 + 101)
             .await

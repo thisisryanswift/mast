@@ -184,6 +184,9 @@ pub async fn harness_with(
 
     let channel_key = Key256::generate();
     let keyring = Arc::new(VaultKeyRing::new());
+    if vault.lock_policy == VaultLockPolicy::AutoUnlock {
+        keyring.unlock(&vault, Key256::generate());
+    }
     let dispatcher = Arc::new(RecordingDispatcher::default());
     let mut config = JitConfig::new(BASE_URL, channel_key.clone());
     config.hold_window = opts.hold_window;
@@ -226,7 +229,7 @@ impl Harness {
             service: self.service.clone(),
             vault: self.vault.clone(),
             capability: capability.into(),
-            args,
+            args: CallArgs::new(args),
             summary_args: None,
         }
     }
@@ -367,6 +370,20 @@ impl Harness {
             .unwrap();
     }
 
+    /// An ntfy channel that opted in to quick actions.
+    pub async fn add_quick_ntfy(&self) {
+        self.add_channel(ChannelConfig::Ntfy {
+            base_url: "https://ntfy.example.test".into(),
+            topic: "t".into(),
+            bearer_token: None,
+            priority: None,
+            tags: vec![],
+            allow_quick_actions: true,
+            egress: ChannelEgress::default(),
+        })
+        .await;
+    }
+
     pub async fn add_default_ntfy(&self) {
         self.add_channel(ChannelConfig::Ntfy {
             base_url: "https://ntfy.example.test".into(),
@@ -417,6 +434,38 @@ impl Harness {
             via: DecisionVia::Session,
             vault_master_password: None,
         }
+    }
+
+    /// Waits until every task that was spawned on this single-threaded test runtime ended, or
+    /// waits for something else than the store.
+    pub async fn settle(&self) {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let mut quiet = 0;
+        for _ in 0..2_000 {
+            quiet = if metrics.num_alive_tasks() == 0 {
+                quiet + 1
+            } else {
+                0
+            };
+            if quiet == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("tasks are still running");
+    }
+
+    pub async fn approvals(&self, status: Option<ApprovalStatus>) -> Vec<ApprovalSummary> {
+        let filter = ApprovalListFilter {
+            status,
+            now_ms: now_ms(),
+            before: None,
+            limit: 100,
+        };
+        self.store
+            .list_approvals_for_approver(&self.user.id, &filter)
+            .await
+            .unwrap()
     }
 
     pub async fn audit_types(&self) -> Vec<String> {

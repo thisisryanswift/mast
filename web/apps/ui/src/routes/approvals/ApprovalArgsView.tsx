@@ -1,52 +1,117 @@
-import { memo, useMemo, useState } from "react";
+import { Component, createContext, memo, useContext, useMemo, useState, type ReactNode } from "react";
 import { Braces, List, ShieldCheck } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/CopyButton";
-import { summarizeAnomalies, tokenize, type HiddenToken, type TextToken } from "@/lib/argsInspect";
-import { formatJsonNode, jsonTexts, parseJsonNode, type JsonNode } from "@/lib/jsonNode";
-import type { ApprovalRequestDto } from "@/lib/types";
+import { AnomalyCounts, isCommon, readTokens, START, type TextToken } from "@/lib/argsInspect";
+import { formatJsonNode, jsonTexts, type JsonNode } from "@/lib/jsonNode";
+import { PAGE_SIZE, planInitialView, type ArgsState } from "./exactArgs";
 
 const COLLAPSED_LINES = 6;
 const COLLAPSED_CHARS = 320;
-/** Beyond this, marking up a whole value could stall the page, and with it the Deny button. */
-const MAX_AUTO_EXPANDED_TOKENS = 2_000;
+/** Longer texts are unfolded in parts of this size, which any phone renders at once. */
+const PART_TOKENS = 1_000;
+const PART_LENGTH = 20_000;
+const MAX_INLINE_KEY = 200;
+/** Deeper levels are not indented any further, to leave room on a phone. */
+const MAX_INDENT = 6;
 
 /** Keeps bidirectional text from reordering anything outside its own box. */
 const EXACT_TEXT = "whitespace-pre-wrap [overflow-wrap:anywhere] [unicode-bidi:isolate]";
 
-/**
- * What the Agent's call contains: every argument in full, with hidden and misleading characters
- * made visible, or the scrubbed summary if the exact arguments are not at hand.
- */
-export const ApprovalArgsView = memo(function ApprovalArgsView({ approval }: { approval: ApprovalRequestDto }) {
-  const { call_args, call_args_canonical_json, full_args_available } = approval;
-  if (full_args_available && call_args !== null) {
+/** Catches a failure to render the arguments, so that the rest of the card keeps working. */
+export class ArgsBoundary extends Component<{ onError: () => void; children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  override componentDidCatch() {
+    this.props.onError();
+  }
+
+  override render() {
+    if (!this.state.failed) return this.props.children;
     return (
-      <ExactArgs
-        json={call_args_canonical_json ?? JSON.stringify(call_args)}
-        serverWarnings={approval.args_warnings?.summary}
-      />
+      <Alert tone="danger" title="These arguments could not be displayed">
+        You cannot approve what you cannot read. You can still deny this request.
+      </Alert>
     );
   }
+}
+
+/**
+ * What the Agent's call contains: every argument, with hidden and misleading characters made
+ * visible, or the scrubbed summary and why there is nothing else.
+ */
+export const ApprovalArgsView = memo(function ApprovalArgsView({
+  args,
+  summary,
+  actionable,
+  loadError,
+  onReload,
+}: {
+  args: ArgsState;
+  /** `sanitized_args`. */
+  summary: unknown;
+  /** Whether the request still awaits a decision. */
+  actionable: boolean;
+  loadError: string | null;
+  onReload: () => void;
+}) {
+  if (args.status === "exact") return <ExactArgs key={args.json} args={args} />;
+  const reload = (
+    <Button size="sm" className="mt-2" onClick={onReload}>
+      Reload
+    </Button>
+  );
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex min-w-0 flex-col gap-2">
+      {args.status === "omitted" &&
+        (loadError ? (
+          <Alert tone="danger" title="The exact arguments could not be loaded">
+            <p>{loadError}</p>
+            {reload}
+          </Alert>
+        ) : (
+          <p role="status" className="text-[13px] text-muted">
+            Loading exact arguments…
+          </p>
+        ))}
+      {args.status === "invalid" && (
+        <Alert tone="danger" title="The exact arguments could not be read">
+          <p>MAST’s answer was incomplete or malformed, so this request can only be denied.</p>
+          {reload}
+        </Alert>
+      )}
+      {args.status === "integrity" && (
+        <Alert tone="danger" title="The stored arguments failed their integrity check">
+          They do not match the call hash, so this request can only be denied.
+        </Alert>
+      )}
+      {args.status === "missing" && actionable && (
+        <Alert tone="warning" title="The exact arguments are not available">
+          This request can only be denied. Deny it and have the Agent retry the call to review it in full.
+        </Alert>
+      )}
       <p className="text-[13px] font-medium text-ask-ink">
-        {full_args_available
-          ? "Scrubbed summary (truncated — reopen this request to see its full arguments)"
-          : "Scrubbed summary (truncated — full arguments not stored)"}
+        {args.status === "missing"
+          ? "Scrubbed summary (truncated — full arguments not stored)"
+          : "Scrubbed summary (truncated)"}
       </p>
-      <RawJson text={JSON.stringify(approval.sanitized_args, null, 2)} label="Sanitized arguments" />
+      <RawJson text={JSON.stringify(summary, null, 2)} label="Sanitized arguments" />
     </div>
   );
 });
 
-function ExactArgs({ json, serverWarnings = [] }: { json: string; serverWarnings?: string[] }) {
+const InitialView = createContext<ReadonlySet<JsonNode>>(new Set());
+
+function ExactArgs({ args }: { args: Extract<ArgsState, { status: "exact" }> }) {
+  const { json, node, warnings, onlyCommon } = args;
   const [raw, setRaw] = useState(false);
-  const node = useMemo(() => parseJsonNode(json), [json]);
-  const found = useMemo(() => summarizeAnomalies(jsonTexts(node)), [node]);
-  const warnings = [...new Set([...serverWarnings, ...found])];
+  const initial = useMemo(() => planInitialView(node), [node]);
   return (
     <section aria-label="Exact arguments" className="flex min-w-0 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -63,20 +128,29 @@ function ExactArgs({ json, serverWarnings = [] }: { json: string; serverWarnings
         </div>
       </div>
       {warnings.length > 0 && (
-        <Alert tone="danger" title="Hidden or misleading content in these arguments">
+        <Alert
+          tone={onlyCommon ? "warning" : "danger"}
+          title={onlyCommon ? "Invisible characters in this call" : "Hidden or misleading content in this call"}
+        >
           <ul className="list-disc pl-4">
             {warnings.map((warning) => (
               <li key={warning}>{warning}</li>
             ))}
           </ul>
-          <p className="mt-1">Each one is marked below. Text around it may be meant to escape your notice.</p>
+          <p className="mt-1">
+            {onlyCommon
+              ? "Each one is marked where it occurs. They are common in ordinary text, but can also disguise it."
+              : "Each one is marked where it occurs. Text around it may be meant to escape your notice."}
+          </p>
         </Alert>
       )}
       {raw ? (
         <RawJson text={formatJsonNode(node)} label="Exact arguments as JSON" />
       ) : (
-        <div className="rounded-sm bg-bg p-3.5 text-sm leading-relaxed">
-          <NodeView node={node} />
+        <div className="min-w-0 rounded-sm bg-bg p-3.5 text-sm leading-relaxed">
+          <InitialView.Provider value={initial}>
+            <NodeView node={node} depth={0} />
+          </InitialView.Provider>
         </div>
       )}
     </section>
@@ -84,59 +158,137 @@ function ExactArgs({ json, serverWarnings = [] }: { json: string; serverWarnings
 }
 
 function RawJson({ text, label }: { text: string; label: string }) {
+  const parts = useParts(text);
   return (
-    <pre aria-label={label} className={`rounded-sm bg-bg p-3.5 font-mono text-[13px] leading-relaxed text-fg ${EXACT_TEXT}`}>
-      <InspectedText text={text} />
-    </pre>
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <pre aria-label={label} className={`rounded-sm bg-bg p-3.5 font-mono text-[13px] leading-relaxed text-fg ${EXACT_TEXT}`}>
+        {parts.rendered}
+      </pre>
+      {parts.rest !== null && (
+        <Fold hidden flagged={parts.restFlagged} status={partStatus(text, parts.rest)}>
+          <Button size="sm" onClick={parts.showMore}>
+            Show more
+          </Button>
+        </Fold>
+      )}
+    </div>
   );
 }
 
-function NodeView({ node }: { node: JsonNode }) {
-  switch (node.type) {
-    case "string":
-      return <StringValue text={node.value} />;
-    case "literal":
-      return <span className="font-mono text-[13px] text-accent [overflow-wrap:anywhere]">{node.raw}</span>;
-    case "array":
-      if (!node.items.length) return <Empty>Empty list</Empty>;
-      return (
-        <ol className="flex flex-col gap-1.5">
-          {node.items.map((item, i) => (
-            <li key={i} className="flex min-w-0 gap-2">
-              <span className="shrink-0 select-none font-mono text-xs leading-6 text-muted" aria-hidden>
-                {i + 1}.
-              </span>
-              <div className="min-w-0 flex-1">
-                <NodeView node={item} />
-              </div>
-            </li>
-          ))}
-        </ol>
-      );
-    case "object":
-      if (!node.entries.length) return <Empty>Empty object</Empty>;
-      return (
+function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
+  const initiallyOpen = useContext(InitialView).has(node);
+  const [open, setOpen] = useState(initiallyOpen);
+  if (node.type === "string") return <StringValue text={node.value} unfolded={initiallyOpen} />;
+  if (node.type === "literal") {
+    return <span className="font-mono text-[13px] text-accent [overflow-wrap:anywhere]">{node.raw}</span>;
+  }
+  const count = node.type === "array" ? node.items.length : node.entries.length;
+  const noun = node.type === "array" ? "item" : "field";
+  if (!count) return <Muted>{node.type === "array" ? "Empty list" : "Empty object"}</Muted>;
+  if (!open) {
+    return (
+      <Fold hidden flagged={hasAnomalies([node])} status={`${plural(count, noun)} not shown`}>
+        <Button size="sm" onClick={() => setOpen(true)}>
+          Show
+        </Button>
+      </Fold>
+    );
+  }
+  if (node.type === "array") {
+    return (
+      <Entries count={count} noun={noun} restFlagged={(from) => hasAnomalies(node.items.slice(from))}>
+        {(to) => (
+          <ol className="flex flex-col gap-1.5">
+            {node.items.slice(0, to).map((item, i) => (
+              <li key={i} className="flex min-w-0 gap-2">
+                <span className="shrink-0 select-none font-mono text-xs leading-6 text-muted" aria-hidden>
+                  {i + 1}.
+                </span>
+                <div className="min-w-0 flex-1">
+                  <NodeView node={item} depth={depth + 1} />
+                </div>
+              </li>
+            ))}
+          </ol>
+        )}
+      </Entries>
+    );
+  }
+  return (
+    <Entries
+      count={count}
+      noun={noun}
+      restFlagged={(from) => hasAnomalies([{ type: "object", entries: node.entries.slice(from) }])}
+    >
+      {(to) => (
         <dl className="flex flex-col gap-3">
-          {node.entries.map(([key, value]) => (
-            <div key={key} className="min-w-0">
+          {node.entries.slice(0, to).map(([key, value], i) => (
+            <div key={i} className="min-w-0">
               <dt className={`font-mono text-[13px] font-medium text-muted ${EXACT_TEXT}`}>
-                <InspectedText text={key} />
+                {key.length > MAX_INLINE_KEY ? <StringValue text={key} unfolded={false} /> : <InspectedText text={key} />}
                 {value.type === "array" && value.items.length > 0 && (
                   <span className="font-sans font-normal"> · {plural(value.items.length, "item")}</span>
                 )}
               </dt>
-              <dd className={value.type === "object" || value.type === "array" ? "mt-1 border-l border-border pl-3" : ""}>
-                <NodeView node={value} />
+              <dd
+                className={
+                  value.type !== "object" && value.type !== "array"
+                    ? "min-w-0"
+                    : depth < MAX_INDENT
+                      ? "mt-1 min-w-0 border-l border-border pl-3"
+                      : "mt-1 min-w-0"
+                }
+              >
+                <NodeView node={value} depth={depth + 1} />
               </dd>
             </div>
           ))}
         </dl>
-      );
-  }
+      )}
+    </Entries>
+  );
 }
 
-function Empty({ children }: { children: string }) {
-  return <span className="text-muted">{children}</span>;
+/** Renders the first entries, and more of them on request. */
+function Entries({
+  count,
+  noun,
+  restFlagged,
+  children,
+}: {
+  count: number;
+  noun: string;
+  restFlagged: (from: number) => boolean;
+  children: (to: number) => ReactNode;
+}) {
+  const [shown, setShown] = useState(PAGE_SIZE);
+  const rest = count - shown;
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      {children(shown)}
+      {rest > 0 && (
+        <Fold
+          hidden
+          flagged={restFlagged(shown)}
+          status={`Showing ${number(shown)} of ${plural(count, noun)} — more hidden`}
+        >
+          <Button size="sm" onClick={() => setShown(shown + PAGE_SIZE)}>
+            Show next {Math.min(rest, PAGE_SIZE)}
+          </Button>
+        </Fold>
+      )}
+    </div>
+  );
+}
+
+function hasAnomalies(nodes: JsonNode[]): boolean {
+  const counts = new AnomalyCounts();
+  for (const node of nodes) {
+    for (const text of jsonTexts(node)) {
+      if (counts.add(text).any) return true;
+    }
+  }
+  return false;
 }
 
 /** Where to fold a long string, and how much there is of it. */
@@ -160,85 +312,164 @@ function measure(text: string) {
   return { lines, chars, fold, shown };
 }
 
-function StringValue({ text }: { text: string }) {
+/** A text of any length. `unfolded` texts show their first part from the start. */
+export function StringValue({
+  text,
+  unfolded,
+  singleLine = false,
+}: {
+  text: string;
+  unfolded: boolean;
+  singleLine?: boolean;
+}) {
   const { lines, chars, fold, shown } = useMemo(() => measure(text), [text]);
-  const tokens = useMemo(() => tokenize(text), [text]);
-  const flagged = tokens.some((token) => token.type !== "text");
-  const long = fold >= 0;
-  // Whatever tries to hide must not end up below the fold.
-  const [expanded, setExpanded] = useState(flagged && tokens.length <= MAX_AUTO_EXPANDED_TOKENS);
-  if (!text) return <Empty>Empty text</Empty>;
-  if (!long) return <ExactText tokens={tokens} />;
+  const flagged = useMemo(() => new AnomalyCounts().add(text, singleLine).any, [text, singleLine]);
+  const [expanded, setExpanded] = useState(unfolded);
+  const parts = useParts(text, singleLine);
+  if (!text) return <Muted>Empty text</Muted>;
+  if (fold < 0) return <ExactText>{parts.rendered}</ExactText>;
+  if (!expanded) {
+    return (
+      <div className="flex min-w-0 flex-col gap-1.5">
+        <ExactText>
+          <InspectedText text={text.slice(0, fold)} singleLine={singleLine} />
+        </ExactText>
+        <Fold
+          hidden
+          flagged={flagged}
+          status={
+            shown.chars < COLLAPSED_CHARS
+              ? `Showing ${shown.lines} of ${plural(lines, "line")} (${plural(chars, "char")}) — more hidden`
+              : `Showing ${shown.chars} of ${plural(chars, "char")} (${plural(lines, "line")}) — more hidden`
+          }
+        >
+          <Button size="sm" aria-expanded={false} onClick={() => setExpanded(true)}>
+            {parts.rest === null ? "Show all" : "Show more"}
+          </Button>
+        </Fold>
+      </div>
+    );
+  }
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
-      {expanded ? <ExactText tokens={tokens} /> : <ExactText tokens={tokenize(text.slice(0, fold))} />}
-      <div
-        className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-dashed px-2.5 py-1.5 text-[13px] ${
-          expanded ? "border-border text-muted" : "border-ask/60 bg-ask/10 text-ask-ink"
-        }`}
-      >
-        <span>
-          {expanded
+      <ExactText>{parts.rendered}</ExactText>
+      <Fold
+        hidden={parts.rest !== null}
+        flagged={parts.restFlagged}
+        status={
+          parts.rest === null
             ? `Showing all of ${plural(lines, "line")} (${plural(chars, "char")})`
-            : shown.chars < COLLAPSED_CHARS
-              ? `Showing ${shown.lines} of ${plural(lines, "line")} (${plural(chars, "char")}) — more hidden`
-              : `Showing ${shown.chars} of ${plural(chars, "char")} (${plural(lines, "line")}) — more hidden`}
-        </span>
-        {flagged && !expanded && (
-          <span className="font-semibold text-deny-ink">Contains hidden or misleading content</span>
+            : partStatus(text, parts.rest)
+        }
+      >
+        {parts.rest !== null && (
+          <Button size="sm" onClick={parts.showMore}>
+            Show more
+          </Button>
         )}
-        <Button size="sm" className="ml-auto" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-          {expanded ? "Collapse" : "Show all"}
+        <Button size="sm" aria-expanded onClick={() => setExpanded(false)}>
+          Collapse
         </Button>
-      </div>
+      </Fold>
     </div>
   );
 }
 
-function plural(count: number, noun: string) {
-  return `${count.toLocaleString("en-US")} ${noun}${count === 1 ? "" : "s"}`;
+/** Reads `text` part by part. `rest` is where the unread text begins, or `null` at the end. */
+function useParts(text: string, singleLine = false) {
+  const read = (from: typeof START) => readTokens(text, from, PART_TOKENS, PART_LENGTH, singleLine);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const first = useMemo(() => read(START), [text, singleLine]);
+  const [more, setMore] = useState<ReturnType<typeof readTokens>[]>([]);
+  const next = (more.at(-1) ?? first).next;
+  const rest = next?.at ?? null;
+  const restFlagged = useMemo(
+    () => rest !== null && new AnomalyCounts().add(text.slice(rest), singleLine).any,
+    [text, rest, singleLine],
+  );
+  return {
+    rendered: [first, ...more].map((part, i) => <Tokens key={i} tokens={part.tokens} />),
+    rest,
+    restFlagged,
+    showMore: () => next && setMore([...more, read(next)]),
+  };
 }
 
-function ExactText({ tokens }: { tokens: TextToken[] }) {
+function partStatus(text: string, shown: number) {
+  return `Showing the first ${number(shown)} of ${number(text.length)} characters — more hidden`;
+}
+
+/** Says how much is shown. It stands out if something is `hidden`, above all something `flagged`. */
+function Fold({
+  hidden,
+  flagged,
+  status,
+  children,
+}: {
+  hidden: boolean;
+  flagged: boolean;
+  status: string;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-dashed px-2.5 py-1.5 font-sans text-[13px] font-normal ${
+        hidden ? "border-ask/60 bg-ask/10 text-ask-ink" : "border-border text-muted"
+      }`}
+    >
+      <span>{status}</span>
+      {hidden && flagged && <span className="font-semibold text-deny-ink">Contains hidden or misleading content</span>}
+      <span className="ml-auto flex gap-2">{children}</span>
+    </div>
+  );
+}
+
+function Muted({ children }: { children: string }) {
+  return <span className="text-muted">{children}</span>;
+}
+
+const number = (n: number) => n.toLocaleString("en-US");
+const plural = (n: number, noun: string) => `${number(n)} ${noun}${n === 1 ? "" : "s"}`;
+
+function ExactText({ children }: { children: ReactNode }) {
   return (
     <div className={EXACT_TEXT} data-testid="exact-text">
-      <Tokens tokens={tokens} />
+      {children}
     </div>
   );
 }
 
-/** `text` with everything hidden or misleading in it marked. */
-export function InspectedText({ text }: { text: string }) {
-  return <Tokens tokens={tokenize(text)} />;
+/** A short `text` with everything hidden or misleading in it marked. */
+export function InspectedText({ text, singleLine = false }: { text: string; singleLine?: boolean }) {
+  return <Tokens tokens={readTokens(text, START, PART_TOKENS, PART_LENGTH, singleLine).tokens} />;
 }
 
-function Tokens({ tokens }: { tokens: TextToken[] }) {
+const Tokens = memo(function Tokens({ tokens }: { tokens: TextToken[] }) {
   return tokens.map((token, i) => {
     switch (token.type) {
       case "text":
         return token.text;
       case "hidden":
-        return <HiddenChip key={i} token={token} />;
+        return (
+          <mark
+            key={i}
+            className={`mx-0.5 rounded-sm px-1 font-mono text-[11px] font-medium ${
+              isCommon(token.kind) ? "bg-ask-fill text-on-ask-fill" : "bg-deny-fill text-on-deny-fill"
+            }`}
+          >
+            [{token.label}
+            {token.count > 1 && ` ×${token.count}`}]
+          </mark>
+        );
       case "blank":
         return (
-          <span key={i}>
-            <span className="my-1 block w-fit rounded-sm bg-deny-fill px-2 py-0.5 font-sans text-xs font-medium text-on-deny-fill">
-              ↳ {plural(token.lines, "blank line")}
-            </span>
-            {token.hidden.map((hidden, j) => (
-              <HiddenChip key={j} token={hidden} />
-            ))}
+          <span
+            key={i}
+            className="my-1 block w-fit rounded-sm bg-deny-fill px-2 py-0.5 font-sans text-xs font-medium text-on-deny-fill"
+          >
+            ↳ {plural(token.lines, "blank line")}
           </span>
         );
     }
   });
-}
-
-function HiddenChip({ token }: { token: HiddenToken }) {
-  return (
-    <mark className="mx-0.5 rounded-sm bg-deny-fill px-1 font-mono text-[11px] font-medium text-on-deny-fill">
-      [{token.label}
-      {token.count > 1 && ` ×${token.count}`}]
-    </mark>
-  );
-}
+});

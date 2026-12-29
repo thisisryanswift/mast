@@ -1,6 +1,7 @@
 //! Audit Events for MCP calls.
 
 use mast_core::*;
+use mast_policy::safe_capability;
 use mast_store::Store;
 use serde_json::{Value, json};
 
@@ -82,7 +83,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 vault_id: Some(access.vault.id.clone()),
                 service_id: Some(access.service.id.clone()),
                 credential_id: outcome.credential,
-                capability: outcome.capability.map(str::to_owned),
+                capability: outcome.capability.map(safe_capability),
                 decision: outcome.decision,
                 reason: outcome.reason.into(),
                 sanitized_meta_json: outcome.metadata.to_string(),

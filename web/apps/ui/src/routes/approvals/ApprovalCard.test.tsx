@@ -15,12 +15,12 @@ function decideStub(status: "approved" | "denied" = "approved", extra: object = 
 }
 
 describe("ApprovalCard (mobile PWA)", () => {
-  it("shows the requesting Agent, target, capability, scrubbed args, truncated call hash and countdown", () => {
+  it("shows the requesting Agent, target, capability, exact args, truncated call hash and countdown", () => {
     renderWithApi(<ApprovalCard approval={approval()} />, decideStub());
     expect(screen.getByText("create_issue")).toBeInTheDocument();
     expect(screen.getByText("claude-laptop")).toBeInTheDocument();
     expect(screen.getByText("personal/github")).toBeInTheDocument();
-    expect(screen.getByLabelText("Sanitized arguments")).toHaveTextContent('"repo": "acme/widgets"');
+    expect(screen.getByLabelText("Exact arguments")).toHaveTextContent("acme/widgets");
     expect(screen.getByText(/^aaaaaaaaaa…bbbbbb$/)).toBeInTheDocument();
     expect(screen.getByRole("timer")).toHaveTextContent(/0[45]:\d\d/);
     expect(screen.queryByLabelText(/vault master password/i)).not.toBeInTheDocument();
@@ -112,5 +112,21 @@ describe("ApprovalCard (mobile PWA)", () => {
   it("Shared Vault: labels the unlock password as master or account password", () => {
     renderWithApi(<ApprovalCard approval={approval({ vault_locked: true })} sharedVault />, decideStub());
     expect(screen.getByLabelText("Vault master password or your account password")).toBeInTheDocument();
+  });
+
+  it("Vault locked by hand: has to be unlocked before approving, without a password", async () => {
+    const api = stubApi({
+      unlockVault: async () => ({ vault: {} }),
+      decideApproval: async () => ({ approval: approval({ status: "approved" }) }),
+    });
+    renderWithApi(<ApprovalCard approval={approval({ vault_locked: true, vault_lock_policy: "auto_unlock" })} />, api);
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
+    const approve = screen.getByRole("button", { name: /^approve once$/i });
+    expect(approve).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Unlock Vault" }));
+    expect(api.unlockVault).toHaveBeenCalledWith("01VAULT");
+    await userEvent.click(approve);
+    expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "approve_once" });
   });
 });

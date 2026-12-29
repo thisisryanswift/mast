@@ -300,11 +300,129 @@ async fn sealed_arguments_survive_a_decision_and_are_purged_at_expiry() {
     };
     for (now, purged, left) in [
         (FAR_FUTURE - 1, 0, (true, true)),
-        (FAR_FUTURE, 1, (false, true)),
+        // Including the one every test starts with.
+        (FAR_FUTURE, 2, (false, true)),
         (FAR_FUTURE, 0, (false, true)),
         (FAR_FUTURE + 1, 1, (false, false)),
     ] {
         assert_eq!(p.store.purge_expired_full_args(now).await.unwrap(), purged);
         assert_eq!((stored(&early.id).await, stored(&late.id).await), left);
     }
+}
+
+#[tokio::test]
+async fn an_approval_counts_only_for_the_arguments_that_were_reviewed() {
+    for (column, value) in [
+        ("full_args_enc", "NULL"),
+        ("full_args_enc", "x'00'"),
+        ("call_hash", "x'00'"),
+    ] {
+        let p = pending().await;
+        let mut conn = SqliteConnection::connect(&p.url).await.unwrap();
+        // Changed after the approver verified them.
+        sqlx::query(&format!("UPDATE approval_requests SET {column} = {value}"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let refused = p.store.decide_approval_request(p.promote()).await.unwrap();
+        assert!(refused.is_none(), "{column} = {value}");
+        assert_eq!(p.stored().await, UNTOUCHED);
+        // Denying does not depend on them.
+        let denied = p
+            .store
+            .decide_approval_request(deny(&p.request, &p.user.id, T0 + 1))
+            .await
+            .unwrap();
+        assert_eq!(denied.unwrap().status, ApprovalStatus::Denied);
+    }
+}
+
+#[tokio::test]
+async fn lists_and_lookups_leave_the_sealed_arguments_where_they_are() {
+    let p = pending().await;
+    let url = service(&VaultId::new(), "any").upstream_url;
+    let add = async |change: &dyn Fn(&mut ApprovalRequest)| {
+        let mut request = p.request.clone();
+        request.id = ApprovalRequestId::new();
+        change(&mut request);
+        p.store
+            .create_approval_request(&request, url.as_deref())
+            .await
+            .unwrap();
+        request.id
+    };
+    let first = p.request.id.clone();
+    let bare = add(&|r| {
+        r.full_args_enc = None;
+        r.created_at = T0 + 1;
+    })
+    .await;
+    let lapsed = add(&|r| {
+        r.expires_at = T0 + 100;
+        r.created_at = T0 + 2;
+    })
+    .await;
+    let denied = add(&|r| {
+        r.status = ApprovalStatus::Denied;
+        r.decided_at = Some(T0 + 3);
+        r.created_at = T0 + 3;
+    })
+    .await;
+
+    let list = async |status, before: Option<&ApprovalRequestId>, limit| {
+        let filter = ApprovalListFilter {
+            status,
+            now_ms: T0 + 100,
+            before: before.cloned(),
+            limit,
+        };
+        let listed = p
+            .store
+            .list_approvals_for_approver(&p.user.id, &filter)
+            .await;
+        let listed = listed.unwrap();
+        assert!(listed.iter().all(|s| s.request.full_args_enc.is_none()));
+        listed.into_iter().map(|s| s.request.id).collect::<Vec<_>>()
+    };
+    let all = [&denied, &lapsed, &bare, &first].map(Clone::clone);
+    assert_eq!(list(None, None, 10).await, all);
+    // Pages continue where the last one ended.
+    assert_eq!(list(None, None, 2).await, all[..2]);
+    assert_eq!(list(None, Some(&all[1]), 2).await, all[2..]);
+    assert!(list(None, Some(&all[3]), 2).await.is_empty());
+    // By the status each one has by now.
+    let pending = Some(ApprovalStatus::Pending);
+    assert_eq!(list(pending, None, 10).await, all[2..]);
+    assert_eq!(
+        list(Some(ApprovalStatus::Expired), None, 10).await,
+        all[1..2]
+    );
+    assert_eq!(list(Some(ApprovalStatus::Denied), None, 10).await, all[..1]);
+
+    let count = async |user: &UserId, now| {
+        p.store
+            .count_pending_approvals_for_approver(user, now)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count(&p.user.id, T0).await, 3);
+    assert_eq!(count(&p.user.id, T0 + 100).await, 2);
+    assert_eq!(count(&UserId::new(), T0).await, 0);
+
+    for (id, has_full_args) in [(&first, true), (&bare, false)] {
+        let summary = p.store.get_approval_summary(id).await.unwrap().unwrap();
+        assert_eq!(summary.has_full_args, has_full_args);
+        assert!(summary.request.full_args_enc.is_none());
+    }
+    // A retry only joins a request that can still be approved.
+    let found = async |hash: &[u8], now| {
+        p.store
+            .find_pending_approval(&p.grant.id, hash, now)
+            .await
+            .unwrap()
+            .map(|summary| summary.request.id)
+    };
+    assert_eq!(found(&[1; 64], T0 + 100).await, Some(first));
+    assert_eq!(found(&[1; 64], FAR_FUTURE).await, None);
+    assert_eq!(found(&[2; 64], T0).await, None);
 }

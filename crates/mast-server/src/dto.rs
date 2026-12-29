@@ -9,7 +9,7 @@ use mast_store::{AgentRepo, CredentialRepo, ServiceRepo, Store, VaultMemberRepo,
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::routes::{can_manage_grant_for, can_modify_grant};
 use crate::state::AppState;
 
@@ -400,20 +400,41 @@ pub async fn grant_dto_with<S: Store + ?Sized>(
     Ok(out)
 }
 
-/// Which Approval Requests come with their exact arguments. Only a signed-in User who may
-/// decide the request may ever get them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShowArgs {
-    Always,
-    WhilePending,
-    Never,
+/// What an Approval Request says about its exact arguments. Only a signed-in User who may
+/// decide the request may ever get [`ArgsView::Exact`].
+pub enum ArgsView {
+    Exact(CallArgs),
+    /// Left out. They can be read elsewhere if they are `stored`.
+    Omitted {
+        stored: bool,
+    },
+    /// Stored, but they do not decrypt or do not match the call hash. The request can only be
+    /// denied.
+    IntegrityError,
 }
 
-/// Fails if the request's exact arguments are to be shown but do not match its call hash.
+impl ArgsView {
+    /// Opens the arguments of `approval`. They are out of reach from its `expires_at` on, even
+    /// if the sweep has not erased them yet.
+    pub fn open(state: &AppState, approval: &ApprovalRequest) -> Self {
+        if approval.expires_at <= now_ms() {
+            return Self::Omitted { stored: false };
+        }
+        match open_full_args(&state.host_key, approval) {
+            Ok(Some(args)) => Self::Exact(args),
+            Ok(None) => Self::Omitted { stored: false },
+            Err(error) => {
+                tracing::error!(%error, "exact arguments withheld");
+                Self::IntegrityError
+            }
+        }
+    }
+}
+
 pub async fn approval_dto(
     state: &AppState,
     approval: &ApprovalRequest,
-    show_args: ShowArgs,
+    args: ArgsView,
 ) -> ApiResult<Value> {
     let store = &*state.store;
     let agent = store.get_agent_by_id(&approval.agent_id).await?;
@@ -423,26 +444,32 @@ pub async fn approval_dto(
         None => None,
     };
     let vault_locked = vault.as_ref().is_some_and(|v| !state.is_vault_unlocked(v));
+    let live = approval.expires_at > now_ms();
     // Pending requests past their TTL are reported as expired.
-    let status = if approval.status == ApprovalStatus::Pending && approval.expires_at <= now_ms() {
+    let status = if approval.status == ApprovalStatus::Pending && !live {
         ApprovalStatus::Expired
     } else {
         approval.status
     };
-    let show_args = match show_args {
-        ShowArgs::Always => true,
-        ShowArgs::WhilePending => status == ApprovalStatus::Pending,
-        ShowArgs::Never => false,
-    };
-    let args = if show_args {
-        open_full_args(&state.host_key, approval)?
-    } else {
-        None
-    };
-    let args_warnings = args
-        .as_ref()
-        .map(|args| mast_policy::inspect_call_args(&args.value));
-    let (call_args, canonical_json) = args.map(|args| (args.value, args.canonical_json)).unzip();
+    let integrity_error = matches!(args, ArgsView::IntegrityError);
+    let mut full_args_available = false;
+    let mut warnings = None;
+    let (mut call_args, mut canonical_json) = (None, None);
+    match args {
+        ArgsView::Exact(args) if live => {
+            full_args_available = true;
+            warnings = Some(mast_policy::inspect_call(
+                &approval.capability,
+                args.value(),
+            ));
+            let (value, json) = args
+                .into_value_and_json()
+                .map_err(|_| ApiError::internal())?;
+            (call_args, canonical_json) = (Some(value), Some(json));
+        }
+        ArgsView::Omitted { stored } => full_args_available = stored && live,
+        ArgsView::Exact(_) | ArgsView::IntegrityError => {}
+    }
     Ok(json!({
         "id": approval.id,
         "grant_id": approval.grant_id,
@@ -453,13 +480,15 @@ pub async fn approval_dto(
         "vault_id": vault.as_ref().map(|v| v.id.to_string()).unwrap_or_default(),
         "vault_slug": vault.as_ref().map(|v| v.slug.clone()).unwrap_or_default(),
         "vault_locked": vault_locked,
+        "vault_lock_policy": vault.as_ref().map(|v| v.lock_policy.as_str()),
         "capability": approval.capability,
         "call_hash_hex": hex::encode(&approval.call_hash),
         "sanitized_args": serde_json::from_str::<Value>(&approval.sanitized_args_json).unwrap_or_else(|_| json!({})),
         "call_args": call_args,
         "call_args_canonical_json": canonical_json,
-        "full_args_available": approval.full_args_enc.is_some(),
-        "args_warnings": args_warnings,
+        "full_args_available": full_args_available,
+        "integrity_error": integrity_error,
+        "args_warnings": warnings,
         "status": status.as_str(),
         "decision_scope": approval.decision_scope.map(|s| s.as_str()),
         "expires_at": approval.expires_at,
@@ -467,6 +496,22 @@ pub async fn approval_dto(
         "created_at": approval.created_at,
         "decided_at": approval.decided_at,
     }))
+}
+
+/// What redeeming a notification button returns. Anyone who can read the alert can do that,
+/// and must not learn more about the call than the alert said.
+pub fn decision_receipt_dto(approval: &ApprovalRequest) -> Value {
+    json!({
+        "id": approval.id,
+        "grant_id": approval.grant_id,
+        "agent_id": approval.agent_id,
+        "service_id": approval.service_id,
+        "status": approval.status.as_str(),
+        "decision_scope": approval.decision_scope.map(|s| s.as_str()),
+        "expires_at": approval.expires_at,
+        "created_at": approval.created_at,
+        "decided_at": approval.decided_at,
+    })
 }
 
 pub fn audit_dto(event: &AuditEvent) -> Value {

@@ -124,17 +124,17 @@ async fn resources_read_is_policy_gated_by_resource_uri() {
         [
             (
                 "mcp.resources_read",
-                "resource:file:///docs/readme.md",
+                "resource:file:[redacted]",
                 AuditDecision::Allow
             ),
             (
                 "mcp.resources_read",
-                "resource:file:///secret/key.pem",
+                "resource:file:[redacted]",
                 AuditDecision::Deny
             ),
             (
                 "mcp.resources_read",
-                "resource:file:///unlisted.txt",
+                "resource:file:[redacted]",
                 AuditDecision::Deny
             ),
         ]

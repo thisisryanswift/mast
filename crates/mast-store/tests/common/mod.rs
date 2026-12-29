@@ -148,7 +148,7 @@ pub fn approval(g: &Grant, approver: &UserId, call_hash: Vec<u8>) -> ApprovalReq
         capability: "delete_dns".to_string(),
         call_hash,
         sanitized_args_json: "{}".to_string(),
-        full_args_enc: None,
+        full_args_enc: Some(SecretBytes::new(vec![5; 32])),
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,
@@ -157,6 +157,23 @@ pub fn approval(g: &Grant, approver: &UserId, call_hash: Vec<u8>) -> ApprovalReq
         expires_at: FAR_FUTURE,
         created_at: T0,
     }
+}
+
+/// Every request `approver` may decide, whatever its status.
+pub async fn listed(
+    s: &SqliteStore,
+    approver: &UserId,
+    status: Option<ApprovalStatus>,
+) -> Vec<ApprovalSummary> {
+    let filter = ApprovalListFilter {
+        status,
+        now_ms: T0,
+        before: None,
+        limit: 100,
+    };
+    s.list_approvals_for_approver(approver, &filter)
+        .await
+        .unwrap()
 }
 
 pub fn audit_event(reason: &str) -> NewAuditEvent {
@@ -257,6 +274,13 @@ pub fn approve(request: &ApprovalRequest, by: &UserId, now_ms: i64) -> ApprovalD
         approval_id: request.id.clone(),
         decided_by: by.clone(),
         outcome: ApprovalOutcome::Approved {
+            reviewed: Box::new(ReviewedArgs {
+                call_hash: request.call_hash.clone(),
+                full_args_enc: request
+                    .full_args_enc
+                    .clone()
+                    .unwrap_or_else(|| SecretBytes::new(vec![])),
+            }),
             scope: DecisionScope::Once,
             lease: Box::new(ttl_lease(request)),
             upstream_url: service(&VaultId::new(), "any").upstream_url,

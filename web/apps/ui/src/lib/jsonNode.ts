@@ -63,22 +63,32 @@ export function parseJsonNode(json: string): JsonNode {
 }
 
 /** Indented like `JSON.stringify(value, null, 2)`, with every scalar exactly as written. */
-export function formatJsonNode(node: JsonNode, indent = ""): string {
-  const inner = `${indent}  `;
-  const block = (open: string, close: string, parts: string[]) =>
-    parts.length ? `${open}\n${parts.map((p) => inner + p).join(",\n")}\n${indent}${close}` : open + close;
-  switch (node.type) {
-    case "object":
-      return block(
-        "{",
-        "}",
-        node.entries.map(([key, value]) => `${JSON.stringify(key)}: ${formatJsonNode(value, inner)}`),
-      );
-    case "array":
-      return block("[", "]", node.items.map((item) => formatJsonNode(item, inner)));
-    default:
-      return node.raw;
-  }
+export function formatJsonNode(node: JsonNode): string {
+  const out: string[] = [];
+  const write = (node: JsonNode, indent: string) => {
+    if (node.type === "string" || node.type === "literal") {
+      out.push(node.raw);
+      return;
+    }
+    const [open, close] = node.type === "object" ? "{}" : "[]";
+    const inner = `${indent}  `;
+    const count = node.type === "object" ? node.entries.length : node.items.length;
+    out.push(open!);
+    for (let i = 0; i < count; i++) {
+      out.push(i ? ",\n" : "\n", inner);
+      if (node.type === "object") {
+        const [key, value] = node.entries[i]!;
+        out.push(JSON.stringify(key), ": ");
+        write(value, inner);
+      } else {
+        write(node.items[i]!, inner);
+      }
+    }
+    if (count) out.push("\n", indent);
+    out.push(close!);
+  };
+  write(node, "");
+  return out.join("");
 }
 
 /** Every key and string value in `node`. */

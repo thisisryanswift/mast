@@ -14,7 +14,7 @@ use mast_crypto::Key256;
 use mast_server::demo::DemoServers;
 use mast_server::{AppState, ServerConfig};
 use mast_store::{ServiceRepo, SqliteStore, VaultRepo};
-use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
+use reqwest::header::{CACHE_CONTROL, COOKIE, LOCATION, SET_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -1823,23 +1823,38 @@ async fn legacy_shared_vault(
     )
 }
 
+type Target = (VaultId, ServiceId, AgentId, GrantId);
+
 /// Stores a pending Approval Request and returns the path that decides it.
-async fn pending_decision(
+async fn pending_decision(h: &Harness, target: &Target) -> String {
+    let request = pending_request(h, target, json!({}), |_| ()).await;
+    format!("/api/v1/approvals/{}/decide", request.id)
+}
+
+/// Stores a pending Approval Request for a call with `args`, sealed as the coordinator does.
+async fn pending_request(
     h: &Harness,
-    (vault_id, service_id, agent_id, grant_id): &(VaultId, ServiceId, AgentId, GrantId),
-) -> String {
+    (vault_id, service_id, agent_id, grant_id): &Target,
+    args: Value,
+    change: impl FnOnce(&mut ApprovalRequest),
+) -> ApprovalRequest {
     use mast_store::ApprovalRepo;
     let vault = h.state.store.get_vault_by_id(vault_id).await.unwrap();
-    let request = ApprovalRequest {
-        id: ApprovalRequestId::new(),
+    let capability = "create_dns_record";
+    let call_hash = compute_call_hash(agent_id.as_str(), service_id.as_str(), capability, &args);
+    let id = ApprovalRequestId::new();
+    let json = canonical_call_json_string(&args);
+    let sealed = mast_jit::seal_full_args(&h.state.host_key, &id, &call_hash, &json).unwrap();
+    let mut request = ApprovalRequest {
+        id,
         grant_id: grant_id.clone(),
         agent_id: agent_id.clone(),
         service_id: service_id.clone(),
         approver_user_id: vault.unwrap().owner_user_id,
-        capability: "create_dns_record".into(),
-        call_hash: vec![7; 64],
+        capability: capability.into(),
+        call_hash,
         sanitized_args_json: "{}".into(),
-        full_args_enc: None,
+        full_args_enc: Some(sealed),
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,
@@ -1848,12 +1863,13 @@ async fn pending_decision(
         expires_at: now_ms() + 600_000,
         created_at: now_ms(),
     };
+    change(&mut request);
     h.state
         .store
         .create_approval_request(&request, Some("https://mcp.example.test/mcp"))
         .await
         .unwrap();
-    format!("/api/v1/approvals/{}/decide", request.id)
+    request
 }
 
 #[tokio::test]
@@ -2015,7 +2031,7 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
         h.grant(
             &agent_id,
             service,
-            json!([{"capability": "create_dns_record", "effect": "ask"}]),
+            json!([{"capability": "delete_zone", "effect": "ask"}]),
         )
         .await;
     }
@@ -2059,8 +2075,8 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
         path,
         &token,
         &session,
-        "create_dns_record",
-        dns_record("one.example.com"),
+        "delete_zone",
+        json!({"zone": "example.com"}),
     );
     let actions = nth_actions(&seen, 1).await.unwrap();
     let approve = button_token(&actions, "Approve Once").unwrap();
@@ -2080,12 +2096,10 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
     assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
     assert!(decided.body["lease_id"].is_string());
     assert_eq!(decided.body["approval"]["decision_scope"], "once");
-    // Anyone who can read the alert has the token, so it does not unlock the arguments.
-    assert_eq!(decided.body["approval"]["call_args"], Value::Null);
-    assert_eq!(
-        decided.body["approval"]["call_args_canonical_json"],
-        Value::Null
-    );
+    assert_eq!(decided.body["approval"]["status"], "approved");
+    let receipt = decided.body.to_string();
+    assert!(!receipt.contains("example.com"), "{receipt}");
+    assert!(!receipt.contains("args") && !receipt.contains("capability"));
     let result = call.await.unwrap();
     assert_eq!(result.body["result"]["isError"], false, "{:?}", result.body);
     for spent in [&approve, &deny] {
@@ -2098,8 +2112,8 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
         path,
         &token,
         &session,
-        "create_dns_record",
-        dns_record("two.example.com"),
+        "delete_zone",
+        json!({"zone": "two.example.com"}),
     );
     let actions = nth_actions(&seen, 2).await.unwrap();
     let approval = wait_for_pending(&mut h, "dns").await;
@@ -2122,8 +2136,8 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
         path,
         &token,
         &session,
-        "create_dns_record",
-        dns_record("three.example.com"),
+        "delete_zone",
+        json!({"zone": "three.example.com"}),
     );
     let actions = nth_actions(&seen, 3).await.unwrap();
     h.post(&format!("/api/v1/vaults/{secure}/lock"), json!({}))
@@ -2143,8 +2157,8 @@ async fn ntfy_quick_actions_decide_a_held_call_exactly_once() {
         path,
         &token,
         &session,
-        "create_dns_record",
-        dns_record("four.example.com"),
+        "delete_zone",
+        json!({"zone": "four.example.com"}),
     );
     let actions = nth_actions(&seen, 4).await.unwrap();
     assert_eq!(button_token(&actions, "Approve Once"), None);
@@ -2661,8 +2675,9 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
         assert_eq!(approval["call_args"], args);
         assert_eq!(
             approval["call_args_canonical_json"],
-            canonical_json_string(&args)
+            canonical_call_json_string(&args)
         );
+        assert_eq!(approval["integrity_error"], false);
         assert_eq!(approval["full_args_available"], true);
         assert_eq!(approval["args_warnings"]["has_warnings"], true);
         assert_eq!(approval["args_warnings"]["summary"], warnings);
@@ -2670,6 +2685,18 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
         assert!(!scrubbed.contains(TAIL), "{scrubbed}");
         assert!(!scrubbed.contains("not-shown-in-history"), "{scrubbed}");
     }
+
+    // Nor are they kept by a browser or a proxy.
+    for path in [detail_path.as_str(), "/api/v1/approvals"] {
+        let reply = h.get(path).await;
+        assert_eq!(reply.headers[CACHE_CONTROL], "private, no-store");
+    }
+    // The badge and the history do not need them.
+    let light = h.get("/api/v1/approvals?status=pending&view=summary").await;
+    assert_eq!(light.body["approvals"][0]["id"], listed["id"]);
+    assert_eq!(light.body["approvals"][0]["call_args"], Value::Null);
+    assert_eq!(light.body["approvals"][0]["full_args_available"], true);
+    assert!(!light.body.to_string().contains(TAIL));
 
     // Nobody else gets them.
     for (cookie, status) in [
@@ -2698,6 +2725,7 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
         .await;
     assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
     assert_eq!(decided.body["approval"]["call_args"], args);
+    assert_eq!(decided.headers[CACHE_CONTROL], "private, no-store");
     assert_eq!(call.await.unwrap().body["result"]["isError"], true);
 
     // Lists leave decided requests light, while the request itself still shows everything.
@@ -2713,7 +2741,7 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     assert_eq!(store.purge_expired_full_args(expires_at).await.unwrap(), 1);
     let events = store.list_all_audit_events_ordered().await.unwrap();
     let audit = serde_json::to_string(&events).unwrap();
-    assert!(!audit.contains(TAIL));
+    assert!(!audit.contains(TAIL) && !audit.contains("not-shown-in-history"));
     let purged = h.get(&detail_path).await.body["approval"].clone();
     for field in ["call_args", "call_args_canonical_json", "args_warnings"] {
         assert_eq!(purged[field], Value::Null, "{field}");
@@ -2722,93 +2750,381 @@ async fn approvers_see_the_exact_arguments_until_the_request_expires() {
     assert_eq!(purged["sanitized_args"], detail["sanitized_args"]);
 }
 
-#[tokio::test]
-async fn sweeping_erases_the_arguments_of_expired_requests() {
-    use mast_store::ApprovalRepo;
+/// One Vault with a Service and a Grant to seed requests for, locked with a password.
+async fn approvals_fixture() -> (Harness, Target) {
     let mut h = Harness::start().await;
     h.setup_alice().await;
     let (_, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
     let target = legacy_shared_vault(&mut h, &bob_id).await;
-    let base = stored_request(&h, &pending_decision(&h, &target).await).await;
-    let mut ids = Vec::new();
-    for expires_at in [now_ms() - 1, now_ms() + 600_000] {
-        let request = ApprovalRequest {
-            id: ApprovalRequestId::new(),
-            full_args_enc: Some(SecretBytes::new(vec![1; 8])),
-            expires_at,
-            ..base.clone()
-        };
-        h.state
-            .store
-            .create_approval_request(&request, Some("https://mcp.example.test/mcp"))
-            .await
-            .unwrap();
-        ids.push(request.id);
-    }
-    h.state.sweep().await;
-    let mut kept = Vec::new();
-    for id in &ids {
-        let row = h.state.store.get_approval_request(id).await.unwrap();
-        kept.push(row.unwrap().full_args_enc.is_some());
-    }
-    assert_eq!(kept, [false, true]);
+    (h, target)
 }
 
-/// The request behind a path made by [`pending_decision`].
-async fn stored_request(h: &Harness, decide_path: &str) -> ApprovalRequest {
-    use mast_store::ApprovalRepo;
-    let id = decide_path.split('/').nth(4).unwrap();
-    let request = h.state.store.get_approval_request(&id.into()).await;
-    request.unwrap().unwrap()
+fn approve_with_password() -> Value {
+    json!({"decision": "approve_once", "vault_master_password": PASSWORD})
 }
 
 #[tokio::test]
-async fn arguments_that_do_not_match_their_call_hash_are_never_returned() {
+async fn arguments_are_out_of_reach_the_moment_their_request_expires() {
     use mast_store::ApprovalRepo;
-    let mut h = Harness::start().await;
-    h.setup_alice().await;
-    let (_, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
-    let target = legacy_shared_vault(&mut h, &bob_id).await;
-
-    // A request without arguments, such as one older than the migration, is unaffected.
-    let legacy = stored_request(&h, &pending_decision(&h, &target).await).await;
-    let shown = h.get(&format!("/api/v1/approvals/{}", legacy.id)).await;
-    assert_eq!(shown.body["approval"]["full_args_available"], false);
-    assert_eq!(shown.body["approval"]["call_args"], Value::Null);
-
-    // Properly sealed for this request, but not what its call hash covers.
-    let id = ApprovalRequestId::new();
-    let sealed = mast_jit::seal_full_args(
-        &h.state.host_key,
-        &id,
-        &legacy.call_hash,
-        r#"{"swapped":"arguments"}"#,
-    );
-    let forged = ApprovalRequest {
-        id,
-        full_args_enc: Some(sealed.unwrap()),
-        ..legacy
-    };
-    h.state
-        .store
-        .create_approval_request(&forged, Some("https://mcp.example.test/mcp"))
-        .await
-        .unwrap();
-    let path = format!("/api/v1/approvals/{}", forged.id);
-    let approve = json!({"decision": "approve_once", "vault_master_password": PASSWORD});
-    for reply in [
-        h.get(&path).await,
-        h.get("/api/v1/approvals?status=pending").await,
-        h.post(&format!("{path}/decide"), approve).await,
-    ] {
-        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(reply.body["error"]["code"], "internal_error");
-        assert!(!reply.body.to_string().contains("swapped"));
-    }
-    let denied = h
-        .post(&format!("{path}/decide"), json!({"decision": "deny"}))
+    let (mut h, target) = approvals_fixture().await;
+    let args = json!({"body": "the SENTINEL"});
+    // Decided or not, and not swept yet.
+    for status in [ApprovalStatus::Pending, ApprovalStatus::Denied] {
+        let expired = pending_request(&h, &target, args.clone(), |request| {
+            request.status = status;
+            request.expires_at = now_ms() - 1;
+        })
         .await;
+        let shown = h.get(&format!("/api/v1/approvals/{}", expired.id)).await;
+        let approval = &shown.body["approval"];
+        assert_eq!(approval["full_args_available"], false);
+        assert_eq!(approval["args_warnings"], Value::Null);
+        assert!(!shown.body.to_string().contains("SENTINEL"));
+    }
+    let list = h.get("/api/v1/approvals").await;
+    assert_eq!(list.body["approvals"].as_array().unwrap().len(), 2);
+    assert!(!list.body.to_string().contains("SENTINEL"));
+    let expired = h.get("/api/v1/approvals?status=expired").await;
+    assert_eq!(expired.body["approvals"].as_array().unwrap().len(), 1);
+
+    // The sweep then erases them, but nothing that is still needed.
+    let live = pending_request(&h, &target, args, |_| ()).await;
+    h.state.sweep().await;
+    for approval in list.body["approvals"].as_array().unwrap() {
+        let id = approval["id"].as_str().unwrap().into();
+        let row = h.state.store.get_approval_request(&id).await.unwrap();
+        assert!(row.unwrap().full_args_enc.is_none());
+    }
+    let row = h.state.store.get_approval_request(&live.id).await.unwrap();
+    assert!(row.unwrap().full_args_enc.is_some());
+}
+
+#[tokio::test]
+async fn a_request_whose_arguments_cannot_be_verified_can_only_be_denied() {
+    let (mut h, target) = approvals_fixture().await;
+    let good = pending_request(&h, &target, json!({"zone": "good"}), |_| ()).await;
+    let bare = pending_request(&h, &target, json!({"n": 1}), |r| r.full_args_enc = None).await;
+    // Properly sealed for this request, but not what its call hash covers.
+    let host_key = h.state.host_key.clone();
+    let swapped = pending_request(&h, &target, json!({"n": 2}), |request| {
+        let json = r#"{"swapped":"arguments"}"#;
+        let sealed = mast_jit::seal_full_args(&host_key, &request.id, &request.call_hash, json);
+        request.full_args_enc = Some(sealed.unwrap());
+    })
+    .await;
+
+    // The others in a list are unaffected, and so is every other list.
+    let list = h.get("/api/v1/approvals?status=pending").await;
+    assert_eq!(list.status, StatusCode::OK);
+    let find = |id: &ApprovalRequestId| find(&list.body, "approvals", "id", id.as_str()).clone();
+    assert_eq!(find(&good.id)["call_args"], json!({"zone": "good"}));
+    assert_eq!(
+        h.get("/api/v1/approvals?status=denied").await.body["approvals"],
+        json!([])
+    );
+
+    for (request, integrity_error) in [(&bare, false), (&swapped, true)] {
+        let path = format!("/api/v1/approvals/{}", request.id);
+        let detail = h.get(&path).await;
+        assert_eq!(detail.status, StatusCode::OK);
+        for approval in [&detail.body["approval"], &find(&request.id)] {
+            assert_eq!(approval["integrity_error"], integrity_error);
+            assert_eq!(approval["full_args_available"], false);
+            for field in ["call_args", "call_args_canonical_json", "args_warnings"] {
+                assert_eq!(approval[field], Value::Null, "{field}");
+            }
+            assert!(!approval.to_string().contains("swapped"));
+        }
+        let refused = h
+            .post(&format!("{path}/decide"), approve_with_password())
+            .await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+        assert_eq!(refused.body["error"]["code"], "conflict");
+
+        // Not even with a notification button made for it.
+        let token = quick_token(&h, request, QuickDecisionAction::ApproveOnce).await;
+        let refused = h.agent(Method::POST, QUICK_DECIDE, &token, None).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+
+        let denied = h
+            .post(&format!("{path}/decide"), json!({"decision": "deny"}))
+            .await;
+        assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
+        assert_eq!(denied.body["approval"]["status"], "denied");
+    }
+    let approved = h
+        .post(
+            &format!("/api/v1/approvals/{}/decide", good.id),
+            approve_with_password(),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+}
+
+/// A notification button token for Alice, as minted with an alert.
+async fn quick_token(
+    h: &Harness,
+    request: &ApprovalRequest,
+    action: QuickDecisionAction,
+) -> String {
+    use mast_store::ApprovalActionTokenRepo;
+    let (token, token_hash) = mast_crypto::generate_action_token();
+    let stored = h
+        .state
+        .store
+        .create_approval_action_token(&ApprovalActionToken {
+            id: ApprovalActionTokenId::new(),
+            token_hash,
+            approval_request_id: request.id.clone(),
+            user_id: request.approver_user_id.clone(),
+            action,
+            call_hash: request.call_hash.clone(),
+            expires_at: request.expires_at,
+            used_at: None,
+            created_at: now_ms(),
+        })
+        .await;
+    assert!(stored.unwrap());
+    token.expose_secret().to_owned()
+}
+
+#[tokio::test]
+async fn redeeming_a_button_says_nothing_about_the_call() {
+    let (mut h, target) = approvals_fixture().await;
+    let unlock = format!("/api/v1/vaults/{}/unlock", target.0);
+    let unlocked = h.post(&unlock, json!({"master_password": PASSWORD})).await;
+    assert_eq!(unlocked.status, StatusCode::OK, "{:?}", unlocked.body);
+    for (action, status) in [
+        (QuickDecisionAction::ApproveOnce, "approved"),
+        (QuickDecisionAction::Deny, "denied"),
+    ] {
+        let args = json!({"first": "x".repeat(150), "body": "the SENTINEL"});
+        let request = pending_request(&h, &target, args.clone(), |request| {
+            // Even if these said more than they should.
+            request.sanitized_args_json = args.to_string();
+        })
+        .await;
+        let token = quick_token(&h, &request, action).await;
+        let decided = h.agent(Method::POST, QUICK_DECIDE, &token, None).await;
+        assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+        assert_eq!(decided.body["approval"]["status"], status);
+        assert_eq!(decided.body["approval"]["id"], request.id.as_str());
+        assert_eq!(decided.body["lease_id"].is_string(), status == "approved");
+        let receipt = decided.body.to_string();
+        for leak in ["SENTINEL", "xxx", "args", "capability", "create_dns_record"] {
+            assert!(!receipt.contains(leak), "{receipt}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_vault_locked_by_hand_after_the_alert_is_not_approved_by_its_button() {
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let personal = h.setup_alice().await;
+    let dns_id = h.connect_dns(&demo, &personal, "dns").await;
+    let (agent_id, token) = h.agent_with_token("laptop").await;
+    h.grant(
+        &agent_id,
+        &dns_id,
+        json!([{"capability": "delete_zone", "effect": "ask"}]),
+    )
+    .await;
+    let (ntfy, seen) = ntfy_actions_receiver().await;
+    let config = json!({"server_url": ntfy, "topic": "quick", "allow_quick_actions": true, "allow_loopback": true});
+    let created = h
+        .post(
+            "/api/v1/notifications/channels",
+            json!({"kind": "ntfy", "display_name": "Phone", "config": config}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+
+    let path = "/mcp/personal/dns";
+    let session = h.mcp_session(path, &token).await;
+    let args = json!({"zone": "example.com"});
+    let call = h.spawn_call(path, &token, &session, "delete_zone", args.clone());
+    let actions = nth_actions(&seen, 0).await.unwrap();
+    let approve = button_token(&actions, "Approve Once").unwrap();
+    let lock = format!("/api/v1/vaults/{personal}/lock");
+    let locked = h.post(&lock, json!({})).await;
+    assert_eq!(locked.body["vault"]["unlocked"], false);
+    assert_eq!(locked.body["vault"]["lock_policy"], "auto_unlock");
+
+    let refused = h.agent(Method::POST, QUICK_DECIDE, &approve, None).await;
+    assert_eq!(refused.status, StatusCode::LOCKED, "{:?}", refused.body);
+    let approval = wait_for_pending(&mut h, "dns").await;
+    assert_eq!(approval["vault_locked"], true);
+    assert_eq!(approval["vault_lock_policy"], "auto_unlock");
+    let decide = format!(
+        "/api/v1/approvals/{}/decide",
+        approval["id"].as_str().unwrap()
+    );
+    let refused = h.post(&decide, json!({"decision": "approve_once"})).await;
+    assert_eq!(refused.status, StatusCode::LOCKED, "{:?}", refused.body);
+
+    // Locked before the alert: there is no such button to begin with.
+    let other = h.spawn_call(
+        path,
+        &token,
+        &session,
+        "delete_zone",
+        json!({"zone": "other.example.com"}),
+    );
+    let actions = nth_actions(&seen, 1).await.unwrap();
+    assert_eq!(button_token(&actions, "Approve Once"), None);
+    let deny = button_token(&actions, "Deny").unwrap();
+    let denied = h.agent(Method::POST, QUICK_DECIDE, &deny, None).await;
     assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
-    assert_eq!(denied.body["approval"]["status"], "denied");
-    assert_eq!(denied.body["approval"]["call_args"], Value::Null);
+    other.await.unwrap();
+
+    // Unlocking first makes it an ordinary approval.
+    let unlock = format!("/api/v1/vaults/{personal}/unlock");
+    assert_eq!(h.post(&unlock, json!({})).await.status, StatusCode::OK);
+    let approved = h.post(&decide, json!({"decision": "approve_once"})).await;
+    assert_eq!(approved.status, StatusCode::OK, "{:?}", approved.body);
+    assert_eq!(call.await.unwrap().body["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn long_lists_come_in_pages_and_carry_a_bounded_amount_of_arguments() {
+    let (mut h, target) = approvals_fixture().await;
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let args = json!({"body": "x".repeat(1_500_000), "i": i});
+        let request = pending_request(&h, &target, args, |r| r.created_at += i64::from(i)).await;
+        ids.push(request.id.to_string());
+    }
+    ids.reverse();
+    let list = h.get("/api/v1/approvals?status=pending").await;
+    let approvals = list.body["approvals"].as_array().unwrap().clone();
+    assert_eq!(list.body["next_before"], Value::Null);
+    let shown: Vec<bool> = approvals
+        .iter()
+        .map(|a| a["call_args"].is_object())
+        .collect();
+    assert_eq!(shown, [true, true, false, false]);
+    assert!(approvals.iter().all(|a| a["full_args_available"] == true));
+    // Each one can still be read by itself.
+    let last = h.get(&format!("/api/v1/approvals/{}", ids[3])).await;
+    assert_eq!(last.body["approval"]["call_args"]["i"], 0);
+
+    let page = h.get("/api/v1/approvals?view=summary&limit=3").await;
+    assert_eq!(page.body["approvals"].as_array().unwrap().len(), 3);
+    assert_eq!(page.body["next_before"], ids[2].as_str());
+    let rest = h
+        .get(&format!(
+            "/api/v1/approvals?view=summary&limit=3&before={}",
+            ids[2]
+        ))
+        .await;
+    assert_eq!(rest.body["approvals"][0]["id"], ids[3].as_str());
+    assert_eq!(rest.body["next_before"], Value::Null);
+    let unknown = h.get("/api/v1/approvals?view=everything").await;
+    assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// An ntfy stand-in recording the `Actions` header and the text of every alert.
+async fn ntfy_receiver() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    let seen = Arc::<std::sync::Mutex<Vec<(String, String)>>>::default();
+    let recorded = seen.clone();
+    let app = axum::Router::new().route(
+        "/{topic}",
+        axum::routing::post(move |headers: http::HeaderMap, body: String| async move {
+            let header = |name| headers.get(name).map_or("", |v| v.to_str().unwrap());
+            let text = format!("{}\n{body}", header("Title"));
+            let alert = (header("Actions").to_owned(), text);
+            recorded.lock().unwrap().push(alert);
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, seen)
+}
+
+/// Text that looks like a credential is what an approver most needs to see, and what must be
+/// kept or sent nowhere else.
+#[tokio::test]
+async fn credential_like_text_is_shown_to_approvers_and_to_nobody_else() {
+    use mast_store::AuditRepo;
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let vault_id = h.setup_alice().await;
+    let dns_id = h.connect_dns(&demo, &vault_id, "dns").await;
+    let (agent_id, token) = h.agent_with_token("laptop").await;
+    h.grant(
+        &agent_id,
+        &dns_id,
+        json!([{"capability": "create_dns_record", "effect": "ask"}]),
+    )
+    .await;
+    let (ntfy, seen) = ntfy_receiver().await;
+    let config = json!({"server_url": ntfy, "topic": "quick", "allow_quick_actions": true, "allow_loopback": true});
+    let created = h
+        .post(
+            "/api/v1/notifications/channels",
+            json!({"kind": "ntfy", "display_name": "Phone", "config": config}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+
+    let args = json!({
+        "zone": "example.com",
+        "type": "TXT",
+        "name": "Bearer abc-in-name",
+        "content": "Hi, use this header:\nAuthorization: Bearer abc-in-content",
+        "headers": {"Authorization": "Bearer abc-in-header"},
+    });
+    let path = "/mcp/personal/dns";
+    let session = h.mcp_session(path, &token).await;
+    let call = h.spawn_call(path, &token, &session, "create_dns_record", args.clone());
+    let listed = wait_for_pending(&mut h, "dns").await;
+
+    // In full for the approver, character for character.
+    let detail_path = format!("/api/v1/approvals/{}", listed["id"].as_str().unwrap());
+    let detail = h.get(&detail_path).await.body["approval"].clone();
+    assert_eq!(detail["call_args"], args);
+    let canonical = detail["call_args_canonical_json"].as_str().unwrap();
+    assert_eq!(canonical, canonical_call_json_string(&args));
+    assert_eq!(canonical.matches("Bearer abc").count(), 3);
+
+    // Masked in the summary that is kept.
+    let summary = &detail["sanitized_args"];
+    assert_eq!(summary["zone"], "example.com");
+    assert_eq!(summary["name"], "[REDACTED]");
+    assert_eq!(summary["content"], "[REDACTED]");
+    assert_eq!(summary["headers"], "[object: 1 key]");
+
+    // Masked in the alert, which therefore offers no one-tap approval.
+    for _ in 0..200 {
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (actions, text) = seen.lock().unwrap()[0].clone();
+    assert!(!text.contains("abc-in"), "{text}");
+    assert!(!text.contains("Bearer"), "{text}");
+    assert!(text.contains("[REDACTED]"), "{text}");
+    assert!(text.contains("[Preview truncated"), "{text}");
+    assert_eq!(button_token(&actions, "Approve Once"), None);
+    assert!(button_token(&actions, "Deny").is_some());
+
+    // And in every Audit Event, including the one of the call that was then made.
+    let decided = h
+        .post(
+            &format!("{detail_path}/decide"),
+            json!({"decision": "approve_once"}),
+        )
+        .await;
+    assert_eq!(decided.status, StatusCode::OK, "{:?}", decided.body);
+    assert_eq!(call.await.unwrap().body["result"]["isError"], false);
+    let events = h.state.store.list_all_audit_events_ordered().await.unwrap();
+    assert!(events.iter().any(|e| e.event_type == "approval.requested"));
+    let made = events.iter().find(|e| e.event_type == "mcp.tool_call");
+    let made: Value = serde_json::from_str(&made.unwrap().sanitized_meta_json).unwrap();
+    assert_eq!(made["arguments"], *summary);
+    let audit = serde_json::to_string(&events).unwrap();
+    assert!(!audit.contains("abc-in"), "{audit}");
 }

@@ -1,3 +1,4 @@
+use crate::call_args::canonical_call_json_string;
 use crate::canonical::canonical_json_string;
 use crate::domain::{Grant, NewAuditEvent, PolicyRule, Service};
 use serde_json::{Value, json};
@@ -43,23 +44,39 @@ pub fn compute_audit_event_hash(seq: i64, prev_hash: &[u8], event: &NewAuditEven
 /// Computes the deterministic SHA-512 JIT call hash binding an approval to the exact operation.
 ///
 /// Formula (docs/architecture.md §6):
-/// `SHA-512("mast-call-v1\0" || agent_id || "\0" || service_id || "\0" || capability || "\0" || canonical_args_json)`
+/// `SHA-512("mast-call-v2\0" || agent_id || "\0" || service_id || "\0" || capability || "\0" || canonical_args_json)`
+///
+/// Version 1 did not tell `0`, `0.0` and `-0.0` apart. See [`crate::call_args`].
 pub fn compute_call_hash(
     agent_id: &str,
     service_id: &str,
     capability: &str,
     args: &Value,
 ) -> Vec<u8> {
-    let canonical = canonical_json_string(args);
+    hash_call(
+        agent_id,
+        service_id,
+        capability,
+        &canonical_call_json_string(args),
+    )
+}
+
+/// [`compute_call_hash`] of arguments that are already in canonical form.
+pub(crate) fn hash_call(
+    agent_id: &str,
+    service_id: &str,
+    capability: &str,
+    canonical_args: &str,
+) -> Vec<u8> {
     let mut hasher = Sha512::new();
-    hasher.update(b"mast-call-v1\0");
+    hasher.update(b"mast-call-v2\0");
     hasher.update(agent_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(service_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(capability.as_bytes());
     hasher.update(b"\0");
-    hasher.update(canonical.as_bytes());
+    hasher.update(canonical_args.as_bytes());
     hasher.finalize().to_vec()
 }
 

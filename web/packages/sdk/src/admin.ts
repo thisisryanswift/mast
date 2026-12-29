@@ -178,8 +178,8 @@ export class MastAdminClient {
   }
 
   // Approvals
-  listApprovals(status?: T.ApprovalStatus) {
-    return this.#get<{ approvals: T.ApprovalRequestDto[] }>(`/approvals${query({ status })}`);
+  listApprovals(status?: T.ApprovalStatus, page: T.ApprovalListOptions = {}) {
+    return this.#get<T.ApprovalListResponse>(`/approvals${query({ status, ...page })}`);
   }
 
   // Users, Invites & directory (§10)

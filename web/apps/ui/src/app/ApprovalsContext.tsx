@@ -11,7 +11,7 @@ export type ApprovalsState = {
   pendingCount: number;
   loading: boolean;
   error: string | null;
-  /** Re-fetch `GET /approvals?status=pending` once. */
+  /** Re-fetch `GET /approvals?status=pending&view=summary` once. */
   refresh: () => Promise<void>;
 };
 
@@ -36,7 +36,8 @@ export function ApprovalsProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => {
     const mine = ++seq.current;
     try {
-      const r = await api.listApprovals("pending");
+      // Without arguments: each card of the Inbox loads its own.
+      const r = await api.listApprovals("pending", { view: "summary" });
       // Drop out-of-order responses so a slow stale fetch cannot overwrite a newer one.
       if (!alive.current || mine !== seq.current) return;
       setPending(r.approvals);

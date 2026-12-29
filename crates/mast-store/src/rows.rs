@@ -5,6 +5,7 @@ use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
 use crate::error::{corrupt, map_sqlx};
+use crate::traits::ApprovalSummary;
 
 fn get<'r, T>(row: &'r SqliteRow, col: &str) -> MastResult<T>
 where
@@ -263,6 +264,13 @@ pub(crate) fn approval_request(row: &SqliteRow) -> MastResult<ApprovalRequest> {
         consumed_at: get(row, "consumed_at")?,
         expires_at: get(row, "expires_at")?,
         created_at: get(row, "created_at")?,
+    })
+}
+
+pub(crate) fn approval_summary(row: &SqliteRow) -> MastResult<ApprovalSummary> {
+    Ok(ApprovalSummary {
+        request: approval_request(row)?,
+        has_full_args: get(row, "has_full_args")?,
     })
 }
 

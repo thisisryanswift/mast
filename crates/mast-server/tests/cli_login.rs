@@ -1,6 +1,7 @@
 //! `POST /api/v1/auth/cli/*`: the browser-approved, PKCE-bound CLI login handoff.
 
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use mast_core::{
@@ -10,7 +11,7 @@ use mast_crypto::Key256;
 use mast_server::auth::AuthUser;
 use mast_server::cli_login::{CliLoginPoll, code_challenge};
 use mast_server::{AppState, ServerConfig};
-use mast_store::{SqliteStore, UserRepo};
+use mast_store::{AuditRepo, SqliteStore, UserRepo};
 use reqwest::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -591,37 +592,50 @@ async fn malformed_verifiers_are_refused_without_disturbing_the_login() {
     );
 }
 
-/// Runs `handler` as the server would and drops it, as when its client disconnects, once it was
-/// polled up to `polls` times. Returns its response if it finished before that.
-async fn disconnect_after<T: Send + 'static>(
-    polls: usize,
-    handler: impl Future<Output = T> + Send + 'static,
-) -> Option<T> {
-    let task = tokio::spawn(handler);
-    for _ in 0..polls {
-        // The test runtime has one thread: this lets the task run until it has to wait.
-        tokio::task::yield_now().await;
-    }
-    task.abort();
-    match task.await {
-        Ok(response) => Some(response),
-        Err(error) => {
-            assert!(error.is_cancelled(), "{error}");
-            None
+/// Polls `handler` exactly `polls` times, each time it has something to do, and then drops it, as
+/// when its client disconnects. Returns its response if it finished before that.
+async fn disconnect_after<T>(polls: usize, handler: impl Future<Output = T>) -> Option<T> {
+    let mut handler = Box::pin(handler);
+    let mut left = polls;
+    std::future::poll_fn(move |cx| {
+        left -= 1;
+        match handler.as_mut().poll(cx) {
+            Poll::Ready(response) => Poll::Ready(Some(response)),
+            Poll::Pending if left == 0 => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
         }
-    }
+    })
+    .await
 }
 
 #[tokio::test]
 async fn disconnecting_clients_leave_no_half_made_decision_or_pickup() {
     let test = async {
         let server = Server::start().await;
-        let mut interrupted = 0;
-        for polls in 1..=6 {
-            interrupted += usize::from(disconnect_during_login(&server, polls).await);
+        let mut collected_at = None;
+        let mut logins = 0;
+        for polls in 1..=15 {
+            logins += 1;
+            if !disconnect_during_login(&server, polls).await {
+                collected_at = Some(polls);
+                break;
+            }
         }
-        assert!(interrupted > 0, "no pickup was ever interrupted");
-        assert_eq!(server.audit_events("cli_login_approved").await.len(), 6);
+        // The first poll never gets past the start of the transaction, so that one is always cut
+        // short. With enough polls the pickup finishes.
+        assert!(
+            collected_at.is_some_and(|polls| polls > 1),
+            "{collected_at:?}"
+        );
+        let approvals = server.audit_events("cli_login_approved").await;
+        assert_eq!(approvals.len(), logins);
+        let events = server
+            .state
+            .store
+            .list_all_audit_events_ordered()
+            .await
+            .unwrap();
+        assert!(mast_crypto::verify_audit_chain(&events).valid);
     };
     tokio::time::timeout(Duration::from_secs(60), test)
         .await
@@ -640,7 +654,10 @@ async fn disconnect_during_login(server: &Server, polls: usize) -> bool {
     let body = server.decision(&login, &server.browser).await;
     let body = serde_json::from_value(body).unwrap();
     let state = State(server.state.clone());
-    disconnect_after(polls, cli_login::approve(state, auth, ApiJson(body))).await;
+    let approval = disconnect_after(polls, cli_login::approve(state, auth, ApiJson(body))).await;
+    if let Some(response) = approval {
+        assert_eq!(response.unwrap().0, json!({ "status": "approved" }));
+    }
     let mut approved = false;
     for _ in 0..250 {
         if server.is_approved(&login) {
@@ -656,16 +673,27 @@ async fn disconnect_during_login(server: &Server, polls: usize) -> bool {
     let state = State(server.state.clone());
     let pickup = cli_login::poll(state, cli_login::PollQuota, ApiJson(body));
     let finished = disconnect_after(polls, pickup).await;
-    let collected = server.poll(&login, VERIFIER).await;
-    if finished.is_some() {
-        // Its client has the session, so there is no second one.
-        assert_eq!(collected.status, StatusCode::NOT_FOUND);
-        return false;
-    }
-    assert_eq!(collected.body["status"], "approved", "{}", collected.body);
-    let cookie = collected.session_cookie().unwrap();
-    assert_eq!(server.get("/auth/me", &cookie).await.status, StatusCode::OK);
-    true
+    let next = server.poll(&login, VERIFIER).await;
+    let interrupted = finished.is_none();
+    let cookie = match finished {
+        Some(response) => {
+            // This client has the session, so there is no second one.
+            let response = response.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(next.status, StatusCode::NOT_FOUND);
+            assert!(next.session_cookie().is_none());
+            let cookie = response.headers()[SET_COOKIE].to_str().unwrap();
+            cookie.split(';').next().unwrap().to_owned()
+        }
+        None => {
+            assert_eq!(next.body["status"], "approved", "{}", next.body);
+            next.session_cookie().unwrap()
+        }
+    };
+    let me = server.get("/auth/me", &cookie).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(me.body["user"]["username"], "alice");
+    interrupted
 }
 
 #[tokio::test]

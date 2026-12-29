@@ -28,12 +28,14 @@ pub(super) async fn invalidate_for_approval(
 
 #[async_trait]
 impl ApprovalActionTokenRepo for SqliteStore {
-    async fn create_approval_action_token(&self, t: &ApprovalActionToken) -> MastResult<()> {
-        exec_done(
+    async fn create_approval_action_token(&self, t: &ApprovalActionToken) -> MastResult<bool> {
+        affected(
             sqlx::query(
                 "INSERT INTO approval_action_tokens (id, token_hash, approval_request_id, \
                  user_id, action, call_hash, expires_at, used_at, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS ( \
+                     SELECT 1 FROM approval_requests WHERE id = ? AND call_hash = ? \
+                     AND status = 'pending' AND expires_at > ?)",
             )
             .bind(t.id.as_str())
             .bind(&t.token_hash)
@@ -44,9 +46,13 @@ impl ApprovalActionTokenRepo for SqliteStore {
             .bind(t.expires_at)
             .bind(t.used_at)
             .bind(t.created_at)
+            .bind(t.approval_request_id.as_str())
+            .bind(&t.call_hash)
+            .bind(t.created_at)
             .execute(self.pool())
             .await,
         )
+        .map(|inserted| inserted > 0)
     }
 
     async fn consume_approval_action_token(

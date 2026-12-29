@@ -153,31 +153,68 @@ async fn concurrent_oauth_consume_returns_flow_once() {
     assert_eq!(wins, 1);
 }
 
-/// A client can disconnect while its handler waits for `BEGIN IMMEDIATE`. Whenever that
-/// happens, the abandoned transaction must not keep the write lock.
+/// A client can disconnect while its handler waits for `BEGIN IMMEDIATE`, or for any later step
+/// of a write. Whenever that happens, the abandoned transaction must not keep the write lock, and
+/// it is stored either completely or not at all.
 async fn abandoned_writes_release_the_lock(s: SqliteStore) {
+    let (mut finished, mut stored_unseen) = (0, 0);
+    let mut stored = 0;
     for round in 0..1_500_u32 {
         // Busy polling reaches every await point; each round gives up after a few more polls.
         let mut polls_left = round % 300;
         let mut write = Box::pin(s.append_audit_event(audit_event("abandoned")));
-        std::future::poll_fn(|cx| {
-            if polls_left == 0 || write.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(());
+        let result = std::future::poll_fn(|cx| {
+            if polls_left == 0 {
+                return Poll::Ready(None);
             }
             polls_left -= 1;
+            if let Poll::Ready(result) = write.as_mut().poll(cx) {
+                return Poll::Ready(Some(result));
+            }
             cx.waker().wake_by_ref();
             Poll::Pending
         })
         .await;
         drop(write);
-        tokio::time::timeout(
+        let next = tokio::time::timeout(
             Duration::from_secs(10),
             s.append_audit_event(audit_event("next")),
         )
         .await
         .unwrap_or_else(|_| panic!("round {round}: the write lock was never released"))
         .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        // The next event's number tells whether the abandoned one was stored.
+        let was_stored = next.seq == stored + 2;
+        assert!(was_stored || next.seq == stored + 1, "round {round}");
+        match result {
+            Some(result) => {
+                let event = result.unwrap_or_else(|error| panic!("round {round}: {error}"));
+                assert_eq!((event.seq, was_stored), (stored + 1, true), "round {round}");
+                finished += 1;
+            }
+            None => stored_unseen += i64::from(was_stored),
+        }
+        stored = next.seq;
     }
+    assert!(
+        finished > 0 && finished < 1_500,
+        "{finished} writes finished"
+    );
+    let events = s.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(events.len() as i64, 1_500 + finished + stored_unseen);
+    assert_valid_chain(&events);
+}
+
+/// The first poll cannot get past `BEGIN IMMEDIATE`, so dropping the write then stores nothing.
+#[tokio::test]
+async fn a_write_dropped_after_its_first_poll_is_not_stored() {
+    let s = store().await;
+    let mut write = Box::pin(s.append_audit_event(audit_event("abandoned")));
+    let first = std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+    assert!(first.is_pending());
+    drop(write);
+    let next = s.append_audit_event(audit_event("next")).await.unwrap();
+    assert_eq!(next.seq, 1);
 }
 
 #[tokio::test]

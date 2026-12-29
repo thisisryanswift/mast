@@ -265,13 +265,9 @@ async fn promote_allow_persists_allow_rule_and_wakes_inline_caller() {
 
     // Find the pending request once it's persisted.
     let id = loop {
-        let pending = h
-            .store
-            .list_approval_requests_for_approver(&h.user.id, Some(ApprovalStatus::Pending))
-            .await
-            .unwrap();
+        let pending = h.approvals(Some(ApprovalStatus::Pending)).await;
         if let Some(r) = pending.first() {
-            break r.id.clone();
+            break r.request.id.clone();
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
@@ -596,13 +592,7 @@ async fn revoked_grant_or_mismatched_rows_fail_closed() {
         h.coordinator.request_approval(input, now_ms()).await,
         Err(MastError::Validation(_))
     ));
-    assert!(
-        h.store
-            .list_approval_requests_for_approver(&h.user.id, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(h.approvals(None).await.is_empty());
 }
 
 #[tokio::test]
@@ -845,6 +835,8 @@ async fn an_interrupted_decision_is_never_partially_stored() {
         )
         .await;
 
+        // Once it reached the store, the decision completes on its own.
+        h.settle().await;
         let approval = h.store.get_approval_request(&id).await.unwrap().unwrap();
         let leases = h
             .store
@@ -933,8 +925,11 @@ async fn exact_arguments_are_sealed_and_bound_to_their_request() {
     assert_eq!(envelope.suite_id, CryptoSuiteId::XChaCha20Poly1305V1);
 
     let opened = open_full_args(&h.channel_key, &stored).unwrap().unwrap();
-    assert_eq!(opened.value, args);
-    assert_eq!(opened.canonical_json, canonical_json_string(&args));
+    assert_eq!(opened.value(), &args);
+    assert_eq!(
+        opened.canonical_json().unwrap(),
+        canonical_call_json_string(&args)
+    );
     assert!(!format!("{opened:?}").contains("the end"));
 
     // Another key, request or call hash does not open it.
@@ -966,14 +961,14 @@ async fn arguments_too_large_to_show_are_refused_without_a_ticket() {
         let text = "x".repeat(len - r#"{"b":""}"#.len());
         json!({ "b": text })
     };
-    h.pending_ticket("send_mail", args(MAX_FULL_ARGS_BYTES))
+    h.pending_ticket("send_mail", args(MAX_CALL_ARGS_BYTES))
         .await;
     h.dispatcher.wait_for(1).await;
 
     let outcome = h
         .coordinator
         .request_approval(
-            h.input("send_mail", args(MAX_FULL_ARGS_BYTES + 1)),
+            h.input("send_mail", args(MAX_CALL_ARGS_BYTES + 1)),
             now_ms(),
         )
         .await
@@ -1024,7 +1019,7 @@ async fn summary_arguments_replace_the_exact_ones_everywhere_but_for_approvers()
     assert_eq!(stored.sanitized_args_json, r#"{"reason_length":17}"#);
     assert_eq!(stored.call_hash, h.call_hash("secret:checkout", &args));
     let opened = open_full_args(&h.channel_key, &stored).unwrap().unwrap();
-    assert_eq!(opened.value, args);
+    assert_eq!(opened.value(), &args);
 }
 
 #[tokio::test]
@@ -1047,7 +1042,7 @@ async fn arguments_that_fail_their_check_can_be_denied_but_not_approved() {
             .decide_approval(h.decide(&forged.id, decision), now_ms())
             .await;
         assert!(
-            matches!(refused, Err(MastError::Internal(_))),
+            matches!(&refused, Err(MastError::Conflict(m)) if m.contains("integrity")),
             "{refused:?}"
         );
     }
@@ -1057,4 +1052,314 @@ async fn arguments_that_fail_their_check_can_be_denied_but_not_approved() {
         .await
         .unwrap();
     assert_eq!(denied.approval.status, ApprovalStatus::Denied);
+}
+
+/// A pending request on a locked Vault, and what tells that its decision was completed.
+struct LockedRequest {
+    h: Harness,
+    id: ApprovalRequestId,
+    decided: tokio::sync::broadcast::Receiver<ApprovalBroadcastEvent>,
+    stream: tokio::sync::broadcast::Receiver<ApprovalStreamEvent>,
+}
+
+impl LockedRequest {
+    async fn new() -> Self {
+        let h = harness(Options {
+            hold_window: Duration::from_millis(1),
+            lock_policy: VaultLockPolicy::RamLocked,
+            ..Default::default()
+        })
+        .await;
+        h.add_master_password_wrapper().await;
+        let id = h.pending_ticket("delete_dns", json!({})).await;
+        let decided = h.coordinator.subscribe();
+        let stream = h.coordinator.subscribe_stream();
+        Self {
+            h,
+            id,
+            decided,
+            stream,
+        }
+    }
+
+    fn unlock_and_approve(&self) -> DecideInput {
+        let mut input = self.h.decide(&self.id, DecisionAction::ApproveOnce);
+        input.vault_master_password = Some(SecretString::new(MASTER_PASSWORD));
+        input
+    }
+
+    async fn is_approved(&self) -> bool {
+        let stored = self.h.store.get_approval_request(&self.id).await.unwrap();
+        stored.unwrap().status == ApprovalStatus::Approved
+    }
+
+    /// Whenever the decision was stored, the Vault is unlocked, and live streams and held
+    /// calls heard about it. Returns whether it was.
+    async fn check_completed(mut self) -> bool {
+        self.h.settle().await;
+        let approved = self.is_approved().await;
+        let h = &self.h;
+        assert_eq!(h.keyring.is_unlocked(&h.vault.id), approved);
+        assert_eq!(self.decided.try_recv().is_ok(), approved);
+        assert_eq!(self.stream.try_recv().is_ok(), approved);
+        // Nothing keeps holding the lock of Vault Keys.
+        assert!(h.key_lock.try_lock().is_ok());
+        approved
+    }
+}
+
+/// A client can disconnect at any moment of Unlock & Approve.
+#[tokio::test]
+async fn a_stored_decision_is_always_completed_whoever_disconnects() {
+    for polls in 1.. {
+        let request = LockedRequest::new().await;
+        let decision = request
+            .h
+            .coordinator
+            .decide_approval(request.unlock_and_approve(), now_ms());
+        let finished = abandon_after(decision, polls).await.is_some();
+        let approved = request.check_completed().await;
+        assert!(approved || !finished, "{polls}");
+        assert!(polls > 1 || !approved);
+        if finished {
+            break;
+        }
+    }
+}
+
+/// The client leaves after its decision was committed, but before it could see that.
+#[tokio::test]
+async fn a_client_that_leaves_right_after_the_commit_changes_nothing() {
+    let request = LockedRequest::new().await;
+    let mut decision = Box::pin(
+        request
+            .h
+            .coordinator
+            .decide_approval(request.unlock_and_approve(), now_ms()),
+    );
+    loop {
+        let poll = std::future::poll_fn(|cx| std::task::Poll::Ready(decision.as_mut().poll(cx)));
+        assert!(
+            poll.await.is_pending(),
+            "answered before the commit was seen"
+        );
+        // Whatever this poll started runs to its end, without the decision being polled again.
+        request.h.settle().await;
+        if request.is_approved().await {
+            break;
+        }
+    }
+    drop(decision);
+    assert!(request.check_completed().await);
+}
+
+#[tokio::test]
+async fn a_held_call_learns_of_a_decision_it_was_never_told_about() {
+    for approve in [true, false] {
+        let h = harness(Options {
+            hold_window: Duration::from_millis(400),
+            ..Default::default()
+        })
+        .await;
+        h.add_default_ntfy().await;
+        let coordinator = h.coordinator.clone();
+        let input = h.input("delete_dns", json!({}));
+        let call = tokio::spawn(async move { coordinator.request_approval(input, now_ms()).await });
+        h.dispatcher.wait_for(1).await;
+
+        // Decided in the store, without any broadcast.
+        let id = h.approvals(None).await[0].request.id.clone();
+        let request = h.store.get_approval_request(&id).await.unwrap().unwrap();
+        let outcome = if approve {
+            ApprovalOutcome::Approved {
+                reviewed: Box::new(ReviewedArgs {
+                    call_hash: request.call_hash.clone(),
+                    full_args_enc: request.full_args_enc.clone().unwrap(),
+                }),
+                scope: DecisionScope::Once,
+                lease: Box::new(EphemeralLease {
+                    id: LeaseId::new(),
+                    approval_request_id: id.clone(),
+                    grant_id: request.grant_id.clone(),
+                    capability: request.capability.clone(),
+                    call_hash: Some(request.call_hash.clone()),
+                    remaining_uses: Some(1),
+                    expires_at: now_ms() + 60_000,
+                    revoked_at: None,
+                    created_at: now_ms(),
+                }),
+                upstream_url: h.service.upstream_url.clone(),
+                promoted_rule: None,
+            }
+        } else {
+            ApprovalOutcome::Denied
+        };
+        h.store
+            .decide_approval_request(ApprovalDecision {
+                approval_id: id.clone(),
+                decided_by: h.user.id.clone(),
+                outcome,
+                audit_events: vec![],
+                now_ms: now_ms(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let outcome = call.await.unwrap().unwrap();
+        if approve {
+            assert!(
+                matches!(&outcome, JitOutcome::ApprovedInline { approval_id, lease_id: Some(_) }
+                    if *approval_id == id),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    &outcome,
+                    JitOutcome::Denied {
+                        cooldown_until: Some(_),
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_without_its_arguments_can_only_be_denied() {
+    let h = harness(Options::default()).await;
+    let args = json!({"zone": "a"});
+    let id = h.pending_ticket("delete_dns", args.clone()).await;
+    let complete = h.store.get_approval_request(&id).await.unwrap().unwrap();
+    h.coordinator
+        .decide_approval(h.decide(&id, DecisionAction::Deny), now_ms())
+        .await
+        .unwrap();
+    let bare = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        full_args_enc: None,
+        ..complete
+    };
+    h.store
+        .create_approval_request(&bare, h.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+    // Not even by a button from before.
+    for via in [DecisionVia::Session, DecisionVia::QuickAction] {
+        for decision in [
+            DecisionAction::ApproveOnce,
+            DecisionAction::ApproveLease { ttl_seconds: 60 },
+            DecisionAction::PromoteAllow,
+        ] {
+            let mut input = h.decide(&bare.id, decision);
+            input.via = via;
+            let refused = h.coordinator.decide_approval(input, now_ms()).await;
+            assert!(
+                matches!(&refused, Err(MastError::Conflict(m)) if m.contains("only be denied")),
+                "{refused:?}"
+            );
+        }
+    }
+    let leases = h
+        .store
+        .list_active_leases(&h.grant.id, "delete_dns", now_ms())
+        .await
+        .unwrap();
+    assert!(leases.is_empty());
+
+    // The Agent's next try does not get stuck on it, but makes a request that can be approved.
+    let mut h = h;
+    h.grant.deny_cooldown_seconds = 0;
+    let retried = h.pending_ticket("delete_dns", args).await;
+    assert_ne!(retried, bare.id);
+    h.coordinator
+        .decide_approval(h.decide(&bare.id, DecisionAction::Deny), now_ms())
+        .await
+        .unwrap();
+    h.coordinator
+        .decide_approval(h.decide(&retried, DecisionAction::ApproveOnce), now_ms())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_hand_locked_auto_unlock_vault_is_locked_for_approvals_too() {
+    let h = harness(Options::default()).await;
+    let id = h.pending_ticket("delete_dns", json!({"zone": "a"})).await;
+    h.keyring.lock(&h.vault.id);
+    for password in [None, Some(SecretString::new(MASTER_PASSWORD))] {
+        let mut input = h.decide(&id, DecisionAction::ApproveOnce);
+        input.vault_master_password = password;
+        let refused = h.coordinator.decide_approval(input, now_ms()).await;
+        assert!(
+            matches!(&refused, Err(MastError::VaultLocked(m)) if m.contains("unlock it before")),
+            "{refused:?}"
+        );
+    }
+    h.keyring.unlock(&h.vault, mast_crypto::Key256::generate());
+    h.coordinator
+        .decide_approval(h.decide(&id, DecisionAction::ApproveOnce), now_ms())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_approval_for_one_zero_does_not_cover_another() {
+    let zeros = ["0", "0.0", "-0.0"];
+    for approved in zeros {
+        let h = harness(Options::default()).await;
+        let args = |zero: &str| serde_json::from_str(&format!(r#"{{"offset":{zero}}}"#)).unwrap();
+        let id = h.pending_ticket("scroll", args(approved)).await;
+        let stored = h.store.get_approval_request(&id).await.unwrap().unwrap();
+        let shown = open_full_args(&h.channel_key, &stored).unwrap().unwrap();
+        assert_eq!(
+            shown.canonical_json().unwrap(),
+            format!(r#"{{"offset":{approved}}}"#)
+        );
+        h.coordinator
+            .decide_approval(h.decide(&id, DecisionAction::ApproveOnce), now_ms())
+            .await
+            .unwrap();
+        let claim = async |zero: &str| {
+            let hash = h.call_hash("scroll", &args(zero));
+            h.coordinator
+                .consume_approved_call(&h.grant.id, "scroll", &hash, now_ms())
+                .await
+                .unwrap()
+                .is_some()
+        };
+        for other in zeros.into_iter().filter(|zero| *zero != approved) {
+            assert!(!claim(other).await, "{approved} covered {other}");
+        }
+        assert!(claim(approved).await);
+    }
+}
+
+#[tokio::test]
+async fn calls_too_complex_to_show_are_refused_without_a_ticket() {
+    let h = harness(Options::default()).await;
+    let deep = (0..MAX_CALL_ARGS_DEPTH + 1).fold(json!("sentinel"), |inner, _| json!([inner]));
+    let wide = json!({ "items": vec!["sentinel"; MAX_CALL_ARGS_NODES] });
+    for args in [deep, wide] {
+        let outcome = h
+            .coordinator
+            .request_approval(h.input("send_mail", args), now_ms())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&outcome, JitOutcome::Denied { reason, .. } if reason.contains("too large")),
+            "{outcome:?}"
+        );
+    }
+    assert!(h.approvals(None).await.is_empty());
+    let events = h.store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|e| !e.sanitized_meta_json.contains("sentinel"))
+    );
 }
