@@ -241,7 +241,7 @@ for svc_id in "$DNS_ID" "$PROD_ID"; do
 done
 pass "agent 'laptop' + opaque Bearer token + grants (allow/ask/deny rules)"
 
-api POST /notifications/channels "{\"kind\":\"ntfy\",\"display_name\":\"Phone\",\"config\":{\"server_url\":\"$NTFY_URL\",\"topic\":\"mast-demo\"}}"; channel="$(cat "$RESP")"
+api POST /notifications/channels "{\"kind\":\"ntfy\",\"display_name\":\"Phone\",\"config\":{\"server_url\":\"$NTFY_URL\",\"topic\":\"mast-demo\",\"allow_loopback\":true}}"; channel="$(cat "$RESP")"
 expect 201 "ntfy channel"
 api POST "/notifications/channels/$(jq -r .channel.id <<<"$channel")/test"; test_result="$(cat "$RESP")"
 [ "$(jq .delivered <<<"$test_result")" = true ] || fail "ntfy test delivery failed"
