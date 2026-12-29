@@ -1573,6 +1573,7 @@ dependencies = [
  "mast-core",
  "mast-crypto",
  "mast-store",
+ "serde",
  "serde_json",
  "tokio",
 ]
