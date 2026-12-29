@@ -1,13 +1,15 @@
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { Globe, KeyRound, Plug, Terminal } from "lucide-react";
+import { ActionForm } from "@/components/ActionForm";
+import { NameSlugFields } from "@/components/NameSlugFields";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 import { Input, Field, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
-import { errorMessage } from "@/lib/api";
-import { slugify } from "@/lib/format";
+import { splitList } from "@/lib/format";
+import { useAction } from "@/lib/hooks";
 import { cn } from "@/lib/cn";
 import type {
   AuditRedactionMode,
@@ -18,6 +20,7 @@ import type {
   ServiceKind,
   VaultDto,
 } from "@/lib/types";
+import { OAuthClientFields, oauthClientInput } from "./OAuthClientFields";
 import { SshCaKeyPanel } from "./SshCaKey";
 
 type McpAuthChoice = "oauth_dcr" | "oauth_static" | "static_bearer" | "static_header";
@@ -75,25 +78,11 @@ export const blankServiceForm = {
 };
 type ServiceForm = typeof blankServiceForm;
 
-const list = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 const opt = <K extends string>(k: K, v: string) => (v.trim() ? ({ [k]: v.trim() } as Record<K, string>) : {});
 
-function oauthClient(f: ServiceForm): CreateServiceRequest["oauth_client"] {
-  const scopes = list(f.scopes);
-  return {
-    client_id: f.client_id.trim(),
-    ...(f.client_secret ? { client_secret: f.client_secret } : {}),
-    ...(scopes.length ? { scopes } : {}),
-    ...opt("authorize_url", f.authorize_url),
-    ...opt("token_url", f.token_url),
-    ...opt("issuer", f.issuer),
-    ...(f.token_auth_method === "basic" ? { token_auth_method: "basic" as const } : {}),
-  };
-}
-
 function proxyConfig(f: ServiceForm): ProxyConfigInput | undefined {
-  const hosts = list(f.allowed_hosts);
-  const cidrs = list(f.allowed_cidrs);
+  const hosts = splitList(f.allowed_hosts);
+  const cidrs = splitList(f.allowed_cidrs);
   const cfg: ProxyConfigInput = {
     ...opt("header_prefix", f.header_prefix),
     ...opt("cookie_name", f.cookie_name),
@@ -119,7 +108,7 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
         case "oauth_dcr":
           return { ...base, auth_mode: "oauth21" };
         case "oauth_static":
-          return { ...base, auth_mode: "oauth21", oauth_client: oauthClient(f) };
+          return { ...base, auth_mode: "oauth21", oauth_client: oauthClientInput(f) };
         case "static_bearer":
           return { ...base, auth_mode: "static_bearer", static_secret: { value: f.secret } };
         case "static_header":
@@ -145,7 +134,7 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
           return { ...base, static_secret: { header_name: f.header_name.trim(), value: f.secret, ...cookie } };
         case "oauth21":
           // Empty client ID → Dynamic Client Registration on Connect.
-          return f.client_id.trim() ? { ...base, oauth_client: oauthClient(f) } : base;
+          return f.client_id.trim() ? { ...base, oauth_client: oauthClientInput(f) } : base;
         case "http_basic":
           return { ...base, generic_login: { username: f.basic_username.trim(), password: f.secret } };
       }
@@ -190,38 +179,25 @@ export function AddServiceDialog({
 }) {
   const api = useApi();
   const [f, setF] = useState(blankServiceForm);
-  const [slugTouched, setSlugTouched] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [createdSsh, setCreatedSsh] = useState<{ service: ServiceDto; key?: string } | null>(null);
   const set = <K extends keyof ServiceForm>(k: K, v: ServiceForm[K]) => setF((s) => ({ ...s, [k]: v }));
+  const change = (fields: Partial<ServiceForm>) => setF((s) => ({ ...s, ...fields }));
+  const create = useAction(async () => {
+    const r = await api.createService(vault.id, buildCreateServiceRequest(f));
+    onCreated(r.service);
+    if (r.service.service_kind === "ssh_target") {
+      setF(blankServiceForm);
+      setCreatedSsh({ service: r.service, key: r.ssh_ca_public_key });
+    } else {
+      close();
+    }
+  });
 
   const close = () => {
     setF(blankServiceForm); // drops any typed secret
-    setSlugTouched(false);
-    setError(null);
+    create.setError(null);
     setCreatedSsh(null);
     onClose();
-  };
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.createService(vault.id, buildCreateServiceRequest(f));
-      onCreated(r.service);
-      if (r.service.service_kind === "ssh_target") {
-        setF(blankServiceForm);
-        setCreatedSsh({ service: r.service, key: r.ssh_ca_public_key });
-      } else {
-        close();
-      }
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
   };
 
   if (createdSsh) {
@@ -245,9 +221,7 @@ export function AddServiceDialog({
 
   return (
     <Dialog open={open} onClose={close} size="lg" title="Add Service" description={`Register a Service inside ${vault.display_name}.`}>
-      <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
-        {error && <Alert tone="danger" className="sm:col-span-2">{error}</Alert>}
-
+      <ActionForm action={create} submit="Add Service" onCancel={close} className="grid sm:grid-cols-2">
         <fieldset className="sm:col-span-2">
           <legend className="mb-1.5 text-xs font-medium text-muted">Service kind</legend>
           <div role="radiogroup" aria-label="Service kind" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -271,16 +245,11 @@ export function AddServiceDialog({
           </div>
         </fieldset>
 
-        <Field label="Display name">
-          {(id) => (
-            <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value, slug: slugTouched ? s.slug : slugify(e.target.value) }))} />
-          )}
-        </Field>
-        <Field label="Slug" hint={kind === "mcp_remote" ? `/mcp/${vault.slug}/${f.slug || "<service>"}` : isHttp ? `/proxy/${vault.slug}/${f.slug || "<service>"}/…` : undefined}>
-          {(id) => (
-            <Input id={id} className="font-mono" required pattern="[a-z0-9][a-z0-9-]{0,62}" value={f.slug} onChange={(e) => { setSlugTouched(true); set("slug", e.target.value); }} />
-          )}
-        </Field>
+        <NameSlugFields
+          value={f}
+          onChange={change}
+          slugHint={kind === "mcp_remote" ? `/mcp/${vault.slug}/${f.slug || "<service>"}` : isHttp ? `/proxy/${vault.slug}/${f.slug || "<service>"}/…` : undefined}
+        />
 
         {kind === "mcp_remote" && (
           <>
@@ -336,26 +305,7 @@ export function AddServiceDialog({
                 MAST discovers the authorization server (RFC 9728 / 8414) and registers itself via DCR. Click <b>Connect OAuth 2.1</b> after saving.
               </Alert>
             )}
-            {f.auth === "oauth_static" && (
-              <>
-                <Field label="Client ID">{(id) => <Input id={id} required value={f.client_id} onChange={(e) => set("client_id", e.target.value)} />}</Field>
-                <Field label="Client secret (optional)">
-                  {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => set("client_secret", e.target.value)} />}
-                </Field>
-                <Field label="Scopes" hint="Space or comma separated">{(id) => <Input id={id} value={f.scopes} onChange={(e) => set("scopes", e.target.value)} />}</Field>
-                <Field label="Token auth method">
-                  {(id) => (
-                    <Select id={id} value={f.token_auth_method} onChange={(e) => set("token_auth_method", e.target.value as "post" | "basic")}>
-                      <option value="post">POST body (default)</option>
-                      <option value="basic">HTTP Basic</option>
-                    </Select>
-                  )}
-                </Field>
-                <Field label="Authorize URL (optional)">{(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => set("authorize_url", e.target.value)} />}</Field>
-                <Field label="Token URL (optional)">{(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => set("token_url", e.target.value)} />}</Field>
-                <Field label="Expected issuer (optional)" className="sm:col-span-2">{(id) => <Input id={id} type="url" placeholder="https://accounts.example.com" value={f.issuer} onChange={(e) => set("issuer", e.target.value)} />}</Field>
-              </>
-            )}
+            {f.auth === "oauth_static" && <OAuthClientFields value={f} onChange={change} clientIdRequired />}
             {f.auth === "static_header" && (
               <Field label="Header name">{(id) => <Input id={id} required className="font-mono" value={f.header_name} onChange={(e) => set("header_name", e.target.value)} />}</Field>
             )}
@@ -391,22 +341,7 @@ export function AddServiceDialog({
                   Leave Client ID empty to use Dynamic Client Registration. Click <b>Connect OAuth 2.1</b> after saving; MAST refreshes
                   the access token before injecting it.
                 </Alert>
-                <Field label="Client ID (optional)">{(id) => <Input id={id} value={f.client_id} onChange={(e) => set("client_id", e.target.value)} />}</Field>
-                <Field label="Client secret (optional)">
-                  {(id) => <Input id={id} type="password" autoComplete="off" value={f.client_secret} onChange={(e) => set("client_secret", e.target.value)} />}
-                </Field>
-                <Field label="Scopes" hint="Space or comma separated">{(id) => <Input id={id} value={f.scopes} onChange={(e) => set("scopes", e.target.value)} />}</Field>
-                <Field label="Token auth method">
-                  {(id) => (
-                    <Select id={id} value={f.token_auth_method} onChange={(e) => set("token_auth_method", e.target.value as "post" | "basic")}>
-                      <option value="post">POST body (default)</option>
-                      <option value="basic">HTTP Basic</option>
-                    </Select>
-                  )}
-                </Field>
-                <Field label="Authorize URL (optional)">{(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => set("authorize_url", e.target.value)} />}</Field>
-                <Field label="Token URL (optional)">{(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => set("token_url", e.target.value)} />}</Field>
-                <Field label="Expected issuer (optional)" className="sm:col-span-2">{(id) => <Input id={id} type="url" placeholder="https://accounts.example.com" value={f.issuer} onChange={(e) => set("issuer", e.target.value)} />}</Field>
+                <OAuthClientFields value={f} onChange={change} clientIdLabel="Client ID (optional)" />
               </>
             ) : (
               <Field label={httpAuth === "http_basic" ? "Basic password" : httpAuth === "static_bearer" ? "Bearer token" : "Secret value"} hint="Encrypted at rest; never shown again.">
@@ -473,12 +408,7 @@ export function AddServiceDialog({
             <BreakGlassToggle checked={f.allow_break_glass_checkout} onChange={(v) => set("allow_break_glass_checkout", v)} />
           </>
         )}
-
-        <div className="flex justify-end gap-2 sm:col-span-2">
-          <Button variant="ghost" onClick={close}>Cancel</Button>
-          <Button type="submit" variant="primary" loading={busy}>Add Service</Button>
-        </div>
-      </form>
+      </ActionForm>
     </Dialog>
   );
 }

@@ -4,8 +4,8 @@ import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
-import { errorMessage } from "@/lib/api";
 import { emitVaultsChanged } from "@/lib/events";
+import { useAction } from "@/lib/hooks";
 
 export function PanicLockDialog({
   open,
@@ -17,29 +17,18 @@ export function PanicLockDialog({
   onLocked?: (ids: string[]) => void;
 }) {
   const api = useApi();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<string[] | null>(null);
+  const lock = useAction(async () => {
+    const r = await api.panicLock();
+    setResult(r.locked_vault_ids);
+    onLocked?.(r.locked_vault_ids);
+    emitVaultsChanged();
+  });
 
   const close = () => {
-    setError(null);
+    lock.setError(null);
     setResult(null);
     onClose();
-  };
-
-  const fire = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.panicLock();
-      setResult(r.locked_vault_ids);
-      onLocked?.(r.locked_vault_ids);
-      emitVaultsChanged();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
   };
 
   return (
@@ -61,14 +50,14 @@ export function PanicLockDialog({
             <Button variant="ghost" onClick={close}>
               Cancel
             </Button>
-            <Button variant="danger" onClick={fire} loading={busy}>
+            <Button variant="danger" onClick={lock.run} loading={lock.pending}>
               <ShieldAlert className="h-4 w-4" /> Lock everything now
             </Button>
           </>
         )
       }
     >
-      {error && <Alert tone="danger">{error}</Alert>}
+      {lock.error && <Alert tone="danger">{lock.error}</Alert>}
       {result ? (
         <Alert tone="success" title="Panic Lock engaged">
           {result.length === 0
@@ -76,7 +65,7 @@ export function PanicLockDialog({
             : `${result.length} Vault${result.length === 1 ? "" : "s"} locked and keys zeroized.`}
         </Alert>
       ) : (
-        !error && (
+        !lock.error && (
           <Alert tone="warning">
             Agents will receive <code className="font-mono">vault_locked</code> refusals until each Vault is re-unlocked.
           </Alert>

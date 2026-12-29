@@ -1,5 +1,6 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useState } from "react";
 import { ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
+import { ActionForm } from "@/components/ActionForm";
 import { Dialog } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -7,17 +8,18 @@ import { Alert } from "@/components/ui/alert";
 import { Field, Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
-import { errorMessage } from "@/lib/api";
+import { splitList } from "@/lib/format";
+import { useAction } from "@/lib/hooks";
 import type {
   AuditRedactionMode,
   McpTransport,
-  OAuthClientInput,
   PatchServiceRequest,
   ProxyConfigInput,
   RotateCredentialRequest,
   ServiceDto,
 } from "@/lib/types";
 import { BreakGlassToggle } from "./AddService";
+import { OAuthClientFields, oauthClientInput } from "./OAuthClientFields";
 import { SshCaKeyPanel } from "./SshCaKey";
 
 /** Which credential shape `PUT /services/:id/credential` expects for this Service. */
@@ -29,8 +31,6 @@ export function rotationKind(s: ServiceDto): RotationKind {
   if (s.auth_mode === "static_bearer" || s.auth_mode === "static_header") return "static_secret";
   return null; // oauth21 → Reconnect; none → nothing to rotate
 }
-
-const splitList = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 
 function upstreamHostOf(url: string | null | undefined): string[] {
   if (!url) return [];
@@ -88,8 +88,6 @@ function EditServicePanel({
     token_url: initialOAuth?.token_url ?? "",
     issuer: initialOAuth?.issuer ?? "",
   });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   const close = () => {
     setF((s) => ({ ...s, client_secret: "" }));
@@ -147,9 +145,7 @@ function EditServicePanel({
   const invalidatesTokens = service.has_credential && ((hasUrl && urlChanged) || hostsWidened || oauthReplacing);
   const invalidatesStaticClient = isOAuth && hasStoredClient && hasUrl && urlChanged && !oauthReplacing;
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setError(null);
+  const save = useAction(async () => {
     const b: PatchServiceRequest = {};
     if (f.display_name.trim() !== service.display_name) b.display_name = f.display_name.trim();
     if (hasUrl && urlChanged) b.upstream_url = f.upstream_url.trim();
@@ -166,42 +162,25 @@ function EditServicePanel({
 
     if (oauthReplacing) {
       if (!f.client_id.trim()) {
-        setError("Client ID is required when configuring or updating static OAuth client credentials.");
-        return;
+        throw new Error("Client ID is required when configuring or updating static OAuth client credentials.");
       }
       if (f.token_auth_method === "basic" && !f.client_secret && !willKeepExistingSecret) {
-        setError("HTTP Basic token authentication requires a Client secret.");
-        return;
+        throw new Error("HTTP Basic token authentication requires a Client secret.");
       }
-      const client: OAuthClientInput = {
-        client_id: f.client_id.trim(),
-        ...(f.client_secret ? { client_secret: f.client_secret } : {}),
+      b.oauth_client = {
+        ...oauthClientInput(f),
         ...(willKeepExistingSecret ? { preserve_client_secret: true } : {}),
-        ...(nextScopes.length ? { scopes: nextScopes } : {}),
-        ...(f.authorize_url.trim() ? { authorize_url: f.authorize_url.trim() } : {}),
-        ...(f.token_url.trim() ? { token_url: f.token_url.trim() } : {}),
-        ...(f.issuer.trim() ? { issuer: f.issuer.trim() } : {}),
-        ...(f.token_auth_method === "basic" ? { token_auth_method: "basic" } : {}),
       };
-      b.oauth_client = client;
     }
 
     if (Object.keys(b).length === 0) return close();
-    setBusy(true);
-    try {
-      onSaved((await api.patchService(service.id, b)).service);
-      close();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+    onSaved((await api.patchService(service.id, b)).service);
+    close();
+  });
 
   return (
     <Dialog open onClose={close} size={isOAuth || isHttp ? "lg" : "md"} title={`Edit ${service.display_name}`} description={<code className="font-mono">{service.vault_slug}/{service.slug}</code>}>
-      <form onSubmit={submit} className="flex flex-col gap-4">
-        {error && <Alert tone="danger">{error}</Alert>}
+      <ActionForm action={save} submit="Save changes" onCancel={close}>
         <Field label="Display name">
           {(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}
         </Field>
@@ -280,60 +259,45 @@ function EditServicePanel({
                     enter all fields below (blank optional fields reset to defaults).
                   </p>
                 )}
-                <Field label="Client ID">
-                  {(id) => <Input id={id} value={f.client_id} onChange={(e) => setF((s) => ({ ...s, client_id: e.target.value }))} />}
-                </Field>
-                <Field
-                  label="Client secret (optional)"
-                  hint={
-                    canPreserveExistingSecret
-                      ? "Leave blank to keep the existing stored secret"
-                      : initialOAuth?.has_client_secret && secretIdentityChanged
-                        ? "Re-enter the client secret when changing Client ID or Token URL (leave blank for a public PKCE client)"
-                        : undefined
+                <OAuthClientFields
+                  value={f}
+                  onChange={(change) => setF((s) => ({ ...s, ...change }))}
+                  secret={
+                    <>
+                      <Field
+                        label="Client secret (optional)"
+                        hint={
+                          canPreserveExistingSecret
+                            ? "Leave blank to keep the existing stored secret"
+                            : initialOAuth?.has_client_secret && secretIdentityChanged
+                              ? "Re-enter the client secret when changing Client ID or Token URL (leave blank for a public PKCE client)"
+                              : undefined
+                        }
+                      >
+                        {(id) => (
+                          <Input
+                            id={id}
+                            type="password"
+                            autoComplete="off"
+                            placeholder={canPreserveExistingSecret ? "•••••••• (unchanged)" : ""}
+                            value={f.client_secret}
+                            onChange={(e) => setF((s) => ({ ...s, client_secret: e.target.value, clear_client_secret: false }))}
+                          />
+                        )}
+                      </Field>
+                      {canPreserveExistingSecret && !f.client_secret && (
+                        <label className="flex items-center gap-2 text-xs text-muted sm:col-span-2">
+                          <input
+                            type="checkbox"
+                            checked={f.clear_client_secret}
+                            onChange={(e) => setF((s) => ({ ...s, clear_client_secret: e.target.checked }))}
+                          />
+                          Clear stored client secret (switch to public PKCE client)
+                        </label>
+                      )}
+                    </>
                   }
-                >
-                  {(id) => (
-                    <Input
-                      id={id}
-                      type="password"
-                      autoComplete="off"
-                      placeholder={canPreserveExistingSecret ? "•••••••• (unchanged)" : ""}
-                      value={f.client_secret}
-                      onChange={(e) => setF((s) => ({ ...s, client_secret: e.target.value, clear_client_secret: false }))}
-                    />
-                  )}
-                </Field>
-                {canPreserveExistingSecret && !f.client_secret && (
-                  <label className="flex items-center gap-2 text-xs text-muted sm:col-span-2">
-                    <input
-                      type="checkbox"
-                      checked={f.clear_client_secret}
-                      onChange={(e) => setF((s) => ({ ...s, clear_client_secret: e.target.checked }))}
-                    />
-                    Clear stored client secret (switch to public PKCE client)
-                  </label>
-                )}
-                <Field label="Scopes" hint="Space or comma separated">
-                  {(id) => <Input id={id} value={f.scopes} onChange={(e) => setF((s) => ({ ...s, scopes: e.target.value }))} />}
-                </Field>
-                <Field label="Token auth method">
-                  {(id) => (
-                    <Select id={id} value={f.token_auth_method} onChange={(e) => setF((s) => ({ ...s, token_auth_method: e.target.value as "post" | "basic" }))}>
-                      <option value="post">POST body (default)</option>
-                      <option value="basic">HTTP Basic</option>
-                    </Select>
-                  )}
-                </Field>
-                <Field label="Authorize URL (optional)">
-                  {(id) => <Input id={id} type="url" value={f.authorize_url} onChange={(e) => setF((s) => ({ ...s, authorize_url: e.target.value }))} />}
-                </Field>
-                <Field label="Token URL (optional)">
-                  {(id) => <Input id={id} type="url" value={f.token_url} onChange={(e) => setF((s) => ({ ...s, token_url: e.target.value }))} />}
-                </Field>
-                <Field label="Expected issuer (optional)" className="sm:col-span-2">
-                  {(id) => <Input id={id} type="url" placeholder="https://accounts.example.com" value={f.issuer} onChange={(e) => setF((s) => ({ ...s, issuer: e.target.value }))} />}
-                </Field>
+                />
               </div>
             )}
           </div>
@@ -366,11 +330,7 @@ function EditServicePanel({
           <input type="checkbox" checked={f.enabled} onChange={(e) => setF((s) => ({ ...s, enabled: e.target.checked }))} />
           Enabled (disabled Services refuse all Agent calls)
         </label>
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={close}>Cancel</Button>
-          <Button type="submit" variant="primary" loading={busy}>Save changes</Button>
-        </div>
-      </form>
+      </ActionForm>
     </Dialog>
   );
 }
@@ -386,6 +346,34 @@ const blankRotation = {
   confirm_ssh: false,
 };
 
+function rotationRequest(
+  service: ServiceDto,
+  kind: NonNullable<RotationKind>,
+  f: typeof blankRotation,
+): RotateCredentialRequest {
+  switch (kind) {
+    case "ssh_ca":
+      return { generate_ssh_ca: true };
+    case "static_secret":
+      return {
+        static_secret: {
+          ...(service.auth_mode === "static_header" && f.header_name.trim() ? { header_name: f.header_name.trim() } : {}),
+          value: f.value,
+        },
+      };
+    case "generic_login":
+      return {
+        generic_login: {
+          username: f.username,
+          password: f.password,
+          ...(f.url.trim() ? { url: f.url.trim() } : {}),
+          ...(f.notes.trim() ? { notes: f.notes.trim() } : {}),
+          ...(service.service_kind === "generic_secret" ? { allow_break_glass_checkout: f.allow_break_glass_checkout } : {}),
+        },
+      };
+  }
+}
+
 export function RotateCredentialDialog({
   service,
   onClose,
@@ -397,10 +385,21 @@ export function RotateCredentialDialog({
 }) {
   const api = useApi();
   const [f, setF] = useState(blankRotation);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [newKey, setNewKey] = useState<string | null>(null);
   const kind = service ? rotationKind(service) : null;
+
+  const rotate = useAction(async () => {
+    if (!service || !kind) return;
+    const r = await api.rotateCredential(service.id, rotationRequest(service, kind, f));
+    onRotated(r.service);
+    if (kind === "ssh_ca") {
+      setF(blankRotation);
+      setNewKey(r.ssh_ca_public_key ?? "");
+    } else {
+      close();
+    }
+  });
+  const { setError } = rotate;
 
   useEffect(() => {
     setF({
@@ -411,9 +410,7 @@ export function RotateCredentialDialog({
     });
     setError(null);
     setNewKey(null);
-  }, [service]);
-
-  if (!service || !kind) return null;
+  }, [service, setError]);
 
   const close = () => {
     setF(blankRotation); // drop typed secrets
@@ -421,49 +418,7 @@ export function RotateCredentialDialog({
     onClose();
   };
 
-  const body = (): RotateCredentialRequest => {
-    switch (kind) {
-      case "ssh_ca":
-        return { generate_ssh_ca: true };
-      case "static_secret":
-        return {
-          static_secret: {
-            ...(service.auth_mode === "static_header" && f.header_name.trim() ? { header_name: f.header_name.trim() } : {}),
-            value: f.value,
-          },
-        };
-      case "generic_login":
-        return {
-          generic_login: {
-            username: f.username,
-            password: f.password,
-            ...(f.url.trim() ? { url: f.url.trim() } : {}),
-            ...(f.notes.trim() ? { notes: f.notes.trim() } : {}),
-            ...(service.service_kind === "generic_secret" ? { allow_break_glass_checkout: f.allow_break_glass_checkout } : {}),
-          },
-        };
-    }
-  };
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.rotateCredential(service.id, body());
-      onRotated(r.service);
-      if (kind === "ssh_ca") {
-        setF(blankRotation);
-        setNewKey(r.ssh_ca_public_key ?? "");
-      } else {
-        close();
-      }
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  if (!service || !kind) return null;
 
   if (newKey !== null) {
     return (
@@ -478,8 +433,13 @@ export function RotateCredentialDialog({
 
   return (
     <Dialog open onClose={close} title={kind === "ssh_ca" ? "Regenerate SSH CA" : "Rotate Credential"} description={`${service.display_name} · encrypted at rest; the old value is discarded.`}>
-      <form onSubmit={submit} className="flex flex-col gap-4">
-        {error && <Alert tone="danger">{error}</Alert>}
+      <ActionForm
+        action={rotate}
+        submit={<><RotateCcw className="h-4 w-4" /> {kind === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}</>}
+        variant={kind === "ssh_ca" ? "warning" : "primary"}
+        disabled={kind === "ssh_ca" && !f.confirm_ssh}
+        onCancel={close}
+      >
         {kind === "ssh_ca" && (
           <>
             <Alert tone="warning" title="This replaces the CA key">
@@ -516,13 +476,7 @@ export function RotateCredentialDialog({
             )}
           </>
         )}
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={close}>Cancel</Button>
-          <Button type="submit" variant={kind === "ssh_ca" ? "warning" : "primary"} loading={busy} disabled={kind === "ssh_ca" && !f.confirm_ssh}>
-            <RotateCcw className="h-4 w-4" /> {kind === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}
-          </Button>
-        </div>
-      </form>
+      </ActionForm>
     </Dialog>
   );
 }

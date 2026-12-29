@@ -51,3 +51,8 @@ export function slugify(s: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 63);
 }
+
+/** The items of a list typed with commas, spaces or line breaks between them. */
+export function splitList(s: string): string[] {
+  return s.split(/[\s,]+/).filter(Boolean);
+}
