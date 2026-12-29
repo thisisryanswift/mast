@@ -83,7 +83,7 @@ See [ADR 0002](./adr/0002-post-quantum-cryptography-and-vault-locking.md). MAST 
 | Audit Hash Chain | `SHA-512` over canonical JSON + `prev_hash` | 256-bit | Verifiable offline via `mast audit verify` |
 | Agent Bearer Tokens | 256-bit CSPRNG opaque token (`mast_ag_<prefix>_<secret>`), stored as `SHA-512` digest | 256-bit (Shor-immune) | Constant-time lookup by prefix + digest verification |
 | Transport TLS | `rustls` + `aws-lc-rs` with `X25519MLKEM768` (FIPS 203 hybrid) | Hybrid PQ KEX | Mandatory default for outbound MCP/HTTP clients, optional direct TLS, and Slice 3 CONNECT MITM |
-| Offline Recovery Kit & Exports | Hybrid `ML-KEM-768 + X25519` (`age1pq1...` compatible) wrapping 256-bit Vault Keys | Hybrid PQ KEM (HNDL-safe) | Protects offline backups and recovery kits against future quantum decryption |
+| Offline Recovery Kit & Exports | Hybrid `ML-KEM-768 + X25519` (`mast-pq1-` keys; `age1pq1` compatibility is a design target) wrapping 256-bit Vault Keys | Hybrid PQ KEM (HNDL-safe) | Protects offline backups and recovery kits against future quantum decryption |
 | MAST-Owned Signatures | Versioned signing trait targeting hybrid `Ed25519 + ML-DSA-65` (FIPS 204) | Hybrid PQ Sig | Used for signed audit checkpoints and recovery manifests |
 | WebAuthn / Passkeys | Opaque COSE `alg` + public key blob (`webauthn-rs`) | Agile (ecosystem-bound) | Never derives long-term vault encryption keys from classical signatures; ready for COSE `ML-DSA` |
 | OpenSSH CA (Slice 3) | Ephemeral 5–15 min certs behind crypto-agile CA trait | Short TTL defeats HNDL | OpenSSH 10+ uses `mlkem768x25519-sha256` KEX; cert lifetime minimizes real-time Shor exposure |
@@ -97,7 +97,7 @@ Every encrypted blob stored in SQLite uses a versioned binary/JSON envelope:
 flowchart TD
     HK["Host Sealed Keyfile / systemd-creds\n(Auto-Unlock Vaults)"] -->|"Wraps VK"| VK1["Vault Key (256-bit)\nAuto-Unlock Vault"]
     MP["User Master Password (Argon2id)\n+ Optional Passkey PRF"] -->|"Wraps VK (RAM-only)"| VK2["Vault Key (256-bit)\nRAM-Locked Vault"]
-    RK["Offline Hybrid PQ Recovery Kit\n(ML-KEM-768 + X25519 / age1pq1)"] -->|"Backup Wrapper for VK"| VK1
+    RK["Offline Hybrid PQ Recovery Kit\n(ML-KEM-768 + X25519 / mast-pq1)"] -->|"Backup Wrapper for VK"| VK1
     RK -->|"Backup Wrapper for VK"| VK2
     VK1 -->|"Wraps Per-Record DEK"| DEK1["Credential DEK (256-bit)"]
     VK2 -->|"Wraps Per-Record DEK"| DEK2["Credential DEK (256-bit)"]
@@ -527,7 +527,7 @@ mast/
 ├── Cargo.toml                     # Rust workspace root
 ├── crates/
 │   ├── mast-core/                 # Domain types, IDs, errors, zeroizing secrets, canonical JSON
-│   ├── mast-crypto/               # PQ envelope AEAD, Argon2id, VaultKeyRing, age1pq1 recovery, SHA-512 audit hash
+│   ├── mast-crypto/               # PQ envelope AEAD, Argon2id, VaultKeyRing, mast-pq1 recovery, SHA-512 audit hash
 │   ├── mast-store/                # Repository traits + SQLite (sqlx, WAL, STRICT) migrations & impl
 │   ├── mast-policy/               # Deterministic 3-state policy engine + arg scrubber + matcher
 │   ├── mast-access/               # Shared Agent token / Grant / Service authorization + Vault unlock
