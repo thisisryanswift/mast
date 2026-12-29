@@ -457,11 +457,15 @@ async fn a_lease_for_a_resource_matches_its_uri_without_storing_it() {
     let listed = p.store.list_active_leases(grant, URI, T0).await.unwrap();
     let leases = [lease_ref(&listed[0])];
     let token_id = new_token(&p.store, &p.grant.agent_id, None).await;
+    let service = p.store.get_service_by_id(&p.grant.service_id).await;
+    let service = service.unwrap().unwrap();
     let claim = async |capability: &str| {
         let claim = LeaseClaim {
             leases: &leases,
             token_id: &token_id,
-            grant_id: grant,
+            grant: &p.grant,
+            service: &service,
+            rules: &[],
             capability,
             call_hash: &[1; 64],
             now_ms: T0,

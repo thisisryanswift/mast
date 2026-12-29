@@ -557,16 +557,18 @@ pub struct LeaseRef {
     pub approval_id: ApprovalRequestId,
 }
 
-/// One call that is about to run on a Lease.
+/// One call that is about to run on a Lease, with the rows it was checked against. A claim
+/// passes only if these still say the same.
 #[derive(Clone, Copy)]
 pub struct LeaseClaim<'a> {
-    /// The Leases the caller found before it checked the Policy Rules. Replacing those revokes
-    /// all of them, so a claim cannot pass on rules that no longer hold. No other Lease is
-    /// ever claimed, as it may be newer than the rules that were checked.
+    /// The Leases the caller found before that check. No other Lease is ever claimed.
     pub leases: &'a [LeaseRef],
     /// What the Agent authenticated with.
     pub token_id: &'a AgentTokenId,
-    pub grant_id: &'a GrantId,
+    pub grant: &'a Grant,
+    pub service: &'a Service,
+    /// All Policy Rules of the Grant, as [`GrantRepo::list_policy_rules`] returned them.
+    pub rules: &'a [PolicyRule],
     pub capability: &'a str,
     pub call_hash: &'a [u8],
     pub now_ms: i64,
@@ -665,9 +667,14 @@ pub trait ApprovalRepo: Send + Sync {
     ///
     /// The Lease has to be for this Grant + capability, unrevoked, unexpired, with uses
     /// remaining, and its `call_hash` NULL or equal to the call's. Call-bound Leases are
-    /// preferred over TTL Leases. The Agent token and the Grant must still be good, too: neither
-    /// revoked nor expired, of the same enabled Agent. All of that is checked once the write lock
-    /// is held, against the later of `now_ms` and the real clock.
+    /// preferred over TTL Leases. Everything the call is authorized by must still hold, too:
+    /// - the Agent token and the Grant are neither revoked nor expired, and the Agent is enabled;
+    /// - the User who granted it is enabled and still a Vault member who may grant this Agent;
+    /// - the Service is enabled, and goes to the same endpoint with the same configuration;
+    /// - the Policy Rules and the Grant's action for unknown tools are the ones in `claim`.
+    ///
+    /// All of that is checked once the write lock is held, against the later of `now_ms` and the
+    /// real clock.
     ///
     /// Returns the Lease with its post-consumption `remaining_uses`, or `Ok(None)` without
     /// having spent anything.

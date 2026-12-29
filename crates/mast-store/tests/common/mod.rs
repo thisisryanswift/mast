@@ -339,10 +339,13 @@ pub async fn claim_any(
     // As of 0, so that only the claim checks the expiry.
     let leases = s.list_active_leases(&grant.id, capability, 0).await;
     let leases: Vec<_> = leases.unwrap().iter().map(lease_ref).collect();
+    let service = s.get_service_by_id(&grant.service_id).await.unwrap();
     s.claim_lease(LeaseClaim {
         leases: &leases,
         token_id: &token_id,
-        grant_id: &grant.id,
+        grant,
+        service: &service.unwrap(),
+        rules: &s.list_policy_rules(&grant.id).await.unwrap(),
         capability,
         call_hash,
         now_ms,

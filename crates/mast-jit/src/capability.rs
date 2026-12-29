@@ -6,9 +6,8 @@
 //! Only then is the Credential prepared, and only then a Lease spent and the call recorded.
 //!
 //! Preparing can take a while, too. So everything is checked again after it and before a Lease is
-//! spent. Only a Lease that was found before that check can be claimed: replacing the Policy Rules
-//! since would have revoked it. The claim itself checks the token and the Grant once more. If it
-//! fails, only what is read after that counts.
+//! spent. The claim then only passes if all that was checked still is the same, and only for a
+//! Lease that was found before that check. If it fails, only what is read after that counts.
 //!
 //! Callers translate the [`CapabilityDecision`] into their wire format.
 
@@ -225,6 +224,8 @@ impl<T, F: Future<Output = Result<PreparedCredential<T>, Unprepared>>> Prepare<T
 /// What a call is permitted by, apart from a Lease.
 struct Current {
     policy: PolicyDecision,
+    /// What `policy` was decided by.
+    rules: Vec<PolicyRule>,
     access: Access,
     token_id: AgentTokenId,
 }
@@ -286,11 +287,11 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 CredentialUse::Brokered => MissingRule::LeaseStandsIn,
                 CredentialUse::Disclosed => MissingRule::Refuses,
             };
-            let token_id = match self.recheck(missing_rule).await? {
-                Ok(current) => current.token_id,
+            let current = match self.recheck(missing_rule).await? {
+                Ok(current) => current,
                 Err(denied) => return Ok(denied),
             };
-            if self.claim(&leases, &token_id).await? {
+            if self.claim(&leases, &current).await? {
                 return self.allow(payload).await;
             }
             // Another call used it up, or it expired or was revoked.
@@ -373,15 +374,17 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             .collect())
     }
 
-    /// Spends one of `leases`, which were found before the last [`Self::recheck`]. `false` if
-    /// none is left, or if the token or the Grant ended since.
-    async fn claim(&mut self, leases: &[LeaseRef], token_id: &AgentTokenId) -> MastResult<bool> {
+    /// Spends one of `leases`, which were found before the recheck that returned `checked`.
+    /// `false` if none is left, or if anything that was checked is different by now.
+    async fn claim(&mut self, leases: &[LeaseRef], checked: &Current) -> MastResult<bool> {
         let claimed = self
             .store
             .claim_lease(LeaseClaim {
                 leases,
-                token_id,
-                grant_id: &self.call.grant.id,
+                token_id: &checked.token_id,
+                grant: &checked.access.grant,
+                service: &checked.access.service,
+                rules: &checked.rules,
                 capability: self.call.capability,
                 call_hash: &self.call_hash,
                 now_ms: self.now(),
@@ -483,8 +486,8 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             Ok(payload) => payload,
             Err(denied) => return Ok(denied),
         };
-        let token_id = match self.recheck(MissingRule::Refuses).await? {
-            Ok(current) => current.token_id,
+        let current = match self.recheck(MissingRule::Refuses).await? {
+            Ok(current) => current,
             Err(denied) => return Ok(denied),
         };
         // Everything still holds, so now the approval may be used up: its own Lease, never
@@ -494,7 +497,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 lease_id,
                 approval_id: approval,
             };
-            if self.claim(&[lease], &token_id).await? {
+            if self.claim(&[lease], &current).await? {
                 return self.allow(payload).await;
             }
         }
@@ -554,6 +557,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         }
         Ok(Ok(Current {
             policy,
+            rules,
             access,
             token_id,
         }))
@@ -628,9 +632,14 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             return Ok(None);
         };
         let grant = authorize_service(self.store, &agent, &vault, &service, now).await?;
-        Ok(grant
-            .filter(|grant| grant.id == self.call.grant.id)
-            .map(|grant| Access {
+        let Some(grant) = grant.filter(|grant| grant.id == self.call.grant.id) else {
+            return Ok(None);
+        };
+        // The claim of a Lease requires this, too.
+        let granter = self.store.get_user_by_id(&grant.granted_by_user_id).await?;
+        Ok(granter
+            .is_some_and(|user| user.disabled_at.is_none())
+            .then_some(Access {
                 agent,
                 vault,
                 service,

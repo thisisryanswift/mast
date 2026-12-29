@@ -98,20 +98,41 @@ impl World {
         world
     }
 
+    /// Like [`Self::new`], with an `ask` rule. The granter does not own the Agent, so the Grant
+    /// depends on their role in the Vault.
+    async fn granted_by_an_editor() -> (Self, VaultMember) {
+        let mut world = Self::new(&[]).await;
+        let h = &world.h;
+        let editor = h.add_member("editor", VaultMemberRole::Editor).await;
+        let member = h.store.get_vault_member(&h.vault.id, &editor.id).await;
+        world.regrant(&editor.id).await;
+        world.rules(&[PolicyEffect::Ask]).await;
+        (world, member.unwrap().unwrap())
+    }
+
+    /// Replaces the Grant by one from `granter`, without Policy Rules.
+    async fn regrant(&mut self, granter: &UserId) {
+        let store = &self.h.store;
+        assert!(store.delete_grant(&self.h.grant.id).await.unwrap());
+        self.h.grant.granted_by_user_id = granter.clone();
+        store.create_grant(&self.h.grant).await.unwrap();
+    }
+
+    fn rule(&self, effect: PolicyEffect) -> PolicyRule {
+        PolicyRule {
+            id: PolicyRuleId::new(),
+            grant_id: self.h.grant.id.clone(),
+            capability: CAPABILITY.into(),
+            effect,
+            constraints_json: "{}".into(),
+            priority: 0,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        }
+    }
+
     async fn rules(&self, effects: &[PolicyEffect]) {
-        let rules: Vec<_> = effects
-            .iter()
-            .map(|effect| PolicyRule {
-                id: PolicyRuleId::new(),
-                grant_id: self.h.grant.id.clone(),
-                capability: CAPABILITY.into(),
-                effect: *effect,
-                constraints_json: "{}".into(),
-                priority: 0,
-                created_at: now_ms(),
-                updated_at: now_ms(),
-            })
-            .collect();
+        let rules: Vec<_> = effects.iter().map(|effect| self.rule(*effect)).collect();
         let store = &self.h.store;
         store
             .replace_policy_rules(&self.h.grant.id, &rules)
@@ -1063,19 +1084,31 @@ enum Meanwhile {
     /// An approval can leave a new Lease right after the Policy Rules were replaced. It matches
     /// the call, but is newer than the rules that the call was checked against.
     DenyThenNewLease,
+    /// Unlike replacing the Policy Rules, this revokes no Lease.
+    DenyAppended,
+    ServiceDisabled,
+    GranterDemoted,
+    GranterRemoved,
 }
 
 /// Checking everything and claiming the Lease are separate steps. This lets `meanwhile` happen
 /// at each point where the call is suspended, one after the other, until the call is over.
 async fn at_every_step(credential_use: CredentialUse, path: Path, meanwhile: Meanwhile) {
     let args = json!({"id": 7});
-    let mut world = World::new(&[PolicyEffect::Ask]).await;
+    let (mut world, mut granter) = World::granted_by_an_editor().await;
     let (mut step, mut refused, mut token_ttl) = (0, 0, 80);
     loop {
         assert!(step < MAX_STEPS, "the call never ended");
         // As if nothing had happened. New rules revoke the Leases, too.
         world.rules(&[PolicyEffect::Ask]).await;
         world.h.store.update_grant(&world.h.grant).await.unwrap();
+        world
+            .h
+            .store
+            .update_service(&world.h.service)
+            .await
+            .unwrap();
+        world.h.store.upsert_vault_member(&granter).await.unwrap();
         let expires_at = now_ms() + token_ttl;
         let expires = meanwhile == Meanwhile::TokenExpires;
         world.renew_token(expires.then_some(expires_at)).await;
@@ -1115,6 +1148,29 @@ async fn at_every_step(credential_use: CredentialUse, path: Path, meanwhile: Mea
                     };
                     new = Some(unless_claiming(deny_then_lease).await?);
                 }
+                Meanwhile::DenyAppended => {
+                    let deny = world.rule(PolicyEffect::Deny);
+                    unless_claiming(world.h.store.append_policy_rule(&deny))
+                        .await?
+                        .unwrap();
+                }
+                Meanwhile::ServiceDisabled => {
+                    unless_claiming(During::ServiceDisabled.happen(&world)).await?;
+                }
+                Meanwhile::GranterDemoted => {
+                    let demoted = VaultMember {
+                        role: VaultMemberRole::Member,
+                        ..granter.clone()
+                    };
+                    unless_claiming(world.h.store.upsert_vault_member(&demoted))
+                        .await?
+                        .unwrap();
+                }
+                Meanwhile::GranterRemoved => {
+                    let (vault, user) = (&granter.vault_id, &granter.user_id);
+                    let removed = world.h.store.remove_vault_member(vault, user);
+                    assert!(unless_claiming(removed).await?.unwrap());
+                }
             }
             let old = matching.clone().unwrap_or_else(|| jit.lease());
             Some((new, world.is_unspent(&old).await))
@@ -1141,8 +1197,13 @@ async fn at_every_step(credential_use: CredentialUse, path: Path, meanwhile: Mea
                 Meanwhile::TokenRevoked | Meanwhile::TokenExpires => {
                     matches!(denial, Denial::TokenLapsed)
                 }
-                Meanwhile::GrantExpires => matches!(denial, Denial::AccessWithdrawn),
-                Meanwhile::DenyThenNewLease => matches!(denial, Denial::Policy { .. }),
+                Meanwhile::DenyThenNewLease | Meanwhile::DenyAppended => {
+                    matches!(denial, Denial::Policy { .. })
+                }
+                Meanwhile::GrantExpires
+                | Meanwhile::ServiceDisabled
+                | Meanwhile::GranterDemoted
+                | Meanwhile::GranterRemoved => matches!(denial, Denial::AccessWithdrawn),
             };
             assert!(expected, "{context}");
             let audited = world.last_event().await.decision;
@@ -1156,7 +1217,7 @@ async fn at_every_step(credential_use: CredentialUse, path: Path, meanwhile: Mea
                 assert_eq!(world.is_unspent(&old).await, unspent, "{context}");
             }
             // It came while the claim held the write lock, and may still come later.
-            None => world = World::new(&[PolicyEffect::Ask]).await,
+            None => (world, granter) = World::granted_by_an_editor().await,
         }
         step += 1;
     }
@@ -1192,6 +1253,68 @@ async fn a_grant_that_expires_before_the_claim_spends_no_lease() {
 #[tokio::test]
 async fn a_lease_newer_than_the_checked_rules_is_never_spent() {
     on_every_path(Meanwhile::DenyThenNewLease).await;
+}
+
+#[tokio::test]
+async fn a_deny_appended_before_the_claim_spends_no_lease() {
+    on_every_path(Meanwhile::DenyAppended).await;
+}
+
+#[tokio::test]
+async fn a_service_disabled_before_the_claim_spends_no_lease() {
+    on_every_path(Meanwhile::ServiceDisabled).await;
+}
+
+#[tokio::test]
+async fn a_granter_demoted_before_the_claim_spends_no_lease() {
+    on_every_path(Meanwhile::GranterDemoted).await;
+}
+
+#[tokio::test]
+async fn a_granter_removed_before_the_claim_spends_no_lease() {
+    on_every_path(Meanwhile::GranterRemoved).await;
+}
+
+/// The claim of a Lease refuses this, and so does the check that has to explain it.
+#[tokio::test]
+async fn a_call_granted_by_a_disabled_user_does_not_run() {
+    for path in [Path::ByRule, Path::MatchingLease, Path::NamedLease] {
+        let mut world = World::new(&[]).await;
+        let h = &world.h;
+        let disabled = User {
+            id: UserId::new(),
+            username: "former".into(),
+            disabled_at: Some(now_ms()),
+            ..h.user.clone()
+        };
+        h.store.create_user(&disabled).await.unwrap();
+        let member = VaultMember {
+            vault_id: h.vault.id.clone(),
+            user_id: disabled.id.clone(),
+            role: VaultMemberRole::Editor,
+            added_by_user_id: None,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        };
+        h.store.upsert_vault_member(&member).await.unwrap();
+        world.regrant(&disabled.id).await;
+        world
+            .rules(&[match path {
+                Path::ByRule => PolicyEffect::Allow,
+                _ => PolicyEffect::Ask,
+            }])
+            .await;
+        if path == Path::MatchingLease {
+            world.lease(Some(&json!({"id": 7}))).await;
+        }
+        let jit = Approver::new(&world, During::Nothing);
+        let decision = world.decide(&jit, json!({"id": 7})).await;
+        assert!(matches!(denial(decision), Denial::AccessWithdrawn));
+        assert_eq!(
+            world.unused_leases().await,
+            usize::from(path != Path::ByRule)
+        );
+    }
 }
 
 /// The Service was set to `keys_only` meanwhile. Under the mode before, `limit` was kept.

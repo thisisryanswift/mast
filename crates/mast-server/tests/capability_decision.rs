@@ -107,6 +107,31 @@ impl World {
         json!({ "reason": reason })
     }
 
+    /// Someone else owns the Vault from now on and decides on requests. The User who granted
+    /// the Agent access is no member anymore.
+    async fn replace_owner(&mut self) {
+        let store = self.store();
+        let former = store.get_user_by_id(&self.owner).await.unwrap().unwrap();
+        let next = User {
+            id: UserId::new(),
+            username: "next".into(),
+            ..former
+        };
+        store.create_user(&next).await.unwrap();
+        let member = VaultMember {
+            vault_id: self.vault.clone(),
+            user_id: next.id.clone(),
+            role: VaultMemberRole::Owner,
+            added_by_user_id: Some(self.owner.clone()),
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        };
+        store.upsert_vault_member(&member).await.unwrap();
+        let removed = store.remove_vault_member(&self.vault, &self.owner).await;
+        assert!(removed.unwrap());
+        self.owner = next.id;
+    }
+
     /// Replaces the Policy Rules, which also revokes every Lease.
     async fn rules(&self, effects: &[PolicyEffect]) {
         let rules: Vec<_> = effects
@@ -475,6 +500,7 @@ enum Change {
     TokenRevoked,
     ServiceDisabled,
     ServiceReconfigured,
+    GranterRemoved,
 }
 
 #[tokio::test]
@@ -486,6 +512,7 @@ async fn whatever_was_withdrawn_during_the_hold_refuses_the_approved_call() {
         (TokenRevoked, StatusCode::UNAUTHORIZED),
         (ServiceDisabled, StatusCode::FORBIDDEN),
         (ServiceReconfigured, StatusCode::CONFLICT),
+        (GranterRemoved, StatusCode::FORBIDDEN),
     ];
     let cases = CALLERS
         .iter()
@@ -494,15 +521,19 @@ async fn whatever_was_withdrawn_during_the_hold_refuses_the_approved_call() {
 }
 
 /// `checkout` is the status a checkout is refused with. An MCP refusal is a tool result, unless
-/// it is about the token.
+/// it is about the token or the Grant.
 async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
     use Change::*;
-    let world = World::new(caller).await;
+    let mut world = World::new(caller).await;
     world.rules(&[PolicyEffect::Ask]).await;
     let held = world.call("incident");
     let request = world.wait_for_request(&[&held]).await;
+    if matches!(change, GranterRemoved) {
+        world.replace_owner().await;
+    }
     let store = world.store();
     match change {
+        GranterRemoved => {}
         ExplicitDeny => world.rules(&[PolicyEffect::Ask, PolicyEffect::Deny]).await,
         RuleRemoved => world.rules(&[]).await,
         TokenRevoked => {
@@ -531,6 +562,7 @@ async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
         (Caller::Mcp, Answer::Refused(status, got)) => {
             let expected = match change {
                 TokenRevoked => (StatusCode::UNAUTHORIZED, "unauthorized"),
+                ServiceDisabled | GranterRemoved => (StatusCode::FORBIDDEN, "forbidden"),
                 _ => (StatusCode::OK, "policy_denied"),
             };
             assert_eq!((*status, got.as_str()), expected, "{context}");

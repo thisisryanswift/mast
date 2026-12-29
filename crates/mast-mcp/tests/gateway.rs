@@ -1526,17 +1526,31 @@ async fn a_static_credential_is_checked_and_audited_as_of_the_end_of_the_hold() 
 /// Approves every call, but only after withdrawing the Agent's access mid-hold.
 struct WithdrawingHook {
     store: Arc<SqliteStore>,
-    revoke_token: Option<AgentTokenId>,
+    withdrawn: Withdrawn,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Withdrawn {
+    Token,
+    Grant,
+    Service,
 }
 
 #[async_trait::async_trait]
 impl JitApprovalHook for WithdrawingHook {
     async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution> {
-        match &self.revoke_token {
-            Some(id) => {
-                self.store.revoke_agent_token(id, now_ms()).await?;
+        match self.withdrawn {
+            Withdrawn::Token => {
+                for token in self.store.list_tokens_for_agent(&ctx.agent.id).await? {
+                    self.store.revoke_agent_token(&token.id, now_ms()).await?;
+                }
             }
-            None => {
+            Withdrawn::Grant => {
+                let mut grant = ctx.grant;
+                grant.revoked_at = Some(now_ms());
+                self.store.update_grant(&grant).await?;
+            }
+            Withdrawn::Service => {
                 let mut service = ctx.service;
                 service.enabled = false;
                 self.store.update_service(&service).await?;
@@ -1551,7 +1565,7 @@ impl JitApprovalHook for WithdrawingHook {
 
 #[tokio::test]
 async fn access_withdrawn_while_a_call_is_held_blocks_the_approved_call() {
-    for revoke in [true, false] {
+    for withdrawn in [Withdrawn::Token, Withdrawn::Grant, Withdrawn::Service] {
         let fixture = Fixture::new().await;
         fixture
             .seed_tokens(
@@ -1561,35 +1575,27 @@ async fn access_withdrawn_while_a_call_is_held_blocks_the_approved_call() {
                 now_ms() + 3_600_000,
             )
             .await;
-        let token_id = fixture
-            .store
-            .list_tokens_for_agent(&fixture.agent.id)
-            .await
-            .unwrap()[0]
-            .id
-            .clone();
         let gateway = McpGateway::new(
             fixture.store.clone(),
             fixture.keyring.clone(),
             fixture.oauth.clone(),
             Arc::new(WithdrawingHook {
                 store: fixture.store.clone(),
-                revoke_token: revoke.then_some(token_id),
+                withdrawn,
             }),
         );
         let reply = gateway
             .handle_streamable_http(fixture.request(Method::POST, tool_call("review")))
             .await;
-        if revoke {
-            // About the Agent's token, so it is answered like any other request with it.
-            let error = reply.err().expect("refused");
-            assert!(matches!(error, MastError::Unauthorized(_)), "{error:?}");
-        } else {
-            assert_eq!(
-                json_body(reply.unwrap()).await["result"]["structuredContent"],
-                json!({"mast_error": "policy_denied", "reason": "Grant is no longer active"}),
-            );
-        }
+        // Not a tool result: any other request of this Agent would fail like that, too.
+        let error = reply.err().expect("refused");
+        let expected = match withdrawn {
+            Withdrawn::Token => matches!(error, MastError::Unauthorized(_)),
+            Withdrawn::Grant | Withdrawn::Service => matches!(error, MastError::Forbidden(_)),
+        };
+        assert!(expected, "{withdrawn:?}: {error:?}");
+        let events = fixture.store.list_all_audit_events_ordered().await.unwrap();
+        assert_eq!(events.last().unwrap().decision, AuditDecision::Deny);
         assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
     }
 }

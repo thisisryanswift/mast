@@ -266,10 +266,13 @@ impl Harness {
                 approval_id: lease.approval_request_id,
             })
             .collect();
+        let rules = self.store.list_policy_rules(&self.grant.id).await;
         let claim = LeaseClaim {
             leases: &leases,
             token_id: &token_id,
-            grant_id: &self.grant.id,
+            grant: &self.grant,
+            service: &self.service,
+            rules: &rules.unwrap(),
             capability,
             call_hash,
             now_ms,
