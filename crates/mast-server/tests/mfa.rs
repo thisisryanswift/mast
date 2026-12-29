@@ -12,11 +12,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mast_core::{CredentialKind, OAuthPendingFlow, ServiceId, SessionId, UserSession, now_ms};
 use mast_crypto::totp_code_for_step;
 use mast_mcp::{OAuth21ClientSecretPayload, OAuth21TokenPayload};
-use mast_store::{MfaRepo, OAuthFlowRepo, ServiceRepo, UserRepo};
+use mast_store::{MfaRepo, OAuthFlowRepo, ServiceRepo, SqliteStore, UserRepo};
 use reqwest::header::CACHE_CONTROL;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Connection;
+use sqlx::sqlite::SqliteConnection;
 
 mod common;
 use common::{Harness, PASSWORD, extract_session_cookie};
@@ -1553,4 +1555,69 @@ async fn a_password_change_ends_login_challenges_for_every_factor() {
         }
     }
     assert!(h.cookie.is_none());
+}
+
+/// Whether TOTP is enabled decides which step-up is enough, so a policy change must not go
+/// ahead without knowing. That includes turning the policy off, which always needs a strong one.
+#[tokio::test]
+async fn the_login_policy_does_not_change_while_the_totp_row_is_unreadable() {
+    let dir = std::env::temp_dir().join(format!("mast-mfa-test-{}", SessionId::new()));
+    std::fs::create_dir(&dir).unwrap();
+    let url = format!("sqlite://{}", dir.join("mast.db").display());
+    let mut h = Harness::start_with(SqliteStore::connect(&url).await.unwrap()).await;
+    let (user_id, _) = h.setup_admin().await;
+    let passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
+    enroll_both_factors(&mut h, &passkey).await;
+    let policy = |on: bool| Some(json!({ "require_strong_auth": on }));
+    let enabled = h.req(Method::POST, "/auth/mfa/policy", policy(true)).await;
+    assert_eq!(enabled.status, StatusCode::OK);
+
+    let mut db = SqliteConnection::connect(&url).await.unwrap();
+    let mut set_suite = async |suite: &str| {
+        let updated = sqlx::query("UPDATE user_totp SET suite_id = ?")
+            .bind(suite)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+    };
+    let token = h.cookie.as_deref().unwrap().split_once('=').unwrap().1;
+    let hash = mast_server::auth::hash_token(token);
+    let session = h.state.store.get_session_by_hash(&hash, now_ms()).await;
+    let session = session.unwrap().unwrap();
+
+    set_suite("unknown-suite-v9").await;
+    // The last one is what the working request below relies on.
+    for step_up in ["password", "totp"] {
+        h.state
+            .store
+            .update_session_step_up(&session.id, now_ms(), step_up)
+            .await
+            .unwrap();
+        let refused = h.req(Method::POST, "/auth/mfa/policy", policy(false)).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{step_up}"
+        );
+        assert_eq!(refused.body["error"]["code"], "internal_error");
+        let user = h.state.store.get_user_by_id(&user_id).await.unwrap();
+        assert!(user.unwrap().require_strong_auth, "{step_up}");
+    }
+    let updates = async |h: &mut Harness| -> Vec<Value> {
+        let audit = h.req(Method::GET, "/audit", None).await;
+        let events = audit.body["events"].as_array().unwrap();
+        events
+            .iter()
+            .filter(|event| event["event_type"] == "mfa.policy_updated")
+            .map(|event| event["sanitized_meta"]["require_strong_auth"].clone())
+            .collect()
+    };
+    assert_eq!(updates(&mut h).await, [json!(true)]);
+
+    set_suite("xchacha20poly1305-v1").await;
+    let disabled = h.req(Method::POST, "/auth/mfa/policy", policy(false)).await;
+    assert_eq!(disabled.status, StatusCode::OK);
+    assert_eq!(updates(&mut h).await, [json!(false), json!(true)]);
+    std::fs::remove_dir_all(dir).unwrap();
 }

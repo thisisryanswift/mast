@@ -17,9 +17,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::ApiJson;
-use crate::auth::{
-    AuthUser, require_factor_step_up, require_step_up, require_strong_local_step_up,
-};
+use crate::auth::{AuthUser, needs_strong_factor, require_step_up, require_strong_local_step_up};
 use crate::error::{ApiError, ApiResult};
 use crate::mfa_login::{LoginAttempt, SecondFactor};
 use crate::state::AppState;
@@ -579,10 +577,13 @@ pub async fn update_mfa_policy(
     auth: AuthUser,
     ApiJson(body): ApiJson<MfaPolicyBody>,
 ) -> ApiResult<Json<Value>> {
-    if body.require_strong_auth {
-        require_factor_step_up(&state, &auth).await?;
-    } else {
+    // Read even when the answer cannot matter: nothing changes while the User's factors are
+    // unreadable.
+    let already_protected = needs_strong_factor(&state, &auth.user).await?;
+    if !body.require_strong_auth || already_protected {
         require_strong_local_step_up(&auth, state.step_up_window_ms)?;
+    } else {
+        require_step_up(&auth, state.step_up_window_ms)?;
     }
     let now = now_ms();
     state

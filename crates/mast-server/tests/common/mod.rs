@@ -31,12 +31,15 @@ pub struct Reply {
 
 impl Harness {
     pub async fn start() -> Self {
+        Self::start_with(SqliteStore::connect_in_memory().await.unwrap()).await
+    }
+
+    pub async fn start_with(store: SqliteStore) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
         let mut config = ServerConfig::new(base.clone());
         config.jit_hold = Duration::from_secs(5);
-        let state = AppState::new(store, Key256::generate(), config).unwrap();
+        let state = AppState::new(Arc::new(store), Key256::generate(), config).unwrap();
         let server_state = state.clone();
         let server = tokio::spawn(async move {
             mast_server::serve(listener, server_state).await.unwrap();
