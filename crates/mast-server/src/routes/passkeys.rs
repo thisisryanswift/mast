@@ -494,11 +494,11 @@ pub async fn mfa_passkey_finish(
     else {
         let refusal = ApiError::unauthorized("Unknown or expired passkey challenge");
         let reason = "unknown or expired passkey MFA challenge";
-        return Err(attempt.refuse(reason, true, refusal).await);
+        return Err(attempt.refuse(reason, LoginFactor::Passkey, refusal).await);
     };
     if mfa_challenge_id != challenge_id || webauthn_user_id != attempt.user().id {
         let reason = "passkey MFA challenge mismatch";
-        return Err(attempt.refuse(reason, true, failed()).await);
+        return Err(attempt.refuse(reason, LoginFactor::Passkey, failed()).await);
     }
 
     let result = match state
@@ -509,7 +509,7 @@ pub async fn mfa_passkey_finish(
         Err(error) => {
             let reason = "invalid passkey assertion during MFA login";
             let refusal = webauthn_error(error);
-            return Err(attempt.refuse(reason, true, refusal).await);
+            return Err(attempt.refuse(reason, LoginFactor::Passkey, refusal).await);
         }
     };
 
@@ -518,7 +518,7 @@ pub async fn mfa_passkey_finish(
     let Some(used) = verified_passkey_use(&state, &attempt.user().id, passkeys, &result).await?
     else {
         let reason = "passkey no longer registered during MFA login";
-        return Err(attempt.refuse(reason, true, failed()).await);
+        return Err(attempt.refuse(reason, LoginFactor::Passkey, failed()).await);
     };
 
     let (user, signed_in) = attempt.complete(SecondFactor::Passkey(&used)).await?;

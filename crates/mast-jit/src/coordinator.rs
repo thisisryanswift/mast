@@ -9,9 +9,9 @@ use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
     Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest, ApprovalRequestId,
     ApprovalStatus, AuditRecord, CallArgs, CallTarget, DecisionScope, DecisionVia, EphemeralLease,
-    Grant, LeaseId, MastError, MastResult, PolicyEffect, PolicyRule, PolicyRuleId,
-    QuickDecisionAction, Scrubbed, SecretString, Service, UserId, Vault, VaultId, VaultLockPolicy,
-    canonical_json_string,
+    Grant, LeaseId, MastError, MastResult, NotificationFailure, PolicyEffect, PolicyRule,
+    PolicyRuleId, QuickDecisionAction, Scrubbed, SecretString, Service, UserId, Vault, VaultId,
+    VaultLockPolicy, canonical_json_string,
 };
 use mast_crypto::Key256;
 use mast_store::{ApprovalDecision, ApprovalOutcome, ReviewedCall, Store};
@@ -333,7 +333,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             summary_args,
             may_hold,
         } = input;
-        let shown_capability = Scrubbed::by_policy(mast_policy::safe_capability(&capability));
+        let shown_capability = Scrubbed::capability(&capability);
         let target = CallTarget {
             agent: &agent,
             vault: &vault,
@@ -958,7 +958,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                                 recipient: user_id,
                                 channel: &channel.id,
                                 approval: &approval.id,
-                                detail: "channel config could not be decrypted",
+                                failure: NotificationFailure::ChannelUnreadable,
                             }
                             .at(now_ms),
                         )
@@ -1014,20 +1014,25 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 if alert.expires_at <= mast_core::now_ms() {
                     return;
                 }
+                // Neither the log nor the Audit Event quotes the dispatcher.
                 let failure = match dispatcher.send(&config, &alert).await {
                     Ok(result) if result.delivered => None,
-                    Ok(result) => Some(result.detail),
-                    Err(error) => Some(error.to_string()),
+                    Ok(result) => Some(
+                        result
+                            .status
+                            .map_or(NotificationFailure::Other, NotificationFailure::Refused),
+                    ),
+                    Err(error) => Some(NotificationFailure::from_error(&error)),
                 };
-                if let Some(detail) = failure {
-                    tracing::warn!(channel_id = %channel.id, %detail, "approval alert delivery failed");
+                if let Some(failure) = failure {
+                    tracing::warn!(channel_id = %channel.id, %failure, "approval alert delivery failed");
                     let _ = store
                         .append_audit_event(
                             AuditRecord::ChannelDeliveryFailed {
                                 recipient: &user_id,
                                 channel: &channel.id,
                                 approval: &approval_id,
-                                detail: &detail,
+                                failure,
                             }
                             .at(now_ms),
                         )

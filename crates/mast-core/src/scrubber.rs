@@ -8,9 +8,12 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use mast_core::{AuditRedactionMode, CREDENTIAL_PREFIXES};
 use regex::Regex;
 use serde_json::{Map, Value};
+
+use crate::capability_pattern::escaped_literal;
+use crate::domain::AuditRedactionMode;
+use crate::secret::CREDENTIAL_PREFIXES;
 
 const REDACTED: &str = "[REDACTED]";
 /// Stands in for all fields whose names are not well known.
@@ -25,6 +28,7 @@ const MAX_COUNT: u64 = 1_000_000;
 const MAX_HOST_CHARS: usize = 100;
 /// The longest tool or prompt name that MCP recommends.
 const MAX_NAME_CHARS: usize = 128;
+const HTTP_METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
 
 /// Counts and positions, shown if they are small whole numbers.
 #[rustfmt::skip]
@@ -115,6 +119,38 @@ static DNS_ZONE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid DNS zone pattern")
 });
 
+/// What an Agent chose, reduced to what may be kept for good.
+///
+/// Only the scrubber makes one, so whoever holds one knows that it ran:
+///
+/// ```compile_fail,E0423
+/// use mast_core::Scrubbed;
+/// let args = serde_json::json!({ "body": "private" });
+/// Scrubbed(args);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scrubbed<T>(T);
+
+impl Scrubbed<String> {
+    /// See [`safe_capability`].
+    pub fn capability(exact: &str) -> Self {
+        Self(safe_capability(exact))
+    }
+}
+
+impl Scrubbed<Value> {
+    /// See [`scrub_arguments`].
+    pub fn arguments(args: &Value, mode: AuditRedactionMode) -> Self {
+        Self(scrub_arguments(args, mode))
+    }
+}
+
+impl<T> Scrubbed<T> {
+    pub fn get(&self) -> &T {
+        &self.0
+    }
+}
+
 /// Summarizes the arguments of a call for Audit Events, history and alerts. The result is
 /// bounded whatever the arguments are.
 pub fn scrub_arguments(args: &Value, mode: AuditRedactionMode) -> Value {
@@ -195,10 +231,7 @@ fn is_harmless(field: Field, value: &Value) -> bool {
     match (field, value) {
         (_, Value::Bool(_) | Value::Null) => true,
         (Field::Count, Value::Number(number)) => number.as_u64().is_some_and(|n| n <= MAX_COUNT),
-        (Field::Method, Value::String(method)) => matches!(
-            method.as_str(),
-            "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE"
-        ),
+        (Field::Method, Value::String(method)) => HTTP_METHODS.contains(&method.as_str()),
         (Field::Zone, Value::String(zone)) => {
             zone.len() <= MAX_ZONE_CHARS && DNS_ZONE.is_match(zone) && !SECRET_VALUE.is_match(zone)
         }
@@ -248,10 +281,52 @@ pub fn safe_capability(capability: &str) -> String {
     } else if ordinary {
         capability.to_owned()
     } else {
-        format!(
-            "{prefix}[unusual name: {}]",
-            counted(name.chars().count(), "char")
-        )
+        format!("{prefix}{}", unusual_name(name))
+    }
+}
+
+/// The form of a Policy Rule's capability for Audit Events. A rule can name a private resource,
+/// above all one that was promoted from an approved call.
+///
+/// A rule for one name has the form of [`safe_capability`] for that name. A pattern stays as it
+/// is if it is made of ordinary names, but not if it could spell out part of a URI. HTTP rules
+/// keep their method, and their path only if it is all wildcards.
+pub fn safe_rule_capability(pattern: &str) -> String {
+    let only_wildcards = |text: &str| text.bytes().all(|b| b == b'*' || b == b'/');
+    if let Some((method, path)) = pattern.split_once(' ')
+        && path.starts_with('/')
+        && HTTP_METHODS.contains(&method)
+    {
+        return if only_wildcards(path) {
+            pattern.to_owned()
+        } else {
+            format!("{method} /[redacted]")
+        };
+    }
+    if let Some(name) = escaped_literal(pattern) {
+        return safe_capability(&name);
+    }
+    if let Some(uri) = pattern.strip_prefix("resource:") {
+        return if only_wildcards(uri) {
+            pattern.to_owned()
+        } else {
+            safe_capability(pattern)
+        };
+    }
+    let (prefix, names) = match pattern.strip_prefix("prompt:") {
+        Some(names) => ("prompt:", names),
+        None => ("", pattern),
+    };
+    let ordinary = names.len() <= MAX_NAME_CHARS
+        && names
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.*?[]{},!".contains(&b));
+    if SECRET_VALUE.is_match(names) {
+        format!("{prefix}{REDACTED}")
+    } else if ordinary {
+        pattern.to_owned()
+    } else {
+        format!("{prefix}{}", unusual_name(names))
     }
 }
 
@@ -264,6 +339,10 @@ pub fn rescrub_capability(stored: &str) -> String {
     } else {
         safe_capability(stored)
     }
+}
+
+fn unusual_name(name: &str) -> String {
+    format!("[unusual name: {}]", counted(name.chars().count(), "char"))
 }
 
 fn counted(count: usize, what: &str) -> String {

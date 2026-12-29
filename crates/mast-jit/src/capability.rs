@@ -20,7 +20,7 @@ use mast_core::{
     MastError, MastResult, PolicyRule, Scrubbed, SecretString, Service, Vault,
 };
 use mast_crypto::VaultKeyRing;
-use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy, safe_capability, scrub_arguments};
+use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy};
 use mast_store::{LeaseClaim, LeaseRef, Store};
 use serde_json::Value;
 
@@ -150,15 +150,6 @@ pub enum Denial {
     CredentialUnavailable(MastError),
 }
 
-/// The record of a call that nothing has been decided about, with all that the Agent chose
-/// scrubbed.
-pub fn undecided_call(capability: &str, args: &Value, mode: AuditRedactionMode) -> CallRecord {
-    CallRecord::undecided(
-        Scrubbed::by_policy(safe_capability(capability)),
-        Scrubbed::by_policy(scrub_arguments(args, mode)),
-    )
-}
-
 /// Decides `call`, claiming a Lease or asking a human through `jit` where that is needed, and
 /// records the outcome.
 ///
@@ -195,7 +186,7 @@ pub async fn decide_capability<S: Store + ?Sized, T>(
             .unwrap_or_default(),
         shown,
         redaction: call.service.audit_redaction_mode,
-        record: undecided_call(call.capability, shown, call.service.audit_redaction_mode),
+        record: CallRecord::undecided(call.capability, shown, call.service.audit_redaction_mode),
         credential_id: None,
     };
     decision.run(jit, prepare).await
@@ -698,7 +689,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             && mode != self.redaction
         {
             self.redaction = mode;
-            self.record.arguments = Scrubbed::by_policy(scrub_arguments(self.shown, mode));
+            self.record.arguments = Scrubbed::arguments(self.shown, mode);
         }
         Ok(())
     }

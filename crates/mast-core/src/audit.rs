@@ -1,4 +1,4 @@
-//! Every Audit Event that MAST's server, gateway, brokers and approvals record.
+//! Every Audit Event that MAST records.
 //!
 //! An [`AuditRecord`] variant names something that happened and borrows the domain objects it
 //! happened to. What is stored about it is decided only here: the event name, the decision, whom
@@ -14,9 +14,20 @@
 //! AuditRecord::CliLoginDenied { user: &user, label: Some(&password) };
 //! ```
 //!
-//! What an Agent chose, such as the arguments of a call, has to be [`Scrubbed`] first. Reasons
-//! are `&'static str`, so they cannot quote a request. Objects with secret fields, such as an
-//! [`AgentToken`], are taken whole, and only their harmless fields are read. `Debug` shows what
+//! What an Agent chose, such as the arguments of a call, is [`Scrubbed`], which only the scrubber
+//! can make:
+//!
+//! ```compile_fail,E0308
+//! # use mast_core::{AuditRedactionMode, CallArgs, CallRecord};
+//! let args = CallArgs::new(serde_json::json!({ "body": "private" }));
+//! let mode = AuditRedactionMode::TruncatedScrubbed;
+//! let mut record = CallRecord::undecided("send_mail", args.value(), mode);
+//! record.arguments = args.value().clone();
+//! ```
+//!
+//! Capabilities and tool names inside other objects, such as Policy Rules, are scrubbed here.
+//! Reasons are `&'static str`, so they cannot quote a request. Objects with secret fields, such as
+//! an [`AgentToken`], are taken whole, and only their harmless fields are read. `Debug` shows what
 //! would be stored and nothing else.
 //!
 //! [`AuditRecord::at`] renders the row that `AuditRepo` links into the `SHA-512` hash chain. The
@@ -26,34 +37,21 @@
 //! [`SecretString`]: crate::SecretString
 //! [`CallArgs`]: crate::CallArgs
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::call_args::CallArgsLimit;
-use crate::crypto_types::CryptoSuiteId;
+use crate::crypto_types::{CryptoSuiteId, WrapperKind};
 use crate::domain::*;
+use crate::error::MastError;
 use crate::id::*;
+use crate::scrubber::{Scrubbed, rescrub_capability, safe_capability, safe_rule_capability};
 
 /// Of User keypairs and Recovery Kits.
 const PQ_SUITE: CryptoSuiteId = CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1;
-
-/// Something an Agent chose, reduced to what may be kept for good.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Scrubbed<T>(T);
-
-impl<T> Scrubbed<T> {
-    /// `value` must come from `mast_policy::scrub_arguments` or `mast_policy::safe_capability`.
-    /// This crate cannot call them, so each use of this is a promise to have done so.
-    pub fn by_policy(value: T) -> Self {
-        Self(value)
-    }
-
-    pub fn get(&self) -> &T {
-        &self.0
-    }
-}
 
 /// What Audit Events say about a call: its scrubbed form and what decided it.
 #[derive(Clone, Debug)]
@@ -68,11 +66,12 @@ pub struct CallRecord {
 }
 
 impl CallRecord {
-    /// For a call that nothing has been decided about.
-    pub fn undecided(capability: Scrubbed<String>, arguments: Scrubbed<Value>) -> Self {
+    /// For a call that nothing has been decided about. Takes it as the Agent made it, and keeps
+    /// only the scrubbed form.
+    pub fn undecided(capability: &str, args: &Value, mode: AuditRedactionMode) -> Self {
         Self {
-            capability,
-            arguments,
+            capability: Scrubbed::capability(capability),
+            arguments: Scrubbed::arguments(args, mode),
             matched_rule: None,
             lease: None,
             approval: None,
@@ -161,6 +160,14 @@ pub enum RecoveryCodeUse {
     RegenerateCodes,
 }
 
+/// The second factor someone tried to log in with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginFactor {
+    /// From an authenticator app, or a recovery code.
+    Code,
+    Passkey,
+}
+
 /// What a second factor was refused for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MfaFailure {
@@ -168,8 +175,7 @@ pub enum MfaFailure {
         reason: &'static str,
         /// Before the login has to start over.
         attempts_remaining: u8,
-        /// Whether the factor was a Passkey rather than a code.
-        passkey: bool,
+        factor: LoginFactor,
     },
     LoginLockedOut,
     Enroll,
@@ -191,14 +197,77 @@ pub enum RotatedCredential {
     SshCa,
 }
 
-/// Names of tools that a catalog sync found different.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+/// Why an alert did not arrive. Dispatchers and receivers can say anything about it, URLs and
+/// tokens included, so none of their words are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationFailure {
+    /// The stored channel cannot be decrypted.
+    ChannelUnreadable,
+    ChannelInvalid,
+    /// The channel's egress policy does not allow the receiver's address.
+    AddressBlocked,
+    Unreachable,
+    /// The receiver answered with this HTTP status.
+    Refused(u16),
+    Other,
+}
+
+impl NotificationFailure {
+    /// Looks only at the kind of `error`.
+    pub fn from_error(error: &MastError) -> Self {
+        match error {
+            MastError::Validation(_) => Self::ChannelInvalid,
+            MastError::Forbidden(_) => Self::AddressBlocked,
+            MastError::Upstream(_) => Self::Unreachable,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl fmt::Display for NotificationFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ChannelUnreadable => "channel config could not be decrypted",
+            Self::ChannelInvalid => "channel config is invalid",
+            Self::AddressBlocked => "receiver address is blocked by the egress policy",
+            Self::Unreachable => "receiver could not be reached",
+            Self::Refused(status) => {
+                return write!(f, "receiver responded with HTTP {status}");
+            }
+            Self::Other => "alert could not be delivered",
+        })
+    }
+}
+
+/// Exact names of tools that a catalog sync found different. Audit Events and `Debug` only get
+/// their safe form: the upstream chooses them.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CatalogChanges {
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub changed: Vec<String>,
     /// Whether a list was cut.
     pub truncated: bool,
+}
+
+impl CatalogChanges {
+    fn meta(&self) -> Value {
+        let safe = |names: &[String]| -> Value {
+            names.iter().map(|name| safe_capability(name)).collect()
+        };
+        json!({
+            "added": safe(&self.added),
+            "removed": safe(&self.removed),
+            "changed": safe(&self.changed),
+            "truncated": self.truncated,
+        })
+    }
+}
+
+impl fmt::Debug for CatalogChanges {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CatalogChanges").field(&self.meta()).finish()
+    }
 }
 
 /// What a User asked to edit about a Grant.
@@ -294,6 +363,12 @@ pub enum AuditRecord<'a> {
     MfaDisabled {
         user: &'a UserId,
         verified_by: MfaFactor,
+    },
+    /// With `mast` on the server itself.
+    MfaDisabledOffline {
+        user: &'a User,
+        /// Whether there was anything to disable.
+        changed: bool,
     },
     MfaVerified {
         user: &'a UserId,
@@ -420,6 +495,18 @@ pub enum AuditRecord<'a> {
         /// Whether MAST made the keypair, and so showed its secret half once.
         generated_keypair: bool,
     },
+    /// With `mast` on the server itself, which knows no User.
+    RecoveryKitExportedOffline {
+        vault: &'a Vault,
+        generated_keypair: bool,
+    },
+    /// A Recovery Kit restored the Vault Key, with `mast` on the server itself.
+    VaultRecovered {
+        vault: &'a Vault,
+        /// What the Vault Key is wrapped with from now on.
+        wrapper_kind: WrapperKind,
+        verified_credentials: usize,
+    },
     VaultMemberAdded {
         actor: &'a UserId,
         member: &'a VaultMember,
@@ -511,8 +598,7 @@ pub enum AuditRecord<'a> {
         recipient: &'a UserId,
         channel: &'a NotificationChannelId,
         approval: &'a ApprovalRequestId,
-        /// From the dispatcher, which leaves out URLs and secrets.
-        detail: &'a str,
+        failure: NotificationFailure,
     },
 
     // Inbound OAuth 2.1
@@ -645,6 +731,7 @@ pub enum AuditRecord<'a> {
 const AUTH_DENIED: &str = "auth.denied";
 const CHECKOUT: &str = "secret.break_glass_checkout";
 const HTTP_PROXY_CALL: &str = "http.proxy_call";
+const RECOVERY_KIT_EXPORTED: &str = "vault.recovery_kit_exported";
 const VAULT_UNLOCKED: &str = "vault.unlocked";
 const VAULT_UNLOCK_FAILED: &str = "vault.unlock_failed";
 
@@ -672,7 +759,7 @@ impl AuditRecord<'_> {
             vault_id: scope.vault.cloned(),
             service_id: scope.service.cloned(),
             credential_id: scope.credential.cloned(),
-            capability: scope.capability.map(str::to_owned),
+            capability: scope.capability.map(Cow::into_owned),
             decision,
             reason: reason.to_owned(),
             sanitized_meta_json: meta.to_string(),
@@ -857,6 +944,13 @@ impl AuditRecord<'_> {
                 scope: Scope::user(user),
                 meta: json!({ "verified_by": verified_by.as_str() }),
             },
+            Self::MfaDisabledOffline { user, changed } => Row {
+                event_type: "mfa.disabled_offline",
+                decision: Info,
+                reason: "2FA and strong-auth login policy disabled offline (CLI break-glass)",
+                scope: Scope::cli(&user.id),
+                meta: json!({ "username": user.username, "changed": changed }),
+            },
             Self::MfaVerified { user, by } => {
                 let (reason, meta) = match by {
                     MfaVerification::Totp {
@@ -886,13 +980,13 @@ impl AuditRecord<'_> {
                     MfaFailure::LoginRefused {
                         reason,
                         attempts_remaining,
-                        passkey,
+                        factor,
                     } => {
                         let mut meta = json!({
                             "flow": "login",
                             "challenge_attempts_remaining": attempts_remaining,
                         });
-                        if passkey {
+                        if factor == LoginFactor::Passkey {
                             meta["method"] = "passkey".into();
                         }
                         (reason, meta)
@@ -1188,13 +1282,40 @@ impl AuditRecord<'_> {
                 vault,
                 generated_keypair,
             } => Row {
-                event_type: "vault.recovery_kit_exported",
+                event_type: RECOVERY_KIT_EXPORTED,
                 decision: Info,
                 reason: "hybrid ML-KEM-768 + X25519 recovery kit exported",
                 scope: Scope::user(actor).vault(vault),
                 meta: json!({
                     "suite_id": PQ_SUITE.as_str(),
                     "generated_keypair": generated_keypair,
+                }),
+            },
+            Self::RecoveryKitExportedOffline {
+                vault,
+                generated_keypair,
+            } => Row {
+                event_type: RECOVERY_KIT_EXPORTED,
+                decision: Info,
+                reason: "hybrid ML-KEM-768 + X25519 recovery kit exported (CLI)",
+                scope: Scope::cli(&vault.owner_user_id).vault(&vault.id),
+                meta: json!({
+                    "suite_id": PQ_SUITE.as_str(),
+                    "generated_keypair": generated_keypair,
+                }),
+            },
+            Self::VaultRecovered {
+                vault,
+                wrapper_kind,
+                verified_credentials,
+            } => Row {
+                event_type: "vault.recovered",
+                decision: Info,
+                reason: "vault key restored from hybrid PQ recovery kit (CLI)",
+                scope: Scope::cli(&vault.owner_user_id).vault(&vault.id),
+                meta: json!({
+                    "wrapper_kind": wrapper_kind.as_str(),
+                    "verified_credentials": verified_credentials,
                 }),
             },
             Self::VaultMemberAdded {
@@ -1310,7 +1431,7 @@ impl AuditRecord<'_> {
                 decision: Info,
                 reason: "upstream tool catalog synced",
                 scope: Scope::user(actor).service(service),
-                meta: json!({ "tool_count": tool_count, "changes": changes }),
+                meta: json!({ "tool_count": tool_count, "changes": changes.meta() }),
             },
             Self::CredentialRotated {
                 actor,
@@ -1420,7 +1541,7 @@ impl AuditRecord<'_> {
                 recipient,
                 channel,
                 approval,
-                detail,
+                failure,
             } => Row {
                 event_type: "notification.delivery_failed",
                 decision: Error,
@@ -1429,7 +1550,11 @@ impl AuditRecord<'_> {
                     owner: Some(recipient),
                     ..Scope::unknown(ActorKind::System)
                 },
-                meta: json!({ "channel_id": channel, "approval_id": approval, "detail": detail }),
+                meta: json!({
+                    "channel_id": channel,
+                    "approval_id": approval,
+                    "detail": failure.to_string(),
+                }),
             },
 
             Self::InboundClientRegistered { client } => Row {
@@ -1467,7 +1592,7 @@ impl AuditRecord<'_> {
                 event_type: "approval.requested",
                 decision: Ask,
                 reason: "approval required",
-                scope: Scope::call(target).capability(&approval.capability),
+                scope: Scope::call(target).capability(rescrub_capability(&approval.capability)),
                 meta: json!({
                     "approval_id": approval.id,
                     "grant_id": approval.grant_id,
@@ -1484,7 +1609,7 @@ impl AuditRecord<'_> {
                 event_type: "approval.args_too_large",
                 decision: Deny,
                 reason: "arguments are too large for approval",
-                scope: Scope::call(target).capability(capability.get()),
+                scope: Scope::call(target).capability(capability.get().as_str()),
                 meta: json!({ "grant_id": grant, "limit": limit.to_string() }),
             },
             Self::ApprovalCooldownBlocked {
@@ -1496,7 +1621,7 @@ impl AuditRecord<'_> {
                 event_type: "approval.cooldown_blocked",
                 decision: Deny,
                 reason: "identical call denied during cooldown",
-                scope: Scope::call(target).capability(capability.get()),
+                scope: Scope::call(target).capability(capability.get().as_str()),
                 meta: json!({
                     "grant_id": denied.grant_id,
                     "denied_approval_id": denied.id,
@@ -1513,7 +1638,7 @@ impl AuditRecord<'_> {
                 event_type: "approval.rate_limited",
                 decision: Deny,
                 reason: "too many pending approval requests for grant",
-                scope: Scope::call(target).capability(capability.get()),
+                scope: Scope::call(target).capability(capability.get().as_str()),
                 meta: json!({
                     "grant_id": grant.id,
                     "pending": pending,
@@ -1584,7 +1709,7 @@ impl AuditRecord<'_> {
                     reason,
                     scope: Scope::call(target)
                         .credential(credential)
-                        .capability(record.capability.get()),
+                        .capability(record.capability.get().as_str()),
                     meta: record.metadata(),
                 }
             }
@@ -1599,7 +1724,7 @@ impl AuditRecord<'_> {
                 reason,
                 scope: Scope::call(target)
                     .credential(credential)
-                    .capability(record.capability.get()),
+                    .capability(record.capability.get().as_str()),
                 meta: record.metadata(),
             },
             Self::CheckoutRefused {
@@ -1614,7 +1739,7 @@ impl AuditRecord<'_> {
                     event_type: CHECKOUT,
                     decision: Deny,
                     reason: code,
-                    scope: Scope::call(target).capability(record.capability.get()),
+                    scope: Scope::call(target).capability(record.capability.get().as_str()),
                     meta,
                 }
             }
@@ -1773,7 +1898,7 @@ struct Scope<'a> {
     vault: Option<&'a VaultId>,
     service: Option<&'a ServiceId>,
     credential: Option<&'a CredentialId>,
-    capability: Option<&'a str>,
+    capability: Option<Cow<'a, str>>,
 }
 
 impl<'a> Scope<'a> {
@@ -1795,6 +1920,15 @@ impl<'a> Scope<'a> {
             actor_id: Some(id.as_str()),
             owner: Some(id),
             ..Self::unknown(ActorKind::User)
+        }
+    }
+
+    /// Whoever runs `mast` on the server itself.
+    fn cli(owner: &'a UserId) -> Self {
+        Self {
+            actor_id: Some("mast-cli"),
+            owner: Some(owner),
+            ..Self::unknown(ActorKind::System)
         }
     }
 
@@ -1820,7 +1954,7 @@ impl<'a> Scope<'a> {
             service: Some(&approval.service_id),
             ..Self::user(by)
                 .vault(&vault.id)
-                .capability(&approval.capability)
+                .capability(rescrub_capability(&approval.capability))
         }
     }
 
@@ -1850,9 +1984,10 @@ impl<'a> Scope<'a> {
         Self { credential, ..self }
     }
 
-    fn capability(self, capability: &'a str) -> Self {
+    /// `capability` must be safe to keep.
+    fn capability(self, capability: impl Into<Cow<'a, str>>) -> Self {
         Self {
-            capability: Some(capability),
+            capability: Some(capability.into()),
             ..self
         }
     }
@@ -1885,11 +2020,16 @@ fn grant_meta(grant: &Grant) -> Value {
     })
 }
 
-/// Without constraints: Users write argument values into them.
+/// Capabilities in their safe form, and no constraints: Users write argument values into them.
 fn rules_meta(rules: &[PolicyRule]) -> Value {
     rules
         .iter()
-        .map(|rule| json!({ "capability": rule.capability, "effect": rule.effect.as_str() }))
+        .map(|rule| {
+            json!({
+                "capability": safe_rule_capability(&rule.capability),
+                "effect": rule.effect.as_str(),
+            })
+        })
         .collect()
 }
 

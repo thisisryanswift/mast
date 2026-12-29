@@ -5,7 +5,7 @@ use mast_core::*;
 use mast_crypto::VaultKeyRing;
 use mast_jit::{
     CapabilityCall, CapabilityDecision, CredentialUse, Denial, JitApprovalHook, PendingApproval,
-    PreparedCredential, Unprepared, decide_capability, undecided_call,
+    PreparedCredential, Unprepared, decide_capability,
 };
 use mast_store::Store;
 use serde::{Deserialize, Serialize};
@@ -237,7 +237,7 @@ impl<S: Store> GenericSecretBroker<S> {
         let refused = AuditRecord::CheckoutRefused {
             target: access.target(),
             code: error.api_code(),
-            record: &undecided_call(CAPABILITY, summary, mode),
+            record: &CallRecord::undecided(CAPABILITY, summary, mode),
         };
         let now = mast_core::now_ms().max(access.now_ms);
         self.store.append_audit_event(refused.at(now)).await?;

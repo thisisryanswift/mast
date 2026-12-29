@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 
+use mast_core::capability_pattern::escaped_literal;
 use mast_core::{Grant, GrantStatus, PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction};
 use serde::Serialize;
 
-use crate::evaluator::{Constraints, escape_capability, escaped_literal, is_glob, precedence};
+use crate::evaluator::{Constraints, escape_capability, is_glob, precedence};
 use crate::predicate::Predicate;
 use crate::presets::is_reserved_tool_name;
 

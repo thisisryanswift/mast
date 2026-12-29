@@ -1343,3 +1343,80 @@ async fn a_slow_sync_never_replaces_the_result_of_a_newer_one() {
         assert_eq!(catalog[0]["annotations"]["readOnlyHint"], false);
     }
 }
+
+/// Policy Rules and catalogs keep exact names, because calls are matched against them. Audit
+/// Events are kept for good, so they only get the safe form.
+#[tokio::test]
+async fn private_names_in_rules_and_catalogs_stay_out_of_audit_events() {
+    const PRIVATE: &str = "s3ntinel";
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
+    let pages: Pages = Arc::new(Mutex::new(vec![json!([{"name": "read"}])]));
+    let url = paged_upstream(pages.clone()).await;
+    let body = h
+        .create_service(
+            &vault,
+            json!({"slug": "paged", "display_name": "Paged", "service_kind": "mcp_remote",
+                   "upstream_url": &url, "mcp_transport": "streamable_http", "auth_mode": "none"}),
+        )
+        .await;
+    let service = id_of(&body);
+    let agent = h.create_agent("bot").await;
+
+    // As "Promote to Allow" would save them.
+    let exact = format!("resource:https://docs.example.com/{PRIVATE}/plan\\?token={PRIVATE}");
+    let free_text = format!("the {PRIVATE} plan");
+    let rules = |effect: &str| {
+        json!([
+            {"capability": exact, "effect": effect}, {"capability": free_text, "effect": effect},
+            {"capability": "list_*", "effect": "allow"},
+        ])
+    };
+    let audited = |effect: &str| {
+        let length = free_text.len();
+        json!([
+            {"capability": "resource:https://docs.example.com/[redacted]", "effect": effect},
+            {"capability": format!("[unusual name: {length} chars]"), "effect": effect},
+            {"capability": "list_*", "effect": "allow"},
+        ])
+    };
+    let grant = h.default_grant(&agent, &service, rules("ask")).await;
+    let sorted = |rules: &Value| {
+        let mut rules = rules.as_array().unwrap().clone();
+        rules.sort_by_key(|rule| rule["capability"].to_string());
+        rules
+    };
+    let created = h.audit_meta("grant.created").await;
+    assert_eq!(sorted(&created[0]["rules"]), sorted(&audited("ask")));
+    let body = h
+        .put_rules(&grant, json!({"rules": rules("deny")}))
+        .await
+        .expect_status(StatusCode::OK);
+    let replaced = h.audit_meta("grant.rules_replaced").await;
+    assert_eq!(sorted(&replaced[0]["rules"]), sorted(&audited("deny")));
+    // The rules themselves are exact.
+    let saved = body["grant"]["rules"].to_string();
+    assert_eq!(saved.matches(PRIVATE).count(), 3, "{saved}");
+
+    let sync = format!("/services/{service}/tools/sync");
+    h.post(&sync, json!({})).await.expect_status(StatusCode::OK);
+    let token_like = format!("ghp_{PRIVATE}");
+    *pages.lock().unwrap() = vec![json!([{"name": free_text}, {"name": token_like}])];
+    let body = h.post(&sync, json!({})).await.expect_status(StatusCode::OK);
+    assert_eq!(body["changes"]["added"], json!([free_text, token_like]));
+    *pages.lock().unwrap() = vec![json!([
+        {"name": free_text, "description": "changed"}, {"name": "read"},
+    ])];
+    h.post(&sync, json!({})).await.expect_status(StatusCode::OK);
+    let synced = h.audit_meta("service.tools_synced").await;
+    let described = format!("[unusual name: {} chars]", free_text.len());
+    assert_eq!(
+        synced[1]["changes"]["added"],
+        json!([described, "[REDACTED]"])
+    );
+    assert_eq!(synced[2]["changes"]["removed"], json!(["[REDACTED]"]));
+    assert_eq!(synced[2]["changes"]["changed"], json!([described]));
+
+    let events = h.state.store.list_all_audit_events_ordered().await.unwrap();
+    assert!(!format!("{events:?}").contains(PRIVATE));
+}

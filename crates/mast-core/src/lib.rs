@@ -1,17 +1,21 @@
 pub mod audit;
 pub mod call_args;
 pub mod canonical;
+pub mod capability_pattern;
 pub mod crypto_types;
 pub mod domain;
 pub mod error;
 pub mod hashing;
 pub mod id;
+pub mod scrubber;
+#[cfg(test)]
+mod scrubber_tests;
 pub mod secret;
 
 pub use audit::{
     AuditRecord, CallOutcome, CallRecord, CallTarget, CapabilityKind, CatalogChanges, GrantEdit,
-    LoginMethod, MfaFailure, MfaVerification, OAuthCallback, RecoveryCodeUse, RotatedCredential,
-    Scrubbed, StepUpMethod,
+    LoginFactor, LoginMethod, MfaFailure, MfaVerification, NotificationFailure, OAuthCallback,
+    RecoveryCodeUse, RotatedCredential, StepUpMethod,
 };
 pub use call_args::{
     CallArgs, CallArgsLimit, MAX_CALL_ARGS_BYTES, MAX_CALL_ARGS_DEPTH, MAX_CALL_ARGS_NODES,
@@ -28,6 +32,7 @@ pub use hashing::{
     grant_plan_digest, grant_revision, lease_capability_key, service_revision,
 };
 pub use id::*;
+pub use scrubber::Scrubbed;
 pub use secret::{
     ACTION_TOKEN_PREFIX, AGENT_TOKEN_PREFIX, CREDENTIAL_PREFIXES, INVITE_TOKEN_PREFIX,
     PQ_SECRET_KEY_PREFIX, SecretBytes, SecretString,

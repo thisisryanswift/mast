@@ -68,8 +68,13 @@ impl LoginAttempt {
     }
 
     /// Records a wrong answer and returns what to answer: `refusal`, or that the challenge is
-    /// over if this was the last attempt. `passkey` is whether the factor was one.
-    pub async fn refuse(self, reason: &'static str, passkey: bool, refusal: ApiError) -> ApiError {
+    /// over if this was the last attempt. `factor` is what was tried.
+    pub async fn refuse(
+        self,
+        reason: &'static str,
+        factor: LoginFactor,
+        refusal: ApiError,
+    ) -> ApiError {
         let remaining = self.lease.fail();
         let audited = self
             .state
@@ -78,7 +83,7 @@ impl LoginAttempt {
                 failure: MfaFailure::LoginRefused {
                     reason,
                     attempts_remaining: remaining,
-                    passkey,
+                    factor,
                 },
             })
             .await;

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use mast_core::capability_pattern::{GLOB_METACHARACTERS, escaped_literal};
 use mast_core::{
     EphemeralLease, Grant, LeaseId, PolicyEffect, PolicyRule, PolicyRuleId, UnknownToolAction,
     compute_call_hash,
@@ -152,22 +153,6 @@ pub fn capability_matches(pattern: &str, capability: &str) -> bool {
         Some(literal) => literal == capability,
         None => pattern == capability || glob_match::glob_match(pattern, capability),
     }
-}
-
-const GLOB_METACHARACTERS: &[char] = &['*', '?', '[', ']', '{', '}', '!', '\\'];
-
-/// The one capability `pattern` stands for if it is an [`escape_capability`] result.
-pub(crate) fn escaped_literal(pattern: &str) -> Option<String> {
-    let mut literal = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        literal.push(match c {
-            '\\' => chars.next().filter(|c| GLOB_METACHARACTERS.contains(c))?,
-            c if GLOB_METACHARACTERS.contains(&c) => return None,
-            c => c,
-        });
-    }
-    Some(literal)
 }
 
 /// Whether `pattern` can match capabilities other than one exact name.

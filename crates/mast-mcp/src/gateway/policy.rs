@@ -4,7 +4,7 @@ use mast_access::agent::bearer_token;
 use mast_core::*;
 use mast_jit::{
     CapabilityCall, CapabilityDecision, CredentialUse, Denial, PendingApproval, PreparedCredential,
-    decide_capability, undecided_call,
+    decide_capability,
 };
 use mast_policy::is_reserved_tool_name;
 use mast_store::Store;
@@ -62,7 +62,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 target: access.target(),
                 credential: None,
                 outcome: CallOutcome::Denied(reason),
-                record: &undecided_call(&capability, &args, mode),
+                record: &CallRecord::undecided(&capability, &args, mode),
             };
             self.store
                 .append_audit_event(refused.at(req.now_ms))

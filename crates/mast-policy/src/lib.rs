@@ -6,7 +6,6 @@ pub mod mcp_filter;
 mod predicate;
 pub mod presets;
 pub mod scopes;
-pub mod scrubber;
 
 pub use access::{
     Change, Limits, PolicyAccess, PolicyDiff, PolicyView, RuleChange, RuleEntry, RuleIndex,
@@ -19,6 +18,7 @@ pub use evaluator::{
     evaluate_policy, is_glob, validate_constraints_json,
 };
 pub use mast_core::compute_call_hash;
+pub use mast_core::scrubber;
 pub use mcp_filter::filter_tools_for_grant;
 pub use presets::{
     ClassificationSource, GrantPreset, HTTP_READ_ONLY_RULES, MAX_CAPABILITY_BYTES, ReviewFlag,
@@ -26,7 +26,9 @@ pub use presets::{
     printable_name,
 };
 pub use scopes::is_sensitive_scope;
-pub use scrubber::{rescrub_capability, rescrub_summary, safe_capability, scrub_arguments};
+pub use scrubber::{
+    rescrub_capability, rescrub_summary, safe_capability, safe_rule_capability, scrub_arguments,
+};
 
 #[cfg(test)]
 mod access_tests;

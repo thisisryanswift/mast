@@ -15,8 +15,9 @@ async fn typed_records_are_chained_exactly_as_rendered() {
         service: &f.service,
     };
     let record = CallRecord::undecided(
-        Scrubbed::by_policy("list_zones".into()),
-        Scrubbed::by_policy(serde_json::json!({ "limit": 5 })),
+        "list_zones",
+        &serde_json::json!({ "limit": 5 }),
+        AuditRedactionMode::TruncatedScrubbed,
     );
     let rendered = [
         AuditRecord::VaultUnlocked {

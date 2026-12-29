@@ -235,14 +235,14 @@ fn world() -> World {
         },
         session: SessionId::from("session-1"),
         record: CallRecord {
-            capability: Scrubbed::by_policy("list_zones".into()),
-            arguments: Scrubbed::by_policy(json!({ "limit": 5 })),
             matched_rule: Some(PolicyRuleId::from("rule-1")),
-            lease: None,
-            approval: None,
-            credential_error: None,
+            ..CallRecord::undecided(
+                "list_zones",
+                &json!({ "limit": 5 }),
+                AuditRedactionMode::TruncatedScrubbed,
+            )
         },
-        capability: Scrubbed::by_policy("delete_zone".into()),
+        capability: Scrubbed::capability("delete_zone"),
         changes: CatalogChanges {
             added: vec!["a".into()],
             removed: vec![],
@@ -381,11 +381,12 @@ variants! {
     SetupCompleted UserPqKeyCreated LoggedIn OidcLoggedIn PasswordLoginDenied
     PasswordOnlyLoginDenied OidcLoginDenied AgentTokenDenied StepUpVerified StepUpFailed
     PasswordChanged PasswordChangeFailed PasskeyRegistered PasskeyDeleted CliLoginApproved
-    CliLoginDenied MfaEnrolled MfaDisabled MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
+    CliLoginDenied MfaEnrolled MfaDisabled MfaDisabledOffline MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
     RecoveryCodeUsed RecoveryCodesRegenerated InviteCreated InviteDeleted UserRegistered
     AgentCreated AgentDeleted AgentTokenCreated AgentTokenRevoked VaultCreated VaultUpdated
     VaultDeleted VaultLocked VaultUnlocked VaultUnlockFailed VaultUnlockedForApproval
     VaultUnlockFailedForApproval VaultPanicLocked VaultKeyRotated RecoveryKitExported
+    RecoveryKitExportedOffline VaultRecovered
     VaultMemberAdded VaultMemberUpdated VaultMemberRemoved ServiceCreated ServiceUpdated
     ServiceDeleted ServiceOAuthConnected ServiceToolsSynced CredentialRotated GrantCreated
     GrantEdited GrantDeleted BundleCreated BundleUpdated BundleDeleted ChannelCreated
@@ -413,6 +414,7 @@ fn every_variant_is_stored_under_its_canonical_name_decision_and_metadata() {
     second_factors(&w, seen);
     management(&w, seen);
     vaults(&w, seen);
+    offline(&w, seen);
     services_and_grants(&w, seen);
     approvals(&w, seen);
     calls(&w, seen);
@@ -747,19 +749,19 @@ fn second_factors(w: &World, seen: &mut BTreeSet<&'static str>) {
             ("mfa.recovery_code_used", Info, reason, user(), meta),
         );
     }
-    let refused = |passkey| MfaFailure::LoginRefused {
+    let refused = |factor| MfaFailure::LoginRefused {
         reason: "invalid MFA verification code",
         attempts_remaining: 4,
-        passkey,
+        factor,
     };
     for (failure, reason, meta) in [
         (
-            refused(false),
+            refused(LoginFactor::Code),
             "invalid MFA verification code",
             json!({ "flow": "login", "challenge_attempts_remaining": 4 }),
         ),
         (
-            refused(true),
+            refused(LoginFactor::Passkey),
             "invalid MFA verification code",
             json!({
                 "flow": "login", "challenge_attempts_remaining": 4, "method": "passkey",
@@ -1005,7 +1007,7 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
             recipient: actor,
             channel: &w.channel.id,
             approval: &w.approval.id,
-            detail: "HTTP 500",
+            failure: NotificationFailure::Refused(500),
         },
         (
             "notification.delivery_failed",
@@ -1016,7 +1018,8 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
                 ..user()
             },
             json!({
-                "channel_id": "channel-1", "approval_id": "approval-1", "detail": "HTTP 500",
+                "channel_id": "channel-1", "approval_id": "approval-1",
+                "detail": "receiver responded with HTTP 500",
             }),
         ),
     );
@@ -1245,6 +1248,60 @@ fn vaults(w: &World, seen: &mut BTreeSet<&'static str>) {
             "vault member removed",
             on_vault(),
             json!({ "user_id": "user-2" }),
+        ),
+    );
+}
+
+fn offline(w: &World, seen: &mut BTreeSet<&'static str>) {
+    let cli = |owner| Scope {
+        actor: Some(("system", Some("mast-cli"))),
+        owner: Some(owner),
+        ..Scope::default()
+    };
+    check(
+        seen,
+        AuditRecord::RecoveryKitExportedOffline {
+            vault: &w.vault,
+            generated_keypair: true,
+        },
+        (
+            "vault.recovery_kit_exported",
+            Info,
+            "hybrid ML-KEM-768 + X25519 recovery kit exported (CLI)",
+            cli("owner-1").vault(),
+            json!({
+                "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str(),
+                "generated_keypair": true,
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::VaultRecovered {
+            vault: &w.vault,
+            wrapper_kind: WrapperKind::MasterPassword,
+            verified_credentials: 3,
+        },
+        (
+            "vault.recovered",
+            Info,
+            "vault key restored from hybrid PQ recovery kit (CLI)",
+            cli("owner-1").vault(),
+            json!({ "wrapper_kind": "master_password", "verified_credentials": 3 }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::MfaDisabledOffline {
+            user: &w.user,
+            changed: true,
+        },
+        (
+            "mfa.disabled_offline",
+            Info,
+            "2FA and strong-auth login policy disabled offline (CLI break-glass)",
+            cli("user-1"),
+            json!({ "username": "alice", "changed": true }),
         ),
     );
 }
@@ -1995,4 +2052,191 @@ fn every_record_is_a_new_event() {
         vault: &w.vault,
     };
     assert_ne!(locked().at(NOW).id, locked().at(NOW).id);
+}
+
+/// The stored form of `record`, which must show no more in `Debug`.
+#[track_caller]
+fn stored(record: AuditRecord<'_>) -> NewAuditEvent {
+    let shown = format!("{record:?}");
+    let event = record.at(NOW);
+    for text in [shown, format!("{event:?}")] {
+        assert!(!text.contains(SECRET), "{text}");
+    }
+    event
+}
+
+fn meta(event: &NewAuditEvent) -> Value {
+    serde_json::from_str(&event.sanitized_meta_json).unwrap()
+}
+
+#[test]
+fn policy_rules_are_recorded_without_the_private_names_in_them() {
+    let w = world();
+    let capabilities = [
+        format!("resource:https://docs.example.com/{SECRET}\\?q={SECRET}"),
+        format!("resource:file:///home/{SECRET}/**"),
+        format!("GET /v1/{SECRET}/*"),
+        format!("prompt:about {SECRET}"),
+        format!("ghp_{SECRET}"),
+        "list_*".into(),
+    ];
+    let rules = capabilities.map(|capability| PolicyRule {
+        capability,
+        ..w.rule.clone()
+    });
+    let expected = json!([
+        { "capability": "resource:https://docs.example.com/[redacted]", "effect": "allow" },
+        { "capability": "resource:file:[redacted]", "effect": "allow" },
+        { "capability": "GET /[redacted]", "effect": "allow" },
+        { "capability": "prompt:[unusual name: 35 chars]", "effect": "allow" },
+        { "capability": "[REDACTED]", "effect": "allow" },
+        { "capability": "list_*", "effect": "allow" },
+    ]);
+    let created = stored(AuditRecord::GrantCreated {
+        grant: &w.grant,
+        vault: &w.vault.id,
+        cross_user: false,
+        rules: &rules,
+    });
+    assert_eq!(meta(&created)["rules"], expected);
+    let replaced = stored(AuditRecord::GrantEdited {
+        actor: &w.user.id,
+        edit: GrantEdit::Rules,
+        before: &w.grant,
+        after: &w.grant,
+        vault: &w.vault.id,
+        new_rules: Some(&rules),
+    });
+    assert_eq!(meta(&replaced)["rules"], expected);
+}
+
+#[test]
+fn catalog_changes_are_recorded_without_the_private_names_in_them() {
+    let w = world();
+    let changes = CatalogChanges {
+        added: vec!["list_zones".into(), format!("ghp_{SECRET}")],
+        removed: vec![format!("the {SECRET}")],
+        changed: vec![format!("resource:https://docs.example.com/{SECRET}")],
+        truncated: true,
+    };
+    assert!(!format!("{changes:?}").contains(SECRET));
+    // The API still reports exact names.
+    assert_eq!(json!(changes)["added"][1], format!("ghp_{SECRET}"));
+    let synced = stored(AuditRecord::ServiceToolsSynced {
+        actor: &w.user.id,
+        service: &w.service,
+        tool_count: 1,
+        changes: &changes,
+    });
+    assert_eq!(
+        meta(&synced)["changes"],
+        json!({
+            "added": ["list_zones", "[REDACTED]"],
+            "removed": ["[unusual name: 33 chars]"],
+            "changed": ["resource:https://docs.example.com/[redacted]"],
+            "truncated": true,
+        })
+    );
+}
+
+#[test]
+fn the_capability_of_an_older_approval_request_is_scrubbed_again() {
+    let w = world();
+    let approval = &ApprovalRequest {
+        capability: format!("resource:https://docs.example.com/{SECRET}?q={SECRET}"),
+        ..w.approval.clone()
+    };
+    let (by, vault) = (&w.user.id, &w.vault);
+    let decided = |approved| AuditRecord::ApprovalDecided {
+        by,
+        vault,
+        approval,
+        approved,
+        vault_unlocked: false,
+        via: DecisionVia::Session,
+    };
+    for record in [
+        decided(None),
+        decided(Some((DecisionScope::Once, &w.lease))),
+        AuditRecord::VaultUnlockedForApproval {
+            by,
+            vault,
+            approval,
+        },
+        AuditRecord::VaultUnlockFailedForApproval {
+            by,
+            vault,
+            approval,
+        },
+        AuditRecord::ApprovalRequested {
+            target: target(&w),
+            approval,
+        },
+    ] {
+        assert_eq!(
+            stored(record).capability.as_deref(),
+            Some("resource:https://docs.example.com/[redacted]")
+        );
+    }
+}
+
+#[test]
+fn a_call_record_keeps_only_the_scrubbed_call() {
+    let w = world();
+    let args = json!({ "body": SECRET, "token": SECRET, SECRET: 1, "limit": 5 });
+    for (mode, arguments) in [
+        (
+            AuditRedactionMode::TruncatedScrubbed,
+            json!({
+                "body": "[string: 29 chars]", "token": "[REDACTED]", "limit": 5,
+                "[other fields]": 1,
+            }),
+        ),
+        (
+            AuditRedactionMode::KeysOnly,
+            json!({
+                "body": "[REDACTED]", "token": "[REDACTED]", "limit": "[REDACTED]",
+                "[other fields]": 1,
+            }),
+        ),
+    ] {
+        let capability = format!("resource:https://docs.example.com/{SECRET}");
+        let record = CallRecord::undecided(&capability, &args, mode);
+        assert!(!format!("{record:?}").contains(SECRET));
+        let event = stored(AuditRecord::CapabilityDecided {
+            kind: CapabilityKind::McpResource,
+            target: target(&w),
+            credential: None,
+            outcome: CallOutcome::Allowed,
+            record: &record,
+        });
+        assert_eq!(meta(&event)["arguments"], arguments);
+        assert_eq!(
+            event.capability.as_deref(),
+            Some("resource:https://docs.example.com/[redacted]")
+        );
+    }
+}
+
+#[test]
+fn a_delivery_failure_keeps_only_what_kind_of_error_it_was() {
+    let w = world();
+    let said = || format!("https://hooks.example.com/{SECRET}");
+    for (error, detail) in [
+        (MastError::Upstream(said()), "receiver could not be reached"),
+        (
+            MastError::Forbidden(said()),
+            "receiver address is blocked by the egress policy",
+        ),
+        (MastError::Validation(said()), "channel config is invalid"),
+        (MastError::Internal(said()), "alert could not be delivered"),
+    ] {
+        let event = stored(AuditRecord::ChannelDeliveryFailed {
+            recipient: &w.user.id,
+            channel: &w.channel.id,
+            approval: &w.approval.id,
+            failure: NotificationFailure::from_error(&error),
+        });
+        assert_eq!(meta(&event)["detail"], detail);
+    }
 }

@@ -215,7 +215,7 @@ pub async fn verify_login(
         Err(VerifyFactorError::BadCode(message)) => {
             let refusal = ApiError::unauthorized(message);
             let reason = "invalid MFA verification code";
-            return Err(attempt.refuse(reason, false, refusal).await);
+            return Err(attempt.refuse(reason, LoginFactor::Code, refusal).await);
         }
     };
     let factor = SecondFactor::Code {

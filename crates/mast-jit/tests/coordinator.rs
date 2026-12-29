@@ -1449,3 +1449,94 @@ async fn a_call_that_may_not_be_held_gets_its_ticket_at_once() {
     let created = stream.recv().await.unwrap();
     assert_eq!(created.approval_id, tickets[0].approval_id);
 }
+
+/// Rows from before migration 0007 could hold the exact capability. The rules of today apply
+/// when they are read, also for the Audit Events about them.
+#[tokio::test]
+async fn deciding_an_older_request_does_not_audit_what_its_capability_gave_away() {
+    let h = harness(Options::default()).await;
+    let id = ApprovalRequestId::new();
+    let now = now_ms();
+    let older = ApprovalRequest {
+        id: id.clone(),
+        grant_id: h.grant.id.clone(),
+        agent_id: h.agent.id.clone(),
+        service_id: h.service.id.clone(),
+        approver_user_id: h.user.id.clone(),
+        capability: "resource:https://docs.example.com/s3ntinel/plan?token=s3ntinel".into(),
+        call_hash: vec![7; 64],
+        sanitized_args_json: "{}".into(),
+        full_args_enc: None,
+        status: ApprovalStatus::Pending,
+        decision_scope: None,
+        decided_by_user_id: None,
+        decided_at: None,
+        consumed_at: None,
+        expires_at: now + 60_000,
+        created_at: now,
+    };
+    h.store
+        .create_approval_request(&older, h.service.upstream_url.as_deref())
+        .await
+        .unwrap();
+    h.coordinator
+        .decide_approval(h.decide(&id, DecisionAction::Deny), now_ms())
+        .await
+        .unwrap();
+    let events = h.store.list_all_audit_events_ordered().await.unwrap();
+    let decided = events.last().unwrap();
+    assert_eq!(decided.event_type, "approval.decided");
+    assert_eq!(
+        decided.capability.as_deref(),
+        Some("resource:https://docs.example.com/[redacted]")
+    );
+    assert!(!format!("{events:?}").contains("s3ntinel"));
+}
+
+/// Fails every delivery, and says things a dispatcher should not.
+struct LeakyDispatcher {
+    refused: bool,
+}
+
+const LEAKED: &str = "https://hooks.example.com/s3ntinel?token=mast_act_s3ntinel";
+
+#[async_trait::async_trait]
+impl NotificationDispatcher for LeakyDispatcher {
+    async fn send(&self, _: &ChannelConfig, _: &ApprovalAlert) -> MastResult<DeliveryResult> {
+        if self.refused {
+            Ok(DeliveryResult {
+                delivered: false,
+                status: Some(503),
+                detail: LEAKED.into(),
+            })
+        } else {
+            Err(MastError::Upstream(LEAKED.into()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_delivery_never_audits_what_the_dispatcher_said() {
+    for (refused, detail) in [
+        (true, "receiver responded with HTTP 503"),
+        (false, "receiver could not be reached"),
+    ] {
+        let dispatcher = std::sync::Arc::new(LeakyDispatcher { refused });
+        let h = harness_with(Options::default(), Some(dispatcher)).await;
+        h.add_default_ntfy().await;
+        h.pending_ticket("delete_dns", json!({})).await;
+        let mut events = Vec::new();
+        for _ in 0..400 {
+            events = h.store.list_all_audit_events_ordered().await.unwrap();
+            events.retain(|event| event.event_type == "notification.delivery_failed");
+            if !events.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(events.len(), 1);
+        let meta: serde_json::Value = serde_json::from_str(&events[0].sanitized_meta_json).unwrap();
+        assert_eq!(meta["detail"], detail);
+        assert!(!format!("{events:?}").contains("s3ntinel"));
+    }
+}

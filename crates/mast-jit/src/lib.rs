@@ -9,7 +9,7 @@ pub mod notify;
 
 pub use capability::{
     AuthorizedCall, CapabilityCall, CapabilityDecision, CredentialUse, Denial, PreparedCredential,
-    Unprepared, decide_capability, undecided_call,
+    Unprepared, decide_capability,
 };
 pub use coordinator::{
     ApprovalBroadcastEvent, ApprovalStreamAction, ApprovalStreamEvent, DEFAULT_HOLD_WINDOW,

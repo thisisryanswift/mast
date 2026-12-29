@@ -43,29 +43,6 @@ fn write_private(path: &Path, contents: &str) -> Result<(), String> {
         .map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
-fn system_event(
-    vault: &Vault,
-    event_type: &str,
-    reason: &str,
-    meta: serde_json::Value,
-) -> NewAuditEvent {
-    NewAuditEvent {
-        id: AuditEventId::new(),
-        occurred_at: now_ms(),
-        event_type: event_type.into(),
-        actor_kind: ActorKind::System,
-        actor_id: Some("mast-cli".into()),
-        owner_user_id: Some(vault.owner_user_id.clone()),
-        vault_id: Some(vault.id.clone()),
-        service_id: None,
-        credential_id: None,
-        capability: None,
-        decision: AuditDecision::Info,
-        reason: reason.into(),
-        sanitized_meta_json: meta.to_string(),
-    }
-}
-
 struct KitFiles {
     public_key: String,
     kit_path: PathBuf,
@@ -119,12 +96,13 @@ async fn export_kit(
         .await
         .map_err(|e| e.to_string())?;
     store
-        .append_audit_event(system_event(
-            vault,
-            "vault.recovery_kit_exported",
-            "hybrid ML-KEM-768 + X25519 recovery kit exported (CLI)",
-            json!({ "suite_id": SUITE.as_str(), "generated_keypair": secret.is_some() }),
-        ))
+        .append_audit_event(
+            AuditRecord::RecoveryKitExportedOffline {
+                vault,
+                generated_keypair: secret.is_some(),
+            }
+            .at(now_ms()),
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(KitFiles {
@@ -388,12 +366,14 @@ pub async fn recovery_restore(args: RestoreArgs) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     store
-        .append_audit_event(system_event(
-            &vault,
-            "vault.recovered",
-            "vault key restored from hybrid PQ recovery kit (CLI)",
-            json!({ "wrapper_kind": wrapper.wrapper_kind.as_str(), "verified_credentials": verified_credentials }),
-        ))
+        .append_audit_event(
+            AuditRecord::VaultRecovered {
+                vault: &vault,
+                wrapper_kind: wrapper.wrapper_kind,
+                verified_credentials,
+            }
+            .at(now_ms()),
+        )
         .await
         .map_err(|e| e.to_string())?;
     println!(
@@ -425,25 +405,13 @@ pub async fn mfa_disable(db: &Path, username: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     store
-        .append_audit_event(NewAuditEvent {
-            id: AuditEventId::new(),
-            occurred_at: now_ms(),
-            event_type: "mfa.disabled_offline".into(),
-            actor_kind: ActorKind::System,
-            actor_id: Some("mast-cli".into()),
-            owner_user_id: Some(user.id.clone()),
-            vault_id: None,
-            service_id: None,
-            credential_id: None,
-            capability: None,
-            decision: AuditDecision::Info,
-            reason: "2FA and strong-auth login policy disabled offline (CLI break-glass)".into(),
-            sanitized_meta_json: json!({
-                "username": user.username,
-                "changed": changed,
-            })
-            .to_string(),
-        })
+        .append_audit_event(
+            AuditRecord::MfaDisabledOffline {
+                user: &user,
+                changed,
+            }
+            .at(now_ms()),
+        )
         .await
         .map_err(|e| e.to_string())?;
     if changed {
