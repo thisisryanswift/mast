@@ -18,6 +18,7 @@
   --color-bg: #f3ede0;
   --color-surface: #faf6ec;
   --color-surface-2: #ebe3d2;
+  --color-surface-3: #dfd5c0;
   --color-fg: #17191b;
   --color-muted: #554f44;
   --color-border: #c8bea8;
@@ -51,6 +52,7 @@
     --color-bg: #0d0f12;
     --color-surface: #1d2128;
     --color-surface-2: #282e38;
+    --color-surface-3: #343c49;
     --color-fg: #f7f8fa;
     --color-muted: #b4bcc8;
     --color-border: #303743;
@@ -107,6 +109,14 @@
   }
   a {
     text-underline-offset: 0.2em;
+  }
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"]:not(:disabled),
+  [role="radio"]:not(:disabled),
+  select:not(:disabled),
+  summary {
+    cursor: pointer;
   }
   ::selection {
     @apply bg-accent text-accent-fg;

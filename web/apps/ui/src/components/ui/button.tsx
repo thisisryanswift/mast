@@ -3,13 +3,13 @@ import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/cn";
 
 const variants = {
-  primary: "bg-accent text-accent-fg hover:bg-accent/90 font-medium",
-  secondary: "bg-surface-2 text-fg border border-border-strong hover:border-control",
-  ghost: "text-muted hover:text-fg hover:bg-surface-2",
-  danger: "bg-deny-fill text-on-deny-fill hover:bg-deny-fill/90 font-medium",
-  success: "bg-allow-fill text-on-allow-fill hover:bg-allow-fill/90 font-medium",
-  warning: "bg-ask-fill text-on-ask-fill hover:bg-ask-fill/90 font-medium",
-  outline: "border border-control text-fg hover:bg-surface-2",
+  primary: "bg-accent text-accent-fg hover:bg-accent/90 active:bg-accent/80 font-medium",
+  secondary: "bg-surface-2 text-fg border border-border-strong hover:bg-surface-3 hover:border-fg/55 active:bg-surface-2",
+  ghost: "text-muted hover:text-fg hover:bg-surface-2 active:bg-surface-3",
+  danger: "bg-deny-fill text-on-deny-fill hover:bg-deny-fill/90 active:bg-deny-fill/80 font-medium",
+  success: "bg-allow-fill text-on-allow-fill hover:bg-allow-fill/90 active:bg-allow-fill/80 font-medium",
+  warning: "bg-ask-fill text-on-ask-fill hover:bg-ask-fill/90 active:bg-ask-fill/80 font-medium",
+  outline: "border border-control text-fg hover:bg-surface-2 hover:border-fg/55 active:bg-surface-3",
 } as const;
 
 const sizes = {

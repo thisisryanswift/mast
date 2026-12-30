@@ -32,7 +32,7 @@ function contrast(a: Rgb, b: Rgb) {
 describe.each(Object.entries(palettes))("%s palette", (_name, t) => {
   const c = (k: string) => rgb(t[k]!);
 
-  it.each(["bg", "surface", "surface-2"])("keeps text at WCAG AA on %s", (ground) => {
+  it.each(["bg", "surface", "surface-2", "surface-3"])("keeps text at WCAG AA on %s", (ground) => {
     for (const ink of ["fg", "muted", "accent", "allow-ink", "ask-ink", "deny-ink"]) {
       expect(contrast(c(ink), c(ground)), `${ink} on ${ground}`).toBeGreaterThanOrEqual(4.5);
     }
