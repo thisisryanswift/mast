@@ -174,7 +174,7 @@ function ShellLayout() {
           : "pending"
       : fromApprovalsTab === "history"
         ? "history"
-        : null;
+        : "pending";
 
   const logout = async () => {
     try {
@@ -244,7 +244,7 @@ function ShellLayout() {
                     >
                       <Icon className="h-4 w-4 shrink-0" aria-hidden />
                       <span className="flex-1 truncate">{label}</span>
-                      {to === "/approvals" && count > 0 && (
+                      {to === "/approvals" && !inApprovals && count > 0 && (
                         <span aria-label={`${count} pending approvals`} className="rounded-sm bg-ask-fill px-1.5 font-mono text-xs font-medium text-on-ask-fill">{count}</span>
                       )}
                     </NavLink>
@@ -270,7 +270,10 @@ function ShellLayout() {
                               <Lock className="h-3 w-3 shrink-0 text-muted" aria-label="Locked" />
                             )}
                             {sub.badge > 0 && (
-                              <span className="rounded-sm bg-ask-fill px-1 font-mono text-[10px] font-medium text-on-ask-fill">
+                              <span
+                                aria-label={sub.key === "pending" ? `${sub.badge} pending approvals` : undefined}
+                                className="rounded-sm bg-ask-fill px-1.5 font-mono text-[11px] font-medium text-on-ask-fill"
+                              >
                                 {sub.badge}
                               </span>
                             )}
@@ -323,27 +326,26 @@ function ShellLayout() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Mobile top bar (desktop uses the sidebar) */}
-        <header className="sticky top-0 z-30 flex h-12 items-center gap-1 bg-bg/95 px-4 backdrop-blur-xs sm:px-6 md:hidden">
-          <div className="flex items-center gap-2">
-            <Link
-              to="/approvals"
-              aria-label="MAST home"
-              className="inline-flex rounded-sm text-fg transition-opacity hover:opacity-85"
-            >
-              <Wordmark />
-            </Link>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 text-deny-ink hover:bg-deny-fill hover:text-on-deny-fill"
-              aria-label="Panic Lock"
-              title="Panic Lock"
-              onClick={() => setPanicOpen(true)}
-            >
-              <ShieldAlert className="h-4 w-4" />
-            </Button>
-          </div>
+        <header className="sticky top-0 z-30 flex h-12 items-center gap-1.5 bg-bg/95 px-4 backdrop-blur-xs sm:px-6 md:hidden">
+          <Link
+            to="/approvals"
+            aria-label="MAST home"
+            className="inline-flex rounded-sm text-fg transition-opacity hover:opacity-85"
+          >
+            <Wordmark />
+          </Link>
           <div className="flex-1" />
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-8 gap-1 border border-deny/30 px-2 text-xs text-deny-ink hover:border-deny-fill hover:bg-deny-fill hover:text-on-deny-fill"
+            aria-label="Panic Lock"
+            title="Panic Lock"
+            onClick={() => setPanicOpen(true)}
+          >
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            <span>Panic Lock</span>
+          </Button>
           <NavLink
             to="/account"
             className={({ isActive }) =>
@@ -355,11 +357,11 @@ function ShellLayout() {
             aria-label="Account & Security"
             title="Account & Security (2FA, Passkeys, Password)"
           >
-            <ShieldCheck className="h-4 w-4" aria-hidden />
+            <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden />
             <span className="hidden sm:inline">Security</span>
           </NavLink>
           <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Log out" title="Log out" onClick={logout}>
-            <LogOut className="h-4 w-4" />
+            <LogOut className="h-4 w-4 shrink-0" aria-hidden />
           </Button>
         </header>
 

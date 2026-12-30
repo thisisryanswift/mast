@@ -99,4 +99,19 @@ describe("ChannelsPanel", () => {
     await screen.findByRole("listitem");
     expect(api.createChannel).toHaveBeenCalledWith(expect.objectContaining({ config: { webhook_url: "https://hooks.example.com/x" } }));
   });
+
+  it("confirms deletion in a dialog and warns when deleting the last enabled channel", async () => {
+    const api = stubApi({
+      listChannels: async () => ({ channels: [channel()] }),
+      deleteChannel: async () => ({}),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Delete Phone" }));
+    expect(api.deleteChannel).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "Delete channel “Phone”?" });
+    expect(dialog).toHaveTextContent(/last enabled Notification Channel/i);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete channel" }));
+    expect(api.deleteChannel).toHaveBeenCalledWith("01CH");
+    expect(await screen.findByText("No channels configured")).toBeInTheDocument();
+  });
 });

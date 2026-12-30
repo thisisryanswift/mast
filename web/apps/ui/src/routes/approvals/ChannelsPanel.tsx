@@ -6,6 +6,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Input, Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { EmptyState } from "@/components/PageHeader";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
@@ -36,8 +37,8 @@ export function ChannelsPanel() {
   const api = useApi();
   const r = useResource(() => api.listChannels().then((x) => x.channels), []);
   const [adding, setAdding] = useState(false);
+  const [deleting, setDeleting] = useState<NotificationChannelDto | null>(null);
   const [tests, setTests] = useState<Record<string, { delivered: boolean; detail: string } | "pending">>({});
-  const [error, setError] = useState<string | null>(null);
 
   const test = async (c: NotificationChannelDto) => {
     setTests((t) => ({ ...t, [c.id]: "pending" }));
@@ -49,25 +50,20 @@ export function ChannelsPanel() {
     }
   };
 
-  const remove = async (c: NotificationChannelDto) => {
-    if (!confirm(`Delete channel “${c.display_name}”?`)) return;
-    try {
-      await api.deleteChannel(c.id);
-      r.setData((l) => l?.filter((x) => x.id !== c.id));
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
+  const enabledCount = (r.data ?? []).filter((c) => c.enabled).length;
+  const deletingLastEnabled = Boolean(deleting?.enabled && enabledCount === 1);
 
   return (
     <div>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <p className="text-[14px] text-muted">Where MAST pings you for ask-rules. Payloads never include secrets or raw arguments.</p>
+        <p className="text-[14px] text-muted">
+          Where MAST notifies you for <code className="font-mono text-xs">ask</code> Policy Rules. Payloads never include secrets or raw arguments.
+        </p>
         <Button variant="primary" size="sm" onClick={() => setAdding(true)}>
-          <Plus className="h-3.5 w-3.5" /> Add channel
+          <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden /> Add channel
         </Button>
       </div>
-      {(r.error || error) && <Alert tone="danger" className="mb-3">{r.error ?? error}</Alert>}
+      {r.error && <Alert tone="danger" className="mb-3">{r.error}</Alert>}
       {r.data?.length === 0 ? (
         <EmptyState icon={<BellRing className="h-8 w-8" />} title="No channels configured">
           Add ntfy for instant mobile push to the PWA approval card.
@@ -91,10 +87,16 @@ export function ChannelsPanel() {
                     </span>
                   )}
                   <Button size="sm" onClick={() => test(c)} loading={t === "pending"}>
-                    <Send className="h-3.5 w-3.5" /> Test
+                    <Send className="h-3.5 w-3.5 shrink-0" aria-hidden /> Test
                   </Button>
-                  <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${c.display_name}`} onClick={() => remove(c)}>
-                    <Trash2 className="h-4 w-4" />
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-8 w-8 text-muted hover:text-deny-ink"
+                    aria-label={`Delete ${c.display_name}`}
+                    onClick={() => setDeleting(c)}
+                  >
+                    <Trash2 className="h-4 w-4 shrink-0" aria-hidden />
                   </Button>
                 </span>
               </li>
@@ -103,6 +105,27 @@ export function ChannelsPanel() {
         </ul>
       )}
       <AddChannelDialog open={adding} onClose={() => setAdding(false)} onCreated={(c) => r.setData((l) => [...(l ?? []), c])} />
+      <ConfirmDialog
+        open={!!deleting}
+        title={`Delete channel “${deleting?.display_name ?? ""}”?`}
+        confirmLabel="Delete channel"
+        onClose={() => setDeleting(null)}
+        onConfirm={async () => {
+          if (!deleting) return;
+          await api.deleteChannel(deleting.id);
+          r.setData((l) => l?.filter((x) => x.id !== deleting.id));
+        }}
+      >
+        <p className="text-muted">
+          MAST will stop sending approval notifications to <strong className="text-fg">{deleting?.display_name}</strong>.
+        </p>
+        {deletingLastEnabled && (
+          <Alert tone="warning">
+            This is your last enabled Notification Channel. Without one, MAST cannot alert you out-of-band when an Agent
+            waits for approval.
+          </Alert>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }

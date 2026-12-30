@@ -1,22 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpCircle, Bot, Check, Clock, Hash, Lock, Timer, X } from "lucide-react";
+import { Link, useInRouterContext } from "react-router-dom";
+import { Check, ChevronDown, Hash, Lock, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Input, Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
 import { plainLabel } from "@/lib/argsInspect";
+import { cn } from "@/lib/cn";
 import { useExpired, useNearViewport, useNow } from "@/lib/hooks";
 import { createRequestQueue } from "@/lib/requestQueue";
 import { errorMessage } from "@/lib/api";
-import { countdown, formatTime, truncateHash } from "@/lib/format";
+import { formatDuration, formatShortTime, formatTime, truncateHash } from "@/lib/format";
 import type { ApprovalRequestDto, DecideRequest, DecideResponse, Decision } from "@/lib/types";
 import { ApprovalArgsView, ArgsBoundary, StringValue } from "./ApprovalArgsView";
 import { listedState, readArgs, reconcile, withoutArgs, type Loaded } from "./exactArgs";
 
-/** Shared by all cards, so that a long Inbox does not ask for everything at once. */
+/** Shared by all cards, so that multiple mounts do not ask for everything at once. */
 const enqueueDetail = createRequestQueue(4);
 
 export const LEASE_OPTIONS = [
@@ -24,31 +26,60 @@ export const LEASE_OPTIONS = [
   { label: "1h", seconds: 3600 },
 ] as const;
 
+export type DecisionReceiptInfo = {
+  decision: Decision;
+  leaseTtlSeconds?: number;
+};
+
 const statusTone = { pending: "ask", approved: "allow", consumed: "allow", denied: "deny", expired: "neutral" } as const;
 
+export function describeDecision(r: DecideResponse, info?: DecisionReceiptInfo): string {
+  if (r.approval.status === "denied" || info?.decision === "deny") return "Denied";
+  const scope = r.approval.decision_scope;
+  if (info?.decision === "promote_allow" || scope === "promote_allow") return "Approved and promoted to Allow";
+  if (info?.decision === "approve_lease" || scope === "lease" || r.lease_id) {
+    const opt = LEASE_OPTIONS.find((o) => o.seconds === info?.leaseTtlSeconds);
+    return opt ? `Approved with ${opt.label} Lease` : "Approved with timed Lease";
+  }
+  return "Approved once";
+}
+
 /**
- * Mobile-first JIT Approval card. When the target Vault is locked, a master-password
- * field lets the User Unlock & Approve in one step (the server unlocks, then decides).
+ * Editorial JIT Approval warrant. When the target Vault is locked, an inline `<form>`
+ * lets the User Unlock & Approve in one step (the server unlocks, then decides).
+ * Permanent policy promotion (`promote_allow`) is always gated behind `<ConfirmDialog>`.
  */
 export function ApprovalCard({
   approval,
   onDecided,
   onExpired,
   sharedVault = false,
+  variant = "plate",
+  suppressReceipt = false,
+  eager = false,
 }: {
   approval: ApprovalRequestDto;
-  onDecided?: (r: DecideResponse) => void;
+  onDecided?: (r: DecideResponse, info: DecisionReceiptInfo) => void;
   /** Called once the request expired, when its exact arguments must be dropped everywhere. */
   onExpired?: (id: string) => void;
   /** Shared Vault: any member may unlock with their own account password (ADR-0006). */
   sharedVault?: boolean;
+  /** `"embedded"` omits the outer `.plate` frame when seated inside the Inbox single-focus shell. */
+  variant?: "plate" | "embedded";
+  /** Suppresses the inline decision receipt when the parent Inbox displays a dismissible banner. */
+  suppressReceipt?: boolean;
+  /** Load exact arguments immediately without waiting for viewport intersection (single-focus Inbox). */
+  eager?: boolean;
 }) {
   const api = useApi();
+  const inRouter = useInRouterContext();
   const now = useNow();
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<DecideResponse | null>(null);
+  const [result, setResult] = useState<{ response: DecideResponse; info: DecisionReceiptInfo } | null>(null);
+  const [hashOpen, setHashOpen] = useState(false);
+  const [promoteOpen, setPromoteOpen] = useState(false);
 
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -56,11 +87,11 @@ export function ApprovalCard({
   const [displayFailed, setDisplayFailed] = useState(false);
   /** The form of the request in which its Vault was locked before it was unlocked here. */
   const [unlockedIn, setUnlockedIn] = useState<ApprovalRequestDto | null>(null);
-  const [card, near] = useNearViewport<HTMLDivElement>();
+  const [card, near] = useNearViewport<HTMLElement>();
 
   // What the server said last, and what else it said about this request before.
   const merged = useMemo(() => {
-    if (result) return result.approval;
+    if (result) return result.response.approval;
     return loaded ? reconcile(approval, loaded) : approval;
   }, [approval, loaded, result]);
   const latest = merged ?? withoutArgs(approval);
@@ -71,7 +102,7 @@ export function ApprovalCard({
   const args =
     !expired && (!merged || (read.status === "omitted" && loaded)) ? ({ status: "invalid" } as const) : read;
 
-  const shouldLoad = near && !expired && !loaded && !result && (args.status === "omitted" || attempt > 0);
+  const shouldLoad = (eager || near) && !expired && !loaded && !result && (args.status === "omitted" || attempt > 0);
   const listed = useRef(approval);
   listed.current = approval;
   // An answer to a question from before any of this changed says nothing about now: ask again.
@@ -96,7 +127,8 @@ export function ApprovalCard({
   useEffect(() => {
     if (!expired) return;
     setLoaded(null);
-    setResult((r) => r && { ...r, approval: withoutArgs(r.approval) });
+    setPromoteOpen(false);
+    setResult((r) => r && { ...r, response: { ...r.response, approval: withoutArgs(r.response.approval) } });
     onExpired?.(approval.id);
     // Once, whatever the identity of `onExpired`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -113,16 +145,21 @@ export function ApprovalCard({
   const holdMs = a.hold_until ? a.hold_until - now : 0;
   const passwordLabel = sharedVault ? "Vault master password or your account password" : "Vault master password";
 
-  const decide = async (decision: Decision, lease_ttl_seconds?: number) => {
-    const key = lease_ttl_seconds ? `${decision}:${lease_ttl_seconds}` : decision;
-    if (decision !== "deny" && needsPassword && !password) {
+  const checkPassword = () => {
+    if (needsPassword && !password) {
       setError(
         sharedVault
           ? "Enter the Vault master password or your account password to unlock and approve."
           : "Enter the Vault master password to unlock and approve.",
       );
-      return;
+      return false;
     }
+    return true;
+  };
+
+  const decide = async (decision: Decision, lease_ttl_seconds?: number, throwOnError = false) => {
+    const key = lease_ttl_seconds ? `${decision}:${lease_ttl_seconds}` : decision;
+    if (decision !== "deny" && !checkPassword()) return;
     setBusy(key);
     setError(null);
     try {
@@ -130,12 +167,14 @@ export function ApprovalCard({
       if (lease_ttl_seconds) body.lease_ttl_seconds = lease_ttl_seconds;
       if (decision !== "deny" && needsPassword) body.vault_master_password = password;
       const r = await api.decideApproval(a.id, body);
+      const info: DecisionReceiptInfo = { decision, leaseTtlSeconds: lease_ttl_seconds };
       setPassword("");
-      setResult(r);
-      onDecided?.(r);
+      setResult({ response: r, info });
+      onDecided?.(r, info);
     } catch (e) {
-      setError(errorMessage(e));
       setUnlockedIn(null);
+      if (throwOnError) throw e;
+      setError(errorMessage(e));
     } finally {
       setBusy(null);
     }
@@ -160,67 +199,134 @@ export function ApprovalCard({
     setAttempt((n) => n + 1);
   }, []);
 
+  const openPromote = () => {
+    if (cannotApprove) return;
+    if (!checkPassword()) return;
+    setError(null);
+    setPromoteOpen(true);
+  };
+
   const approveVerb = needsPassword ? "Unlock & Approve" : "Approve";
+  const displayStatus = expired && a.status === "pending" ? "expired" : a.status;
+  const policyHref = `/agents?tab=policies&service_id=${encodeURIComponent(a.service_id)}`;
+  const showManageLink = Boolean(
+    result &&
+      (result.response.lease_id ||
+        result.info.decision === "approve_lease" ||
+        result.info.decision === "promote_allow" ||
+        result.response.approval.decision_scope === "lease" ||
+        result.response.approval.decision_scope === "promote_allow"),
+  );
 
   return (
-    <Card ref={card} variant="plate" aria-label={`Approval request ${plainLabel(a.capability)}`}>
-      <div className="flex items-center justify-between gap-2 border-b border-border bg-surface-2/50 px-4 py-2.5">
-        <Badge tone={statusTone[a.status]}>{expired && a.status === "pending" ? "expired" : a.status}</Badge>
-        {a.status === "pending" && (
-          <span
-            className={`inline-flex items-center gap-1 font-mono text-sm tabular-nums ${remainingMs < 60_000 ? "text-deny-ink" : "text-ask-ink"}`}
-            aria-label="Time remaining"
-            role="timer"
+    <article
+      ref={card}
+      aria-label={`Approval request ${plainLabel(a.capability)}`}
+      className={cn(variant === "plate" ? "plate" : "flex min-w-0 flex-col bg-surface")}
+    >
+      <div className="flex flex-col gap-5 p-5 sm:p-6">
+        {/* Editorial header — mirrors Vaults & Services */}
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+          <div className="min-w-0 flex-1">
+            {displayStatus !== "pending" && (
+              <div className="mb-1.5">
+                <Badge tone={statusTone[displayStatus]}>{displayStatus}</Badge>
+              </div>
+            )}
+            <h2 className="break-all font-display text-[28px] font-normal leading-tight text-fg sm:text-[30px]">
+              <StringValue key={a.capability} text={a.capability} unfolded singleLine />
+            </h2>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
+              <span className="font-mono text-xs text-fg" title="Agent">
+                {a.agent_slug}
+              </span>
+              <span aria-hidden className="text-border-strong">
+                →
+              </span>
+              <span className="font-mono text-xs text-fg" title="Service">
+                {a.vault_slug}/{a.service_slug}
+              </span>
+              <span aria-hidden className="text-border-strong">
+                ·
+              </span>
+              <time dateTime={new Date(a.created_at).toISOString()} title={formatTime(a.created_at)} className="tabular-nums">
+                {formatShortTime(a.created_at, now)}
+              </time>
+              {actionable && !result && (
+                <>
+                  <span aria-hidden className="text-border-strong">
+                    ·
+                  </span>
+                  {holdMs > 0 ? (
+                    <span
+                      aria-label="Agent hold status"
+                      className={cn(
+                        "inline-flex items-center gap-1.5 font-medium tabular-nums",
+                        holdMs <= 15_000 ? "text-ask-ink" : "text-allow-ink",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 rounded-full",
+                          holdMs <= 15_000 ? "bg-ask" : "bg-allow motion-safe:animate-pulse",
+                        )}
+                        aria-hidden
+                      />
+                      Live wait · {formatDuration(holdMs, "ceil")}
+                    </span>
+                  ) : (
+                    <span
+                      aria-label="Agent hold status"
+                      title="The live hold ended. Approve before expiry so the Agent can retry with this decision."
+                    >
+                      Waiting for retry · approve before expiry
+                    </span>
+                  )}
+                  <span aria-hidden className="text-border-strong">
+                    ·
+                  </span>
+                  <span
+                    role="timer"
+                    aria-label="Time remaining"
+                    className={cn(
+                      "font-mono text-xs tabular-nums",
+                      remainingMs < 60_000 ? "font-medium text-deny-ink" : "text-muted",
+                    )}
+                  >
+                    Expires in {formatDuration(remainingMs, "floor")}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-expanded={hashOpen}
+            aria-label="Call hash (SHA-512)"
+            onClick={() => setHashOpen((open) => !open)}
+            className="min-h-9 w-fit shrink-0 gap-1.5 px-1.5 text-xs text-muted hover:text-fg sm:min-h-8 sm:px-3"
           >
-            <Timer className="h-3.5 w-3.5" aria-hidden /> {countdown(a.expires_at, now)}
-          </span>
-        )}
-      </div>
-      <CardContent className="flex flex-col gap-4">
-        {actionable && !result && (
-          holdMs > 0 ? (
-            <span
-              className="inline-flex w-fit items-center gap-1.5 rounded-sm border border-allow/40 bg-allow/10 px-2.5 py-0.5 text-xs font-medium tabular-nums text-allow-ink"
-              aria-label="Agent hold status"
-            >
-              <span className="h-1.5 w-1.5 rounded-full motion-safe:animate-pulse bg-allow" aria-hidden />
-              Agent waiting live · {Math.ceil(holdMs / 1000)}s
-            </span>
-          ) : (
-            <span
-              className="inline-flex w-fit items-center gap-1.5 rounded-sm border border-border bg-surface-2 px-2.5 py-0.5 text-xs text-muted"
-              aria-label="Agent hold status"
-            >
-              Ticket mode · agent will retry
-            </span>
-          )
-        )}
-        <div className="flex flex-col gap-1">
-          <p className="text-[13px] font-medium text-muted">Capability</p>
-          <div className="break-all font-mono text-lg font-medium text-ask-ink">
-            <StringValue key={a.capability} text={a.capability} unfolded singleLine />
-          </div>
+            <Hash className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            <span className="font-mono">{truncateHash(a.call_hash_hex, 8, 4)}</span>
+            <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 transition-transform", hashOpen && "rotate-180")} aria-hidden />
+          </Button>
         </div>
-        <dl className="grid grid-cols-2 gap-3.5 text-sm">
-          <div>
-            <dt className="text-[13px] text-muted">Agent</dt>
-            <dd className="flex items-center gap-1.5 font-mono"><Bot className="h-3.5 w-3.5 text-muted" />{a.agent_slug}</dd>
+
+        {hashOpen && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border bg-bg px-3.5 py-2.5 text-xs">
+            <div className="min-w-0 flex-1">
+              <p className="font-medium text-fg">Call hash (SHA-512)</p>
+              <p className="mt-0.5 text-muted">
+                Binds your decision to these exact canonical arguments. Altered arguments are rejected by MAST.
+              </p>
+              <code className="mt-1.5 block break-all font-mono text-[11.5px] text-fg">{a.call_hash_hex}</code>
+            </div>
+            <CopyButton value={a.call_hash_hex} label="Copy hash" variant="ghost" className="shrink-0" />
           </div>
-          <div>
-            <dt className="text-[13px] text-muted">Target</dt>
-            <dd className="font-mono">{a.vault_slug}/{a.service_slug}</dd>
-          </div>
-          <div>
-            <dt className="text-[13px] text-muted">Requested</dt>
-            <dd className="flex items-center gap-1.5"><Clock className="h-3.5 w-3.5 text-muted" />{formatTime(a.created_at)}</dd>
-          </div>
-          <div>
-            <dt className="text-[13px] text-muted">Call hash (SHA-512)</dt>
-            <dd className="flex items-center gap-1.5 font-mono text-[13px]" title={a.call_hash_hex}>
-              <Hash className="h-3.5 w-3.5 text-muted" />{truncateHash(a.call_hash_hex, 10, 6)}
-            </dd>
-          </div>
-        </dl>
+        )}
+
         <ArgsBoundary key={`${a.id}:${attempt}`} onError={() => setDisplayFailed(true)}>
           <ApprovalArgsView
             args={args}
@@ -232,9 +338,9 @@ export function ApprovalCard({
         </ArgsBoundary>
 
         {actionable && lockedByHand && (
-          <div className="flex flex-wrap items-center gap-2 rounded-sm border border-deny/40 bg-deny/5 p-3">
+          <div className="flex flex-wrap items-center gap-3 rounded-sm border border-deny/40 bg-deny/5 p-3.5">
             <p className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium text-deny-ink">
-              <Lock className="h-4 w-4 shrink-0" /> Vault “{a.vault_slug}” was locked by hand. Unlock it to approve.
+              <Lock className="h-4 w-4 shrink-0" aria-hidden /> Vault “{a.vault_slug}” was locked by hand. Unlock it to approve.
             </p>
             <Button loading={busy === "unlock"} disabled={!!busy} onClick={unlock}>
               Unlock Vault
@@ -243,49 +349,128 @@ export function ApprovalCard({
         )}
 
         {actionable && needsPassword && (
-          <div className="flex flex-col gap-2 rounded-sm border border-deny/40 bg-deny/5 p-3">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!cannotApprove) void decide("approve_once");
+            }}
+            className="flex flex-col gap-2.5 rounded-sm border border-deny/40 bg-deny/5 p-3.5"
+          >
             <p className="flex items-center gap-2 text-sm font-medium text-deny-ink">
-              <Lock className="h-4 w-4" /> Vault “{a.vault_slug}” is locked
+              <Lock className="h-4 w-4 shrink-0" aria-hidden /> Vault “{a.vault_slug}” is locked
             </p>
             <Field label={passwordLabel}>
               {(id) => (
-                <Input id={id} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+                <Input
+                  id={id}
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
               )}
             </Field>
-          </div>
+          </form>
         )}
 
         {error && <Alert tone="danger">{error}</Alert>}
-        {result && (
-          <Alert tone={result.approval.status === "denied" ? "warning" : "success"} title={`Decision recorded: ${result.approval.status}`}>
-            {result.vault_unlocked && <span className="block">Vault unlocked.</span>}
-            {result.lease_id && (
-              <span className="inline-flex items-center gap-2">
-                Lease <code className="font-mono">{truncateHash(result.lease_id, 8, 4)}</code>
-                <CopyButton value={result.lease_id} label="Copy" />
-              </span>
+
+        {result && !suppressReceipt && (
+          <Alert
+            tone={result.response.approval.status === "denied" ? "warning" : "success"}
+            title={describeDecision(result.response, result.info)}
+          >
+            {result.response.vault_unlocked && <span className="block">Vault unlocked.</span>}
+            {showManageLink && inRouter && (
+              <Link
+                to={policyHref}
+                className="mt-1 inline-block text-xs font-medium underline underline-offset-4 hover:opacity-80"
+              >
+                Manage Policy / Revoke →
+              </Link>
             )}
           </Alert>
         )}
-      </CardContent>
+      </div>
+
+      {/* Decision bar: sticky on desktop (compact single row), natural flow on mobile so full args stay unobstructed */}
       {actionable && !result && (
-        <CardFooter className="grid grid-cols-2 gap-2 sm:flex">
-          <Button variant="success" size="lg" className="col-span-2 sm:col-span-1" loading={busy === "approve_once"} disabled={cannotApprove} onClick={() => decide("approve_once")}>
-            <Check className="h-4 w-4" /> {approveVerb} Once
-          </Button>
-          {LEASE_OPTIONS.map((o) => (
-            <Button key={o.seconds} variant="secondary" size="lg" loading={busy === `approve_lease:${o.seconds}`} disabled={cannotApprove} onClick={() => decide("approve_lease", o.seconds)}>
-              Lease {o.label}
+        <div
+          className={cn(
+            "border-t border-border bg-surface/95 px-5 py-3.5 backdrop-blur-xs sm:px-6",
+            variant === "embedded" && "md:sticky md:bottom-0 md:z-10",
+          )}
+        >
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+            <Button
+              variant="success"
+              size="md"
+              className="col-span-2 sm:col-span-1"
+              loading={busy === "approve_once"}
+              disabled={cannotApprove}
+              onClick={() => decide("approve_once")}
+            >
+              <Check className="h-4 w-4 shrink-0" aria-hidden /> {approveVerb} Once
             </Button>
-          ))}
-          <Button variant="outline" size="lg" loading={busy === "promote_allow"} disabled={cannotApprove} onClick={() => decide("promote_allow")}>
-            <ArrowUpCircle className="h-4 w-4" /> Promote to Allow
-          </Button>
-          <Button variant="danger" size="lg" className="sm:ml-auto" loading={busy === "deny"} disabled={!!busy} onClick={() => decide("deny")}>
-            <X className="h-4 w-4" /> Deny
-          </Button>
-        </CardFooter>
+            {LEASE_OPTIONS.map((o) => (
+              <Button
+                key={o.seconds}
+                variant="secondary"
+                size="md"
+                title={`Approve this call and auto-approve future calls to this capability for ${o.label}`}
+                loading={busy === `approve_lease:${o.seconds}`}
+                disabled={cannotApprove}
+                onClick={() => decide("approve_lease", o.seconds)}
+              >
+                Lease {o.label}
+              </Button>
+            ))}
+            <Button
+              variant="danger"
+              size="md"
+              className="col-span-2 sm:order-5 sm:ml-auto sm:col-span-1"
+              loading={busy === "deny"}
+              disabled={!!busy}
+              onClick={() => decide("deny")}
+            >
+              <X className="h-4 w-4 shrink-0" aria-hidden /> Deny
+            </Button>
+            <Button
+              variant="ghost"
+              size="md"
+              className="col-span-2 text-muted hover:text-fg sm:order-4 sm:col-span-1"
+              loading={busy === "promote_allow"}
+              disabled={cannotApprove}
+              onClick={openPromote}
+            >
+              Promote to Allow…
+            </Button>
+          </div>
+        </div>
       )}
-    </Card>
+
+      <ConfirmDialog
+        open={promoteOpen}
+        title="Promote to Allow?"
+        confirmLabel={needsPassword ? "Unlock, Approve & Promote" : "Approve & Promote"}
+        onClose={() => setPromoteOpen(false)}
+        onConfirm={async () => {
+          await decide("promote_allow", undefined, true);
+        }}
+      >
+        <p className="text-muted">
+          Approves this request and permanently changes the Policy Rule for{" "}
+          <code className="break-all font-mono text-xs text-fg">{plainLabel(a.capability)}</code> on{" "}
+          <code className="font-mono text-xs text-fg">
+            {a.vault_slug}/{a.service_slug}
+          </code>{" "}
+          to <strong className="text-fg">allow</strong>.
+        </p>
+        <Alert tone="warning">
+          Future calls from <strong className="font-mono">{a.agent_slug}</strong> to this capability will run without asking,
+          with any arguments. For a temporary burst, prefer <strong>Lease 15m</strong> or <strong>Lease 1h</strong>.
+        </Alert>
+      </ConfirmDialog>
+    </article>
   );
 }

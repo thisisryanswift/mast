@@ -1,7 +1,6 @@
 import { Component, createContext, memo, useContext, useMemo, useState, type ReactNode } from "react";
 import { Braces, List, ShieldCheck } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/CopyButton";
 import { AnomalyCounts, cutAt, isCommon, readTokens, START, type TextToken } from "@/lib/argsInspect";
@@ -16,6 +15,11 @@ const PART_LENGTH = 20_000;
 const MAX_INLINE_KEY = 200;
 /** Deeper levels are not indented any further, to leave room on a phone. */
 const MAX_INDENT = 6;
+
+/** Human-context keys promoted to the top of the formatted ledger (Raw JSON stays canonical). */
+const INTENT_KEYS = new Set(["rationale", "reason", "summary", "description", "intent"]);
+/** Canonical UUID strings contain only ASCII hex and hyphens, so they can never hold hidden chars. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Keeps bidirectional text from reordering anything outside its own box. */
 const EXACT_TEXT = "whitespace-pre-wrap [overflow-wrap:anywhere] [unicode-bidi:isolate]";
@@ -62,24 +66,34 @@ export const ApprovalArgsView = memo(function ApprovalArgsView({
   onReload: () => void;
 }) {
   if (args.status === "exact") return <ExactArgs key={args.json} args={args} />;
+
+  // While exact arguments are actively fetching, avoid flashing a scrubbed stub above disabled buttons.
+  if (args.status === "omitted" && !loadError) {
+    return (
+      <div role="status" className="flex min-w-0 flex-col gap-3 border-t border-border/70 pt-3">
+        <p className="text-[13px] text-muted">Loading exact arguments…</p>
+        <div aria-hidden className="flex flex-col gap-2.5">
+          <div className="h-3.5 w-3/4 rounded-sm bg-surface-2" />
+          <div className="h-3.5 w-1/2 rounded-sm bg-surface-2/75" />
+          <div className="h-3.5 w-2/3 rounded-sm bg-surface-2/55" />
+        </div>
+      </div>
+    );
+  }
+
   const reload = (
     <Button size="sm" className="mt-2" onClick={onReload}>
       Reload
     </Button>
   );
   return (
-    <div className="flex min-w-0 flex-col gap-2">
-      {args.status === "omitted" &&
-        (loadError ? (
-          <Alert tone="danger" title="The exact arguments could not be loaded">
-            <p>{loadError}</p>
-            {reload}
-          </Alert>
-        ) : (
-          <p role="status" className="text-[13px] text-muted">
-            Loading exact arguments…
-          </p>
-        ))}
+    <div className="flex min-w-0 flex-col gap-2.5">
+      {args.status === "omitted" && loadError && (
+        <Alert tone="danger" title="The exact arguments could not be loaded">
+          <p>{loadError}</p>
+          {reload}
+        </Alert>
+      )}
       {args.status === "invalid" && (
         <Alert tone="danger" title="The exact arguments could not be read">
           <p>MAST’s answer was incomplete or malformed, so this request can only be denied.</p>
@@ -113,18 +127,18 @@ function ExactArgs({ args }: { args: Extract<ArgsState, { status: "exact" }> }) 
   const [raw, setRaw] = useState(false);
   const initial = useMemo(() => planInitialView(node), [node]);
   return (
-    <section aria-label="Exact arguments" className="flex min-w-0 flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="font-sans text-[13px] font-medium text-muted">Exact arguments</h2>
-        <Badge>
-          <ShieldCheck className="h-3 w-3" aria-hidden /> Verified · bound to call hash
-        </Badge>
-        <div className="ml-auto flex gap-2">
-          <Button size="sm" onClick={() => setRaw(!raw)}>
-            {raw ? <List className="h-3.5 w-3.5" aria-hidden /> : <Braces className="h-3.5 w-3.5" aria-hidden />}
+    <section aria-label="Exact arguments" className="flex min-w-0 flex-col gap-2.5">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h3 className="font-sans text-xs font-medium text-muted">Exact arguments</h3>
+        <span className="inline-flex items-center gap-1 text-xs text-muted">
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-allow-ink" aria-hidden /> Verified · bound to call hash
+        </span>
+        <div className="ml-auto flex items-center gap-1">
+          <Button size="sm" variant="ghost" className="min-h-9 sm:min-h-8" onClick={() => setRaw(!raw)}>
+            {raw ? <List className="h-3.5 w-3.5 shrink-0" aria-hidden /> : <Braces className="h-3.5 w-3.5 shrink-0" aria-hidden />}
             {raw ? "Formatted" : "Raw JSON"}
           </Button>
-          <CopyButton value={json} label="Copy" />
+          <CopyButton value={json} label="Copy" variant="ghost" className="min-h-9 sm:min-h-8" />
         </div>
       </div>
       {warnings.length > 0 && (
@@ -147,7 +161,7 @@ function ExactArgs({ args }: { args: Extract<ArgsState, { status: "exact" }> }) 
       {raw ? (
         <RawJson text={formatJsonNode(node)} label="Exact arguments as JSON" />
       ) : (
-        <div className="min-w-0 rounded-sm bg-bg p-3.5 text-sm leading-relaxed">
+        <div className="min-w-0 text-sm leading-relaxed">
           <InitialView.Provider value={initial}>
             <NodeView node={node} depth={0} />
           </InitialView.Provider>
@@ -161,7 +175,7 @@ function RawJson({ text, label }: { text: string; label: string }) {
   const parts = useParts(text);
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
-      <pre aria-label={label} className={`rounded-sm bg-bg p-3.5 font-mono text-[13px] leading-relaxed text-fg ${EXACT_TEXT}`}>
+      <pre aria-label={label} className={`rounded-sm border border-border/70 bg-bg p-3.5 font-mono text-[13px] leading-relaxed text-fg ${EXACT_TEXT}`}>
         {parts.rendered}
       </pre>
       {parts.rest !== null && (
@@ -173,6 +187,14 @@ function RawJson({ text, label }: { text: string; label: string }) {
       )}
     </div>
   );
+}
+
+function isIntentEntry([key, value]: [string, JsonNode]): boolean {
+  return INTENT_KEYS.has(key) && value.type === "string" && value.value.trim().length > 0;
+}
+
+function isUuidNode(node: JsonNode): boolean {
+  return node.type === "string" && UUID_RE.test(node.value);
 }
 
 function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
@@ -214,6 +236,64 @@ function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
       </Entries>
     );
   }
+
+  // Top-level object: calm editorial hairline ledger matching Services/Vaults/Bundles,
+  // elevating human intent fields (`rationale`, `reason`, etc.) above opaque IDs.
+  if (depth === 0) {
+    const ordered =
+      node.entries.length <= PAGE_SIZE
+        ? [...node.entries.filter(isIntentEntry), ...node.entries.filter((entry) => !isIntentEntry(entry))]
+        : node.entries;
+    return (
+      <Entries
+        count={count}
+        noun={noun}
+        restFlagged={(from) => hasAnomalies([{ type: "object", entries: ordered.slice(from) }])}
+      >
+        {(to) => (
+          <dl className="divide-y divide-border/70 border-t border-border/70">
+            {ordered.slice(0, to).map(([key, value], i) => {
+              const intent = isIntentEntry([key, value]);
+              const complex = value.type === "object" || value.type === "array";
+              const inlineRow = !intent && !complex && key.length <= 40;
+              const uuid = !intent && isUuidNode(value);
+              return (
+                <div
+                  key={i}
+                  className={
+                    inlineRow
+                      ? "min-w-0 py-2.5 sm:grid sm:grid-cols-[164px_minmax(0,1fr)] sm:items-baseline sm:gap-4"
+                      : "min-w-0 py-3"
+                  }
+                >
+                  <dt className={`font-mono text-xs font-medium text-muted ${EXACT_TEXT}`}>
+                    {key.length > MAX_INLINE_KEY ? <StringValue text={key} unfolded={false} /> : <InspectedText text={key} />}
+                    {value.type === "array" && value.items.length > 0 && (
+                      <span className="font-sans font-normal"> · {plural(value.items.length, "item")}</span>
+                    )}
+                  </dt>
+                  <dd
+                    className={
+                      intent
+                        ? "mt-1 min-w-0 text-[15px] leading-relaxed text-fg"
+                        : complex
+                          ? "mt-1.5 min-w-0 border-l border-border pl-3"
+                          : uuid
+                            ? "mt-0.5 min-w-0 font-mono text-xs text-muted sm:mt-0"
+                            : "mt-0.5 min-w-0 sm:mt-0"
+                    }
+                  >
+                    <NodeView node={value} depth={depth + 1} />
+                  </dd>
+                </div>
+              );
+            })}
+          </dl>
+        )}
+      </Entries>
+    );
+  }
+
   return (
     <Entries
       count={count}
@@ -221,28 +301,33 @@ function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
       restFlagged={(from) => hasAnomalies([{ type: "object", entries: node.entries.slice(from) }])}
     >
       {(to) => (
-        <dl className="flex flex-col gap-3">
-          {node.entries.slice(0, to).map(([key, value], i) => (
-            <div key={i} className="min-w-0">
-              <dt className={`font-mono text-[13px] font-medium text-muted ${EXACT_TEXT}`}>
-                {key.length > MAX_INLINE_KEY ? <StringValue text={key} unfolded={false} /> : <InspectedText text={key} />}
-                {value.type === "array" && value.items.length > 0 && (
-                  <span className="font-sans font-normal"> · {plural(value.items.length, "item")}</span>
-                )}
-              </dt>
-              <dd
-                className={
-                  value.type !== "object" && value.type !== "array"
-                    ? "min-w-0"
-                    : depth < MAX_INDENT
-                      ? "mt-1 min-w-0 border-l border-border pl-3"
-                      : "mt-1 min-w-0"
-                }
-              >
-                <NodeView node={value} depth={depth + 1} />
-              </dd>
-            </div>
-          ))}
+        <dl className="flex flex-col gap-2.5">
+          {node.entries.slice(0, to).map(([key, value], i) => {
+            const uuid = isUuidNode(value);
+            return (
+              <div key={i} className="min-w-0">
+                <dt className={`font-mono text-xs font-medium text-muted ${EXACT_TEXT}`}>
+                  {key.length > MAX_INLINE_KEY ? <StringValue text={key} unfolded={false} /> : <InspectedText text={key} />}
+                  {value.type === "array" && value.items.length > 0 && (
+                    <span className="font-sans font-normal"> · {plural(value.items.length, "item")}</span>
+                  )}
+                </dt>
+                <dd
+                  className={
+                    value.type !== "object" && value.type !== "array"
+                      ? uuid
+                        ? "min-w-0 font-mono text-xs text-muted"
+                        : "min-w-0"
+                      : depth < MAX_INDENT
+                        ? "mt-1 min-w-0 border-l border-border pl-3"
+                        : "mt-1 min-w-0"
+                  }
+                >
+                  <NodeView node={value} depth={depth + 1} />
+                </dd>
+              </div>
+            );
+          })}
         </dl>
       )}
     </Entries>

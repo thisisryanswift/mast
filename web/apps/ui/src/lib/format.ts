@@ -29,6 +29,36 @@ export function relativeTime(ms: number | null | undefined, now = Date.now()): s
   return rtf.format(Math.round(diff / 86400), "day");
 }
 
+export function formatShortTime(ms: number | null | undefined, now = Date.now()): string {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const ref = new Date(now);
+  const sameDay =
+    d.getFullYear() === ref.getFullYear() &&
+    d.getMonth() === ref.getMonth() &&
+    d.getDate() === ref.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+  if (d.getFullYear() === ref.getFullYear()) {
+    return d.toLocaleString(undefined, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  }
+  return formatTime(ms);
+}
+
+/** Human-readable remaining duration (`48s`, `3m 25s`, `1h 05m`), clamped at `0s`. */
+export function formatDuration(ms: number, round: "floor" | "ceil" = "floor"): string {
+  const s = Math.max(0, round === "ceil" ? Math.ceil(ms / 1000) : Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) {
+    const m = Math.floor(s / 60);
+    return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  }
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
 /** mm:ss countdown, clamped at 00:00. */
 export function countdown(expiresAt: number, now: number): string {
   const s = Math.max(0, Math.floor((expiresAt - now) / 1000));

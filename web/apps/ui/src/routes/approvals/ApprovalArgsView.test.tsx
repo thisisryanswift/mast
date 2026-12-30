@@ -282,6 +282,8 @@ describe("ApprovalArgsView", () => {
     const listed = exact({}, { call_args: null, call_args_canonical_json: null });
     show(listed, api);
     expect(screen.getByText("Loading exact arguments…")).toBeInTheDocument();
+    expect(screen.queryByText(/scrubbed summary/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Sanitized arguments")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^approve once$/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
     await waitFor(() => expect(api.getApproval).toHaveBeenCalled());
@@ -397,7 +399,7 @@ describe("ApprovalArgsView", () => {
       const soon = Date.now() + 30_000;
       show(listed(), loading(exact({ to: "sam@example.com" }, { vault_locked: true, expires_at: soon })));
       expect(await screen.findByText(/vault “personal” is locked/i)).toBeInTheDocument();
-      expect(screen.getByRole("timer")).toHaveTextContent(/00:(30|2\d)/);
+      expect(screen.getByRole("timer")).toHaveTextContent(/Expires in (30|2\d)s/);
     });
 
     it("follows the list again once that is refreshed, but keeps what it loaded", async () => {
@@ -498,5 +500,20 @@ describe("ApprovalArgsView", () => {
     const name = screen.getByLabelText(/^Approval request/).getAttribute("aria-label")!;
     expect(name).toMatch(/^Approval request send\[U\+202E RLO\]liamx+… \(cut, contains hidden characters\)$/);
     expect(name.length).toBeLessThan(220);
+  });
+
+  it("elevates human intent fields ahead of UUIDs in Formatted view while keeping Raw JSON canonical", async () => {
+    const canonical = JSON.stringify({
+      conversation_id: "a1a34add-82f0-46d4-aa81-4635f608ab46",
+      rationale: "Categorize cloud invoice under Infrastructure",
+      transaction_uuid: "ac835003-4512-4bd4-97b6-8fad6f3e77d3",
+    });
+    show(approval({ call_args: JSON.parse(canonical), call_args_canonical_json: canonical, full_args_available: true }));
+    const terms = screen.getAllByRole("term").map((t) => t.textContent);
+    expect(terms).toEqual(["rationale", "conversation_id", "transaction_uuid"]);
+
+    await userEvent.click(screen.getByRole("button", { name: "Raw JSON" }));
+    const raw = screen.getByLabelText("Exact arguments as JSON").textContent ?? "";
+    expect(raw.indexOf('"conversation_id"')).toBeLessThan(raw.indexOf('"rationale"'));
   });
 });

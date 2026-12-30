@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, screen } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { approval, renderWithApi, stubApi } from "@/test/utils";
 import { ApprovalCard } from "./ApprovalCard";
@@ -8,22 +8,41 @@ import type { DecideRequest } from "@/lib/types";
 function decideStub(status: "approved" | "denied" = "approved", extra: object = {}) {
   return stubApi({
     decideApproval: async (id: string, b: DecideRequest) => ({
-      approval: approval({ id, status: b.decision === "deny" ? "denied" : status }),
+      approval: approval({
+        id,
+        status: b.decision === "deny" ? "denied" : status,
+        decision_scope:
+          b.decision === "approve_once"
+            ? "once"
+            : b.decision === "approve_lease"
+              ? "lease"
+              : b.decision === "promote_allow"
+                ? "promote_allow"
+                : null,
+      }),
       ...extra,
     }),
   });
 }
 
-describe("ApprovalCard (mobile PWA)", () => {
-  it("shows the requesting Agent, target, capability, exact args, truncated call hash and countdown", () => {
-    renderWithApi(<ApprovalCard approval={approval()} />, decideStub());
-    expect(screen.getByText("create_issue")).toBeInTheDocument();
+describe("ApprovalCard (editorial warrant)", () => {
+  it("shows Agent, Service, capability, exact args, expandable SHA-512 call hash, and human countdown", async () => {
+    const req = approval();
+    renderWithApi(<ApprovalCard approval={req} />, decideStub());
+    expect(screen.getByRole("heading", { level: 2, name: "create_issue" })).toBeInTheDocument();
     expect(screen.getByText("claude-laptop")).toBeInTheDocument();
     expect(screen.getByText("personal/github")).toBeInTheDocument();
     expect(screen.getByLabelText("Exact arguments")).toHaveTextContent("acme/widgets");
-    expect(screen.getByText(/^aaaaaaaaaa…bbbbbb$/)).toBeInTheDocument();
-    expect(screen.getByRole("timer")).toHaveTextContent(/0[45]:\d\d/);
+    expect(screen.getByRole("timer")).toHaveTextContent(/Expires in (5m 00s|4m \d\ds)/);
     expect(screen.queryByLabelText(/vault master password/i)).not.toBeInTheDocument();
+
+    const hashToggle = screen.getByRole("button", { name: "Call hash (SHA-512)" });
+    expect(hashToggle).toHaveTextContent("aaaaaaaa…bbbb");
+    expect(hashToggle).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(hashToggle);
+    expect(hashToggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(req.call_hash_hex)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy hash" })).toBeInTheDocument();
   });
 
   it("submits Approve Once without a password for an unlocked Vault", async () => {
@@ -31,18 +50,23 @@ describe("ApprovalCard (mobile PWA)", () => {
     renderWithApi(<ApprovalCard approval={approval()} />, api);
     await userEvent.click(screen.getByRole("button", { name: /^approve once$/i }));
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "approve_once" });
-    expect(await screen.findByText(/decision recorded: approved/i)).toBeInTheDocument();
+    expect(await screen.findByText("Approved once")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve once/i })).not.toBeInTheDocument();
   });
 
-  it("submits an approve_lease with the selected TTL", async () => {
+  it("submits an approve_lease with the selected TTL and links to policy management", async () => {
     const api = decideStub("approved", { lease_id: "01LEASEXYZ" });
     renderWithApi(<ApprovalCard approval={approval()} />, api);
     await userEvent.click(screen.getByRole("button", { name: /lease 1h/i }));
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "approve_lease", lease_ttl_seconds: 3600 });
+    expect(await screen.findByText("Approved with 1h Lease")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /manage policy \/ revoke/i })).toHaveAttribute(
+      "href",
+      "/agents?tab=policies&service_id=01SVC",
+    );
   });
 
-  it("locked Vault: requires the master password, then sends it for one-step Unlock & Approve", async () => {
+  it("locked Vault: requires the master password and submits Unlock & Approve Once on Enter", async () => {
     const api = decideStub("approved", { vault_unlocked: true });
     renderWithApi(<ApprovalCard approval={approval({ vault_locked: true })} />, api);
 
@@ -52,8 +76,8 @@ describe("ApprovalCard (mobile PWA)", () => {
     expect(api.decideApproval).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent(/master password/i);
 
-    await userEvent.type(screen.getByLabelText(/vault master password/i), "hunter2-hunter2");
-    await userEvent.click(approveBtn);
+    const pwd = screen.getByLabelText(/vault master password/i);
+    await userEvent.type(pwd, "hunter2-hunter2{Enter}");
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", {
       decision: "approve_once",
       vault_master_password: "hunter2-hunter2",
@@ -67,14 +91,26 @@ describe("ApprovalCard (mobile PWA)", () => {
     await userEvent.type(screen.getByLabelText(/vault master password/i), "typed-but-unused");
     await userEvent.click(screen.getByRole("button", { name: /^deny$/i }));
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "deny" });
-    expect(await screen.findByText(/decision recorded: denied/i)).toBeInTheDocument();
+    expect(await screen.findByText("Denied")).toBeInTheDocument();
   });
 
-  it("Promote to Allow submits promote_allow", async () => {
+  it("Promote to Allow requires confirmation dialog before submitting promote_allow", async () => {
     const api = decideStub();
     renderWithApi(<ApprovalCard approval={approval()} />, api);
     await userEvent.click(screen.getByRole("button", { name: /promote to allow/i }));
+    expect(api.decideApproval).not.toHaveBeenCalled();
+
+    const dialog = screen.getByRole("dialog", { name: "Promote to Allow?" });
+    expect(dialog).toHaveTextContent(/permanently changes the Policy Rule/i);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(api.decideApproval).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: /promote to allow/i }));
+    const reopened = screen.getByRole("dialog", { name: "Promote to Allow?" });
+    await userEvent.click(within(reopened).getByRole("button", { name: "Approve & Promote" }));
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "promote_allow" });
+    expect(await screen.findByText("Approved and promoted to Allow")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /manage policy \/ revoke/i })).toBeInTheDocument();
   });
 
   it("hides decision actions for expired or already-decided requests", () => {
@@ -86,7 +122,7 @@ describe("ApprovalCard (mobile PWA)", () => {
   describe("live hold countdown", () => {
     afterEach(() => vi.useRealTimers());
 
-    it("shows a 1-second live 'Agent waiting live' countdown while hold_until is in the future", () => {
+    it("shows human-readable live wait countdown, flags urgency <= 15s, and transitions cleanly to waiting for retry", () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
       const now = Date.now();
@@ -94,18 +130,24 @@ describe("ApprovalCard (mobile PWA)", () => {
         <ApprovalCard approval={approval({ hold_until: now + 48_000, expires_at: now + 300_000, created_at: now })} />,
         decideStub(),
       );
-      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Agent waiting live · 48s");
+      const status = () => screen.getByLabelText("Agent hold status");
+      expect(status()).toHaveTextContent("Live wait · 48s");
+      expect(status().className).toContain("text-allow-ink");
 
       act(() => vi.advanceTimersByTime(1_000));
-      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Agent waiting live · 47s");
+      expect(status()).toHaveTextContent("Live wait · 47s");
 
-      act(() => vi.advanceTimersByTime(47_000));
-      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Ticket mode · agent will retry");
+      act(() => vi.advanceTimersByTime(35_000));
+      expect(status()).toHaveTextContent("Live wait · 12s");
+      expect(status().className).toContain("text-ask-ink");
+
+      act(() => vi.advanceTimersByTime(12_000));
+      expect(status()).toHaveTextContent("Waiting for retry · approve before expiry");
     });
 
-    it("shows ticket mode when hold_until is absent", () => {
+    it("shows waiting for retry when hold_until is absent", () => {
       renderWithApi(<ApprovalCard approval={approval({ hold_until: null })} />, decideStub());
-      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Ticket mode · agent will retry");
+      expect(screen.getByLabelText("Agent hold status")).toHaveTextContent("Waiting for retry · approve before expiry");
     });
   });
 

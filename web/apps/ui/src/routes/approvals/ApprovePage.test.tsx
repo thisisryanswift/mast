@@ -5,6 +5,7 @@ import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { ApiProvider } from "@/app/ApiContext";
 import { ApprovalsProvider } from "@/app/ApprovalsContext";
 import { approval, approvalList, stubApi } from "@/test/utils";
+import type { ApprovalRequestDto, DecideRequest } from "@/lib/types";
 import { ApprovalsPage } from "./ApprovalsPage";
 import { ApprovePage } from "./ApprovePage";
 
@@ -81,23 +82,57 @@ describe("ApprovePage", () => {
     expect(await screen.findByText(/answered with another request/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve/i })).not.toBeInTheDocument();
   });
+
+  it("links to the next pending request when sibling approvals are queued", async () => {
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [] }),
+      listApprovals: async () => approvalList([approval({ id: "A" }), approval({ id: "B", capability: "delete_repo" })]),
+      approvalsStreamUrl: () => "/stream",
+      getApproval: async (id: string) => ({ approval: approval({ id }) }),
+    });
+    render(
+      <ApiProvider client={api}>
+        <MemoryRouter initialEntries={["/approve/A"]}>
+          <ApprovalsProvider>
+            <Routes>
+              <Route path="/approve/:id" element={<ApprovePage />} />
+            </Routes>
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+    const nextLink = await screen.findByRole("link", { name: /next pending \(1 more\)/i });
+    expect(nextLink).toHaveAttribute("href", "/approve/B");
+  });
 });
 
 describe("History", () => {
-  it("lists summaries page by page and marks misleading capabilities", async () => {
-    const listApprovals = async (_: unknown, page: { before?: string }) =>
-      page.before
+  it("lists summaries page by page, marks misleading capabilities, and filters by status", async () => {
+    const listApprovals = async (status: string | undefined, page: { before?: string }) => {
+      if (status === "denied") {
+        return approvalList([approval({ id: "den-1", status: "denied", capability: "delete_repo" })]);
+      }
+      return page.before
         ? approvalList([approval({ id: "old", capability: "list_repos" })])
-        : approvalList([approval({ id: "new", capability: "send\u202eliam" })], { next_before: "new" });
+        : approvalList([approval({ id: "new", capability: "send\u202eliam", call_hash_hex: "12345678" + "a".repeat(120) })], {
+            next_before: "new",
+          });
+    };
     const api = stubApi({ listApprovals });
     renderPage("/approvals?tab=history", api);
     const mark = await screen.findByText("[U+202E RLO]");
     expect(mark.closest("code")).toHaveClass("[unicode-bidi:isolate]");
+    expect(screen.getByText("#12345678")).toBeInTheDocument();
+
     await userEvent.click(screen.getByRole("button", { name: "Show older requests" }));
     expect(await screen.findByText("list_repos")).toBeInTheDocument();
     expect(api.listApprovals).toHaveBeenLastCalledWith(undefined, { view: "summary", before: "new" });
     expect(within(screen.getByRole("list")).getAllByRole("link")).toHaveLength(2);
     expect(screen.queryByRole("button", { name: "Show older requests" })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Denied" }));
+    expect(await screen.findByText("delete_repo")).toBeInTheDocument();
+    expect(api.listApprovals).toHaveBeenLastCalledWith("denied", { view: "summary" });
   });
 
   it("says next to a clipped name what is missing and whether anything is hidden", async () => {
@@ -155,15 +190,19 @@ describe("History", () => {
   });
 });
 
-describe("a long Inbox", () => {
+describe("Single-focus Inbox (Option B)", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  /** `count` listed requests, and an API whose details have to be answered by hand. */
   function longInbox(count: number) {
     const signals = new Map<string, AbortSignal>();
     const answers = new Map<string, () => void>();
     const listed = Array.from({ length: count }, (_, i) =>
-      approval({ id: `r${i}`, call_args: null, call_args_canonical_json: null }),
+      approval({
+        id: `r${i}`,
+        capability: `tool_${i}`,
+        call_args: null,
+        call_args_canonical_json: null,
+      }),
     );
     const api = stubApi({
       listVaults: async () => ({ vaults: [] }),
@@ -171,7 +210,18 @@ describe("a long Inbox", () => {
       approvalsStreamUrl: () => "/stream",
       getApproval: (id: string, signal: AbortSignal) => {
         signals.set(id, signal);
-        return new Promise((resolve) => answers.set(id, () => resolve({ approval: approval({ id }) })));
+        return new Promise((resolve) =>
+          answers.set(id, () =>
+            resolve({
+              approval: approval({
+                id,
+                capability: listed.find((x) => x.id === id)?.capability ?? "tool_0",
+                call_args: { note: `args for ${id}` },
+                call_args_canonical_json: JSON.stringify({ note: `args for ${id}` }),
+              }),
+            }),
+          ),
+        );
       },
     });
     const view = render(
@@ -186,54 +236,108 @@ describe("a long Inbox", () => {
     return { view, api, signals, answers };
   }
 
-  it("loads a few requests at a time, lets each be denied meanwhile, and stops when it is left", async () => {
-    const { view, signals, answers } = longInbox(30);
-    await waitFor(() => expect(signals.size).toBe(4));
-    expect(screen.getAllByRole("button", { name: "Deny" })).toHaveLength(30);
-    for (const deny of screen.getAllByRole("button", { name: "Deny" })) expect(deny).toBeEnabled();
-    for (const approve of screen.getAllByRole("button", { name: "Approve Once" })) expect(approve).toBeDisabled();
+  it("loads only the focused request, switches cleanly via strip or j/k keys, and aborts previous fetches", async () => {
+    const { view, signals, answers } = longInbox(10);
+    await waitFor(() => expect([...signals.keys()]).toEqual(["r0"]));
+
+    // Only one warrant is mounted; Deny is immediately enabled while exact arguments load.
+    expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approve Once" })).toBeDisabled();
+    expect(screen.getByLabelText("Request 1 of 10")).toHaveTextContent("1 of 10");
+
+    // Stepping with `j` aborts r0's in-flight load and fetches r1 instead.
+    await userEvent.keyboard("j");
+    expect(signals.get("r0")!.aborted).toBe(true);
+    await waitFor(() => expect([...signals.keys()]).toEqual(["r0", "r1"]));
+    expect(screen.getByLabelText("Request 2 of 10")).toHaveTextContent("2 of 10");
 
     await act(async () => answers.get("r1")!());
-    await waitFor(() => expect(signals.size).toBe(5));
-    expect([...signals.keys()]).toEqual(["r0", "r1", "r2", "r3", "r4"]);
+    expect(await screen.findByText("args for r1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve Once" })).toBeEnabled();
+
+    // Selecting tab 7 directly via the top queue strip switches cleanly.
+    const queue = screen.getByRole("list", { name: "Pending approvals inbox" });
+    await userEvent.click(within(queue).getByRole("button", { name: "tool_7" }));
+    await waitFor(() => expect([...signals.keys()]).toEqual(["r0", "r1", "r7"]));
 
     view.unmount();
-    for (const id of ["r0", "r2", "r3", "r4"]) {
-      expect(signals.get(id)!.aborted).toBe(true);
-      answers.get(id)!();
-    }
-    await act(async () => {});
-    expect(signals.size).toBe(5);
+    expect(signals.get("r7")!.aborted).toBe(true);
   });
 
-  it("only loads what comes near the visible part of the page", async () => {
-    const observed = new Map<Element, (visible: boolean) => void>();
-    vi.stubGlobal(
-      "IntersectionObserver",
-      class {
-        #report: IntersectionObserverCallback;
-        constructor(report: IntersectionObserverCallback) {
-          this.#report = report;
-        }
-        observe(target: Element) {
-          const report = (isIntersecting: boolean) =>
-            this.#report([{ isIntersecting } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
-          observed.set(target, report);
-        }
-        disconnect() {}
+  it("shows a dismissible plain-English receipt with Manage Policy link and advances to the next request", async () => {
+    let pending: ApprovalRequestDto[] = [
+      approval({ id: "a1", capability: "edit_item", service_id: "01SVC" }),
+      approval({ id: "a2", capability: "delete_item", service_id: "01SVC" }),
+    ];
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [] }),
+      listApprovals: async () => approvalList(pending),
+      approvalsStreamUrl: () => "/stream",
+      decideApproval: async (id: string, body: DecideRequest) => {
+        pending = pending.filter((x) => x.id !== id);
+        return {
+          approval: approval({
+            id,
+            capability: "edit_item",
+            service_id: "01SVC",
+            status: "approved",
+            decision_scope: body.decision === "approve_lease" ? "lease" : "once",
+          }),
+          lease_id: body.decision === "approve_lease" ? "01LEASE" : undefined,
+        };
       },
-    );
-    const { signals, answers } = longInbox(10);
-    await waitFor(() => expect(observed.size).toBe(10));
-    expect(signals.size).toBe(0);
-    const reports = [...observed.values()];
-    await act(async () => {
-      reports[0]!(false);
-      reports[7]!(true);
     });
-    await waitFor(() => expect([...signals.keys()]).toEqual(["r7"]));
-    await act(async () => answers.get("r7")!());
-    await waitFor(() => expect(screen.getAllByRole("button", { name: "Approve Once" })[7]).toBeEnabled());
-    expect(screen.getAllByRole("button", { name: "Approve Once" })[6]).toBeDisabled();
+    render(
+      <ApiProvider client={api}>
+        <MemoryRouter initialEntries={["/approvals"]}>
+          <ApprovalsProvider>
+            <ApprovalsPage />
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+
+    expect(await screen.findByRole("heading", { level: 2, name: "edit_item" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Lease 15m" }));
+
+    expect(await screen.findByRole("heading", { level: 2, name: "delete_item" })).toBeInTheDocument();
+    expect(screen.getByText("Approved with 15m Lease · edit_item")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Manage Policy / Revoke" })).toHaveAttribute(
+      "href",
+      "/agents?tab=policies&service_id=01SVC",
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Approved with 15m Lease · edit_item")).not.toBeInTheDocument();
+  });
+
+  it("shows a non-blocking warning banner when live refresh errors while pending items are displayed", async () => {
+    let shouldFail = false;
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [] }),
+      listApprovals: async () => {
+        if (shouldFail) throw new Error("network down");
+        return approvalList([approval({ id: "a1", capability: "edit_item" })]);
+      },
+      approvalsStreamUrl: () => "/stream",
+    });
+    render(
+      <ApiProvider client={api}>
+        <MemoryRouter initialEntries={["/approvals"]}>
+          <ApprovalsProvider>
+            <ApprovalsPage />
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+    expect(await screen.findByRole("heading", { level: 2, name: "edit_item" })).toBeInTheDocument();
+    shouldFail = true;
+    // Simulate polling fallback refresh failing while an item is already displayed.
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/live refresh failed: network down/i)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "edit_item" })).toBeInTheDocument();
+    shouldFail = false;
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText(/live refresh failed/i)).not.toBeInTheDocument());
   });
 });

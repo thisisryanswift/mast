@@ -1,102 +1,400 @@
-import { useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Tabs } from "@/components/ui/tabs";
+import { TabPanel, Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
-import { useApprovals } from "@/app/ApprovalsContext";
-import type { ApprovalRequestDto, DecisionScope } from "@/lib/types";
+import { useApprovals, useOptionalApprovals } from "@/app/ApprovalsContext";
+import { plainLabel } from "@/lib/argsInspect";
+import { cn } from "@/lib/cn";
+import type { ApprovalRequestDto, ApprovalStatus, DecideResponse, DecisionScope } from "@/lib/types";
 import { useAction, useNow, useResource } from "@/lib/hooks";
-import { countdown, relativeTime } from "@/lib/format";
-import { ApprovalCard } from "./ApprovalCard";
+import { formatDuration, formatShortTime, formatTime, relativeTime } from "@/lib/format";
+import { ApprovalCard, describeDecision, type DecisionReceiptInfo } from "./ApprovalCard";
 import { ChannelsPanel } from "./ChannelsPanel";
 import { InspectedPreview } from "./ApprovalArgsView";
-import { withoutArgs } from "./exactArgs";
 import { useSharedVaults } from "./useSharedVaults";
 
 type Tab = "pending" | "history" | "channels";
 
+/** Extracts one safe, human-scannable identifier from `sanitized_args` (ignoring scrubbed placeholders). */
+function safeSummaryHint(summary: Record<string, unknown> | null | undefined): string | null {
+  if (!summary || typeof summary !== "object") return null;
+  for (const [k, v] of Object.entries(summary)) {
+    if (k.startsWith("[") || k.endsWith("_length")) continue;
+    if (typeof v !== "string") continue;
+    const trimmed = v.trim();
+    if (!trimmed || trimmed.startsWith("[")) continue;
+    const short = trimmed.length > 32 ? `${trimmed.slice(0, 31)}…` : trimmed;
+    return `${k}: ${short}`;
+  }
+  return null;
+}
+
+/** Returns the capability label and an optional distinguishing suffix for duplicate sibling calls. */
+function queueTabParts(a: ApprovalRequestDto, all: ApprovalRequestDto[]): { cap: string; suffix: string | null } {
+  const cap = plainLabel(a.capability, 32);
+  const duplicates = all.some((other) => other.id !== a.id && other.capability === a.capability);
+  if (!duplicates) return { cap, suffix: null };
+  const hint = safeSummaryHint(a.sanitized_args);
+  if (hint) return { cap, suffix: plainLabel(hint, 22) };
+  return { cap, suffix: `#${a.call_hash_hex.slice(0, 6)}` };
+}
+
 export function ApprovalsPage() {
   const [params, setParams] = useSearchParams();
+  const approvals = useOptionalApprovals();
+  const pendingCount = approvals?.pendingCount ?? 0;
+  const streamStatus = approvals?.streamStatus ?? "live";
+  const tabIdBase = useId();
   const paramTab = params.get("tab");
   const tab: Tab = paramTab === "history" ? "history" : paramTab === "channels" ? "channels" : "pending";
   const setTab = (t: Tab) => setParams(t === "pending" ? {} : { tab: t }, { replace: true });
+
+  const headerStatus =
+    tab !== "pending" || !approvals ? null : streamStatus === "polling" ? (
+      <div className="flex items-center gap-2 text-xs text-muted">
+        <span className="inline-flex items-center gap-1.5 text-ask-ink">
+          <span className="h-2 w-2 rounded-full bg-ask" aria-hidden /> Reconnecting · polling
+        </span>
+        <Button size="sm" variant="ghost" onClick={() => void approvals.refresh()}>
+          <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden /> Refresh
+        </Button>
+      </div>
+    ) : pendingCount > 0 ? (
+      <div className="inline-flex items-center gap-1.5 text-xs tabular-nums text-muted">
+        <span className="h-2 w-2 rounded-full bg-allow" aria-hidden />
+        <span>{pendingCount} pending</span>
+      </div>
+    ) : null;
+
   return (
     <>
-      <PageHeader plate="seal" title="Approvals" description="Just-in-time decisions bound to the exact call hash." />
+      <PageHeader
+        plate="seal"
+        title="Approvals"
+        description="Just-in-time decisions bound to the exact call hash."
+        actions={headerStatus}
+      />
+      {/* Desktop uses the expanded Approvals sub-nav in the sidebar; mobile shows horizontal tabs. */}
       <Tabs
-        className="mb-5"
+        idBase={tabIdBase}
+        className="mb-5 md:hidden"
         items={[
-          { key: "pending", label: "Inbox" },
+          { key: "pending", label: "Inbox", count: pendingCount > 0 ? pendingCount : undefined },
           { key: "history", label: "History" },
           { key: "channels", label: "Notification Channels" },
         ]}
         value={tab}
         onChange={setTab}
       />
-      {tab === "pending" && <PendingInbox />}
-      {tab === "history" && <History />}
-      {tab === "channels" && <ChannelsPanel />}
+      <TabPanel idBase={tabIdBase} k={tab}>
+        {tab === "pending" && <PendingInbox />}
+        {tab === "history" && <History />}
+        {tab === "channels" && <ChannelsPanel />}
+      </TabPanel>
     </>
   );
 }
 
+type ReceiptBanner = {
+  id: string;
+  text: string;
+  tone: "success" | "warning";
+  manageHref?: string;
+};
+
 function PendingInbox() {
+  const api = useApi();
+  const now = useNow();
   const { pending, pendingCount, hasMore, loadMore, loading, error, refresh } = useApprovals();
   const more = useAction(loadMore);
-  // Keep just-decided cards visible (with their result) after they leave the pending list.
-  const [decided, setDecided] = useState<ApprovalRequestDto[]>([]);
   const shared = useSharedVaults();
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<ReceiptBanner | null>(null);
+  const [enabledChannels, setEnabledChannels] = useState<number | null>(null);
+  const warrantRegionRef = useRef<HTMLDivElement | null>(null);
 
-  const items = useMemo(() => {
-    const ids = new Set(pending.map((a) => a.id));
-    return [...pending, ...decided.filter((d) => !ids.has(d.id))];
-  }, [pending, decided]);
+  // Pin selection to the active request so SSE arrivals never yank the warrant under the cursor.
+  useEffect(() => {
+    if (!pending.length) {
+      if (selectedId !== null) setSelectedId(null);
+      return;
+    }
+    if (!selectedId || !pending.some((a) => a.id === selectedId)) {
+      setSelectedId(pending[0]!.id);
+    }
+  }, [pending, selectedId]);
 
-  if (error && !items.length) return <Alert tone="danger">{error}</Alert>;
-  if (loading && !items.length) return <p className="text-sm text-muted">Loading…</p>;
-  if (!items.length)
-    return (
-      <EmptyState plate="mast" title="Inbox zero">
-        <p>No pending Approval Requests. You’ll be notified via your configured channels.</p>
-        <p className="mt-3 text-[13px]">
-          Need to add an MCP server or API token?{" "}
-          <Link to="/services" className="font-medium text-accent underline-offset-4 hover:underline">
-            Go to Services
-          </Link>
-          .
-        </p>
-      </EmptyState>
-    );
-  return (
-    <ul aria-label="Pending approvals inbox" className="flex flex-col gap-7">
-      {items.map((a) => (
-        <li key={a.id}>
-          <ApprovalCard
-            approval={a}
-            sharedVault={shared.has(a.vault_id)}
-            onDecided={(r) => {
-              setDecided((prev) => [...prev.filter((d) => d.id !== r.approval.id), r.approval]);
-              void refresh();
-            }}
-            onExpired={(id) => setDecided((prev) => prev.map((d) => (d.id === id ? withoutArgs(d) : d)))}
-          />
-        </li>
-      ))}
-      {hasMore && (
-        <li className="flex flex-wrap items-center gap-3 text-sm text-muted">
-          <span>
-            Showing the newest {pending.length} of {pendingCount} pending requests.
-          </span>
-          <Button size="sm" loading={more.pending} onClick={() => more.run()}>
-            Load more
-          </Button>
-        </li>
+  const activeIndex = useMemo(() => {
+    if (!pending.length) return -1;
+    const idx = selectedId ? pending.findIndex((a) => a.id === selectedId) : -1;
+    return idx >= 0 ? idx : 0;
+  }, [pending, selectedId]);
+  const active = activeIndex >= 0 ? pending[activeIndex]! : null;
+
+  // Check whether any Notification Channels exist only when Inbox zero is shown.
+  useEffect(() => {
+    if (loading || pending.length > 0) return;
+    let cancelled = false;
+    api
+      .listChannels()
+      .then((res) => {
+        if (!cancelled) setEnabledChannels(res.channels.filter((c) => c.enabled).length);
+      })
+      .catch(() => {
+        if (!cancelled) setEnabledChannels(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, loading, pending.length]);
+
+  // Keyboard queue stepping (`j` next / `k` previous), ignoring inputs and open dialogs.
+  useEffect(() => {
+    if (pending.length <= 1) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key !== "j" && e.key !== "k") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]')) return;
+      e.preventDefault();
+      const nextIdx = e.key === "j" ? Math.min(activeIndex + 1, pending.length - 1) : Math.max(activeIndex - 1, 0);
+      const targetItem = pending[nextIdx];
+      if (targetItem) setSelectedId(targetItem.id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pending, activeIndex]);
+
+  const receiptBanner = receipt && (
+    <div
+      role="status"
+      className={cn(
+        "mb-4 flex flex-wrap items-center justify-between gap-2 rounded-sm border px-4 py-2.5 text-[13px]",
+        receipt.tone === "warning"
+          ? "border-deny/35 bg-deny/10 text-deny-ink"
+          : "border-allow/35 bg-allow/10 text-allow-ink",
       )}
-    </ul>
+    >
+      <span className="min-w-0 font-medium">{receipt.text}</span>
+      <span className="flex shrink-0 items-center gap-3 text-xs">
+        {receipt.manageHref && (
+          <Link to={receipt.manageHref} className="font-medium underline underline-offset-4 hover:opacity-80">
+            Manage Policy / Revoke
+          </Link>
+        )}
+        <button
+          type="button"
+          onClick={() => setReceipt(null)}
+          className="font-medium underline underline-offset-4 hover:opacity-80"
+        >
+          Dismiss
+        </button>
+      </span>
+    </div>
+  );
+
+  if (error && !pending.length) {
+    return (
+      <>
+        {receiptBanner}
+        <Alert tone="danger">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{error}</span>
+            <Button size="sm" variant="ghost" onClick={() => void refresh()}>
+              Retry
+            </Button>
+          </div>
+        </Alert>
+      </>
+    );
+  }
+  if (loading && !pending.length) return <p className="text-sm text-muted">Loading…</p>;
+
+  if (!active) {
+    return (
+      <>
+        {receiptBanner}
+        <EmptyState plate="mast" title="Inbox zero">
+          {enabledChannels === 0 ? (
+            <p>
+              No pending Approval Requests.{" "}
+              <Link to="/approvals?tab=channels" className="font-medium text-accent underline-offset-4 hover:underline">
+                Add a Notification Channel
+              </Link>{" "}
+              to get alerts when an Agent waits for approval.
+            </p>
+          ) : (
+            <p>No pending Approval Requests. New requests appear here automatically.</p>
+          )}
+          <p className="mt-3 text-[13px]">
+            Need to add an MCP server or API token?{" "}
+            <Link to="/services" className="font-medium text-accent underline-offset-4 hover:underline">
+              Go to Services
+            </Link>
+            .
+          </p>
+        </EmptyState>
+      </>
+    );
+  }
+
+  const showStrip = pending.length > 1 || hasMore;
+
+  const handleDecided = (r: DecideResponse, info: DecisionReceiptInfo) => {
+    const nextItem = pending[activeIndex + 1] ?? pending[activeIndex - 1] ?? null;
+    setSelectedId(nextItem && nextItem.id !== r.approval.id ? nextItem.id : null);
+
+    const summary = describeDecision(r, info);
+    const unlockedNote = r.vault_unlocked ? " (Vault unlocked)" : "";
+    const hasOngoingScope =
+      Boolean(r.lease_id) ||
+      info.decision === "approve_lease" ||
+      info.decision === "promote_allow" ||
+      r.approval.decision_scope === "lease" ||
+      r.approval.decision_scope === "promote_allow";
+
+    setReceipt({
+      id: r.approval.id,
+      text: `${summary} · ${plainLabel(r.approval.capability, 60)}${unlockedNote}`,
+      tone: r.approval.status === "denied" ? "warning" : "success",
+      manageHref: hasOngoingScope
+        ? `/agents?tab=policies&service_id=${encodeURIComponent(r.approval.service_id)}`
+        : undefined,
+    });
+    void refresh();
+    // Move focus back into the warrant shell so screen readers and keyboard users never drop to body.
+    requestAnimationFrame(() => warrantRegionRef.current?.focus());
+  };
+
+  return (
+    <div>
+      <div className="sr-only" role="status" aria-live="polite">
+        {pendingCount} pending approval {pendingCount === 1 ? "request" : "requests"}
+      </div>
+
+      {error && (
+        <Alert tone="warning" className="mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>Live refresh failed: {error}</span>
+            <Button size="sm" variant="ghost" onClick={() => void refresh()}>
+              Retry
+            </Button>
+          </div>
+        </Alert>
+      )}
+
+      {receiptBanner}
+
+      <div
+        ref={warrantRegionRef}
+        tabIndex={-1}
+        className="rounded-sm border border-border bg-surface focus:outline-none"
+      >
+        {showStrip && (
+          <div className="flex flex-col gap-2 border-b border-border bg-bg/40 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+            <ul
+              aria-label="Pending approvals inbox"
+              className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto sm:flex-wrap sm:overflow-visible"
+            >
+              {pending.map((item) => {
+                const selected = item.id === active.id;
+                const holdMs = item.hold_until ? item.hold_until - now : 0;
+                const dotClass =
+                  holdMs > 0 ? (holdMs <= 15_000 ? "bg-ask" : "bg-allow") : "bg-border-strong";
+                const { cap, suffix } = queueTabParts(item, pending);
+                return (
+                  <li key={item.id} className="shrink-0">
+                    <button
+                      type="button"
+                      aria-current={selected ? "true" : undefined}
+                      onClick={() => setSelectedId(item.id)}
+                      className={cn(
+                        "inline-flex max-w-[260px] items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-xs transition-colors",
+                        selected
+                          ? "bg-surface-2 font-medium text-fg"
+                          : "text-muted hover:bg-surface-2/60 hover:text-fg",
+                      )}
+                    >
+                      <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotClass)} aria-hidden />
+                      <span className="min-w-0 truncate font-mono">{cap}</span>
+                      {suffix && <span className="shrink-0 font-mono text-[11px] text-muted">{suffix}</span>}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+
+            <div className="flex shrink-0 items-center justify-end gap-1.5 text-xs tabular-nums text-muted">
+              <span aria-label={`Request ${activeIndex + 1} of ${pendingCount}`}>
+                {activeIndex + 1} of {pendingCount}
+              </span>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="h-7 w-7 border border-border bg-surface text-fg"
+                aria-label="Previous request"
+                disabled={activeIndex <= 0}
+                onClick={() => {
+                  const prev = pending[activeIndex - 1];
+                  if (prev) setSelectedId(prev.id);
+                }}
+              >
+                <ChevronLeft className="h-3.5 w-3.5" aria-hidden />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="h-7 w-7 border border-border bg-surface text-fg"
+                aria-label="Next request"
+                disabled={activeIndex >= pending.length - 1}
+                onClick={() => {
+                  const next = pending[activeIndex + 1];
+                  if (next) setSelectedId(next.id);
+                }}
+              >
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {hasMore && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-bg/25 px-4 py-2 text-xs text-muted sm:px-6">
+            <span>
+              Showing the newest {pending.length} of {pendingCount} pending requests.
+            </span>
+            <Button size="sm" variant="ghost" loading={more.pending} onClick={() => more.run()}>
+              Load more
+            </Button>
+          </div>
+        )}
+
+        <ApprovalCard
+          key={active.id}
+          approval={active}
+          sharedVault={shared.has(active.vault_id)}
+          variant="embedded"
+          suppressReceipt
+          eager
+          onDecided={handleDecided}
+          onExpired={() => void refresh()}
+        />
+      </div>
+    </div>
   );
 }
 
@@ -107,56 +405,118 @@ const scopeLabel: Record<DecisionScope, string> = {
   promote_allow: "Promoted to Allow",
 };
 
+const HISTORY_FILTERS: { key: ApprovalStatus | "all"; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "consumed", label: "Consumed" },
+  { key: "approved", label: "Approved" },
+  { key: "denied", label: "Denied" },
+  { key: "expired", label: "Expired" },
+];
+
 function History() {
   const api = useApi();
   const now = useNow();
-  const r = useResource(() => api.listApprovals(undefined, { view: "summary" }), []);
+  const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all");
+  const apiStatus = statusFilter === "all" ? undefined : statusFilter;
+  const r = useResource(() => api.listApprovals(apiStatus, { view: "summary" }), [apiStatus]);
   const more = useAction(async (before: string) => {
-    const page = await api.listApprovals(undefined, { view: "summary", before });
+    const page = await api.listApprovals(apiStatus, { view: "summary", before });
     r.setData((prev) => prev && { ...page, approvals: [...prev.approvals, ...page.approvals] });
   });
   const nextBefore = r.data?.next_before;
-  if (r.error) return <Alert tone="danger">{r.error}</Alert>;
-  if (r.loading && !r.data) return <p className="text-sm text-muted">Loading…</p>;
+
   return (
-    <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
-      {r.data?.approvals.length === 0 && <li className="p-5 text-sm text-muted">No Approval Requests yet.</li>}
-      {r.data?.approvals.map((a) => (
-        <li key={a.id}>
-          <Link
-            to={`/approve/${encodeURIComponent(a.id)}`}
-            state={{ fromTab: "history" }}
-            className="flex items-start gap-3 px-4 py-3.5 hover:bg-surface-2 sm:items-center sm:px-5"
-          >
-            <Badge tone={tone[a.status]} className="mt-0.5 w-22 shrink-0 justify-center sm:mt-0">
-              {a.status}
-            </Badge>
-            <div className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="text-[15px]">
-                  <InspectedPreview text={a.capability} max={200} />
-                </div>
-                <span className="block break-words text-[13px] text-muted">
-                  {a.agent_slug} → {a.vault_slug}/{a.service_slug} · {relativeTime(a.created_at, now)}
-                </span>
-              </div>
-              {a.status === "pending" && (
-                <span className="w-fit shrink-0 font-mono text-[13px] text-ask-ink">{countdown(a.expires_at, now)}</span>
+    <div className="flex flex-col gap-3">
+      <div role="group" aria-label="Filter history by status" className="flex flex-wrap items-center gap-1">
+        {HISTORY_FILTERS.map((f) => {
+          const active = statusFilter === f.key;
+          return (
+            <button
+              key={f.key}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setStatusFilter(f.key)}
+              className={cn(
+                "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
+                active ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2/60 hover:text-fg",
               )}
-              {a.decision_scope && <Badge className="w-fit shrink-0">{scopeLabel[a.decision_scope]}</Badge>}
-            </div>
-            <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-muted sm:mt-0" />
-          </Link>
-        </li>
-      ))}
-      {nextBefore && (
-        <li className="flex items-center gap-3 px-5 py-3.5">
-          <Button size="sm" loading={more.pending} onClick={() => more.run(nextBefore)}>
-            Show older requests
-          </Button>
-          {more.error && <span className="text-sm text-deny-ink">{more.error}</span>}
-        </li>
+            >
+              {f.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {r.error ? (
+        <Alert tone="danger">{r.error}</Alert>
+      ) : r.loading && !r.data ? (
+        <p className="text-sm text-muted">Loading…</p>
+      ) : (
+        <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
+          {r.data?.approvals.length === 0 && (
+            <li className="p-5 text-sm text-muted">
+              {statusFilter === "all" ? "No Approval Requests yet." : `No ${statusFilter} Approval Requests.`}
+            </li>
+          )}
+          {r.data?.approvals.map((a) => {
+            const hint = safeSummaryHint(a.sanitized_args);
+            return (
+              <li key={a.id}>
+                <Link
+                  to={`/approve/${encodeURIComponent(a.id)}`}
+                  state={{ fromTab: "history" }}
+                  className="flex items-start gap-3 px-4 py-3.5 hover:bg-surface-2 sm:items-center sm:px-5"
+                >
+                  <Badge tone={tone[a.status]} className="mt-0.5 w-22 shrink-0 justify-center sm:mt-0">
+                    {a.status}
+                  </Badge>
+                  <div className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[15px]">
+                        <InspectedPreview text={a.capability} max={200} />
+                      </div>
+                      <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 break-words text-[13px] text-muted">
+                        <span className="font-mono text-xs">
+                          {a.agent_slug} → {a.vault_slug}/{a.service_slug}
+                        </span>
+                        {hint && (
+                          <>
+                            <span aria-hidden>·</span>
+                            <span className="truncate">{plainLabel(hint, 40)}</span>
+                          </>
+                        )}
+                        <span aria-hidden>·</span>
+                        <span className="font-mono text-xs" title={a.call_hash_hex}>
+                          #{a.call_hash_hex.slice(0, 8)}
+                        </span>
+                        <span aria-hidden>·</span>
+                        <time dateTime={new Date(a.created_at).toISOString()} title={formatTime(a.created_at)}>
+                          {relativeTime(a.created_at, now)} · {formatShortTime(a.created_at, now)}
+                        </time>
+                      </span>
+                    </div>
+                    {a.status === "pending" && (
+                      <span className="w-fit shrink-0 font-mono text-xs tabular-nums text-ask-ink">
+                        {formatDuration(a.expires_at - now, "floor")}
+                      </span>
+                    )}
+                    {a.decision_scope && <Badge className="w-fit shrink-0">{scopeLabel[a.decision_scope]}</Badge>}
+                  </div>
+                  <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-muted sm:mt-0" aria-hidden />
+                </Link>
+              </li>
+            );
+          })}
+          {nextBefore && (
+            <li className="flex items-center gap-3 px-5 py-3.5">
+              <Button size="sm" loading={more.pending} onClick={() => more.run(nextBefore)}>
+                Show older requests
+              </Button>
+              {more.error && <span className="text-sm text-deny-ink">{more.error}</span>}
+            </li>
+          )}
+        </ul>
       )}
-    </ul>
+    </div>
   );
 }

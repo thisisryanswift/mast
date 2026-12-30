@@ -108,7 +108,7 @@ describe("AppShell expanding sidebar", () => {
     const nav = screen.getByRole("navigation", { name: "Primary" });
     const approvals = within(nav).getByRole("link", { name: "Approvals" });
     expect(approvals.className).toContain("bg-surface-2");
-    expect(within(nav).getByRole("link", { name: "Inbox" })).toBeInTheDocument();
+    expect(within(nav).getByRole("link", { name: "Inbox" })).toHaveAttribute("aria-current", "page");
     expect(within(nav).getByRole("link", { name: "History" })).toBeInTheDocument();
     expect(within(nav).getByRole("link", { name: "Notification Channels" })).toBeInTheDocument();
     const mobile = screen.getByRole("navigation", { name: "Mobile" });

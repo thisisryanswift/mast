@@ -71,14 +71,13 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     vi.useRealTimers();
   });
 
-  it("on pending_changed fetches once and updates the sidebar badge and Inbox together", async () => {
+  it("on pending_changed fetches once, pins active selection, and updates badge and queue together", async () => {
     let pending = [approval({ id: "a1", capability: "list_repos" })];
     const api = shellApi(() => pending);
     renderShell(api);
 
     expect(await screen.findByLabelText("1 pending approvals")).toHaveTextContent("1");
-    const inbox = await screen.findByRole("list", { name: "Pending approvals inbox" });
-    expect(within(inbox).getAllByRole("listitem")).toHaveLength(1);
+    expect(await screen.findByRole("heading", { level: 2, name: "list_repos" })).toBeInTheDocument();
 
     const [es] = FakeEventSource.instances;
     expect(es).toBeDefined();
@@ -86,11 +85,24 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     expect(es!.withCredentials).toBe(true);
     expect(api.listApprovals).toHaveBeenCalledTimes(1);
 
-    pending = [...pending, approval({ id: "a2", capability: "delete_repo" })];
-    act(() => es!.emit("pending_changed", { pending_count: 2, approval_id: "a2", action: "created" }));
+    // Initial SSE `sync` snapshot with matching count does not cause a redundant second fetch.
+    act(() => es!.emit("pending_changed", { pending_count: 1, action: "sync" }));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(api.listApprovals).toHaveBeenCalledTimes(1);
+
+    // A burst of parallel creations coalesces into one refresh and updates the top queue strip.
+    pending = [approval({ id: "a2", capability: "delete_repo" }), ...pending];
+    act(() => {
+      es!.emit("pending_changed", { pending_count: 2, approval_id: "a2", action: "created" });
+      es!.emit("pending_changed", { pending_count: 2, approval_id: "a2", action: "created" });
+    });
 
     await waitFor(() => expect(screen.getByLabelText("2 pending approvals")).toHaveTextContent("2"));
-    expect(within(screen.getByRole("list", { name: "Pending approvals inbox" })).getByText("delete_repo")).toBeInTheDocument();
+    const inbox = screen.getByRole("list", { name: "Pending approvals inbox" });
+    expect(within(inbox).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(inbox).getByText("delete_repo")).toBeInTheDocument();
+    // Arrival of `a2` must not displace the active warrant (`a1` / `list_repos`) under the cursor.
+    expect(screen.getByRole("heading", { level: 2, name: "list_repos" })).toBeInTheDocument();
     expect(api.listApprovals).toHaveBeenCalledTimes(2);
     expect(api.listApprovals).toHaveBeenLastCalledWith("pending", { view: "summary" });
   });
@@ -112,6 +124,7 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     const base = vi.mocked(api.listApprovals).mock.calls.length;
 
     act(() => es.emit("error"));
+    expect(screen.getByText(/reconnecting · polling/i)).toBeInTheDocument();
     pending = [approval({ id: "a3" })];
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
