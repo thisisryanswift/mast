@@ -1,11 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ChevronRight, FileKey2, Lock, LockOpen, Pencil, Plus, Trash2, Users } from "lucide-react";
+import { ArrowRight, ChevronLeft, ChevronRight, FileKey2, Lock, LockOpen, Pencil, Plus, Trash2, Users } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
-import { LoadedList, LoadError } from "@/components/Loaded";
+import { LoadError } from "@/components/Loaded";
 import { NameSlugFields } from "@/components/NameSlugFields";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
-import { LockBadge, LockPolicyBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input, Field } from "@/components/ui/input";
@@ -14,21 +13,21 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
+import { cn } from "@/lib/cn";
 import { useAction } from "@/lib/hooks";
 import { canEditServices, canManageVault, vaultRole } from "@/lib/roles";
-import type { LockPolicy, PatchVaultRequest, ServiceDto, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
+import type { LockPolicy, PatchVaultRequest, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
 import { useDialogWrite } from "@/lib/useDialogWrite";
 import { useVaults } from "@/lib/vaults";
-import { AddServiceDialog } from "../services/AddService";
-import { ConnectOAuthDialog } from "../services/ConnectOAuth";
+import { LEDGER_ROW, LEDGER_ROW_TOP } from "../services/serviceMeta";
 import { RecoveryKitDialog } from "./RecoveryKit";
 import { VaultMembersDialog } from "./VaultMembersDialog";
 
-/** The one dialog about an existing Vault that is open. */
+/** The one active action about an existing Vault (`edit` renders inline in the detail pane). */
 type VaultDialog = { kind: "unlock" | "recovery" | "members" | "edit" | "delete"; vault: VaultDto };
 
 /**
- * The open dialog after a refresh, with the Vault as it is now. Edit, Delete and Unlock stay open
+ * The open action after a refresh, with the Vault as it is now. Edit, Delete and Unlock stay open
  * for a Vault that is gone: they show what the server said about it.
  */
 function afterRefresh(open: VaultDialog, vaults: VaultDto[]): VaultDialog | null {
@@ -46,97 +45,150 @@ function afterRefresh(open: VaultDialog, vaults: VaultDto[]): VaultDialog | null
   }
 }
 
+const lockPolicyLabel = (policy: LockPolicy) => (policy === "ram_locked" ? "RAM-Locked" : "Auto-Unlock");
+
+const fmtAutoLock = (seconds: number) => (seconds % 60 ? `${seconds}s` : `${seconds / 60}m`);
+
 export function VaultsPage() {
   const api = useApi();
   const [params, setParams] = useSearchParams();
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
   const { vaults, loading, error, refresh, setVaults } = useVaults();
   const [creating, setCreating] = useState(false);
-  const [addingService, setAddingService] = useState(false);
-  const [connecting, setConnecting] = useState<ServiceDto | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [dialog, setDialog] = useState<VaultDialog | null>(null);
+
   const about = (kind: VaultDialog["kind"]) => (dialog?.kind === kind ? dialog.vault : null);
-  const closeDialog = () => setDialog(null);
+  const editing = about("edit");
   const deleting = about("delete");
+  const closeDialog = () => setDialog(null);
 
   const replace = (v: VaultDto) => setVaults((list) => list.map((x) => (x.id === v.id ? v : x)));
-  const editableVaults = (vaults ?? []).filter(canEditServices);
 
   useEffect(() => {
     if (vaults) setDialog((open) => open && afterRefresh(open, vaults));
   }, [vaults]);
 
+  const items = vaults ?? [];
+  const selected = items.find((v) => v.id === selectedId) ?? items[0] ?? null;
+  const activeId = editing?.id ?? selected?.id;
+  const showMobileDetail = mobileDetailOpen && Boolean(editing || selected);
+
   return (
-    <>
-      <PageHeader
-        plate="lock"
-        title="Vaults"
-        description="Encrypted lock boundaries for Services and Credentials."
-        actions={
-          <>
-            <Button variant={editableVaults.length > 0 ? "secondary" : "primary"} onClick={() => setCreating(true)}>
+    // Matches AppShell <main>'s desktop vertical padding (md:py-8 md:pb-12 = 5rem).
+    <div className="lg:flex lg:h-[calc(100dvh-5rem)] lg:flex-col">
+      <div className="shrink-0">
+        <PageHeader
+          plate="lock"
+          title="Vaults"
+          description="Encrypted lock boundaries for Services and Credentials."
+          actions={
+            <Button variant="primary" onClick={() => setCreating(true)}>
               <Plus className="h-4 w-4" /> Create Vault
             </Button>
-            {editableVaults.length > 0 && (
-              <Button variant="primary" onClick={() => setAddingService(true)}>
-                <Plus className="h-4 w-4" /> Add Service
-              </Button>
-            )}
-          </>
-        }
-      />
-      {oauthError && (
-        <Alert tone="danger" title="OAuth 2.1 enrollment failed" className="mb-4">
-          Upstream authorization did not complete (<code className="font-mono">{oauthError}</code>).{" "}
-          <button className="underline" onClick={() => setParams({}, { replace: true })}>
-            Dismiss
-          </button>
-        </Alert>
-      )}
-      {error && <LoadError error={error} onRetry={refresh} />}
-      <LoadedList
-        what="Vaults"
-        loading={loading && !vaults}
-        items={vaults}
-        empty={
-          <EmptyState plate="lock" title="No Vaults yet">
-            Create a Vault to start adding MCP Services and Credentials.
-          </EmptyState>
-        }
-      >
-        {(v) => (
-          <li key={v.id}>
-            <VaultCard
-              vault={v}
-              onChange={replace}
-              onOpen={(kind) => setDialog({ kind, vault: v })}
-            />
-          </li>
+          }
+        />
+        {oauthError && (
+          <Alert tone="danger" title="OAuth 2.1 enrollment failed" className="mb-4">
+            Upstream authorization did not complete (<code className="font-mono">{oauthError}</code>).{" "}
+            <button className="underline" onClick={() => setParams({}, { replace: true })}>
+              Dismiss
+            </button>
+          </Alert>
         )}
-      </LoadedList>
+        {error && <LoadError error={error} onRetry={refresh} />}
+      </div>
+
+      {loading && !vaults ? (
+        <p className="text-sm text-muted">Loading Vaults…</p>
+      ) : !vaults ? null : items.length === 0 && !editing ? (
+        <EmptyState plate="lock" title="No Vaults yet">
+          Create a Vault to start adding MCP Services and Credentials.
+        </EmptyState>
+      ) : (
+        <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[276px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[296px_minmax(0,1fr)]">
+          {/* Left index pane */}
+          <div
+            className={cn(
+              "flex min-h-0 min-w-0 flex-col border-border bg-bg/35 lg:border-r",
+              showMobileDetail ? "hidden lg:flex" : "flex",
+            )}
+          >
+            <div className="min-h-0 flex-1 lg:overflow-y-auto">
+              <ul aria-label="Vaults" className="divide-y divide-border/55">
+                {items.map((v) => {
+                  const active = activeId === v.id;
+                  return (
+                    <li key={v.id}>
+                      <button
+                        type="button"
+                        aria-current={active ? "true" : undefined}
+                        onClick={() => {
+                          setSelectedId(v.id);
+                          setMobileDetailOpen(true);
+                          if (dialog?.kind === "edit" && dialog.vault.id !== v.id) setDialog(null);
+                        }}
+                        className={cn(
+                          "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                          active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[13.5px] font-semibold leading-snug">{v.display_name}</div>
+                          <div className="truncate text-xs tabular-nums text-muted">
+                            {v.service_count} service{v.service_count === 1 ? "" : "s"}
+                            {v.unlocked ? "" : " · Locked"}
+                          </div>
+                        </div>
+                        {!v.unlocked && (
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-ask" aria-label="Locked" />
+                        )}
+                        {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          </div>
+
+          {/* Right editorial inspector / inline edit pane */}
+          <div
+            className={cn(
+              "flex min-h-0 min-w-0 flex-col bg-surface lg:overflow-y-auto",
+              showMobileDetail ? "flex" : "hidden lg:flex",
+            )}
+          >
+            {editing ? (
+              <EditVaultPane
+                key={editing.id}
+                vault={editing}
+                onClose={closeDialog}
+                onSaved={replace}
+                onRefresh={refresh}
+              />
+            ) : selected ? (
+              <VaultDetail
+                key={selected.id}
+                vault={selected}
+                onChange={replace}
+                onOpen={(kind) => setDialog({ kind, vault: selected })}
+                onBack={() => setMobileDetailOpen(false)}
+              />
+            ) : null}
+          </div>
+        </div>
+      )}
 
       <CreateVaultDialog
         open={creating}
         onClose={() => setCreating(false)}
-        onCreated={(v) => setVaults((l) => [...l, v])}
-        onRefresh={refresh}
-      />
-      <AddServiceDialog
-        open={addingService}
-        vaults={editableVaults}
-        onClose={() => setAddingService(false)}
-        onCreated={(s, opts) => {
-          setVaults((list) =>
-            list.map((v) => (v.id === s.vault_id ? { ...v, service_count: v.service_count + 1 } : v)),
-          );
-          if (opts?.connectOAuth) setConnecting(s);
+        onCreated={(v) => {
+          setVaults((l) => [...l, v]);
+          setSelectedId(v.id);
+          setMobileDetailOpen(true);
         }}
-        onRefresh={refresh}
-      />
-      <ConnectOAuthDialog
-        service={connecting}
-        onClose={() => setConnecting(null)}
-        onConnected={() => void refresh()}
         onRefresh={refresh}
       />
       <UnlockVaultDialog vault={about("unlock")} onClose={closeDialog} onUnlocked={replace} onRefresh={refresh} />
@@ -149,7 +201,6 @@ export function VaultsPage() {
           void refresh();
         }}
       />
-      <EditVaultDialog vault={about("edit")} onClose={closeDialog} onSaved={replace} onRefresh={refresh} />
       <ConfirmDialog
         open={!!deleting}
         title={`Delete ${deleting?.display_name ?? "Vault"}?`}
@@ -160,6 +211,7 @@ export function VaultsPage() {
           if (!deleting) return;
           await api.deleteVault(deleting.id, signal);
           setVaults((l) => l.filter((x) => x.id !== deleting.id));
+          setMobileDetailOpen(false);
         }}
         onAborted={refresh}
         onUnavailable={refresh}
@@ -169,18 +221,21 @@ export function VaultsPage() {
           Export a Recovery Kit first if you might need them.
         </Alert>
       </ConfirmDialog>
-    </>
+    </div>
   );
 }
 
-function VaultCard({
+/** Editorial ledger detail inspector for the currently selected Vault (A1 grammar, matching Services). */
+function VaultDetail({
   vault: v,
   onChange,
   onOpen,
+  onBack,
 }: {
   vault: VaultDto;
   onChange: (v: VaultDto) => void;
   onOpen: (kind: VaultDialog["kind"]) => void;
+  onBack: () => void;
 }) {
   const api = useApi();
   const toggle = useAction(async () => {
@@ -188,127 +243,164 @@ function VaultCard({
     onChange(r.vault);
   });
 
-  const showSlug = v.slug !== v.display_name.trim().toLowerCase();
   const servicesUrl = `/vaults/${encodeURIComponent(v.slug)}/services?vault_id=${encodeURIComponent(v.id)}`;
   const role = vaultRole(v);
-  const showRole = (v.member_count ?? 1) > 1 || role !== "owner";
+  const canToggleLock = !v.unlocked || canEditServices(v);
+  const passthrough = v.unmatched_host_policy === "passthrough";
 
   return (
-    <div
-      className="group flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-surface-2/40 sm:flex-row sm:items-center sm:gap-4"
-      aria-label={`Vault ${v.display_name}`}
-    >
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <Link
-            to={servicesUrl}
-            className="truncate text-[17px] font-semibold leading-snug text-fg hover:text-accent hover:underline"
-          >
-            {v.display_name}
-          </Link>
-          {showSlug && <span className="font-mono text-xs text-muted">{v.slug}</span>}
-          <LockBadge unlocked={v.unlocked} />
-          {v.unmatched_host_policy === "passthrough" && <Badge tone="ask">Passthrough</Badge>}
+    <div className="flex flex-col gap-5 p-5 sm:p-6" aria-label={`Vault ${v.display_name}`}>
+      <button
+        type="button"
+        onClick={onBack}
+        className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+      >
+        <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Vaults
+      </button>
+
+      {/* Editorial header: matches ServiceCard ([Edit] [Trash] only) */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 flex-1">
+          <h2 className="font-display text-[30px] font-normal leading-tight text-fg">{v.display_name}</h2>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted">
+            <code className="font-mono text-xs">{v.slug}</code>
+            <span aria-hidden className="text-border-strong">·</span>
+            <span>{lockPolicyLabel(v.lock_policy)}</span>
+          </div>
         </div>
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
-          <span>
-            {v.service_count} service{v.service_count === 1 ? "" : "s"}
-          </span>
-          <span aria-hidden>·</span>
-          <span>{v.lock_policy === "ram_locked" ? "RAM-Locked" : "Auto-Unlock"}</span>
-          <span aria-hidden>·</span>
-          <span>
-            Unmatched:{" "}
-            {v.unmatched_host_policy === "passthrough" ? "Passthrough" : "Deny"}
-          </span>
-          <span
-            aria-label={`Role ${role}`}
-            className={showRole ? "inline-flex items-center gap-2 capitalize" : "sr-only"}
-          >
-            {showRole && <span aria-hidden>·</span>}
-            {role}
-          </span>
-          {v.auto_lock_seconds ? (
-            <>
-              <span aria-hidden>·</span>
-              <span>auto-lock {v.auto_lock_seconds % 60 ? `${v.auto_lock_seconds}s` : `${v.auto_lock_seconds / 60}m`}</span>
-            </>
-          ) : null}
-        </div>
-        {toggle.error && <Alert tone="danger" className="mt-2">{toggle.error}</Alert>}
+
+        {canManageVault(v) && (
+          <div className="flex shrink-0 flex-wrap items-center gap-1">
+            <Button size="sm" variant="ghost" aria-label={`Edit ${v.display_name}`} onClick={() => onOpen("edit")}>
+              <Pencil className="h-3.5 w-3.5" /> Edit
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-8 w-8 text-muted hover:text-deny-ink"
+              aria-label={`Delete ${v.display_name}`}
+              onClick={() => onOpen("delete")}
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          </div>
+        )}
       </div>
 
-      <div className="flex shrink-0 flex-wrap items-center gap-1">
-        {(!v.unlocked || canEditServices(v)) && (
-          <Button
-            size="sm"
-            variant={v.unlocked ? "secondary" : "success"}
-            className="mr-1"
-            onClick={!v.unlocked && v.lock_policy === "ram_locked" ? () => onOpen("unlock") : toggle.run}
-            loading={toggle.pending}
-          >
-            {v.unlocked ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
-            {v.unlocked ? "Lock" : "Unlock"}
-          </Button>
-        )}
-        <Button
-          size="sm"
-          variant="ghost"
-          className="px-2"
-          onClick={() => onOpen("members")}
-          aria-label={`Members of ${v.display_name}`}
-          title="Vault members"
-        >
-          <Users className="h-4 w-4" />
-          {v.member_count !== undefined && <span className="font-mono text-xs tabular-nums">{v.member_count}</span>}
-        </Button>
+      {toggle.error && <Alert tone="danger">{toggle.error}</Alert>}
+
+      {/* Zero-box hairline ledger table */}
+      <dl className="divide-y divide-border/70 border-t border-border/70 text-sm">
+        <div className={LEDGER_ROW}>
+          <dt className="text-xs font-medium text-muted">Services</dt>
+          <dd className="flex min-w-0 items-center justify-between gap-3">
+            <span className="min-w-0 flex-1 text-[13.5px] tabular-nums text-fg">
+              {v.service_count} service{v.service_count === 1 ? "" : "s"}
+            </span>
+            <Link
+              to={servicesUrl}
+              aria-label={`Open ${v.display_name} services`}
+              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-3 text-[13px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg active:bg-surface-3"
+            >
+              View Services <ArrowRight className="h-3.5 w-3.5" aria-hidden />
+            </Link>
+          </dd>
+        </div>
+
+        <div className={LEDGER_ROW_TOP}>
+          <dt className="text-xs font-medium text-muted sm:pt-0.5">Status</dt>
+          <dd className="flex min-w-0 items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div
+                aria-label={v.unlocked ? "Vault unlocked" : "Vault locked"}
+                className={v.unlocked ? "font-medium text-allow-ink" : "font-medium text-ask-ink"}
+              >
+                {v.unlocked ? "Unlocked" : "Locked"}
+              </div>
+              <p className="mt-0.5 text-xs text-muted">
+                {lockPolicyLabel(v.lock_policy)}
+                {v.auto_lock_seconds ? ` · idle auto-lock ${fmtAutoLock(v.auto_lock_seconds)}` : ""}
+              </p>
+            </div>
+            {canToggleLock && (
+              <Button
+                size="sm"
+                variant={v.unlocked ? "ghost" : "success"}
+                className="shrink-0"
+                onClick={!v.unlocked && v.lock_policy === "ram_locked" ? () => onOpen("unlock") : toggle.run}
+                loading={toggle.pending}
+              >
+                {v.unlocked ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
+                {v.unlocked ? "Lock" : "Unlock"}
+              </Button>
+            )}
+          </dd>
+        </div>
+
+        <div className={LEDGER_ROW_TOP}>
+          <dt className="text-xs font-medium text-muted sm:pt-0.5">Members</dt>
+          <dd className="flex min-w-0 items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-[13.5px] tabular-nums text-fg">
+                {v.member_count !== undefined
+                  ? `${v.member_count} member${v.member_count === 1 ? "" : "s"}`
+                  : "Vault access"}
+              </div>
+              <p aria-label={`Role ${role}`} className="mt-0.5 text-xs text-muted">
+                Your role: <span className="capitalize">{role}</span>
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="shrink-0"
+              onClick={() => onOpen("members")}
+              aria-label={`Members of ${v.display_name}`}
+            >
+              <Users className="h-3.5 w-3.5" /> Manage
+            </Button>
+          </dd>
+        </div>
+
         {canManageVault(v) && (
-          <Button
-            size="icon"
-            variant="ghost"
-            className="h-8 w-8"
-            onClick={() => onOpen("recovery")}
-            disabled={!v.unlocked}
-            aria-label="Recovery Kit"
-            title={v.unlocked ? "Export Recovery Kit" : "Unlock the Vault first to export a Recovery Kit"}
-          >
-            <FileKey2 className="h-4 w-4" />
-          </Button>
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="text-xs font-medium text-muted sm:pt-0.5">Recovery Kit</dt>
+            <dd className="flex min-w-0 items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13.5px] text-fg">Offline backup</div>
+                <p className="mt-0.5 text-xs text-muted">
+                  {v.unlocked
+                    ? "Post-quantum encrypted Vault Key bundle"
+                    : "Unlock this Vault to export a Recovery Kit"}
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="shrink-0"
+                disabled={!v.unlocked}
+                aria-label="Recovery Kit"
+                title={v.unlocked ? "Export Recovery Kit" : "Unlock the Vault first to export a Recovery Kit"}
+                onClick={() => onOpen("recovery")}
+              >
+                <FileKey2 className="h-3.5 w-3.5" /> Export kit
+              </Button>
+            </dd>
+          </div>
         )}
-        {canManageVault(v) && (
-          <Button
-            size="icon"
-            variant="ghost"
-            className="h-8 w-8"
-            aria-label={`Edit ${v.display_name}`}
-            title={`Edit ${v.display_name}`}
-            onClick={() => onOpen("edit")}
-          >
-            <Pencil className="h-4 w-4" />
-          </Button>
-        )}
-        {canManageVault(v) && (
-          <Button
-            size="icon"
-            variant="ghost"
-            className="h-8 w-8 text-muted hover:text-deny-ink"
-            aria-label={`Delete ${v.display_name}`}
-            title={`Delete ${v.display_name}`}
-            onClick={() => onOpen("delete")}
-          >
-            <Trash2 className="h-4 w-4" />
-          </Button>
-        )}
-        <Link
-          to={servicesUrl}
-          aria-label={`Open ${v.display_name} services`}
-          className="inline-flex h-8 items-center gap-1 rounded-sm border border-border px-2.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2 sm:ml-1"
-        >
-          <span>Services</span>
-          <span className="font-mono text-[11px] tabular-nums text-muted">({v.service_count})</span>
-          <ChevronRight className="h-3.5 w-3.5 text-muted" aria-hidden />
-        </Link>
-      </div>
+
+        <div className={LEDGER_ROW_TOP}>
+          <dt className="text-xs font-medium text-muted sm:pt-0.5">Unknown hosts</dt>
+          <dd className="min-w-0">
+            <div>{passthrough ? <Badge tone="ask">Passthrough</Badge> : <span className="text-[13.5px] text-fg">Blocked</span>}</div>
+            <p className="mt-0.5 text-xs text-muted">
+              {passthrough
+                ? "Unmatched proxy domains pass through without credentials."
+                : "Unmatched proxy domains are denied by default."}
+            </p>
+          </dd>
+        </div>
+      </dl>
     </div>
   );
 }
@@ -318,6 +410,172 @@ type VaultWriteProps = {
   /** A write was cancelled, or refused because the Vault is gone or locked. */
   onRefresh: () => void;
 };
+
+/** Inline Vault editor mirroring `VaultDetail` row-for-row inside the right pane. */
+function EditVaultPane({
+  vault,
+  onClose,
+  onSaved,
+  onRefresh,
+}: VaultWriteProps & { vault: VaultDto; onSaved: (v: VaultDto) => void }) {
+  const api = useApi();
+  const nameId = useId();
+  const minutesId = useId();
+  const policyId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
+  // Only what the User edited. The rest is neither sent nor rounded to what an input can show.
+  const [touched, setTouched] = useState<{ display_name?: string; minutes?: string; policy?: UnmatchedHostPolicy }>({});
+  const seconds = vault.auto_lock_seconds;
+  const save = useDialogWrite(
+    async (signal) => {
+      const patch: PatchVaultRequest = {
+        ...(touched.display_name !== undefined ? { display_name: touched.display_name.trim() } : {}),
+        ...(touched.minutes !== undefined ? { auto_lock_seconds: toSeconds(touched.minutes) } : {}),
+        ...(touched.policy !== undefined ? { unmatched_host_policy: touched.policy } : {}),
+      };
+      return Object.keys(patch).length > 0 ? (await api.patchVault(vault.id, patch, signal)).vault : null;
+    },
+    {
+      onDone: (saved) => {
+        if (saved) onSaved(saved);
+        onClose();
+      },
+      onAborted: onRefresh,
+      onRefreshVaults: onRefresh,
+    },
+  );
+
+  const close = () => {
+    save.cancel();
+    onClose();
+  };
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !sectionRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closeRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  return (
+    <section ref={sectionRef} aria-label={`Edit ${vault.display_name}`} className="flex flex-col p-5 sm:p-6">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save.run();
+        }}
+        className="flex flex-col gap-5"
+      >
+        {/* Mirrors VaultDetail header in place */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1">
+            <label htmlFor={nameId} className="sr-only">
+              Display name
+            </label>
+            <input
+              id={nameId}
+              autoFocus
+              required
+              value={touched.display_name ?? vault.display_name}
+              onChange={(e) => setTouched((t) => ({ ...t, display_name: e.target.value }))}
+              className="w-full rounded-sm border border-border-strong bg-bg px-2.5 py-0.5 font-display text-[30px] font-normal leading-tight text-fg focus:border-accent focus:outline-none"
+            />
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-muted">
+              <code className="font-mono text-xs">{vault.slug}</code>
+              <span aria-hidden className="text-border-strong">·</span>
+              <span>{lockPolicyLabel(vault.lock_policy)}</span>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center justify-end gap-1.5 sm:mt-1">
+            <Button type="button" size="sm" variant="ghost" onClick={close}>
+              Cancel
+            </Button>
+            <Button type="submit" size="sm" variant="primary" loading={save.pending}>
+              Save changes
+            </Button>
+          </div>
+        </div>
+
+        {save.error && <Alert tone="danger">{save.error}</Alert>}
+
+        {/* Mirrors VaultDetail hairline ledger */}
+        <dl className="divide-y divide-border/70 border-t border-border/70 text-sm">
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="text-xs font-medium text-muted sm:pt-0.5">Lock policy</dt>
+            <dd className="min-w-0">
+              <div className="text-[13.5px] text-fg">{lockPolicyLabel(vault.lock_policy)}</div>
+              <p className="mt-0.5 text-xs text-muted">
+                {vault.lock_policy === "auto_unlock"
+                  ? "Set at Vault creation — unseals automatically on boot via the host sealed key."
+                  : "Set at Vault creation — requires unlock after every restart."}
+              </p>
+            </dd>
+          </div>
+
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="sm:pt-1.5">
+              <label htmlFor={minutesId} className="text-xs font-medium text-muted">
+                Idle auto-lock (minutes)
+              </label>
+            </dt>
+            <dd>
+              <Input
+                id={minutesId}
+                type="number"
+                // A shorter timer set elsewhere is fine as long as it is not edited here.
+                min={touched.minutes === undefined ? undefined : 1}
+                step="any"
+                inputMode="decimal"
+                placeholder="Off (leave blank)"
+                className="h-8 text-[13px]"
+                value={touched.minutes ?? (seconds ? String(Math.round((seconds / 60) * 100) / 100) : "")}
+                onChange={(e) => setTouched((t) => ({ ...t, minutes: e.target.value }))}
+              />
+              <p className="mt-1 text-xs text-muted">
+                {seconds && seconds % 60 ? `Currently ${seconds} seconds. ` : ""}
+                Leave blank to disable idle auto-lock.
+              </p>
+            </dd>
+          </div>
+
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="sm:pt-1.5">
+              <label htmlFor={policyId} className="text-xs font-medium text-muted">
+                Unmatched host policy
+              </label>
+            </dt>
+            <dd>
+              <Select
+                id={policyId}
+                className="h-8 text-[13px]"
+                value={touched.policy ?? vault.unmatched_host_policy ?? "deny"}
+                onChange={(e) => setTouched((t) => ({ ...t, policy: e.target.value as UnmatchedHostPolicy }))}
+              >
+                <option value="deny">Block (default — fail-closed)</option>
+                <option value="passthrough">Pass through (no credentials)</option>
+              </Select>
+              <p className="mt-1 text-xs text-muted">
+                What the HTTP/CONNECT proxy does when an Agent calls a domain with no matching Service in this Vault.
+              </p>
+            </dd>
+          </div>
+        </dl>
+      </form>
+    </section>
+  );
+}
 
 function UnlockVaultDialog({
   vault,
@@ -454,92 +712,13 @@ function CreateVault({ onClose, onCreated, onRefresh }: VaultWriteProps & { onCr
 /** Minutes as typed. None, or none that make sense, are no timer. */
 const toSeconds = (minutes: string) => (Number(minutes) > 0 ? Math.round(Number(minutes) * 60) : null);
 
-function EditVaultDialog({
-  vault,
-  ...props
-}: VaultWriteProps & { vault: VaultDto | null; onSaved: (v: VaultDto) => void }) {
-  return vault && <EditVault key={vault.id} vault={vault} {...props} />;
-}
-
-function EditVault({
-  vault,
-  onClose,
-  onSaved,
-  onRefresh,
-}: VaultWriteProps & { vault: VaultDto; onSaved: (v: VaultDto) => void }) {
-  const api = useApi();
-  // Only what the User edited. The rest is neither sent nor rounded to what an input can show.
-  const [touched, setTouched] = useState<{ display_name?: string; minutes?: string; policy?: UnmatchedHostPolicy }>({});
-  const seconds = vault.auto_lock_seconds;
-  const save = useDialogWrite(
-    async (signal) => {
-      const patch: PatchVaultRequest = {
-        ...(touched.display_name !== undefined ? { display_name: touched.display_name.trim() } : {}),
-        ...(touched.minutes !== undefined ? { auto_lock_seconds: toSeconds(touched.minutes) } : {}),
-        ...(touched.policy !== undefined ? { unmatched_host_policy: touched.policy } : {}),
-      };
-      return Object.keys(patch).length > 0 ? (await api.patchVault(vault.id, patch, signal)).vault : null;
-    },
-    {
-      onDone: (saved) => {
-        if (saved) onSaved(saved);
-        onClose();
-      },
-      onAborted: onRefresh,
-      onRefreshVaults: onRefresh,
-    },
-  );
-
-  return (
-    <Dialog open onClose={onClose} size="sm" title={`Edit ${vault.display_name}`} description={<code className="font-mono">{vault.slug}</code>}>
-      <ActionForm action={save} submit="Save" onCancel={onClose}>
-        <Field label="Display name">
-          {(id) => <Input id={id} required value={touched.display_name ?? vault.display_name} onChange={(e) => setTouched((t) => ({ ...t, display_name: e.target.value }))} />}
-        </Field>
-        <div className="flex flex-col gap-1 rounded-sm border border-border bg-bg/60 px-3 py-2.5 text-sm">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-muted">Vault Lock Policy</span>
-            <LockPolicyBadge policy={vault.lock_policy} />
-          </div>
-          <p className="text-xs text-muted">
-            {vault.lock_policy === "auto_unlock"
-              ? "Set at Vault creation — unseals on boot via the host sealed key."
-              : "Set at Vault creation — requires unlock after every restart."}
-          </p>
-        </div>
-        <Field
-          label="Idle auto-lock (minutes)"
-          hint={`${seconds && seconds % 60 ? `Currently ${seconds} seconds. ` : ""}Leave empty to disable idle auto-lock.`}
-        >
-          {(id) => (
-            <Input
-              id={id}
-              type="number"
-              // A shorter timer set elsewhere is fine as long as it is not edited here.
-              min={touched.minutes === undefined ? undefined : 1}
-              step="any"
-              inputMode="decimal"
-              value={touched.minutes ?? (seconds ? String(Math.round((seconds / 60) * 100) / 100) : "")}
-              onChange={(e) => setTouched((t) => ({ ...t, minutes: e.target.value }))}
-            />
-          )}
-        </Field>
-        <UnmatchedHostPolicyField
-          value={touched.policy ?? vault.unmatched_host_policy ?? "deny"}
-          onChange={(policy) => setTouched((t) => ({ ...t, policy }))}
-        />
-      </ActionForm>
-    </Dialog>
-  );
-}
-
 function UnmatchedHostPolicyField({ value, onChange }: { value: UnmatchedHostPolicy; onChange: (p: UnmatchedHostPolicy) => void }) {
   return (
-    <Field label="Unmatched host policy" hint="Explicit HTTP/CONNECT proxy traffic to hosts with no matching Service.">
+    <Field label="Unmatched host policy" hint="What the HTTP/CONNECT proxy does when an Agent calls a domain with no matching Service in this Vault.">
       {(id) => (
         <Select id={id} value={value} onChange={(e) => onChange(e.target.value as UnmatchedHostPolicy)}>
-          <option value="deny">Deny (fail-closed)</option>
-          <option value="passthrough">Passthrough (no creds)</option>
+          <option value="deny">Block (default — fail-closed)</option>
+          <option value="passthrough">Pass through (no credentials)</option>
         </Select>
       )}
     </Field>

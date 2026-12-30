@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { renderWithApi, service, stubApi, vault } from "@/test/utils";
+import { renderWithApi, stubApi, vault } from "@/test/utils";
 import { VaultsPage } from "./VaultsPage";
 import { PanicLockDialog } from "./PanicLock";
 import { ApiError } from "@/lib/api";
@@ -12,17 +12,20 @@ const auto = vault({ id: "v-auto", slug: "work", display_name: "Work", lock_poli
 const ram = vault({ id: "v-ram", slug: "secrets", display_name: "Secrets", lock_policy: "ram_locked", unlocked: false });
 
 describe("VaultsPage", () => {
-  it("renders lock status and lock policy badges per Vault", async () => {
+  it("renders the Vault index and lets Users inspect lock status, policy, and Recovery Kit state per Vault", async () => {
     renderWithApi(<VaultsPage />, stubApi({ listVaults: async () => ({ vaults: [auto, ram] }) }));
 
     const work = await screen.findByRole("generic", { name: "Vault Work" });
     expect(within(work).getByLabelText("Vault unlocked")).toBeInTheDocument();
-    expect(within(work).getByText("Auto-Unlock")).toBeInTheDocument();
+    expect(within(work).getAllByText("Auto-Unlock").length).toBeGreaterThan(0);
     expect(within(work).getByRole("button", { name: /^lock$/i })).toBeInTheDocument();
 
-    const secrets = screen.getByRole("generic", { name: "Vault Secrets" });
+    const list = screen.getByRole("list", { name: "Vaults" });
+    await userEvent.click(within(list).getByRole("button", { name: /Secrets/ }));
+
+    const secrets = await screen.findByRole("generic", { name: "Vault Secrets" });
     expect(within(secrets).getByLabelText("Vault locked")).toBeInTheDocument();
-    expect(within(secrets).getByText("RAM-Locked")).toBeInTheDocument();
+    expect(within(secrets).getAllByText("RAM-Locked").length).toBeGreaterThan(0);
     expect(within(secrets).getByRole("button", { name: /recovery kit/i })).toBeDisabled();
   });
 
@@ -85,7 +88,7 @@ describe("VaultsPage", () => {
     await waitFor(() => expect(screen.getByLabelText("Vault locked")).toBeInTheDocument());
   });
 
-  it("edits display name and idle auto-lock via PATCH", async () => {
+  it("edits display name and idle auto-lock inline via PATCH", async () => {
     const api = stubApi({
       listVaults: async () => ({ vaults: [auto] }),
       patchVault: async (_id: string, b: { display_name?: string }) => ({ vault: { ...auto, display_name: b.display_name ?? "", auto_lock_seconds: 900 } }),
@@ -93,12 +96,13 @@ describe("VaultsPage", () => {
     renderWithApi(<VaultsPage />, api);
     const card = await screen.findByRole("generic", { name: "Vault Work" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Work" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit Work" });
-    const name = within(dialog).getByLabelText("Display name");
+    const editor = await screen.findByRole("region", { name: "Edit Work" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const name = within(editor).getByLabelText("Display name");
     await userEvent.clear(name);
     await userEvent.type(name, "Work Stuff");
-    await userEvent.type(within(dialog).getByLabelText(/idle auto-lock/i), "15");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await userEvent.type(within(editor).getByLabelText(/idle auto-lock/i), "15");
+    await userEvent.click(within(editor).getByRole("button", { name: /save changes/i }));
 
     expect(api.patchVault).toHaveBeenCalledWith("v-auto", { display_name: "Work Stuff", auto_lock_seconds: 900 }, expect.any(AbortSignal));
     expect(await screen.findByRole("generic", { name: "Vault Work Stuff" })).toBeInTheDocument();
@@ -120,19 +124,23 @@ describe("VaultsPage", () => {
     expect(screen.getByRole("generic", { name: "Vault Secrets" })).toBeInTheDocument();
   });
 
-  it("Shared Vault cards show role + member count, and hide owner-only actions for non-owners", async () => {
+  it("Shared Vault detail shows role + member count, and hides owner-only actions for non-owners", async () => {
     const shared = vault({ id: "v-team", slug: "team", display_name: "Team", my_role: "member", member_count: 3 });
     const owned = vault({ id: "v-own", slug: "mine", display_name: "Mine", my_role: "owner", member_count: 1 });
     renderWithApi(<VaultsPage />, stubApi({ listVaults: async () => ({ vaults: [shared, owned] }) }));
 
     const team = await screen.findByRole("generic", { name: "Vault Team" });
     expect(within(team).getByLabelText("Role member")).toBeInTheDocument();
-    expect(within(team).getByRole("button", { name: "Members of Team" })).toHaveTextContent("3");
+    expect(within(team).getByText("3 members")).toBeInTheDocument();
+    expect(within(team).getByRole("button", { name: "Members of Team" })).toBeInTheDocument();
     expect(within(team).queryByRole("button", { name: "Delete Team" })).not.toBeInTheDocument();
     expect(within(team).queryByRole("button", { name: "Edit Team" })).not.toBeInTheDocument();
     expect(within(team).queryByRole("button", { name: /recovery kit/i })).not.toBeInTheDocument();
 
-    const mine = screen.getByRole("generic", { name: "Vault Mine" });
+    const list = screen.getByRole("list", { name: "Vaults" });
+    await userEvent.click(within(list).getByRole("button", { name: /Mine/ }));
+
+    const mine = await screen.findByRole("generic", { name: "Vault Mine" });
     expect(within(mine).getByLabelText("Role owner")).toBeInTheDocument();
     expect(within(mine).getByRole("button", { name: "Delete Mine" })).toBeInTheDocument();
   });
@@ -157,38 +165,35 @@ describe("VaultsPage", () => {
     );
   });
 
-  it("shows explicit Services links on Vault cards and lets Users add an OAuth Service directly from /vaults", async () => {
-    const created = service({ id: "svc-1", vault_id: "v-auto", slug: "linear", display_name: "Linear", auth_mode: "oauth21", has_credential: false });
+  it("links to Services from the Vault ledger and keeps Create Vault as the sole header CTA", async () => {
     const api = stubApi({
       listVaults: async () => ({ vaults: [{ ...auto, service_count: 2 }, ram] }),
-      createService: async () => ({ service: created }),
-      oauthMetadata: async () => ({
-        scopes_supported: [],
-        configured_scopes: [],
-        sensitive_scopes: [],
-        configured_scopes_truncated: false,
-      }),
     });
     renderWithApi(<VaultsPage />, api);
 
-    const card = await screen.findByRole("generic", { name: "Vault Work" });
-    const openServices = within(card).getByRole("link", { name: "Open Work services" });
-    expect(openServices).toHaveTextContent("Services(2)");
+    const detail = await screen.findByRole("generic", { name: "Vault Work" });
+    expect(within(detail).getByText("2 services")).toBeInTheDocument();
+    const openServices = within(detail).getByRole("link", { name: "Open Work services" });
+    expect(openServices).toHaveTextContent("View Services");
     expect(openServices).toHaveAttribute("href", "/vaults/work/services?vault_id=v-auto");
+    expect(screen.getByRole("button", { name: /create vault/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /add service/i })).not.toBeInTheDocument();
+  });
 
-    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
-    const dialog = await screen.findByRole("dialog", { name: "Add Service" });
-    await userEvent.type(within(dialog).getByLabelText("Display name"), "Linear");
-    await userEvent.type(within(dialog).getByLabelText("Upstream MCP URL"), "https://mcp.linear.app/mcp");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Save & Connect OAuth 2.1" }));
+  it("exits inline edit without saving when switching to another Vault in the index", async () => {
+    const patchVault = vi.fn();
+    renderWithApi(<VaultsPage />, stubApi({ listVaults: async () => ({ vaults: [auto, ram] }), patchVault }));
 
-    expect(api.createService).toHaveBeenCalledWith(
-      "v-auto",
-      expect.objectContaining({ slug: "linear", auth_mode: "oauth21" }),
-      expect.any(AbortSignal),
-    );
-    expect(await screen.findByRole("dialog", { name: /connect oauth 2\.1 — linear/i })).toBeInTheDocument();
-    expect(within(card).getByRole("link", { name: "Open Work services" })).toHaveTextContent("Services(3)");
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Work" }));
+    const editor = await screen.findByRole("region", { name: "Edit Work" });
+    await userEvent.type(within(editor).getByLabelText("Display name"), " draft");
+
+    const list = screen.getByRole("list", { name: "Vaults" });
+    await userEvent.click(within(list).getByRole("button", { name: /Secrets/ }));
+
+    expect(screen.queryByRole("region", { name: "Edit Work" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("generic", { name: "Vault Secrets" })).toBeInTheDocument();
+    expect(patchVault).not.toHaveBeenCalled();
   });
 });
 
@@ -204,8 +209,8 @@ describe("VaultsPage — Edit Vault", () => {
     });
     renderWithApi(<VaultsPage />, api);
     await userEvent.click(await screen.findByRole("button", { name: "Edit Work" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Edit Work" }));
-    const save = () => userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    const dialog = within(await screen.findByRole("region", { name: "Edit Work" }));
+    const save = () => userEvent.click(dialog.getByRole("button", { name: /save changes/i }));
     return { api, dialog, save };
   }
   const sent = (api: Awaited<ReturnType<typeof openEdit>>["api"]) => vi.mocked(api.patchVault).mock.calls.map(([, b]) => b);
@@ -227,7 +232,7 @@ describe("VaultsPage — Edit Vault", () => {
   it("sends nothing when nothing was edited", async () => {
     const { api, save } = await openEdit(90);
     await save();
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Edit Work" })).not.toBeInTheDocument());
     expect(sent(api)).toEqual([]);
   });
 
