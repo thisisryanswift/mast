@@ -1,17 +1,17 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { ChevronLeft, Download, Lock, Plus, Vault as VaultIcon } from "lucide-react";
+import { ChevronLeft, Plus, Search, Vault as VaultIcon } from "lucide-react";
 import { LoadedList, LoadError } from "@/components/Loaded";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge, UnmatchedHostPolicyBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
-import { ApiError, errorMessage } from "@/lib/api";
-import { cn } from "@/lib/cn";
 import { canEditServices } from "@/lib/roles";
-import type { ServiceDto, VaultDto } from "@/lib/types";
+import type { ServiceDto, ServiceKind, VaultDto } from "@/lib/types";
 import { useVaultServices, type VaultServices } from "@/lib/useVaultServices";
 import { useVaults, vaultDisplayLabel, type VaultsState } from "@/lib/vaults";
 import { AddServiceDialog } from "./AddService";
@@ -19,39 +19,15 @@ import { ConnectOAuthDialog } from "./ConnectOAuth";
 import { ServiceCard, type ServiceAction } from "./ServiceCard";
 import { EditServiceDialog, RotateCredentialDialog } from "./ServiceDialogs";
 
-/** Save MAST's MITM proxy root CA (PEM) via a Blob download. */
-function CaCertButton() {
-  const api = useApi();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const download = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const pem = await api.downloadCaCert();
-      if (typeof URL.createObjectURL === "function") {
-        const href = URL.createObjectURL(new Blob([pem], { type: "application/x-pem-file" }));
-        const a = Object.assign(document.createElement("a"), { href, download: "mast-proxy-ca.pem" });
-        a.click();
-        URL.revokeObjectURL(href);
-      }
-    } catch (e) {
-      setError(
-        e instanceof ApiError && e.status === 404
-          ? "The HTTPS CONNECT MITM proxy is disabled (start the server with --proxy-bind)."
-          : errorMessage(e),
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
+function matchesService(s: ServiceDto, query: string, kind: ServiceKind | ""): boolean {
+  if (kind && s.service_kind !== kind) return false;
+  if (!query) return true;
+  const q = query.toLowerCase();
   return (
-    <span className="flex flex-col items-end gap-1">
-      <Button onClick={download} loading={busy}>
-        <Download className="h-4 w-4" /> Download MITM CA Cert
-      </Button>
-      {error && <span role="alert" className="max-w-xs text-right text-[11px] text-ask-ink">{error}</span>}
-    </span>
+    s.display_name.toLowerCase().includes(q) ||
+    s.slug.toLowerCase().includes(q) ||
+    s.vault_slug.toLowerCase().includes(q) ||
+    (s.upstream_url?.toLowerCase().includes(q) ?? false)
   );
 }
 
@@ -130,6 +106,9 @@ function ServiceList({
   shown,
   data,
   nameVaults = false,
+  query = "",
+  kindFilter = "",
+  onClearFilters,
   adding,
   onAdding,
   instead,
@@ -139,13 +118,19 @@ function ServiceList({
   data: VaultServices;
   /** Whether each Service says which Vault it is in. */
   nameVaults?: boolean;
+  query?: string;
+  kindFilter?: ServiceKind | "";
+  onClearFilters?: () => void;
   adding: boolean;
   onAdding: (open: boolean) => void;
   instead?: ReactNode;
 }) {
   const api = useApi();
   const vaults = state.vaults ?? [];
-  const items = shown.flatMap((v) => data.byVault.get(v.id) ?? []);
+  const allItems = shown.flatMap((v) => data.byVault.get(v.id) ?? []);
+  const trimmedQuery = query.trim();
+  const filtered = Boolean(trimmedQuery || kindFilter);
+  const items = filtered ? allItems.filter((s) => matchesService(s, trimmedQuery, kindFilter)) : allItems;
   const failed = shown.filter((v) => data.errors.has(v.id));
   const addable = shown.filter(canEditServices);
   const only = shown.length === 1 && vaults.length > 1 ? vaultDisplayLabel(shown[0]!, vaults) : null;
@@ -173,27 +158,40 @@ function ServiceList({
   const list = (
     <LoadedList
       what="Services"
-      loading={!state.vaults || (data.loading && items.length === 0)}
+      loading={!state.vaults || (data.loading && allItems.length === 0)}
       items={items}
       empty={
-        <EmptyState plate="mast" title={only ? `No Services in ${only}` : "No Services yet"}>
-          {addable.length > 0 ? (
-            <>
-              <p>
-                Add a remote MCP server, API token / HTTP proxy, SSH target, or login item to store its Credential and
-                broker it to Agents.
-              </p>
+        filtered && allItems.length > 0 ? (
+          <EmptyState plate="compass" title="No matching Services">
+            <p>No Services match the current search or filter.</p>
+            {onClearFilters && (
               <div className="mt-4">
-                <AddServiceButton onClick={() => onAdding(true)} />
+                <Button size="sm" onClick={onClearFilters}>
+                  Clear filters
+                </Button>
               </div>
-            </>
-          ) : (
-            <p>
-              You have member access to {only ?? "every Vault here"}. Only Vault owners and editors can add Services
-              here.
-            </p>
-          )}
-        </EmptyState>
+            )}
+          </EmptyState>
+        ) : (
+          <EmptyState plate="mast" title={only ? `No Services in ${only}` : "No Services yet"}>
+            {addable.length > 0 ? (
+              <>
+                <p>
+                  Add a remote MCP server, API token / HTTP proxy, SSH target, or login item to store its Credential and
+                  broker it to Agents.
+                </p>
+                <div className="mt-4">
+                  <AddServiceButton onClick={() => onAdding(true)} />
+                </div>
+              </>
+            ) : (
+              <p>
+                You have member access to {only ?? "every Vault here"}. Only Vault owners and editors can add Services
+                here.
+              </p>
+            )}
+          </EmptyState>
+        )
       }
     >
       {(s) => {
@@ -213,7 +211,7 @@ function ServiceList({
     </LoadedList>
   );
   // Failing to load is not the same as having none.
-  const nothingToShow = state.vaults ? items.length === 0 && failed.length > 0 : !state.loading;
+  const nothingToShow = state.vaults ? allItems.length === 0 && failed.length > 0 : !state.loading;
 
   return (
     <>
@@ -269,33 +267,61 @@ function ServiceList({
   );
 }
 
-/** What both pages offer about the `shown` Vaults. */
-function ServiceActions({ shown, data, onAdd }: { shown: VaultDto[]; data: VaultServices; onAdd: () => void }) {
-  const proxied = shown.some((v) => data.byVault.get(v.id)?.some((s) => s.service_kind === "http_upstream"));
+function ServicesToolbar({
+  query,
+  onQuery,
+  kind,
+  onKind,
+  vaultPicker,
+}: {
+  query: string;
+  onQuery: (v: string) => void;
+  kind: ServiceKind | "";
+  onKind: (v: ServiceKind | "") => void;
+  vaultPicker?: { vaults: VaultDto[]; data: VaultServices; selectedId: string; onSelect: (id: string | null) => void };
+}) {
   return (
-    <>
-      {proxied && <CaCertButton />}
-      {shown.some(canEditServices) && <AddServiceButton onClick={onAdd} />}
-    </>
-  );
-}
-
-function FilterButton({ active, count, onClick, children }: { active: boolean; count: ReactNode; onClick: () => void; children: ReactNode }) {
-  return (
-    <button
-      type="button"
-      aria-pressed={active}
-      onClick={onClick}
-      className={cn(
-        "inline-flex items-center gap-1.5 rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors",
-        active
-          ? "border-border-strong bg-surface-2 text-fg"
-          : "border-border bg-surface text-muted hover:border-border-strong hover:text-fg",
+    <div className="mb-5 flex flex-col gap-2 sm:flex-row sm:items-center">
+      <div className="relative flex-1">
+        <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-muted" aria-hidden />
+        <Input
+          type="search"
+          aria-label="Search services"
+          placeholder="Search services…"
+          value={query}
+          onChange={(e) => onQuery(e.target.value)}
+          className="pl-9"
+        />
+      </div>
+      {vaultPicker && vaultPicker.vaults.length > 1 && (
+        <Select
+          aria-label="Filter by Vault"
+          value={vaultPicker.selectedId}
+          onChange={(e) => vaultPicker.onSelect(e.target.value || null)}
+          className="sm:w-56"
+        >
+          <option value="">All Vaults ({vaultPicker.data.services.length})</option>
+          {vaultPicker.vaults.map((v) => (
+            <option key={v.id} value={v.id}>
+              {vaultDisplayLabel(v, vaultPicker.vaults)} ({vaultPicker.data.byVault.get(v.id)?.length ?? "–"})
+              {v.unlocked ? "" : " · locked"}
+            </option>
+          ))}
+        </Select>
       )}
-    >
-      {children}
-      <span className="font-mono text-[11px] tabular-nums">{count}</span>
-    </button>
+      <Select
+        aria-label="Filter by kind"
+        value={kind}
+        onChange={(e) => onKind(e.target.value as ServiceKind | "")}
+        className="sm:w-44"
+      >
+        <option value="">All kinds</option>
+        <option value="mcp_remote">Remote MCP</option>
+        <option value="http_upstream">HTTP proxy</option>
+        <option value="ssh_target">SSH CA</option>
+        <option value="generic_secret">Login</option>
+      </Select>
+    </div>
   );
 }
 
@@ -306,6 +332,8 @@ export function AllServicesPage() {
   const vaults = state.vaults ?? [];
   const data = useVaultServices(vaults.map((v) => v.id));
   const [adding, setAdding] = useState(false);
+  const [query, setQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<ServiceKind | "">("");
 
   const filter: VaultFilterResolution = state.vaults
     ? resolveVaultFilter(vaults, params.get("vault_id"), params.get("vault"))
@@ -333,33 +361,45 @@ export function AllServicesPage() {
     instead = <UnresolvedVault filter={filter} vaults={vaults} onPick={(v) => setFilter(v.id)} onAll={() => setFilter(null)} />;
   }
 
+  const showToolbar = !instead && shown.length > 0 && (vaults.length > 1 || data.services.length > 0);
+
   return (
     <>
       <PageHeader
         plate="sextant"
         title="Services"
         description="MCP servers, API tokens, SSH CAs, and logins across your Vaults."
-        actions={<ServiceActions shown={shown} data={data} onAdd={() => setAdding(true)} />}
+        actions={shown.some(canEditServices) ? <AddServiceButton onClick={() => setAdding(true)} /> : undefined}
       />
-      {vaults.length > 1 && (
-        <div role="group" aria-label="Filter by Vault" className="mb-5 flex flex-wrap items-center gap-1.5">
-          <FilterButton active={filter.kind === "all"} count={data.services.length} onClick={() => setFilter(null)}>
-            <span>All Vaults</span>
-          </FilterButton>
-          {vaults.map((v) => (
-            <FilterButton
-              key={v.id}
-              active={filter.kind === "matched" && filter.vault.id === v.id}
-              count={data.byVault.get(v.id)?.length ?? "–"}
-              onClick={() => setFilter(v.id)}
-            >
-              {!v.unlocked && <Lock className="h-3 w-3 shrink-0" aria-label="Locked" />}
-              <span>{vaultDisplayLabel(v, vaults)}</span>
-            </FilterButton>
-          ))}
-        </div>
+      {showToolbar && (
+        <ServicesToolbar
+          query={query}
+          onQuery={setQuery}
+          kind={kindFilter}
+          onKind={setKindFilter}
+          vaultPicker={{
+            vaults,
+            data,
+            selectedId: filter.kind === "matched" ? filter.vault.id : "",
+            onSelect: setFilter,
+          }}
+        />
       )}
-      <ServiceList state={state} shown={shown} data={data} nameVaults adding={adding} onAdding={setAdding} instead={instead} />
+      <ServiceList
+        state={state}
+        shown={shown}
+        data={data}
+        nameVaults
+        query={query}
+        kindFilter={kindFilter}
+        onClearFilters={() => {
+          setQuery("");
+          setKindFilter("");
+        }}
+        adding={adding}
+        onAdding={setAdding}
+        instead={instead}
+      />
     </>
   );
 }
@@ -378,6 +418,8 @@ export function ServicesPage() {
   const shown = vault ? [vault] : [];
   const data = useVaultServices(shown.map((v) => v.id));
   const [adding, setAdding] = useState(false);
+  const [query, setQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<ServiceKind | "">("");
 
   const oauthConnected = params.get("oauth") === "connected" ? params.get("service") : null;
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
@@ -426,7 +468,7 @@ export function ServicesPage() {
             </span>
           ) : undefined
         }
-        actions={<ServiceActions shown={shown} data={data} onAdd={() => setAdding(true)} />}
+        actions={shown.some(canEditServices) ? <AddServiceButton onClick={() => setAdding(true)} /> : undefined}
       />
       {oauthConnected && (
         <Alert tone="success" title="OAuth 2.1 connected" className="mb-4">
@@ -444,10 +486,19 @@ export function ServicesPage() {
           </button>
         </Alert>
       )}
+      {vault && data.services.length > 0 && (
+        <ServicesToolbar query={query} onQuery={setQuery} kind={kindFilter} onKind={setKindFilter} />
+      )}
       <ServiceList
         state={state}
         shown={shown}
         data={data}
+        query={query}
+        kindFilter={kindFilter}
+        onClearFilters={() => {
+          setQuery("");
+          setKindFilter("");
+        }}
         adding={adding}
         onAdding={setAdding}
         instead={

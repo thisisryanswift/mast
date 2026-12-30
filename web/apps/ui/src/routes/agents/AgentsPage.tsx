@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
+import { Download, Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
 import { LoadedList } from "@/components/Loaded";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
@@ -115,6 +115,48 @@ function tokenState(t: AgentTokenDto): { tone: "allow" | "deny" | "ask"; label: 
   return { tone: "allow", label: "active" };
 }
 
+/** Save MAST's MITM proxy root CA (PEM) for agent hosts using the HTTPS CONNECT proxy. */
+function CaCertButton() {
+  const api = useApi();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const download = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const pem = await api.downloadCaCert();
+      if (typeof URL.createObjectURL === "function") {
+        const href = URL.createObjectURL(new Blob([pem], { type: "application/x-pem-file" }));
+        const a = Object.assign(document.createElement("a"), { href, download: "mast-proxy-ca.pem" });
+        a.click();
+        URL.revokeObjectURL(href);
+      }
+    } catch (e) {
+      setError(
+        e instanceof ApiError && e.status === 404
+          ? "The HTTPS CONNECT MITM proxy is disabled (start the server with --proxy-bind)."
+          : errorMessage(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <span className="flex flex-col items-start gap-1">
+      <Button
+        size="sm"
+        variant="outline"
+        title="Root CA PEM for agent hosts routing HTTPS through MAST's CONNECT proxy"
+        onClick={download}
+        loading={busy}
+      >
+        <Download className="h-3.5 w-3.5" /> Download MITM CA Cert
+      </Button>
+      {error && <span role="alert" className="max-w-xs text-[11px] text-ask-ink">{error}</span>}
+    </span>
+  );
+}
+
 function AgentsTab() {
   const api = useApi();
   const agents = useResource(() => api.listAgents().then((r) => r.agents), []);
@@ -146,7 +188,8 @@ function AgentsTab() {
 
   return (
     <>
-      <div className="mb-4 flex justify-end">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <CaCertButton />
         <Button variant="primary" onClick={() => setCreating(true)}>
           <Plus className="h-4 w-4" /> New Agent
         </Button>

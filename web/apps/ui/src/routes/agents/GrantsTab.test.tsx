@@ -615,3 +615,17 @@ describe("Grants — choosing a Service", () => {
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
   });
 });
+
+describe("Agents — MITM proxy CA download", () => {
+  it("downloads the MITM CA cert from the Identities tab and explains a 404 disabled proxy", async () => {
+    const api = stubApi({
+      listAgents: async () => ({ agents: [mine] }),
+      downloadCaCert: async () => {
+        throw new ApiError(404, "not_found", "Not found");
+      },
+    });
+    renderWithApi(<AgentsPage />, api);
+    await userEvent.click(await screen.findByRole("button", { name: /download mitm ca cert/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/--proxy-bind/);
+  });
+});

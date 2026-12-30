@@ -43,23 +43,13 @@ function renderPage(services: ServiceDto[], extra: Parameters<typeof stubApi>[0]
 }
 
 describe("ServicesPage — Slice 3 kinds", () => {
-  it("shows the /proxy URL and MITM CA download for HTTP upstreams, and no MCP tool controls", async () => {
+  it("shows the /proxy URL for HTTP upstreams, and no MCP tool controls", async () => {
     renderPage([proxySvc]);
     const card = await screen.findByRole("generic", { name: "Service OpenAI" });
     expect(within(card).getByLabelText("Agent endpoint")).toHaveTextContent("/proxy/personal/openai/<path>");
     expect(within(card).queryByRole("button", { name: /sync tools/i })).not.toBeInTheDocument();
     expect(within(card).getByText("HTTP proxy")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /download mitm ca cert/i })).toBeInTheDocument();
-  });
-
-  it("explains a disabled MITM proxy when the CA cert is 404", async () => {
-    renderPage([proxySvc], {
-      downloadCaCert: async () => {
-        throw new ApiError(404, "not_found", "Not found");
-      },
-    });
-    await userEvent.click(await screen.findByRole("button", { name: /download mitm ca cert/i }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/--proxy-bind/);
+    expect(screen.queryByRole("button", { name: /download mitm ca cert/i })).not.toBeInTheDocument();
   });
 
   it("reveals the SSH CA public key on demand", async () => {
@@ -1112,15 +1102,27 @@ describe("AllServicesPage (/services)", () => {
     expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
     expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
 
-    // Filter to Work only
-    const filters = screen.getByRole("group", { name: "Filter by Vault" });
-    await userEvent.click(within(filters).getByRole("button", { name: /work/i }));
+    // Filter to Work only via the Vault dropdown
+    const vaultFilter = screen.getByLabelText("Filter by Vault");
+    await userEvent.selectOptions(vaultFilter, "v-work");
     expect(screen.queryByRole("generic", { name: "Service Linear" })).not.toBeInTheDocument();
     expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
 
-    // Back to All Vaults, then create an OAuth Service and land directly on Connect OAuth 2.1
-    await userEvent.click(within(filters).getByRole("button", { name: /all vaults/i }));
+    // Filter by kind and search, then clear filters
+    await userEvent.selectOptions(vaultFilter, "");
     expect(screen.getByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+
+    await userEvent.selectOptions(screen.getByLabelText("Filter by kind"), "http_upstream");
+    expect(screen.queryByRole("generic", { name: "Service Linear" })).not.toBeInTheDocument();
+    expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+
+    await userEvent.type(screen.getByLabelText("Search services"), "nope");
+    expect(screen.getByText("No matching Services")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+    expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+
+    // Create an OAuth Service and land directly on Connect OAuth 2.1
 
     await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
     const dialog = await screen.findByRole("dialog", { name: "Add Service" });
