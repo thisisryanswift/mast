@@ -138,6 +138,21 @@ describe("History", () => {
     const back = await screen.findByRole("link", { name: "History" });
     expect(back).toHaveAttribute("href", "/approvals?tab=history");
   });
+
+  it("renders human-readable scope labels and fixed-width status badges in History", async () => {
+    const items = [
+      approval({ id: "1", status: "consumed", decision_scope: "once", capability: "docs" }),
+      approval({ id: "2", status: "consumed", decision_scope: "lease", capability: "list_repos" }),
+      approval({ id: "3", status: "approved", decision_scope: "promote_allow", capability: "whoami" }),
+      approval({ id: "4", status: "denied", decision_scope: null, capability: "delete_repo" }),
+    ];
+    renderPage("/approvals?tab=history", stubApi({ listApprovals: async () => approvalList(items) }));
+    expect(await screen.findByText("Approved once")).toBeInTheDocument();
+    expect(screen.getByText("Timed lease")).toBeInTheDocument();
+    expect(screen.getByText("Promoted to Allow")).toBeInTheDocument();
+    expect(screen.getByText("denied")).toHaveClass("w-22", "justify-center");
+    expect(screen.getAllByText("consumed")[0]).toHaveClass("w-22", "justify-center");
+  });
 });
 
 describe("a long Inbox", () => {

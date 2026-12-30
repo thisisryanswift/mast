@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
 import { useApprovals } from "@/app/ApprovalsContext";
-import type { ApprovalRequestDto } from "@/lib/types";
+import type { ApprovalRequestDto, DecisionScope } from "@/lib/types";
 import { useAction, useNow, useResource } from "@/lib/hooks";
 import { countdown, relativeTime } from "@/lib/format";
 import { ApprovalCard } from "./ApprovalCard";
@@ -101,6 +101,11 @@ function PendingInbox() {
 }
 
 const tone = { pending: "ask", approved: "allow", consumed: "allow", denied: "deny", expired: "neutral" } as const;
+const scopeLabel: Record<DecisionScope, string> = {
+  once: "Approved once",
+  lease: "Timed lease",
+  promote_allow: "Promoted to Allow",
+};
 
 function History() {
   const api = useApi();
@@ -123,7 +128,7 @@ function History() {
             state={{ fromTab: "history" }}
             className="flex items-center gap-3 px-5 py-3.5 hover:bg-surface-2"
           >
-            <Badge tone={tone[a.status]}>{a.status}</Badge>
+            <Badge tone={tone[a.status]} className="w-22 shrink-0 justify-center">{a.status}</Badge>
             <div className="min-w-0 flex-1">
               <div className="text-[15px]">
                 <InspectedPreview text={a.capability} max={200} />
@@ -132,9 +137,9 @@ function History() {
                 {a.agent_slug} → {a.vault_slug}/{a.service_slug} · {relativeTime(a.created_at, now)}
               </span>
             </div>
-            {a.status === "pending" && <span className="font-mono text-[13px] text-ask-ink">{countdown(a.expires_at, now)}</span>}
-            {a.decision_scope && <Badge>{a.decision_scope}</Badge>}
-            <ChevronRight className="h-4 w-4 text-muted" />
+            {a.status === "pending" && <span className="shrink-0 font-mono text-[13px] text-ask-ink">{countdown(a.expires_at, now)}</span>}
+            {a.decision_scope && <Badge className="shrink-0">{scopeLabel[a.decision_scope]}</Badge>}
+            <ChevronRight className="h-4 w-4 shrink-0 text-muted" />
           </Link>
         </li>
       ))}
