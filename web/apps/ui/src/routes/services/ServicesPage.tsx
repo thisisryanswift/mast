@@ -18,7 +18,7 @@ import { useVaults, vaultDisplayLabel, type VaultsState } from "@/lib/vaults";
 import { AddServiceDialog } from "./AddService";
 import { ConnectOAuthDialog } from "./ConnectOAuth";
 import { SERVICE_KIND_LABEL, ServiceCard, serviceAttention, type ServiceAction } from "./ServiceCard";
-import { EditServiceDialog, RotateCredentialDialog } from "./ServiceDialogs";
+import { EditServicePane, RotateCredentialDialog } from "./ServiceDialogs";
 
 function matchesService(s: ServiceDto, query: string, kind: ServiceKind | ""): boolean {
   if (kind && s.service_kind !== kind) return false;
@@ -157,6 +157,7 @@ function ServiceWorkbench({
     if (readOnly) setDialog(null);
   }, [readOnly]);
   const about = (action: ServiceAction) => (dialog?.action === action ? dialog.service : null);
+  const editing = about("edit");
   const deleting = about("delete");
   const closeDialog = () => setDialog(null);
 
@@ -175,8 +176,8 @@ function ServiceWorkbench({
   // Failing to load is not the same as having none.
   const nothingToShow = state.vaults ? allItems.length === 0 && failed.length > 0 : !state.loading;
   const showVaultSelect = Boolean(vaultPicker && vaultPicker.vaults.length > 1);
-  // Show the split shell whenever Services exist, or when switching Vaults on an empty filtered Vault.
-  const showSplit = !loading && (allItems.length > 0 || (showVaultSelect && vaultPicker!.selectedId !== ""));
+  // Show the split shell whenever Services exist, an inline edit is open, or switching Vaults on an empty filtered Vault.
+  const showSplit = !loading && (allItems.length > 0 || Boolean(editing) || (showVaultSelect && vaultPicker!.selectedId !== ""));
 
   let body: ReactNode;
   if (instead) {
@@ -208,17 +209,20 @@ function ServiceWorkbench({
   } else {
     const selectedVault = selected ? vaultOf(selected) : undefined;
     body = (
-      <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface md:grid-cols-[270px_minmax(0,1fr)] lg:grid-cols-[290px_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface md:min-h-[16rem] md:flex-1 md:grid-cols-[296px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] lg:grid-cols-[316px_minmax(0,1fr)]">
         {/* Left index pane */}
         <div
           className={cn(
-            "flex min-w-0 flex-col border-border bg-bg/35 md:border-r",
-            mobileDetailOpen ? "hidden md:flex" : "flex",
+            "flex min-h-0 min-w-0 flex-col border-border bg-bg/35 md:border-r",
+            mobileDetailOpen || editing ? "hidden md:flex" : "flex",
           )}
         >
-          <div className="flex flex-col gap-2 border-b border-border p-3">
+          <div className="flex shrink-0 flex-col gap-2 border-b border-border p-3">
             <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted" aria-hidden />
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+                aria-hidden
+              />
               <Input
                 type="search"
                 aria-label="Search services"
@@ -228,7 +232,7 @@ function ServiceWorkbench({
                 className="h-8 bg-surface pl-8 text-[13px]"
               />
             </div>
-            <div className={cn("grid gap-1.5", showVaultSelect ? "grid-cols-2" : "grid-cols-1")}>
+            <div className={cn("grid gap-1.5", showVaultSelect ? "grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]" : "grid-cols-1")}>
               {showVaultSelect && (
                 <Select
                   aria-label="Filter by Vault"
@@ -260,7 +264,7 @@ function ServiceWorkbench({
             </div>
           </div>
 
-          <div className="flex-1 md:max-h-[calc(100dvh-14.5rem)] md:overflow-y-auto">
+          <div className="min-h-0 flex-1 md:overflow-y-auto">
             {items.length === 0 ? (
               <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-xs text-muted">
                 <span>{filtered && allItems.length > 0 ? "No matching Services" : only ? `No Services in ${only}` : "No Services yet"}</span>
@@ -287,6 +291,7 @@ function ServiceWorkbench({
                         onClick={() => {
                           setSelectedId(s.id);
                           setMobileDetailOpen(true);
+                          if (dialog?.action === "edit" && dialog.service.id !== s.id) setDialog(null);
                         }}
                         className={cn(
                           "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
@@ -319,11 +324,19 @@ function ServiceWorkbench({
         {/* Right editorial detail pane */}
         <div
           className={cn(
-            "flex min-w-0 flex-col bg-surface",
-            mobileDetailOpen ? "flex" : "hidden md:flex",
+            "flex min-h-0 min-w-0 flex-col bg-surface md:overflow-y-auto",
+            mobileDetailOpen || editing ? "flex" : "hidden md:flex",
           )}
         >
-          {selected && selectedVault ? (
+          {editing ? (
+            <EditServicePane
+              service={editing}
+              onClose={closeDialog}
+              onSaved={replace}
+              onReloaded={(service) => setDialog({ action: "edit", service })}
+              onRefresh={refresh}
+            />
+          ) : selected && selectedVault ? (
             <ServiceCard
               key={selected.id}
               service={selected}
@@ -357,14 +370,19 @@ function ServiceWorkbench({
 
   return (
     <>
-      {state.error && <LoadError title="Could not load Vaults" error={state.error} onRetry={state.refresh} />}
+      {state.error && (
+        <div className="shrink-0">
+          <LoadError title="Could not load Vaults" error={state.error} onRetry={state.refresh} />
+        </div>
+      )}
       {failed.map((v) => (
-        <LoadError
-          key={v.id}
-          title={`Could not load Services in ${vaultDisplayLabel(v, vaults)}`}
-          error={data.errors.get(v.id)!}
-          onRetry={() => data.refresh(v.id)}
-        />
+        <div key={v.id} className="shrink-0">
+          <LoadError
+            title={`Could not load Services in ${vaultDisplayLabel(v, vaults)}`}
+            error={data.errors.get(v.id)!}
+            onRetry={() => data.refresh(v.id)}
+          />
+        </div>
       ))}
       {body}
 
@@ -381,13 +399,6 @@ function ServiceWorkbench({
         onRefresh={refresh}
       />
       <ConnectOAuthDialog service={about("connect")} onClose={closeDialog} onConnected={replace} onRefresh={refresh} />
-      <EditServiceDialog
-        service={about("edit")}
-        onClose={closeDialog}
-        onSaved={replace}
-        onReloaded={(service) => setDialog({ action: "edit", service })}
-        onRefresh={refresh}
-      />
       <RotateCredentialDialog service={about("rotate")} onClose={closeDialog} onRotated={replace} onRefresh={refresh} />
       <ConfirmDialog
         open={!!deleting}
@@ -446,13 +457,15 @@ export function AllServicesPage() {
   }
 
   return (
-    <>
-      <PageHeader
-        plate="sextant"
-        title="Services"
-        description="MCP servers, API tokens, SSH CAs, and logins across your Vaults."
-        actions={shown.some(canEditServices) ? <AddServiceButton onClick={() => setAdding(true)} /> : undefined}
-      />
+    <div className="md:flex md:h-[calc(100dvh-5rem)] md:flex-col">
+      <div className="shrink-0">
+        <PageHeader
+          plate="sextant"
+          title="Services"
+          description="MCP servers, API tokens, SSH CAs, and logins across your Vaults."
+          actions={shown.some(canEditServices) ? <AddServiceButton onClick={() => setAdding(true)} /> : undefined}
+        />
+      </div>
       <ServiceWorkbench
         state={state}
         shown={shown}
@@ -468,7 +481,7 @@ export function AllServicesPage() {
         onAdding={setAdding}
         instead={instead}
       />
-    </>
+    </div>
   );
 }
 
@@ -508,50 +521,52 @@ export function ServicesPage() {
     );
 
   return (
-    <>
-      <div className="mb-3 flex items-center gap-3 text-[13px] font-medium text-muted">
-        <Link to="/vaults" className="inline-flex items-center gap-1 hover:text-fg">
-          <ChevronLeft className="h-3.5 w-3.5" /> Vaults
-        </Link>
-        <span aria-hidden className="text-border-strong">·</span>
-        <Link to="/services" className="hover:text-fg">
-          All Services
-        </Link>
-      </div>
-      <PageHeader
-        plate="sextant"
-        title={
-          <span className="flex flex-wrap items-center gap-2">
-            {vault ? vaultDisplayLabel(vault, vaults) : slug} <span className="text-muted">/ Services</span>
-          </span>
-        }
-        description={
-          vault ? (
-            <span className="inline-flex flex-wrap items-center gap-1.5">
-              <LockBadge unlocked={vault.unlocked} />
-              <LockPolicyBadge policy={vault.lock_policy} />
-              <UnmatchedHostPolicyBadge policy={vault.unmatched_host_policy ?? "deny"} />
+    <div className="md:flex md:h-[calc(100dvh-5rem)] md:flex-col">
+      <div className="shrink-0">
+        <div className="mb-3 flex items-center gap-3 text-[13px] font-medium text-muted">
+          <Link to="/vaults" className="inline-flex items-center gap-1 hover:text-fg">
+            <ChevronLeft className="h-3.5 w-3.5" /> Vaults
+          </Link>
+          <span aria-hidden className="text-border-strong">·</span>
+          <Link to="/services" className="hover:text-fg">
+            All Services
+          </Link>
+        </div>
+        <PageHeader
+          plate="sextant"
+          title={
+            <span className="flex flex-wrap items-center gap-2">
+              {vault ? vaultDisplayLabel(vault, vaults) : slug} <span className="text-muted">/ Services</span>
             </span>
-          ) : undefined
-        }
-        actions={shown.some(canEditServices) ? <AddServiceButton onClick={() => setAdding(true)} /> : undefined}
-      />
-      {oauthConnected && (
-        <Alert tone="success" title="OAuth 2.1 connected" className="mb-4">
-          Credential for <code className="font-mono">{oauthConnected}</code> stored encrypted.{" "}
-          <button className="underline" onClick={dismiss}>
-            Dismiss
-          </button>
-        </Alert>
-      )}
-      {oauthError && (
-        <Alert tone="danger" title="OAuth 2.1 enrollment failed" className="mb-4">
-          Upstream authorization did not complete (<code className="font-mono">{oauthError}</code>).{" "}
-          <button className="underline" onClick={dismiss}>
-            Dismiss
-          </button>
-        </Alert>
-      )}
+          }
+          description={
+            vault ? (
+              <span className="inline-flex flex-wrap items-center gap-1.5">
+                <LockBadge unlocked={vault.unlocked} />
+                <LockPolicyBadge policy={vault.lock_policy} />
+                <UnmatchedHostPolicyBadge policy={vault.unmatched_host_policy ?? "deny"} />
+              </span>
+            ) : undefined
+          }
+          actions={shown.some(canEditServices) ? <AddServiceButton onClick={() => setAdding(true)} /> : undefined}
+        />
+        {oauthConnected && (
+          <Alert tone="success" title="OAuth 2.1 connected" className="mb-4">
+            Credential for <code className="font-mono">{oauthConnected}</code> stored encrypted.{" "}
+            <button className="underline" onClick={dismiss}>
+              Dismiss
+            </button>
+          </Alert>
+        )}
+        {oauthError && (
+          <Alert tone="danger" title="OAuth 2.1 enrollment failed" className="mb-4">
+            Upstream authorization did not complete (<code className="font-mono">{oauthError}</code>).{" "}
+            <button className="underline" onClick={dismiss}>
+              Dismiss
+            </button>
+          </Alert>
+        )}
+      </div>
       <ServiceWorkbench
         state={state}
         shown={shown}
@@ -564,6 +579,6 @@ export function ServicesPage() {
           ) : undefined
         }
       />
-    </>
+    </div>
   );
 }

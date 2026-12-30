@@ -6,7 +6,7 @@ import { deferred, editImpact, renderWithApi, service, stubApi, vault } from "@/
 import { ApiError, createApiClient, type ApiClient } from "@/lib/api";
 import { emitVaultsChanged } from "@/lib/events";
 import type { ErrorCode, PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse, VaultDto } from "@/lib/types";
-import { EditServiceDialog } from "./ServiceDialogs";
+import { EditServicePane } from "./ServiceDialogs";
 import { AllServicesPage, ServicesPage } from "./ServicesPage";
 
 const proxySvc = service({
@@ -114,7 +114,7 @@ describe("ServicesPage — management", () => {
     });
     const card = await screen.findByRole("generic", { name: "Service OpenAI" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit OpenAI" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit OpenAI" });
+    const dialog = await screen.findByRole("region", { name: "Edit OpenAI" });
     const url = within(dialog).getByLabelText("Upstream URL");
     await userEvent.clear(url);
     await userEvent.type(url, "https://api.other.test");
@@ -151,7 +151,7 @@ describe("ServicesPage — management", () => {
     });
     const card = await screen.findByRole("generic", { name: "Service Todoist" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist" });
+    const dialog = await screen.findByRole("region", { name: "Edit Todoist" });
 
     // OAuth client fields open automatically when not yet connected
     await userEvent.clear(within(dialog).getByLabelText(/allowed hosts/i));
@@ -197,7 +197,7 @@ describe("ServicesPage — management", () => {
     });
     const card = await screen.findByRole("generic", { name: "Service Google" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Google" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit Google" });
+    const dialog = await screen.findByRole("region", { name: "Edit Google" });
 
     expect(within(dialog).queryByText(/invalidates stored credentials/i)).not.toBeInTheDocument();
     await userEvent.type(within(dialog).getByLabelText(/allowed hosts/i), ", gmail.googleapis.com");
@@ -222,7 +222,7 @@ describe("ServicesPage — management", () => {
     });
     const card = await screen.findByRole("generic", { name: "Service Todoist 2" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 2" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 2" });
+    const dialog = await screen.findByRole("region", { name: "Edit Todoist 2" });
 
     // Fill only client secret with blank Client ID -> must NOT silently close or drop
     await userEvent.type(within(dialog).getByLabelText(/client secret/i), "sec-only");
@@ -267,7 +267,7 @@ describe("ServicesPage — management", () => {
     });
     const card = await screen.findByRole("generic", { name: "Service Todoist 3" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 3" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 3" });
+    const dialog = await screen.findByRole("region", { name: "Edit Todoist 3" });
 
     await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
     expect(within(dialog).getByLabelText("Client ID")).toHaveValue("cid-existing");
@@ -313,7 +313,7 @@ describe("ServicesPage — management", () => {
     });
     const api = renderPage([stored], { patchService: async () => ({ service: stored }) });
     await userEvent.click(await screen.findByRole("button", { name: "Edit Todoist 5" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 5" });
+    const dialog = await screen.findByRole("region", { name: "Edit Todoist 5" });
     await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
     await userEvent.selectOptions(within(dialog).getByLabelText("Token auth method"), "basic");
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
@@ -357,7 +357,7 @@ describe("ServicesPage — management", () => {
     });
     const card = await screen.findByRole("generic", { name: "Service Todoist 4" });
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 4" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit Todoist 4" });
+    const dialog = await screen.findByRole("region", { name: "Edit Todoist 4" });
 
     await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
     const tokenInput = within(dialog).getByLabelText(/token url/i);
@@ -380,7 +380,7 @@ describe("ServicesPage — management", () => {
   async function moveOpenAi(extra: Parameters<typeof stubApi>[0]) {
     const api = renderPage([proxySvc], { patchService: async () => ({ service: proxySvc }), ...extra });
     await userEvent.click(await screen.findByRole("button", { name: "Edit OpenAI" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Edit OpenAI" }));
+    const dialog = within(await screen.findByRole("region", { name: "Edit OpenAI" }));
     await userEvent.clear(dialog.getByLabelText("Upstream URL"));
     await userEvent.type(dialog.getByLabelText("Upstream URL"), "https://api.other.test");
     return { api, dialog, save: () => userEvent.click(dialog.getByRole("button", { name: /save changes/i })) };
@@ -424,7 +424,7 @@ describe("ServicesPage — management", () => {
       previewServiceEdit: async () => editImpact({ invalidated_credential_kinds: ["generic_login"] }),
     });
     await userEvent.click(await screen.findByRole("button", { name: "Edit Login only" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Edit Login only" }));
+    const dialog = within(await screen.findByRole("region", { name: "Edit Login only" }));
     await userEvent.type(dialog.getByLabelText(/allowed hosts/i), ", other.example.com");
     expect(await dialog.findByText("Deletes the stored generic login. Set it again after saving.")).toBeInTheDocument();
     expect(dialog.queryByText(/reconnect oauth/i)).not.toBeInTheDocument();
@@ -521,7 +521,7 @@ describe("ServicesPage — management", () => {
     expect(api.patchService).not.toHaveBeenCalled();
     known = true;
     await save();
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Edit OpenAI" })).not.toBeInTheDocument());
     expect(api.patchService).toHaveBeenCalledTimes(1);
   });
 
@@ -544,7 +544,7 @@ describe("ServicesPage — management", () => {
     await save();
     await waitFor(() => expect(pending).not.toHaveLength(0));
     await leave(dialog);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Edit OpenAI" })).not.toBeInTheDocument();
     await answer();
     expect(api.patchService).not.toHaveBeenCalled();
   });
@@ -554,7 +554,7 @@ describe("ServicesPage — management", () => {
     const svc = service({ id: "cs1", display_name: "Secretive", has_credential: false });
     const api = renderPage([svc], { previewServiceEdit, patchService: async () => ({ service: svc }) });
     await userEvent.click(await screen.findByRole("button", { name: "Edit Secretive" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Edit Secretive" }));
+    const dialog = within(await screen.findByRole("region", { name: "Edit Secretive" }));
     const save = () => userEvent.click(dialog.getByRole("button", { name: /save changes/i }));
     await userEvent.type(dialog.getByLabelText("Client ID"), "cid");
     await userEvent.type(dialog.getByLabelText(/client secret/i), "dummy");
@@ -602,7 +602,7 @@ describe("ServicesPage — management", () => {
 
     await userEvent.click(dialog.getByRole("button", { name: "Reload Service" }));
     await waitFor(() => expect(screen.queryByText("This Service changed since you opened it")).not.toBeInTheDocument());
-    const reloaded = within(screen.getByRole("dialog", { name: "Edit OpenAI" }));
+    const reloaded = within(screen.getByRole("region", { name: "Edit OpenAI" }));
     expect(reloaded.getByLabelText("Upstream URL")).toHaveValue("https://moved.example.com");
   });
 
@@ -633,10 +633,10 @@ describe("ServicesPage — management", () => {
       const onSaved = vi.fn();
       const onClose = vi.fn();
       const { unmount } = renderWithApi(
-        <EditServiceDialog service={proxySvc} onClose={onClose} onSaved={onSaved} onReloaded={vi.fn()} />,
+        <EditServicePane service={proxySvc} onClose={onClose} onSaved={onSaved} onReloaded={vi.fn()} />,
         api,
       );
-      const dialog = within(screen.getByRole("dialog", { name: "Edit OpenAI" }));
+      const dialog = within(screen.getByRole("region", { name: "Edit OpenAI" }));
       await userEvent.type(dialog.getByLabelText("Display name"), " 2");
       await userEvent.click(dialog.getByRole("button", { name: /save changes/i }));
       await waitFor(() => expect(patches).toHaveLength(1));
@@ -685,7 +685,7 @@ describe("ServicesPage — management", () => {
     });
     expect(await dialog.findByText("This Service changed since you opened it")).toBeInTheDocument();
     if (first === 0) expect(api.patchService).not.toHaveBeenCalled();
-    expect(screen.getByRole("dialog", { name: "Edit OpenAI" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Edit OpenAI" })).toBeInTheDocument();
     const patches = vi.mocked(api.patchService).mock.calls;
     for (const [, , signal] of patches) expect(signal!.aborted).toBe(true);
   });
@@ -741,7 +741,7 @@ describe("ServicesPage — management", () => {
     await act(() => new Promise((r) => setTimeout(r, 600)));
     expect(api.previewServiceEdit).toHaveBeenCalledTimes(previews);
     await act(async () => patched.resolve({ service: proxySvc }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Edit OpenAI" })).not.toBeInTheDocument());
   });
 
   it.each<[string, (unmount: () => void) => unknown]>([
@@ -752,7 +752,7 @@ describe("ServicesPage — management", () => {
     const api = stubApi({ previewServiceEdit: conflict, getService: () => reloaded.promise });
     const [onSaved, onReloaded, onClose] = [vi.fn(), vi.fn(), vi.fn()];
     const { unmount } = renderWithApi(
-      <EditServiceDialog service={proxySvc} onClose={onClose} onSaved={onSaved} onReloaded={onReloaded} />,
+      <EditServicePane service={proxySvc} onClose={onClose} onSaved={onSaved} onReloaded={onReloaded} />,
       api,
     );
     await userEvent.type(screen.getByLabelText("Display name"), " 2");
@@ -963,11 +963,11 @@ describe("ServicesPage — dialogs outlive refusals and refreshes", () => {
     });
     renderWithApi(<AllServicesPage />, api);
     await userEvent.click(await screen.findByRole("button", { name: "Edit OpenAI" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Edit OpenAI" }));
+    const dialog = within(await screen.findByRole("region", { name: "Edit OpenAI" }));
     await userEvent.type(dialog.getByLabelText("Display name"), " draft");
     changed = true;
     act(() => emitVaultsChanged());
-    await screen.findByRole("generic", { name: "Service OpenAI 2" });
+    await screen.findByRole("button", { name: /OpenAI 2/ });
     return { api, dialog };
   }
 
@@ -1245,5 +1245,29 @@ describe("AllServicesPage (/services)", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
     expect(await screen.findByText(/vault “personal” is locked/i)).toBeInTheDocument();
+  });
+
+  it("edits a Service inline in the detail pane and exits edit when switching Services", async () => {
+    const patchService = vi.fn();
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [vPersonal, vWork] }),
+      listServices: async (id: string) => ({ services: id === "v-personal" ? [sLinear] : [sStripe] }),
+      patchService,
+    });
+    renderWithApi(<AllServicesPage />, api);
+
+    const card = await screen.findByRole("generic", { name: "Service Linear" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Linear" }));
+
+    const editor = await screen.findByRole("region", { name: "Edit Linear" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "Services" })).toBeInTheDocument();
+
+    await userEvent.type(within(editor).getByLabelText("Display name"), " draft");
+    await userEvent.click(screen.getByRole("button", { name: /Stripe API/ }));
+
+    expect(screen.queryByRole("region", { name: "Edit Linear" })).not.toBeInTheDocument();
+    expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+    expect(patchService).not.toHaveBeenCalled();
   });
 });

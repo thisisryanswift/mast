@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
+import { ChevronDown, ChevronRight, RotateCcw, X } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
 import { Dialog } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
@@ -43,10 +43,8 @@ type EditServiceProps = {
   onRefresh?: () => void;
 };
 
-export function EditServiceDialog({ service, onReloaded, ...props }: EditServiceProps & { service: ServiceDto | null }) {
+export function EditServicePane({ service, onReloaded, ...props }: EditServiceProps & { service: ServiceDto }) {
   const [reloads, setReloads] = useState(0);
-  // Unmount inner panel when closed so typed secrets never persist in React state across closes.
-  if (!service) return null;
   return (
     <EditServicePanel
       key={`${service.id}:${reloads}`}
@@ -68,6 +66,7 @@ function EditServicePanel({
   onRefresh,
 }: EditServiceProps & { service: ServiceDto }) {
   const api = useApi();
+  const titleId = useId();
   const oauthPanelId = useId();
   const initialOAuth = service.oauth_client;
   const [f, setF] = useState({
@@ -110,6 +109,16 @@ function EditServicePanel({
     save.cancel();
     onClose();
   };
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
+      closeRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
 
   const urlChanged = (service.upstream_url ?? "") !== f.upstream_url.trim();
   const hasUrl = service.service_kind === "mcp_remote" || service.service_kind === "http_upstream";
@@ -236,10 +245,30 @@ function EditServicePanel({
   };
 
   return (
-    <Dialog open onClose={close} size={isOAuth || isHttp ? "lg" : "md"} title={`Edit ${service.display_name}`} description={<code className="font-mono">{service.vault_slug}/{service.slug}</code>}>
+    <section aria-labelledby={titleId} className="flex flex-col gap-5 p-5 sm:p-6">
+      <div className="flex items-start justify-between gap-3 border-b border-border/70 pb-4">
+        <div className="min-w-0 flex-1">
+          <h2 id={titleId} className="font-display text-[30px] font-normal leading-tight text-fg">
+            Edit {service.display_name}
+          </h2>
+          <p className="mt-1 font-mono text-xs text-muted">
+            {service.vault_slug}/{service.slug}
+          </p>
+        </div>
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          aria-label="Close"
+          onClick={close}
+          className="h-8 w-8 shrink-0 text-muted hover:text-fg"
+        >
+          <X className="h-4 w-4" />
+        </Button>
+      </div>
       <ActionForm action={save} submit="Save changes" onCancel={close}>
         <Field label="Display name">
-          {(id) => <Input id={id} required value={f.display_name} onChange={(e) => input({ display_name: e.target.value })} />}
+          {(id) => <Input id={id} autoFocus required value={f.display_name} onChange={(e) => input({ display_name: e.target.value })} />}
         </Field>
         {hasUrl && (
           <Field label="Upstream URL">
@@ -258,7 +287,7 @@ function EditServicePanel({
           </Field>
         )}
         {isHttp && (
-          <div className="grid gap-3 rounded-sm border border-border/80 bg-bg/50 p-3 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Allowed hosts (optional)" hint="Comma or space separated (supports *.domain.tld)">
               {(id) => (
                 <Input
@@ -373,7 +402,7 @@ function EditServicePanel({
           Enabled (disabled Services refuse all Agent calls)
         </label>
       </ActionForm>
-    </Dialog>
+    </section>
   );
 }
 
