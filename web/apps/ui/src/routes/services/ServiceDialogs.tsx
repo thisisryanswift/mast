@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, RotateCcw, X } from "lucide-react";
+import { ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
 import { Dialog } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
@@ -16,10 +16,22 @@ import type {
   ProxyConfigInput,
   RotateCredentialRequest,
   ServiceDto,
+  VaultDto,
 } from "@/lib/types";
 import { useDialogWrite } from "@/lib/useDialogWrite";
 import { BreakGlassToggle } from "./AddService";
 import { OAuthClientFields, patchOAuthClientInput } from "./OAuthClientFields";
+import {
+  AUDIT_REDACTION_LABEL,
+  AUTH_MODE_LABEL,
+  LEDGER_ROW,
+  LEDGER_ROW_TOP,
+  MCP_TRANSPORT_LABEL,
+  SERVICE_KIND_LABEL,
+  credentialState,
+  proxyPath,
+  statusToneClass,
+} from "./ServiceCard";
 import { SshCaKeyPanel } from "./SshCaKey";
 import { EditImpactAlert, StaleServiceAlert, useEditPreview } from "./editPreview";
 
@@ -34,6 +46,8 @@ export function rotationKind(s: ServiceDto): RotationKind {
 }
 
 type EditServiceProps = {
+  vault?: VaultDto;
+  vaultLabel?: string;
   onClose: () => void;
   /** The list has a newer version of a Service. */
   onSaved: (s: ServiceDto) => void;
@@ -60,13 +74,20 @@ export function EditServicePane({ service, onReloaded, ...props }: EditServicePr
 
 function EditServicePanel({
   service,
+  vault,
+  vaultLabel,
   onClose,
   onSaved,
   onReloaded,
   onRefresh,
 }: EditServiceProps & { service: ServiceDto }) {
   const api = useApi();
-  const titleId = useId();
+  const nameId = useId();
+  const urlId = useId();
+  const transportId = useId();
+  const hostsId = useId();
+  const prefixId = useId();
+  const redactionId = useId();
   const oauthPanelId = useId();
   const initialOAuth = service.oauth_client;
   const [f, setF] = useState({
@@ -244,164 +265,280 @@ function EditServicePanel({
     onReloaded(current);
   };
 
+  const isMcp = service.service_kind === "mcp_remote";
+  const agentPath = isHttp ? proxyPath(service) : isMcp ? service.mcp_endpoint_path : null;
+  const cred = credentialState(service, vault ? !vault.unlocked : false);
+
   return (
-    <section aria-labelledby={titleId} className="flex flex-col gap-5 p-5 sm:p-6">
-      <div className="flex items-start justify-between gap-3 border-b border-border/70 pb-4">
-        <div className="min-w-0 flex-1">
-          <h2 id={titleId} className="font-display text-[30px] font-normal leading-tight text-fg">
-            Edit {service.display_name}
-          </h2>
-          <p className="mt-1 font-mono text-xs text-muted">
-            {service.vault_slug}/{service.slug}
-          </p>
+    <section aria-label={`Edit ${service.display_name}`} className="flex flex-col p-5 sm:p-6">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save.run();
+        }}
+        className="flex flex-col gap-5"
+      >
+        {/* Mirrors ServiceCard header in place */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1">
+            <label htmlFor={nameId} className="sr-only">
+              Display name
+            </label>
+            <input
+              id={nameId}
+              autoFocus
+              required
+              value={f.display_name}
+              onChange={(e) => input({ display_name: e.target.value })}
+              className="w-full rounded-sm border border-border-strong bg-bg px-2.5 py-0.5 font-display text-[30px] font-normal leading-tight text-fg focus:border-accent focus:outline-none"
+            />
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-muted">
+              {vaultLabel && (
+                <>
+                  <span>{vaultLabel}</span>
+                  <span aria-hidden className="text-border-strong">·</span>
+                </>
+              )}
+              <span>{SERVICE_KIND_LABEL[service.service_kind]}</span>
+              <span aria-hidden className="text-border-strong">·</span>
+              <code className="font-mono text-xs">
+                {service.vault_slug}/{service.slug}
+              </code>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center justify-end gap-1.5 sm:mt-1">
+            <Button type="button" size="sm" variant="ghost" onClick={close}>
+              Cancel
+            </Button>
+            <Button type="submit" size="sm" variant="primary" loading={save.pending}>
+              Save changes
+            </Button>
+          </div>
         </div>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          aria-label="Close"
-          onClick={close}
-          className="h-8 w-8 shrink-0 text-muted hover:text-fg"
-        >
-          <X className="h-4 w-4" />
-        </Button>
-      </div>
-      <ActionForm action={save} submit="Save changes" onCancel={close}>
-        <Field label="Display name">
-          {(id) => <Input id={id} autoFocus required value={f.display_name} onChange={(e) => input({ display_name: e.target.value })} />}
-        </Field>
-        {hasUrl && (
-          <Field label="Upstream URL">
-            {(id) => <Input id={id} type="url" required value={f.upstream_url} onChange={(e) => input({ upstream_url: e.target.value })} />}
-          </Field>
-        )}
-        {service.service_kind === "mcp_remote" && (
-          <Field label="Transport">
-            {(id) => (
-              <Select id={id} value={f.mcp_transport} onChange={(e) => input({ mcp_transport: e.target.value as McpTransport })}>
-                <option value="auto">Auto-detect</option>
-                <option value="streamable_http">Streamable HTTP</option>
-                <option value="legacy_sse">Legacy SSE</option>
-              </Select>
-            )}
-          </Field>
-        )}
-        {isHttp && (
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Allowed hosts (optional)" hint="Comma or space separated (supports *.domain.tld)">
-              {(id) => (
-                <Input
-                  id={id}
-                  className="font-mono"
-                  placeholder="api.example.com, *.example.com"
-                  value={f.allowed_hosts}
-                  onChange={(e) => input({ allowed_hosts: e.target.value })}
-                />
-              )}
-            </Field>
-            <Field label="Path prefix (optional)" hint="e.g. /api/v1 — longest prefix wins on shared hosts">
-              {(id) => (
-                <Input
-                  id={id}
-                  className="font-mono"
-                  placeholder="/api/v1"
-                  value={f.path_prefix}
-                  onChange={(e) => input({ path_prefix: e.target.value })}
-                />
-              )}
-            </Field>
-          </div>
-        )}
-        {isOAuth && (
-          <div className="rounded-sm border border-border/80 bg-bg/50">
-            <button
-              type="button"
-              aria-expanded={f.oauth_open}
-              aria-controls={f.oauth_open ? oauthPanelId : undefined}
-              onClick={() =>
-                setF((s) => ({
-                  ...s,
-                  oauth_open: !s.oauth_open,
-                }))
-              }
-              className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium text-fg hover:bg-surface/60"
-            >
-              {f.oauth_open ? (
-                <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-              ) : (
-                <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-              )}
-              <span>Static OAuth client credentials</span>
-              <span className="ml-auto flex items-center gap-1.5">
-                {!f.oauth_open && oauthFieldsChanged && <Badge tone="ask">Unsaved changes</Badge>}
-                {hasStoredClient ? <Badge>Configured</Badge> : <span className="text-xs font-normal text-muted">Optional</span>}
-              </span>
-            </button>
-            {f.oauth_open && (
-              <div id={oauthPanelId} className="grid gap-3 border-t border-border/80 p-3 sm:grid-cols-2">
-                {hasStoredClient && !initialOAuth && (
-                  <p className="text-xs text-muted sm:col-span-2">
-                    A static OAuth client is stored in this Vault. Unlock the Vault to prefill non-secret fields, or
-                    enter all fields below (blank optional fields reset to defaults).
-                  </p>
-                )}
-                <OAuthClientFields
-                  value={f}
-                  onChange={input}
-                  secret={
-                    <>
-                      <Field
-                        label="Client secret (optional)"
-                        hint={
-                          canPreserveExistingSecret
-                            ? "Leave blank to keep the existing stored secret"
-                            : initialOAuth?.has_client_secret && secretIdentityChanged
-                              ? "Re-enter the client secret when changing Client ID or Token URL (leave blank for a public PKCE client)"
-                              : undefined
-                        }
-                      >
-                        {(id) => (
-                          <Input
-                            id={id}
-                            type="password"
-                            autoComplete="off"
-                            placeholder={canPreserveExistingSecret ? "•••••••• (unchanged)" : ""}
-                            value={f.client_secret}
-                            onChange={(e) => input({ client_secret: e.target.value, clear_client_secret: false })}
-                          />
-                        )}
-                      </Field>
-                      {canPreserveExistingSecret && !f.client_secret && (
-                        <label className="flex items-center gap-2 text-xs text-muted sm:col-span-2">
-                          <input
-                            type="checkbox"
-                            checked={f.clear_client_secret}
-                            onChange={(e) => input({ clear_client_secret: e.target.checked })}
-                          />
-                          Clear stored client secret (switch to public PKCE client)
-                        </label>
-                      )}
-                    </>
-                  }
-                />
-              </div>
-            )}
-          </div>
-        )}
+
+        {save.error && <Alert tone="danger">{save.error}</Alert>}
         {preview.stale ? <StaleServiceAlert onReload={reload} /> : <EditImpactAlert answer={preview.answer} checking={preview.checking} />}
-        <Field label="Audit redaction">
-          {(id) => (
-            <Select id={id} value={f.audit_redaction_mode} onChange={(e) => input({ audit_redaction_mode: e.target.value as AuditRedactionMode })}>
-              <option value="truncated_scrubbed">Truncated + scrubbed values</option>
-              <option value="keys_only">Argument keys only</option>
-            </Select>
+
+        {/* Mirrors ServiceCard hairline 2-column ledger table */}
+        <dl className="divide-y divide-border/70 border-t border-border/70 text-sm">
+          {agentPath && (
+            <div className={LEDGER_ROW}>
+              <dt className="text-xs font-medium text-muted">Endpoint</dt>
+              <dd className="min-w-0 truncate font-mono text-[13px] text-muted">
+                {agentPath}
+                {!isMcp && <span>&lt;path&gt;</span>}
+              </dd>
+            </div>
           )}
-        </Field>
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={f.enabled} onChange={(e) => input({ enabled: e.target.checked })} />
-          Enabled (disabled Services refuse all Agent calls)
-        </label>
-      </ActionForm>
+
+          {service.service_kind === "ssh_target" && (
+            <div className={LEDGER_ROW}>
+              <dt className="text-xs font-medium text-muted">CA public key</dt>
+              <dd className="text-[13px] text-muted">Ed25519 OpenSSH Certificate Authority</dd>
+            </div>
+          )}
+
+          <div className={LEDGER_ROW}>
+            <dt className="text-xs font-medium text-muted">Credential</dt>
+            <dd className="flex flex-wrap items-baseline gap-1.5" title={cred.title}>
+              <span className={statusToneClass[cred.tone]}>{cred.text}</span>
+              {service.auth_mode !== "none" && <span className="text-xs text-muted">({AUTH_MODE_LABEL[service.auth_mode]})</span>}
+            </dd>
+          </div>
+
+          {hasUrl && (
+            <div className={LEDGER_ROW}>
+              <dt>
+                <label htmlFor={urlId} className="text-xs font-medium text-muted">
+                  Upstream URL
+                </label>
+              </dt>
+              <dd>
+                <Input
+                  id={urlId}
+                  type="url"
+                  required
+                  className="h-8 font-mono text-[13px]"
+                  value={f.upstream_url}
+                  onChange={(e) => input({ upstream_url: e.target.value })}
+                />
+              </dd>
+            </div>
+          )}
+
+          {isMcp && (
+            <div className={LEDGER_ROW}>
+              <dt>
+                <label htmlFor={transportId} className="text-xs font-medium text-muted">
+                  Transport
+                </label>
+              </dt>
+              <dd>
+                <Select
+                  id={transportId}
+                  className="h-8 text-[13px]"
+                  value={f.mcp_transport}
+                  onChange={(e) => input({ mcp_transport: e.target.value as McpTransport })}
+                >
+                  <option value="auto">{MCP_TRANSPORT_LABEL.auto}</option>
+                  <option value="streamable_http">{MCP_TRANSPORT_LABEL.streamable_http}</option>
+                  <option value="legacy_sse">{MCP_TRANSPORT_LABEL.legacy_sse}</option>
+                </Select>
+              </dd>
+            </div>
+          )}
+
+          {isHttp && (
+            <>
+              <div className={LEDGER_ROW_TOP}>
+                <dt className="sm:pt-1.5">
+                  <label htmlFor={hostsId} className="text-xs font-medium text-muted">
+                    Allowed hosts
+                  </label>
+                </dt>
+                <dd>
+                  <Input
+                    id={hostsId}
+                    className="h-8 font-mono text-[13px]"
+                    placeholder="api.example.com, *.example.com"
+                    value={f.allowed_hosts}
+                    onChange={(e) => input({ allowed_hosts: e.target.value })}
+                  />
+                  <p className="mt-1 text-xs text-muted">Optional · comma or space separated (supports *.domain.tld)</p>
+                </dd>
+              </div>
+              <div className={LEDGER_ROW_TOP}>
+                <dt className="sm:pt-1.5">
+                  <label htmlFor={prefixId} className="text-xs font-medium text-muted">
+                    Path prefix
+                  </label>
+                </dt>
+                <dd>
+                  <Input
+                    id={prefixId}
+                    className="h-8 font-mono text-[13px]"
+                    placeholder="/api/v1"
+                    value={f.path_prefix}
+                    onChange={(e) => input({ path_prefix: e.target.value })}
+                  />
+                  <p className="mt-1 text-xs text-muted">Optional · longest prefix wins on shared hosts</p>
+                </dd>
+              </div>
+            </>
+          )}
+
+          {isOAuth && (
+            <div className={LEDGER_ROW_TOP}>
+              <dt className="text-xs font-medium text-muted sm:pt-2">OAuth client</dt>
+              <dd>
+                <div className="rounded-sm border border-border/80 bg-bg/50">
+                  <button
+                    type="button"
+                    aria-expanded={f.oauth_open}
+                    aria-controls={f.oauth_open ? oauthPanelId : undefined}
+                    onClick={() =>
+                      setF((s) => ({
+                        ...s,
+                        oauth_open: !s.oauth_open,
+                      }))
+                    }
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] font-medium text-fg hover:bg-surface/60"
+                  >
+                    {f.oauth_open ? (
+                      <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                    )}
+                    <span>Static OAuth client credentials</span>
+                    <span className="ml-auto flex items-center gap-1.5">
+                      {!f.oauth_open && oauthFieldsChanged && <Badge tone="ask">Unsaved changes</Badge>}
+                      {hasStoredClient ? <Badge>Configured</Badge> : <span className="text-xs font-normal text-muted">Optional</span>}
+                    </span>
+                  </button>
+                  {f.oauth_open && (
+                    <div id={oauthPanelId} className="grid gap-3 border-t border-border/80 p-3 sm:grid-cols-2">
+                      {hasStoredClient && !initialOAuth && (
+                        <p className="text-xs text-muted sm:col-span-2">
+                          A static OAuth client is stored in this Vault. Unlock the Vault to prefill non-secret fields, or
+                          enter all fields below (blank optional fields reset to defaults).
+                        </p>
+                      )}
+                      <OAuthClientFields
+                        value={f}
+                        onChange={input}
+                        secret={
+                          <>
+                            <Field
+                              label="Client secret (optional)"
+                              hint={
+                                canPreserveExistingSecret
+                                  ? "Leave blank to keep the existing stored secret"
+                                  : initialOAuth?.has_client_secret && secretIdentityChanged
+                                    ? "Re-enter the client secret when changing Client ID or Token URL (leave blank for a public PKCE client)"
+                                    : undefined
+                              }
+                            >
+                              {(id) => (
+                                <Input
+                                  id={id}
+                                  type="password"
+                                  autoComplete="off"
+                                  placeholder={canPreserveExistingSecret ? "•••••••• (unchanged)" : ""}
+                                  value={f.client_secret}
+                                  onChange={(e) => input({ client_secret: e.target.value, clear_client_secret: false })}
+                                />
+                              )}
+                            </Field>
+                            {canPreserveExistingSecret && !f.client_secret && (
+                              <label className="flex items-center gap-2 text-xs text-muted sm:col-span-2">
+                                <input
+                                  type="checkbox"
+                                  checked={f.clear_client_secret}
+                                  onChange={(e) => input({ clear_client_secret: e.target.checked })}
+                                />
+                                Clear stored client secret (switch to public PKCE client)
+                              </label>
+                            )}
+                          </>
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+              </dd>
+            </div>
+          )}
+
+          <div className={LEDGER_ROW}>
+            <dt>
+              <label htmlFor={redactionId} className="text-xs font-medium text-muted">
+                Audit redaction
+              </label>
+            </dt>
+            <dd>
+              <Select
+                id={redactionId}
+                className="h-8 text-[13px]"
+                value={f.audit_redaction_mode}
+                onChange={(e) => input({ audit_redaction_mode: e.target.value as AuditRedactionMode })}
+              >
+                <option value="truncated_scrubbed">{AUDIT_REDACTION_LABEL.truncated_scrubbed}</option>
+                <option value="keys_only">{AUDIT_REDACTION_LABEL.keys_only}</option>
+              </Select>
+            </dd>
+          </div>
+
+          <div className={LEDGER_ROW}>
+            <dt className="text-xs font-medium text-muted">Status</dt>
+            <dd>
+              <label className="flex items-center gap-2 text-[13px] text-fg">
+                <input type="checkbox" checked={f.enabled} onChange={(e) => input({ enabled: e.target.checked })} />
+                Enabled (disabled Services refuse all Agent calls)
+              </label>
+            </dd>
+          </div>
+        </dl>
+      </form>
     </section>
   );
 }

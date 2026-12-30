@@ -17,11 +17,11 @@ import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
 import { errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
-import type { AuthMode, ServiceDto, ServiceKind, VaultDto } from "@/lib/types";
+import type { AuditRedactionMode, AuthMode, McpTransport, ServiceDto, ServiceKind, VaultDto } from "@/lib/types";
 import { rotationKind } from "./ServiceDialogs";
 import { SshCaKeyPanel } from "./SshCaKey";
 
-const AUTH_MODE_LABEL: Record<AuthMode, string> = {
+export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
   oauth21: "OAuth 2.1",
   static_bearer: "Static Bearer",
   static_header: "Static header",
@@ -37,12 +37,27 @@ export const SERVICE_KIND_LABEL: Record<ServiceKind, string> = {
   generic_secret: "Login",
 };
 
+export const AUDIT_REDACTION_LABEL: Record<AuditRedactionMode, string> = {
+  truncated_scrubbed: "Truncated + scrubbed values",
+  keys_only: "Argument keys only",
+};
+
+export const MCP_TRANSPORT_LABEL: Record<McpTransport, string> = {
+  auto: "Auto-detect",
+  streamable_http: "Streamable HTTP",
+  legacy_sse: "Legacy SSE",
+};
+
+/** Shared 2-column ledger row grid mirrored between read and inline edit views. */
+export const LEDGER_ROW = "grid grid-cols-1 gap-1 py-3 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-center sm:gap-3";
+export const LEDGER_ROW_TOP = "grid grid-cols-1 gap-1 py-3 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-start sm:gap-3";
+
 export function mcpEndpointUrl(path: string): string {
   return typeof window === "undefined" ? path : `${window.location.origin}${path}`;
 }
 
 /** Agent-plane URL prefix for an `http_upstream` Service. */
-function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
+export function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
   return `/proxy/${encodeURIComponent(s.vault_slug)}/${encodeURIComponent(s.slug)}/`;
 }
 
@@ -57,7 +72,7 @@ export function serviceAttention(s: ServiceDto, locked: boolean): "error" | "war
   return null;
 }
 
-function credentialState(s: ServiceDto, locked: boolean): { text: string; tone: "ok" | "warn" | "err" | "muted"; title?: string } {
+export function credentialState(s: ServiceDto, locked: boolean): { text: string; tone: "ok" | "warn" | "err" | "muted"; title?: string } {
   if (s.auth_mode === "none") return { text: "No auth", tone: "muted" };
   if (!s.has_credential) return { text: "No credential", tone: "err" };
   if (s.credential_expires_at && s.credential_expires_at < Date.now()) {
@@ -85,7 +100,7 @@ function credentialState(s: ServiceDto, locked: boolean): { text: string; tone: 
   };
 }
 
-const statusToneClass = {
+export const statusToneClass = {
   ok: "font-medium text-allow-ink",
   warn: "font-medium text-ask-ink",
   err: "font-medium text-deny-ink",
@@ -174,12 +189,6 @@ export function ServiceCard({
               </>
             )}
             <span>{SERVICE_KIND_LABEL[s.service_kind]}</span>
-            {s.mcp_transport === "legacy_sse" && (
-              <>
-                <span aria-hidden className="text-border-strong">·</span>
-                <span className="font-mono text-xs">{s.mcp_transport}</span>
-              </>
-            )}
           </div>
         </div>
 
@@ -209,7 +218,7 @@ export function ServiceCard({
       {/* Zero-box hairline ledger table */}
       <dl className="divide-y divide-border/70 border-t border-border/70 text-sm">
         {agentPath && (
-          <div className="grid grid-cols-1 gap-1 py-3 sm:grid-cols-[7.5rem_minmax(0,1fr)] sm:items-center sm:gap-3">
+          <div className={LEDGER_ROW}>
             <dt className="text-xs font-medium text-muted">Endpoint</dt>
             <dd className="flex min-w-0 items-center justify-between gap-2">
               <code aria-label="Agent endpoint" className="min-w-0 truncate font-mono text-[13px] text-fg" title={url}>
@@ -223,7 +232,7 @@ export function ServiceCard({
 
         {s.service_kind === "ssh_target" && (
           <div className="py-3">
-            <div className="grid grid-cols-1 gap-1 sm:grid-cols-[7.5rem_minmax(0,1fr)] sm:items-center sm:gap-3">
+            <div className="grid grid-cols-1 gap-1 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-center sm:gap-3">
               <dt className="text-xs font-medium text-muted">CA public key</dt>
               <dd className="flex items-center justify-between gap-2">
                 <span className="text-[13px] text-muted">Ed25519 OpenSSH Certificate Authority</span>
@@ -240,7 +249,7 @@ export function ServiceCard({
           </div>
         )}
 
-        <div className="grid grid-cols-1 gap-1 py-3 sm:grid-cols-[7.5rem_minmax(0,1fr)] sm:items-center sm:gap-3">
+        <div className={LEDGER_ROW}>
           <dt className="text-xs font-medium text-muted">Credential</dt>
           <dd className="flex flex-wrap items-center justify-between gap-2">
             <span className="flex flex-wrap items-baseline gap-1.5" title={cred.title}>
@@ -274,16 +283,56 @@ export function ServiceCard({
         </div>
 
         {s.upstream_url && (
-          <div className="grid grid-cols-1 gap-1 py-3 sm:grid-cols-[7.5rem_minmax(0,1fr)] sm:items-center sm:gap-3">
+          <div className={LEDGER_ROW}>
             <dt className="text-xs font-medium text-muted">Upstream</dt>
-            <dd className="min-w-0 truncate font-mono text-[13px] text-muted" title={s.upstream_url}>
+            <dd className="min-w-0 truncate font-mono text-[13px] text-fg" title={s.upstream_url}>
               {s.upstream_url}
             </dd>
           </div>
         )}
 
         {isMcp && (
-          <div className="grid grid-cols-1 gap-1 py-3 sm:grid-cols-[7.5rem_minmax(0,1fr)] sm:items-center sm:gap-3">
+          <div className={LEDGER_ROW}>
+            <dt className="text-xs font-medium text-muted">Transport</dt>
+            <dd className="text-[13px] text-fg">{MCP_TRANSPORT_LABEL[s.mcp_transport ?? "auto"]}</dd>
+          </div>
+        )}
+
+        {s.service_kind === "http_upstream" && (s.allowed_hosts?.length ?? 0) > 0 && (
+          <div className={LEDGER_ROW}>
+            <dt className="text-xs font-medium text-muted">Allowed hosts</dt>
+            <dd className="min-w-0 break-all font-mono text-[13px] text-fg">{s.allowed_hosts!.join(", ")}</dd>
+          </div>
+        )}
+
+        {s.service_kind === "http_upstream" && s.path_prefix && (
+          <div className={LEDGER_ROW}>
+            <dt className="text-xs font-medium text-muted">Path prefix</dt>
+            <dd className="min-w-0 truncate font-mono text-[13px] text-fg" title={s.path_prefix}>
+              {s.path_prefix}
+            </dd>
+          </div>
+        )}
+
+        {s.auth_mode === "oauth21" && (s.has_oauth_client || s.oauth_client) && (
+          <div className={LEDGER_ROW}>
+            <dt className="text-xs font-medium text-muted">OAuth client</dt>
+            <dd className="flex min-w-0 flex-wrap items-center gap-2 text-[13px] text-fg">
+              <span>Configured</span>
+              {s.oauth_client?.client_id && (
+                <code className="truncate font-mono text-xs text-muted">{s.oauth_client.client_id}</code>
+              )}
+            </dd>
+          </div>
+        )}
+
+        <div className={LEDGER_ROW}>
+          <dt className="text-xs font-medium text-muted">Audit redaction</dt>
+          <dd className="text-[13px] text-muted">{AUDIT_REDACTION_LABEL[s.audit_redaction_mode]}</dd>
+        </div>
+
+        {isMcp && (
+          <div className={LEDGER_ROW}>
             <dt className="text-xs font-medium text-muted">Tools</dt>
             <dd className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[13px] text-fg">
@@ -305,7 +354,7 @@ export function ServiceCard({
         )}
 
         {s.service_kind === "generic_secret" && (
-          <div className="grid grid-cols-1 gap-1 py-3 sm:grid-cols-[7.5rem_minmax(0,1fr)] sm:items-center sm:gap-3">
+          <div className={LEDGER_ROW}>
             <dt className="text-xs font-medium text-muted">Checkout</dt>
             <dd className="text-[13px] text-muted">
               Brokered by injection; raw checkout via <code className="font-mono">secret:checkout</code> requires opt-in break-glass + JIT Approval.

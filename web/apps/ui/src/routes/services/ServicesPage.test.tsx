@@ -535,7 +535,6 @@ describe("ServicesPage — management", () => {
 
   it.each<[string, (dialog: ReturnType<typeof within>) => unknown]>([
     ["Cancel", (dialog) => userEvent.click(dialog.getByRole("button", { name: "Cancel" }))],
-    ["the close button", (dialog) => userEvent.click(dialog.getByRole("button", { name: "Close" }))],
     ["Escape", () => userEvent.keyboard("{Escape}")],
     ["leaving the page", () => cleanup()],
   ])("does not save after %s while the impact is checked", async (_way, leave) => {
@@ -608,7 +607,6 @@ describe("ServicesPage — management", () => {
 
   const ways: [string, (dialog: ReturnType<typeof within>, unmount: () => void) => unknown][] = [
     ["Cancel", (dialog) => userEvent.click(dialog.getByRole("button", { name: "Cancel" }))],
-    ["the close button", (dialog) => userEvent.click(dialog.getByRole("button", { name: "Close" }))],
     ["Escape", () => userEvent.keyboard("{Escape}")],
     ["an input", (dialog) => userEvent.type(dialog.getByLabelText("Display name"), "!")],
     ["unmounting", (_dialog, unmount) => unmount()],

@@ -331,6 +331,8 @@ function ServiceWorkbench({
           {editing ? (
             <EditServicePane
               service={editing}
+              vault={vaultOf(editing)}
+              vaultLabel={nameVaults && vaultOf(editing) ? vaultDisplayLabel(vaultOf(editing)!, vaults) : undefined}
               onClose={closeDialog}
               onSaved={replace}
               onReloaded={(service) => setDialog({ action: "edit", service })}
