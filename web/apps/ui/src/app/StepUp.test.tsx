@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { createApiClient, type ApiClient } from "@/lib/api";
@@ -108,5 +108,45 @@ describe("StepUpProvider", () => {
 
     expect(await screen.findByRole("button", { name: "panic 1" })).toBeInTheDocument();
     expect(onStepUp).toHaveBeenCalledWith(456);
+  });
+
+  /** Starts two deletes that both wait for one step-up. */
+  async function twoWaiting() {
+    const fetch = vi.fn(async (url: string) =>
+      url.includes("/services/")
+        ? json(403, { error: { code: "step_up_required", message: "Step-up required" } })
+        : json(404, {}),
+    );
+    const client = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
+    render(
+      <ApiProvider client={client}>
+        <StepUpProvider>page</StepUpProvider>
+      </ApiProvider>,
+    );
+    const start = (id: string) => {
+      const controller = new AbortController();
+      const outcome = client.deleteService(id, controller.signal).catch((e: Error) => e.name);
+      return { controller, outcome };
+    };
+    const writes = [start("one"), start("two")] as const;
+    await screen.findByRole("dialog", { name: /confirm it’s you/i });
+    const deletes = () => fetch.mock.calls.filter(([url]) => url.includes("/services/")).length;
+    await waitFor(() => expect(deletes()).toBe(2));
+    return { writes, deletes };
+  }
+
+  it("keeps asking while another request still waits for the step-up", async () => {
+    const { writes } = await twoWaiting();
+    await act(async () => writes[0].controller.abort());
+    expect(await writes[0].outcome).toBe("AbortError");
+    expect(screen.getByRole("dialog", { name: /confirm it’s you/i })).toBeInTheDocument();
+  });
+
+  it("closes the prompt and repeats nothing once every waiting request is aborted", async () => {
+    const { writes, deletes } = await twoWaiting();
+    await act(async () => writes.forEach((w) => w.controller.abort()));
+    expect(await Promise.all(writes.map((w) => w.outcome))).toEqual(["AbortError", "AbortError"]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deletes()).toBe(2);
   });
 });

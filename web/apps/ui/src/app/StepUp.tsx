@@ -17,9 +17,17 @@ export function StepUpProvider({ children, onStepUp }: { children: ReactNode; on
   const [open, setOpen] = useState(false);
   const waiters = useRef<((ok: boolean) => void)[]>([]);
 
-  const requestStepUp = useCallback(() => {
+  const requestStepUp = useCallback((signal?: AbortSignal) => {
     setOpen(true);
-    return new Promise<boolean>((resolve) => waiters.current.push(resolve));
+    return new Promise<boolean>((resolve) => {
+      waiters.current.push(resolve);
+      const detach = () => {
+        waiters.current = waiters.current.filter((w) => w !== resolve);
+        if (waiters.current.length === 0) setOpen(false);
+        resolve(false);
+      };
+      signal?.addEventListener("abort", detach, { once: true });
+    });
   }, []);
 
   const settle = useCallback((ok: boolean) => {

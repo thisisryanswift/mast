@@ -1039,6 +1039,7 @@ describe("AllServicesPage (/services)", () => {
     const staleReload = deferred<{ vaults: VaultDto[] }>();
     let listCall = 0;
     let role: "owner" | "member" = "owner";
+    let stored = [sLinear];
     const created = service({
       id: "s-fresh",
       vault_id: "v-personal",
@@ -1055,8 +1056,11 @@ describe("AllServicesPage (/services)", () => {
         if (listCall === 2) return staleReload.promise;
         return Promise.resolve({ vaults: [{ ...vPersonal, my_role: role }] });
       },
-      listServices: async () => ({ services: [sLinear] }),
-      createService: async () => ({ service: created, ssh_ca_public_key: "ssh-ed25519 AAAA" }),
+      listServices: async () => ({ services: stored }),
+      createService: async () => {
+        stored = [...stored, created];
+        return { service: created, ssh_ca_public_key: "ssh-ed25519 AAAA" };
+      },
     });
 
     renderWithApi(

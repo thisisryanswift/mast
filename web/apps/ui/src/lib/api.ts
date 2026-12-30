@@ -33,9 +33,10 @@ export class ApiError extends Error {
 /**
  * Invoked when the server answers `403 step_up_required`. Resolve `true` once the
  * User has completed step-up (Passkey or password) so the request is retried once;
- * resolve `false` to surface the original error.
+ * resolve `false` to surface the original error. Aborting `signal` takes the request back, so
+ * nobody has to be asked for it anymore.
  */
-export type StepUpHandler = () => Promise<boolean>;
+export type StepUpHandler = (signal?: AbortSignal) => Promise<boolean>;
 
 /** Invoked when a non-`/auth/*` request answers `401` (session expired mid-use). */
 export type UnauthorizedHandler = (err: ApiError) => void;
@@ -89,7 +90,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       if (err.isStepUpRequired && stepUpHandler) {
         // The User can take the request back before or while proving who they are.
         signal?.throwIfAborted();
-        const ok = await stepUpHandler();
+        const ok = await stepUpHandler(signal);
         signal?.throwIfAborted();
         if (!ok) throw err;
         res = await send(method, path, body, signal);
@@ -106,8 +107,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   const get = <R>(p: string, signal?: AbortSignal) => request<R>("GET", p, undefined, signal);
   const post = <R>(p: string, b?: unknown, signal?: AbortSignal) => request<R>("POST", p, b ?? {}, signal);
   const patch = <R>(p: string, b: unknown, signal?: AbortSignal) => request<R>("PATCH", p, b, signal);
-  const put = <R>(p: string, b: unknown) => request<R>("PUT", p, b);
-  const del = (p: string) => request<void>("DELETE", p);
+  const put = <R>(p: string, b: unknown, signal?: AbortSignal) => request<R>("PUT", p, b, signal);
+  const del = (p: string, signal?: AbortSignal) => request<void>("DELETE", p, undefined, signal);
 
   return {
     setStepUpHandler(h: StepUpHandler | undefined) {
@@ -162,14 +163,17 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     /** Full-page navigation target (302 to the IdP); not fetched. */
     oidcLoginUrl: (providerId: string) => `${base}/auth/oidc/login${queryString({ provider: providerId })}`,
 
+    // Aborting the `signal` of a write also prevents repeating it after a step-up.
+
     // §2 Vaults
     listVaults: () => get<T.VaultListResponse>("/vaults"),
-    createVault: (b: T.CreateVaultRequest) => post<T.VaultResponse>("/vaults", b),
-    patchVault: (id: string, b: T.PatchVaultRequest) => patch<T.VaultResponse>(`/vaults/${enc(id)}`, b),
-    deleteVault: (id: string) => del(`/vaults/${enc(id)}`),
+    createVault: (b: T.CreateVaultRequest, signal?: AbortSignal) => post<T.VaultResponse>("/vaults", b, signal),
+    patchVault: (id: string, b: T.PatchVaultRequest, signal?: AbortSignal) =>
+      patch<T.VaultResponse>(`/vaults/${enc(id)}`, b, signal),
+    deleteVault: (id: string, signal?: AbortSignal) => del(`/vaults/${enc(id)}`, signal),
     lockVault: (id: string) => post<T.VaultResponse>(`/vaults/${enc(id)}/lock`),
-    unlockVault: (id: string, master_password?: string) =>
-      post<T.VaultResponse>(`/vaults/${enc(id)}/unlock`, master_password ? { master_password } : {}),
+    unlockVault: (id: string, master_password?: string, signal?: AbortSignal) =>
+      post<T.VaultResponse>(`/vaults/${enc(id)}/unlock`, master_password ? { master_password } : {}, signal),
     panicLock: () => post<{ locked_vault_ids: string[] }>("/vaults/panic-lock"),
     exportRecoveryKit: (id: string, recipient_public_key?: string) =>
       post<T.RecoveryKitResponse>(
@@ -186,11 +190,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
 
     // §3 Services
     listServices: (vaultId: string) => get<T.ServiceListResponse>(`/vaults/${enc(vaultId)}/services`),
-    /** Aborting `signal` also prevents repeating the create after a step-up. */
     createService: (vaultId: string, b: T.CreateServiceRequest, signal?: AbortSignal) =>
       post<T.CreateServiceResponse>(`/vaults/${enc(vaultId)}/services`, b, signal),
     getService: (id: string) => get<T.ServiceResponse>(`/services/${enc(id)}`),
-    /** Aborting `signal` also prevents the repetition after a step-up. */
     patchService: (id: string, b: T.PatchServiceRequest, signal?: AbortSignal) =>
       patch<T.ServiceResponse>(`/services/${enc(id)}`, b, signal),
     /** What `patchService` would cost with the same edit. Saves nothing and leaves out the client secret. */
@@ -199,14 +201,14 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       edit: T.PatchServiceRequest | T.ServiceEditPreviewRequest,
     ): Promise<T.ServiceEditPreviewResponse> =>
       parseServiceEditPreview(await post<unknown>(`/services/${enc(id)}/edit-preview`, serviceEditPreviewRequest(edit))),
-    deleteService: (id: string) => del(`/services/${enc(id)}`),
+    deleteService: (id: string, signal?: AbortSignal) => del(`/services/${enc(id)}`, signal),
     /** Contacts the provider, so pass a `signal` to give up on it. */
     oauthMetadata: (id: string, signal?: AbortSignal) =>
       get<T.OAuthMetadataResponse>(`/services/${enc(id)}/oauth/metadata`, signal),
-    oauthStart: (id: string, b: T.OAuthStartRequest) =>
-      post<T.OAuthStartResponse>(`/services/${enc(id)}/oauth/start`, b),
-    oauthPasteRedirect: (id: string, b: { state: string; pasted_redirect_url: string }) =>
-      post<T.OAuthPasteRedirectResponse>(`/services/${enc(id)}/oauth/paste-redirect`, b),
+    oauthStart: (id: string, b: T.OAuthStartRequest, signal?: AbortSignal) =>
+      post<T.OAuthStartResponse>(`/services/${enc(id)}/oauth/start`, b, signal),
+    oauthPasteRedirect: (id: string, b: { state: string; pasted_redirect_url: string }, signal?: AbortSignal) =>
+      post<T.OAuthPasteRedirectResponse>(`/services/${enc(id)}/oauth/paste-redirect`, b, signal),
     /** With `grant_id`, also reports which saved rule decides each tool. */
     getServicePresets: (id: string, q: T.ServicePresetsQuery = {}) =>
       get<T.ServicePresetsResponse>(`/services/${enc(id)}/presets${queryString(q)}`),
@@ -216,8 +218,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     syncTools: (id: string) => post<T.ToolSyncResponse>(`/services/${enc(id)}/tools/sync`),
 
     // §8 Credential rotation, SSH CA & MITM CA
-    rotateCredential: (id: string, b: T.RotateCredentialRequest) =>
-      put<T.RotateCredentialResponse>(`/services/${enc(id)}/credential`, b),
+    rotateCredential: (id: string, b: T.RotateCredentialRequest, signal?: AbortSignal) =>
+      put<T.RotateCredentialResponse>(`/services/${enc(id)}/credential`, b, signal),
     getSshCaPublicKey: (id: string) => get<T.SshCaPublicKeyResponse>(`/services/${enc(id)}/ssh/ca-pubkey`),
     /** MITM proxy root CA PEM; `404 not_found` when the CONNECT proxy is disabled. */
     downloadCaCert: async (): Promise<string> => {

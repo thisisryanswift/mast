@@ -42,8 +42,7 @@ describe("useResource", () => {
     await act(async () => pending[1]!(1));
     expect(result.current.data).toBe(2);
 
-    // A later reload still supersedes the local write
-    act(() => void result.current.reload());
+    // The reload that replaced it still supersedes the local write
     await act(async () => pending[2]!(3));
     expect(result.current.data).toBe(3);
   });

@@ -13,11 +13,14 @@ type Shared = keyof ApiClient & keyof MastAdminClient;
 type AnswerDiffers = {
   [M in Shared]: Same<Answer<ApiClient[M]>, Answer<MastAdminClient[M]>> extends true ? never : M;
 }[Shared];
+/** The arguments, without the `AbortSignal` that only this client takes after an ID and a body. */
+type Request<F extends (...args: never[]) => unknown> =
+  Parameters<F> extends [infer Id, infer Body, AbortSignal?] ? [Id, Body] : Parameters<F>;
 type RequestDiffers = {
-  [M in Shared]: Same<Parameters<ApiClient[M]>, Parameters<MastAdminClient[M]>> extends true ? never : M;
+  [M in Shared]: Same<Request<ApiClient[M]>, Request<MastAdminClient[M]>> extends true ? never : M;
 }[Shared];
 /** Signatures that differ on purpose: separate arguments, an optional body, an `AbortSignal`. */
-type OwnSignature = "login" | "mintToken" | "createInvite" | "oauthMetadata" | "patchService";
+type OwnSignature = "login" | "mintToken" | "createInvite" | "oauthMetadata";
 
 const none = <T extends never>(): T[] => [];
 export const answers = none<Exclude<AnswerDiffers, "me">>();
