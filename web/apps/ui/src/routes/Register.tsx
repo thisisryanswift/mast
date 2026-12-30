@@ -30,7 +30,7 @@ export function RegisterPage() {
   const [busy, setBusy] = useState(false);
 
   if (auth.status && !auth.status.initialized) return <Navigate to="/setup" replace />;
-  if (auth.status?.authenticated) return <Navigate to="/vaults" replace />;
+  if (auth.status?.authenticated) return <Navigate to="/approvals" replace />;
 
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setForm((f) => ({ ...f, [k]: e.target.value }));
@@ -52,7 +52,7 @@ export function RegisterPage() {
       });
       setForm((f) => ({ ...f, password: "", confirm: "", invite_token: "" }));
       await auth.refresh();
-      nav("/vaults", { replace: true });
+      nav("/approvals", { replace: true });
     } catch (err) {
       setError(errorMessage(err));
     } finally {

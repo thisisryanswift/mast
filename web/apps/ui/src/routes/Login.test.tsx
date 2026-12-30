@@ -82,7 +82,7 @@ describe("LoginPage", () => {
     "ignores next=%s",
     async (next) => {
       await signIn(next);
-      expect(await screen.findByLabelText("location")).toHaveTextContent("/vaults");
+      expect(await screen.findByLabelText("location")).toHaveTextContent("/approvals");
       expect(leaveSpa).not.toHaveBeenCalled();
     },
   );
@@ -144,7 +144,7 @@ describe("LoginPage", () => {
     await userEvent.click(screen.getByRole("button", { name: /verify & sign in/i }));
 
     expect(api.verifyMfaLogin).toHaveBeenCalledWith({ challenge_id: "ch-123", code: "123456" });
-    expect(await screen.findByLabelText("location")).toHaveTextContent("/vaults");
+    expect(await screen.findByLabelText("location")).toHaveTextContent("/approvals");
   });
 
   it("completes a Passkey-only second factor after password login without showing a TOTP input", async () => {
@@ -189,6 +189,6 @@ describe("LoginPage", () => {
       webauthn_challenge_id: "wa-123",
       credential: assertion,
     });
-    expect(await screen.findByLabelText("location")).toHaveTextContent("/vaults");
+    expect(await screen.findByLabelText("location")).toHaveTextContent("/approvals");
   });
 });

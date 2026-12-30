@@ -17,10 +17,14 @@ function renderApp(initialRoute: string, api = baseApi()) {
           <AuthProvider>
             <Routes>
               <Route element={<AppShell />}>
+                <Route path="/approvals" element={<div>Approvals view</div>} />
+                <Route path="/services" element={<div>All Services view</div>} />
                 <Route path="/vaults" element={<div>Vaults view</div>} />
                 <Route path="/vaults/:slug/services" element={<div>Services view</div>} />
+                <Route path="/bundles" element={<div>Bundles view</div>} />
                 <Route path="/agents" element={<div>Agents view</div>} />
-                <Route path="/approvals" element={<div>Approvals view</div>} />
+                <Route path="/audit" element={<div>Audit view</div>} />
+                <Route path="/users" element={<div>Users view</div>} />
               </Route>
             </Routes>
           </AuthProvider>
@@ -94,5 +98,49 @@ describe("AppShell expanding sidebar", () => {
     await userEvent.click(channels);
     await waitFor(() => expect(channels).toHaveAttribute("aria-current", "page"));
     expect(history).not.toHaveAttribute("aria-current");
+  });
+
+  it("orders Option A nav groups, makes MAST wordmarks link to /approvals, and toggles mobile More navigation", async () => {
+    renderApp("/services");
+    expect(await screen.findByText("All Services view")).toBeInTheDocument();
+
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    const links = within(nav).getAllByRole("link").map((el) => el.textContent?.trim());
+    expect(links).toEqual(["Approvals", "Services", "Vaults", "Bundles", "Agents", "Users", "Audit"]);
+    expect(within(nav).getByText("Credentials")).toBeInTheDocument();
+    expect(within(nav).getByText("Access")).toBeInTheDocument();
+    expect(within(nav).getByText("Log")).toBeInTheDocument();
+
+    // Both desktop and mobile wordmarks link back to /approvals
+    const homeLinks = screen.getAllByRole("link", { name: "MAST home" });
+    expect(homeLinks).toHaveLength(2);
+    for (const link of homeLinks) expect(link).toHaveAttribute("href", "/approvals");
+
+    await userEvent.click(homeLinks[0]!);
+    expect(await screen.findByText("Approvals view")).toBeInTheDocument();
+
+    // Mobile bottom bar has 4 links + More button opening Bundles/Audit/Users
+    const mobile = screen.getByRole("navigation", { name: "Mobile" });
+    expect(within(mobile).getAllByRole("link").map((el) => el.textContent?.trim())).toEqual([
+      "Approvals",
+      "Services",
+      "Vaults",
+      "Agents",
+    ]);
+    const moreBtn = within(mobile).getByRole("button", { name: "More" });
+    expect(moreBtn).toHaveAttribute("aria-expanded", "false");
+
+    await userEvent.click(moreBtn);
+    expect(moreBtn).toHaveAttribute("aria-expanded", "true");
+    const moreNav = screen.getByRole("navigation", { name: "More navigation" });
+    expect(within(moreNav).getAllByRole("link").map((el) => el.textContent?.trim())).toEqual([
+      "Bundles",
+      "Audit",
+      "Users",
+    ]);
+
+    await userEvent.click(within(moreNav).getByRole("link", { name: "Bundles" }));
+    expect(await screen.findByText("Bundles view")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "More navigation" })).not.toBeInTheDocument();
   });
 });

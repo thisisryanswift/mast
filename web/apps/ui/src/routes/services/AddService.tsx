@@ -1,8 +1,9 @@
-import { useState } from "react";
-import { Globe, KeyRound, Plug, Terminal } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Globe, KeyRound, Plug, Terminal } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
 import { NameSlugFields } from "@/components/NameSlugFields";
 import { Dialog } from "@/components/ui/dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 import { Input, Field, Textarea } from "@/components/ui/input";
@@ -34,10 +35,10 @@ const MCP_AUTH_CHOICES: { value: McpAuthChoice; label: string }[] = [
 ];
 
 const SERVICE_KINDS: { value: ServiceKind; label: string; hint: string; icon: typeof Plug }[] = [
-  { value: "mcp_remote", label: "Remote MCP server", hint: "/mcp/<vault>/<service>", icon: Plug },
-  { value: "http_upstream", label: "HTTP API (proxy)", hint: "/proxy/<vault>/<service>/…", icon: Globe },
-  { value: "ssh_target", label: "SSH target (CA)", hint: "Short-lived OpenSSH certs", icon: Terminal },
-  { value: "generic_secret", label: "Login / password", hint: "1Password-style item", icon: KeyRound },
+  { value: "mcp_remote", label: "Remote MCP server", hint: "OAuth 2.1 or API token for an MCP server", icon: Plug },
+  { value: "http_upstream", label: "API token / HTTP proxy", hint: "Bearer token, API key header, Basic auth, or OAuth", icon: Globe },
+  { value: "ssh_target", label: "SSH target (CA)", hint: "Short-lived OpenSSH certificates for hosts", icon: Terminal },
+  { value: "generic_secret", label: "Login / password", hint: "Username & password item", icon: KeyRound },
 ];
 
 export const blankServiceForm = {
@@ -165,27 +166,87 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
   throw new Error(`unsupported service kind ${f.service_kind as string}`);
 }
 
+function defaultVaultId(choices: VaultDto[], preferred?: string): string {
+  if (preferred && choices.some((v) => v.id === preferred)) return preferred;
+  return choices.find((v) => v.unlocked)?.id ?? choices[0]?.id ?? "";
+}
+
+function hasAdvancedChanges(f: ServiceForm): boolean {
+  switch (f.service_kind) {
+    case "mcp_remote":
+      return f.mcp_transport !== "auto" || f.audit_redaction_mode !== "truncated_scrubbed";
+    case "http_upstream":
+      return (
+        f.audit_redaction_mode !== "truncated_scrubbed" ||
+        Boolean(
+          f.header_prefix.trim() ||
+            f.cookie_name.trim() ||
+            f.cookie_value ||
+            f.placeholder.trim() ||
+            f.path_prefix.trim() ||
+            f.allowed_hosts.trim() ||
+            f.allowed_cidrs.trim(),
+        )
+      );
+    case "ssh_target":
+      return f.audit_redaction_mode !== "truncated_scrubbed";
+    case "generic_secret":
+      return Boolean(f.notes.trim() || f.allow_break_glass_checkout);
+  }
+}
+
 export function AddServiceDialog({
   open,
   vault,
+  vaults,
+  initialVaultId,
   onClose,
   onCreated,
 }: {
   open: boolean;
-  vault: VaultDto;
+  /** Fixed target Vault (e.g. from `/vaults/:slug/services`). */
+  vault?: VaultDto;
+  /** Editable Vault choices when adding from `/services` or `/vaults`. */
+  vaults?: VaultDto[];
+  initialVaultId?: string;
   onClose: () => void;
-  onCreated: (s: ServiceDto) => void;
+  onCreated: (s: ServiceDto, opts?: { connectOAuth: boolean }) => void;
 }) {
   const api = useApi();
+  const choices = useMemo(() => (vault ? [vault] : (vaults ?? [])), [vault, vaults]);
+  const [selectedVaultId, setSelectedVaultId] = useState(() => defaultVaultId(choices, initialVaultId));
   const [f, setF] = useState(blankServiceForm);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [createdSsh, setCreatedSsh] = useState<{ service: ServiceDto; key?: string } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setSelectedVaultId((prev) => {
+      if (initialVaultId && choices.some((v) => v.id === initialVaultId)) return initialVaultId;
+      if (prev && choices.some((v) => v.id === prev)) return prev;
+      return defaultVaultId(choices, initialVaultId);
+    });
+  }, [open, choices, initialVaultId]);
+
+  const targetVault = choices.find((v) => v.id === selectedVaultId) ?? choices[0];
+
   const set = <K extends keyof ServiceForm>(k: K, v: ServiceForm[K]) => setF((s) => ({ ...s, [k]: v }));
   const change = (fields: Partial<ServiceForm>) => setF((s) => ({ ...s, ...fields }));
+
+  const kind = f.service_kind;
+  const isHttp = kind === "http_upstream";
+  const httpAuth = f.http_auth;
+  const isOAuth =
+    (kind === "mcp_remote" && (f.auth === "oauth_dcr" || f.auth === "oauth_static")) ||
+    (isHttp && httpAuth === "oauth21");
+
   const create = useAction(async () => {
-    const r = await api.createService(vault.id, buildCreateServiceRequest(f));
-    onCreated(r.service);
+    if (!targetVault) return;
+    const r = await api.createService(targetVault.id, buildCreateServiceRequest(f));
+    onCreated(r.service, { connectOAuth: isOAuth });
     if (r.service.service_kind === "ssh_target") {
       setF(blankServiceForm);
+      setAdvancedOpen(false);
       setCreatedSsh({ service: r.service, key: r.ssh_ca_public_key });
     } else {
       close();
@@ -194,6 +255,7 @@ export function AddServiceDialog({
 
   const close = () => {
     setF(blankServiceForm); // drops any typed secret
+    setAdvancedOpen(false);
     create.setError(null);
     setCreatedSsh(null);
     onClose();
@@ -214,15 +276,33 @@ export function AddServiceDialog({
     );
   }
 
-  const kind = f.service_kind;
-  const isHttp = kind === "http_upstream";
-  const httpAuth = f.http_auth;
+  if (!targetVault) return null;
+
+  const advancedModified = hasAdvancedChanges(f);
+  const advancedSummary =
+    kind === "mcp_remote"
+      ? "Transport, audit redaction"
+      : isHttp
+        ? "Audit redaction, headers, cookies, placeholder, path prefix, allowed hosts, SSRF allowlist"
+        : kind === "ssh_target"
+          ? "Audit redaction"
+          : "Notes, break-glass checkout";
 
   return (
-    <Dialog open={open} onClose={close} size="lg" title="Add Service" description={`Register a Service inside ${vault.display_name}.`}>
-      <ActionForm action={create} submit="Add Service" onCancel={close} className="grid sm:grid-cols-2">
+    <Dialog
+      open={open}
+      onClose={close}
+      size="lg"
+      title="Add Service"
+      description={
+        choices.length > 1
+          ? "Choose a Service kind and target Vault to store and broker its Credential."
+          : `Register a Service and Credential inside ${targetVault.display_name}.`
+      }
+    >
+      <ActionForm action={create} submit={isOAuth ? "Save & Connect OAuth 2.1" : "Add Service"} onCancel={close} className="grid sm:grid-cols-2">
         <fieldset className="sm:col-span-2">
-          <legend className="mb-1.5 text-xs font-medium text-muted">Service kind</legend>
+          <legend className="mb-1.5 text-xs font-medium text-muted">What are you adding?</legend>
           <div role="radiogroup" aria-label="Service kind" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {SERVICE_KINDS.map(({ value, label, hint, icon: Icon }) => (
               <button
@@ -232,22 +312,45 @@ export function AddServiceDialog({
                 aria-checked={kind === value}
                 onClick={() => set("service_kind", value)}
                 className={cn(
-                  "flex min-w-0 flex-col items-start gap-1 rounded-sm border p-2.5 text-left text-sm transition-colors",
+                  "flex min-w-0 flex-col items-start gap-1 rounded-sm border px-3 py-2 text-left text-sm transition-colors",
                   kind === value ? "border-accent bg-accent/10 text-fg" : "border-border text-muted hover:border-border-strong",
                 )}
               >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden />
-                <span className="font-medium">{label}</span>
-                <span className="break-all font-mono text-[11px]">{hint}</span>
+                <span className="flex items-center gap-1.5 font-medium text-fg">
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden />
+                  <span>{label}</span>
+                </span>
+                <span className="text-xs leading-snug text-muted">{hint}</span>
               </button>
             ))}
           </div>
         </fieldset>
 
+        {choices.length > 1 && (
+          <Field label="Vault" className="sm:col-span-2">
+            {(id) => (
+              <Select id={id} value={targetVault.id} onChange={(e) => setSelectedVaultId(e.target.value)}>
+                {choices.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.display_name}
+                    {v.unlocked ? "" : " (locked)"}
+                  </option>
+                ))}
+              </Select>
+            )}
+          </Field>
+        )}
+
+        {!targetVault.unlocked && (
+          <Alert tone="warning" className="sm:col-span-2">
+            Vault “{targetVault.display_name}” is locked. Unlock it on the Vaults page before storing encrypted Credentials.
+          </Alert>
+        )}
+
         <NameSlugFields
           value={f}
           onChange={change}
-          slugHint={kind === "mcp_remote" ? `/mcp/${vault.slug}/${f.slug || "<service>"}` : isHttp ? `/proxy/${vault.slug}/${f.slug || "<service>"}/…` : undefined}
+          slugHint={kind === "mcp_remote" ? `/mcp/${targetVault.slug}/${f.slug || "<service>"}` : isHttp ? `/proxy/${targetVault.slug}/${f.slug || "<service>"}/…` : undefined}
         />
 
         {kind === "mcp_remote" && (
@@ -255,41 +358,6 @@ export function AddServiceDialog({
             <Field label="Upstream MCP URL" className="sm:col-span-2">
               {(id) => <Input id={id} type="url" required placeholder="https://mcp.example.com/mcp" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
             </Field>
-            <Field label="Transport">
-              {(id) => (
-                <Select id={id} value={f.mcp_transport} onChange={(e) => set("mcp_transport", e.target.value as McpTransport)}>
-                  <option value="auto">Auto-detect</option>
-                  <option value="streamable_http">Streamable HTTP</option>
-                  <option value="legacy_sse">Legacy SSE</option>
-                </Select>
-              )}
-            </Field>
-          </>
-        )}
-        {isHttp && (
-          <Field label="Upstream base URL" className="sm:col-span-2">
-            {(id) => <Input id={id} type="url" required placeholder="https://api.example.com" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
-          </Field>
-        )}
-        {kind === "ssh_target" && (
-          <Field label="Target host (optional)" hint="Informational, e.g. ssh://deploy.example.com:22" className="sm:col-span-2">
-            {(id) => <Input id={id} placeholder="ssh://host.example.com:22" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
-          </Field>
-        )}
-
-        {kind !== "generic_secret" && (
-          <Field label="Audit redaction" className={kind === "mcp_remote" ? undefined : "sm:col-span-2"}>
-            {(id) => (
-              <Select id={id} value={f.audit_redaction_mode} onChange={(e) => set("audit_redaction_mode", e.target.value as AuditRedactionMode)}>
-                <option value="truncated_scrubbed">Truncated + scrubbed values</option>
-                <option value="keys_only">Argument keys only</option>
-              </Select>
-            )}
-          </Field>
-        )}
-
-        {kind === "mcp_remote" && (
-          <>
             <Field label="Authentication" className="sm:col-span-2">
               {(id) => (
                 <Select id={id} value={f.auth} onChange={(e) => set("auth", e.target.value as McpAuthChoice)}>
@@ -301,7 +369,7 @@ export function AddServiceDialog({
             </Field>
             {f.auth === "oauth_dcr" && (
               <Alert tone="info" className="sm:col-span-2">
-                MAST discovers the authorization server (RFC 9728 / 8414) and registers itself via DCR. Click <b>Connect OAuth 2.1</b> after saving.
+                MAST discovers the authorization server (RFC 9728 / 8414) and registers itself via DCR. You’ll connect OAuth 2.1 right after saving.
               </Alert>
             )}
             {f.auth === "oauth_static" && <OAuthClientFields value={f} onChange={change} clientIdRequired />}
@@ -309,7 +377,11 @@ export function AddServiceDialog({
               <Field label="Header name">{(id) => <Input id={id} required className="font-mono" value={f.header_name} onChange={(e) => set("header_name", e.target.value)} />}</Field>
             )}
             {(f.auth === "static_bearer" || f.auth === "static_header") && (
-              <Field label={f.auth === "static_bearer" ? "Bearer token" : "Header value"} hint="Encrypted at rest; never shown again.">
+              <Field
+                label={f.auth === "static_bearer" ? "Bearer token" : "Header value"}
+                hint="Encrypted at rest; never shown again."
+                className={f.auth === "static_bearer" ? "sm:col-span-2" : undefined}
+              >
                 {(id) => <Input id={id} type="password" autoComplete="off" required value={f.secret} onChange={(e) => set("secret", e.target.value)} />}
               </Field>
             )}
@@ -318,6 +390,9 @@ export function AddServiceDialog({
 
         {isHttp && (
           <>
+            <Field label="Upstream base URL" className="sm:col-span-2">
+              {(id) => <Input id={id} type="url" required placeholder="https://api.example.com" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
+            </Field>
             <Field label="Credential injection" className="sm:col-span-2">
               {(id) => (
                 <Select id={id} value={httpAuth} onChange={(e) => set("http_auth", e.target.value as HttpAuthChoice)}>
@@ -337,59 +412,33 @@ export function AddServiceDialog({
             {httpAuth === "oauth21" ? (
               <>
                 <Alert tone="info" className="sm:col-span-2">
-                  Leave Client ID empty to use Dynamic Client Registration. Click <b>Connect OAuth 2.1</b> after saving; MAST refreshes
+                  Leave Client ID empty to use Dynamic Client Registration. You’ll connect OAuth 2.1 right after saving; MAST refreshes
                   the access token before injecting it.
                 </Alert>
                 <OAuthClientFields value={f} onChange={change} clientIdLabel="Client ID (optional)" />
               </>
             ) : (
-              <Field label={httpAuth === "http_basic" ? "Basic password" : httpAuth === "static_bearer" ? "Bearer token" : "Secret value"} hint="Encrypted at rest; never shown again.">
+              <Field
+                label={httpAuth === "http_basic" ? "Basic password" : httpAuth === "static_bearer" ? "Bearer token" : "Secret value"}
+                hint="Encrypted at rest; never shown again."
+                className={httpAuth === "static_bearer" ? "sm:col-span-2" : undefined}
+              >
                 {(id) => <Input id={id} type="password" autoComplete="off" required value={f.secret} onChange={(e) => set("secret", e.target.value)} />}
               </Field>
             )}
-            {httpAuth !== "http_basic" && (
-              <Field label="Value prefix (optional)" hint='e.g. "Token " → "Token <secret>"'>
-                {(id) => <Input id={id} className="font-mono" value={f.header_prefix} onChange={(e) => set("header_prefix", e.target.value)} />}
-              </Field>
-            )}
-            {(httpAuth === "static_header" || httpAuth === "oauth21") && (
-              <>
-                <Field label="Cookie name (optional)" hint="Inject as a cookie instead of a header">
-                  {(id) => <Input id={id} className="font-mono" value={f.cookie_name} onChange={(e) => set("cookie_name", e.target.value)} />}
-                </Field>
-                <Field label="Placeholder (optional)" hint="Agent sends this literal; MAST substitutes the secret">
-                  {(id) => <Input id={id} className="font-mono" placeholder="{{MAST_SECRET}}" value={f.placeholder} onChange={(e) => set("placeholder", e.target.value)} />}
-                </Field>
-              </>
-            )}
-            {httpAuth === "static_header" && (
-              <Field label="Separate cookie value (optional)" hint="Injected as the cookie above while the secret fills the placeholder. Encrypted at rest.">
-                {(id) => (
-                  <Input id={id} type="password" autoComplete="off" disabled={!f.cookie_name.trim()} value={f.cookie_value} onChange={(e) => set("cookie_value", e.target.value)} />
-                )}
-              </Field>
-            )}
-            <Field label="Path prefix (optional)" hint="e.g. /v1/read — longest prefix wins when Services share a host">
-              {(id) => <Input id={id} className="font-mono" placeholder="/v1/read" value={f.path_prefix} onChange={(e) => set("path_prefix", e.target.value)} />}
-            </Field>
-            <Field label="Allowed hosts (optional)" hint="Comma-separated hosts or *.domain.tld wildcards">
-              {(id) => <Input id={id} className="font-mono" placeholder="slack.com, *.slack.com" value={f.allowed_hosts} onChange={(e) => set("allowed_hosts", e.target.value)} />}
-            </Field>
-            <Field
-              label="SSRF egress allowlist (optional)"
-              hint="Private/loopback/metadata IPs are blocked by default. List CIDRs to explicitly allow, e.g. 10.0.5.0/24."
-              className="sm:col-span-2"
-            >
-              {(id) => <Input id={id} className="font-mono" placeholder="10.0.5.0/24, fd00::/64" value={f.allowed_cidrs} onChange={(e) => set("allowed_cidrs", e.target.value)} />}
-            </Field>
           </>
         )}
 
         {kind === "ssh_target" && (
-          <Alert tone="info" className="sm:col-span-2" title="Built-in OpenSSH Certificate Authority">
-            MAST generates an Ed25519 CA key (encrypted in this Vault) and mints 5–15 minute user certificates for
-            granted Agents. You’ll get the <code className="font-mono">TrustedUserCAKeys</code> public key next.
-          </Alert>
+          <>
+            <Field label="Target host (optional)" hint="Informational, e.g. ssh://deploy.example.com:22" className="sm:col-span-2">
+              {(id) => <Input id={id} placeholder="ssh://host.example.com:22" value={f.upstream_url} onChange={(e) => set("upstream_url", e.target.value)} />}
+            </Field>
+            <Alert tone="info" className="sm:col-span-2" title="Built-in OpenSSH Certificate Authority">
+              MAST generates an Ed25519 CA key (encrypted in this Vault) and mints 5–15 minute user certificates for
+              granted Agents. You’ll get the <code className="font-mono">TrustedUserCAKeys</code> public key next.
+            </Alert>
+          </>
         )}
 
         {kind === "generic_secret" && (
@@ -401,12 +450,104 @@ export function AddServiceDialog({
             <Field label="Website URL (optional)" className="sm:col-span-2">
               {(id) => <Input id={id} type="url" placeholder="https://app.example.com/login" value={f.login_url} onChange={(e) => set("login_url", e.target.value)} />}
             </Field>
-            <Field label="Notes (optional)" className="sm:col-span-2">
-              {(id) => <Textarea id={id} className="font-sans text-sm" value={f.notes} onChange={(e) => set("notes", e.target.value)} />}
-            </Field>
-            <BreakGlassToggle checked={f.allow_break_glass_checkout} onChange={(v) => set("allow_break_glass_checkout", v)} />
           </>
         )}
+
+        {/* Progressive disclosure for power-user options */}
+        <div className="rounded-sm border border-border bg-bg/50 sm:col-span-2">
+          <button
+            type="button"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition-colors hover:bg-surface-2/60"
+          >
+            {advancedOpen ? (
+              <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+            ) : (
+              <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+            )}
+            <span className="font-medium text-fg">Advanced options</span>
+            {!advancedOpen && (
+              <span className="min-w-0 flex-1 truncate text-xs text-muted">{advancedSummary}</span>
+            )}
+            {advancedModified && <Badge tone="ask">Customized</Badge>}
+          </button>
+          {advancedOpen && (
+            <div className="grid gap-4 border-t border-border p-3 sm:grid-cols-2">
+              {kind === "mcp_remote" && (
+                <Field label="Transport">
+                  {(id) => (
+                    <Select id={id} value={f.mcp_transport} onChange={(e) => set("mcp_transport", e.target.value as McpTransport)}>
+                      <option value="auto">Auto-detect</option>
+                      <option value="streamable_http">Streamable HTTP</option>
+                      <option value="legacy_sse">Legacy SSE</option>
+                    </Select>
+                  )}
+                </Field>
+              )}
+
+              {kind !== "generic_secret" && (
+                <Field label="Audit redaction" className={kind === "mcp_remote" ? undefined : "sm:col-span-2"}>
+                  {(id) => (
+                    <Select id={id} value={f.audit_redaction_mode} onChange={(e) => set("audit_redaction_mode", e.target.value as AuditRedactionMode)}>
+                      <option value="truncated_scrubbed">Truncated + scrubbed values</option>
+                      <option value="keys_only">Argument keys only</option>
+                    </Select>
+                  )}
+                </Field>
+              )}
+
+              {isHttp && (
+                <>
+                  {httpAuth !== "http_basic" && (
+                    <Field label="Value prefix (optional)" hint='e.g. "Token " → "Token <secret>"'>
+                      {(id) => <Input id={id} className="font-mono" value={f.header_prefix} onChange={(e) => set("header_prefix", e.target.value)} />}
+                    </Field>
+                  )}
+                  {(httpAuth === "static_header" || httpAuth === "oauth21") && (
+                    <>
+                      <Field label="Cookie name (optional)" hint="Inject as a cookie instead of a header">
+                        {(id) => <Input id={id} className="font-mono" value={f.cookie_name} onChange={(e) => set("cookie_name", e.target.value)} />}
+                      </Field>
+                      <Field label="Placeholder (optional)" hint="Agent sends this literal; MAST substitutes the secret">
+                        {(id) => <Input id={id} className="font-mono" placeholder="{{MAST_SECRET}}" value={f.placeholder} onChange={(e) => set("placeholder", e.target.value)} />}
+                      </Field>
+                    </>
+                  )}
+                  {httpAuth === "static_header" && (
+                    <Field label="Separate cookie value (optional)" hint="Injected as the cookie above while the secret fills the placeholder. Encrypted at rest.">
+                      {(id) => (
+                        <Input id={id} type="password" autoComplete="off" disabled={!f.cookie_name.trim()} value={f.cookie_value} onChange={(e) => set("cookie_value", e.target.value)} />
+                      )}
+                    </Field>
+                  )}
+                  <Field label="Path prefix (optional)" hint="e.g. /v1/read — longest prefix wins when Services share a host">
+                    {(id) => <Input id={id} className="font-mono" placeholder="/v1/read" value={f.path_prefix} onChange={(e) => set("path_prefix", e.target.value)} />}
+                  </Field>
+                  <Field label="Allowed hosts (optional)" hint="Comma-separated hosts or *.domain.tld wildcards">
+                    {(id) => <Input id={id} className="font-mono" placeholder="slack.com, *.slack.com" value={f.allowed_hosts} onChange={(e) => set("allowed_hosts", e.target.value)} />}
+                  </Field>
+                  <Field
+                    label="SSRF egress allowlist (optional)"
+                    hint="Private/loopback/metadata IPs are blocked by default. List CIDRs to explicitly allow, e.g. 10.0.5.0/24."
+                    className="sm:col-span-2"
+                  >
+                    {(id) => <Input id={id} className="font-mono" placeholder="10.0.5.0/24, fd00::/64" value={f.allowed_cidrs} onChange={(e) => set("allowed_cidrs", e.target.value)} />}
+                  </Field>
+                </>
+              )}
+
+              {kind === "generic_secret" && (
+                <>
+                  <Field label="Notes (optional)" className="sm:col-span-2">
+                    {(id) => <Textarea id={id} className="font-sans text-sm" value={f.notes} onChange={(e) => set("notes", e.target.value)} />}
+                  </Field>
+                  <BreakGlassToggle checked={f.allow_break_glass_checkout} onChange={(v) => set("allow_break_glass_checkout", v)} />
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </ActionForm>
     </Dialog>
   );

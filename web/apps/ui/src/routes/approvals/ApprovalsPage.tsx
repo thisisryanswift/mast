@@ -61,7 +61,14 @@ function PendingInbox() {
   if (!items.length)
     return (
       <EmptyState plate="mast" title="Inbox zero">
-        No pending Approval Requests. You’ll be notified via your configured channels.
+        <p>No pending Approval Requests. You’ll be notified via your configured channels.</p>
+        <p className="mt-3 text-[13px]">
+          Need to add an MCP server or API token?{" "}
+          <Link to="/services" className="font-medium text-accent underline-offset-4 hover:underline">
+            Go to Services
+          </Link>
+          .
+        </p>
       </EmptyState>
     );
   return (

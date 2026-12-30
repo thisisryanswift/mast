@@ -6,7 +6,7 @@ import { deferred, editImpact, renderWithApi, service, stubApi, vault } from "@/
 import { ApiError, createApiClient, type ApiClient } from "@/lib/api";
 import type { PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse } from "@/lib/types";
 import { EditServiceDialog } from "./ServiceDialogs";
-import { ServicesPage } from "./ServicesPage";
+import { AllServicesPage, ServicesPage } from "./ServicesPage";
 
 const proxySvc = service({
   id: "http1",
@@ -873,5 +873,91 @@ describe("ServicesPage — management", () => {
     const card = await screen.findByRole("generic", { name: "Service GitHub" });
     expect(within(card).getByRole("button", { name: "Edit GitHub" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /add service/i })).toBeInTheDocument();
+  });
+});
+
+describe("AllServicesPage (/services)", () => {
+  const vPersonal = vault({ id: "v-personal", slug: "personal", display_name: "Personal", unlocked: true });
+  const vWork = vault({ id: "v-work", slug: "work", display_name: "Work", unlocked: false });
+  const sLinear = service({ id: "s-linear", vault_id: "v-personal", vault_slug: "personal", slug: "linear", display_name: "Linear" });
+  const sStripe = service({
+    id: "s-stripe",
+    vault_id: "v-work",
+    vault_slug: "work",
+    slug: "stripe",
+    display_name: "Stripe API",
+    service_kind: "http_upstream",
+    auth_mode: "static_bearer",
+    upstream_url: "https://api.stripe.com",
+    mcp_transport: null,
+  });
+
+  it("lists Services across Vaults, filters by Vault, and adds an OAuth Service with immediate Connect dialog", async () => {
+    const created = service({
+      id: "s-new",
+      vault_id: "v-personal",
+      vault_slug: "personal",
+      slug: "sentry",
+      display_name: "Sentry",
+      auth_mode: "oauth21",
+      has_credential: false,
+    });
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [vPersonal, vWork] }),
+      listServices: async (vaultId: string) => ({
+        services: vaultId === "v-personal" ? [sLinear] : [sStripe],
+      }),
+      createService: async () => ({ service: created }),
+      oauthMetadata: async () => ({
+        scopes_supported: [],
+        configured_scopes: [],
+        sensitive_scopes: [],
+        configured_scopes_truncated: false,
+      }),
+    });
+
+    renderWithApi(
+      <Routes>
+        <Route path="/services" element={<AllServicesPage />} />
+      </Routes>,
+      api,
+      "/services",
+    );
+
+    expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+    expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+
+    // Filter to Work only
+    const filters = screen.getByRole("group", { name: "Filter by Vault" });
+    await userEvent.click(within(filters).getByRole("button", { name: /work/i }));
+    expect(screen.queryByRole("generic", { name: "Service Linear" })).not.toBeInTheDocument();
+    expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+
+    // Back to All Vaults, then create an OAuth Service and land directly on Connect OAuth 2.1
+    await userEvent.click(within(filters).getByRole("button", { name: /all vaults/i }));
+    expect(screen.getByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add Service" });
+    await userEvent.type(within(dialog).getByLabelText("Display name"), "Sentry");
+    await userEvent.type(within(dialog).getByLabelText("Upstream MCP URL"), "https://mcp.sentry.dev/mcp");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save & Connect OAuth 2.1" }));
+
+    expect(api.createService).toHaveBeenCalledWith("v-personal", expect.objectContaining({ slug: "sentry", auth_mode: "oauth21" }));
+    expect(await screen.findByRole("dialog", { name: /connect oauth 2\.1 — sentry/i })).toBeInTheDocument();
+    expect(screen.getByRole("generic", { name: "Service Sentry" })).toBeInTheDocument();
+  });
+
+  it("guides Users to create a Vault first when no Vaults exist", async () => {
+    const api = stubApi({ listVaults: async () => ({ vaults: [] }) });
+    renderWithApi(
+      <Routes>
+        <Route path="/services" element={<AllServicesPage />} />
+      </Routes>,
+      api,
+      "/services",
+    );
+    expect(await screen.findByText("Create a Vault first")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /go to vaults/i })).toHaveAttribute("href", "/vaults");
   });
 });

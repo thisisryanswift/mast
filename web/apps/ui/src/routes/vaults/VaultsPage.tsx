@@ -16,8 +16,10 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
 import { useAction, useResource } from "@/lib/hooks";
 import { VAULTS_CHANGED, emitVaultsChanged } from "@/lib/events";
-import { canManageVault, vaultRole } from "@/lib/roles";
-import type { LockPolicy, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
+import { canEditServices, canManageVault, vaultRole } from "@/lib/roles";
+import type { LockPolicy, ServiceDto, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
+import { AddServiceDialog } from "../services/AddService";
+import { ConnectOAuthDialog } from "../services/ConnectOAuth";
 import { RecoveryKitDialog } from "./RecoveryKit";
 import { VaultMembersDialog } from "./VaultMembersDialog";
 
@@ -27,6 +29,8 @@ export function VaultsPage() {
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
   const vaults = useResource(() => api.listVaults().then((r) => r.vaults), []);
   const [creating, setCreating] = useState(false);
+  const [addingService, setAddingService] = useState(false);
+  const [connecting, setConnecting] = useState<ServiceDto | null>(null);
   const [unlocking, setUnlocking] = useState<VaultDto | null>(null);
   const [recovery, setRecovery] = useState<VaultDto | null>(null);
   const [editing, setEditing] = useState<VaultDto | null>(null);
@@ -52,6 +56,7 @@ export function VaultsPage() {
   };
 
   const replace = (v: VaultDto) => updateVaults((list) => list.map((x) => (x.id === v.id ? v : x)));
+  const editableVaults = (vaults.data ?? []).filter(canEditServices);
 
   return (
     <>
@@ -60,9 +65,16 @@ export function VaultsPage() {
         title="Vaults"
         description="Encrypted lock boundaries for Services and Credentials."
         actions={
-          <Button variant="primary" onClick={() => setCreating(true)}>
-            <Plus className="h-4 w-4" /> Create Vault
-          </Button>
+          <>
+            <Button variant={editableVaults.length > 0 ? "secondary" : "primary"} onClick={() => setCreating(true)}>
+              <Plus className="h-4 w-4" /> Create Vault
+            </Button>
+            {editableVaults.length > 0 && (
+              <Button variant="primary" onClick={() => setAddingService(true)}>
+                <Plus className="h-4 w-4" /> Add Service
+              </Button>
+            )}
+          </>
         }
       />
       {oauthError && (
@@ -103,6 +115,26 @@ export function VaultsPage() {
         open={creating}
         onClose={() => setCreating(false)}
         onCreated={(v) => updateVaults((l) => [...l, v])}
+      />
+      {editableVaults.length > 0 && (
+        <AddServiceDialog
+          open={addingService}
+          vaults={editableVaults}
+          onClose={() => setAddingService(false)}
+          onCreated={(s, opts) => {
+            updateVaults((list) =>
+              list.map((v) => (v.id === s.vault_id ? { ...v, service_count: v.service_count + 1 } : v)),
+            );
+            if (opts?.connectOAuth) setConnecting(s);
+          }}
+        />
+      )}
+      <ConnectOAuthDialog
+        service={connecting}
+        onClose={() => setConnecting(null)}
+        onConnected={() => {
+          void vaults.reload();
+        }}
       />
       <UnlockVaultDialog vault={unlocking} onClose={() => setUnlocking(null)} onUnlocked={replace} />
       <RecoveryKitDialog vault={recovery} onClose={() => setRecovery(null)} />
@@ -278,9 +310,11 @@ function VaultCard({
         <Link
           to={servicesUrl}
           aria-label={`Open ${v.display_name} services`}
-          className="ml-1 inline-flex h-8 w-8 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
+          className="inline-flex h-8 items-center gap-1 rounded-sm border border-border px-2.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2 sm:ml-1"
         >
-          <ChevronRight className="h-4 w-4" />
+          <span>Services</span>
+          <span className="font-mono text-[11px] tabular-nums text-muted">({v.service_count})</span>
+          <ChevronRight className="h-3.5 w-3.5 text-muted" aria-hidden />
         </Link>
       </div>
     </div>

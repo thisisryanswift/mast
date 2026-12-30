@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   ChevronDown,
@@ -7,6 +7,7 @@ import {
   Download,
   KeyRound,
   Link2,
+  Lock,
   Pencil,
   Plug,
   Plus,
@@ -14,6 +15,7 @@ import {
   RotateCcw,
   Terminal,
   Trash2,
+  Vault as VaultIcon,
   Wrench,
 } from "lucide-react";
 import { LoadedList } from "@/components/Loaded";
@@ -27,9 +29,11 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
 import { ApiError, errorMessage } from "@/lib/api";
+import { cn } from "@/lib/cn";
+import { VAULTS_CHANGED, emitVaultsChanged } from "@/lib/events";
 import { relativeTime } from "@/lib/format";
 import { canEditServices } from "@/lib/roles";
-import type { AuthMode, ServiceDto, ServiceKind } from "@/lib/types";
+import type { AuthMode, ServiceDto, ServiceKind, VaultDto } from "@/lib/types";
 import { AddServiceDialog } from "./AddService";
 import { ConnectOAuthDialog } from "./ConnectOAuth";
 import { EditServiceDialog, RotateCredentialDialog, rotationKind } from "./ServiceDialogs";
@@ -96,6 +100,225 @@ function CaCertButton() {
   );
 }
 
+/** Cross-Vault view mounted at `/services`. */
+export function AllServicesPage() {
+  const api = useApi();
+  const [params, setParams] = useSearchParams();
+  const vaultParam = params.get("vault_id") ?? params.get("vault");
+  const data = useResource(async () => {
+    const { vaults } = await api.listVaults();
+    const lists = await Promise.all(vaults.map((v) => api.listServices(v.id).then((r) => r.services)));
+    return { vaults, services: lists.flat() };
+  }, []);
+  const [adding, setAdding] = useState(false);
+  const [connecting, setConnecting] = useState<ServiceDto | null>(null);
+  const [editing, setEditing] = useState<ServiceDto | null>(null);
+  const [rotating, setRotating] = useState<ServiceDto | null>(null);
+  const [deleting, setDeleting] = useState<ServiceDto | null>(null);
+  const selfEmit = useRef(false);
+
+  useEffect(() => {
+    const h = () => {
+      if (selfEmit.current) {
+        selfEmit.current = false;
+        return;
+      }
+      void data.reload();
+    };
+    window.addEventListener(VAULTS_CHANGED, h);
+    return () => window.removeEventListener(VAULTS_CHANGED, h);
+  }, [data.reload]);
+
+  const notifyVaultsChanged = () => {
+    selfEmit.current = true;
+    emitVaultsChanged();
+  };
+
+  const vaults = data.data?.vaults ?? [];
+  const allServices = data.data?.services ?? [];
+  const loading = data.loading && !data.data;
+
+  const vaultById = useMemo(() => new Map(vaults.map((v) => [v.id, v])), [vaults]);
+  const editableVaults = useMemo(() => vaults.filter(canEditServices), [vaults]);
+  const activeVault = useMemo(
+    () => (vaultParam ? vaults.find((v) => v.id === vaultParam || v.slug === vaultParam) ?? null : null),
+    [vaults, vaultParam],
+  );
+  const visibleServices = useMemo(
+    () => (activeVault ? allServices.filter((s) => s.vault_id === activeVault.id) : allServices),
+    [allServices, activeVault],
+  );
+  const countsByVault = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const s of allServices) m.set(s.vault_id, (m.get(s.vault_id) ?? 0) + 1);
+    return m;
+  }, [allServices]);
+
+  const replace = (s: ServiceDto) =>
+    data.setData((d) => (d ? { ...d, services: d.services.map((x) => (x.id === s.id ? s : x)) } : d));
+
+  const setFilter = (vaultId: string | null) =>
+    setParams(vaultId ? { vault_id: vaultId } : {}, { replace: true });
+
+  const initialAddVaultId =
+    activeVault && canEditServices(activeVault) ? activeVault.id : undefined;
+
+  return (
+    <>
+      <PageHeader
+        plate="sextant"
+        title="Services"
+        description="MCP servers, API tokens, SSH CAs, and logins across your Vaults."
+        actions={
+          <>
+            {visibleServices.some((s) => s.service_kind === "http_upstream") && <CaCertButton />}
+            {editableVaults.length > 0 && (
+              <Button variant="primary" onClick={() => setAdding(true)}>
+                <Plus className="h-4 w-4" /> Add Service
+              </Button>
+            )}
+          </>
+        }
+      />
+
+      {vaults.length > 1 && (
+        <div role="group" aria-label="Filter by Vault" className="mb-5 flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            aria-pressed={!activeVault}
+            onClick={() => setFilter(null)}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors",
+              !activeVault
+                ? "border-border-strong bg-surface-2 text-fg"
+                : "border-border bg-surface text-muted hover:border-border-strong hover:text-fg",
+            )}
+          >
+            <span>All Vaults</span>
+            <span className="font-mono text-[11px] tabular-nums">{allServices.length}</span>
+          </button>
+          {vaults.map((v) => {
+            const active = activeVault?.id === v.id;
+            return (
+              <button
+                key={v.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setFilter(v.id)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors",
+                  active
+                    ? "border-border-strong bg-surface-2 text-fg"
+                    : "border-border bg-surface text-muted hover:border-border-strong hover:text-fg",
+                )}
+              >
+                {!v.unlocked && <Lock className="h-3 w-3 shrink-0" aria-label="Locked" />}
+                <span>{v.display_name}</span>
+                <span className="font-mono text-[11px] tabular-nums">{countsByVault.get(v.id) ?? 0}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {data.error && <Alert tone="danger" className="mb-4">{data.error}</Alert>}
+
+      {!loading && vaults.length === 0 ? (
+        <EmptyState plate="lock" title="Create a Vault first">
+          <p>Services and Credentials live inside an encrypted Vault. Create your first Vault to get started.</p>
+          <div className="mt-4">
+            <Link
+              to="/vaults"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-sm bg-accent px-4 text-sm font-medium text-accent-fg hover:opacity-90"
+            >
+              <VaultIcon className="h-4 w-4" aria-hidden /> Go to Vaults
+            </Link>
+          </div>
+        </EmptyState>
+      ) : (
+        <LoadedList
+          what="Services"
+          loading={loading}
+          items={visibleServices}
+          empty={
+            <EmptyState
+              plate="mast"
+              title={activeVault ? `No Services in ${activeVault.display_name}` : "No Services yet"}
+            >
+              <p>
+                Add a remote MCP server, API token / HTTP proxy, SSH target, or login item to store its Credential and
+                broker it to Agents.
+              </p>
+              {editableVaults.length > 0 && (
+                <div className="mt-4">
+                  <Button variant="primary" onClick={() => setAdding(true)}>
+                    <Plus className="h-4 w-4" /> Add Service
+                  </Button>
+                </div>
+              )}
+            </EmptyState>
+          }
+        >
+          {(s) => {
+            const ownerVault = vaultById.get(s.vault_id);
+            const editable = ownerVault ? canEditServices(ownerVault) : false;
+            return (
+              <li key={s.id}>
+                <ServiceCard
+                  service={s}
+                  vault={ownerVault}
+                  showVaultBadge
+                  onChange={replace}
+                  onConnect={editable ? () => setConnecting(s) : undefined}
+                  onEdit={editable ? () => setEditing(s) : undefined}
+                  onRotate={editable ? () => setRotating(s) : undefined}
+                  onDelete={editable ? () => setDeleting(s) : undefined}
+                />
+              </li>
+            );
+          }}
+        </LoadedList>
+      )}
+
+      {editableVaults.length > 0 && (
+        <AddServiceDialog
+          open={adding}
+          vaults={editableVaults}
+          initialVaultId={initialAddVaultId}
+          onClose={() => setAdding(false)}
+          onCreated={(s, opts) => {
+            data.setData((d) => (d ? { ...d, services: [...d.services, s] } : d));
+            notifyVaultsChanged();
+            if (opts?.connectOAuth) setConnecting(s);
+          }}
+        />
+      )}
+      <ConnectOAuthDialog service={connecting} onClose={() => setConnecting(null)} onConnected={replace} />
+      <EditServiceDialog service={editing} onClose={() => setEditing(null)} onSaved={replace} onReloaded={setEditing} />
+      <RotateCredentialDialog service={rotating} onClose={() => setRotating(null)} onRotated={replace} />
+      <ConfirmDialog
+        open={!!deleting}
+        title={`Delete ${deleting?.display_name ?? "Service"}?`}
+        confirmLabel="Delete Service"
+        confirmText={deleting?.slug}
+        onClose={() => setDeleting(null)}
+        onConfirm={async () => {
+          if (!deleting) return;
+          await api.deleteService(deleting.id);
+          const id = deleting.id;
+          data.setData((d) => (d ? { ...d, services: d.services.filter((x) => x.id !== id) } : d));
+          notifyVaultsChanged();
+        }}
+      >
+        <p className="text-muted">
+          The encrypted Credential, Grants, and Bundle memberships for this Service are removed. Agents are refused immediately.
+        </p>
+      </ConfirmDialog>
+    </>
+  );
+}
+
+/** Per-Vault view mounted at `/vaults/:slug/services`. */
 export function ServicesPage() {
   const { slug = "" } = useParams();
   const api = useApi();
@@ -130,9 +353,15 @@ export function ServicesPage() {
 
   return (
     <>
-      <Link to="/vaults" className="mb-3 inline-flex items-center gap-1 text-[13px] font-medium text-muted hover:text-fg">
-        <ChevronLeft className="h-3.5 w-3.5" /> Vaults
-      </Link>
+      <div className="mb-3 flex items-center gap-3 text-[13px] font-medium text-muted">
+        <Link to="/vaults" className="inline-flex items-center gap-1 hover:text-fg">
+          <ChevronLeft className="h-3.5 w-3.5" /> Vaults
+        </Link>
+        <span aria-hidden className="text-border-strong">·</span>
+        <Link to="/services" className="hover:text-fg">
+          All Services
+        </Link>
+      </div>
       <PageHeader
         plate="sextant"
         title={
@@ -190,7 +419,14 @@ export function ServicesPage() {
           items={services}
           empty={
             <EmptyState plate="mast" title="No Services yet">
-              Add a remote MCP server, HTTP API, SSH target, or login item to broker it to Agents through MAST’s policy-enforced gateway.
+              <p>Add a remote MCP server, HTTP API, SSH target, or login item to broker it to Agents through MAST’s policy-enforced gateway.</p>
+              {editable && (
+                <div className="mt-4">
+                  <Button variant="primary" onClick={() => setAdding(true)}>
+                    <Plus className="h-4 w-4" /> Add Service
+                  </Button>
+                </div>
+              )}
             </EmptyState>
           }
         >
@@ -214,7 +450,11 @@ export function ServicesPage() {
           open={adding}
           vault={vault}
           onClose={() => setAdding(false)}
-          onCreated={(s) => data.setData((d) => (d ? { ...d, services: [...d.services, s] } : d))}
+          onCreated={(s, opts) => {
+            data.setData((d) => (d ? { ...d, services: [...d.services, s] } : d));
+            emitVaultsChanged();
+            if (opts?.connectOAuth) setConnecting(s);
+          }}
         />
       )}
       <ConnectOAuthDialog service={connecting} onClose={() => setConnecting(null)} onConnected={replace} />
@@ -231,6 +471,7 @@ export function ServicesPage() {
           await api.deleteService(deleting.id);
           const id = deleting.id;
           data.setData((d) => (d ? { ...d, services: d.services.filter((x) => x.id !== id) } : d));
+          emitVaultsChanged();
         }}
       >
         <p className="text-muted">
@@ -270,6 +511,8 @@ function CredentialStatus({ s }: { s: ServiceDto }) {
 
 function ServiceCard({
   service: s,
+  vault,
+  showVaultBadge = false,
   onChange,
   onConnect,
   onEdit,
@@ -277,6 +520,8 @@ function ServiceCard({
   onDelete,
 }: {
   service: ServiceDto;
+  vault?: VaultDto;
+  showVaultBadge?: boolean;
   onChange: (s: ServiceDto) => void;
   onConnect?: () => void;
   onEdit?: () => void;
@@ -309,10 +554,20 @@ function ServiceCard({
 
   return (
     <div className="flex flex-col gap-3 px-5 py-4" aria-label={`Service ${s.display_name}`}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <h3 className="text-[17px] font-semibold leading-snug text-fg">{s.display_name}</h3>
+            {showVaultBadge && vault && (
+              <Link
+                to={`/vaults/${encodeURIComponent(vault.slug)}/services?vault_id=${encodeURIComponent(vault.id)}`}
+                className="inline-flex items-center gap-1 rounded-sm border border-border bg-bg px-1.5 py-0.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:text-fg"
+                title={`Open Vault ${vault.display_name}`}
+              >
+                {!vault.unlocked && <Lock className="h-3 w-3 shrink-0" aria-label="Locked" />}
+                {vault.display_name}
+              </Link>
+            )}
             {!s.enabled && <Badge>disabled</Badge>}
             <CredentialStatus s={s} />
           </div>

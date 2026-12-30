@@ -26,7 +26,7 @@ export function LoginPage() {
   const auth = useAuth();
   const nav = useNavigate();
   const loc = useLocation();
-  const from = (loc.state as { from?: string } | null)?.from ?? "/vaults";
+  const from = (loc.state as { from?: string } | null)?.from ?? "/approvals";
   const oidcParam = new URLSearchParams(loc.search).get("oidc");
   // A failed single sign-on comes back without `next`.
   const consent = consentReturnPath(loc.search) ?? (oidcParam ? pendingConsent() : null);

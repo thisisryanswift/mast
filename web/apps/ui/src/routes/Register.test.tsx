@@ -6,7 +6,7 @@ import type { RegisterRequest } from "@/lib/types";
 import { RegisterPage } from "./Register";
 
 describe("RegisterPage (invite registration)", () => {
-  it("uses the invite token from the link, registers, refreshes auth, and lands on /vaults", async () => {
+  it("uses the invite token from the link, registers, refreshes auth, and lands on /approvals", async () => {
     let registered = false;
     const api = stubApi({
       authStatus: async () => (registered ? authStatus({ authenticated: true, user: user({ username: "bob", role: "member" }) }) : authStatus()),
@@ -32,7 +32,7 @@ describe("RegisterPage (invite registration)", () => {
       email: undefined,
       password: "correct horse battery",
     });
-    expect(await screen.findByLabelText("location")).toHaveTextContent("/vaults");
+    expect(await screen.findByLabelText("location")).toHaveTextContent("/approvals");
   });
 
   it("asks for the token when opened without a link and validates passwords locally", async () => {

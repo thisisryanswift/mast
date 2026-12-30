@@ -138,11 +138,11 @@ describe("AddServiceDialog", () => {
     await userEvent.selectOptions(screen.getByLabelText("Token auth method"), "basic");
 
     expect(screen.getByLabelText("Client secret")).toBeRequired();
-    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" }));
     expect(api.createService).not.toHaveBeenCalled();
 
     await userEvent.type(screen.getByLabelText("Client secret"), "cs");
-    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" }));
     expect(api.createService).toHaveBeenCalledWith(
       vault().id,
       expect.objectContaining({ oauth_client: { client_id: "cid", client_secret: "cs", token_auth_method: "basic" } }),
@@ -164,11 +164,12 @@ describe("AddServiceDialog", () => {
     renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
 
     await userEvent.click(screen.getByRole("radio", { name: /login \/ password/i }));
-    const toggle = screen.getByRole("checkbox", { name: /allow break-glass checkout/i });
-    expect(toggle).not.toBeChecked();
     await userEvent.type(screen.getByLabelText("Display name"), "Bank");
     await userEvent.type(screen.getByLabelText("Username"), "me@example.com");
     await userEvent.type(screen.getByLabelText("Password"), "hunter2hunter2");
+    await userEvent.click(screen.getByRole("button", { name: /advanced options/i }));
+    const toggle = screen.getByRole("checkbox", { name: /allow break-glass checkout/i });
+    expect(toggle).not.toBeChecked();
     await userEvent.click(toggle);
     expect(screen.getByText(/raw secrets leave mast/i)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
@@ -177,11 +178,55 @@ describe("AddServiceDialog", () => {
     expect(body.generic_login).toMatchObject({ username: "me@example.com", allow_break_glass_checkout: true });
   });
 
-  it("http_upstream shows the /proxy URL hint", async () => {
+  it("http_upstream shows the /proxy URL hint and keeps advanced proxy fields behind Advanced options", async () => {
     renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
-    await userEvent.click(screen.getByRole("radio", { name: /http api/i }));
+    await userEvent.click(screen.getByRole("radio", { name: /api token \/ http proxy/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "OpenAI");
     expect(screen.getByText("/proxy/personal/openai/…")).toBeInTheDocument();
-    expect(screen.getByLabelText(/ssrf egress allowlist/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/ssrf egress allowlist/i)).not.toBeInTheDocument();
+
+    const advBtn = screen.getByRole("button", { name: /advanced options/i });
+    await userEvent.click(advBtn);
+    const cidr = screen.getByLabelText(/ssrf egress allowlist/i);
+    expect(cidr).toBeInTheDocument();
+    await userEvent.type(cidr, "10.0.5.0/24");
+    await userEvent.click(advBtn);
+    expect(within(advBtn).getByText("Customized")).toBeInTheDocument();
+  });
+
+  it("lets the User choose among multiple Vaults, warns on locked Vaults, and signals connectOAuth for OAuth 2.1", async () => {
+    const vLocked = vault({ id: "01VLOCK", slug: "work", display_name: "Work", unlocked: false });
+    const vOpen = vault({ id: "01VOPEN", slug: "personal", display_name: "Personal", unlocked: true });
+    const created = service({ id: "svc-oauth", vault_id: "01VOPEN", auth_mode: "oauth21" });
+    const calls: { service: typeof created; connectOAuth?: boolean }[] = [];
+    const api = stubApi({ createService: async () => ({ service: created }) });
+
+    renderWithApi(
+      <AddServiceDialog
+        open
+        vaults={[vLocked, vOpen]}
+        onClose={() => {}}
+        onCreated={(s, opts) => calls.push({ service: s, connectOAuth: opts?.connectOAuth })}
+      />,
+      api,
+    );
+
+    const vaultSelect = screen.getByLabelText("Vault");
+    // Defaults to the first unlocked Vault
+    expect(vaultSelect).toHaveValue("01VOPEN");
+    expect(screen.queryByText(/is locked/i)).not.toBeInTheDocument();
+
+    // Selecting a locked Vault shows a warning
+    await userEvent.selectOptions(vaultSelect, "01VLOCK");
+    expect(screen.getByText(/vault “work” is locked/i)).toBeInTheDocument();
+
+    // Switch back to Personal and create an OAuth 2.1 MCP Service
+    await userEvent.selectOptions(vaultSelect, "01VOPEN");
+    await userEvent.type(screen.getByLabelText("Display name"), "Linear");
+    await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://mcp.example.test/mcp");
+    await userEvent.click(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" }));
+
+    expect(api.createService).toHaveBeenCalledWith("01VOPEN", expect.objectContaining({ slug: "linear", auth_mode: "oauth21" }));
+    expect(calls).toEqual([{ service: created, connectOAuth: true }]);
   });
 });

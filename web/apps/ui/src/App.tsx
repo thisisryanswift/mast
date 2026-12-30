@@ -12,7 +12,7 @@ import { RegisterPage } from "@/routes/Register";
 import { CliLoginPage } from "@/routes/CliLogin";
 import { AppShell } from "@/routes/AppShell";
 import { VaultsPage } from "@/routes/vaults/VaultsPage";
-import { ServicesPage } from "@/routes/services/ServicesPage";
+import { AllServicesPage, ServicesPage } from "@/routes/services/ServicesPage";
 import { AgentsPage } from "@/routes/agents/AgentsPage";
 import { ApprovalsPage } from "@/routes/approvals/ApprovalsPage";
 import { ApprovePage } from "@/routes/approvals/ApprovePage";
@@ -66,7 +66,8 @@ export function AppRoutes() {
       <Route element={<RequireAuth />}>
         <Route path="/cli-login" element={<CliLoginPage />} />
         <Route element={<AppShell />}>
-          <Route index element={<Navigate to="/vaults" replace />} />
+          <Route index element={<Navigate to="/approvals" replace />} />
+          <Route path="/services" element={<AllServicesPage />} />
           <Route path="/vaults" element={<VaultsPage />} />
           <Route path="/vaults/:slug/services" element={<ServicesPage />} />
           <Route path="/agents" element={<AgentsPage />} />

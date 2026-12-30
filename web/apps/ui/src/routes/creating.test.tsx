@@ -48,7 +48,7 @@ const DIALOGS: { page: ReactElement; route?: string; open: string; dialog: strin
     route: "/vaults/personal/services",
     open: "Add Service",
     dialog: "Add Service",
-    submit: "Add Service",
+    submit: "Save & Connect OAuth 2.1",
     call: "createService",
     more: () => userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://mcp.example.com/mcp"),
   },

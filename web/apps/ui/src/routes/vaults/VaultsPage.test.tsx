@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { renderWithApi, stubApi, vault } from "@/test/utils";
+import { renderWithApi, service, stubApi, vault } from "@/test/utils";
 import { VaultsPage } from "./VaultsPage";
 import { PanicLockDialog } from "./PanicLock";
 import type { VaultDto } from "@/lib/types";
@@ -150,5 +150,35 @@ describe("VaultsPage", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Create Vault" }));
 
     expect(api.createVault).toHaveBeenCalledWith(expect.objectContaining({ slug: "scraping", unmatched_host_policy: "passthrough" }));
+  });
+
+  it("shows explicit Services links on Vault cards and lets Users add an OAuth Service directly from /vaults", async () => {
+    const created = service({ id: "svc-1", vault_id: "v-auto", slug: "linear", display_name: "Linear", auth_mode: "oauth21", has_credential: false });
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [{ ...auto, service_count: 2 }, ram] }),
+      createService: async () => ({ service: created }),
+      oauthMetadata: async () => ({
+        scopes_supported: [],
+        configured_scopes: [],
+        sensitive_scopes: [],
+        configured_scopes_truncated: false,
+      }),
+    });
+    renderWithApi(<VaultsPage />, api);
+
+    const card = await screen.findByRole("generic", { name: "Vault Work" });
+    const openServices = within(card).getByRole("link", { name: "Open Work services" });
+    expect(openServices).toHaveTextContent("Services(2)");
+    expect(openServices).toHaveAttribute("href", "/vaults/work/services?vault_id=v-auto");
+
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add Service" });
+    await userEvent.type(within(dialog).getByLabelText("Display name"), "Linear");
+    await userEvent.type(within(dialog).getByLabelText("Upstream MCP URL"), "https://mcp.linear.app/mcp");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save & Connect OAuth 2.1" }));
+
+    expect(api.createService).toHaveBeenCalledWith("v-auto", expect.objectContaining({ slug: "linear", auth_mode: "oauth21" }));
+    expect(await screen.findByRole("dialog", { name: /connect oauth 2\.1 — linear/i })).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "Open Work services" })).toHaveTextContent("Services(3)");
   });
 });

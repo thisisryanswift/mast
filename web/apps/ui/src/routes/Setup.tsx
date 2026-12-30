@@ -38,7 +38,7 @@ export function SetupPage() {
       });
       setForm((f) => ({ ...f, password: "", confirm: "" }));
       await auth.refresh();
-      nav("/vaults", { replace: true });
+      nav("/approvals", { replace: true });
     } catch (err) {
       setError(errorMessage(err));
     } finally {
