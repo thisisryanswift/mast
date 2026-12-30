@@ -140,10 +140,44 @@ describe("LoginPage", () => {
     await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
 
     expect(await screen.findByRole("heading", { name: /two-factor verification/i })).toBeInTheDocument();
-    await userEvent.type(screen.getByLabelText(/authenticator or recovery code/i), "123456");
+    const totpInput = screen.getByLabelText("Authenticator code");
+    expect(totpInput).toHaveAttribute("autocomplete", "one-time-code");
+    expect(totpInput).toHaveAttribute("name", "totp");
+    await userEvent.type(totpInput, "123456");
     await userEvent.click(screen.getByRole("button", { name: /verify & sign in/i }));
 
     expect(api.verifyMfaLogin).toHaveBeenCalledWith({ challenge_id: "ch-123", code: "123456" });
+    expect(await screen.findByLabelText("location")).toHaveTextContent("/approvals");
+  });
+
+  it("lets Users switch from Authenticator code to a dedicated Recovery code field", async () => {
+    let signedIn = false;
+    const api = stubApi({
+      authStatus: async () => (signedIn ? authStatus({ authenticated: true, user: user() }) : authStatus()),
+      oidcProviders: async () => ({ providers: [] }),
+      login: async () => ({
+        mfa_required: true as const,
+        mfa_challenge_id: "ch-rec",
+        methods: ["totp", "recovery_code"],
+      }),
+      verifyMfaLogin: async () => {
+        signedIn = true;
+        return { user: user(), step_up_valid_until: Date.now() + 60_000 };
+      },
+    });
+    renderWithAuth(<LoginPage />, api, "/login", "/login");
+    await userEvent.type(await screen.findByLabelText("Username"), "admin");
+    await userEvent.type(screen.getByLabelText("Password"), "s3cret-pass");
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+    await screen.findByLabelText("Authenticator code");
+    await userEvent.click(screen.getByRole("button", { name: /use a recovery code instead/i }));
+    const recoveryInput = screen.getByLabelText("Recovery code");
+    expect(recoveryInput).toHaveAttribute("autocomplete", "off");
+    await userEvent.type(recoveryInput, "AAAA-BBBB-CCCC");
+    await userEvent.click(screen.getByRole("button", { name: /verify & sign in/i }));
+
+    expect(api.verifyMfaLogin).toHaveBeenCalledWith({ challenge_id: "ch-rec", code: "AAAA-BBBB-CCCC" });
     expect(await screen.findByLabelText("location")).toHaveTextContent("/approvals");
   });
 
@@ -180,7 +214,8 @@ describe("LoginPage", () => {
     await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
 
     expect(await screen.findByRole("heading", { name: /two-factor verification/i })).toBeInTheDocument();
-    expect(screen.queryByLabelText(/authenticator or recovery code/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/authenticator code/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/recovery code/i)).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /verify with passkey/i }));
 
     expect(api.mfaPasskeyStart).toHaveBeenCalledWith("ch-pk-only");

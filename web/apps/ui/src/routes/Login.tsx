@@ -40,6 +40,7 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [mfaChallenge, setMfaChallenge] = useState<{ id: string; methods: MfaMethod[] } | null>(null);
   const [mfaCode, setMfaCode] = useState("");
+  const [useRecovery, setUseRecovery] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"password" | "passkey" | "mfa" | null>(null);
   // Best-effort: OIDC SSO is optional, so any failure simply hides the buttons.
@@ -52,6 +53,7 @@ export function LoginPage() {
     setPassword("");
     setMfaChallenge(null);
     setMfaCode("");
+    setUseRecovery(false);
     await auth.refresh();
     if (!consent) nav(from, { replace: true });
   };
@@ -66,6 +68,7 @@ export function LoginPage() {
         setPassword("");
         setMfaChallenge({ id: res.mfa_challenge_id, methods: res.methods });
         setMfaCode("");
+        setUseRecovery(false);
         return;
       }
       await done();
@@ -95,6 +98,7 @@ export function LoginPage() {
       if (isTerminalMfaError(err, msg)) {
         setMfaChallenge(null);
         setMfaCode("");
+        setUseRecovery(false);
       }
     } finally {
       setBusy(null);
@@ -136,6 +140,7 @@ export function LoginPage() {
       if (isTerminalMfaError(err, msg)) {
         setMfaChallenge(null);
         setMfaCode("");
+        setUseRecovery(false);
       }
     } finally {
       setBusy(null);
@@ -143,7 +148,8 @@ export function LoginPage() {
   };
 
   if (mfaChallenge) {
-    const hasTotp = mfaChallenge.methods.includes("totp") || mfaChallenge.methods.includes("recovery_code");
+    const hasTotp = mfaChallenge.methods.includes("totp");
+    const hasRecovery = mfaChallenge.methods.includes("recovery_code");
     const hasPasskey = mfaChallenge.methods.includes("passkey");
     const webauthn = isWebAuthnAvailable();
     const backButton = (
@@ -153,6 +159,7 @@ export function LoginPage() {
         onClick={() => {
           setMfaChallenge(null);
           setMfaCode("");
+          setUseRecovery(false);
           setError(null);
         }}
       >
@@ -160,7 +167,7 @@ export function LoginPage() {
       </Button>
     );
 
-    if (!hasTotp && hasPasskey) {
+    if (!hasTotp && !hasRecovery && hasPasskey) {
       return (
         <AuthLayout title="Two-Factor Verification" subtitle={`Confirm with your Passkey for @${username.trim()}.`}>
           <div className="flex flex-col gap-4">
@@ -180,30 +187,66 @@ export function LoginPage() {
       );
     }
 
+    const recoveryMode = useRecovery || !hasTotp;
     return (
       <AuthLayout title="Two-Factor Verification" subtitle={`Enter a code for @${username.trim()}.`}>
         <form onSubmit={submitMfa} className="flex flex-col gap-4">
           {error && <Alert tone="danger">{error}</Alert>}
-          <Field
-            label="Authenticator or recovery code"
-            hint="Enter the 6-digit code from your authenticator app, or a single-use recovery code."
-          >
-            {(id) => (
-              <Input
-                id={id}
-                value={mfaCode}
-                onChange={(e) => setMfaCode(e.target.value)}
-                autoComplete="one-time-code"
-                placeholder="123456 or XXXX-XXXX-XXXX"
-                className="font-mono"
-                autoFocus
-                required
-              />
-            )}
-          </Field>
+          {recoveryMode ? (
+            <Field label="Recovery code" hint="Enter one of your single-use recovery codes.">
+              {(id) => (
+                <Input
+                  key="recovery"
+                  id={id}
+                  type="text"
+                  name="recovery_code"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                  autoComplete="off"
+                  placeholder="XXXX-XXXX-XXXX"
+                  className="font-mono"
+                  autoFocus
+                  required
+                />
+              )}
+            </Field>
+          ) : (
+            <Field label="Authenticator code" hint="Enter the 6-digit code from your authenticator app.">
+              {(id) => (
+                <Input
+                  key="totp"
+                  id={id}
+                  type="text"
+                  name="totp"
+                  inputMode="numeric"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                  autoComplete="one-time-code"
+                  placeholder="123456"
+                  className="font-mono tracking-widest"
+                  autoFocus
+                  required
+                />
+              )}
+            </Field>
+          )}
           <Button type="submit" variant="primary" size="lg" loading={busy === "mfa"} disabled={!!busy || !mfaCode.trim()}>
             <ShieldCheck className="h-4 w-4" /> Verify &amp; Sign in
           </Button>
+          {hasTotp && hasRecovery && (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={!!busy}
+              onClick={() => {
+                setUseRecovery((r) => !r);
+                setMfaCode("");
+                setError(null);
+              }}
+            >
+              {recoveryMode ? "Use an authenticator code instead" : "Use a recovery code instead"}
+            </Button>
+          )}
           {hasPasskey && webauthn && (
             <Button size="lg" onClick={verifyMfaPasskey} loading={busy === "passkey"} disabled={!!busy}>
               <Fingerprint className="h-4 w-4" /> Verify with Passkey

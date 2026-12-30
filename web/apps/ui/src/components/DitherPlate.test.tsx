@@ -68,4 +68,23 @@ describe("DitherPlate", () => {
     expect(canvas.style.height).toBe("38px");
     expect(canvas.className).not.toContain("image-rendering:pixelated");
   });
+
+  it("scales fullWidth canvas width past 1920px so ultrawide monitors do not crop the ship", () => {
+    mockContext(null);
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, value: 3440 });
+    try {
+      const { container } = render(
+        <div>
+          <DitherPlate variant="mast" width={480} height={210} scale={2} fullWidth />
+        </div>,
+      );
+      const canvas = container.querySelector("canvas")!;
+      expect(canvas.width).toBe(1720);
+      expect(canvas.height).toBe(210);
+    } finally {
+      if (desc) Object.defineProperty(HTMLElement.prototype, "clientWidth", desc);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
+  });
 });

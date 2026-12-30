@@ -79,7 +79,7 @@ export function DitherPlate({
     if (!host) return;
     const measure = () => {
       const cssW = host.clientWidth;
-      if (cssW > 0) setMeasuredWidth(Math.max(160, Math.min(960, Math.ceil(cssW / scale))));
+      if (cssW > 0) setMeasuredWidth(Math.max(160, Math.min(2560, Math.ceil(cssW / scale))));
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;

@@ -81,7 +81,7 @@ describe("TwoFactorDialog", () => {
 
     // Regenerate recovery codes requires confirmation + current code
     await userEvent.click(screen.getByRole("button", { name: /regenerate recovery codes/i }));
-    await userEvent.type(screen.getByLabelText(/authenticator or recovery code/i), "111222");
+    await userEvent.type(screen.getByLabelText("Authenticator code"), "111222");
     await userEvent.click(screen.getByRole("button", { name: /confirm regenerate codes/i }));
     expect(api.regenerateRecoveryCodes).toHaveBeenCalledWith("111222");
     expect(await screen.findByRole("list", { name: /recovery codes/i })).toBeInTheDocument();
@@ -116,7 +116,7 @@ describe("TwoFactorDialog", () => {
 
     renderWithApi(<TwoFactorDialog open onClose={() => {}} />, client);
     await userEvent.click(await screen.findByRole("button", { name: /disable 2fa/i }));
-    await userEvent.type(screen.getByLabelText(/authenticator or recovery code/i), "999999");
+    await userEvent.type(screen.getByLabelText("Authenticator code"), "999999");
     await userEvent.click(screen.getByRole("button", { name: /confirm disable 2fa/i }));
 
     expect(await screen.findByText(/invalid authentication code/i)).toBeInTheDocument();

@@ -87,36 +87,40 @@ function ship(cell: number, phase: number): Tone {
       { cx: x, top: top + h * 0.64, bottom: top + h * 1.0, w0: 0.145 * s, w1: 0.16 * s },
     ];
   });
+  const pad = cell * 2;
   return (x, y) => {
-    // Subtle breathing stern lantern at the aft rail.
-    if (Math.hypot(x + 0.45, y - 0.58) < cell * 1.45) {
-      return 0.82 + 0.18 * Math.sin(phase * 1.7);
+    // Skip hull, sails, masts, and rigging outside the ship's bounding box so ultrawide plates stay fast.
+    if (x > -0.55 - pad && x < 0.75 + pad && y > 0.04 - pad && y < 0.76) {
+      // Subtle breathing stern lantern at the aft rail.
+      if (Math.hypot(x + 0.45, y - 0.58) < cell * 1.45) {
+        return 0.82 + 0.18 * Math.sin(phase * 1.7);
+      }
+      // Hull: sheer rises toward stern (left) and stem (right).
+      const deck = 0.64 - 0.048 * Math.pow(Math.abs(x) / 0.54, 2.5) - (x < -0.36 ? 0.028 : 0);
+      const keel = 0.75;
+      const reach = 0.51 - (y - 0.6) * (x > 0 ? 0.5 : 0.22);
+      if (y > deck && y < keel && Math.abs(x) < reach) {
+        const v = (y - deck) / (keel - deck);
+        if (v < 0.12) return 0.95;
+        const port = Math.abs(((x + 1) % 0.068) - 0.034) < 0.012;
+        if (v > 0.3 && v < 0.52) return port ? 0 : 0.8;
+        return 0.04;
+      }
+      for (const s of sails) {
+        const t = sailTone(s, x, y, line);
+        if (t !== null) return t;
+      }
+      for (const m of masts) if (y > m.top && y < 0.66 && Math.abs(x - m.x) < line * 0.6) return 0;
+      const rig = Math.min(
+        segment(x, y, 0.47, 0.61, 0.72, 0.51),
+        segment(x, y, 0.72, 0.51, 0.32, 0.15),
+        segment(x, y, 0.59, 0.56, 0.32, 0.36),
+        segment(x, y, 0.32, 0.15, 0, 0.07),
+        segment(x, y, 0, 0.07, -0.34, 0.18),
+        segment(x, y, -0.34, 0.18, -0.52, 0.58),
+      );
+      if (rig < line * 0.55) return y < 0.62 && x < 0.49 ? 0 : 0.95;
     }
-    // Hull: sheer rises toward stern (left) and stem (right).
-    const deck = 0.64 - 0.048 * Math.pow(Math.abs(x) / 0.54, 2.5) - (x < -0.36 ? 0.028 : 0);
-    const keel = 0.75;
-    const reach = 0.51 - (y - 0.6) * (x > 0 ? 0.5 : 0.22);
-    if (y > deck && y < keel && Math.abs(x) < reach) {
-      const v = (y - deck) / (keel - deck);
-      if (v < 0.12) return 0.95;
-      const port = Math.abs(((x + 1) % 0.068) - 0.034) < 0.012;
-      if (v > 0.3 && v < 0.52) return port ? 0 : 0.8;
-      return 0.04;
-    }
-    for (const s of sails) {
-      const t = sailTone(s, x, y, line);
-      if (t !== null) return t;
-    }
-    for (const m of masts) if (y > m.top && y < 0.66 && Math.abs(x - m.x) < line * 0.6) return 0;
-    const rig = Math.min(
-      segment(x, y, 0.47, 0.61, 0.72, 0.51),
-      segment(x, y, 0.72, 0.51, 0.32, 0.15),
-      segment(x, y, 0.59, 0.56, 0.32, 0.36),
-      segment(x, y, 0.32, 0.15, 0, 0.07),
-      segment(x, y, 0, 0.07, -0.34, 0.18),
-      segment(x, y, -0.34, 0.18, -0.52, 0.58),
-    );
-    if (rig < line * 0.55) return y < 0.62 && x < 0.49 ? 0 : 0.95;
     if (y > horizon) return sea(x, y, horizon, moonX, phase);
     if (y < horizon - 0.08) {
       const gx = Math.floor(x / cell);

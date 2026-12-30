@@ -104,7 +104,7 @@ describe("AccountPage & Dialog dismissal protection", () => {
     });
     renderWithAuth(<AppRoutes />, api, "/account", "/*");
     await userEvent.click(await screen.findByRole("button", { name: /regenerate recovery codes/i }));
-    await userEvent.type(screen.getByLabelText(/authenticator or recovery code/i), "123456");
+    await userEvent.type(screen.getByLabelText("Authenticator code"), "123456");
     await userEvent.click(screen.getByRole("button", { name: /confirm regenerate codes/i }));
 
     const overlay = await screen.findByRole("dialog", { name: /save your recovery codes/i });

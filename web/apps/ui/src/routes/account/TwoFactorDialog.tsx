@@ -69,6 +69,8 @@ function FactorCodeForm({
   onCancel: () => void;
   children: ReactNode;
 }) {
+  const [recoveryMode, setRecoveryMode] = useState(false);
+
   return (
     <form
       onSubmit={(e) => {
@@ -78,27 +80,64 @@ function FactorCodeForm({
       className="flex flex-col gap-3 border-t border-border pt-4"
     >
       <Alert tone="warning">{children}</Alert>
-      <Field label="Authenticator or recovery code">
-        {(id) => (
-          <Input
-            id={id}
-            autoComplete="one-time-code"
-            placeholder="123456 or XXXX-XXXX-XXXX"
-            className="font-mono"
-            value={code}
-            onChange={(e) => onCode(e.target.value)}
-            autoFocus
-            required
-          />
-        )}
-      </Field>
-      <div className="flex justify-end gap-2">
-        <Button variant="ghost" onClick={onCancel} disabled={busy}>
-          Cancel
+      {recoveryMode ? (
+        <Field label="Recovery code">
+          {(id) => (
+            <Input
+              key="recovery"
+              id={id}
+              type="text"
+              name="recovery_code"
+              autoComplete="off"
+              placeholder="XXXX-XXXX-XXXX"
+              className="font-mono"
+              value={code}
+              onChange={(e) => onCode(e.target.value)}
+              autoFocus
+              required
+            />
+          )}
+        </Field>
+      ) : (
+        <Field label="Authenticator code">
+          {(id) => (
+            <Input
+              key="totp"
+              id={id}
+              type="text"
+              name="totp"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              placeholder="123456"
+              className="font-mono tracking-widest"
+              value={code}
+              onChange={(e) => onCode(e.target.value)}
+              autoFocus
+              required
+            />
+          )}
+        </Field>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={busy}
+          onClick={() => {
+            setRecoveryMode((r) => !r);
+            onCode("");
+          }}
+        >
+          {recoveryMode ? "Use authenticator code" : "Use recovery code"}
         </Button>
-        <Button type="submit" variant={variant} loading={busy} disabled={!code.trim()}>
-          {submitLabel}
-        </Button>
+        <div className="flex gap-2">
+          <Button variant="ghost" onClick={onCancel} disabled={busy}>
+            Cancel
+          </Button>
+          <Button type="submit" variant={variant} loading={busy} disabled={!code.trim()}>
+            {submitLabel}
+          </Button>
+        </div>
       </div>
     </form>
   );
