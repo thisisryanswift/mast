@@ -4,7 +4,8 @@ import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { deferred, editImpact, renderWithApi, service, stubApi, vault } from "@/test/utils";
 import { ApiError, createApiClient, type ApiClient } from "@/lib/api";
-import type { PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse } from "@/lib/types";
+import { emitVaultsChanged } from "@/lib/events";
+import type { PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse, VaultDto } from "@/lib/types";
 import { EditServiceDialog } from "./ServiceDialogs";
 import { AllServicesPage, ServicesPage } from "./ServicesPage";
 
@@ -943,7 +944,11 @@ describe("AllServicesPage (/services)", () => {
     await userEvent.type(within(dialog).getByLabelText("Upstream MCP URL"), "https://mcp.sentry.dev/mcp");
     await userEvent.click(within(dialog).getByRole("button", { name: "Save & Connect OAuth 2.1" }));
 
-    expect(api.createService).toHaveBeenCalledWith("v-personal", expect.objectContaining({ slug: "sentry", auth_mode: "oauth21" }));
+    expect(api.createService).toHaveBeenCalledWith(
+      "v-personal",
+      expect.objectContaining({ slug: "sentry", auth_mode: "oauth21" }),
+      expect.any(AbortSignal),
+    );
     expect(await screen.findByRole("dialog", { name: /connect oauth 2\.1 — sentry/i })).toBeInTheDocument();
     expect(screen.getByRole("generic", { name: "Service Sentry" })).toBeInTheDocument();
   });
@@ -959,5 +964,157 @@ describe("AllServicesPage (/services)", () => {
     );
     expect(await screen.findByText("Create a Vault first")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /go to vaults/i })).toHaveAttribute("href", "/vaults");
+  });
+
+  it("shows a retryable load error instead of Create a Vault first when loading Services fails", async () => {
+    let fail = true;
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [vPersonal, vWork] }),
+      listServices: async (vaultId: string) => {
+        if (fail && vaultId === "v-work") throw new Error("upstream unavailable");
+        return { services: vaultId === "v-personal" ? [sLinear] : [sStripe] };
+      },
+    });
+    renderWithApi(
+      <Routes>
+        <Route path="/services" element={<AllServicesPage />} />
+      </Routes>,
+      api,
+      "/services",
+    );
+
+    expect(await screen.findByText("upstream unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("Create a Vault first")).not.toBeInTheDocument();
+    expect(screen.queryByText("No Services yet")).not.toBeInTheDocument();
+
+    fail = false;
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+    expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+  });
+
+  it("disambiguates duplicate slugs, rejects unknown Vault IDs, and hides Add Service on read-only filtered Vaults", async () => {
+    const vAlpha1 = vault({ id: "v-a1", slug: "alpha", display_name: "Alpha One", my_role: "owner" });
+    const vAlpha2 = vault({ id: "v-a2", slug: "alpha", display_name: "Alpha Two", my_role: "owner" });
+    const vReadOnly = vault({ id: "v-ro", slug: "beta", display_name: "Beta", my_role: "member" });
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [vAlpha1, vAlpha2, vReadOnly] }),
+      listServices: async () => ({ services: [] }),
+    });
+
+    const first = renderWithApi(
+      <Routes>
+        <Route path="/services" element={<AllServicesPage />} />
+      </Routes>,
+      api,
+      "/services?vault=alpha",
+    );
+    expect(await screen.findByText("Select a specific Vault")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add Service" })).not.toBeInTheDocument();
+    first.unmount();
+
+    const second = renderWithApi(
+      <Routes>
+        <Route path="/services" element={<AllServicesPage />} />
+      </Routes>,
+      api,
+      "/services?vault_id=missing",
+    );
+    expect(await screen.findByText("Vault not found")).toBeInTheDocument();
+    second.unmount();
+
+    renderWithApi(
+      <Routes>
+        <Route path="/services" element={<AllServicesPage />} />
+      </Routes>,
+      api,
+      "/services?vault_id=v-ro",
+    );
+    expect(await screen.findByText("No Services in Beta")).toBeInTheDocument();
+    expect(screen.getByText(/you have member access to beta/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add Service" })).not.toBeInTheDocument();
+  });
+
+  it("keeps a newly created Service when an earlier reload resolves late, and closes Delete if role is demoted", async () => {
+    const staleReload = deferred<{ vaults: VaultDto[] }>();
+    let listCall = 0;
+    let role: "owner" | "member" = "owner";
+    const created = service({
+      id: "s-fresh",
+      vault_id: "v-personal",
+      vault_slug: "personal",
+      slug: "fresh",
+      display_name: "Fresh",
+      service_kind: "ssh_target",
+      auth_mode: "ssh_ca",
+      upstream_url: null,
+    });
+    const api = stubApi({
+      listVaults: () => {
+        listCall += 1;
+        if (listCall === 2) return staleReload.promise;
+        return Promise.resolve({ vaults: [{ ...vPersonal, my_role: role }] });
+      },
+      listServices: async () => ({ services: [sLinear] }),
+      createService: async () => ({ service: created, ssh_ca_public_key: "ssh-ed25519 AAAA" }),
+    });
+
+    renderWithApi(
+      <Routes>
+        <Route path="/services" element={<AllServicesPage />} />
+      </Routes>,
+      api,
+      "/services",
+    );
+    expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+
+    // Start a deferred reload via VAULTS_CHANGED, then create Fresh before it resolves
+    act(() => emitVaultsChanged());
+    await waitFor(() => expect(listCall).toBe(2));
+
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    const addDlg = await screen.findByRole("dialog", { name: "Add Service" });
+    await userEvent.click(within(addDlg).getByRole("radio", { name: /ssh target/i }));
+    await userEvent.type(within(addDlg).getByLabelText("Display name"), "Fresh");
+    await userEvent.click(within(addDlg).getByRole("button", { name: "Add Service" }));
+    const sshDlg = await screen.findByRole("dialog", { name: /ssh ca ready/i });
+    await userEvent.click(within(sshDlg).getByRole("button", { name: "Done" }));
+    expect(screen.getByRole("generic", { name: "Service Fresh" })).toBeInTheDocument();
+
+    // Resolving the older reload must NOT wipe out Fresh
+    await act(async () => staleReload.resolve({ vaults: [vPersonal] }));
+    expect(screen.getByRole("generic", { name: "Service Fresh" })).toBeInTheDocument();
+
+    // Open Delete on Linear, then refresh with role demoted to member -> dialog must close
+    const card = screen.getByRole("generic", { name: "Service Linear" });
+    await userEvent.click(within(card).getByRole("button", { name: "Delete Linear" }));
+    expect(await screen.findByRole("dialog", { name: /delete linear/i })).toBeInTheDocument();
+
+    role = "member";
+    act(() => emitVaultsChanged());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /delete linear/i })).not.toBeInTheDocument());
+  });
+
+  it("refreshes per-Vault ServicesPage on VAULTS_CHANGED so Panic Lock updates Add Service warning", async () => {
+    let unlocked = true;
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [{ ...vPersonal, unlocked }] }),
+      listServices: async () => ({ services: [sLinear] }),
+    });
+    renderWithApi(
+      <Routes>
+        <Route path="/vaults/:slug/services" element={<ServicesPage />} />
+      </Routes>,
+      api,
+      "/vaults/personal/services",
+    );
+    expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+
+    unlocked = false;
+    act(() => emitVaultsChanged());
+    await waitFor(() => expect(screen.getByLabelText("Vault locked")).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    expect(await screen.findByText(/vault “personal” is locked/i)).toBeInTheDocument();
   });
 });

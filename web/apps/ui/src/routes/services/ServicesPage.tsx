@@ -100,21 +100,70 @@ function CaCertButton() {
   );
 }
 
+/** Keep open Service dialogs aligned with live Service presence and Vault edit permissions. */
+function useServiceDialogs(
+  services: ServiceDto[],
+  canManageService: (s: ServiceDto) => boolean,
+) {
+  const [connecting, setConnecting] = useState<ServiceDto | null>(null);
+  const [editing, setEditing] = useState<ServiceDto | null>(null);
+  const [rotating, setRotating] = useState<ServiceDto | null>(null);
+  const [deleting, setDeleting] = useState<ServiceDto | null>(null);
+
+  useEffect(() => {
+    const byId = new Map(services.map((s) => [s.id, s]));
+    const keepEditable = (cur: ServiceDto | null, refresh = true): ServiceDto | null => {
+      if (!cur) return null;
+      const live = byId.get(cur.id);
+      if (!live || !canManageService(live)) return null;
+      return refresh ? live : cur;
+    };
+    setConnecting((cur) => keepEditable(cur, true));
+    setRotating((cur) => keepEditable(cur, true));
+    setDeleting((cur) => keepEditable(cur, true));
+    // Leave Edit's loaded revision intact unless the Service vanished or became read-only.
+    setEditing((cur) => keepEditable(cur, false));
+  }, [services, canManageService]);
+
+  return { connecting, setConnecting, editing, setEditing, rotating, setRotating, deleting, setDeleting };
+}
+
+type VaultFilterResolution =
+  | { kind: "all" }
+  | { kind: "matched"; vault: VaultDto }
+  | { kind: "not_found"; value: string }
+  | { kind: "ambiguous"; slug: string; matches: VaultDto[] };
+
+function resolveVaultFilter(
+  vaults: VaultDto[],
+  vaultIdParam: string | null,
+  vaultSlugParam: string | null,
+): VaultFilterResolution {
+  if (vaultIdParam) {
+    const match = vaults.find((v) => v.id === vaultIdParam);
+    return match ? { kind: "matched", vault: match } : { kind: "not_found", value: vaultIdParam };
+  }
+  if (vaultSlugParam) {
+    const matches = vaults.filter((v) => v.slug === vaultSlugParam);
+    if (matches.length === 1) return { kind: "matched", vault: matches[0]! };
+    if (matches.length > 1) return { kind: "ambiguous", slug: vaultSlugParam, matches };
+    return { kind: "not_found", value: vaultSlugParam };
+  }
+  return { kind: "all" };
+}
+
 /** Cross-Vault view mounted at `/services`. */
 export function AllServicesPage() {
   const api = useApi();
   const [params, setParams] = useSearchParams();
-  const vaultParam = params.get("vault_id") ?? params.get("vault");
+  const vaultIdParam = params.get("vault_id");
+  const vaultSlugParam = params.get("vault");
   const data = useResource(async () => {
     const { vaults } = await api.listVaults();
     const lists = await Promise.all(vaults.map((v) => api.listServices(v.id).then((r) => r.services)));
     return { vaults, services: lists.flat() };
   }, []);
   const [adding, setAdding] = useState(false);
-  const [connecting, setConnecting] = useState<ServiceDto | null>(null);
-  const [editing, setEditing] = useState<ServiceDto | null>(null);
-  const [rotating, setRotating] = useState<ServiceDto | null>(null);
-  const [deleting, setDeleting] = useState<ServiceDto | null>(null);
   const selfEmit = useRef(false);
 
   useEffect(() => {
@@ -134,25 +183,41 @@ export function AllServicesPage() {
     emitVaultsChanged();
   };
 
+  const hasLoaded = Boolean(data.data);
   const vaults = data.data?.vaults ?? [];
   const allServices = data.data?.services ?? [];
-  const loading = data.loading && !data.data;
+  const loading = data.loading && !hasLoaded;
 
   const vaultById = useMemo(() => new Map(vaults.map((v) => [v.id, v])), [vaults]);
   const editableVaults = useMemo(() => vaults.filter(canEditServices), [vaults]);
-  const activeVault = useMemo(
-    () => (vaultParam ? vaults.find((v) => v.id === vaultParam || v.slug === vaultParam) ?? null : null),
-    [vaults, vaultParam],
+
+  const filter = useMemo<VaultFilterResolution>(
+    () => (hasLoaded ? resolveVaultFilter(vaults, vaultIdParam, vaultSlugParam) : { kind: "all" }),
+    [hasLoaded, vaults, vaultIdParam, vaultSlugParam],
   );
-  const visibleServices = useMemo(
-    () => (activeVault ? allServices.filter((s) => s.vault_id === activeVault.id) : allServices),
-    [allServices, activeVault],
-  );
+  const activeVault = filter.kind === "matched" ? filter.vault : null;
+  const filterInvalid = filter.kind === "not_found" || filter.kind === "ambiguous";
+
+  const visibleServices = useMemo(() => {
+    if (filterInvalid) return [];
+    return activeVault ? allServices.filter((s) => s.vault_id === activeVault.id) : allServices;
+  }, [allServices, activeVault, filterInvalid]);
+
   const countsByVault = useMemo(() => {
     const m = new Map<string, number>();
     for (const s of allServices) m.set(s.vault_id, (m.get(s.vault_id) ?? 0) + 1);
     return m;
   }, [allServices]);
+
+  const canManageService = useMemo(
+    () => (s: ServiceDto) => {
+      const ownerVault = vaultById.get(s.vault_id);
+      return ownerVault ? canEditServices(ownerVault) : false;
+    },
+    [vaultById],
+  );
+  const { connecting, setConnecting, editing, setEditing, rotating, setRotating, deleting, setDeleting } =
+    useServiceDialogs(allServices, canManageService);
 
   const replace = (s: ServiceDto) =>
     data.setData((d) => (d ? { ...d, services: d.services.map((x) => (x.id === s.id ? s : x)) } : d));
@@ -160,8 +225,13 @@ export function AllServicesPage() {
   const setFilter = (vaultId: string | null) =>
     setParams(vaultId ? { vault_id: vaultId } : {}, { replace: true });
 
-  const initialAddVaultId =
-    activeVault && canEditServices(activeVault) ? activeVault.id : undefined;
+  // When filtered to a specific Vault, Add Service targets ONLY that Vault if editable (never silently
+  // redirecting a read-only Vault's view to another Vault).
+  const canAddInCurrentView =
+    hasLoaded &&
+    !filterInvalid &&
+    (activeVault ? canEditServices(activeVault) : editableVaults.length > 0);
+  const addVaultChoices = activeVault ? (canEditServices(activeVault) ? [activeVault] : []) : editableVaults;
 
   return (
     <>
@@ -172,7 +242,7 @@ export function AllServicesPage() {
         actions={
           <>
             {visibleServices.some((s) => s.service_kind === "http_upstream") && <CaCertButton />}
-            {editableVaults.length > 0 && (
+            {canAddInCurrentView && (
               <Button variant="primary" onClick={() => setAdding(true)}>
                 <Plus className="h-4 w-4" /> Add Service
               </Button>
@@ -185,11 +255,11 @@ export function AllServicesPage() {
         <div role="group" aria-label="Filter by Vault" className="mb-5 flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            aria-pressed={!activeVault}
+            aria-pressed={filter.kind === "all"}
             onClick={() => setFilter(null)}
             className={cn(
               "inline-flex items-center gap-1.5 rounded-sm border px-2.5 py-1 text-xs font-medium transition-colors",
-              !activeVault
+              filter.kind === "all"
                 ? "border-border-strong bg-surface-2 text-fg"
                 : "border-border bg-surface text-muted hover:border-border-strong hover:text-fg",
             )}
@@ -221,9 +291,18 @@ export function AllServicesPage() {
         </div>
       )}
 
-      {data.error && <Alert tone="danger" className="mb-4">{data.error}</Alert>}
+      {data.error && (
+        <Alert tone="danger" title="Could not load Services" className="mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{data.error}</span>
+            <Button size="sm" onClick={() => void data.reload()}>
+              Retry
+            </Button>
+          </div>
+        </Alert>
+      )}
 
-      {!loading && vaults.length === 0 ? (
+      {!loading && !hasLoaded ? null : vaults.length === 0 ? (
         <EmptyState plate="lock" title="Create a Vault first">
           <p>Services and Credentials live inside an encrypted Vault. Create your first Vault to get started.</p>
           <div className="mt-4">
@@ -233,6 +312,34 @@ export function AllServicesPage() {
             >
               <VaultIcon className="h-4 w-4" aria-hidden /> Go to Vaults
             </Link>
+          </div>
+        </EmptyState>
+      ) : filter.kind === "ambiguous" ? (
+        <EmptyState plate="compass" title="Select a specific Vault">
+          <p>
+            Multiple Vaults share the slug <code className="font-mono">{filter.slug}</code>. Choose the exact Vault you
+            want to inspect.
+          </p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            {filter.matches.map((v) => (
+              <Button key={v.id} size="sm" onClick={() => setFilter(v.id)}>
+                {v.display_name}
+              </Button>
+            ))}
+            <Button size="sm" variant="ghost" onClick={() => setFilter(null)}>
+              Show all Vaults
+            </Button>
+          </div>
+        </EmptyState>
+      ) : filter.kind === "not_found" ? (
+        <EmptyState plate="compass" title="Vault not found">
+          <p>
+            No Vault matches <code className="font-mono">{filter.value}</code>.
+          </p>
+          <div className="mt-4">
+            <Button size="sm" onClick={() => setFilter(null)}>
+              Show all Vaults
+            </Button>
           </div>
         </EmptyState>
       ) : (
@@ -245,16 +352,25 @@ export function AllServicesPage() {
               plate="mast"
               title={activeVault ? `No Services in ${activeVault.display_name}` : "No Services yet"}
             >
-              <p>
-                Add a remote MCP server, API token / HTTP proxy, SSH target, or login item to store its Credential and
-                broker it to Agents.
-              </p>
-              {editableVaults.length > 0 && (
-                <div className="mt-4">
-                  <Button variant="primary" onClick={() => setAdding(true)}>
-                    <Plus className="h-4 w-4" /> Add Service
-                  </Button>
-                </div>
+              {activeVault && !canEditServices(activeVault) ? (
+                <p>
+                  You have member access to {activeVault.display_name}. Only Vault owners and editors can add Services
+                  here.
+                </p>
+              ) : (
+                <>
+                  <p>
+                    Add a remote MCP server, API token / HTTP proxy, SSH target, or login item to store its Credential
+                    and broker it to Agents.
+                  </p>
+                  {canAddInCurrentView && (
+                    <div className="mt-4">
+                      <Button variant="primary" onClick={() => setAdding(true)}>
+                        <Plus className="h-4 w-4" /> Add Service
+                      </Button>
+                    </div>
+                  )}
+                </>
               )}
             </EmptyState>
           }
@@ -280,19 +396,17 @@ export function AllServicesPage() {
         </LoadedList>
       )}
 
-      {editableVaults.length > 0 && (
-        <AddServiceDialog
-          open={adding}
-          vaults={editableVaults}
-          initialVaultId={initialAddVaultId}
-          onClose={() => setAdding(false)}
-          onCreated={(s, opts) => {
-            data.setData((d) => (d ? { ...d, services: [...d.services, s] } : d));
-            notifyVaultsChanged();
-            if (opts?.connectOAuth) setConnecting(s);
-          }}
-        />
-      )}
+      <AddServiceDialog
+        open={adding}
+        vault={activeVault && canEditServices(activeVault) ? activeVault : undefined}
+        vaults={activeVault ? undefined : addVaultChoices}
+        onClose={() => setAdding(false)}
+        onCreated={(s, opts) => {
+          data.setData((d) => (d ? { ...d, services: [...d.services, s] } : d));
+          notifyVaultsChanged();
+          if (opts?.connectOAuth) setConnecting(s);
+        }}
+      />
       <ConnectOAuthDialog service={connecting} onClose={() => setConnecting(null)} onConnected={replace} />
       <EditServiceDialog service={editing} onClose={() => setEditing(null)} onSaved={replace} onReloaded={setEditing} />
       <RotateCredentialDialog service={rotating} onClose={() => setRotating(null)} onRotated={replace} />
@@ -335,18 +449,36 @@ export function ServicesPage() {
     return { vault, services };
   }, [slug, vaultIdParam]);
   const [adding, setAdding] = useState(false);
-  const [connecting, setConnecting] = useState<ServiceDto | null>(null);
-  const [editing, setEditing] = useState<ServiceDto | null>(null);
-  const [rotating, setRotating] = useState<ServiceDto | null>(null);
-  const [deleting, setDeleting] = useState<ServiceDto | null>(null);
+  const selfEmit = useRef(false);
+
+  useEffect(() => {
+    const h = () => {
+      if (selfEmit.current) {
+        selfEmit.current = false;
+        return;
+      }
+      void data.reload();
+    };
+    window.addEventListener(VAULTS_CHANGED, h);
+    return () => window.removeEventListener(VAULTS_CHANGED, h);
+  }, [data.reload]);
+
+  const notifyVaultsChanged = () => {
+    selfEmit.current = true;
+    emitVaultsChanged();
+  };
 
   const oauthConnected = params.get("oauth") === "connected" ? params.get("service") : null;
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
-  const vault = data.data?.vault;
+  const vault = data.data?.vault ?? null;
   const services = data.data?.services ?? [];
   const loading = data.loading && !data.data;
   // `member`s view Services and grant their own Agents; only owners/editors change Services.
   const editable = vault ? canEditServices(vault) : false;
+
+  const canManageService = useMemo(() => () => editable, [editable]);
+  const { connecting, setConnecting, editing, setEditing, rotating, setRotating, deleting, setDeleting } =
+    useServiceDialogs(services, canManageService);
 
   const replace = (s: ServiceDto) =>
     data.setData((d) => (d ? { ...d, services: d.services.map((x) => (x.id === s.id ? s : x)) } : d));
@@ -407,8 +539,17 @@ export function ServicesPage() {
           </button>
         </Alert>
       )}
-      {data.error && <Alert tone="danger" className="mb-4">{data.error}</Alert>}
-      {!loading && !vault ? (
+      {data.error && (
+        <Alert tone="danger" className="mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{data.error}</span>
+            <Button size="sm" onClick={() => void data.reload()}>
+              Retry
+            </Button>
+          </div>
+        </Alert>
+      )}
+      {!loading && !data.data ? null : !loading && !vault ? (
         <EmptyState plate="compass" title="Vault not found">
           No Vault with slug <code className="font-mono">{slug}</code>.
         </EmptyState>
@@ -445,18 +586,16 @@ export function ServicesPage() {
         </LoadedList>
       )}
 
-      {vault && (
-        <AddServiceDialog
-          open={adding}
-          vault={vault}
-          onClose={() => setAdding(false)}
-          onCreated={(s, opts) => {
-            data.setData((d) => (d ? { ...d, services: [...d.services, s] } : d));
-            emitVaultsChanged();
-            if (opts?.connectOAuth) setConnecting(s);
-          }}
-        />
-      )}
+      <AddServiceDialog
+        open={adding}
+        vault={vault && editable ? vault : undefined}
+        onClose={() => setAdding(false)}
+        onCreated={(s, opts) => {
+          data.setData((d) => (d ? { ...d, services: [...d.services, s] } : d));
+          notifyVaultsChanged();
+          if (opts?.connectOAuth) setConnecting(s);
+        }}
+      />
       <ConnectOAuthDialog service={connecting} onClose={() => setConnecting(null)} onConnected={replace} />
       <EditServiceDialog service={editing} onClose={() => setEditing(null)} onSaved={replace} onReloaded={setEditing} />
       <RotateCredentialDialog service={rotating} onClose={() => setRotating(null)} onRotated={replace} />
@@ -471,7 +610,7 @@ export function ServicesPage() {
           await api.deleteService(deleting.id);
           const id = deleting.id;
           data.setData((d) => (d ? { ...d, services: d.services.filter((x) => x.id !== id) } : d));
-          emitVaultsChanged();
+          notifyVaultsChanged();
         }}
       >
         <p className="text-muted">

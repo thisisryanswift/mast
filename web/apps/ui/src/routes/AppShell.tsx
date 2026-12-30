@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Bell,
@@ -90,6 +90,8 @@ function ShellLayout() {
   const { pendingCount: count } = useApprovals();
   const [panicOpen, setPanicOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const moreSheetRef = useRef<HTMLElement | null>(null);
   const [sidebarVaults, setSidebarVaults] = useState<VaultDto[]>([]);
   const isAdmin = auth.status?.user?.role === "admin";
   const navGroups = useMemo(
@@ -100,11 +102,19 @@ function ShellLayout() {
     [isAdmin],
   );
   const mobileMoreItems = useMemo(() => MOBILE_MORE.filter((n) => !n.adminOnly || isAdmin), [isAdmin]);
-  const inMore = mobileMoreItems.some((item) => loc.pathname === item.to || loc.pathname.startsWith(`${item.to}/`));
+  const activeMoreItem = mobileMoreItems.find(
+    (item) => loc.pathname === item.to || loc.pathname.startsWith(`${item.to}/`),
+  );
+  const inMore = Boolean(activeMoreItem);
 
   const inVaults = loc.pathname === "/vaults" || loc.pathname.startsWith("/vaults/");
   const inAgents = loc.pathname === "/agents";
   const inApprovals = loc.pathname === "/approvals";
+
+  const closeMore = (restoreFocus = false) => {
+    setMoreOpen(false);
+    if (restoreFocus) moreBtnRef.current?.focus();
+  };
 
   useEffect(() => {
     setMoreOpen(false);
@@ -112,8 +122,29 @@ function ShellLayout() {
 
   useEffect(() => {
     if (!moreOpen) return;
+    const sheet = moreSheetRef.current;
+    const focusables = sheet
+      ? Array.from(sheet.querySelectorAll<HTMLElement>('a[href], button:not([disabled])'))
+      : [];
+    // Move focus into the mobile sheet on open.
+    (focusables[1] ?? focusables[0])?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMoreOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMore(true);
+        return;
+      }
+      if (e.key === "Tab" && focusables.length > 0) {
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -354,19 +385,20 @@ function ShellLayout() {
           <div
             className="fixed inset-0 z-40 bg-scrim/50 md:hidden"
             aria-hidden="true"
-            onClick={() => setMoreOpen(false)}
+            onClick={() => closeMore(true)}
           />
           <nav
+            ref={moreSheetRef}
             id="mobile-more-menu"
             aria-label="More navigation"
-            className="fixed inset-x-3 bottom-[4.25rem] z-50 rounded-sm border border-border-strong bg-surface p-2 shadow-lg md:hidden"
+            className="fixed inset-x-3 bottom-[4.25rem] z-50 max-h-[70dvh] overflow-y-auto rounded-sm border border-border-strong bg-surface p-2 shadow-lg md:hidden"
           >
             <div className="mb-1 flex items-center justify-between px-2 py-1">
               <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-muted">More</span>
               <button
                 type="button"
                 aria-label="Close menu"
-                onClick={() => setMoreOpen(false)}
+                onClick={() => closeMore(true)}
                 className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
               >
                 <X className="h-4 w-4" />
@@ -377,7 +409,7 @@ function ShellLayout() {
                 <NavLink
                   key={to}
                   to={to}
-                  onClick={() => setMoreOpen(false)}
+                  onClick={() => closeMore(false)}
                   className={({ isActive }) =>
                     cn(
                       "flex min-h-11 items-center gap-3 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
@@ -419,10 +451,12 @@ function ShellLayout() {
           </NavLink>
         ))}
         <button
+          ref={moreBtnRef}
           type="button"
           aria-expanded={moreOpen}
           aria-controls="mobile-more-menu"
-          onClick={() => setMoreOpen((v) => !v)}
+          aria-label={activeMoreItem ? `More (current: ${activeMoreItem.label})` : undefined}
+          onClick={() => (moreOpen ? closeMore(false) : setMoreOpen(true))}
           className={cn(
             "relative flex min-h-13 flex-col items-center justify-center gap-0.5 pt-1.5 text-[11px] font-medium transition-colors",
             moreOpen || inMore ? "text-fg [&>svg]:text-accent" : "text-muted",

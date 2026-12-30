@@ -104,7 +104,7 @@ export function createApiClient(opts: ApiClientOptions = {}) {
   }
 
   const get = <R>(p: string, signal?: AbortSignal) => request<R>("GET", p, undefined, signal);
-  const post = <R>(p: string, b?: unknown) => request<R>("POST", p, b ?? {});
+  const post = <R>(p: string, b?: unknown, signal?: AbortSignal) => request<R>("POST", p, b ?? {}, signal);
   const patch = <R>(p: string, b: unknown, signal?: AbortSignal) => request<R>("PATCH", p, b, signal);
   const put = <R>(p: string, b: unknown) => request<R>("PUT", p, b);
   const del = (p: string) => request<void>("DELETE", p);
@@ -186,8 +186,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
 
     // §3 Services
     listServices: (vaultId: string) => get<T.ServiceListResponse>(`/vaults/${enc(vaultId)}/services`),
-    createService: (vaultId: string, b: T.CreateServiceRequest) =>
-      post<T.CreateServiceResponse>(`/vaults/${enc(vaultId)}/services`, b),
+    /** Aborting `signal` also prevents repeating the create after a step-up. */
+    createService: (vaultId: string, b: T.CreateServiceRequest, signal?: AbortSignal) =>
+      post<T.CreateServiceResponse>(`/vaults/${enc(vaultId)}/services`, b, signal),
     getService: (id: string) => get<T.ServiceResponse>(`/services/${enc(id)}`),
     /** Aborting `signal` also prevents the repetition after a step-up. */
     patchService: (id: string, b: T.PatchServiceRequest, signal?: AbortSignal) =>

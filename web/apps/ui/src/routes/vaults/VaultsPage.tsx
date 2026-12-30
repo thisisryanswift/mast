@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ChevronRight, FileKey2, Lock, LockOpen, Pencil, Plus, Trash2, Users } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
@@ -37,9 +37,14 @@ export function VaultsPage() {
   const [deleting, setDeleting] = useState<VaultDto | null>(null);
   const [membersVaultId, setMembersVaultId] = useState<string | null>(null);
   const membersOf = vaults.data?.find((v) => v.id === membersVaultId) ?? null;
+  const selfEmit = useRef(false);
 
   useEffect(() => {
     const h = (e: Event) => {
+      if (selfEmit.current) {
+        selfEmit.current = false;
+        return;
+      }
       // Events carrying an updated list originated from VaultsPage itself.
       const detail = (e as CustomEvent<{ vaults?: VaultDto[] }>).detail;
       if (detail?.vaults) return;
@@ -50,13 +55,44 @@ export function VaultsPage() {
   }, [vaults.reload]);
 
   const updateVaults = (transform: (list: VaultDto[]) => VaultDto[]) => {
-    const next = transform(vaults.data ?? []);
-    vaults.setData(() => next);
-    emitVaultsChanged(next);
+    vaults.setData((prev) => transform(prev ?? []));
+    selfEmit.current = true;
+    emitVaultsChanged();
   };
 
   const replace = (v: VaultDto) => updateVaults((list) => list.map((x) => (x.id === v.id ? v : x)));
   const editableVaults = (vaults.data ?? []).filter(canEditServices);
+
+  // Close Vault management dialogs if a refresh removes the Vault or downgrades permissions.
+  useEffect(() => {
+    if (!vaults.data) return;
+    const byId = new Map(vaults.data.map((v) => [v.id, v]));
+    setEditing((cur) => {
+      if (!cur) return null;
+      const live = byId.get(cur.id);
+      return live && canManageVault(live) ? cur : null;
+    });
+    setDeleting((cur) => {
+      if (!cur) return null;
+      const live = byId.get(cur.id);
+      return live && canManageVault(live) ? live : null;
+    });
+    setRecovery((cur) => {
+      if (!cur) return null;
+      const live = byId.get(cur.id);
+      return live && canManageVault(live) && live.unlocked ? live : null;
+    });
+    setUnlocking((cur) => {
+      if (!cur) return null;
+      const live = byId.get(cur.id);
+      return live && !live.unlocked ? live : null;
+    });
+    setConnecting((cur) => {
+      if (!cur) return null;
+      const owner = byId.get(cur.vault_id);
+      return owner && canEditServices(owner) ? cur : null;
+    });
+  }, [vaults.data]);
 
   return (
     <>
@@ -116,19 +152,17 @@ export function VaultsPage() {
         onClose={() => setCreating(false)}
         onCreated={(v) => updateVaults((l) => [...l, v])}
       />
-      {editableVaults.length > 0 && (
-        <AddServiceDialog
-          open={addingService}
-          vaults={editableVaults}
-          onClose={() => setAddingService(false)}
-          onCreated={(s, opts) => {
-            updateVaults((list) =>
-              list.map((v) => (v.id === s.vault_id ? { ...v, service_count: v.service_count + 1 } : v)),
-            );
-            if (opts?.connectOAuth) setConnecting(s);
-          }}
-        />
-      )}
+      <AddServiceDialog
+        open={addingService}
+        vaults={editableVaults}
+        onClose={() => setAddingService(false)}
+        onCreated={(s, opts) => {
+          updateVaults((list) =>
+            list.map((v) => (v.id === s.vault_id ? { ...v, service_count: v.service_count + 1 } : v)),
+          );
+          if (opts?.connectOAuth) setConnecting(s);
+        }}
+      />
       <ConnectOAuthDialog
         service={connecting}
         onClose={() => setConnecting(null)}

@@ -177,7 +177,11 @@ describe("VaultsPage", () => {
     await userEvent.type(within(dialog).getByLabelText("Upstream MCP URL"), "https://mcp.linear.app/mcp");
     await userEvent.click(within(dialog).getByRole("button", { name: "Save & Connect OAuth 2.1" }));
 
-    expect(api.createService).toHaveBeenCalledWith("v-auto", expect.objectContaining({ slug: "linear", auth_mode: "oauth21" }));
+    expect(api.createService).toHaveBeenCalledWith(
+      "v-auto",
+      expect.objectContaining({ slug: "linear", auth_mode: "oauth21" }),
+      expect.any(AbortSignal),
+    );
     expect(await screen.findByRole("dialog", { name: /connect oauth 2\.1 — linear/i })).toBeInTheDocument();
     expect(within(card).getByRole("link", { name: "Open Work services" })).toHaveTextContent("Services(3)");
   });

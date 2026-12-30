@@ -52,7 +52,11 @@ export function useResource<T>(fn: () => Promise<T>, deps: unknown[] = [], pollM
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 
-  const setData = useCallback((u: (prev: T | undefined) => T | undefined) => setDataState((p) => u(p)), []);
+  const setData = useCallback((u: (prev: T | undefined) => T | undefined) => {
+    // Supersede any in-flight reload started before this local write.
+    settled.current = issued.current;
+    setDataState((p) => u(p));
+  }, []);
   return { data, error, loading, reload, setData };
 }
 

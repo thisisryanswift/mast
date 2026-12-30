@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { renderWithApi, service, stubApi, vault } from "@/test/utils";
-import type { CreateServiceRequest } from "@/lib/types";
+import { MemoryRouter } from "react-router-dom";
+import { ApiProvider } from "@/app/ApiContext";
+import { createApiClient } from "@/lib/api";
+import { deferred, renderWithApi, service, stubApi, vault } from "@/test/utils";
+import type { CreateServiceRequest, CreateServiceResponse } from "@/lib/types";
 import { AddServiceDialog, blankServiceForm, buildCreateServiceRequest } from "./AddService";
 
 const base = { ...blankServiceForm, display_name: "Thing", slug: "thing" };
@@ -146,6 +149,7 @@ describe("AddServiceDialog", () => {
     expect(api.createService).toHaveBeenCalledWith(
       vault().id,
       expect.objectContaining({ oauth_client: { client_id: "cid", client_secret: "cs", token_auth_method: "basic" } }),
+      expect.any(AbortSignal),
     );
   });
 
@@ -189,7 +193,7 @@ describe("AddServiceDialog", () => {
     await userEvent.click(advBtn);
     const cidr = screen.getByLabelText(/ssrf egress allowlist/i);
     expect(cidr).toBeInTheDocument();
-    await userEvent.type(cidr, "10.0.5.0/24");
+    await userEvent.type(cidr, "192.0.2.0/24, 2001:db8::/32");
     await userEvent.click(advBtn);
     expect(within(advBtn).getByText("Customized")).toBeInTheDocument();
   });
@@ -226,7 +230,201 @@ describe("AddServiceDialog", () => {
     await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://mcp.example.test/mcp");
     await userEvent.click(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" }));
 
-    expect(api.createService).toHaveBeenCalledWith("01VOPEN", expect.objectContaining({ slug: "linear", auth_mode: "oauth21" }));
+    expect(api.createService).toHaveBeenCalledWith(
+      "01VOPEN",
+      expect.objectContaining({ slug: "linear", auth_mode: "oauth21" }),
+      expect.any(AbortSignal),
+    );
     expect(calls).toEqual([{ service: created, connectOAuth: true }]);
+  });
+
+  it("clears secrets on manual Vault switch and refuses to cross Vault boundaries if access is lost", async () => {
+    const vA = vault({ id: "vA", slug: "alpha", display_name: "Alpha", unlocked: true });
+    const vB = vault({ id: "vB", slug: "beta", display_name: "Beta", unlocked: true });
+    const api = stubApi({ createService: async () => ({ service: service() }) });
+    const view = renderWithApi(
+      <AddServiceDialog open vaults={[vA, vB]} onClose={() => {}} onCreated={() => {}} />,
+      api,
+    );
+
+    await userEvent.click(screen.getByRole("radio", { name: /login \/ password/i }));
+    await userEvent.type(screen.getByLabelText("Display name"), "Bank");
+    await userEvent.type(screen.getByLabelText("Username"), "alice");
+    await userEvent.type(screen.getByLabelText("Password"), "alpha-only-secret");
+
+    // Manual switch clears typed password so it never crosses Vaults
+    await userEvent.selectOptions(screen.getByLabelText("Vault"), "vB");
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    await userEvent.selectOptions(screen.getByLabelText("Vault"), "vA");
+    await userEvent.type(screen.getByLabelText("Password"), "alpha-secret-2");
+
+    // Alpha loses edit permission while Beta remains editable -> must NOT fall back to Beta
+    view.rerender(
+      <ApiProvider client={api}>
+        <MemoryRouter>
+          <AddServiceDialog open vaults={[vB]} onClose={() => {}} onCreated={() => {}} />
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+
+    expect(await screen.findByText("Target Vault unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Add Service" })).toBeDisabled();
+    expect(api.createService).not.toHaveBeenCalled();
+  });
+
+  it("invalidates the draft if the fixed route Vault changes while open", async () => {
+    const vA = vault({ id: "vA", slug: "alpha", display_name: "Alpha", unlocked: true });
+    const vB = vault({ id: "vB", slug: "beta", display_name: "Beta", unlocked: true });
+    const api = stubApi({ createService: async () => ({ service: service() }) });
+    const view = renderWithApi(
+      <AddServiceDialog open vault={vA} onClose={() => {}} onCreated={() => {}} />,
+      api,
+    );
+
+    await userEvent.click(screen.getByRole("radio", { name: /api token \/ http proxy/i }));
+    await userEvent.type(screen.getByLabelText("Bearer token"), "tok-alpha");
+
+    view.rerender(
+      <ApiProvider client={api}>
+        <MemoryRouter>
+          <AddServiceDialog open vault={vB} onClose={() => {}} onCreated={() => {}} />
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+
+    expect(await screen.findByText("Target Vault unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Bearer token")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Add Service" })).toBeDisabled();
+  });
+
+  it("drops inaccessible cookie_value when switching from static_header to static_bearer", async () => {
+    const api = stubApi({ createService: async () => ({ service: service({ service_kind: "http_upstream" }) }) });
+    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
+
+    await userEvent.click(screen.getByRole("radio", { name: /api token \/ http proxy/i }));
+    await userEvent.type(screen.getByLabelText("Display name"), "API");
+    await userEvent.type(screen.getByLabelText("Upstream base URL"), "https://api.example.test");
+    await userEvent.selectOptions(screen.getByLabelText("Credential injection"), "static_header");
+    await userEvent.click(screen.getByRole("button", { name: /advanced options/i }));
+    await userEvent.type(screen.getByLabelText(/cookie name/i), "sid");
+    await userEvent.type(screen.getByLabelText(/separate cookie value/i), "cookie-secret");
+
+    await userEvent.selectOptions(screen.getByLabelText("Credential injection"), "static_bearer");
+    await userEvent.type(screen.getByLabelText("Bearer token"), "bearer-only");
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+
+    const body = (api.createService as unknown as { mock: { calls: [string, CreateServiceRequest][] } }).mock.calls[0]![1];
+    expect(body.static_secret).toEqual({ value: "bearer-only" });
+    expect(body.proxy_config).toBeUndefined();
+  });
+
+  it("recomputes the unlocked default on fresh reopen after a cancelled locked choice", async () => {
+    const vLocked = vault({ id: "vLock", slug: "work", display_name: "Work", unlocked: false });
+    const vOpen = vault({ id: "vOpen", slug: "personal", display_name: "Personal", unlocked: true });
+    const api = stubApi({});
+    const view = renderWithApi(
+      <AddServiceDialog open vaults={[vLocked, vOpen]} onClose={() => {}} onCreated={() => {}} />,
+      api,
+    );
+
+    await userEvent.selectOptions(screen.getByLabelText("Vault"), "vLock");
+    expect(screen.getByLabelText("Vault")).toHaveValue("vLock");
+
+    // Close and reopen
+    view.rerender(
+      <ApiProvider client={api}>
+        <MemoryRouter>
+          <AddServiceDialog open={false} vaults={[vLocked, vOpen]} onClose={() => {}} onCreated={() => {}} />
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+    view.rerender(
+      <ApiProvider client={api}>
+        <MemoryRouter>
+          <AddServiceDialog open vaults={[vLocked, vOpen]} onClose={() => {}} onCreated={() => {}} />
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+    expect(screen.getByLabelText("Vault")).toHaveValue("vOpen");
+  });
+
+  it("cancels an in-flight create (and step-up retry) when dismissed so late completion cannot clobber a new draft", async () => {
+    const first = deferred<CreateServiceResponse>();
+    const signals: AbortSignal[] = [];
+    const onCreated = vi.fn();
+    let openState = true;
+    const api = stubApi({
+      createService: (_vaultId: string, _b: CreateServiceRequest, signal?: AbortSignal) => {
+        if (signal) signals.push(signal);
+        return first.promise;
+      },
+    });
+    const renderDlg = (open: boolean) => (
+      <ApiProvider client={api}>
+        <MemoryRouter>
+          <AddServiceDialog
+            open={open}
+            vault={vault()}
+            onClose={() => {
+              openState = false;
+            }}
+            onCreated={onCreated}
+          />
+        </MemoryRouter>
+      </ApiProvider>
+    );
+    const view = renderWithApi(<div />, api);
+    view.rerender(renderDlg(true));
+
+    await userEvent.type(screen.getByLabelText("Display name"), "First");
+    await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://first.example.test/mcp");
+    await userEvent.click(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" }));
+    await waitFor(() => expect(signals).toHaveLength(1));
+
+    // Dismiss while pending, then reopen and start typing a new draft
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(openState).toBe(false);
+    expect(signals[0]!.aborted).toBe(true);
+    view.rerender(renderDlg(false));
+    view.rerender(renderDlg(true));
+
+    await userEvent.type(screen.getByLabelText("Display name"), "Second");
+
+    // Late resolution of the cancelled first request must NOT fire onCreated or erase "Second"
+    await act(async () => {
+      first.resolve({ service: service({ id: "old", display_name: "First" }) });
+    });
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Display name")).toHaveValue("Second");
+
+    // Also verify step-up retry is aborted on dismissal through createApiClient
+    const stepUp = deferred<boolean>();
+    const posts: RequestInit[] = [];
+    const real = createApiClient({
+      fetch: (async (_url: string, init?: RequestInit) => {
+        posts.push(init!);
+        return new Response(JSON.stringify({ error: { code: "step_up_required", message: "Step-up" } }), { status: 403 });
+      }) as typeof globalThis.fetch,
+      onStepUpRequired: () => stepUp.promise,
+    });
+    view.rerender(
+      <ApiProvider client={real}>
+        <MemoryRouter>
+          <AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={onCreated} />
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+    await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://second.example.test/mcp");
+    await userEvent.click(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(posts[0]!.signal!.aborted).toBe(true);
+    await act(async () => {
+      stepUp.resolve(true);
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(posts).toHaveLength(1);
+    expect(onCreated).not.toHaveBeenCalled();
   });
 });

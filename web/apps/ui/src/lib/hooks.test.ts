@@ -26,4 +26,25 @@ describe("useResource", () => {
     await act(async () => pending[1]!(2));
     expect(result.current.data).toBe(2);
   });
+
+  it("supersedes an earlier in-flight reload when setData applies a local write", async () => {
+    const pending: ((v: number) => void)[] = [];
+    const { result } = renderHook(() => useResource(() => new Promise<number>((r) => pending.push(r))));
+    await act(async () => pending[0]!(1));
+    expect(result.current.data).toBe(1);
+
+    // Start a reload, then write locally before it resolves
+    act(() => void result.current.reload());
+    act(() => result.current.setData(() => 2));
+    expect(result.current.data).toBe(2);
+
+    // Resolving the earlier reload must not clobber the local write
+    await act(async () => pending[1]!(1));
+    expect(result.current.data).toBe(2);
+
+    // A later reload still supersedes the local write
+    act(() => void result.current.reload());
+    await act(async () => pending[2]!(3));
+    expect(result.current.data).toBe(3);
+  });
 });

@@ -138,9 +138,17 @@ describe("AppShell expanding sidebar", () => {
       "Audit",
       "Users",
     ]);
+    // Focus moves into the mobile sheet on open, and Escape restores focus to the trigger
+    expect(moreNav.contains(document.activeElement)).toBe(true);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("navigation", { name: "More navigation" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(moreBtn);
 
-    await userEvent.click(within(moreNav).getByRole("link", { name: "Bundles" }));
+    await userEvent.click(moreBtn);
+    const reopenedMore = screen.getByRole("navigation", { name: "More navigation" });
+    await userEvent.click(within(reopenedMore).getByRole("link", { name: "Bundles" }));
     expect(await screen.findByText("Bundles view")).toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "More navigation" })).not.toBeInTheDocument();
+    expect(within(mobile).getByRole("button", { name: /more \(current: bundles\)/i })).toBeInTheDocument();
   });
 });
