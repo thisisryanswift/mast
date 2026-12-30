@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
-  Bell,
   Bot,
   Boxes,
   ChevronRight,
@@ -294,10 +293,11 @@ function ShellLayout() {
           >
             <ShieldAlert className="h-3.5 w-3.5" /> Panic Lock
           </Button>
-          <div className="flex flex-col items-start gap-2 px-1 text-[13px] text-muted">
-            <ThemeSwitcher className="-ml-1" />
+          <div className="flex flex-col items-start gap-1 px-1 text-[13px] text-muted">
+            <ThemeSwitcher className="-ml-1 mb-1" />
             <NavLink
               to="/account"
+              title="Account & Security (2FA, Passkeys, Password)"
               className={({ isActive }) =>
                 cn(
                   "flex w-full items-center gap-2 rounded-sm px-1.5 py-1.5 text-[13px] transition-colors",
@@ -308,14 +308,23 @@ function ShellLayout() {
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden />
               <span className="truncate">{auth.status?.user?.username}</span>
             </NavLink>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-8 w-full justify-start gap-2 px-1.5 text-[13px] font-normal text-muted hover:bg-surface-2/60 hover:text-fg"
+              onClick={logout}
+            >
+              <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span>Log out</span>
+            </Button>
           </div>
         </div>
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top bar */}
-        <header className="sticky top-0 z-30 flex h-12 items-center gap-1 bg-bg/95 px-4 backdrop-blur-xs sm:px-6">
-          <div className="flex items-center gap-2 md:hidden">
+        {/* Mobile top bar (desktop uses the sidebar) */}
+        <header className="sticky top-0 z-30 flex h-12 items-center gap-1 bg-bg/95 px-4 backdrop-blur-xs sm:px-6 md:hidden">
+          <div className="flex items-center gap-2">
             <Link
               to="/approvals"
               aria-label="MAST home"
@@ -336,19 +345,6 @@ function ShellLayout() {
           </div>
           <div className="flex-1" />
           <NavLink
-            to="/approvals"
-            className="relative inline-flex h-8 w-8 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
-            aria-label={`Pending approvals: ${count}`}
-            title="Approvals"
-          >
-            <Bell className="h-4 w-4" aria-hidden />
-            {count > 0 && (
-              <span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-sm bg-ask-fill px-1 text-center font-mono text-[10px] font-medium leading-4 text-on-ask-fill">
-                {count}
-              </span>
-            )}
-          </NavLink>
-          <NavLink
             to="/account"
             className={({ isActive }) =>
               cn(
@@ -367,7 +363,7 @@ function ShellLayout() {
           </Button>
         </header>
 
-        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 sm:px-8 md:pb-12">
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 sm:px-8 md:py-8 md:pb-12">
           <Outlet />
           <ThemeSwitcher className="mt-10 justify-center md:hidden" />
         </main>

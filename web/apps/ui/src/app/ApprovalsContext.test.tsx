@@ -71,12 +71,12 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     vi.useRealTimers();
   });
 
-  it("on pending_changed fetches once and updates the bell, sidebar badge and Inbox together", async () => {
+  it("on pending_changed fetches once and updates the sidebar badge and Inbox together", async () => {
     let pending = [approval({ id: "a1", capability: "list_repos" })];
     const api = shellApi(() => pending);
     renderShell(api);
 
-    expect(await screen.findByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument();
+    expect(await screen.findByLabelText("1 pending approvals")).toHaveTextContent("1");
     const inbox = await screen.findByRole("list", { name: "Pending approvals inbox" });
     expect(within(inbox).getAllByRole("listitem")).toHaveLength(1);
 
@@ -89,9 +89,7 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     pending = [...pending, approval({ id: "a2", capability: "delete_repo" })];
     act(() => es!.emit("pending_changed", { pending_count: 2, approval_id: "a2", action: "created" }));
 
-    await waitFor(() => expect(screen.getByRole("link", { name: "Pending approvals: 2" })).toBeInTheDocument());
-    // Same render frame: no second source of truth can lag behind the bell.
-    expect(screen.getByLabelText("2 pending approvals")).toHaveTextContent("2");
+    await waitFor(() => expect(screen.getByLabelText("2 pending approvals")).toHaveTextContent("2"));
     expect(within(screen.getByRole("list", { name: "Pending approvals inbox" })).getByText("delete_repo")).toBeInTheDocument();
     expect(api.listApprovals).toHaveBeenCalledTimes(2);
     expect(api.listApprovals).toHaveBeenLastCalledWith("pending", { view: "summary" });
@@ -118,7 +116,7 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
     });
-    await waitFor(() => expect(screen.getByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("1 pending approvals")).toHaveTextContent("1"));
     expect(vi.mocked(api.listApprovals).mock.calls.length).toBe(base + 1);
 
     act(() => es.emit("open"));
@@ -200,7 +198,7 @@ describe("ApprovalsProvider — live SSE approvals", () => {
   it("offers older requests in the Inbox while the badges show the full count", async () => {
     const pending = [1, 2, 3].map((i) => approval({ id: `a${i}`, capability: `tool_${i}` }));
     renderShell(pagedApi(() => pending, 2));
-    expect(await screen.findByRole("link", { name: "Pending approvals: 3" })).toBeInTheDocument();
+    expect(await screen.findByLabelText("3 pending approvals")).toHaveTextContent("3");
     expect(await screen.findByText("Showing the newest 2 of 3 pending requests.")).toBeInTheDocument();
     expect(screen.queryByText("tool_3")).not.toBeInTheDocument();
     act(() => screen.getByRole("button", { name: "Load more" }).click());
@@ -216,11 +214,11 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     ];
     const api = shellApi(() => all.filter((a) => a.expires_at > Date.now()));
     renderShell(api);
-    expect(await screen.findByRole("link", { name: "Pending approvals: 2" })).toBeInTheDocument();
+    expect(await screen.findByLabelText("2 pending approvals")).toHaveTextContent("2");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(screen.getByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument();
+    expect(screen.getByLabelText("1 pending approvals")).toHaveTextContent("1");
     expect(api.listApprovals).toHaveBeenCalledTimes(2);
   });
 
@@ -232,12 +230,12 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     ];
     const api = pagedApi(() => all.filter((a) => a.expires_at > Date.now()), 1);
     renderShell(api);
-    expect(await screen.findByRole("link", { name: "Pending approvals: 2" })).toBeInTheDocument();
+    expect(await screen.findByLabelText("2 pending approvals")).toHaveTextContent("2");
     expect(await screen.findByRole("button", { name: "Load more" })).toBeInTheDocument();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
     });
-    expect(screen.getByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument();
+    expect(screen.getByLabelText("1 pending approvals")).toHaveTextContent("1");
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
     expect(api.listApprovals).toHaveBeenCalledTimes(2);
   });
@@ -246,7 +244,7 @@ describe("ApprovalsProvider — live SSE approvals", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const api = shellApi(() => [approval({ id: "a1", expires_at: Date.now() - 1_000 })]);
     renderShell(api);
-    expect(await screen.findByRole("link", { name: "Pending approvals: 1" })).toBeInTheDocument();
+    expect(await screen.findByLabelText("1 pending approvals")).toHaveTextContent("1");
     const base = vi.mocked(api.listApprovals).mock.calls.length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_500);

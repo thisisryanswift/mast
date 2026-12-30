@@ -27,6 +27,7 @@ function renderApp(initialRoute: string, api = baseApi()) {
                 <Route path="/audit" element={<div>Audit view</div>} />
                 <Route path="/users" element={<div>Users view</div>} />
               </Route>
+              <Route path="/login" element={<div>Login view</div>} />
             </Routes>
           </AuthProvider>
         </MemoryRouter>
@@ -206,5 +207,25 @@ describe("AppShell expanding sidebar", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("offers Log out in the desktop sidebar and hides the top bar on desktop", async () => {
+    let authed = true;
+    const api = stubApi({
+      authStatus: async () => authStatus({ authenticated: authed, user: authed ? user() : null }),
+      listApprovals: async () => approvalList([]),
+      approvalsStreamUrl: () => "/api/v1/approvals/stream",
+      listVaults: async () => ({ vaults: [] }),
+      logout: async () => {
+        authed = false;
+      },
+    });
+    renderApp("/services", api);
+    expect(await screen.findByText("All Services view")).toBeInTheDocument();
+    expect(screen.getByRole("banner").className).toContain("md:hidden");
+    const sidebar = screen.getByRole("complementary");
+    await userEvent.click(within(sidebar).getByRole("button", { name: "Log out" }));
+    expect(api.logout).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Login view")).toBeInTheDocument();
   });
 });
