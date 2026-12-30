@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import { ChevronDown, ChevronRight, Globe, KeyRound, Plug, Terminal } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
 import { NameSlugFields } from "@/components/NameSlugFields";
@@ -9,9 +9,10 @@ import { Alert } from "@/components/ui/alert";
 import { Input, Field, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
-import { errorMessage } from "@/lib/api";
 import { splitList } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { useDialogWrite } from "@/lib/useDialogWrite";
+import { vaultDisplayLabel } from "@/lib/vaults";
 import type {
   AuditRedactionMode,
   CreateServiceRequest,
@@ -176,10 +177,13 @@ export function buildCreateServiceRequest(f: ServiceForm): CreateServiceRequest 
   throw new Error(`unsupported service kind ${f.service_kind as string}`);
 }
 
-function defaultVaultId(choices: VaultDto[], preferred?: string): string {
-  if (preferred && choices.some((v) => v.id === preferred)) return preferred;
-  return choices.find((v) => v.unlocked)?.id ?? choices[0]?.id ?? "";
-}
+const isOAuth = (f: ServiceForm) =>
+  (f.service_kind === "mcp_remote" && (f.auth === "oauth_dcr" || f.auth === "oauth_static")) ||
+  (f.service_kind === "http_upstream" && f.http_auth === "oauth21");
+
+/** Whether creating it encrypts anything. Only OAuth 2.1 that registers its own client does not. */
+const storesCredential = (f: ServiceForm) =>
+  !isOAuth(f) || (f.service_kind === "mcp_remote" ? f.auth === "oauth_static" : Boolean(f.client_id.trim()));
 
 function hasAdvancedChanges(f: ServiceForm): boolean {
   switch (f.service_kind) {
@@ -205,205 +209,120 @@ function hasAdvancedChanges(f: ServiceForm): boolean {
   }
 }
 
-export function AddServiceDialog({
-  open,
-  vault,
-  vaults,
-  initialVaultId,
-  onClose,
-  onCreated,
-}: {
-  open: boolean;
-  /** Fixed target Vault (e.g. from `/vaults/:slug/services`). */
-  vault?: VaultDto;
-  /** Editable Vault choices when adding from `/services` or `/vaults`. */
-  vaults?: VaultDto[];
-  initialVaultId?: string;
+type AddServiceProps = {
+  /** Editable Vaults to choose from. A single one is the fixed target. */
+  vaults: VaultDto[];
   onClose: () => void;
   onCreated: (s: ServiceDto, opts?: { connectOAuth: boolean }) => void;
-}) {
+  /** A create was cancelled, or refused because the Vault is gone or locked. */
+  onRefresh?: () => void;
+};
+
+export function AddServiceDialog({ open, ...props }: AddServiceProps & { open: boolean }) {
+  // Unmounted when closed, so that typed secrets never outlive the dialog.
+  return open && <AddServiceDraft {...props} />;
+}
+
+function AddServiceDraft({ vaults, onClose, onCreated, onRefresh }: AddServiceProps) {
   const api = useApi();
-  const choices = useMemo(() => (vault ? [vault] : (vaults ?? [])), [vault, vaults]);
-  const [boundVaultId, setBoundVaultId] = useState<string>(() => (open ? defaultVaultId(choices, initialVaultId) : ""));
-  const [boundVaultLabel, setBoundVaultLabel] = useState<string>(() => {
-    const initial = choices.find((v) => v.id === defaultVaultId(choices, initialVaultId));
-    return initial?.display_name ?? "";
-  });
-  const [vaultLost, setVaultLost] = useState(false);
+  // A draft is for one Vault, and never moves to another one by itself.
+  const [bound, setBound] = useState(() => vaults.find((v) => v.unlocked) ?? vaults[0]);
+  const targetVault = vaults.find((v) => v.id === bound?.id);
+  const vaultLost = !targetVault;
+  const boundLabel = bound && vaultDisplayLabel(targetVault ?? bound, vaults);
   const [f, setF] = useState(blankServiceForm);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [createdSsh, setCreatedSsh] = useState<{ service: ServiceDto; key?: string } | null>(null);
 
-  // Scopes each opening and in-flight submission so dismissing/reopening never lets an old save
-  // clobber a new draft or open Connect for a cancelled attempt.
-  const wasOpen = useRef(false);
-  const attemptRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-
-  const abortInFlight = () => {
-    attemptRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setPending(false);
-  };
-
-  useEffect(() => () => abortInFlight(), []);
-
-  // Initialize a fresh draft bound to one Vault ID whenever the dialog opens.
-  useEffect(() => {
-    if (open && !wasOpen.current) {
-      wasOpen.current = true;
-      const nextId = defaultVaultId(choices, initialVaultId);
-      const nextVault = choices.find((v) => v.id === nextId);
-      setBoundVaultId(nextId);
-      setBoundVaultLabel(nextVault?.display_name ?? "");
-      setVaultLost(!nextVault);
-      setF(blankServiceForm);
-      setAdvancedOpen(false);
-      setError(null);
-      setCreatedSsh(null);
-    } else if (!open && wasOpen.current) {
-      wasOpen.current = false;
-      abortInFlight();
-      setF(blankServiceForm);
-      setAdvancedOpen(false);
-      setError(null);
-      setVaultLost(false);
-      setCreatedSsh(null);
-    }
-  }, [open, choices, initialVaultId]);
-
-  // While open, never fall back to another Vault if the bound Vault disappears or changes.
-  const targetVault = useMemo(
-    () => (boundVaultId ? choices.find((v) => v.id === boundVaultId) ?? null : null),
-    [choices, boundVaultId],
+  const create = useDialogWrite(
+    async (signal) => {
+      if (!targetVault) throw new Error("The selected Vault is no longer available.");
+      return api.createService(targetVault.id, buildCreateServiceRequest(f), signal);
+    },
+    {
+      onDone: (r) => {
+        onCreated(r.service, { connectOAuth: r.service.auth_mode === "oauth21" });
+        if (r.service.service_kind !== "ssh_target") return onClose();
+        setF(blankServiceForm);
+        setCreatedSsh({ service: r.service, key: r.ssh_ca_public_key });
+      },
+      onAborted: onRefresh,
+      onRefreshVaults: onRefresh,
+    },
   );
 
+  // Nothing secret waits for a Vault that cannot take it, unless that is what a refused create
+  // just found out: then the form stays as it was submitted.
+  const unavailable = vaultLost || !targetVault.unlocked;
+  const refused = create.error !== null;
   useEffect(() => {
-    if (!open || createdSsh) return;
-    if (boundVaultId && !targetVault) {
-      abortInFlight();
-      setVaultLost(true);
-      setF((s) => ({ ...s, ...CLEARED_SECRETS }));
-      setError(null);
-    } else if (targetVault) {
-      setBoundVaultLabel(targetVault.display_name);
-    }
-  }, [open, createdSsh, boundVaultId, targetVault]);
+    if (unavailable && !refused) setF((s) => ({ ...s, ...CLEARED_SECRETS }));
+  }, [unavailable, refused]);
 
   const set = <K extends keyof ServiceForm>(k: K, v: ServiceForm[K]) => setF((s) => ({ ...s, [k]: v }));
   const change = (fields: Partial<ServiceForm>) => setF((s) => ({ ...s, ...fields }));
 
-  const selectVault = (nextId: string) => {
-    if (nextId === boundVaultId) return;
-    const nextVault = choices.find((v) => v.id === nextId);
-    if (!nextVault) return;
-    abortInFlight();
-    setBoundVaultId(nextVault.id);
-    setBoundVaultLabel(nextVault.display_name);
-    setVaultLost(false);
-    setError(null);
+  const selectVault = (id: string) => {
+    create.cancel();
+    setBound(vaults.find((v) => v.id === id));
     // Switching Vault boundary drops any sensitive fields typed for the previous Vault.
-    setF((s) => ({ ...s, ...CLEARED_SECRETS }));
+    change(CLEARED_SECRETS);
   };
 
   const selectKind = (nextKind: ServiceKind) => {
     if (nextKind === f.service_kind) return;
-    setF((s) => ({ ...s, service_kind: nextKind, ...CLEARED_SECRETS }));
+    change({
+      service_kind: nextKind,
+      ...CLEARED_SECRETS,
+      // A Login has no such option to show.
+      ...(nextKind === "generic_secret" ? { audit_redaction_mode: blankServiceForm.audit_redaction_mode } : {}),
+    });
   };
 
-  const selectMcpAuth = (nextAuth: McpAuthChoice) => {
-    if (nextAuth === f.auth) return;
-    setF((s) => ({ ...s, auth: nextAuth, ...CLEARED_SECRETS }));
+  /** Arrow keys choose among the kinds, as in any radio group. */
+  const onKindKey = (e: KeyboardEvent<HTMLElement>) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const index = SERVICE_KINDS.findIndex((k) => k.value === f.service_kind);
+    const next = (index + step + SERVICE_KINDS.length) % SERVICE_KINDS.length;
+    selectKind(SERVICE_KINDS[next]!.value);
+    e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')[next]?.focus();
   };
 
-  const selectHttpAuth = (nextAuth: HttpAuthChoice) => {
-    if (nextAuth === f.http_auth) return;
-    setF((s) => ({
-      ...s,
+  const selectMcpAuth = (nextAuth: McpAuthChoice) => change({ auth: nextAuth, ...CLEARED_SECRETS });
+
+  const selectHttpAuth = (nextAuth: HttpAuthChoice) =>
+    change({
       http_auth: nextAuth,
       ...CLEARED_SECRETS,
       ...(nextAuth !== "static_header" && nextAuth !== "oauth21" ? { cookie_name: "", placeholder: "" } : {}),
-    }));
+    });
+
+  const close = () => {
+    create.cancel();
+    onClose();
   };
 
   const kind = f.service_kind;
   const isHttp = kind === "http_upstream";
   const httpAuth = f.http_auth;
-  const isOAuth =
-    (kind === "mcp_remote" && (f.auth === "oauth_dcr" || f.auth === "oauth_static")) ||
-    (isHttp && httpAuth === "oauth21");
-
-  const close = () => {
-    wasOpen.current = false;
-    abortInFlight();
-    setF(blankServiceForm); // drops any typed secret
-    setAdvancedOpen(false);
-    setError(null);
-    setVaultLost(false);
-    setCreatedSsh(null);
-    onClose();
-  };
-
-  const runCreate = async () => {
-    if (vaultLost || !targetVault || targetVault.id !== boundVaultId) {
-      setError("The selected Vault is no longer available. Close this dialog and pick another Vault.");
-      return;
-    }
-    const attempt = ++attemptRef.current;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const submitVaultId = targetVault.id;
-    const connectOAuth = isOAuth;
-    let body: CreateServiceRequest;
-    try {
-      body = buildCreateServiceRequest(f);
-    } catch (e) {
-      setError(errorMessage(e));
-      return;
-    }
-    setPending(true);
-    setError(null);
-    try {
-      const r = await api.createService(submitVaultId, body, controller.signal);
-      if (attemptRef.current !== attempt || controller.signal.aborted) return;
-      abortRef.current = null;
-      setPending(false);
-      onCreated(r.service, { connectOAuth });
-      if (r.service.service_kind === "ssh_target") {
-        setF(blankServiceForm);
-        setAdvancedOpen(false);
-        setCreatedSsh({ service: r.service, key: r.ssh_ca_public_key });
-      } else {
-        close();
-      }
-    } catch (e) {
-      if (attemptRef.current !== attempt || controller.signal.aborted) return;
-      abortRef.current = null;
-      setPending(false);
-      setError(errorMessage(e));
-    }
-  };
+  const lockedOut = Boolean(targetVault && !targetVault.unlocked && storesCredential(f));
 
   if (createdSsh) {
     return (
       <Dialog
-        open={open}
-        onClose={close}
+        open
+        onClose={onClose}
         size="lg"
         title={`SSH CA ready for ${createdSsh.service.display_name}`}
         description="MAST generated an Ed25519 OpenSSH Certificate Authority. Trust it on your hosts."
-        footer={<Button variant="primary" onClick={close}>Done</Button>}
+        footer={<Button variant="primary" onClick={onClose}>Done</Button>}
       >
         <SshCaKeyPanel serviceId={createdSsh.service.id} initialKey={createdSsh.key} />
       </Dialog>
     );
   }
-
-  if (!open) return null;
 
   const advancedModified = hasAdvancedChanges(f);
   const advancedSummary =
@@ -415,47 +334,47 @@ export function AddServiceDialog({
           ? "Audit redaction"
           : "Notes, break-glass checkout";
 
-  const showVaultPicker = !vault && choices.length > 1 && !vaultLost;
+  const showVaultPicker = vaults.length > 1 && !vaultLost;
 
   return (
     <Dialog
-      open={open}
+      open
       onClose={close}
       size="lg"
       title="Add Service"
       description={
         vaultLost
-          ? `Draft target Vault${boundVaultLabel ? ` “${boundVaultLabel}”` : ""} is no longer editable.`
+          ? `Draft target Vault${boundLabel ? ` “${boundLabel}”` : ""} is no longer editable.`
           : showVaultPicker
             ? "Choose a Service kind and target Vault to store and broker its Credential."
-            : `Register a Service and Credential inside ${targetVault?.display_name ?? boundVaultLabel}.`
+            : `Register a Service and Credential inside ${boundLabel}.`
       }
     >
       <ActionForm
-        action={{ run: runCreate, pending, error }}
-        submit={isOAuth ? "Save & Connect OAuth 2.1" : "Add Service"}
-        disabled={vaultLost || !targetVault}
+        action={create}
+        submit={isOAuth(f) ? "Save & Connect OAuth 2.1" : "Add Service"}
+        disabled={vaultLost || lockedOut}
         onCancel={close}
         className="grid sm:grid-cols-2"
       >
         {vaultLost && (
           <Alert tone="danger" title="Target Vault unavailable" className="sm:col-span-2">
-            You no longer have permission to add Services to{" "}
-            {boundVaultLabel ? `“${boundVaultLabel}”` : "the selected Vault"}. Sensitive fields were cleared so nothing
-            is saved to a different Vault. Close this dialog to start over.
+            You can no longer add Services to {boundLabel ? `“${boundLabel}”` : "the selected Vault"}, and nothing is
+            saved to a different Vault instead. Close this dialog to start over.
           </Alert>
         )}
 
         <fieldset disabled={vaultLost} className="contents">
         <fieldset className="sm:col-span-2">
           <legend className="mb-1.5 text-xs font-medium text-muted">What are you adding?</legend>
-          <div role="radiogroup" aria-label="Service kind" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div role="radiogroup" aria-label="Service kind" onKeyDown={onKindKey} className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {SERVICE_KINDS.map(({ value, label, hint, icon: Icon }) => (
               <button
                 key={value}
                 type="button"
                 role="radio"
                 aria-checked={kind === value}
+                tabIndex={kind === value ? 0 : -1}
                 onClick={() => selectKind(value)}
                 className={cn(
                   "flex min-w-0 flex-col items-start gap-1 rounded-sm border px-3 py-2 text-left text-sm transition-colors",
@@ -476,9 +395,9 @@ export function AddServiceDialog({
           <Field label="Vault" className="sm:col-span-2">
             {(id) => (
               <Select id={id} value={targetVault.id} onChange={(e) => selectVault(e.target.value)}>
-                {choices.map((v) => (
+                {vaults.map((v) => (
                   <option key={v.id} value={v.id}>
-                    {v.display_name}
+                    {vaultDisplayLabel(v, vaults)}
                     {v.unlocked ? "" : " (locked)"}
                   </option>
                 ))}
@@ -489,7 +408,10 @@ export function AddServiceDialog({
 
         {targetVault && !targetVault.unlocked && (
           <Alert tone="warning" className="sm:col-span-2">
-            Vault “{targetVault.display_name}” is locked. Unlock it on the Vaults page before storing encrypted Credentials.
+            Vault “{boundLabel}” is locked.{" "}
+            {lockedOut
+              ? "Unlock it on the Vaults page before storing encrypted Credentials."
+              : "You can save this Service now, but have to unlock the Vault before connecting OAuth 2.1."}
           </Alert>
         )}
 

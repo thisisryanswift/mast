@@ -1,11 +1,11 @@
 import type { VaultDto, VaultMemberRole } from "./types";
 
 /**
- * The caller's role on a Vault. Servers predating Shared Vaults omit `my_role`; they only
- * list Vaults the caller owns. UI gating is cosmetic — the server enforces every role.
+ * The caller's role on a Vault. One that is missing or unknown counts as the least. UI gating is
+ * cosmetic — the server enforces every role.
  */
 export function vaultRole(v: Pick<VaultDto, "my_role">): VaultMemberRole {
-  return v.my_role ?? "owner";
+  return v.my_role === "owner" || v.my_role === "editor" ? v.my_role : "member";
 }
 
 /** Owners manage membership, keys and Vault deletion. */

@@ -45,6 +45,20 @@ export function LoadedList<T>({
   );
 }
 
+/** Says that loading failed, above whatever there still is to show. */
+export function LoadError({ title, error, onRetry }: { title?: string; error: string; onRetry: () => void }) {
+  return (
+    <Alert tone="danger" title={title} className="mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span>{error}</span>
+        <Button size="sm" onClick={onRetry}>
+          Retry
+        </Button>
+      </div>
+    </Alert>
+  );
+}
+
 /** Stands in for a section whose `resource` has no data yet, with a retry if loading failed. */
 export function NotLoaded({ what, resource }: { what: string; resource: Pick<Resource<unknown>, "loading" | "error" | "reload"> }) {
   if (resource.loading || !resource.error) return <Loading what={what} />;

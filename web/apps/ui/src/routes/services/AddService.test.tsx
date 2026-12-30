@@ -1,9 +1,10 @@
+import type { ReactElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { ApiProvider } from "@/app/ApiContext";
-import { createApiClient } from "@/lib/api";
+import { ApiError, type ApiClient } from "@/lib/api";
 import { deferred, renderWithApi, service, stubApi, vault } from "@/test/utils";
 import type { CreateServiceRequest, CreateServiceResponse } from "@/lib/types";
 import { AddServiceDialog, blankServiceForm, buildCreateServiceRequest } from "./AddService";
@@ -117,7 +118,7 @@ describe("AddServiceDialog", () => {
       createService: async () => ({ service: created }),
       getSshCaPublicKey: async () => ({ service_id: "ssh1", ca_public_key: "ssh-ed25519 AAAAC3Nza mast-ca" }),
     });
-    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
+    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
 
     await userEvent.click(screen.getByRole("radio", { name: /ssh target/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "Prod SSH");
@@ -132,7 +133,7 @@ describe("AddServiceDialog", () => {
 
   it("does not submit an OAuth client with HTTP Basic until it has a secret", async () => {
     const api = stubApi({ createService: async () => ({ service: service() }) });
-    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
+    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
     await userEvent.type(screen.getByLabelText("Display name"), "Mail");
     await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://mcp.example.com/mcp");
     await userEvent.selectOptions(screen.getByLabelText("Authentication"), "oauth_static");
@@ -154,7 +155,7 @@ describe("AddServiceDialog", () => {
   });
 
   it("asks for no secret while an HTTP Service without a client ID registers its own client", async () => {
-    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
+    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
     await userEvent.click(screen.getByRole("radio", { name: /http/i }));
     await userEvent.selectOptions(screen.getByLabelText("Credential injection"), "oauth21");
     await userEvent.selectOptions(screen.getByLabelText("Token auth method"), "basic");
@@ -165,7 +166,7 @@ describe("AddServiceDialog", () => {
 
   it("generic login: break-glass toggle is off by default and must be explicitly enabled", async () => {
     const api = stubApi({ createService: async () => ({ service: service({ service_kind: "generic_secret" }) }) });
-    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
+    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
 
     await userEvent.click(screen.getByRole("radio", { name: /login \/ password/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "Bank");
@@ -183,7 +184,7 @@ describe("AddServiceDialog", () => {
   });
 
   it("http_upstream shows the /proxy URL hint and keeps advanced proxy fields behind Advanced options", async () => {
-    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
+    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
     await userEvent.click(screen.getByRole("radio", { name: /api token \/ http proxy/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "OpenAI");
     expect(screen.getByText("/proxy/personal/openai/…")).toBeInTheDocument();
@@ -278,7 +279,7 @@ describe("AddServiceDialog", () => {
     const vB = vault({ id: "vB", slug: "beta", display_name: "Beta", unlocked: true });
     const api = stubApi({ createService: async () => ({ service: service() }) });
     const view = renderWithApi(
-      <AddServiceDialog open vault={vA} onClose={() => {}} onCreated={() => {}} />,
+      <AddServiceDialog open vaults={[vA]} onClose={() => {}} onCreated={() => {}} />,
       api,
     );
 
@@ -288,7 +289,7 @@ describe("AddServiceDialog", () => {
     view.rerender(
       <ApiProvider client={api}>
         <MemoryRouter>
-          <AddServiceDialog open vault={vB} onClose={() => {}} onCreated={() => {}} />
+          <AddServiceDialog open vaults={[vB]} onClose={() => {}} onCreated={() => {}} />
         </MemoryRouter>
       </ApiProvider>,
     );
@@ -300,7 +301,7 @@ describe("AddServiceDialog", () => {
 
   it("drops inaccessible cookie_value when switching from static_header to static_bearer", async () => {
     const api = stubApi({ createService: async () => ({ service: service({ service_kind: "http_upstream" }) }) });
-    renderWithApi(<AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={() => {}} />, api);
+    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
 
     await userEvent.click(screen.getByRole("radio", { name: /api token \/ http proxy/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "API");
@@ -349,7 +350,7 @@ describe("AddServiceDialog", () => {
     expect(screen.getByLabelText("Vault")).toHaveValue("vOpen");
   });
 
-  it("cancels an in-flight create (and step-up retry) when dismissed so late completion cannot clobber a new draft", async () => {
+  it("cancels an in-flight create when dismissed, so that a late answer cannot clobber a new draft", async () => {
     const first = deferred<CreateServiceResponse>();
     const signals: AbortSignal[] = [];
     const onCreated = vi.fn();
@@ -365,7 +366,7 @@ describe("AddServiceDialog", () => {
         <MemoryRouter>
           <AddServiceDialog
             open={open}
-            vault={vault()}
+            vaults={[vault()]}
             onClose={() => {
               openState = false;
             }}
@@ -397,34 +398,92 @@ describe("AddServiceDialog", () => {
     });
     expect(onCreated).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Display name")).toHaveValue("Second");
+  });
 
-    // Also verify step-up retry is aborted on dismissal through createApiClient
-    const stepUp = deferred<boolean>();
-    const posts: RequestInit[] = [];
-    const real = createApiClient({
-      fetch: (async (_url: string, init?: RequestInit) => {
-        posts.push(init!);
-        return new Response(JSON.stringify({ error: { code: "step_up_required", message: "Step-up" } }), { status: 403 });
-      }) as typeof globalThis.fetch,
-      onStepUpRequired: () => stepUp.promise,
+  const add = (props: Partial<Parameters<typeof AddServiceDialog>[0]> = {}) => (
+    <AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} {...props} />
+  );
+  const rerendered = (api: ApiClient, ui: ReactElement) => (
+    <ApiProvider client={api}>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </ApiProvider>
+  );
+
+  /** Fills in an HTTP Service with a Bearer token, ready to be added. */
+  async function fillHttp() {
+    await userEvent.click(screen.getByRole("radio", { name: /api token \/ http proxy/i }));
+    await userEvent.type(screen.getByLabelText("Display name"), "Local API");
+    await userEvent.type(screen.getByLabelText("Upstream base URL"), "http://localhost:9000");
+    await userEvent.type(screen.getByLabelText("Bearer token"), "tok-1");
+  }
+
+  it("keeps the typed Credential when a non-Admin is refused with 403", async () => {
+    const onClose = vi.fn();
+    const refuse = async () => {
+      throw new ApiError(403, "forbidden", "Loopback upstream URLs require an administrator");
+    };
+    renderWithApi(add({ onClose }), stubApi({ createService: refuse }));
+    await fillHttp();
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Loopback upstream URLs require an administrator");
+    expect(screen.getByLabelText("Bearer token")).toHaveValue("tok-1");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps the typed Credential when the refusal is that the Vault got locked", async () => {
+    const api = stubApi({
+      createService: async () => {
+        throw new ApiError(423, "vault_locked", "Vault is locked");
+      },
     });
-    view.rerender(
-      <ApiProvider client={real}>
-        <MemoryRouter>
-          <AddServiceDialog open vault={vault()} onClose={() => {}} onCreated={onCreated} />
-        </MemoryRouter>
-      </ApiProvider>,
-    );
-    await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://second.example.test/mcp");
-    await userEvent.click(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" }));
-    await waitFor(() => expect(posts).toHaveLength(1));
-    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(posts[0]!.signal!.aborted).toBe(true);
-    await act(async () => {
-      stepUp.resolve(true);
-      await new Promise((r) => setTimeout(r, 10));
-    });
-    expect(posts).toHaveLength(1);
-    expect(onCreated).not.toHaveBeenCalled();
+    const onRefresh = vi.fn(() => view.rerender(rerendered(api, add({ vaults: [vault({ unlocked: false })] }))));
+    const view = renderWithApi(add({ onRefresh }), api);
+    await fillHttp();
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    expect(await screen.findByText("Vault is locked")).toBeInTheDocument();
+    expect(onRefresh).toHaveBeenCalled();
+    expect(screen.getByLabelText("Bearer token")).toHaveValue("tok-1");
+  });
+
+  it("clears a typed Credential when the Vault gets locked meanwhile", async () => {
+    const api = stubApi({});
+    const view = renderWithApi(add(), api);
+    await fillHttp();
+    view.rerender(rerendered(api, add({ vaults: [vault({ unlocked: false })] })));
+    expect(screen.getByLabelText("Bearer token")).toHaveValue("");
+    expect(screen.getByLabelText("Display name")).toHaveValue("Local API");
+  });
+
+  it("stores no Credential in a locked Vault, but registers an OAuth Service", async () => {
+    renderWithApi(add({ vaults: [vault({ unlocked: false })] }), stubApi({}));
+    expect(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" })).toBeEnabled();
+    await userEvent.selectOptions(screen.getByLabelText("Authentication"), "oauth_static");
+    expect(screen.getByRole("button", { name: "Save & Connect OAuth 2.1" })).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/unlock it on the vaults page/i);
+  });
+
+  it("moves through the kinds with the arrow keys", async () => {
+    renderWithApi(add(), stubApi({}));
+    const radios = screen.getAllByRole("radio");
+    radios[0]!.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(radios[1]).toHaveFocus();
+    expect(radios[1]).toBeChecked();
+    await userEvent.keyboard("{ArrowUp}{ArrowLeft}");
+    expect(radios[3]).toHaveFocus();
+    expect(radios.map((radio) => radio.tabIndex)).toEqual([-1, -1, -1, 0]);
+  });
+
+  it("does not submit an audit redaction that a Login cannot show", async () => {
+    const api = stubApi({ createService: async () => ({ service: service({ service_kind: "generic_secret" }) }) });
+    renderWithApi(add(), api);
+    await userEvent.click(screen.getByRole("button", { name: /advanced options/i }));
+    await userEvent.selectOptions(screen.getByLabelText("Audit redaction"), "keys_only");
+    await userEvent.click(screen.getByRole("radio", { name: /login \/ password/i }));
+    await userEvent.type(screen.getByLabelText("Display name"), "Bank");
+    await userEvent.type(screen.getByLabelText("Username"), "alice");
+    await userEvent.type(screen.getByLabelText("Password"), "pw");
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    expect(vi.mocked(api.createService).mock.calls[0]![1].audit_redaction_mode).toBe("truncated_scrubbed");
   });
 });

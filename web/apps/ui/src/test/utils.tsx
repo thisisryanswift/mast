@@ -139,6 +139,7 @@ export function vault(over: Partial<VaultDto> = {}): VaultDto {
     unlocked: true,
     service_count: 2,
     kek_version: 1,
+    my_role: "owner",
     created_at: 1_700_000_000_000,
     ...over,
   };

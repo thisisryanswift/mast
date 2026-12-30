@@ -9,7 +9,6 @@ import { Field, Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
 import { splitList } from "@/lib/format";
-import { useAction } from "@/lib/hooks";
 import type {
   AuditRedactionMode,
   McpTransport,
@@ -18,6 +17,7 @@ import type {
   RotateCredentialRequest,
   ServiceDto,
 } from "@/lib/types";
+import { useDialogWrite } from "@/lib/useDialogWrite";
 import { BreakGlassToggle } from "./AddService";
 import { OAuthClientFields, patchOAuthClientInput } from "./OAuthClientFields";
 import { SshCaKeyPanel } from "./SshCaKey";
@@ -33,19 +33,17 @@ export function rotationKind(s: ServiceDto): RotationKind {
   return null; // oauth21 → Reconnect; none → nothing to rotate
 }
 
-export function EditServiceDialog({
-  service,
-  onClose,
-  onSaved,
-  onReloaded,
-}: {
-  service: ServiceDto | null;
+type EditServiceProps = {
   onClose: () => void;
   /** The list has a newer version of a Service. */
   onSaved: (s: ServiceDto) => void;
   /** Edit this version of the Service instead of the one opened. */
   onReloaded: (s: ServiceDto) => void;
-}) {
+  /** A save was cancelled, or refused because the Service is gone or its Vault locked. */
+  onRefresh?: () => void;
+};
+
+export function EditServiceDialog({ service, onReloaded, ...props }: EditServiceProps & { service: ServiceDto | null }) {
   const [reloads, setReloads] = useState(0);
   // Unmount inner panel when closed so typed secrets never persist in React state across closes.
   if (!service) return null;
@@ -53,8 +51,7 @@ export function EditServiceDialog({
     <EditServicePanel
       key={`${service.id}:${reloads}`}
       service={service}
-      onClose={onClose}
-      onSaved={onSaved}
+      {...props}
       onReloaded={(s) => {
         setReloads((n) => n + 1);
         onReloaded(s);
@@ -68,12 +65,8 @@ function EditServicePanel({
   onClose,
   onSaved,
   onReloaded,
-}: {
-  service: ServiceDto;
-  onClose: () => void;
-  onSaved: (s: ServiceDto) => void;
-  onReloaded: (s: ServiceDto) => void;
-}) {
+  onRefresh,
+}: EditServiceProps & { service: ServiceDto }) {
   const api = useApi();
   const oauthPanelId = useId();
   const initialOAuth = service.oauth_client;
@@ -98,7 +91,7 @@ function EditServicePanel({
     issuer: initialOAuth?.issuer ?? "",
   });
 
-  // A save is for the draft it was started with: every input and every way out takes it back.
+  // A save is for the draft it was started with: every input takes it back.
   const saving = useRef<AbortController | null>(null);
   const input = (change: Partial<typeof f>) => {
     saving.current?.abort();
@@ -109,14 +102,12 @@ function EditServicePanel({
     closed.current = false;
     return () => {
       closed.current = true;
-      saving.current?.abort();
     };
   }, []);
 
   const close = () => {
     closed.current = true;
-    saving.current?.abort();
-    setF((s) => ({ ...s, client_secret: "" }));
+    save.cancel();
     onClose();
   };
 
@@ -199,34 +190,41 @@ function EditServicePanel({
   }
   const preview = useEditPreview(service, edit, () => saving.current?.abort());
 
-  const save = useAction(async () => {
-    if (incomplete) throw incomplete;
-    if (!edit) return close();
-    const controller = new AbortController();
-    const { signal } = controller;
-    saving.current?.abort();
-    saving.current = controller;
-    let sent = false;
-    try {
-      await preview.review();
-      signal.throwIfAborted();
-      sent = true;
-      const body = { ...edit, expected_service_revision: service.service_revision };
-      const saved = await api.patchService(service.id, body, signal);
-      signal.throwIfAborted();
-      onSaved(saved.service);
-    } catch (e) {
-      if (closed.current) return;
-      const reason = preview.refused(e, sent);
-      if (reason !== e || !signal.aborted) throw reason;
-      throw new Error(
-        sent
-          ? "This save was stopped, because the form changed. If it had reached the server already, the earlier values may be saved."
-          : "Nothing was saved, because the form changed while its impact was checked. Save again.",
-      );
-    }
-    close();
-  });
+  const save = useDialogWrite(
+    async (cancelled) => {
+      if (incomplete) throw incomplete;
+      if (!edit) return null;
+      const draft = new AbortController();
+      saving.current = draft;
+      const signal = AbortSignal.any([cancelled, draft.signal]);
+      let sent = false;
+      try {
+        await preview.review();
+        signal.throwIfAborted();
+        sent = true;
+        const body = { ...edit, expected_service_revision: service.service_revision };
+        const saved = await api.patchService(service.id, body, signal);
+        signal.throwIfAborted();
+        return saved.service;
+      } catch (e) {
+        const reason = preview.refused(e, sent);
+        if (reason !== e || !draft.signal.aborted) throw reason;
+        throw new Error(
+          sent
+            ? "This save was stopped, because the form changed. If it had reached the server already, the earlier values may be saved."
+            : "Nothing was saved, because the form changed while its impact was checked. Save again.",
+        );
+      }
+    },
+    {
+      onDone: (saved) => {
+        if (saved) onSaved(saved);
+        close();
+      },
+      onAborted: onRefresh,
+      onRefreshVaults: onRefresh,
+    },
+  );
 
   const reloads = useRef(0);
   const reload = async () => {
@@ -418,55 +416,51 @@ function rotationRequest(
   }
 }
 
-export function RotateCredentialDialog({
-  service,
-  onClose,
-  onRotated,
-}: {
-  service: ServiceDto | null;
+type RotateCredentialProps = {
   onClose: () => void;
   onRotated: (s: ServiceDto) => void;
-}) {
+  /** A rotation was cancelled, or refused because the Service is gone or its Vault locked. */
+  onRefresh?: () => void;
+};
+
+export function RotateCredentialDialog({ service, ...props }: RotateCredentialProps & { service: ServiceDto | null }) {
+  const kind = service && rotationKind(service);
+  // Unmounted when closed, so that neither typed secrets nor a new CA key outlive the dialog.
+  return kind && <RotateCredential key={service.id} service={service} kind={kind} {...props} />;
+}
+
+function RotateCredential({
+  service,
+  kind,
+  onClose,
+  onRotated,
+  onRefresh,
+}: RotateCredentialProps & { service: ServiceDto; kind: NonNullable<RotationKind> }) {
   const api = useApi();
-  const [f, setF] = useState(blankRotation);
-  const [newKey, setNewKey] = useState<string | null>(null);
-  const kind = service ? rotationKind(service) : null;
-
-  const rotate = useAction(async () => {
-    if (!service || !kind) return;
-    const r = await api.rotateCredential(service.id, rotationRequest(service, kind, f));
-    onRotated(r.service);
-    if (kind === "ssh_ca") {
-      setF(blankRotation);
-      setNewKey(r.ssh_ca_public_key ?? "");
-    } else {
-      close();
-    }
+  const [f, setF] = useState({
+    ...blankRotation,
+    header_name: service.static_header_name ?? (service.auth_mode === "static_header" ? "X-API-Key" : ""),
+    url: service.upstream_url ?? "",
+    allow_break_glass_checkout: service.allow_break_glass_checkout ?? false,
   });
-  const { setError } = rotate;
+  const [newKey, setNewKey] = useState<string | null>(null);
 
-  useEffect(() => {
-    setF({
-      ...blankRotation,
-      header_name: service?.static_header_name ?? (service?.auth_mode === "static_header" ? "X-API-Key" : ""),
-      url: service?.upstream_url ?? "",
-      allow_break_glass_checkout: service?.allow_break_glass_checkout ?? false,
-    });
-    setError(null);
-    setNewKey(null);
-  }, [service, setError]);
-
-  const close = () => {
-    setF(blankRotation); // drop typed secrets
-    setNewKey(null);
-    onClose();
-  };
-
-  if (!service || !kind) return null;
+  const rotate = useDialogWrite(
+    (signal) => api.rotateCredential(service.id, rotationRequest(service, kind, f), signal),
+    {
+      onDone: (r) => {
+        onRotated(r.service);
+        if (kind === "ssh_ca") setNewKey(r.ssh_ca_public_key ?? "");
+        else onClose();
+      },
+      onAborted: onRefresh,
+      onRefreshVaults: onRefresh,
+    },
+  );
 
   if (newKey !== null) {
     return (
-      <Dialog open onClose={close} size="lg" title="New SSH CA generated" footer={<Button variant="primary" onClick={close}>Done</Button>}>
+      <Dialog open onClose={onClose} size="lg" title="New SSH CA generated" footer={<Button variant="primary" onClick={onClose}>Done</Button>}>
         <Alert tone="warning" className="mb-3">Replace the old CA key on every host — certificates from the previous CA are no longer issued.</Alert>
         <SshCaKeyPanel serviceId={service.id} initialKey={newKey || undefined} />
       </Dialog>
@@ -476,13 +470,13 @@ export function RotateCredentialDialog({
   const set = <K extends keyof typeof blankRotation>(k: K, v: (typeof blankRotation)[K]) => setF((s) => ({ ...s, [k]: v }));
 
   return (
-    <Dialog open onClose={close} title={kind === "ssh_ca" ? "Regenerate SSH CA" : "Rotate Credential"} description={`${service.display_name} · encrypted at rest; the old value is discarded.`}>
+    <Dialog open onClose={onClose} title={kind === "ssh_ca" ? "Regenerate SSH CA" : "Rotate Credential"} description={`${service.display_name} · encrypted at rest; the old value is discarded.`}>
       <ActionForm
         action={rotate}
         submit={<><RotateCcw className="h-4 w-4" /> {kind === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}</>}
         variant={kind === "ssh_ca" ? "warning" : "primary"}
         disabled={kind === "ssh_ca" && !f.confirm_ssh}
-        onCancel={close}
+        onCancel={onClose}
       >
         {kind === "ssh_ca" && (
           <>

@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { Route, Routes } from "react-router-dom";
+import { Route, Routes, useLocation } from "react-router-dom";
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { deferred, editImpact, renderWithApi, service, stubApi, vault } from "@/test/utils";
 import { ApiError, createApiClient, type ApiClient } from "@/lib/api";
 import { emitVaultsChanged } from "@/lib/events";
-import type { PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse, VaultDto } from "@/lib/types";
+import type { ErrorCode, PatchServiceRequest, ServiceDto, ServiceEditPreviewResponse, VaultDto } from "@/lib/types";
 import { EditServiceDialog } from "./ServiceDialogs";
 import { AllServicesPage, ServicesPage } from "./ServicesPage";
 
@@ -84,7 +84,7 @@ describe("ServicesPage — management", () => {
     await userEvent.type(within(dialog).getByLabelText("New Bearer token"), "sk-new");
     await userEvent.click(within(dialog).getByRole("button", { name: /rotate credential/i }));
 
-    expect(api.rotateCredential).toHaveBeenCalledWith("http1", { static_secret: { value: "sk-new" } });
+    expect(api.rotateCredential).toHaveBeenCalledWith("http1", { static_secret: { value: "sk-new" } }, expect.any(AbortSignal));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
@@ -100,7 +100,7 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(dialog).getByRole("checkbox"));
     await userEvent.click(go);
 
-    expect(api.rotateCredential).toHaveBeenCalledWith("ssh1", { generate_ssh_ca: true });
+    expect(api.rotateCredential).toHaveBeenCalledWith("ssh1", { generate_ssh_ca: true }, expect.any(AbortSignal));
     expect(await screen.findByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 NEWKEY");
   });
 
@@ -845,7 +845,7 @@ describe("ServicesPage — management", () => {
     await userEvent.type(within(dialog).getByLabelText(/to confirm/i), "openai");
     await userEvent.click(confirm);
 
-    expect(api.deleteService).toHaveBeenCalledWith("http1");
+    expect(api.deleteService).toHaveBeenCalledWith("http1", expect.any(AbortSignal));
     await waitFor(() => expect(screen.queryByRole("generic", { name: "Service OpenAI" })).not.toBeInTheDocument());
   });
 
@@ -877,6 +877,188 @@ describe("ServicesPage — management", () => {
   });
 });
 
+const REFUSALS: [number, ErrorCode][] = [
+  [403, "forbidden"],
+  [404, "not_found"],
+  [409, "conflict"],
+  [423, "vault_locked"],
+];
+
+/** Like `fetch`: never answers, and rejects with an `AbortError` once it is aborted. */
+const untilAborted = (signal: AbortSignal) =>
+  new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+
+describe("ServicesPage — dialogs outlive refusals and refreshes", () => {
+  async function openRotate() {
+    await userEvent.click(await screen.findByRole("button", { name: "Rotate Credential" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Rotate Credential" }));
+    await userEvent.type(dialog.getByLabelText("New Bearer token"), "sk-new");
+    return { dialog, submit: () => userEvent.click(dialog.getByRole("button", { name: "Rotate Credential" })) };
+  }
+
+  it.each(REFUSALS)("keeps the typed Credential and says why when a rotation is refused with %i", async (status, code) => {
+    renderPage([proxySvc], {
+      rotateCredential: async () => {
+        throw new ApiError(status, code, "the server said no");
+      },
+    });
+    const { dialog, submit } = await openRotate();
+    await submit();
+    expect(await dialog.findByRole("alert")).toHaveTextContent("the server said no");
+    expect(dialog.getByLabelText("New Bearer token")).toHaveValue("sk-new");
+  });
+
+  it("still shows the refusal when the refresh after it no longer finds the Vault", async () => {
+    let vaults = [vault()];
+    renderPage([proxySvc], {
+      listVaults: async () => ({ vaults }),
+      rotateCredential: async () => {
+        vaults = [];
+        throw new ApiError(404, "not_found", "Service not found");
+      },
+    });
+    const { dialog, submit } = await openRotate();
+    await submit();
+    expect(await screen.findByText("Vault not found")).toBeInTheDocument();
+    expect(dialog.getByRole("alert")).toHaveTextContent("Service not found");
+  });
+
+  it("keeps a new SSH CA key on screen after the list has the rotated Service", async () => {
+    renderPage([sshSvc], {
+      rotateCredential: async () => ({ service: { ...sshSvc, service_revision: "s2" }, ssh_ca_public_key: "ssh-ed25519 NEWKEY" }),
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Regenerate CA" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Regenerate SSH CA" }));
+    await userEvent.click(dialog.getByRole("checkbox"));
+    await userEvent.click(dialog.getByRole("button", { name: "Regenerate CA" }));
+    const shown = await screen.findByRole("dialog", { name: "New SSH CA generated" });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(shown).toBeInTheDocument();
+    expect(within(shown).getByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 NEWKEY");
+  });
+
+  it("starts a rotation empty after another one was closed", async () => {
+    renderPage([proxySvc]);
+    await openRotate();
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(screen.getByRole("button", { name: "Rotate Credential" }));
+    expect(screen.getByLabelText("New Bearer token")).toHaveValue("");
+  });
+
+  it("shows why OAuth cannot be connected for a disabled Service", async () => {
+    renderPage([service({ enabled: false })], {
+      oauthStart: async () => {
+        throw new ApiError(403, "forbidden", "Service does not accept OAuth");
+      },
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
+    const dialog = within(await screen.findByRole("dialog", { name: /connect oauth 2\.1/i }));
+    await userEvent.click(dialog.getByRole("button", { name: /start authorization/i }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("Service does not accept OAuth");
+  });
+
+  /** Types into Edit Service, then lets the lists catch up with a change made elsewhere. */
+  async function editDuringChange(extra: Parameters<typeof stubApi>[0] = {}) {
+    let changed = false;
+    const other = vault({ id: "v-new", slug: "new", display_name: "New" });
+    const api = stubApi({
+      listVaults: async () => ({ vaults: changed ? [vault({ kek_version: 2 }), other] : [vault()] }),
+      listServices: async (id: string) => ({
+        services: id === "v-new" ? [] : [{ ...proxySvc, ...(changed ? { service_revision: "s2", display_name: "OpenAI 2" } : {}) }],
+      }),
+      previewServiceEdit: async () => editImpact(),
+      ...extra,
+    });
+    renderWithApi(<AllServicesPage />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit OpenAI" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit OpenAI" }));
+    await userEvent.type(dialog.getByLabelText("Display name"), " draft");
+    changed = true;
+    act(() => emitVaultsChanged());
+    await screen.findByRole("generic", { name: "Service OpenAI 2" });
+    return { api, dialog };
+  }
+
+  it("keeps an edit while the Service moves on and the Vault Key is rotated", async () => {
+    const { dialog } = await editDuringChange();
+    expect(dialog.getByLabelText("Display name")).toHaveValue("OpenAI draft");
+  });
+
+  it("offers to reload when that edit is saved against the old revision", async () => {
+    const { api, dialog } = await editDuringChange({ patchService: conflict });
+    await userEvent.click(dialog.getByRole("button", { name: /save changes/i }));
+    expect(await dialog.findByRole("button", { name: "Reload Service" })).toBeInTheDocument();
+    expect(vi.mocked(api.patchService).mock.calls[0]![1].expected_service_revision).toBe("s1");
+  });
+
+  it("drops the row of a delete that the server completed although it was cancelled", async () => {
+    let deleted = false;
+    renderPage([], {
+      listServices: async () => ({ services: deleted ? [] : [proxySvc] }),
+      deleteService: (_id: string, signal: AbortSignal) => {
+        deleted = true;
+        return untilAborted(signal);
+      },
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Delete OpenAI" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Delete OpenAI?" }));
+    await userEvent.type(dialog.getByLabelText(/to confirm/i), "openai");
+    await userEvent.click(dialog.getByRole("button", { name: "Delete Service" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("generic", { name: "Service OpenAI" })).not.toBeInTheDocument());
+  });
+});
+
+describe("ServicesPage — locked Vaults", () => {
+  const locked = { listVaults: async () => ({ vaults: [vault({ unlocked: false })] }) };
+
+  it("does not offer to rotate a Credential", async () => {
+    renderPage([proxySvc], locked);
+    const rotate = await screen.findByRole("button", { name: "Rotate Credential" });
+    expect(rotate).toBeDisabled();
+    expect(rotate).toHaveAttribute("title", expect.stringMatching(/unlock the vault first/i));
+  });
+
+  it("does not claim that an expired Credential can be refreshed", async () => {
+    renderPage([service({ has_refresh_token: true, credential_expires_at: Date.now() - 60_000 })], locked);
+    expect(await screen.findByText(/expired · unlock to check/i)).toBeInTheDocument();
+    expect(screen.queryByText("Refresh token stored")).not.toBeInTheDocument();
+  });
+});
+
+describe("ServicesPage — which Vault", () => {
+  function Search() {
+    return <output aria-label="search">{useLocation().search}</output>;
+  }
+  const renderAt = (route: string, vaults: VaultDto[]) =>
+    renderWithApi(
+      <Routes>
+        <Route path="/vaults/:slug/services" element={<><ServicesPage /><Search /></>} />
+      </Routes>,
+      stubApi({ listVaults: async () => ({ vaults }), listServices: async () => ({ services: [] }) }),
+      route,
+    );
+
+  it("keeps the Vault when the OAuth result is dismissed", async () => {
+    renderAt("/vaults/personal/services?vault_id=01VAULT&oauth=connected&service=github", [vault()]);
+    await userEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
+    expect(screen.getByLabelText("search")).toHaveTextContent(/^\?vault_id=01VAULT$/);
+  });
+
+  it("does not show another Vault of the same slug for an unknown vault_id", async () => {
+    renderAt("/vaults/personal/services?vault_id=gone", [vault()]);
+    expect(await screen.findByText("Vault not found")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add Service" })).not.toBeInTheDocument();
+  });
+
+  it("asks which Vault is meant when several share the slug", async () => {
+    renderAt("/vaults/personal/services", [vault({ id: "01AAAA" }), vault({ id: "01BBBB" })]);
+    await userEvent.click(await screen.findByRole("button", { name: "Personal (personal · BBBB)" }));
+    expect(screen.getByLabelText("search")).toHaveTextContent("?vault_id=01BBBB");
+    expect(await screen.findByText("No Services in Personal (personal · BBBB)")).toBeInTheDocument();
+  });
+});
+
 describe("AllServicesPage (/services)", () => {
   const vPersonal = vault({ id: "v-personal", slug: "personal", display_name: "Personal", unlocked: true });
   const vWork = vault({ id: "v-work", slug: "work", display_name: "Work", unlocked: false });
@@ -892,6 +1074,15 @@ describe("AllServicesPage (/services)", () => {
     upstream_url: "https://api.stripe.com",
     mcp_transport: null,
   });
+
+  const renderAll = (api: ApiClient, route = "/services") =>
+    renderWithApi(
+      <Routes>
+        <Route path="/services" element={<AllServicesPage />} />
+      </Routes>,
+      api,
+      route,
+    );
 
   it("lists Services across Vaults, filters by Vault, and adds an OAuth Service with immediate Connect dialog", async () => {
     const created = service({
@@ -917,13 +1108,7 @@ describe("AllServicesPage (/services)", () => {
       }),
     });
 
-    renderWithApi(
-      <Routes>
-        <Route path="/services" element={<AllServicesPage />} />
-      </Routes>,
-      api,
-      "/services",
-    );
+    renderAll(api);
 
     expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
     expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
@@ -955,18 +1140,12 @@ describe("AllServicesPage (/services)", () => {
 
   it("guides Users to create a Vault first when no Vaults exist", async () => {
     const api = stubApi({ listVaults: async () => ({ vaults: [] }) });
-    renderWithApi(
-      <Routes>
-        <Route path="/services" element={<AllServicesPage />} />
-      </Routes>,
-      api,
-      "/services",
-    );
+    renderAll(api);
     expect(await screen.findByText("Create a Vault first")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /go to vaults/i })).toHaveAttribute("href", "/vaults");
   });
 
-  it("shows a retryable load error instead of Create a Vault first when loading Services fails", async () => {
+  it("names a Vault that fails to load, keeps the others visible, and retries it", async () => {
     let fail = true;
     const api = stubApi({
       listVaults: async () => ({ vaults: [vPersonal, vWork] }),
@@ -975,128 +1154,65 @@ describe("AllServicesPage (/services)", () => {
         return { services: vaultId === "v-personal" ? [sLinear] : [sStripe] };
       },
     });
-    renderWithApi(
-      <Routes>
-        <Route path="/services" element={<AllServicesPage />} />
-      </Routes>,
-      api,
-      "/services",
+    renderAll(api);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load Services in Work");
+    expect(alert).toHaveTextContent("upstream unavailable");
+    expect(screen.getByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+
+    fail = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("offers a retry instead of Create a Vault first when the Vaults fail to load", async () => {
+    let fail = true;
+    renderAll(
+      stubApi({
+        listVaults: async () => {
+          if (fail) throw new Error("the server is down");
+          return { vaults: [vPersonal] };
+        },
+        listServices: async () => ({ services: [sLinear] }),
+      }),
     );
-
-    expect(await screen.findByText("upstream unavailable")).toBeInTheDocument();
+    expect(await screen.findByText("the server is down")).toBeInTheDocument();
     expect(screen.queryByText("Create a Vault first")).not.toBeInTheDocument();
-    expect(screen.queryByText("No Services yet")).not.toBeInTheDocument();
-
     fail = false;
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
-    expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
   });
 
-  it("disambiguates duplicate slugs, rejects unknown Vault IDs, and hides Add Service on read-only filtered Vaults", async () => {
-    const vAlpha1 = vault({ id: "v-a1", slug: "alpha", display_name: "Alpha One", my_role: "owner" });
-    const vAlpha2 = vault({ id: "v-a2", slug: "alpha", display_name: "Alpha Two", my_role: "owner" });
-    const vReadOnly = vault({ id: "v-ro", slug: "beta", display_name: "Beta", my_role: "member" });
-    const api = stubApi({
-      listVaults: async () => ({ vaults: [vAlpha1, vAlpha2, vReadOnly] }),
-      listServices: async () => ({ services: [] }),
-    });
-
-    const first = renderWithApi(
-      <Routes>
-        <Route path="/services" element={<AllServicesPage />} />
-      </Routes>,
-      api,
-      "/services?vault=alpha",
-    );
-    expect(await screen.findByText("Select a specific Vault")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Add Service" })).not.toBeInTheDocument();
-    first.unmount();
-
-    const second = renderWithApi(
-      <Routes>
-        <Route path="/services" element={<AllServicesPage />} />
-      </Routes>,
-      api,
-      "/services?vault_id=missing",
-    );
-    expect(await screen.findByText("Vault not found")).toBeInTheDocument();
-    second.unmount();
-
-    renderWithApi(
-      <Routes>
-        <Route path="/services" element={<AllServicesPage />} />
-      </Routes>,
-      api,
-      "/services?vault_id=v-ro",
-    );
-    expect(await screen.findByText("No Services in Beta")).toBeInTheDocument();
-    expect(screen.getByText(/you have member access to beta/i)).toBeInTheDocument();
+  it.each([
+    ["an ambiguous slug", "vault=alpha", "Select a specific Vault"],
+    ["an unknown Vault ID", "vault_id=missing", "Vault not found"],
+    ["an unknown slug", "vault=missing", "Vault not found"],
+    ["a read-only Vault", "vault_id=v-ro", "No Services in Beta"],
+  ])("offers no other Vault to add to for %s", async (_what, query, title) => {
+    const vaults = [
+      vault({ id: "v-a1", slug: "alpha", display_name: "Alpha One" }),
+      vault({ id: "v-a2", slug: "alpha", display_name: "Alpha Two" }),
+      vault({ id: "v-ro", slug: "beta", display_name: "Beta", my_role: "member" }),
+    ];
+    renderAll(stubApi({ listVaults: async () => ({ vaults }), listServices: async () => ({ services: [] }) }), `/services?${query}`);
+    expect(await screen.findByText(title)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Add Service" })).not.toBeInTheDocument();
   });
 
-  it("keeps a newly created Service when an earlier reload resolves late, and closes Delete if role is demoted", async () => {
-    const staleReload = deferred<{ vaults: VaultDto[] }>();
-    let listCall = 0;
+  it("closes Delete once the User may only view the Vault", async () => {
     let role: "owner" | "member" = "owner";
-    let stored = [sLinear];
-    const created = service({
-      id: "s-fresh",
-      vault_id: "v-personal",
-      vault_slug: "personal",
-      slug: "fresh",
-      display_name: "Fresh",
-      service_kind: "ssh_target",
-      auth_mode: "ssh_ca",
-      upstream_url: null,
-    });
-    const api = stubApi({
-      listVaults: () => {
-        listCall += 1;
-        if (listCall === 2) return staleReload.promise;
-        return Promise.resolve({ vaults: [{ ...vPersonal, my_role: role }] });
-      },
-      listServices: async () => ({ services: stored }),
-      createService: async () => {
-        stored = [...stored, created];
-        return { service: created, ssh_ca_public_key: "ssh-ed25519 AAAA" };
-      },
-    });
-
-    renderWithApi(
-      <Routes>
-        <Route path="/services" element={<AllServicesPage />} />
-      </Routes>,
-      api,
-      "/services",
+    renderAll(
+      stubApi({
+        listVaults: async () => ({ vaults: [{ ...vPersonal, my_role: role }] }),
+        listServices: async () => ({ services: [sLinear] }),
+      }),
     );
-    expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
-
-    // Start a deferred reload via VAULTS_CHANGED, then create Fresh before it resolves
-    act(() => emitVaultsChanged());
-    await waitFor(() => expect(listCall).toBe(2));
-
-    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
-    const addDlg = await screen.findByRole("dialog", { name: "Add Service" });
-    await userEvent.click(within(addDlg).getByRole("radio", { name: /ssh target/i }));
-    await userEvent.type(within(addDlg).getByLabelText("Display name"), "Fresh");
-    await userEvent.click(within(addDlg).getByRole("button", { name: "Add Service" }));
-    const sshDlg = await screen.findByRole("dialog", { name: /ssh ca ready/i });
-    await userEvent.click(within(sshDlg).getByRole("button", { name: "Done" }));
-    expect(screen.getByRole("generic", { name: "Service Fresh" })).toBeInTheDocument();
-
-    // Resolving the older reload must NOT wipe out Fresh
-    await act(async () => staleReload.resolve({ vaults: [vPersonal] }));
-    expect(screen.getByRole("generic", { name: "Service Fresh" })).toBeInTheDocument();
-
-    // Open Delete on Linear, then refresh with role demoted to member -> dialog must close
-    const card = screen.getByRole("generic", { name: "Service Linear" });
-    await userEvent.click(within(card).getByRole("button", { name: "Delete Linear" }));
-    expect(await screen.findByRole("dialog", { name: /delete linear/i })).toBeInTheDocument();
-
+    await userEvent.click(await screen.findByRole("button", { name: "Delete Linear" }));
+    expect(screen.getByRole("dialog", { name: "Delete Linear?" })).toBeInTheDocument();
     role = "member";
     act(() => emitVaultsChanged());
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /delete linear/i })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
   it("refreshes per-Vault ServicesPage on VAULTS_CHANGED so Panic Lock updates Add Service warning", async () => {

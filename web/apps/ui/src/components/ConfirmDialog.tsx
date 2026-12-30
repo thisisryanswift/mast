@@ -3,50 +3,53 @@ import { Dialog } from "./ui/dialog";
 import { Button } from "./ui/button";
 import { Alert } from "./ui/alert";
 import { Field, Input } from "./ui/input";
-import { useAction } from "@/lib/hooks";
+import { useDialogWrite } from "@/lib/useDialogWrite";
 
-/**
- * Destructive-action confirmation. Optionally require typing `confirmText` (e.g. a slug)
- * before the action button enables. Errors from `onConfirm` render inline.
- */
-export function ConfirmDialog({
-  open,
-  title,
-  children,
-  confirmLabel = "Delete",
-  confirmText,
-  onConfirm,
-  onClose,
-}: {
+type ConfirmDialogProps = {
   open: boolean;
   title: string;
   children?: ReactNode;
   confirmLabel?: string;
   confirmText?: string;
-  onConfirm: () => Promise<void>;
+  /** Closing the dialog aborts `signal`. */
+  onConfirm: (signal: AbortSignal) => Promise<void>;
+  /** It was closed while `onConfirm` was under way, which may have had its effect nevertheless. */
+  onAborted?: () => void;
+  /** What it is about is gone (`404`) or locked (`423`). The dialog stays, and shows the error. */
+  onUnavailable?: () => void;
   onClose: () => void;
-}) {
-  const [typed, setTyped] = useState("");
-  const confirm = useAction(async () => {
-    await onConfirm();
-    close();
-  });
+};
 
-  const close = () => {
-    setTyped("");
-    confirm.setError(null);
-    onClose();
-  };
+/**
+ * Destructive-action confirmation. Optionally require typing `confirmText` (e.g. a slug)
+ * before the action button enables. Errors from `onConfirm` render inline.
+ */
+export function ConfirmDialog(props: ConfirmDialogProps) {
+  return props.open ? <OpenConfirmDialog {...props} /> : null;
+}
+
+function OpenConfirmDialog({
+  title,
+  children,
+  confirmLabel = "Delete",
+  confirmText,
+  onConfirm,
+  onAborted,
+  onUnavailable,
+  onClose,
+}: ConfirmDialogProps) {
+  const [typed, setTyped] = useState("");
+  const confirm = useDialogWrite(onConfirm, { onDone: onClose, onAborted, onRefreshVaults: onUnavailable });
 
   return (
     <Dialog
-      open={open}
-      onClose={close}
+      open
+      onClose={onClose}
       size="sm"
       title={title}
       footer={
         <>
-          <Button variant="ghost" onClick={close}>
+          <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
           <Button variant="danger" loading={confirm.pending} disabled={!!confirmText && typed !== confirmText} onClick={confirm.run}>

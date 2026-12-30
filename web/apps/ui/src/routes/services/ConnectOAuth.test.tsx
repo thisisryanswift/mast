@@ -55,7 +55,8 @@ const start = async (api: ApiClient) => {
   await userEvent.click(screen.getByRole("tab", { name: /paste redirect/i }));
   await userEvent.click(startButton());
   await screen.findByLabelText("Pasted redirect URL");
-  return vi.mocked(api.oauthStart).mock.calls[0]!;
+  const [id, body] = vi.mocked(api.oauthStart).mock.calls[0]!;
+  return [id, body] as const;
 };
 
 describe("ConnectOAuthDialog scopes", () => {
@@ -444,5 +445,32 @@ describe("ConnectOAuthDialog across Services", () => {
     expect(open).not.toHaveBeenCalled();
     show(service());
     expect(startButton()).toBeEnabled();
+  });
+});
+
+describe("ConnectOAuthDialog refusals", () => {
+  it("shows why a disabled Service cannot be connected, and lets the User try again", async () => {
+    setup({
+      oauthStart: async () => {
+        throw new ApiError(403, "forbidden", "Service does not accept OAuth");
+      },
+    });
+    await userEvent.click(startButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Service does not accept OAuth");
+    expect(startButton()).toBeEnabled();
+  });
+
+  it("keeps a pasted redirect URL that the server refuses", async () => {
+    const { api } = setup({
+      oauthPasteRedirect: async () => {
+        throw new ApiError(409, "conflict", "This enrollment has expired");
+      },
+    });
+    await start(api);
+    const url = "http://127.0.0.1:0/callback?code=c&state=st";
+    await userEvent.type(screen.getByLabelText("Pasted redirect URL"), url);
+    await userEvent.click(screen.getByRole("button", { name: "Complete connection" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("This enrollment has expired");
+    expect(screen.getByLabelText("Pasted redirect URL")).toHaveValue(url);
   });
 });

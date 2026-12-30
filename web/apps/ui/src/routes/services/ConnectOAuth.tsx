@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useId, useState } from "react";
 import { ExternalLink, Plug } from "lucide-react";
 import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -7,19 +7,21 @@ import { Field, Textarea } from "@/components/ui/input";
 import { Tabs } from "@/components/ui/tabs";
 import { CopyButton } from "@/components/CopyButton";
 import { useApi } from "@/app/ApiContext";
-import { errorMessage } from "@/lib/api";
 import type { OAuthCallbackMode, OAuthStartResponse, ServiceDto } from "@/lib/types";
+import { useDialogWrite } from "@/lib/useDialogWrite";
 import { ScopePicker, useScopeSelection } from "./ScopePicker";
+
+type ConnectProps = {
+  onConnected: (s: ServiceDto) => void;
+  /** A request was cancelled, or refused because the Service is gone or its Vault locked. */
+  onRefresh?: () => void;
+};
 
 export function ConnectOAuthDialog({
   service,
   onClose,
-  onConnected,
-}: {
-  service: ServiceDto | null;
-  onClose: () => void;
-  onConnected: (s: ServiceDto) => void;
-}) {
+  ...props
+}: ConnectProps & { service: ServiceDto | null; onClose: () => void }) {
   return (
     <Dialog
       open={!!service}
@@ -32,12 +34,12 @@ export function ConnectOAuthDialog({
       description="Authorization Code + PKCE (S256). Tokens are stored encrypted in the Vault and never reach Agents."
     >
       {/* Keyed, so nothing entered or loaded for one Service is ever used for another. */}
-      {service && <ConnectOAuth key={service.id} service={service} onConnected={onConnected} />}
+      {service && <ConnectOAuth key={service.id} service={service} {...props} />}
     </Dialog>
   );
 }
 
-function ConnectOAuth({ service, onConnected }: { service: ServiceDto; onConnected: (s: ServiceDto) => void }) {
+function ConnectOAuth({ service, onConnected, onRefresh }: ConnectProps & { service: ServiceDto }) {
   const api = useApi();
   // Set when the Service was changed by someone else and loaded again.
   const [reloaded, setReloaded] = useState<ServiceDto | null>(null);
@@ -46,58 +48,36 @@ function ConnectOAuth({ service, onConnected }: { service: ServiceDto; onConnect
   const [mode, setMode] = useState<OAuthCallbackMode>("server_callback");
   const [flow, setFlow] = useState<OAuthStartResponse | null>(null);
   const [pasted, setPasted] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<number | null>(null);
 
-  // A User who closed the dialog must not be sent to the provider afterwards.
-  const mounted = useRef(false);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  const start = async () => {
-    if (scopes.problem) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.oauthStart(service.id, {
-        callback_mode: mode,
-        ...(scopes.scopes ? { scopes: scopes.scopes } : {}),
-      });
-      if (!mounted.current) return;
-      if (mode === "server_callback") {
-        window.location.assign(r.authorize_url);
-        return;
-      }
-      setFlow(r);
-      window.open(r.authorize_url, "_blank", "noopener,noreferrer");
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const finish = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!flow) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.oauthPasteRedirect(service.id, { state: flow.state, pasted_redirect_url: pasted.trim() });
-      setPasted("");
-      setDone(r.tools_discovered);
-      onConnected(r.service);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  // Closing the dialog cancels both, so nobody is sent to the provider afterwards.
+  const start = useDialogWrite(
+    (signal) =>
+      api.oauthStart(service.id, { callback_mode: mode, ...(scopes.scopes ? { scopes: scopes.scopes } : {}) }, signal),
+    {
+      onDone: (r) => {
+        if (mode === "server_callback") return window.location.assign(r.authorize_url);
+        setFlow(r);
+        window.open(r.authorize_url, "_blank", "noopener,noreferrer");
+      },
+      onRefreshVaults: onRefresh,
+    },
+  );
+  const finish = useDialogWrite(
+    (signal) =>
+      api.oauthPasteRedirect(service.id, { state: flow?.state ?? "", pasted_redirect_url: pasted.trim() }, signal),
+    {
+      onDone: (r) => {
+        setPasted("");
+        setDone(r.tools_discovered);
+        onConnected(r.service);
+      },
+      onAborted: onRefresh,
+      onRefreshVaults: onRefresh,
+    },
+  );
+  const busy = start.pending;
+  const error = start.error ?? finish.error;
 
   return (
     <div className="flex flex-col gap-4">
@@ -147,7 +127,7 @@ function ConnectOAuth({ service, onConnected }: { service: ServiceDto; onConnect
             </div>
             <Button
               variant="primary"
-              onClick={start}
+              onClick={start.run}
               loading={busy}
               disabled={!!scopes.problem}
               aria-describedby={summaryId}
@@ -157,7 +137,13 @@ function ConnectOAuth({ service, onConnected }: { service: ServiceDto; onConnect
           </div>
         </>
       ) : (
-        <form onSubmit={finish} className="flex flex-col gap-3">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void finish.run();
+          }}
+          className="flex flex-col gap-3"
+        >
           <div className="flex items-center gap-2 rounded-sm border border-border bg-bg p-2">
             <code className="min-w-0 flex-1 truncate font-mono text-xs">{flow.authorize_url}</code>
             <CopyButton value={flow.authorize_url} label="Copy" />
@@ -174,7 +160,7 @@ function ConnectOAuth({ service, onConnected }: { service: ServiceDto; onConnect
             )}
           </Field>
           <div className="flex justify-end">
-            <Button type="submit" variant="primary" loading={busy} disabled={!pasted.trim()}>
+            <Button type="submit" variant="primary" loading={finish.pending} disabled={!pasted.trim()}>
               Complete connection
             </Button>
           </div>
