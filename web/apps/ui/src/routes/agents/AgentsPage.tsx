@@ -19,7 +19,9 @@ import { useApi } from "@/app/ApiContext";
 import { useAction, useResource } from "@/lib/hooks";
 import { ApiError, errorMessage } from "@/lib/api";
 import { relativeTime, slugify } from "@/lib/format";
-import { groupByVault, listAllServices } from "@/lib/services";
+import { groupByVault } from "@/lib/services";
+import { loadVaultServicesSettled } from "@/lib/useVaultServices";
+import { vaultDisplayLabel } from "@/lib/vaults";
 import { asNewRules } from "@/lib/policy";
 import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto, PatchGrantRequest, ServiceDto } from "@/lib/types";
 import { PolicyEditor, type EvaluateDraft, type PolicyDraft } from "./PolicyEditor";
@@ -309,10 +311,19 @@ function MintTokenDialog({ agent, onClose, onMinted }: { agent: AgentDto | null;
 
 function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   const api = useApi();
+  const [params] = useSearchParams();
+  const loadServices = async () => {
+    const { vaults } = await api.listVaults();
+    const { byVault, errors } = await loadVaultServicesSettled(api, vaults);
+    return {
+      services: vaults.flatMap((v) => byVault.get(v.id) ?? []),
+      failedVaults: vaults.filter((v) => errors.has(v.id)).map((v) => vaultDisplayLabel(v, vaults)),
+    };
+  };
   const data = useResource(async () => {
-    const [{ agents }, services, { grants }, directory] = await Promise.all([
+    const [{ agents }, { services, failedVaults }, { grants }, directory] = await Promise.all([
       api.listAgents(),
-      listAllServices(api),
+      loadServices(),
       api.listGrants(),
       // Best-effort: without the directory only own Agents are offered.
       api.directory().catch(() => null),
@@ -321,10 +332,10 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     const crossAgents: DirectoryAgentDto[] = (directory?.agents ?? []).filter((a) => !own.has(a.id));
     // Inbound Grants target another User's Vault: read-only here, managed by that owner.
     const inbound = grants.filter((g) => g.direction === "inbound");
-    return { agents, services, grants: grants.filter((g) => g.direction !== "inbound"), inbound, crossAgents };
+    return { agents, services, failedVaults, grants: grants.filter((g) => g.direction !== "inbound"), inbound, crossAgents };
   }, []);
   const [agentId, setAgentId] = useState("");
-  const [serviceId, setServiceId] = useState("");
+  const [serviceId, setServiceId] = useState(() => params.get("service_id") ?? "");
   const target = `${agentId}/${serviceId}`;
   const targetRef = useRef(target);
   targetRef.current = target;
@@ -499,6 +510,11 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   return (
     <div className="flex flex-col gap-6">
       {data.error && <Alert tone="danger">{data.error}</Alert>}
+      {!!data.data?.failedVaults.length && (
+        <Alert tone="danger" title={`Could not load the Services of ${data.data.failedVaults.join(", ")}`}>
+          They cannot be chosen below. Reload the page to try again.
+        </Alert>
+      )}
       {notice && notice.target !== target && (
         <Alert tone="danger" title={`The change to ${notice.label} was not saved`}>
           {notice.kind === "error" ? notice.message : "The Grant or its Service changed in the meantime."}

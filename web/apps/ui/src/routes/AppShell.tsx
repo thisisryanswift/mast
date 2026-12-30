@@ -24,8 +24,7 @@ import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
 import { ApprovalsProvider, useApprovals } from "@/app/ApprovalsContext";
 import { cn } from "@/lib/cn";
-import { VAULTS_CHANGED } from "@/lib/events";
-import type { VaultDto } from "@/lib/types";
+import { useVaults, vaultDisplayLabel, VaultsProvider } from "@/lib/vaults";
 import { PanicLockDialog } from "./vaults/PanicLock";
 
 type NavItem = { to: string; label: string; icon: typeof VaultIcon; adminOnly?: boolean };
@@ -76,7 +75,9 @@ const MOBILE_MORE: NavItem[] = [
 export function AppShell() {
   return (
     <ApprovalsProvider>
-      <ShellLayout />
+      <VaultsProvider>
+        <ShellLayout />
+      </VaultsProvider>
     </ApprovalsProvider>
   );
 }
@@ -92,7 +93,7 @@ function ShellLayout() {
   const [moreOpen, setMoreOpen] = useState(false);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreSheetRef = useRef<HTMLElement | null>(null);
-  const [sidebarVaults, setSidebarVaults] = useState<VaultDto[]>([]);
+  const { vaults = [], markLocked } = useVaults();
   const isAdmin = auth.status?.user?.role === "admin";
   const navGroups = useMemo(
     () =>
@@ -146,33 +147,16 @@ function ShellLayout() {
         }
       }
     };
+    // The sheet is only for screens without the sidebar.
+    const desktop = window.matchMedia?.("(min-width: 48rem)");
+    const onDesktop = (e: MediaQueryListEvent) => e.matches && closeMore();
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [moreOpen]);
-
-  useEffect(() => {
-    if (!inVaults || typeof api.listVaults !== "function") return;
-    let active = true;
-    const load = (e?: Event) => {
-      const detail = (e as CustomEvent<{ vaults?: VaultDto[] }> | undefined)?.detail;
-      if (detail?.vaults) {
-        if (active) setSidebarVaults(detail.vaults);
-        return;
-      }
-      api
-        .listVaults()
-        .then((r) => {
-          if (active) setSidebarVaults(r.vaults);
-        })
-        .catch(() => {});
-    };
-    load();
-    window.addEventListener(VAULTS_CHANGED, load);
+    desktop?.addEventListener("change", onDesktop);
     return () => {
-      active = false;
-      window.removeEventListener(VAULTS_CHANGED, load);
+      window.removeEventListener("keydown", onKey);
+      desktop?.removeEventListener("change", onDesktop);
     };
-  }, [api, inVaults]);
+  }, [moreOpen]);
 
   const activeVaultId = searchParams.get("vault_id");
   const activeVaultSlug = useMemo(() => {
@@ -216,11 +200,11 @@ function ShellLayout() {
               )}
               {group.items.map(({ to, label, icon: Icon }) => {
                 const subItems =
-                  to === "/vaults" && inVaults && sidebarVaults.length > 0
-                    ? sidebarVaults.map((v) => ({
+                  to === "/vaults" && inVaults && vaults.length > 0
+                    ? vaults.map((v) => ({
                         key: v.id,
                         to: `/vaults/${encodeURIComponent(v.slug)}/services?vault_id=${encodeURIComponent(v.id)}`,
-                        label: v.display_name,
+                        label: vaultDisplayLabel(v, vaults),
                         active: activeVaultId ? v.id === activeVaultId : activeVaultSlug === v.slug,
                         locked: !v.unlocked,
                         badge: 0,
@@ -470,7 +454,7 @@ function ShellLayout() {
         </button>
       </nav>
 
-      <PanicLockDialog open={panicOpen} onClose={() => setPanicOpen(false)} />
+      <PanicLockDialog open={panicOpen} onClose={() => setPanicOpen(false)} onLocked={markLocked} />
     </div>
   );
 }

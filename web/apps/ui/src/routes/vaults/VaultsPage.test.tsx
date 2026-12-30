@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithApi, service, stubApi, vault } from "@/test/utils";
 import { VaultsPage } from "./VaultsPage";
 import { PanicLockDialog } from "./PanicLock";
-import type { VaultDto } from "@/lib/types";
+import { ApiError } from "@/lib/api";
+import { emitVaultsChanged } from "@/lib/events";
+import type { PatchVaultRequest, VaultDto } from "@/lib/types";
 
 const auto = vault({ id: "v-auto", slug: "work", display_name: "Work", lock_policy: "auto_unlock", unlocked: true });
 const ram = vault({ id: "v-ram", slug: "secrets", display_name: "Secrets", lock_policy: "ram_locked", unlocked: false });
@@ -51,7 +53,7 @@ describe("VaultsPage", () => {
     await userEvent.type(within(dialog).getByLabelText(/master password/i), "correct horse battery");
     await userEvent.click(within(dialog).getByRole("button", { name: /unlock vault/i }));
 
-    expect(api.unlockVault).toHaveBeenCalledWith("v-ram", "correct horse battery");
+    expect(api.unlockVault).toHaveBeenCalledWith("v-ram", "correct horse battery", expect.any(AbortSignal));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(within(card).getByLabelText("Vault unlocked")).toBeInTheDocument();
   });
@@ -98,7 +100,7 @@ describe("VaultsPage", () => {
     await userEvent.type(within(dialog).getByLabelText(/idle auto-lock/i), "15");
     await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
 
-    expect(api.patchVault).toHaveBeenCalledWith("v-auto", { display_name: "Work Stuff", auto_lock_seconds: 900 });
+    expect(api.patchVault).toHaveBeenCalledWith("v-auto", { display_name: "Work Stuff", auto_lock_seconds: 900 }, expect.any(AbortSignal));
     expect(await screen.findByRole("generic", { name: "Vault Work Stuff" })).toBeInTheDocument();
   });
 
@@ -113,7 +115,7 @@ describe("VaultsPage", () => {
     await userEvent.type(within(dialog).getByLabelText(/to confirm/i), "work");
     await userEvent.click(go);
 
-    expect(api.deleteVault).toHaveBeenCalledWith("v-auto");
+    expect(api.deleteVault).toHaveBeenCalledWith("v-auto", expect.any(AbortSignal));
     await waitFor(() => expect(screen.queryByRole("generic", { name: "Vault Work" })).not.toBeInTheDocument());
     expect(screen.getByRole("generic", { name: "Vault Secrets" })).toBeInTheDocument();
   });
@@ -149,7 +151,10 @@ describe("VaultsPage", () => {
     await userEvent.selectOptions(policy, "passthrough");
     await userEvent.click(within(dialog).getByRole("button", { name: "Create Vault" }));
 
-    expect(api.createVault).toHaveBeenCalledWith(expect.objectContaining({ slug: "scraping", unmatched_host_policy: "passthrough" }));
+    expect(api.createVault).toHaveBeenCalledWith(
+      expect.objectContaining({ slug: "scraping", unmatched_host_policy: "passthrough" }),
+      expect.any(AbortSignal),
+    );
   });
 
   it("shows explicit Services links on Vault cards and lets Users add an OAuth Service directly from /vaults", async () => {
@@ -184,5 +189,125 @@ describe("VaultsPage", () => {
     );
     expect(await screen.findByRole("dialog", { name: /connect oauth 2\.1 — linear/i })).toBeInTheDocument();
     expect(within(card).getByRole("link", { name: "Open Work services" })).toHaveTextContent("Services(3)");
+  });
+});
+
+describe("VaultsPage — Edit Vault", () => {
+  async function openEdit(auto_lock_seconds: number | null, refuse?: ApiError) {
+    const timed = { ...auto, auto_lock_seconds };
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [timed] }),
+      patchVault: async (_id: string, b: PatchVaultRequest) => {
+        if (refuse) throw refuse;
+        return { vault: { ...timed, ...b } };
+      },
+    });
+    renderWithApi(<VaultsPage />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Work" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit Work" }));
+    const save = () => userEvent.click(dialog.getByRole("button", { name: "Save" }));
+    return { api, dialog, save };
+  }
+  const sent = (api: Awaited<ReturnType<typeof openEdit>>["api"]) => vi.mocked(api.patchVault).mock.calls.map(([, b]) => b);
+
+  it.each([90, 20])("renames a Vault without touching its %i second timer", async (seconds) => {
+    const { api, dialog, save } = await openEdit(seconds);
+    await userEvent.type(dialog.getByLabelText("Display name"), " 2");
+    await save();
+    expect(sent(api)).toEqual([{ display_name: "Work 2" }]);
+  });
+
+  it("disables the timer when it is cleared", async () => {
+    const { api, dialog, save } = await openEdit(90);
+    await userEvent.clear(dialog.getByLabelText(/idle auto-lock/i));
+    await save();
+    expect(sent(api)).toEqual([{ auto_lock_seconds: null }]);
+  });
+
+  it("sends nothing when nothing was edited", async () => {
+    const { api, save } = await openEdit(90);
+    await save();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(sent(api)).toEqual([]);
+  });
+
+  it.each([
+    [403, "forbidden"],
+    [404, "not_found"],
+  ] as const)("keeps the edit and says why when it is refused with %i", async (status, code) => {
+    const { dialog, save } = await openEdit(null, new ApiError(status, code, "the server said no"));
+    await userEvent.type(dialog.getByLabelText("Display name"), " 2");
+    await save();
+    expect(await dialog.findByRole("alert")).toHaveTextContent("the server said no");
+    expect(dialog.getByLabelText("Display name")).toHaveValue("Work 2");
+  });
+});
+
+describe("VaultsPage — roles and Vault Keys", () => {
+  const show = (over: Partial<VaultDto>) => {
+    renderWithApi(<VaultsPage />, stubApi({ listVaults: async () => ({ vaults: [{ ...auto, ...over }] }) }));
+    return screen.findByRole("generic", { name: "Vault Work" });
+  };
+
+  it("lets a member unlock a Vault", async () => {
+    const card = await show({ my_role: "member", unlocked: false });
+    expect(within(card).getByRole("button", { name: "Unlock" })).toBeInTheDocument();
+  });
+
+  it("does not offer a member to lock it", async () => {
+    const card = await show({ my_role: "member" });
+    expect(within(card).queryByRole("button", { name: "Lock" })).not.toBeInTheDocument();
+  });
+
+  it("offers an editor to lock it, but no Recovery Kit", async () => {
+    const card = await show({ my_role: "editor" });
+    expect(within(card).getByRole("button", { name: "Lock" })).toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: "Recovery Kit" })).not.toBeInTheDocument();
+  });
+
+  it.each<[string, Partial<VaultDto>]>([
+    ["locked", { unlocked: false }],
+    ["given a new Vault Key", { kek_version: 2 }],
+  ])("drops a Recovery Kit on screen when the Vault is %s", async (_how, change) => {
+    let vaults = [auto];
+    renderWithApi(
+      <VaultsPage />,
+      stubApi({
+        listVaults: async () => ({ vaults }),
+        exportRecoveryKit: async () => ({
+          suite_id: "suite",
+          armored_kit: "ARMORED",
+          recipient_public_key: "pub",
+          recovery_secret_key: "ONE-TIME",
+          created_at: 0,
+        }),
+      }),
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Recovery Kit" }));
+    await userEvent.click(screen.getByRole("button", { name: "Generate Recovery Kit" }));
+    expect(await screen.findByText("ONE-TIME")).toBeInTheDocument();
+    vaults = [{ ...auto, ...change }];
+    act(() => emitVaultsChanged());
+    await waitFor(() => expect(screen.queryByText("ONE-TIME")).not.toBeInTheDocument());
+    expect(screen.queryByText("ARMORED")).not.toBeInTheDocument();
+  });
+
+  it("drops the row of a delete that the server completed although it was cancelled", async () => {
+    let vaults = [auto];
+    renderWithApi(
+      <VaultsPage />,
+      stubApi({
+        listVaults: async () => ({ vaults }),
+        deleteVault: (_id: string, signal: AbortSignal) => {
+          vaults = [];
+          return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+        },
+      }),
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Delete Work" }));
+    await userEvent.type(screen.getByLabelText(/to confirm/i), "work");
+    await userEvent.click(screen.getByRole("button", { name: "Delete Vault" }));
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText("No Vaults yet")).toBeInTheDocument();
   });
 });

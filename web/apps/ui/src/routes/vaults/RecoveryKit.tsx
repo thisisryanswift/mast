@@ -13,45 +13,42 @@ import { formatTime } from "@/lib/format";
 import { useAction } from "@/lib/hooks";
 import type { RecoveryKitResponse, VaultDto } from "@/lib/types";
 
+/** Keyed by the Vault Key the kit is for: locking or rotating it drops a kit that is on screen. */
 export function RecoveryKitDialog({ vault, onClose }: { vault: VaultDto | null; onClose: () => void }) {
+  if (!vault) return null;
+  return <RecoveryKit key={`${vault.id}:${vault.kek_version}:${vault.unlocked}`} vault={vault} onClose={onClose} />;
+}
+
+function RecoveryKit({ vault, onClose }: { vault: VaultDto; onClose: () => void }) {
   const api = useApi();
   const [recipient, setRecipient] = useState("");
   const [kit, setKit] = useState<RecoveryKitResponse | null>(null);
-  const generate = useAction(async () => {
-    if (vault) setKit(await api.exportRecoveryKit(vault.id, recipient.trim() || undefined));
-  });
+  const generate = useAction(async () => setKit(await api.exportRecoveryKit(vault.id, recipient.trim() || undefined)));
   const [acknowledged, setAcknowledged] = useState(false);
-
-  const close = () => {
-    setKit(null); // drop the one-time secret from memory
-    setRecipient("");
-    generate.setError(null);
-    setAcknowledged(false);
-    onClose();
-  };
 
   const holdsSecret = !!kit?.recovery_secret_key;
 
   return (
     <Dialog
-      open={!!vault}
-      onClose={close}
+      open
+      onClose={onClose}
       dismissible={!holdsSecret || acknowledged}
       size="lg"
       title={
         <span className="inline-flex items-center gap-2">
-          <FileKey2 className="h-4 w-4 text-accent" /> Export PQ Recovery Kit — {vault?.display_name}
+          <FileKey2 className="h-4 w-4 text-accent" /> Export PQ Recovery Kit — {vault.display_name}
         </span>
       }
       description="An offline hybrid ML-KEM-768 + X25519 encrypted backup of this Vault's key material."
       footer={kit ? (
-        <Button variant="primary" onClick={close} disabled={holdsSecret && !acknowledged}>
+        <Button variant="primary" onClick={onClose} disabled={holdsSecret && !acknowledged}>
           I’ve stored it safely
         </Button>
       ) : undefined}
     >
       {!kit ? (
-        <ActionForm action={generate} submit="Generate Recovery Kit">
+        <ActionForm action={generate} submit="Generate Recovery Kit" disabled={!vault.unlocked}>
+          {!vault.unlocked && <Alert tone="warning">This Vault is locked. Unlock it to export a Recovery Kit.</Alert>}
           <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
             <DitherPlate variant="seal" />
             <div className="flex flex-wrap gap-1.5">

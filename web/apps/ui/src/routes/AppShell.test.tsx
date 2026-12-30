@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -150,5 +150,46 @@ describe("AppShell expanding sidebar", () => {
     expect(await screen.findByText("Bundles view")).toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "More navigation" })).not.toBeInTheDocument();
     expect(within(mobile).getByRole("button", { name: /more \(current: bundles\)/i })).toBeInTheDocument();
+  });
+
+  it("tells Vaults of the same name apart", async () => {
+    const team = { display_name: "Team", unlocked: true };
+    renderApp("/vaults", baseApi([vault({ id: "01V1", slug: "ops", ...team }), vault({ id: "01V2", slug: "dev", ...team })]));
+    expect(await screen.findByRole("link", { name: "Team (ops)" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Team (dev)" })).toBeInTheDocument();
+  });
+
+  it("shows Vaults as locked right after Panic Lock, before they are loaded again", async () => {
+    let calls = 0;
+    const api = stubApi({
+      authStatus: async () => authStatus({ authenticated: true, user: user() }),
+      listApprovals: async () => approvalList([]),
+      approvalsStreamUrl: () => "/api/v1/approvals/stream",
+      listVaults: () => (calls++ ? new Promise(() => {}) : Promise.resolve({ vaults: [vault({ id: "01V1", display_name: "Work" })] })),
+      panicLock: async () => ({ locked_vault_ids: ["01V1"] }),
+    });
+    renderApp("/vaults", api);
+    const work = await screen.findByRole("link", { name: "Work" });
+    await userEvent.click(screen.getAllByRole("button", { name: "Panic Lock" })[0]!);
+    await userEvent.click(screen.getByRole("button", { name: /lock everything now/i }));
+    expect(await within(work).findByLabelText("Locked")).toBeInTheDocument();
+  });
+
+  it("closes the More sheet when the screen gets wide enough for the sidebar", async () => {
+    let widen!: (e: { matches: boolean }) => void;
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: (_type: string, listener: typeof widen) => (widen = listener),
+      removeEventListener: () => {},
+    }));
+    try {
+      renderApp("/services");
+      await userEvent.click(await screen.findByRole("button", { name: "More" }));
+      expect(screen.getByRole("navigation", { name: "More navigation" })).toBeInTheDocument();
+      act(() => widen({ matches: true }));
+      expect(screen.queryByRole("navigation", { name: "More navigation" })).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

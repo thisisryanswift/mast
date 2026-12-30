@@ -585,3 +585,33 @@ describe("Grants — uncovered tools and unsaved drafts", () => {
     expect(ask).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("Grants — choosing a Service", () => {
+  const open = (route: string, listServices: (vaultId: string) => Promise<{ services: ServiceDto[] }>) =>
+    renderWithApi(
+      <AgentsPage />,
+      stubApi({
+        listAgents: async () => ({ agents: [mine] }),
+        listVaults: async () => ({ vaults: [vault(), vault({ id: "v-work", slug: "work", display_name: "Work" })] }),
+        listServices,
+        listGrants: async () => ({ grants: [] }),
+        directory: async () => ({ users: [], agents: [] }),
+      }),
+      route,
+    );
+
+  it("names a Vault that fails to load and offers the Services of the others", async () => {
+    open("/agents?tab=policies", async (id) => {
+      if (id === "v-work") throw new Error("down");
+      return { services: [service()] };
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the Services of Work");
+    expect(screen.getByRole("option", { name: "GitHub" })).toBeInTheDocument();
+  });
+
+  it("starts with the Service named in the URL", async () => {
+    open("/agents?tab=policies&service_id=01SVC", async (id) => ({ services: id === "v-work" ? [] : [service()] }));
+    await screen.findByRole("option", { name: "GitHub" });
+    expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
+  });
+});

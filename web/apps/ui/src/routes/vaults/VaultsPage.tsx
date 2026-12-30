@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ChevronRight, FileKey2, Lock, LockOpen, Pencil, Plus, Trash2, Users } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
-import { LoadedList } from "@/components/Loaded";
+import { LoadedList, LoadError } from "@/components/Loaded";
 import { NameSlugFields } from "@/components/NameSlugFields";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge } from "@/components/badges";
@@ -14,85 +14,57 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
-import { useAction, useResource } from "@/lib/hooks";
-import { VAULTS_CHANGED, emitVaultsChanged } from "@/lib/events";
+import { useAction } from "@/lib/hooks";
 import { canEditServices, canManageVault, vaultRole } from "@/lib/roles";
-import type { LockPolicy, ServiceDto, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
+import type { LockPolicy, PatchVaultRequest, ServiceDto, UnmatchedHostPolicy, VaultDto } from "@/lib/types";
+import { useDialogWrite } from "@/lib/useDialogWrite";
+import { useVaults } from "@/lib/vaults";
 import { AddServiceDialog } from "../services/AddService";
 import { ConnectOAuthDialog } from "../services/ConnectOAuth";
 import { RecoveryKitDialog } from "./RecoveryKit";
 import { VaultMembersDialog } from "./VaultMembersDialog";
 
+/** The one dialog about an existing Vault that is open. */
+type VaultDialog = { kind: "unlock" | "recovery" | "members" | "edit" | "delete"; vault: VaultDto };
+
+/**
+ * The open dialog after a refresh, with the Vault as it is now. Edit, Delete and Unlock stay open
+ * for a Vault that is gone: they show what the server said about it.
+ */
+function afterRefresh(open: VaultDialog, vaults: VaultDto[]): VaultDialog | null {
+  const vault = vaults.find((v) => v.id === open.vault.id);
+  switch (open.kind) {
+    case "members":
+      return vault ? { ...open, vault } : null;
+    case "recovery":
+      return vault && canManageVault(vault) ? { ...open, vault } : null;
+    case "unlock":
+      return vault?.unlocked ? null : open;
+    default:
+      if (!vault) return open;
+      return canManageVault(vault) ? { ...open, vault } : null;
+  }
+}
+
 export function VaultsPage() {
   const api = useApi();
   const [params, setParams] = useSearchParams();
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
-  const vaults = useResource(() => api.listVaults().then((r) => r.vaults), []);
+  const { vaults, loading, error, refresh, setVaults } = useVaults();
   const [creating, setCreating] = useState(false);
   const [addingService, setAddingService] = useState(false);
   const [connecting, setConnecting] = useState<ServiceDto | null>(null);
-  const [unlocking, setUnlocking] = useState<VaultDto | null>(null);
-  const [recovery, setRecovery] = useState<VaultDto | null>(null);
-  const [editing, setEditing] = useState<VaultDto | null>(null);
-  const [deleting, setDeleting] = useState<VaultDto | null>(null);
-  const [membersVaultId, setMembersVaultId] = useState<string | null>(null);
-  const membersOf = vaults.data?.find((v) => v.id === membersVaultId) ?? null;
-  const selfEmit = useRef(false);
+  const [dialog, setDialog] = useState<VaultDialog | null>(null);
+  const about = (kind: VaultDialog["kind"]) => (dialog?.kind === kind ? dialog.vault : null);
+  const closeDialog = () => setDialog(null);
+  const deleting = about("delete");
+
+  const replace = (v: VaultDto) => setVaults((list) => list.map((x) => (x.id === v.id ? v : x)));
+  const editableVaults = (vaults ?? []).filter(canEditServices);
 
   useEffect(() => {
-    const h = (e: Event) => {
-      if (selfEmit.current) {
-        selfEmit.current = false;
-        return;
-      }
-      // Events carrying an updated list originated from VaultsPage itself.
-      const detail = (e as CustomEvent<{ vaults?: VaultDto[] }>).detail;
-      if (detail?.vaults) return;
-      void vaults.reload();
-    };
-    window.addEventListener(VAULTS_CHANGED, h);
-    return () => window.removeEventListener(VAULTS_CHANGED, h);
-  }, [vaults.reload]);
-
-  const updateVaults = (transform: (list: VaultDto[]) => VaultDto[]) => {
-    vaults.setData((prev) => transform(prev ?? []));
-    selfEmit.current = true;
-    emitVaultsChanged();
-  };
-
-  const replace = (v: VaultDto) => updateVaults((list) => list.map((x) => (x.id === v.id ? v : x)));
-  const editableVaults = (vaults.data ?? []).filter(canEditServices);
-
-  // Close Vault management dialogs if a refresh removes the Vault or downgrades permissions.
-  useEffect(() => {
-    if (!vaults.data) return;
-    const byId = new Map(vaults.data.map((v) => [v.id, v]));
-    setEditing((cur) => {
-      if (!cur) return null;
-      const live = byId.get(cur.id);
-      return live && canManageVault(live) ? cur : null;
-    });
-    setDeleting((cur) => {
-      if (!cur) return null;
-      const live = byId.get(cur.id);
-      return live && canManageVault(live) ? live : null;
-    });
-    setRecovery((cur) => {
-      if (!cur) return null;
-      const live = byId.get(cur.id);
-      return live && canManageVault(live) && live.unlocked ? live : null;
-    });
-    setUnlocking((cur) => {
-      if (!cur) return null;
-      const live = byId.get(cur.id);
-      return live && !live.unlocked ? live : null;
-    });
-    setConnecting((cur) => {
-      if (!cur) return null;
-      const owner = byId.get(cur.vault_id);
-      return owner && canEditServices(owner) ? cur : null;
-    });
-  }, [vaults.data]);
+    if (vaults) setDialog((open) => open && afterRefresh(open, vaults));
+  }, [vaults]);
 
   return (
     <>
@@ -121,11 +93,11 @@ export function VaultsPage() {
           </button>
         </Alert>
       )}
-      {vaults.error && <Alert tone="danger" className="mb-4">{vaults.error}</Alert>}
+      {error && <LoadError error={error} onRetry={refresh} />}
       <LoadedList
         what="Vaults"
-        loading={vaults.loading && !vaults.data}
-        items={vaults.data}
+        loading={loading && !vaults}
+        items={vaults}
         empty={
           <EmptyState plate="lock" title="No Vaults yet">
             Create a Vault to start adding MCP Services and Credentials.
@@ -137,11 +109,7 @@ export function VaultsPage() {
             <VaultCard
               vault={v}
               onChange={replace}
-              onUnlockRequest={() => setUnlocking(v)}
-              onRecovery={() => setRecovery(v)}
-              onEdit={canManageVault(v) ? () => setEditing(v) : undefined}
-              onDelete={canManageVault(v) ? () => setDeleting(v) : undefined}
-              onMembers={() => setMembersVaultId(v.id)}
+              onOpen={(kind) => setDialog({ kind, vault: v })}
             />
           </li>
         )}
@@ -150,49 +118,51 @@ export function VaultsPage() {
       <CreateVaultDialog
         open={creating}
         onClose={() => setCreating(false)}
-        onCreated={(v) => updateVaults((l) => [...l, v])}
+        onCreated={(v) => setVaults((l) => [...l, v])}
+        onRefresh={refresh}
       />
       <AddServiceDialog
         open={addingService}
         vaults={editableVaults}
         onClose={() => setAddingService(false)}
         onCreated={(s, opts) => {
-          updateVaults((list) =>
+          setVaults((list) =>
             list.map((v) => (v.id === s.vault_id ? { ...v, service_count: v.service_count + 1 } : v)),
           );
           if (opts?.connectOAuth) setConnecting(s);
         }}
+        onRefresh={refresh}
       />
       <ConnectOAuthDialog
         service={connecting}
         onClose={() => setConnecting(null)}
-        onConnected={() => {
-          void vaults.reload();
-        }}
+        onConnected={() => void refresh()}
+        onRefresh={refresh}
       />
-      <UnlockVaultDialog vault={unlocking} onClose={() => setUnlocking(null)} onUnlocked={replace} />
-      <RecoveryKitDialog vault={recovery} onClose={() => setRecovery(null)} />
+      <UnlockVaultDialog vault={about("unlock")} onClose={closeDialog} onUnlocked={replace} onRefresh={refresh} />
+      <RecoveryKitDialog vault={about("recovery")} onClose={closeDialog} />
       <VaultMembersDialog
-        vault={membersOf}
-        onClose={() => setMembersVaultId(null)}
+        vault={about("members")}
+        onClose={closeDialog}
         onChanged={(v) => {
           if (v) replace(v);
-          void vaults.reload();
+          void refresh();
         }}
       />
-      <EditVaultDialog vault={editing} onClose={() => setEditing(null)} onSaved={replace} />
+      <EditVaultDialog vault={about("edit")} onClose={closeDialog} onSaved={replace} onRefresh={refresh} />
       <ConfirmDialog
         open={!!deleting}
         title={`Delete ${deleting?.display_name ?? "Vault"}?`}
         confirmLabel="Delete Vault"
         confirmText={deleting?.slug}
-        onClose={() => setDeleting(null)}
-        onConfirm={async () => {
+        onClose={closeDialog}
+        onConfirm={async (signal) => {
           if (!deleting) return;
-          await api.deleteVault(deleting.id);
-          const id = deleting.id;
-          updateVaults((l) => l.filter((x) => x.id !== id));
+          await api.deleteVault(deleting.id, signal);
+          setVaults((l) => l.filter((x) => x.id !== deleting.id));
         }}
+        onAborted={refresh}
+        onUnavailable={refresh}
       >
         <Alert tone="danger" title="This cannot be undone">
           The Vault Key and all {deleting?.service_count ?? 0} Service(s) with their encrypted Credentials and Grants are destroyed.
@@ -206,19 +176,11 @@ export function VaultsPage() {
 function VaultCard({
   vault: v,
   onChange,
-  onUnlockRequest,
-  onRecovery,
-  onEdit,
-  onDelete,
-  onMembers,
+  onOpen,
 }: {
   vault: VaultDto;
   onChange: (v: VaultDto) => void;
-  onUnlockRequest: () => void;
-  onRecovery: () => void;
-  onEdit?: () => void;
-  onDelete?: () => void;
-  onMembers?: () => void;
+  onOpen: (kind: VaultDialog["kind"]) => void;
 }) {
   const api = useApi();
   const toggle = useAction(async () => {
@@ -229,7 +191,7 @@ function VaultCard({
   const showSlug = v.slug !== v.display_name.trim().toLowerCase();
   const servicesUrl = `/vaults/${encodeURIComponent(v.slug)}/services?vault_id=${encodeURIComponent(v.id)}`;
   const role = vaultRole(v);
-  const showRole = Boolean(v.my_role) && ((v.member_count ?? 1) > 1 || role !== "owner");
+  const showRole = (v.member_count ?? 1) > 1 || role !== "owner";
 
   return (
     <div
@@ -259,19 +221,17 @@ function VaultCard({
             Unmatched:{" "}
             {v.unmatched_host_policy === "passthrough" ? "Passthrough" : "Deny"}
           </span>
-          {v.my_role && (
-            <span
-              aria-label={`Role ${role}`}
-              className={showRole ? "inline-flex items-center gap-2 capitalize" : "sr-only"}
-            >
-              {showRole && <span aria-hidden>·</span>}
-              {role}
-            </span>
-          )}
+          <span
+            aria-label={`Role ${role}`}
+            className={showRole ? "inline-flex items-center gap-2 capitalize" : "sr-only"}
+          >
+            {showRole && <span aria-hidden>·</span>}
+            {role}
+          </span>
           {v.auto_lock_seconds ? (
             <>
               <span aria-hidden>·</span>
-              <span>auto-lock {Math.round(v.auto_lock_seconds / 60)}m</span>
+              <span>auto-lock {v.auto_lock_seconds % 60 ? `${v.auto_lock_seconds}s` : `${v.auto_lock_seconds / 60}m`}</span>
             </>
           ) : null}
         </div>
@@ -279,37 +239,35 @@ function VaultCard({
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-1">
-        <Button
-          size="sm"
-          variant={v.unlocked ? "secondary" : "success"}
-          className="mr-1"
-          onClick={!v.unlocked && v.lock_policy === "ram_locked" ? onUnlockRequest : toggle.run}
-          loading={toggle.pending}
-        >
-          {v.unlocked ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
-          {v.unlocked ? "Lock" : "Unlock"}
-        </Button>
-        {onMembers && (
+        {(!v.unlocked || canEditServices(v)) && (
           <Button
             size="sm"
-            variant="ghost"
-            className="px-2"
-            onClick={onMembers}
-            aria-label={`Members of ${v.display_name}`}
-            title="Vault members"
+            variant={v.unlocked ? "secondary" : "success"}
+            className="mr-1"
+            onClick={!v.unlocked && v.lock_policy === "ram_locked" ? () => onOpen("unlock") : toggle.run}
+            loading={toggle.pending}
           >
-            <Users className="h-4 w-4" />
-            {v.member_count !== undefined && (
-              <span className="font-mono text-xs tabular-nums">{v.member_count}</span>
-            )}
+            {v.unlocked ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
+            {v.unlocked ? "Lock" : "Unlock"}
           </Button>
         )}
+        <Button
+          size="sm"
+          variant="ghost"
+          className="px-2"
+          onClick={() => onOpen("members")}
+          aria-label={`Members of ${v.display_name}`}
+          title="Vault members"
+        >
+          <Users className="h-4 w-4" />
+          {v.member_count !== undefined && <span className="font-mono text-xs tabular-nums">{v.member_count}</span>}
+        </Button>
         {canManageVault(v) && (
           <Button
             size="icon"
             variant="ghost"
             className="h-8 w-8"
-            onClick={onRecovery}
+            onClick={() => onOpen("recovery")}
             disabled={!v.unlocked}
             aria-label="Recovery Kit"
             title={v.unlocked ? "Export Recovery Kit" : "Unlock the Vault first to export a Recovery Kit"}
@@ -317,26 +275,26 @@ function VaultCard({
             <FileKey2 className="h-4 w-4" />
           </Button>
         )}
-        {onEdit && (
+        {canManageVault(v) && (
           <Button
             size="icon"
             variant="ghost"
             className="h-8 w-8"
             aria-label={`Edit ${v.display_name}`}
             title={`Edit ${v.display_name}`}
-            onClick={onEdit}
+            onClick={() => onOpen("edit")}
           >
             <Pencil className="h-4 w-4" />
           </Button>
         )}
-        {onDelete && (
+        {canManageVault(v) && (
           <Button
             size="icon"
             variant="ghost"
             className="h-8 w-8 text-muted hover:text-deny-ink"
             aria-label={`Delete ${v.display_name}`}
             title={`Delete ${v.display_name}`}
-            onClick={onDelete}
+            onClick={() => onOpen("delete")}
           >
             <Trash2 className="h-4 w-4" />
           </Button>
@@ -355,44 +313,52 @@ function VaultCard({
   );
 }
 
+type VaultWriteProps = {
+  onClose: () => void;
+  /** A write was cancelled, or refused because the Vault is gone or locked. */
+  onRefresh: () => void;
+};
+
 function UnlockVaultDialog({
+  vault,
+  ...props
+}: VaultWriteProps & { vault: VaultDto | null; onUnlocked: (v: VaultDto) => void }) {
+  // Unmounted when closed, so that a typed password never outlives the dialog.
+  return vault && <UnlockVault key={vault.id} vault={vault} {...props} />;
+}
+
+function UnlockVault({
   vault,
   onClose,
   onUnlocked,
-}: {
-  vault: VaultDto | null;
-  onClose: () => void;
-  onUnlocked: (v: VaultDto) => void;
-}) {
+  onRefresh,
+}: VaultWriteProps & { vault: VaultDto; onUnlocked: (v: VaultDto) => void }) {
   const api = useApi();
   const [password, setPassword] = useState("");
-  const unlock = useAction(async () => {
-    if (!vault) return;
-    const r = await api.unlockVault(vault.id, password);
-    onUnlocked(r.vault);
-    close();
+  const unlock = useDialogWrite((signal) => api.unlockVault(vault.id, password, signal), {
+    onDone: (r) => {
+      onUnlocked(r.vault);
+      onClose();
+    },
+    onAborted: onRefresh,
+    onRefreshVaults: onRefresh,
   });
-
-  const close = () => {
-    setPassword("");
-    unlock.setError(null);
-    onClose();
-  };
-
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    void unlock.run();
-  };
 
   return (
     <Dialog
-      open={!!vault}
-      onClose={close}
+      open
+      onClose={onClose}
       size="sm"
-      title={`Unlock ${vault?.display_name ?? "Vault"}`}
+      title={`Unlock ${vault.display_name}`}
       description="This Vault is RAM-Locked. Enter your account password (PQ-wrapped Vault Key) or the vault's master password to unseal it into memory."
     >
-      <form onSubmit={submit} className="flex flex-col gap-4">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void unlock.run();
+        }}
+        className="flex flex-col gap-4"
+      >
         {unlock.error && <Alert tone="danger">{unlock.error}</Alert>}
         <Field label="Account password (or master password)">
           {(id) => (
@@ -407,40 +373,49 @@ function UnlockVaultDialog({
   );
 }
 
-function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (v: VaultDto) => void }) {
+function CreateVaultDialog({
+  open,
+  ...props
+}: VaultWriteProps & { open: boolean; onCreated: (v: VaultDto) => void }) {
+  return open && <CreateVault {...props} />;
+}
+
+function CreateVault({ onClose, onCreated, onRefresh }: VaultWriteProps & { onCreated: (v: VaultDto) => void }) {
   const api = useApi();
-  const blank = {
+  const [f, setF] = useState({
     display_name: "",
     slug: "",
     lock_policy: "auto_unlock" as LockPolicy,
     auto_lock_minutes: "",
     master_password: "",
     unmatched_host_policy: "deny" as UnmatchedHostPolicy,
-  };
-  const [f, setF] = useState(blank);
-  const create = useAction(async () => {
-    const mins = Number(f.auto_lock_minutes);
-    const trimmedMaster = f.master_password.trim();
-    const r = await api.createVault({
-      slug: f.slug,
-      display_name: f.display_name.trim(),
-      lock_policy: f.lock_policy,
-      auto_lock_seconds: f.auto_lock_minutes && mins > 0 ? Math.round(mins * 60) : null,
-      master_password: f.lock_policy === "ram_locked" && trimmedMaster ? trimmedMaster : undefined,
-      unmatched_host_policy: f.unmatched_host_policy,
-    });
-    onCreated(r.vault);
-    close();
   });
-
-  const close = () => {
-    setF(blank);
-    create.setError(null);
-    onClose();
-  };
+  const create = useDialogWrite(
+    (signal) => {
+      const trimmedMaster = f.master_password.trim();
+      return api.createVault(
+        {
+          slug: f.slug,
+          display_name: f.display_name.trim(),
+          lock_policy: f.lock_policy,
+          auto_lock_seconds: toSeconds(f.auto_lock_minutes),
+          master_password: f.lock_policy === "ram_locked" && trimmedMaster ? trimmedMaster : undefined,
+          unmatched_host_policy: f.unmatched_host_policy,
+        },
+        signal,
+      );
+    },
+    {
+      onDone: (r) => {
+        onCreated(r.vault);
+        onClose();
+      },
+      onAborted: onRefresh,
+    },
+  );
 
   return (
-    <Dialog open={open} onClose={close} title="Create Vault" description="A new lock boundary with its own Vault Key.">
+    <Dialog open onClose={onClose} title="Create Vault" description="A new lock boundary with its own Vault Key.">
       <ActionForm action={create} submit="Create Vault">
         <NameSlugFields
           value={f}
@@ -476,49 +451,50 @@ function CreateVaultDialog({ open, onClose, onCreated }: { open: boolean; onClos
   );
 }
 
+/** Minutes as typed. None, or none that make sense, are no timer. */
+const toSeconds = (minutes: string) => (Number(minutes) > 0 ? Math.round(Number(minutes) * 60) : null);
+
 function EditVaultDialog({
+  vault,
+  ...props
+}: VaultWriteProps & { vault: VaultDto | null; onSaved: (v: VaultDto) => void }) {
+  return vault && <EditVault key={vault.id} vault={vault} {...props} />;
+}
+
+function EditVault({
   vault,
   onClose,
   onSaved,
-}: {
-  vault: VaultDto | null;
-  onClose: () => void;
-  onSaved: (v: VaultDto) => void;
-}) {
+  onRefresh,
+}: VaultWriteProps & { vault: VaultDto; onSaved: (v: VaultDto) => void }) {
   const api = useApi();
-  const [f, setF] = useState({ display_name: "", auto_lock_minutes: "", unmatched_host_policy: "deny" as UnmatchedHostPolicy });
-  const save = useAction(async () => {
-    if (!vault) return;
-    const mins = Number(f.auto_lock_minutes);
-    const r = await api.patchVault(vault.id, {
-      display_name: f.display_name.trim(),
-      auto_lock_seconds: f.auto_lock_minutes.trim() && mins > 0 ? Math.round(mins * 60) : null,
-      ...(f.unmatched_host_policy !== (vault.unmatched_host_policy ?? "deny")
-        ? { unmatched_host_policy: f.unmatched_host_policy }
-        : {}),
-    });
-    onSaved(r.vault);
-    onClose();
-  });
-  const { setError } = save;
-
-  useEffect(() => {
-    if (!vault) return;
-    setF({
-      display_name: vault.display_name,
-      auto_lock_minutes: vault.auto_lock_seconds ? String(Math.round(vault.auto_lock_seconds / 60)) : "",
-      unmatched_host_policy: vault.unmatched_host_policy ?? "deny",
-    });
-    setError(null);
-  }, [vault, setError]);
-
-  if (!vault) return null;
+  // Only what the User edited. The rest is neither sent nor rounded to what an input can show.
+  const [touched, setTouched] = useState<{ display_name?: string; minutes?: string; policy?: UnmatchedHostPolicy }>({});
+  const seconds = vault.auto_lock_seconds;
+  const save = useDialogWrite(
+    async (signal) => {
+      const patch: PatchVaultRequest = {
+        ...(touched.display_name !== undefined ? { display_name: touched.display_name.trim() } : {}),
+        ...(touched.minutes !== undefined ? { auto_lock_seconds: toSeconds(touched.minutes) } : {}),
+        ...(touched.policy !== undefined ? { unmatched_host_policy: touched.policy } : {}),
+      };
+      return Object.keys(patch).length > 0 ? (await api.patchVault(vault.id, patch, signal)).vault : null;
+    },
+    {
+      onDone: (saved) => {
+        if (saved) onSaved(saved);
+        onClose();
+      },
+      onAborted: onRefresh,
+      onRefreshVaults: onRefresh,
+    },
+  );
 
   return (
     <Dialog open onClose={onClose} size="sm" title={`Edit ${vault.display_name}`} description={<code className="font-mono">{vault.slug}</code>}>
       <ActionForm action={save} submit="Save" onCancel={onClose}>
         <Field label="Display name">
-          {(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}
+          {(id) => <Input id={id} required value={touched.display_name ?? vault.display_name} onChange={(e) => setTouched((t) => ({ ...t, display_name: e.target.value }))} />}
         </Field>
         <div className="flex flex-col gap-1 rounded-sm border border-border bg-bg/60 px-3 py-2.5 text-sm">
           <div className="flex items-center justify-between gap-2">
@@ -531,12 +507,27 @@ function EditVaultDialog({
               : "Set at Vault creation — requires unlock after every restart."}
           </p>
         </div>
-        <Field label="Idle auto-lock (minutes)" hint="Leave empty to disable idle auto-lock.">
+        <Field
+          label="Idle auto-lock (minutes)"
+          hint={`${seconds && seconds % 60 ? `Currently ${seconds} seconds. ` : ""}Leave empty to disable idle auto-lock.`}
+        >
           {(id) => (
-            <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />
+            <Input
+              id={id}
+              type="number"
+              // A shorter timer set elsewhere is fine as long as it is not edited here.
+              min={touched.minutes === undefined ? undefined : 1}
+              step="any"
+              inputMode="decimal"
+              value={touched.minutes ?? (seconds ? String(Math.round((seconds / 60) * 100) / 100) : "")}
+              onChange={(e) => setTouched((t) => ({ ...t, minutes: e.target.value }))}
+            />
           )}
         </Field>
-        <UnmatchedHostPolicyField value={f.unmatched_host_policy} onChange={(p) => setF((s) => ({ ...s, unmatched_host_policy: p }))} />
+        <UnmatchedHostPolicyField
+          value={touched.policy ?? vault.unmatched_host_policy ?? "deny"}
+          onChange={(policy) => setTouched((t) => ({ ...t, policy }))}
+        />
       </ActionForm>
     </Dialog>
   );
