@@ -408,10 +408,17 @@ function AddServiceDraft({ vaults, onClose, onCreated, onRefresh }: AddServicePr
 
         {targetVault && !targetVault.unlocked && (
           <Alert tone="warning" className="sm:col-span-2">
-            Vault “{boundLabel}” is locked.{" "}
-            {lockedOut
-              ? "Unlock it on the Vaults page before storing encrypted Credentials."
-              : "You can save this Service now, but have to unlock the Vault before connecting OAuth 2.1."}
+            <p>
+              Vault “{boundLabel}” is locked.{" "}
+              {lockedOut
+                ? "Unlock it on the Vaults page in another tab, then recheck it here to store encrypted Credentials."
+                : "You can save this Service now, but have to unlock the Vault before connecting OAuth 2.1."}
+            </p>
+            {onRefresh && (
+              <Button size="sm" className="mt-2" onClick={onRefresh}>
+                Recheck Vault
+              </Button>
+            )}
           </Alert>
         )}
 

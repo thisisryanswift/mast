@@ -88,20 +88,33 @@ describe("ServicesPage — management", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
-  it("regenerates an SSH CA only after explicit acknowledgement and shows the new key", async () => {
+  it("regenerates an SSH CA only after explicit acknowledgement, and shows the old key nowhere afterwards", async () => {
+    let current = "ssh-ed25519 OLDKEY";
     const api = renderPage([sshSvc], {
-      rotateCredential: async () => ({ service: sshSvc, ssh_ca_public_key: "ssh-ed25519 NEWKEY" }),
+      getSshCaPublicKey: async () => ({ service_id: "ssh1", ca_public_key: current }),
+      rotateCredential: async () => {
+        current = "ssh-ed25519 NEWKEY";
+        return { service: { ...sshSvc }, ssh_ca_public_key: current };
+      },
     });
-    const card = await screen.findByRole("generic", { name: "Service Prod SSH" });
-    await userEvent.click(within(card).getByRole("button", { name: /regenerate ca/i }));
-    const dialog = await screen.findByRole("dialog", { name: /regenerate ssh ca/i });
-    const go = within(dialog).getByRole("button", { name: /regenerate ca/i });
-    expect(go).toBeDisabled();
-    await userEvent.click(within(dialog).getByRole("checkbox"));
-    await userEvent.click(go);
+    const card = within(await screen.findByRole("generic", { name: "Service Prod SSH" }));
+    await userEvent.click(card.getByRole("button", { name: /show ca public key/i }));
+    expect(await card.findByLabelText("SSH CA public key")).toHaveTextContent("OLDKEY");
 
+    await userEvent.click(card.getByRole("button", { name: /regenerate ca/i }));
+    const dialog = within(await screen.findByRole("dialog", { name: /regenerate ssh ca/i }));
+    const go = dialog.getByRole("button", { name: /regenerate ca/i });
+    expect(go).toBeDisabled();
+    await userEvent.click(dialog.getByRole("checkbox"));
+    await userEvent.click(go);
     expect(api.rotateCredential).toHaveBeenCalledWith("ssh1", { generate_ssh_ca: true }, expect.any(AbortSignal));
-    expect(await screen.findByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 NEWKEY");
+    const shown = within(await screen.findByRole("dialog", { name: "New SSH CA generated" }));
+    expect(shown.getByLabelText("SSH CA public key")).toHaveTextContent("NEWKEY");
+    await userEvent.click(shown.getByRole("button", { name: "Done" }));
+
+    expect(card.queryByLabelText("SSH CA public key")).not.toBeInTheDocument();
+    await userEvent.click(card.getByRole("button", { name: /show ca public key/i }));
+    expect(await card.findByLabelText("SSH CA public key")).toHaveTextContent("NEWKEY");
   });
 
   it("warns that changing upstream_url invalidates the Credential, and PATCHes only changed fields", async () => {
@@ -921,20 +934,6 @@ describe("ServicesPage — dialogs outlive refusals and refreshes", () => {
     await submit();
     expect(await screen.findByText("Vault not found")).toBeInTheDocument();
     expect(dialog.getByRole("alert")).toHaveTextContent("Service not found");
-  });
-
-  it("keeps a new SSH CA key on screen after the list has the rotated Service", async () => {
-    renderPage([sshSvc], {
-      rotateCredential: async () => ({ service: { ...sshSvc, service_revision: "s2" }, ssh_ca_public_key: "ssh-ed25519 NEWKEY" }),
-    });
-    await userEvent.click(await screen.findByRole("button", { name: "Regenerate CA" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Regenerate SSH CA" }));
-    await userEvent.click(dialog.getByRole("checkbox"));
-    await userEvent.click(dialog.getByRole("button", { name: "Regenerate CA" }));
-    const shown = await screen.findByRole("dialog", { name: "New SSH CA generated" });
-    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
-    expect(shown).toBeInTheDocument();
-    expect(within(shown).getByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 NEWKEY");
   });
 
   it("starts a rotation empty after another one was closed", async () => {

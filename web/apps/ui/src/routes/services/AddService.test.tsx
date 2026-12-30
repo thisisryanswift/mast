@@ -430,19 +430,31 @@ describe("AddServiceDialog", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("keeps the typed Credential when the refusal is that the Vault got locked", async () => {
+  it("keeps the draft when the Vault got locked, and adds it once a recheck finds it unlocked", async () => {
+    let unlocked = false; // it was locked after the page had loaded it
     const api = stubApi({
       createService: async () => {
-        throw new ApiError(423, "vault_locked", "Vault is locked");
+        if (!unlocked) throw new ApiError(423, "vault_locked", "Vault is locked");
+        return { service: service({ service_kind: "http_upstream", auth_mode: "static_bearer" }) };
       },
     });
-    const onRefresh = vi.fn(() => view.rerender(rerendered(api, add({ vaults: [vault({ unlocked: false })] }))));
-    const view = renderWithApi(add({ onRefresh }), api);
+    const onCreated = vi.fn();
+    const onRefresh = () => view.rerender(rerendered(api, add({ vaults: [vault({ unlocked })], onCreated, onRefresh })));
+    const view = renderWithApi(add({ onCreated, onRefresh }), api);
     await fillHttp();
     await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
     expect(await screen.findByText("Vault is locked")).toBeInTheDocument();
-    expect(onRefresh).toHaveBeenCalled();
     expect(screen.getByLabelText("Bearer token")).toHaveValue("tok-1");
+
+    await userEvent.click(screen.getByRole("button", { name: "Recheck Vault" }));
+    expect(screen.getByRole("button", { name: "Add Service" })).toBeDisabled();
+    unlocked = true;
+    await userEvent.click(screen.getByRole("button", { name: "Recheck Vault" }));
+    await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    const [first, second] = vi.mocked(api.createService).mock.calls.map(([, body]) => body);
+    expect(second).toEqual(first);
+    expect(second!.static_secret).toEqual({ value: "tok-1" });
   });
 
   it("clears a typed Credential when the Vault gets locked meanwhile", async () => {

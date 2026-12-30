@@ -173,6 +173,7 @@ describe("AppShell expanding sidebar", () => {
     await userEvent.click(screen.getAllByRole("button", { name: "Panic Lock" })[0]!);
     await userEvent.click(screen.getByRole("button", { name: /lock everything now/i }));
     expect(await within(work).findByLabelText("Locked")).toBeInTheDocument();
+    expect(calls).toBe(2);
   });
 
   it("closes the More sheet when the screen gets wide enough for the sidebar", async () => {

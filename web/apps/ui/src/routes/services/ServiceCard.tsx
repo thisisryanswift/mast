@@ -169,7 +169,10 @@ export function ServiceCard({
                 size="sm"
                 disabled={!vault.unlocked}
                 title={vault.unlocked ? undefined : "Unlock the Vault first to replace this Credential"}
-                onClick={() => onAction("rotate")}
+                onClick={() => {
+                  setShowCa(false); // showing it again loads the key that is current by then
+                  onAction("rotate");
+                }}
               >
                 <RotateCcw className="h-3.5 w-3.5" /> {rotation === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}
               </Button>

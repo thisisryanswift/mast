@@ -21,8 +21,8 @@ export function PanicLockDialog({
   const lock = useAction(async () => {
     const r = await api.panicLock();
     setResult(r.locked_vault_ids);
-    onLocked?.(r.locked_vault_ids);
-    emitVaultsChanged();
+    if (onLocked) onLocked(r.locked_vault_ids);
+    else emitVaultsChanged();
   });
 
   const close = () => {
