@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { ChevronLeft, Plus, Search, Vault as VaultIcon } from "lucide-react";
-import { LoadedList, LoadError } from "@/components/Loaded";
+import { ChevronLeft, ChevronRight, Plus, Search, Vault as VaultIcon } from "lucide-react";
+import { LoadError } from "@/components/Loaded";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge, UnmatchedHostPolicyBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
@@ -10,13 +10,14 @@ import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useApi } from "@/app/ApiContext";
+import { cn } from "@/lib/cn";
 import { canEditServices } from "@/lib/roles";
 import type { ServiceDto, ServiceKind, VaultDto } from "@/lib/types";
 import { useVaultServices, type VaultServices } from "@/lib/useVaultServices";
 import { useVaults, vaultDisplayLabel, type VaultsState } from "@/lib/vaults";
 import { AddServiceDialog } from "./AddService";
 import { ConnectOAuthDialog } from "./ConnectOAuth";
-import { ServiceCard, type ServiceAction } from "./ServiceCard";
+import { SERVICE_KIND_LABEL, ServiceCard, serviceAttention, type ServiceAction } from "./ServiceCard";
 import { EditServiceDialog, RotateCredentialDialog } from "./ServiceDialogs";
 
 function matchesService(s: ServiceDto, query: string, kind: ServiceKind | ""): boolean {
@@ -97,18 +98,24 @@ function AddServiceButton({ onClick }: { onClick: () => void }) {
   );
 }
 
+type VaultPicker = {
+  vaults: VaultDto[];
+  data: VaultServices;
+  selectedId: string;
+  onSelect: (id: string | null) => void;
+};
+
 /**
- * The Services in the `shown` Vaults, and every dialog about them. `instead` replaces only the
- * list: a dialog stays open when a refresh no longer finds its Vault, because it shows why.
+ * Editorial master-detail Services workbench, plus every dialog about them. `instead` replaces
+ * only the workbench: a dialog stays open when a refresh no longer finds its Vault, because it
+ * shows why.
  */
-function ServiceList({
+function ServiceWorkbench({
   state,
   shown,
   data,
   nameVaults = false,
-  query = "",
-  kindFilter = "",
-  onClearFilters,
+  vaultPicker,
   adding,
   onAdding,
   instead,
@@ -116,11 +123,10 @@ function ServiceList({
   state: VaultsState;
   shown: VaultDto[];
   data: VaultServices;
-  /** Whether each Service says which Vault it is in. */
+  /** Whether each Service names its Vault in the index and header. */
   nameVaults?: boolean;
-  query?: string;
-  kindFilter?: ServiceKind | "";
-  onClearFilters?: () => void;
+  /** Shown inside the left pane header on cross-Vault views with 2+ Vaults. */
+  vaultPicker?: VaultPicker;
   adding: boolean;
   onAdding: (open: boolean) => void;
   instead?: ReactNode;
@@ -128,9 +134,15 @@ function ServiceList({
   const api = useApi();
   const vaults = state.vaults ?? [];
   const allItems = shown.flatMap((v) => data.byVault.get(v.id) ?? []);
+  const [query, setQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<ServiceKind | "">("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+
   const trimmedQuery = query.trim();
   const filtered = Boolean(trimmedQuery || kindFilter);
   const items = filtered ? allItems.filter((s) => matchesService(s, trimmedQuery, kindFilter)) : allItems;
+  const selected = items.find((s) => s.id === selectedId) ?? items[0] ?? null;
   const failed = shown.filter((v) => data.errors.has(v.id));
   const addable = shown.filter(canEditServices);
   const only = shown.length === 1 && vaults.length > 1 ? vaultDisplayLabel(shown[0]!, vaults) : null;
@@ -154,64 +166,194 @@ function ServiceList({
     void state.refresh();
     void data.refresh();
   };
+  const clearFilters = () => {
+    setQuery("");
+    setKindFilter("");
+  };
 
-  const list = (
-    <LoadedList
-      what="Services"
-      loading={!state.vaults || (data.loading && allItems.length === 0)}
-      items={items}
-      empty={
-        filtered && allItems.length > 0 ? (
-          <EmptyState plate="compass" title="No matching Services">
-            <p>No Services match the current search or filter.</p>
-            {onClearFilters && (
-              <div className="mt-4">
-                <Button size="sm" onClick={onClearFilters}>
-                  Clear filters
-                </Button>
-              </div>
-            )}
-          </EmptyState>
-        ) : (
-          <EmptyState plate="mast" title={only ? `No Services in ${only}` : "No Services yet"}>
-            {addable.length > 0 ? (
-              <>
-                <p>
-                  Add a remote MCP server, API token / HTTP proxy, SSH target, or login item to store its Credential and
-                  broker it to Agents.
-                </p>
-                <div className="mt-4">
-                  <AddServiceButton onClick={() => onAdding(true)} />
-                </div>
-              </>
-            ) : (
-              <p>
-                You have member access to {only ?? "every Vault here"}. Only Vault owners and editors can add Services
-                here.
-              </p>
-            )}
-          </EmptyState>
-        )
-      }
-    >
-      {(s) => {
-        const vault = vaultOf(s)!;
-        return (
-          <li key={s.id}>
-            <ServiceCard
-              service={s}
-              vault={vault}
-              vaultLabel={nameVaults ? vaultDisplayLabel(vault, vaults) : undefined}
-              onChange={replace}
-              onAction={canEditServices(vault) ? (action) => setDialog({ action, service: s }) : undefined}
-            />
-          </li>
-        );
-      }}
-    </LoadedList>
-  );
+  const loading = !state.vaults || (data.loading && allItems.length === 0);
   // Failing to load is not the same as having none.
   const nothingToShow = state.vaults ? allItems.length === 0 && failed.length > 0 : !state.loading;
+  const showVaultSelect = Boolean(vaultPicker && vaultPicker.vaults.length > 1);
+  // Show the split shell whenever Services exist, or when switching Vaults on an empty filtered Vault.
+  const showSplit = !loading && (allItems.length > 0 || (showVaultSelect && vaultPicker!.selectedId !== ""));
+
+  let body: ReactNode;
+  if (instead) {
+    body = instead;
+  } else if (nothingToShow) {
+    body = null;
+  } else if (loading) {
+    body = <p className="text-sm text-muted">Loading Services…</p>;
+  } else if (!showSplit) {
+    body = (
+      <EmptyState plate="mast" title={only ? `No Services in ${only}` : "No Services yet"}>
+        {addable.length > 0 ? (
+          <>
+            <p>
+              Add a remote MCP server, API token / HTTP proxy, SSH target, or login item to store its Credential and
+              broker it to Agents.
+            </p>
+            <div className="mt-4">
+              <AddServiceButton onClick={() => onAdding(true)} />
+            </div>
+          </>
+        ) : (
+          <p>
+            You have member access to {only ?? "every Vault here"}. Only Vault owners and editors can add Services here.
+          </p>
+        )}
+      </EmptyState>
+    );
+  } else {
+    const selectedVault = selected ? vaultOf(selected) : undefined;
+    body = (
+      <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface md:grid-cols-[270px_minmax(0,1fr)] lg:grid-cols-[290px_minmax(0,1fr)]">
+        {/* Left index pane */}
+        <div
+          className={cn(
+            "flex min-w-0 flex-col border-border bg-bg/35 md:border-r",
+            mobileDetailOpen ? "hidden md:flex" : "flex",
+          )}
+        >
+          <div className="flex flex-col gap-2 border-b border-border p-3">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted" aria-hidden />
+              <Input
+                type="search"
+                aria-label="Search services"
+                placeholder="Search services…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="h-8 bg-surface pl-8 text-[13px]"
+              />
+            </div>
+            <div className={cn("grid gap-1.5", showVaultSelect ? "grid-cols-2" : "grid-cols-1")}>
+              {showVaultSelect && (
+                <Select
+                  aria-label="Filter by Vault"
+                  value={vaultPicker!.selectedId}
+                  onChange={(e) => vaultPicker!.onSelect(e.target.value || null)}
+                  className="h-8 bg-surface pl-2.5 pr-7 text-xs"
+                >
+                  <option value="">All Vaults ({vaultPicker!.data.services.length})</option>
+                  {vaultPicker!.vaults.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {vaultDisplayLabel(v, vaultPicker!.vaults)} ({vaultPicker!.data.byVault.get(v.id)?.length ?? "–"})
+                      {v.unlocked ? "" : " · locked"}
+                    </option>
+                  ))}
+                </Select>
+              )}
+              <Select
+                aria-label="Filter by kind"
+                value={kindFilter}
+                onChange={(e) => setKindFilter(e.target.value as ServiceKind | "")}
+                className="h-8 bg-surface pl-2.5 pr-7 text-xs"
+              >
+                <option value="">All kinds</option>
+                <option value="mcp_remote">Remote MCP</option>
+                <option value="http_upstream">HTTP proxy</option>
+                <option value="ssh_target">SSH CA</option>
+                <option value="generic_secret">Login</option>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex-1 md:max-h-[calc(100dvh-14.5rem)] md:overflow-y-auto">
+            {items.length === 0 ? (
+              <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-xs text-muted">
+                <span>{filtered && allItems.length > 0 ? "No matching Services" : only ? `No Services in ${only}` : "No Services yet"}</span>
+                {filtered && allItems.length > 0 && (
+                  <Button size="sm" variant="ghost" onClick={clearFilters}>
+                    Clear filters
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <ul aria-label="Services" className="divide-y divide-border/55">
+                {items.map((s) => {
+                  const v = vaultOf(s)!;
+                  const active = selected?.id === s.id;
+                  const attn = serviceAttention(s, !v.unlocked);
+                  const sub = nameVaults && (!vaultPicker || !vaultPicker.selectedId)
+                    ? vaultDisplayLabel(v, vaults)
+                    : SERVICE_KIND_LABEL[s.service_kind];
+                  return (
+                    <li key={s.id}>
+                      <button
+                        type="button"
+                        aria-current={active ? "true" : undefined}
+                        onClick={() => {
+                          setSelectedId(s.id);
+                          setMobileDetailOpen(true);
+                        }}
+                        className={cn(
+                          "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                          active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[13.5px] font-semibold leading-snug">{s.display_name}</div>
+                          <div className="truncate text-xs text-muted">{sub}</div>
+                        </div>
+                        {attn && (
+                          <span
+                            className={cn(
+                              "h-2 w-2 shrink-0 rounded-full",
+                              attn === "error" ? "bg-deny" : "bg-ask",
+                            )}
+                            aria-label={attn === "error" ? "Needs credential" : "Credential attention"}
+                          />
+                        )}
+                        {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        {/* Right editorial detail pane */}
+        <div
+          className={cn(
+            "flex min-w-0 flex-col bg-surface",
+            mobileDetailOpen ? "flex" : "hidden md:flex",
+          )}
+        >
+          {selected && selectedVault ? (
+            <ServiceCard
+              key={selected.id}
+              service={selected}
+              vault={selectedVault}
+              vaultLabel={nameVaults ? vaultDisplayLabel(selectedVault, vaults) : undefined}
+              onChange={replace}
+              onAction={canEditServices(selectedVault) ? (action) => setDialog({ action, service: selected }) : undefined}
+              onBack={() => setMobileDetailOpen(false)}
+            />
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-sm text-muted">
+              {filtered && allItems.length > 0 ? (
+                <>
+                  <p>No Services match the current search or filter.</p>
+                  <Button size="sm" onClick={clearFilters}>
+                    Clear filters
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <p>{only ? `No Services in ${only} yet.` : "Select a Service to inspect."}</p>
+                  {addable.length > 0 && <AddServiceButton onClick={() => onAdding(true)} />}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>
@@ -224,7 +366,7 @@ function ServiceList({
           onRetry={() => data.refresh(v.id)}
         />
       ))}
-      {instead ?? (nothingToShow ? null : list)}
+      {body}
 
       <AddServiceDialog
         open={adding}
@@ -232,6 +374,8 @@ function ServiceList({
         onClose={() => onAdding(false)}
         onCreated={(s, opts) => {
           data.setVaultServices(s.vault_id, (services) => [...services, s]);
+          setSelectedId(s.id);
+          setMobileDetailOpen(true);
           if (opts?.connectOAuth) setDialog({ action: "connect", service: s });
         }}
         onRefresh={refresh}
@@ -267,64 +411,6 @@ function ServiceList({
   );
 }
 
-function ServicesToolbar({
-  query,
-  onQuery,
-  kind,
-  onKind,
-  vaultPicker,
-}: {
-  query: string;
-  onQuery: (v: string) => void;
-  kind: ServiceKind | "";
-  onKind: (v: ServiceKind | "") => void;
-  vaultPicker?: { vaults: VaultDto[]; data: VaultServices; selectedId: string; onSelect: (id: string | null) => void };
-}) {
-  return (
-    <div className="mb-5 flex flex-col gap-2 sm:flex-row sm:items-center">
-      <div className="relative flex-1">
-        <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-muted" aria-hidden />
-        <Input
-          type="search"
-          aria-label="Search services"
-          placeholder="Search services…"
-          value={query}
-          onChange={(e) => onQuery(e.target.value)}
-          className="pl-9"
-        />
-      </div>
-      {vaultPicker && vaultPicker.vaults.length > 1 && (
-        <Select
-          aria-label="Filter by Vault"
-          value={vaultPicker.selectedId}
-          onChange={(e) => vaultPicker.onSelect(e.target.value || null)}
-          className="sm:w-56"
-        >
-          <option value="">All Vaults ({vaultPicker.data.services.length})</option>
-          {vaultPicker.vaults.map((v) => (
-            <option key={v.id} value={v.id}>
-              {vaultDisplayLabel(v, vaultPicker.vaults)} ({vaultPicker.data.byVault.get(v.id)?.length ?? "–"})
-              {v.unlocked ? "" : " · locked"}
-            </option>
-          ))}
-        </Select>
-      )}
-      <Select
-        aria-label="Filter by kind"
-        value={kind}
-        onChange={(e) => onKind(e.target.value as ServiceKind | "")}
-        className="sm:w-44"
-      >
-        <option value="">All kinds</option>
-        <option value="mcp_remote">Remote MCP</option>
-        <option value="http_upstream">HTTP proxy</option>
-        <option value="ssh_target">SSH CA</option>
-        <option value="generic_secret">Login</option>
-      </Select>
-    </div>
-  );
-}
-
 /** Cross-Vault view mounted at `/services`. */
 export function AllServicesPage() {
   const [params, setParams] = useSearchParams();
@@ -332,8 +418,6 @@ export function AllServicesPage() {
   const vaults = state.vaults ?? [];
   const data = useVaultServices(vaults.map((v) => v.id));
   const [adding, setAdding] = useState(false);
-  const [query, setQuery] = useState("");
-  const [kindFilter, setKindFilter] = useState<ServiceKind | "">("");
 
   const filter: VaultFilterResolution = state.vaults
     ? resolveVaultFilter(vaults, params.get("vault_id"), params.get("vault"))
@@ -361,8 +445,6 @@ export function AllServicesPage() {
     instead = <UnresolvedVault filter={filter} vaults={vaults} onPick={(v) => setFilter(v.id)} onAll={() => setFilter(null)} />;
   }
 
-  const showToolbar = !instead && shown.length > 0 && (vaults.length > 1 || data.services.length > 0);
-
   return (
     <>
       <PageHeader
@@ -371,30 +453,16 @@ export function AllServicesPage() {
         description="MCP servers, API tokens, SSH CAs, and logins across your Vaults."
         actions={shown.some(canEditServices) ? <AddServiceButton onClick={() => setAdding(true)} /> : undefined}
       />
-      {showToolbar && (
-        <ServicesToolbar
-          query={query}
-          onQuery={setQuery}
-          kind={kindFilter}
-          onKind={setKindFilter}
-          vaultPicker={{
-            vaults,
-            data,
-            selectedId: filter.kind === "matched" ? filter.vault.id : "",
-            onSelect: setFilter,
-          }}
-        />
-      )}
-      <ServiceList
+      <ServiceWorkbench
         state={state}
         shown={shown}
         data={data}
         nameVaults
-        query={query}
-        kindFilter={kindFilter}
-        onClearFilters={() => {
-          setQuery("");
-          setKindFilter("");
+        vaultPicker={{
+          vaults,
+          data,
+          selectedId: filter.kind === "matched" ? filter.vault.id : "",
+          onSelect: setFilter,
         }}
         adding={adding}
         onAdding={setAdding}
@@ -418,8 +486,6 @@ export function ServicesPage() {
   const shown = vault ? [vault] : [];
   const data = useVaultServices(shown.map((v) => v.id));
   const [adding, setAdding] = useState(false);
-  const [query, setQuery] = useState("");
-  const [kindFilter, setKindFilter] = useState<ServiceKind | "">("");
 
   const oauthConnected = params.get("oauth") === "connected" ? params.get("service") : null;
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
@@ -486,19 +552,10 @@ export function ServicesPage() {
           </button>
         </Alert>
       )}
-      {vault && data.services.length > 0 && (
-        <ServicesToolbar query={query} onQuery={setQuery} kind={kindFilter} onKind={setKindFilter} />
-      )}
-      <ServiceList
+      <ServiceWorkbench
         state={state}
         shown={shown}
         data={data}
-        query={query}
-        kindFilter={kindFilter}
-        onClearFilters={() => {
-          setQuery("");
-          setKindFilter("");
-        }}
         adding={adding}
         onAdding={setAdding}
         instead={

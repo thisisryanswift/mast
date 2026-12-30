@@ -831,10 +831,13 @@ describe("ServicesPage — management", () => {
     expect(within(refreshCard).getByText("Refresh token stored")).toBeInTheDocument();
     expect(within(refreshCard).queryByText("Credential expired")).not.toBeInTheDocument();
 
-    const lockedCard = screen.getByRole("generic", { name: "Service Locked OAuth" });
+    const index = screen.getByRole("list", { name: "Services" });
+    await userEvent.click(within(index).getByRole("button", { name: /locked oauth/i }));
+    const lockedCard = await screen.findByRole("generic", { name: "Service Locked OAuth" });
     expect(within(lockedCard).getByText(/expired · unlock to check/i)).toBeInTheDocument();
 
-    const expiredCard = screen.getByRole("generic", { name: "Service Legacy OAuth" });
+    await userEvent.click(within(index).getByRole("button", { name: /legacy oauth/i }));
+    const expiredCard = await screen.findByRole("generic", { name: "Service Legacy OAuth" });
     expect(within(expiredCard).getByText("Credential expired")).toBeInTheDocument();
   });
 
@@ -1099,30 +1102,35 @@ describe("AllServicesPage (/services)", () => {
 
     renderAll(api);
 
-    expect(await screen.findByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+    const index = await screen.findByRole("list", { name: "Services" });
+    expect(within(index).getByRole("button", { name: /linear/i })).toBeInTheDocument();
+    expect(within(index).getByRole("button", { name: /stripe api/i })).toBeInTheDocument();
+    // First Service is selected in the editorial inspector; clicking another switches the inspector.
+    expect(screen.getByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+    await userEvent.click(within(index).getByRole("button", { name: /stripe api/i }));
     expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
 
     // Filter to Work only via the Vault dropdown
     const vaultFilter = screen.getByLabelText("Filter by Vault");
     await userEvent.selectOptions(vaultFilter, "v-work");
-    expect(screen.queryByRole("generic", { name: "Service Linear" })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("list", { name: "Services" })).queryByRole("button", { name: /linear/i })).not.toBeInTheDocument();
     expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
 
     // Filter by kind and search, then clear filters
     await userEvent.selectOptions(vaultFilter, "");
-    expect(screen.getByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
+    expect(within(screen.getByRole("list", { name: "Services" })).getByRole("button", { name: /linear/i })).toBeInTheDocument();
 
     await userEvent.selectOptions(screen.getByLabelText("Filter by kind"), "http_upstream");
-    expect(screen.queryByRole("generic", { name: "Service Linear" })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("list", { name: "Services" })).queryByRole("button", { name: /linear/i })).not.toBeInTheDocument();
     expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
 
     await userEvent.type(screen.getByLabelText("Search services"), "nope");
     expect(screen.getByText("No matching Services")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(screen.getByRole("generic", { name: "Service Linear" })).toBeInTheDocument();
-    expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+    await userEvent.click(screen.getAllByRole("button", { name: "Clear filters" })[0]!);
+    expect(within(screen.getByRole("list", { name: "Services" })).getByRole("button", { name: /linear/i })).toBeInTheDocument();
+    expect(within(screen.getByRole("list", { name: "Services" })).getByRole("button", { name: /stripe api/i })).toBeInTheDocument();
 
-    // Create an OAuth Service and land directly on Connect OAuth 2.1
+    // Create an OAuth Service and land directly on Connect OAuth 2.1 (and select the new Service)
 
     await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
     const dialog = await screen.findByRole("dialog", { name: "Add Service" });
@@ -1163,7 +1171,7 @@ describe("AllServicesPage (/services)", () => {
 
     fail = false;
     await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+    expect(await within(screen.getByRole("list", { name: "Services" })).findByRole("button", { name: /stripe api/i })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
