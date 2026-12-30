@@ -1,21 +1,21 @@
-import { useEffect, useMemo, useState } from "react";
-import { Link2, Pencil, Plus, Trash2 } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
-import { LoadedList } from "@/components/Loaded";
+import { LoadError } from "@/components/Loaded";
 import { NameSlugFields } from "@/components/NameSlugFields";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
+import { cn } from "@/lib/cn";
 import { useAction, useResource } from "@/lib/hooks";
 import { groupByVault, listAllServices } from "@/lib/services";
 import type { BundleDto, BundleServiceInput, ServiceDto } from "@/lib/types";
-import { mcpEndpointUrl } from "@/routes/services/serviceMeta";
+import { LEDGER_ROW_TOP, mcpEndpointUrl } from "@/routes/services/serviceMeta";
 
 const TOOL_PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
@@ -42,79 +42,141 @@ export function BundlesPage() {
     const [{ bundles }, services] = await Promise.all([api.listBundles(), listAllServices(api)]);
     return { bundles, services };
   }, []);
-  const [editing, setEditing] = useState<BundleDto | "new" | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [editing, setEditing] = useState<BundleDto | null>(null);
   const [deleting, setDeleting] = useState<BundleDto | null>(null);
+
   const bundles = data.data?.bundles ?? [];
+  const services = data.data?.services ?? [];
+  const serviceById = useMemo(() => new Map(services.map((s) => [s.id, s])), [services]);
 
   const upsert = (b: BundleDto) =>
-    data.setData((d) => (d ? { ...d, bundles: d.bundles.some((x) => x.id === b.id) ? d.bundles.map((x) => (x.id === b.id ? b : x)) : [...d.bundles, b] } : d));
+    data.setData((d) =>
+      d
+        ? {
+            ...d,
+            bundles: d.bundles.some((x) => x.id === b.id)
+              ? d.bundles.map((x) => (x.id === b.id ? b : x))
+              : [...d.bundles, b],
+          }
+        : d,
+    );
+
+  const selected = bundles.find((b) => b.id === selectedId) ?? bundles[0] ?? null;
+  const activeId = editing?.id ?? selected?.id;
+  const showMobileDetail = mobileDetailOpen && Boolean(editing || selected);
 
   return (
-    <>
-      <PageHeader
-        plate="lantern"
-        title="Bundles"
-        description="Single MCP endpoints combining tools from multiple Services."
-        actions={
-          <Button variant="primary" onClick={() => setEditing("new")} disabled={!data.data}>
-            <Plus className="h-4 w-4" /> New Bundle
-          </Button>
-        }
-      />
-      {data.error && <Alert tone="danger" className="mb-4">{data.error}</Alert>}
-      <LoadedList
-        what="Bundles"
-        loading={data.loading && !data.data}
-        items={bundles}
-        empty={
-          <EmptyState plate="lantern" title="No Bundles yet">
-            Combine Services into one MCP endpoint for harnesses that prefer a single server.
-          </EmptyState>
-        }
-      >
-        {(b) => (
-          <li key={b.id}>
-            <div aria-label={`Bundle ${b.display_name}`} className="flex flex-col gap-3 px-5 py-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <h3 className="text-[17px] font-semibold leading-snug text-fg">{b.display_name}</h3>
-                  {b.description && <p className="mt-0.5 text-[13px] text-muted">{b.description}</p>}
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <Button size="sm" variant="ghost" onClick={() => setEditing(b)}>
-                    <Pencil className="h-3.5 w-3.5" /> Edit
-                  </Button>
-                  <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${b.display_name}`} onClick={() => setDeleting(b)}>
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                </div>
-              </div>
-              <div className="flex items-center gap-2.5 rounded-sm bg-bg/70 px-3 py-2">
-                <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
-                <code className="min-w-0 flex-1 truncate font-mono text-[13px]">{b.mcp_endpoint_path}</code>
-                <CopyButton value={mcpEndpointUrl(b.mcp_endpoint_path)} label="Copy URL" />
-              </div>
-              <ul aria-label={`${b.display_name} Services`} className="flex flex-wrap gap-1.5">
-                {b.services.map((s) => (
-                  <li key={s.service_id}>
-                    <Badge title={`${s.vault_slug}/${s.service_slug}`}>
-                      <span className="font-mono">{s.tool_prefix}__*</span>
-                      <span className="text-muted">← {s.vault_slug}/{s.service_slug}</span>
-                    </Badge>
-                  </li>
-                ))}
+    // Matches AppShell <main>'s desktop vertical padding (md:py-8 md:pb-12 = 5rem).
+    <div className="lg:flex lg:h-[calc(100dvh-5rem)] lg:flex-col">
+      <div className="shrink-0">
+        <PageHeader
+          plate="lantern"
+          title="Bundles"
+          description="Single MCP endpoints combining tools from multiple Services."
+          actions={
+            <Button variant="primary" onClick={() => setCreating(true)} disabled={!data.data}>
+              <Plus className="h-4 w-4" /> New Bundle
+            </Button>
+          }
+        />
+        {data.error && <LoadError error={data.error} onRetry={data.reload} />}
+      </div>
+
+      {data.loading && !data.data ? (
+        <p className="text-sm text-muted">Loading Bundles…</p>
+      ) : !data.data ? null : bundles.length === 0 && !editing ? (
+        <EmptyState plate="lantern" title="No Bundles yet">
+          Combine Services into one MCP endpoint for harnesses that prefer a single server.
+        </EmptyState>
+      ) : (
+        <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[276px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[296px_minmax(0,1fr)]">
+          {/* Left index pane */}
+          <div
+            className={cn(
+              "flex min-h-0 min-w-0 flex-col border-border bg-bg/35 lg:border-r",
+              showMobileDetail ? "hidden lg:flex" : "flex",
+            )}
+          >
+            <div className="min-h-0 flex-1 lg:overflow-y-auto">
+              <ul aria-label="Bundles" className="divide-y divide-border/55">
+                {bundles.map((b) => {
+                  const active = activeId === b.id;
+                  return (
+                    <li key={b.id}>
+                      <button
+                        type="button"
+                        aria-current={active ? "true" : undefined}
+                        onClick={() => {
+                          setSelectedId(b.id);
+                          setMobileDetailOpen(true);
+                          if (editing && editing.id !== b.id) setEditing(null);
+                        }}
+                        className={cn(
+                          "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                          active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[13.5px] font-semibold leading-snug">{b.display_name}</div>
+                          <div className="truncate text-xs tabular-nums text-muted">
+                            {b.services.length} service{b.services.length === 1 ? "" : "s"}
+                          </div>
+                        </div>
+                        {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
-          </li>
-        )}
-      </LoadedList>
+          </div>
+
+          {/* Right editorial inspector / inline edit pane */}
+          <div
+            className={cn(
+              "flex min-h-0 min-w-0 flex-col bg-surface lg:overflow-y-auto",
+              showMobileDetail ? "flex" : "hidden lg:flex",
+            )}
+          >
+            {editing ? (
+              <EditBundlePane
+                key={editing.id}
+                bundle={editing}
+                services={services}
+                onClose={() => setEditing(null)}
+                onSaved={(saved) => {
+                  upsert(saved);
+                  setSelectedId(saved.id);
+                }}
+              />
+            ) : selected ? (
+              <BundleDetail
+                key={selected.id}
+                bundle={selected}
+                serviceById={serviceById}
+                onEdit={() => setEditing(selected)}
+                onDelete={() => setDeleting(selected)}
+                onBack={() => setMobileDetailOpen(false)}
+              />
+            ) : null}
+          </div>
+        </div>
+      )}
 
       {data.data && (
-        <BundleDialog
-          bundle={editing}
-          services={data.data.services}
-          onClose={() => setEditing(null)}
-          onSaved={upsert}
+        <CreateBundleDialog
+          open={creating}
+          services={services}
+          onClose={() => setCreating(false)}
+          onCreated={(created) => {
+            upsert(created);
+            setSelectedId(created.id);
+            setMobileDetailOpen(true);
+            setEditing(null);
+          }}
         />
       )}
       <ConfirmDialog
@@ -124,128 +186,382 @@ export function BundlesPage() {
         onClose={() => setDeleting(null)}
         onConfirm={async () => {
           if (!deleting) return;
-          await api.deleteBundle(deleting.id);
           const id = deleting.id;
+          await api.deleteBundle(id);
           data.setData((d) => (d ? { ...d, bundles: d.bundles.filter((x) => x.id !== id) } : d));
+          if (editing?.id === id) setEditing(null);
+          setMobileDetailOpen(false);
         }}
       >
         <p className="text-muted">
           <code className="font-mono">{deleting?.mcp_endpoint_path}</code> stops serving immediately. Services and Grants are untouched.
         </p>
       </ConfirmDialog>
-    </>
+    </div>
   );
 }
 
-function BundleDialog({
+/** Editorial ledger detail inspector for the currently selected Bundle (matching Services & Vaults). */
+function BundleDetail({
+  bundle: b,
+  serviceById,
+  onEdit,
+  onDelete,
+  onBack,
+}: {
+  bundle: BundleDto;
+  serviceById: Map<string, ServiceDto>;
+  onEdit: () => void;
+  onDelete: () => void;
+  onBack: () => void;
+}) {
+  const url = mcpEndpointUrl(b.mcp_endpoint_path);
+
+  return (
+    <div className="flex flex-col gap-5 p-5 sm:p-6" aria-label={`Bundle ${b.display_name}`}>
+      <button
+        type="button"
+        onClick={onBack}
+        className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+      >
+        <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Bundles
+      </button>
+
+      {/* Editorial header: matches Services & Vaults ([Edit] [Trash] only) */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 flex-1">
+          <h2 className="font-display text-[30px] font-normal leading-tight text-fg">{b.display_name}</h2>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted">
+            <code className="font-mono text-xs">{b.slug}</code>
+            <span aria-hidden className="text-border-strong">·</span>
+            <span className="tabular-nums">
+              {b.services.length} service{b.services.length === 1 ? "" : "s"}
+            </span>
+          </div>
+          {b.description && <p className="mt-2 text-[13.5px] leading-snug text-muted">{b.description}</p>}
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-1">
+          <Button size="sm" variant="ghost" aria-label={`Edit ${b.display_name}`} onClick={onEdit}>
+            <Pencil className="h-3.5 w-3.5" /> Edit
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            className="h-8 w-8 text-muted hover:text-deny-ink"
+            aria-label={`Delete ${b.display_name}`}
+            onClick={onDelete}
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        </div>
+      </div>
+
+      {/* Zero-box hairline ledger table */}
+      <dl className="divide-y divide-border/70 border-t border-border/70 text-sm">
+        <div className={LEDGER_ROW_TOP}>
+          <dt className="text-xs font-medium text-muted sm:pt-1">MAST endpoint</dt>
+          <dd className="min-w-0">
+            <div className="flex min-w-0 items-center justify-between gap-3">
+              <code aria-label="Bundle endpoint" className="min-w-0 flex-1 truncate font-mono text-[13px] text-fg" title={url}>
+                {b.mcp_endpoint_path}
+              </code>
+              <CopyButton value={url} label="Copy URL" variant="ghost" className="shrink-0" />
+            </div>
+            <p className="mt-0.5 text-xs text-muted">
+              Single MCP URL for clients. Per-Service Grants and Policy Rules still apply.
+            </p>
+          </dd>
+        </div>
+
+        <div className={LEDGER_ROW_TOP}>
+          <dt className="text-xs font-medium text-muted sm:pt-1">Services</dt>
+          <dd className="min-w-0">
+            <ul aria-label={`${b.display_name} Services`} className="divide-y divide-border/50">
+              {b.services.map((s) => {
+                const svc = serviceById.get(s.service_id);
+                const fullSlug = `${s.vault_slug}/${s.service_slug}`;
+                return (
+                  <li key={s.service_id} className="flex min-w-0 items-baseline justify-between gap-3 py-2 first:pt-0 last:pb-0">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13.5px] font-medium text-fg">
+                        {svc?.display_name ?? s.service_slug}
+                      </div>
+                      <code className="block truncate font-mono text-xs text-muted">{fullSlug}</code>
+                    </div>
+                    <code className="shrink-0 font-mono text-xs text-muted" title={`Tools exposed as ${s.tool_prefix}__<tool>`}>
+                      {s.tool_prefix}__*
+                    </code>
+                  </li>
+                );
+              })}
+            </ul>
+          </dd>
+        </div>
+      </dl>
+    </div>
+  );
+}
+
+/** Inline Bundle editor mirroring `BundleDetail` row-for-row inside the right pane. */
+function EditBundlePane({
   bundle,
   services,
   onClose,
   onSaved,
 }: {
-  bundle: BundleDto | "new" | null;
+  bundle: BundleDto;
   services: ServiceDto[];
   onClose: () => void;
   onSaved: (b: BundleDto) => void;
 }) {
   const api = useApi();
-  const existing = bundle && bundle !== "new" ? bundle : null;
-  const [f, setF] = useState({ display_name: "", slug: "", description: "" });
+  const nameId = useId();
+  const descId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
+  const [displayName, setDisplayName] = useState(bundle.display_name);
+  const [description, setDescription] = useState(bundle.description);
   /** service_id → tool_prefix for selected Services (insertion order preserved). */
+  const [selected, setSelected] = useState<Map<string, string>>(
+    () => new Map(bundle.services.map((s) => [s.service_id, s.tool_prefix])),
+  );
+
+  const save = useAction(async () => {
+    const sel = [...selected.entries()].map(([service_id, tool_prefix]) => ({ service_id, tool_prefix: tool_prefix.trim() }));
+    const invalid = validateBundleServices(sel);
+    if (invalid) throw new Error(invalid);
+    const r = await api.patchBundle(bundle.id, {
+      display_name: displayName.trim(),
+      description: description.trim(),
+      services: sel,
+    });
+    onSaved(r.bundle);
+    onClose();
+  });
+
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !sectionRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closeRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  return (
+    <section ref={sectionRef} aria-label={`Edit ${bundle.display_name}`} className="flex flex-col p-5 sm:p-6">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save.run();
+        }}
+        className="flex flex-col gap-5"
+      >
+        {/* Mirrors BundleDetail header in place */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1">
+            <label htmlFor={nameId} className="sr-only">
+              Display name
+            </label>
+            <input
+              id={nameId}
+              autoFocus
+              required
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              className="w-full rounded-sm border border-border-strong bg-bg px-2.5 py-0.5 font-display text-[30px] font-normal leading-tight text-fg focus:border-accent focus:outline-none"
+            />
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-muted">
+              <code className="font-mono text-xs">{bundle.slug}</code>
+              <span aria-hidden className="text-border-strong">·</span>
+              <span className="tabular-nums">
+                {selected.size} service{selected.size === 1 ? "" : "s"} selected
+              </span>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center justify-end gap-1.5 sm:mt-1">
+            <Button type="button" size="sm" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" size="sm" variant="primary" loading={save.pending}>
+              Save changes
+            </Button>
+          </div>
+        </div>
+
+        {save.error && <Alert tone="danger">{save.error}</Alert>}
+
+        {/* Mirrors BundleDetail hairline ledger */}
+        <dl className="divide-y divide-border/70 border-t border-border/70 text-sm">
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="text-xs font-medium text-muted sm:pt-0.5">MAST endpoint</dt>
+            <dd className="min-w-0">
+              <code className="block truncate font-mono text-[13px] text-muted">{bundle.mcp_endpoint_path}</code>
+              <p className="mt-0.5 text-xs text-muted">Set by the Bundle slug when created.</p>
+            </dd>
+          </div>
+
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="sm:pt-1.5">
+              <label htmlFor={descId} className="text-xs font-medium text-muted">
+                Description
+              </label>
+            </dt>
+            <dd>
+              <Input
+                id={descId}
+                className="h-8 text-[13px]"
+                placeholder="Optional — what this Bundle is for"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </dd>
+          </div>
+
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="text-xs font-medium text-muted sm:pt-1.5">Services</dt>
+            <dd className="min-w-0">
+              <BundleServicePicker services={services} selected={selected} onChange={setSelected} />
+            </dd>
+          </div>
+        </dl>
+      </form>
+    </section>
+  );
+}
+
+function CreateBundleDialog({
+  open,
+  ...props
+}: {
+  open: boolean;
+  services: ServiceDto[];
+  onClose: () => void;
+  onCreated: (b: BundleDto) => void;
+}) {
+  return open ? <CreateBundle {...props} /> : null;
+}
+
+function CreateBundle({
+  services,
+  onClose,
+  onCreated,
+}: {
+  services: ServiceDto[];
+  onClose: () => void;
+  onCreated: (b: BundleDto) => void;
+}) {
+  const api = useApi();
+  const [f, setF] = useState({ display_name: "", slug: "", description: "" });
   const [selected, setSelected] = useState<Map<string, string>>(new Map());
   const save = useAction(async () => {
     const sel = [...selected.entries()].map(([service_id, tool_prefix]) => ({ service_id, tool_prefix: tool_prefix.trim() }));
     const invalid = validateBundleServices(sel);
     if (invalid) throw new Error(invalid);
     const description = f.description.trim();
-    const r = existing
-      ? await api.patchBundle(existing.id, { display_name: f.display_name.trim(), description, services: sel })
-      : await api.createBundle({
-          slug: f.slug,
-          display_name: f.display_name.trim(),
-          ...(description ? { description } : {}),
-          services: sel,
-        });
-    onSaved(r.bundle);
+    const r = await api.createBundle({
+      slug: f.slug,
+      display_name: f.display_name.trim(),
+      ...(description ? { description } : {}),
+      services: sel,
+    });
+    onCreated(r.bundle);
     onClose();
   });
-  const { setError } = save;
+
+  return (
+    <Dialog open onClose={onClose} size="lg" title="New Bundle">
+      <ActionForm action={save} submit="Create Bundle" onCancel={onClose} className="grid sm:grid-cols-2">
+        <NameSlugFields
+          value={f}
+          onChange={(change) => setF((s) => ({ ...s, ...change }))}
+          slugHint={`/mcp/bundles/${f.slug || "<bundle>"}`}
+        />
+        <Field label="Description (optional)" className="sm:col-span-2">
+          {(id) => <Input id={id} value={f.description} onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))} />}
+        </Field>
+        <fieldset className="flex flex-col gap-2 sm:col-span-2">
+          <legend className="mb-1 text-xs font-medium text-muted">Services &amp; tool prefixes</legend>
+          <BundleServicePicker services={services} selected={selected} onChange={setSelected} />
+        </fieldset>
+      </ActionForm>
+    </Dialog>
+  );
+}
+
+/** Shared Vault-grouped MCP Service checklist + tool prefix editor for Create and inline Edit. */
+function BundleServicePicker({
+  services,
+  selected,
+  onChange,
+}: {
+  services: ServiceDto[];
+  selected: Map<string, string>;
+  onChange: (updater: (m: Map<string, string>) => Map<string, string>) => void;
+}) {
   const groups = useMemo(() => groupByVault(services.filter((s) => s.service_kind === "mcp_remote")), [services]);
 
-  useEffect(() => {
-    if (!bundle) return;
-    setF(existing ? { display_name: existing.display_name, slug: existing.slug, description: existing.description } : { display_name: "", slug: "", description: "" });
-    setSelected(new Map(existing?.services.map((s) => [s.service_id, s.tool_prefix]) ?? []));
-    setError(null);
-  }, [bundle, existing, setError]);
-
-  if (!bundle) return null;
-
   const toggle = (s: ServiceDto, on: boolean) =>
-    setSelected((m) => {
+    onChange((m) => {
       const next = new Map(m);
       if (on) next.set(s.id, defaultToolPrefix(s.slug));
       else next.delete(s.id);
       return next;
     });
 
-  return (
-    <Dialog open onClose={onClose} size="lg" title={existing ? `Edit ${existing.display_name}` : "New Bundle"}>
-      <ActionForm
-        action={save}
-        submit={existing ? "Save Bundle" : "Create Bundle"}
-        onCancel={onClose}
-        className="grid sm:grid-cols-2"
-      >
-        <NameSlugFields
-          value={f}
-          onChange={(change) => setF((s) => ({ ...s, ...change }))}
-          slugHint={`/mcp/bundles/${f.slug || "<bundle>"}`}
-          slugFixed={!!existing}
-        />
-        <Field label="Description (optional)" className="sm:col-span-2">
-          {(id) => <Input id={id} value={f.description} onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))} />}
-        </Field>
+  if (groups.length === 0) {
+    return <p className="text-sm text-muted">No MCP Services yet. Add one in Services first.</p>;
+  }
 
-        <fieldset className="flex flex-col gap-2 sm:col-span-2">
-          <legend className="mb-1 text-xs font-medium text-muted">Services &amp; tool prefixes</legend>
-          {groups.length === 0 ? (
-            <p className="text-sm text-muted">No MCP Services yet. Add one in a Vault first.</p>
-          ) : (
-            groups.map(([vault, list]) => (
-              <div key={vault} className="rounded-sm border border-border">
-                <p className="border-b border-border px-3 py-1.5 font-mono text-[11px] text-muted">{vault}</p>
-                <ul className="divide-y divide-border">
-                  {list.map((s) => {
-                    const prefix = selected.get(s.id);
-                    const on = prefix !== undefined;
-                    return (
-                      <li key={s.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
-                        <label className="flex min-w-0 flex-1 items-center gap-2">
-                          <input type="checkbox" checked={on} onChange={(e) => toggle(s, e.target.checked)} aria-label={`Include ${s.display_name}`} />
-                          <span className="truncate">{s.display_name}</span>
-                          <code className="font-mono text-[11px] text-muted">{s.slug}</code>
-                        </label>
-                        {on && (
-                          <span className="flex items-center gap-1">
-                            <Input
-                              aria-label={`Tool prefix for ${s.display_name}`}
-                              className="h-8 w-36 font-mono text-xs"
-                              value={prefix}
-                              onChange={(e) => setSelected((m) => new Map(m).set(s.id, e.target.value))}
-                            />
-                            <code className="font-mono text-[11px] text-muted">__tool</code>
-                          </span>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            ))
-          )}
-        </fieldset>
-      </ActionForm>
-    </Dialog>
+  return (
+    <div className="flex flex-col gap-3">
+      {groups.map(([vault, list]) => (
+        <div key={vault} className="rounded-sm border border-border/80">
+          <p className="border-b border-border/70 bg-bg/40 px-3 py-1.5 font-mono text-[11px] text-muted">{vault}</p>
+          <ul className="divide-y divide-border/60">
+            {list.map((s) => {
+              const prefix = selected.get(s.id);
+              const on = prefix !== undefined;
+              return (
+                <li key={s.id} className="flex flex-col gap-2 px-3 py-2 text-sm sm:flex-row sm:items-center">
+                  <label className="flex min-w-0 flex-1 items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={on}
+                      onChange={(e) => toggle(s, e.target.checked)}
+                      aria-label={`Include ${s.display_name}`}
+                    />
+                    <span className="truncate text-[13.5px] text-fg">{s.display_name}</span>
+                    <code className="truncate font-mono text-[11px] text-muted">{s.slug}</code>
+                  </label>
+                  {on && (
+                    <span className="flex shrink-0 items-center gap-1 pl-6 sm:pl-0">
+                      <Input
+                        aria-label={`Tool prefix for ${s.display_name}`}
+                        className="h-8 w-36 font-mono text-xs"
+                        value={prefix}
+                        onChange={(e) => onChange((m) => new Map(m).set(s.id, e.target.value))}
+                      />
+                      <code className="font-mono text-[11px] text-muted">__tool</code>
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ))}
+    </div>
   );
 }

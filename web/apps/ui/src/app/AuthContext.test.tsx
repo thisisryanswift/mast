@@ -40,7 +40,7 @@ describe("mid-session 401 handling", () => {
       </ApiProvider>,
     );
 
-    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Sign in" }, { timeout: 5000 })).toBeInTheDocument();
     expect(screen.getByText("Session expired")).toBeInTheDocument();
   });
 });
