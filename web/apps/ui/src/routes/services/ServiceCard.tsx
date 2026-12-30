@@ -17,102 +17,19 @@ import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
 import { errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
-import type { AuditRedactionMode, AuthMode, McpTransport, ServiceDto, ServiceKind, VaultDto } from "@/lib/types";
-import { rotationKind } from "./ServiceDialogs";
+import type { ServiceDto, VaultDto } from "@/lib/types";
+import {
+  AUDIT_REDACTION_LABEL,
+  CredentialSummary,
+  LEDGER_ROW,
+  LEDGER_ROW_TOP,
+  MCP_TRANSPORT_LABEL,
+  SERVICE_KIND_LABEL,
+  mcpEndpointUrl,
+  proxyPath,
+  rotationKind,
+} from "./serviceMeta";
 import { SshCaKeyPanel } from "./SshCaKey";
-
-export const AUTH_MODE_LABEL: Record<AuthMode, string> = {
-  oauth21: "OAuth 2.1",
-  static_bearer: "Static Bearer",
-  static_header: "Static header",
-  http_basic: "HTTP Basic",
-  ssh_ca: "Ed25519 CA",
-  none: "No auth",
-};
-
-export const SERVICE_KIND_LABEL: Record<ServiceKind, string> = {
-  mcp_remote: "MCP",
-  http_upstream: "HTTP proxy",
-  ssh_target: "SSH CA",
-  generic_secret: "Login",
-};
-
-export const AUDIT_REDACTION_LABEL: Record<AuditRedactionMode, string> = {
-  truncated_scrubbed: "Truncated + scrubbed values",
-  keys_only: "Argument keys only",
-};
-
-export function credentialSubtitle(s: ServiceDto): string | null {
-  if (s.auth_mode === "none") return null;
-  const parts = [AUTH_MODE_LABEL[s.auth_mode]];
-  if (s.credential_updated_at) parts.push(`updated ${relativeTime(s.credential_updated_at)}`);
-  return parts.join(" · ");
-}
-
-export const MCP_TRANSPORT_LABEL: Record<McpTransport, string> = {
-  auto: "Auto-detect",
-  streamable_http: "Streamable HTTP",
-  legacy_sse: "Legacy SSE",
-};
-
-/** Shared 2-column ledger row grid mirrored between read and inline edit views. */
-export const LEDGER_ROW = "grid grid-cols-1 gap-1 py-3 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-center sm:gap-3";
-export const LEDGER_ROW_TOP = "grid grid-cols-1 gap-1 py-3 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-start sm:gap-3";
-
-export function mcpEndpointUrl(path: string): string {
-  return typeof window === "undefined" ? path : `${window.location.origin}${path}`;
-}
-
-/** Agent-plane URL prefix for an `http_upstream` Service. */
-export function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
-  return `/proxy/${encodeURIComponent(s.vault_slug)}/${encodeURIComponent(s.slug)}/`;
-}
-
-/** Whether the left index should show a quiet attention indicator for this Service. */
-export function serviceAttention(s: ServiceDto, locked: boolean): "error" | "warn" | null {
-  if (!s.enabled || s.auth_mode === "none") return null;
-  if (!s.has_credential) return "error";
-  if (s.credential_expires_at && s.credential_expires_at < Date.now()) {
-    if (s.auth_mode === "oauth21" && s.has_refresh_token && !locked) return null;
-    return "warn";
-  }
-  return null;
-}
-
-export function credentialState(s: ServiceDto, locked: boolean): { text: string; tone: "ok" | "warn" | "err" | "muted"; title?: string } {
-  if (s.auth_mode === "none") return { text: "No auth", tone: "muted" };
-  if (!s.has_credential) return { text: "No credential", tone: "err" };
-  if (s.credential_expires_at && s.credential_expires_at < Date.now()) {
-    // Only an unlocked Vault can tell, and refresh.
-    if (s.auth_mode === "oauth21" && (locked || s.has_refresh_token === undefined)) {
-      return {
-        text: "Expired · unlock to check",
-        tone: "muted",
-        title: "Unlock the Vault to verify whether a refresh token is stored",
-      };
-    }
-    if (s.auth_mode === "oauth21" && s.has_refresh_token) {
-      return {
-        text: "Refresh token stored",
-        tone: "ok",
-        title: "Access token expired; MAST refreshes it automatically on the next request",
-      };
-    }
-    return { text: "Credential expired", tone: "warn" };
-  }
-  return {
-    text: "Credential stored",
-    tone: "ok",
-    title: s.credential_expires_at ? `Expires ${relativeTime(s.credential_expires_at)}` : undefined,
-  };
-}
-
-export const statusToneClass = {
-  ok: "font-medium text-allow-ink",
-  warn: "font-medium text-ask-ink",
-  err: "font-medium text-deny-ink",
-  muted: "text-muted",
-} as const;
 
 /** What a dialog can do to an existing Service. */
 export type ServiceAction = "connect" | "edit" | "rotate" | "delete";
@@ -133,7 +50,7 @@ export function ServiceCard({
   onChange: (s: ServiceDto) => void;
   /** Missing for a User who may only view the Service. */
   onAction?: (action: ServiceAction) => void;
-  /** Mobile back action returning to the Service index list. */
+  /** Narrow-screen back action returning to the Service index list. */
   onBack?: () => void;
 }) {
   const api = useApi();
@@ -145,7 +62,6 @@ export function ServiceCard({
   const agentPath = s.service_kind === "http_upstream" ? proxyPath(s) : isMcp ? s.mcp_endpoint_path : null;
   const url = agentPath ? mcpEndpointUrl(agentPath) : "";
   const rotation = rotationKind(s);
-  const cred = credentialState(s, !vault.unlocked);
   const needsOAuthConnect = s.auth_mode === "oauth21" && !s.has_credential;
 
   const sync = async () => {
@@ -168,14 +84,14 @@ export function ServiceCard({
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg md:hidden"
+          className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
         >
           <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Services
         </button>
       )}
 
       {/* Editorial header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="font-display text-[30px] font-normal leading-tight text-fg">{s.display_name}</h2>
@@ -241,38 +157,28 @@ export function ServiceCard({
         )}
 
         {s.service_kind === "ssh_target" && (
-          <div className="py-3">
-            <div className="grid grid-cols-1 gap-1 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-center sm:gap-3">
-              <dt className="text-xs font-medium text-muted">CA public key</dt>
-              <dd className="flex items-center justify-between gap-2">
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="text-xs font-medium text-muted sm:pt-1">CA public key</dt>
+            <dd className="min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[13px] text-muted">Ed25519 OpenSSH Certificate Authority</span>
                 <Button size="sm" variant="ghost" onClick={() => setShowCa((v) => !v)} aria-expanded={showCa}>
                   <Terminal className="h-3.5 w-3.5" /> {showCa ? "Hide" : "Show"} CA public key
                 </Button>
-              </dd>
-            </div>
-            {showCa && (
-              <div className="mt-3">
-                <SshCaKeyPanel serviceId={s.id} />
               </div>
-            )}
+              {showCa && (
+                <div className="mt-3">
+                  <SshCaKeyPanel serviceId={s.id} />
+                </div>
+              )}
+            </dd>
           </div>
         )}
 
         <div className={LEDGER_ROW_TOP}>
           <dt className="text-xs font-medium text-muted sm:pt-0.5">Credential</dt>
           <dd className="flex flex-wrap items-start justify-between gap-2">
-            <div className="min-w-0" title={cred.title}>
-              <div className="flex flex-wrap items-baseline gap-2">
-                <span className={statusToneClass[cred.tone]}>{cred.text}</span>
-                {s.credential_hint && (
-                  <code aria-label="Token hint" className="font-mono text-xs text-muted">
-                    {s.credential_hint}
-                  </code>
-                )}
-              </div>
-              {credentialSubtitle(s) && <p className="mt-0.5 text-xs text-muted">{credentialSubtitle(s)}</p>}
-            </div>
+            <CredentialSummary service={s} unlocked={vault.unlocked} />
             {onAction && (
               <div className="flex items-center gap-1">
                 {s.auth_mode === "oauth21" && s.has_credential && (

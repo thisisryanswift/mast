@@ -124,7 +124,7 @@ impl VaultKeyRing {
     }
 
     /// Reads the unlocked Vault Key without extending its idle auto-lock timer
-    /// (for non-secret management metadata reads such as `ServiceDto`).
+    /// (for management metadata reads such as `ServiceDto`).
     pub fn peek(&self, vault_id: &VaultId) -> MastResult<VersionedVaultKey> {
         let mut keys = self.write();
         let now = self.now_ms();

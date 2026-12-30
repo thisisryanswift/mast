@@ -141,10 +141,24 @@ impl ToolNames {
     }
 }
 
-/// Masked last-4 identifier for an unlocked high-entropy static API token. Computed in RAM
-/// only (never stored unencrypted, never emitted for passwords, OAuth tokens, SSH keys, or
-/// short secrets).
-fn static_token_hint(value: &str) -> Option<String> {
+fn is_basic_scheme(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("basic"))
+        && trimmed
+            .as_bytes()
+            .get(5)
+            .is_none_or(|b| b.is_ascii_whitespace())
+}
+
+/// Masked last-4 identifier for an unlocked static API value of 16+ characters. Computed in RAM
+/// only (never stored unencrypted, never emitted for Basic auth, passwords, OAuth tokens, SSH
+/// keys, or short secrets).
+fn static_token_hint(value: &str, inject_prefix: Option<&str>) -> Option<String> {
+    if inject_prefix.is_some_and(is_basic_scheme) || is_basic_scheme(value) {
+        return None;
+    }
     let trimmed = value.trim();
     let count = trimmed.chars().count();
     if count < 16 {
@@ -155,6 +169,20 @@ fn static_token_hint(value: &str) -> Option<String> {
         return None;
     }
     Some(format!("••••{tail}"))
+}
+
+fn active_credential_kind(service: &Service) -> Option<CredentialKind> {
+    match service.service_kind {
+        ServiceKind::SshTarget => Some(CredentialKind::SshCaKey),
+        ServiceKind::GenericSecret => Some(CredentialKind::GenericLogin),
+        ServiceKind::McpRemote | ServiceKind::HttpUpstream => match service.auth_mode {
+            AuthMode::Oauth21 => Some(CredentialKind::Oauth21Tokens),
+            AuthMode::StaticBearer | AuthMode::StaticHeader => Some(CredentialKind::StaticSecret),
+            AuthMode::HttpBasic => Some(CredentialKind::GenericLogin),
+            AuthMode::SshCa => Some(CredentialKind::SshCaKey),
+            AuthMode::None => None,
+        },
+    }
 }
 
 pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> ApiResult<Value> {
@@ -205,16 +233,20 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
     } else {
         None
     };
+    let cfg: Value = serde_json::from_str(&service.config_json).unwrap_or(Value::Null);
+    let inject_prefix = cfg["inject_prefix"].as_str();
     let credential_expires_at = credentials
         .iter()
         .filter(|c| c.credential_kind != CredentialKind::Oauth21Client)
         .filter_map(|c| c.expires_at)
         .min();
-    let credential_updated_at = credentials
-        .iter()
-        .filter(|c| c.credential_kind != CredentialKind::Oauth21Client)
-        .map(|c| c.updated_at)
-        .max();
+    let active_kind = active_credential_kind(service);
+    let credential_updated_at = active_kind.and_then(|kind| {
+        credentials
+            .iter()
+            .find(|c| c.credential_kind == kind)
+            .map(|c| c.updated_at)
+    });
     let credential_hint = if matches!(
         service.auth_mode,
         AuthMode::StaticBearer | AuthMode::StaticHeader
@@ -229,11 +261,10 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
                     .peek_sealed::<mast_broker::http_proxy::StaticSecretPayload>(cred)
                     .ok()
             })
-            .and_then(|payload| static_token_hint(&payload.value))
+            .and_then(|payload| static_token_hint(&payload.value, inject_prefix))
     } else {
         None
     };
-    let cfg: Value = serde_json::from_str(&service.config_json).unwrap_or(Value::Null);
     let allow_break_glass_checkout = cfg["allow_break_glass_checkout"].as_bool().unwrap_or(false);
     let static_header_name = cfg["inject_header"]
         .as_str()

@@ -17,8 +17,9 @@ import { useVaultServices, type VaultServices } from "@/lib/useVaultServices";
 import { useVaults, vaultDisplayLabel, type VaultsState } from "@/lib/vaults";
 import { AddServiceDialog } from "./AddService";
 import { ConnectOAuthDialog } from "./ConnectOAuth";
-import { SERVICE_KIND_LABEL, ServiceCard, serviceAttention, type ServiceAction } from "./ServiceCard";
+import { ServiceCard, type ServiceAction } from "./ServiceCard";
 import { EditServicePane, RotateCredentialDialog } from "./ServiceDialogs";
+import { SERVICE_KIND_LABEL, serviceAttention } from "./serviceMeta";
 
 function matchesService(s: ServiceDto, query: string, kind: ServiceKind | ""): boolean {
   if (kind && s.service_kind !== kind) return false;
@@ -107,8 +108,8 @@ type VaultPicker = {
 
 /**
  * Editorial master-detail Services workbench, plus every dialog about them. `instead` replaces
- * only the workbench: a dialog stays open when a refresh no longer finds its Vault, because it
- * shows why.
+ * the workbench body (e.g. an unresolved Vault filter), while modal dialogs stay open across
+ * refreshes so a user still sees any refusal error.
  */
 function ServiceWorkbench({
   state,
@@ -148,16 +149,17 @@ function ServiceWorkbench({
   const only = shown.length === 1 && vaults.length > 1 ? vaultDisplayLabel(shown[0]!, vaults) : null;
   const vaultOf = (s: ServiceDto) => vaults.find((v) => v.id === s.vault_id);
 
-  // Keeps the Service it was opened for: a refresh must not take away a draft, an error or a new
-  // CA key. It closes by itself only when the User may no longer change Services in that Vault.
+  // Keeps the Service it was opened for across same-Vault refreshes: a refresh must not take away
+  // a draft, an error or a new CA key. Closes when the User loses edit rights or switches Vaults.
   const [dialog, setDialog] = useState<{ action: ServiceAction; service: ServiceDto } | null>(null);
   const dialogVault = dialog && vaultOf(dialog.service);
   const readOnly = Boolean(dialogVault && !canEditServices(dialogVault));
-  useEffect(() => {
-    if (readOnly) setDialog(null);
-  }, [readOnly]);
   const about = (action: ServiceAction) => (dialog?.action === action ? dialog.service : null);
   const editing = about("edit");
+  const editingOutsideShown = Boolean(editing && shown.length > 0 && !shown.some((v) => v.id === editing.vault_id));
+  useEffect(() => {
+    if (readOnly || editingOutsideShown) setDialog(null);
+  }, [readOnly, editingOutsideShown]);
   const deleting = about("delete");
   const closeDialog = () => setDialog(null);
 
@@ -173,11 +175,12 @@ function ServiceWorkbench({
   };
 
   const loading = !state.vaults || (data.loading && allItems.length === 0);
-  // Failing to load is not the same as having none.
-  const nothingToShow = state.vaults ? allItems.length === 0 && failed.length > 0 : !state.loading;
   const showVaultSelect = Boolean(vaultPicker && vaultPicker.vaults.length > 1);
-  // Show the split shell whenever Services exist, an inline edit is open, or switching Vaults on an empty filtered Vault.
-  const showSplit = !loading && (allItems.length > 0 || Boolean(editing) || (showVaultSelect && vaultPicker!.selectedId !== ""));
+  const hasVaultSwitch = showVaultSelect && vaultPicker!.selectedId !== "";
+  // Failing to load is not the same as having none — keep the picker usable when other Vaults exist.
+  const nothingToShow = state.vaults ? allItems.length === 0 && failed.length > 0 && !hasVaultSwitch : !state.loading;
+  // Show the split shell whenever Services exist, an inline edit is open, or switching Vaults on an empty/failed filtered Vault.
+  const showSplit = !loading && (allItems.length > 0 || Boolean(editing) || hasVaultSwitch);
 
   let body: ReactNode;
   if (instead) {
@@ -208,13 +211,20 @@ function ServiceWorkbench({
     );
   } else {
     const selectedVault = selected ? vaultOf(selected) : undefined;
+    const activeId = editing?.id ?? selected?.id;
+    const showMobileDetail = mobileDetailOpen && Boolean(editing || (selected && selectedVault));
+    const applyFilter = (nextQuery: string, nextKind: ServiceKind | "") => {
+      setQuery(nextQuery);
+      setKindFilter(nextKind);
+      if (editing && !matchesService(editing, nextQuery.trim(), nextKind)) setDialog(null);
+    };
     body = (
-      <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface md:min-h-[16rem] md:flex-1 md:grid-cols-[296px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] lg:grid-cols-[316px_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[296px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[316px_minmax(0,1fr)]">
         {/* Left index pane */}
         <div
           className={cn(
-            "flex min-h-0 min-w-0 flex-col border-border bg-bg/35 md:border-r",
-            mobileDetailOpen || editing ? "hidden md:flex" : "flex",
+            "flex min-h-0 min-w-0 flex-col border-border bg-bg/35 lg:border-r",
+            showMobileDetail ? "hidden lg:flex" : "flex",
           )}
         >
           <div className="flex shrink-0 flex-col gap-2 border-b border-border p-3">
@@ -228,7 +238,7 @@ function ServiceWorkbench({
                 aria-label="Search services"
                 placeholder="Search services…"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => applyFilter(e.target.value, kindFilter)}
                 className="h-8 bg-surface pl-8 text-[13px]"
               />
             </div>
@@ -237,7 +247,11 @@ function ServiceWorkbench({
                 <Select
                   aria-label="Filter by Vault"
                   value={vaultPicker!.selectedId}
-                  onChange={(e) => vaultPicker!.onSelect(e.target.value || null)}
+                  onChange={(e) => {
+                    if (dialog?.action === "edit") setDialog(null);
+                    setMobileDetailOpen(false);
+                    vaultPicker!.onSelect(e.target.value || null);
+                  }}
                   className="h-8 bg-surface pl-2.5 pr-7 text-xs"
                 >
                   <option value="">All Vaults ({vaultPicker!.data.services.length})</option>
@@ -252,7 +266,7 @@ function ServiceWorkbench({
               <Select
                 aria-label="Filter by kind"
                 value={kindFilter}
-                onChange={(e) => setKindFilter(e.target.value as ServiceKind | "")}
+                onChange={(e) => applyFilter(query, e.target.value as ServiceKind | "")}
                 className="h-8 bg-surface pl-2.5 pr-7 text-xs"
               >
                 <option value="">All kinds</option>
@@ -264,7 +278,7 @@ function ServiceWorkbench({
             </div>
           </div>
 
-          <div className="min-h-0 flex-1 md:overflow-y-auto">
+          <div className="min-h-0 flex-1 lg:overflow-y-auto">
             {items.length === 0 ? (
               <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-xs text-muted">
                 <span>{filtered && allItems.length > 0 ? "No matching Services" : only ? `No Services in ${only}` : "No Services yet"}</span>
@@ -278,7 +292,7 @@ function ServiceWorkbench({
               <ul aria-label="Services" className="divide-y divide-border/55">
                 {items.map((s) => {
                   const v = vaultOf(s)!;
-                  const active = selected?.id === s.id;
+                  const active = activeId === s.id;
                   const attn = serviceAttention(s, !v.unlocked);
                   const sub = nameVaults && (!vaultPicker || !vaultPicker.selectedId)
                     ? vaultDisplayLabel(v, vaults)
@@ -324,8 +338,8 @@ function ServiceWorkbench({
         {/* Right editorial detail pane */}
         <div
           className={cn(
-            "flex min-h-0 min-w-0 flex-col bg-surface md:overflow-y-auto",
-            mobileDetailOpen || editing ? "flex" : "hidden md:flex",
+            "flex min-h-0 min-w-0 flex-col bg-surface lg:overflow-y-auto",
+            showMobileDetail ? "flex" : "hidden lg:flex",
           )}
         >
           {editing ? (
@@ -459,7 +473,8 @@ export function AllServicesPage() {
   }
 
   return (
-    <div className="md:flex md:h-[calc(100dvh-5rem)] md:flex-col">
+    // Matches AppShell <main>'s desktop vertical padding (md:py-8 md:pb-12 = 5rem).
+    <div className="lg:flex lg:h-[calc(100dvh-5rem)] lg:flex-col">
       <div className="shrink-0">
         <PageHeader
           plate="sextant"
@@ -523,7 +538,8 @@ export function ServicesPage() {
     );
 
   return (
-    <div className="md:flex md:h-[calc(100dvh-5rem)] md:flex-col">
+    // Matches AppShell <main>'s desktop vertical padding (md:py-8 md:pb-12 = 5rem).
+    <div className="lg:flex lg:h-[calc(100dvh-5rem)] lg:flex-col">
       <div className="shrink-0">
         <div className="mb-3 flex items-center gap-3 text-[13px] font-medium text-muted">
           <Link to="/vaults" className="inline-flex items-center gap-1 hover:text-fg">

@@ -114,6 +114,8 @@
   [role="button"]:not([aria-disabled="true"]),
   [role="tab"]:not(:disabled),
   [role="radio"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  input[type="checkbox"]:not(:disabled),
   select:not(:disabled),
   summary {
     cursor: pointer;

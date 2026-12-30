@@ -387,9 +387,10 @@ type ServiceDto = {
   };
   /** Present for unlocked OAuth 2.1 Services with stored tokens; true only when refresh token + client material are both stored. */
   has_refresh_token?: boolean;
-  /** RAM-only masked suffix (`••••last4`) for an unlocked high-entropy static token (>= 16 chars); never persisted or emitted for passwords/OAuth/SSH. */
+  /** RAM-only masked suffix (`••••last4`) for an unlocked static API value of 16+ characters with an ASCII graphic tail; never persisted or emitted for Basic auth, passwords, OAuth tokens, SSH keys, or locked Vaults. */
   credential_hint?: string;
   credential_expires_at: number | null;
+  /** Last write or re-encryption timestamp (ms) of the Service's active Credential slot, or null when none is stored. */
   credential_updated_at: number | null;
   allowed_cidrs: string[]; // Admin-set egress exceptions
   allow_loopback: boolean;

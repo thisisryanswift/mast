@@ -63,7 +63,7 @@ flowchart LR
 1. **Capability brokering over raw secrets:** Agents never receive raw upstream OAuth refresh tokens, static API keys, SSH private keys, or passwords (except explicit break-glass JIT checkout in Slice 3 if enabled on a specific item).
 2. **Fail-closed everywhere:** Missing, invalid, revoked, expired, or mismatched credentials always reject (`401`/`403`/`404`). Never pass through client `Authorization` headers to upstreams and never fall back to an implicit default user, vault, or policy.
 3. **Default-deny authorization:** Unknown tools, unmatched HTTP verbs/paths, and ungranted cross-user targets are rejected by default.
-4. **No secret material in logs, audit rows, UI responses, or error strings:** Secret wrappers implement `Zeroize` / `ZeroizeOnDrop` and custom redacted `Debug` implementations.
+4. **No secret material in logs, audit rows, UI responses, or error strings:** Secret wrappers implement `Zeroize` / `ZeroizeOnDrop` and custom redacted `Debug` implementations. The sole narrow UI identifier exception is `ServiceDto.credential_hint`: a RAM-only masked suffix (`••••last4`) computed while a Vault is unlocked for static bearer/header values of 16+ characters (excluding `Basic` auth, passwords, OAuth tokens, and SSH keys) and never persisted or logged.
 5. **Post-quantum readiness & crypto-agility from commit 1:** Every cryptographic envelope, key wrapper, recovery bundle, and signed checkpoint carries an explicit `suite_id` version tag.
 
 ---

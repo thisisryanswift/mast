@@ -172,8 +172,8 @@ function ShellLayout() {
         : tabParam === "channels"
           ? "channels"
           : "pending"
-      : fromApprovalsTab === "history" || fromApprovalsTab === "pending" || fromApprovalsTab === "channels"
-        ? fromApprovalsTab
+      : fromApprovalsTab === "history"
+        ? "history"
         : null;
 
   const logout = async () => {

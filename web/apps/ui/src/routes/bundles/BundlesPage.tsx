@@ -15,7 +15,7 @@ import { useApi } from "@/app/ApiContext";
 import { useAction, useResource } from "@/lib/hooks";
 import { groupByVault, listAllServices } from "@/lib/services";
 import type { BundleDto, BundleServiceInput, ServiceDto } from "@/lib/types";
-import { mcpEndpointUrl } from "@/routes/services/ServiceCard";
+import { mcpEndpointUrl } from "@/routes/services/serviceMeta";
 
 const TOOL_PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 

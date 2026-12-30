@@ -23,27 +23,17 @@ import { BreakGlassToggle } from "./AddService";
 import { OAuthClientFields, patchOAuthClientInput } from "./OAuthClientFields";
 import {
   AUDIT_REDACTION_LABEL,
+  CredentialSummary,
   LEDGER_ROW,
   LEDGER_ROW_TOP,
   MCP_TRANSPORT_LABEL,
   SERVICE_KIND_LABEL,
-  credentialState,
-  credentialSubtitle,
   proxyPath,
-  statusToneClass,
-} from "./ServiceCard";
+  rotationKind,
+  type RotationKind,
+} from "./serviceMeta";
 import { SshCaKeyPanel } from "./SshCaKey";
 import { EditImpactAlert, StaleServiceAlert, useEditPreview } from "./editPreview";
-
-/** Which credential shape `PUT /services/:id/credential` expects for this Service. */
-type RotationKind = "ssh_ca" | "generic_login" | "static_secret" | null;
-
-export function rotationKind(s: ServiceDto): RotationKind {
-  if (s.service_kind === "ssh_target" || s.auth_mode === "ssh_ca") return "ssh_ca";
-  if (s.service_kind === "generic_secret" || s.auth_mode === "http_basic") return "generic_login";
-  if (s.auth_mode === "static_bearer" || s.auth_mode === "static_header") return "static_secret";
-  return null; // oauth21 → Reconnect; none → nothing to rotate
-}
 
 type EditServiceProps = {
   vault?: VaultDto;
@@ -127,6 +117,7 @@ function EditServicePanel({
     };
   }, []);
 
+  const sectionRef = useRef<HTMLElement>(null);
   const close = () => {
     closed.current = true;
     save.cancel();
@@ -137,6 +128,15 @@ function EditServicePanel({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !sectionRef.current?.contains(target)
+      ) {
+        return;
+      }
       closeRef.current();
     };
     document.addEventListener("keydown", onKey);
@@ -269,8 +269,6 @@ function EditServicePanel({
 
   const isMcp = service.service_kind === "mcp_remote";
   const agentPath = isHttp ? proxyPath(service) : isMcp ? service.mcp_endpoint_path : null;
-  const cred = credentialState(service, vault ? !vault.unlocked : false);
-  const credSub = credentialSubtitle(service);
   const transportChanged = isMcp && f.mcp_transport !== (service.mcp_transport ?? "auto");
   const redactionChanged = f.audit_redaction_mode !== service.audit_redaction_mode;
   const advancedChanged = hostsChanged || pathPrefixChanged || transportChanged || redactionChanged || oauthFieldsChanged;
@@ -285,7 +283,7 @@ function EditServicePanel({
     .join(" · ");
 
   return (
-    <section aria-label={`Edit ${service.display_name}`} className="flex flex-col p-5 sm:p-6">
+    <section ref={sectionRef} aria-label={`Edit ${service.display_name}`} className="flex flex-col p-5 sm:p-6">
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -360,14 +358,8 @@ function EditServicePanel({
 
           <div className={LEDGER_ROW_TOP}>
             <dt className="text-xs font-medium text-muted sm:pt-0.5">Credential</dt>
-            <dd className="min-w-0" title={cred.title}>
-              <div className="flex flex-wrap items-baseline gap-2">
-                <span className={statusToneClass[cred.tone]}>{cred.text}</span>
-                {service.credential_hint && (
-                  <code className="font-mono text-xs text-muted">{service.credential_hint}</code>
-                )}
-              </div>
-              {credSub && <p className="mt-0.5 text-xs text-muted">{credSub}</p>}
+            <dd className="min-w-0">
+              <CredentialSummary service={service} unlocked={Boolean(vault?.unlocked)} />
             </dd>
           </div>
 
@@ -404,209 +396,209 @@ function EditServicePanel({
               </p>
             </dd>
           </div>
+        </dl>
 
-          {/* Progressive disclosure for routing, OAuth client override, and audit logging */}
-          <div className="py-3">
-            <button
-              type="button"
-              aria-expanded={advancedOpen}
-              aria-controls={advancedOpen ? advancedPanelId : undefined}
-              onClick={() => setAdvancedOpen((open) => !open)}
-              className="flex w-full items-center gap-2 rounded-sm py-1 text-left text-xs font-medium text-muted transition-colors hover:text-fg"
-            >
-              {advancedOpen ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
-              )}
-              <span className="text-fg">Advanced</span>
-              {!advancedOpen && (
-                <span className="ml-auto flex min-w-0 items-center gap-2">
-                  {advancedChanged && <Badge tone="ask">Unsaved changes</Badge>}
-                  <span className="truncate font-normal text-muted">{advancedSummary}</span>
-                </span>
-              )}
-            </button>
+        {/* Progressive disclosure for routing, OAuth client override, and audit logging */}
+        <div className="-mt-2 border-t border-border/70 pt-3">
+          <button
+            type="button"
+            aria-expanded={advancedOpen}
+            aria-controls={advancedOpen ? advancedPanelId : undefined}
+            onClick={() => setAdvancedOpen((open) => !open)}
+            className="flex w-full items-center gap-2 rounded-sm py-1 text-left text-xs font-medium text-muted transition-colors hover:text-fg"
+          >
+            {advancedOpen ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            )}
+            <span className="text-fg">Advanced</span>
+            {!advancedOpen && (
+              <span className="ml-auto flex min-w-0 items-center gap-2">
+                {advancedChanged && <Badge tone="ask">Unsaved changes</Badge>}
+                <span className="truncate font-normal text-muted">{advancedSummary}</span>
+              </span>
+            )}
+          </button>
 
-            {advancedOpen && (
-              <dl id={advancedPanelId} className="mt-2 divide-y divide-border/60 border-t border-border/60">
-                {isMcp && (
-                  <div className={LEDGER_ROW_TOP}>
-                    <dt className="sm:pt-1.5">
-                      <label htmlFor={transportId} className="text-xs font-medium text-muted">
-                        Transport
-                      </label>
-                    </dt>
-                    <dd>
-                      <Select
-                        id={transportId}
-                        className="h-8 text-[13px]"
-                        value={f.mcp_transport}
-                        onChange={(e) => input({ mcp_transport: e.target.value as McpTransport })}
-                      >
-                        <option value="auto">{MCP_TRANSPORT_LABEL.auto}</option>
-                        <option value="streamable_http">{MCP_TRANSPORT_LABEL.streamable_http}</option>
-                        <option value="legacy_sse">{MCP_TRANSPORT_LABEL.legacy_sse}</option>
-                      </Select>
-                      <p className="mt-1 text-xs text-muted">
-                        How MAST connects to this MCP server. Leave on Auto-detect unless the server requires Legacy SSE.
-                      </p>
-                    </dd>
-                  </div>
-                )}
-
-                {isHttp && (
-                  <>
-                    <div className={LEDGER_ROW_TOP}>
-                      <dt className="sm:pt-1.5">
-                        <label htmlFor={hostsId} className="text-xs font-medium text-muted">
-                          Allowed hosts
-                        </label>
-                      </dt>
-                      <dd>
-                        <Input
-                          id={hostsId}
-                          className="h-8 font-mono text-[13px]"
-                          placeholder="api.example.com, *.example.com"
-                          value={f.allowed_hosts}
-                          onChange={(e) => input({ allowed_hosts: e.target.value })}
-                        />
-                        <p className="mt-1 text-xs text-muted">
-                          Optional. By default MAST only forwards to the host in Upstream URL. Add extra domains only if
-                          this API spans multiple hosts (supports *.domain.tld).
-                        </p>
-                      </dd>
-                    </div>
-                    <div className={LEDGER_ROW_TOP}>
-                      <dt className="sm:pt-1.5">
-                        <label htmlFor={prefixId} className="text-xs font-medium text-muted">
-                          Path prefix
-                        </label>
-                      </dt>
-                      <dd>
-                        <Input
-                          id={prefixId}
-                          className="h-8 font-mono text-[13px]"
-                          placeholder="/api/v1"
-                          value={f.path_prefix}
-                          onChange={(e) => input({ path_prefix: e.target.value })}
-                        />
-                        <p className="mt-1 text-xs text-muted">
-                          Optional. Only needed when multiple Services share the same domain and use different tokens
-                          per path (e.g. /v1 vs /v2).
-                        </p>
-                      </dd>
-                    </div>
-                  </>
-                )}
-
-                {isOAuth && (
-                  <div className={LEDGER_ROW_TOP}>
-                    <dt className="text-xs font-medium text-muted sm:pt-2">OAuth client</dt>
-                    <dd>
-                      <div className="rounded-sm border border-border/80 bg-bg/50">
-                        <button
-                          type="button"
-                          aria-expanded={f.oauth_open}
-                          aria-controls={f.oauth_open ? oauthPanelId : undefined}
-                          onClick={() =>
-                            setF((s) => ({
-                              ...s,
-                              oauth_open: !s.oauth_open,
-                            }))
-                          }
-                          className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] font-medium text-fg hover:bg-surface/60"
-                        >
-                          {f.oauth_open ? (
-                            <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-                          ) : (
-                            <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-                          )}
-                          <span>Static OAuth client credentials</span>
-                          <span className="ml-auto flex items-center gap-1.5">
-                            {!f.oauth_open && oauthFieldsChanged && <Badge tone="ask">Unsaved changes</Badge>}
-                            {hasStoredClient ? <Badge>Configured</Badge> : <span className="text-xs font-normal text-muted">Optional</span>}
-                          </span>
-                        </button>
-                        {f.oauth_open && (
-                          <div id={oauthPanelId} className="grid gap-3 border-t border-border/80 p-3 sm:grid-cols-2">
-                            {hasStoredClient && !initialOAuth && (
-                              <p className="text-xs text-muted sm:col-span-2">
-                                A static OAuth client is stored in this Vault. Unlock the Vault to prefill non-secret fields, or
-                                enter all fields below (blank optional fields reset to defaults).
-                              </p>
-                            )}
-                            <OAuthClientFields
-                              value={f}
-                              onChange={input}
-                              secret={
-                                <>
-                                  <Field
-                                    label="Client secret (optional)"
-                                    hint={
-                                      canPreserveExistingSecret
-                                        ? "Leave blank to keep the existing stored secret"
-                                        : initialOAuth?.has_client_secret && secretIdentityChanged
-                                          ? "Re-enter the client secret when changing Client ID or Token URL (leave blank for a public PKCE client)"
-                                          : undefined
-                                    }
-                                  >
-                                    {(id) => (
-                                      <Input
-                                        id={id}
-                                        type="password"
-                                        autoComplete="off"
-                                        placeholder={canPreserveExistingSecret ? "•••••••• (unchanged)" : ""}
-                                        value={f.client_secret}
-                                        onChange={(e) => input({ client_secret: e.target.value, clear_client_secret: false })}
-                                      />
-                                    )}
-                                  </Field>
-                                  {canPreserveExistingSecret && !f.client_secret && (
-                                    <label className="flex items-center gap-2 text-xs text-muted sm:col-span-2">
-                                      <input
-                                        type="checkbox"
-                                        checked={f.clear_client_secret}
-                                        onChange={(e) => input({ clear_client_secret: e.target.checked })}
-                                      />
-                                      Clear stored client secret (switch to public PKCE client)
-                                    </label>
-                                  )}
-                                </>
-                              }
-                            />
-                          </div>
-                        )}
-                      </div>
-                    </dd>
-                  </div>
-                )}
-
+          {advancedOpen && (
+            <dl id={advancedPanelId} className="mt-2 divide-y divide-border/60 border-t border-border/60">
+              {isMcp && (
                 <div className={LEDGER_ROW_TOP}>
                   <dt className="sm:pt-1.5">
-                    <label htmlFor={redactionId} className="text-xs font-medium text-muted">
-                      Audit redaction
+                    <label htmlFor={transportId} className="text-xs font-medium text-muted">
+                      Transport
                     </label>
                   </dt>
                   <dd>
                     <Select
-                      id={redactionId}
+                      id={transportId}
                       className="h-8 text-[13px]"
-                      value={f.audit_redaction_mode}
-                      onChange={(e) => input({ audit_redaction_mode: e.target.value as AuditRedactionMode })}
+                      value={f.mcp_transport}
+                      onChange={(e) => input({ mcp_transport: e.target.value as McpTransport })}
                     >
-                      <option value="keys_only">{AUDIT_REDACTION_LABEL.keys_only} (safest)</option>
-                      <option value="truncated_scrubbed">{AUDIT_REDACTION_LABEL.truncated_scrubbed}</option>
+                      <option value="auto">{MCP_TRANSPORT_LABEL.auto}</option>
+                      <option value="streamable_http">{MCP_TRANSPORT_LABEL.streamable_http}</option>
+                      <option value="legacy_sse">{MCP_TRANSPORT_LABEL.legacy_sse}</option>
                     </Select>
                     <p className="mt-1 text-xs text-muted">
-                      Controls how much of each Agent request is saved in the Audit log.
+                      How MAST connects to this MCP server. Leave on Auto-detect unless the server requires Legacy SSE.
                     </p>
                   </dd>
                 </div>
-              </dl>
-            )}
-          </div>
-        </dl>
+              )}
+
+              {isHttp && (
+                <>
+                  <div className={LEDGER_ROW_TOP}>
+                    <dt className="sm:pt-1.5">
+                      <label htmlFor={hostsId} className="text-xs font-medium text-muted">
+                        Allowed hosts
+                      </label>
+                    </dt>
+                    <dd>
+                      <Input
+                        id={hostsId}
+                        className="h-8 font-mono text-[13px]"
+                        placeholder="api.example.com, *.example.com"
+                        value={f.allowed_hosts}
+                        onChange={(e) => input({ allowed_hosts: e.target.value })}
+                      />
+                      <p className="mt-1 text-xs text-muted">
+                        Optional. If set, list every host this Service needs — including the upstream host (supports
+                        *.domain.tld). Leave blank to allow only the Upstream URL host.
+                      </p>
+                    </dd>
+                  </div>
+                  <div className={LEDGER_ROW_TOP}>
+                    <dt className="sm:pt-1.5">
+                      <label htmlFor={prefixId} className="text-xs font-medium text-muted">
+                        Path prefix
+                      </label>
+                    </dt>
+                    <dd>
+                      <Input
+                        id={prefixId}
+                        className="h-8 font-mono text-[13px]"
+                        placeholder="/api/v1"
+                        value={f.path_prefix}
+                        onChange={(e) => input({ path_prefix: e.target.value })}
+                      />
+                      <p className="mt-1 text-xs text-muted">
+                        Optional. Only needed when multiple Services share the same domain and use different tokens
+                        per path (e.g. /v1 vs /v2).
+                      </p>
+                    </dd>
+                  </div>
+                </>
+              )}
+
+              {isOAuth && (
+                <div className={LEDGER_ROW_TOP}>
+                  <dt className="text-xs font-medium text-muted sm:pt-2">OAuth client</dt>
+                  <dd>
+                    <div className="rounded-sm border border-border/80 bg-bg/50">
+                      <button
+                        type="button"
+                        aria-expanded={f.oauth_open}
+                        aria-controls={f.oauth_open ? oauthPanelId : undefined}
+                        onClick={() =>
+                          setF((s) => ({
+                            ...s,
+                            oauth_open: !s.oauth_open,
+                          }))
+                        }
+                        className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] font-medium text-fg hover:bg-surface/60"
+                      >
+                        {f.oauth_open ? (
+                          <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                        ) : (
+                          <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                        )}
+                        <span>Static OAuth client credentials</span>
+                        <span className="ml-auto flex items-center gap-1.5">
+                          {!f.oauth_open && oauthFieldsChanged && <Badge tone="ask">Unsaved changes</Badge>}
+                          {hasStoredClient ? <Badge>Configured</Badge> : <span className="text-xs font-normal text-muted">Optional</span>}
+                        </span>
+                      </button>
+                      {f.oauth_open && (
+                        <div id={oauthPanelId} className="grid gap-3 border-t border-border/80 p-3 sm:grid-cols-2">
+                          {hasStoredClient && !initialOAuth && (
+                            <p className="text-xs text-muted sm:col-span-2">
+                              A static OAuth client is stored in this Vault. Unlock the Vault to prefill non-secret fields, or
+                              enter all fields below (blank optional fields reset to defaults).
+                            </p>
+                          )}
+                          <OAuthClientFields
+                            value={f}
+                            onChange={input}
+                            secret={
+                              <>
+                                <Field
+                                  label="Client secret (optional)"
+                                  hint={
+                                    canPreserveExistingSecret
+                                      ? "Leave blank to keep the existing stored secret"
+                                      : initialOAuth?.has_client_secret && secretIdentityChanged
+                                        ? "Re-enter the client secret when changing Client ID or Token URL (leave blank for a public PKCE client)"
+                                        : undefined
+                                  }
+                                >
+                                  {(id) => (
+                                    <Input
+                                      id={id}
+                                      type="password"
+                                      autoComplete="off"
+                                      placeholder={canPreserveExistingSecret ? "•••••••• (unchanged)" : ""}
+                                      value={f.client_secret}
+                                      onChange={(e) => input({ client_secret: e.target.value, clear_client_secret: false })}
+                                    />
+                                  )}
+                                </Field>
+                                {canPreserveExistingSecret && !f.client_secret && (
+                                  <label className="flex items-center gap-2 text-xs text-muted sm:col-span-2">
+                                    <input
+                                      type="checkbox"
+                                      checked={f.clear_client_secret}
+                                      onChange={(e) => input({ clear_client_secret: e.target.checked })}
+                                    />
+                                    Clear stored client secret (switch to public PKCE client)
+                                  </label>
+                                )}
+                              </>
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </dd>
+                </div>
+              )}
+
+              <div className={LEDGER_ROW_TOP}>
+                <dt className="sm:pt-1.5">
+                  <label htmlFor={redactionId} className="text-xs font-medium text-muted">
+                    Audit redaction
+                  </label>
+                </dt>
+                <dd>
+                  <Select
+                    id={redactionId}
+                    className="h-8 text-[13px]"
+                    value={f.audit_redaction_mode}
+                    onChange={(e) => input({ audit_redaction_mode: e.target.value as AuditRedactionMode })}
+                  >
+                    <option value="keys_only">{AUDIT_REDACTION_LABEL.keys_only} (safest)</option>
+                    <option value="truncated_scrubbed">{AUDIT_REDACTION_LABEL.truncated_scrubbed}</option>
+                  </Select>
+                  <p className="mt-1 text-xs text-muted">
+                    Controls how much of each Agent request is saved in the Audit log.
+                  </p>
+                </dd>
+              </div>
+            </dl>
+          )}
+        </div>
       </form>
     </section>
   );

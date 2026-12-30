@@ -1424,7 +1424,7 @@ async fn service_dto_reports_ram_only_static_token_hint_and_updated_at() {
     let vault_id = v_resp.body["vault"]["id"].as_str().unwrap().to_owned();
 
     // 1. Long static bearer token -> emits ••••last4 when unlocked, never full secret, sets updated_at
-    let long_secret = "sk_live_0123456789abcd9f2a";
+    let long_secret = "tok_test_0123456789abcd9f2a";
     let long_svc = h
         .req(
             Method::POST,
@@ -1486,7 +1486,101 @@ async fn service_dto_reports_ram_only_static_token_hint_and_updated_at() {
     assert!(login_svc.body["service"].get("credential_hint").is_none());
     assert!(login_svc.body["service"]["credential_updated_at"].is_i64());
 
-    // 4. Listing Services across the 1s idle timeout must NOT keep the Vault unlocked;
+    // 4. Static header carrying Authorization: Basic (inline scheme or inject_prefix) -> NEVER emits hint
+    let basic_inline = h
+        .req(
+            Method::POST,
+            &format!("/vaults/{vault_id}/services"),
+            Some(json!({
+                "slug": "basic-inline",
+                "display_name": "Basic Inline",
+                "service_kind": "mcp_remote",
+                "upstream_url": "https://mcp.example.test/mcp",
+                "auth_mode": "static_header",
+                "static_secret": {
+                    "header_name": "Authorization",
+                    "value": "Basic YWxpY2U6aHVudGVyMmh1bnRlcjJ4"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(basic_inline.status, StatusCode::CREATED);
+    assert!(
+        basic_inline.body["service"]
+            .get("credential_hint")
+            .is_none(),
+        "static_header with Basic scheme in value must not emit credential_hint"
+    );
+
+    let basic_prefix = h
+        .req(
+            Method::POST,
+            &format!("/vaults/{vault_id}/services"),
+            Some(json!({
+                "slug": "basic-prefix",
+                "display_name": "Basic Prefix",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://api.example.test/",
+                "auth_mode": "static_header",
+                "proxy_config": { "inject_header": "authorization", "inject_prefix": "Basic " },
+                "static_secret": { "value": "YWxpY2U6aHVudGVyMmh1bnRlcjJ4" }
+            })),
+        )
+        .await;
+    assert_eq!(basic_prefix.status, StatusCode::CREATED);
+    assert!(
+        basic_prefix.body["service"]
+            .get("credential_hint")
+            .is_none(),
+        "static_header with Basic inject_prefix must not emit credential_hint"
+    );
+
+    // 5. Updating an unrelated generic_login slot on a static_header Service must NOT advance credential_updated_at
+    let mixed = h
+        .req(
+            Method::POST,
+            &format!("/vaults/{vault_id}/services"),
+            Some(json!({
+                "slug": "mixed-cred",
+                "display_name": "Mixed Cred",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://api.example.test/",
+                "auth_mode": "static_header",
+                "static_secret": { "header_name": "X-API-Key", "value": "tok_test_mixed_0123456789ab" }
+            })),
+        )
+        .await;
+    assert_eq!(mixed.status, StatusCode::CREATED);
+    let mixed_id = mixed.body["service"]["id"].as_str().unwrap().to_owned();
+    let initial_updated_at = mixed.body["service"]["credential_updated_at"]
+        .as_i64()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let step_up = h
+        .req(
+            Method::POST,
+            "/auth/step-up/password",
+            Some(json!({ "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(step_up.status, StatusCode::OK);
+    let put_login = h
+        .req(
+            Method::PUT,
+            &format!("/services/{mixed_id}/credential"),
+            Some(json!({
+                "generic_login": { "username": "alice", "password": "separate-login-password" }
+            })),
+        )
+        .await;
+    assert_eq!(put_login.status, StatusCode::OK);
+    assert_eq!(
+        put_login.body["service"]["credential_updated_at"].as_i64(),
+        Some(initial_updated_at),
+        "updating an unrelated generic_login slot must not change static_header credential_updated_at"
+    );
+
+    // 6. Listing Services across the 1s idle timeout must NOT keep the Vault unlocked;
     // once locked, credential_hint disappears while credential_updated_at remains.
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_millis(450)).await;

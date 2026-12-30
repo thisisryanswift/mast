@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { Route, Routes, useLocation } from "react-router-dom";
+import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { deferred, editImpact, renderWithApi, service, stubApi, vault } from "@/test/utils";
@@ -1278,8 +1278,8 @@ describe("AllServicesPage (/services)", () => {
       id: "s-hint",
       vault_id: "v-personal",
       vault_slug: "personal",
-      slug: "missive",
-      display_name: "Missive (read)",
+      slug: "acme",
+      display_name: "Acme API (read)",
       service_kind: "http_upstream",
       auth_mode: "static_bearer",
       upstream_url: "https://public.example.test/",
@@ -1296,13 +1296,13 @@ describe("AllServicesPage (/services)", () => {
       }),
     );
 
-    const card = await screen.findByRole("generic", { name: "Service Missive (read)" });
+    const card = await screen.findByRole("generic", { name: "Service Acme API (read)" });
     expect(within(card).getByText("MAST endpoint")).toBeInTheDocument();
     expect(within(card).getByLabelText("Token hint")).toHaveTextContent("••••9f2a");
     expect(within(card).getByText(/Static Bearer · updated/)).toBeInTheDocument();
 
-    await userEvent.click(within(card).getByRole("button", { name: "Edit Missive (read)" }));
-    const editor = await screen.findByRole("region", { name: "Edit Missive (read)" });
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Acme API (read)" }));
+    const editor = await screen.findByRole("region", { name: "Edit Acme API (read)" });
     expect(within(editor).getByText(/fixed by vault\/slug/i)).toBeInTheDocument();
     expect(within(editor).queryByLabelText(/allowed hosts/i)).not.toBeInTheDocument();
     expect(within(editor).getByRole("button", { name: /^advanced/i })).toHaveTextContent("Path /v1");
@@ -1310,5 +1310,156 @@ describe("AllServicesPage (/services)", () => {
     await userEvent.click(within(editor).getByRole("button", { name: /^advanced/i }));
     expect(within(editor).getByLabelText(/allowed hosts/i)).toBeInTheDocument();
     expect(within(editor).getByLabelText(/path prefix/i)).toHaveValue("/v1");
+  });
+
+  it("ignores Escape in the Services search box so an unsaved inline edit is not lost", async () => {
+    renderWithApi(
+      <AllServicesPage />,
+      stubApi({
+        listVaults: async () => ({ vaults: [vPersonal] }),
+        listServices: async () => ({ services: [sLinear] }),
+      }),
+    );
+
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Linear" }));
+    const editor = await screen.findByRole("region", { name: "Edit Linear" });
+    await userEvent.type(within(editor).getByLabelText("Display name"), " draft");
+
+    const search = screen.getByLabelText("Search services");
+    await userEvent.click(search);
+    await userEvent.type(search, "lin{Escape}");
+
+    expect(screen.getByRole("region", { name: "Edit Linear" })).toBeInTheDocument();
+    expect(within(editor).getByLabelText("Display name")).toHaveValue("Linear draft");
+  });
+
+  it("exits inline edit when switching Vaults in the dropdown or via per-Vault route navigation", async () => {
+    const patchService = vi.fn();
+    const vOther = vault({ id: "v-work", slug: "work", display_name: "Work", unlocked: true });
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [vPersonal, vOther] }),
+      listServices: async (id: string) => ({ services: id === "v-personal" ? [sLinear] : [sStripe] }),
+      patchService,
+    });
+
+    // 1. Dropdown Vault switch on /services
+    renderAll(api);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Linear" }));
+    await screen.findByRole("region", { name: "Edit Linear" });
+    await userEvent.selectOptions(screen.getByLabelText("Filter by Vault"), "v-work");
+    expect(screen.queryByRole("region", { name: "Edit Linear" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+    expect(patchService).not.toHaveBeenCalled();
+
+    // 2. Sidebar route switch between /vaults/personal/services and /vaults/work/services
+    cleanup();
+    renderWithApi(
+      <>
+        <Link to="/vaults/work/services?vault_id=v-work">Go to Work</Link>
+        <Routes>
+          <Route path="/vaults/:slug/services" element={<ServicesPage />} />
+        </Routes>
+      </>,
+      api,
+      "/vaults/personal/services?vault_id=v-personal",
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Linear" }));
+    await screen.findByRole("region", { name: "Edit Linear" });
+    await userEvent.click(screen.getByRole("link", { name: "Go to Work" }));
+    expect(screen.queryByRole("region", { name: "Edit Linear" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
+    expect(patchService).not.toHaveBeenCalled();
+  });
+
+  it("hides a cached token hint in Display and Edit as soon as the Vault locks", async () => {
+    let unlocked = true;
+    const hinted = service({
+      id: "s-hint-lock",
+      vault_id: "v-personal",
+      vault_slug: "personal",
+      slug: "acme",
+      display_name: "Acme API",
+      service_kind: "http_upstream",
+      auth_mode: "static_bearer",
+      upstream_url: "https://api.example.test/",
+      mcp_transport: null,
+      credential_hint: "••••9f2a",
+    });
+    renderWithApi(
+      <AllServicesPage />,
+      stubApi({
+        listVaults: async () => ({ vaults: [{ ...vPersonal, unlocked }] }),
+        listServices: async () => ({ services: [hinted] }),
+      }),
+    );
+
+    const card = await screen.findByRole("generic", { name: "Service Acme API" });
+    expect(within(card).getByLabelText("Token hint")).toHaveTextContent("••••9f2a");
+
+    unlocked = false;
+    act(() => emitVaultsChanged());
+    await waitFor(() => expect(within(card).queryByLabelText("Token hint")).not.toBeInTheDocument());
+
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Acme API" }));
+    const editor = await screen.findByRole("region", { name: "Edit Acme API" });
+    expect(within(editor).queryByText("••••9f2a")).not.toBeInTheDocument();
+  });
+
+  it("keeps the Vault picker visible when a filtered Vault fails to load or its last Service is deleted", async () => {
+    let services = [sLinear];
+    const vOther = vault({ id: "v-work", slug: "work", display_name: "Work", unlocked: true });
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [vPersonal, vOther] }),
+      listServices: async (id: string) => {
+        if (id === "v-work") throw new Error("boom");
+        return { services };
+      },
+      deleteService: async () => {
+        services = [];
+        return { deleted: true };
+      },
+    });
+    renderAll(api, "/services?vault_id=v-personal");
+
+    // Open mobile detail via index click, then delete the sole Service in this Vault
+    const list = await screen.findByRole("list", { name: "Services" });
+    await userEvent.click(within(list).getByRole("button", { name: /Linear/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Delete Linear" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Delete Linear?" }));
+    await userEvent.type(dialog.getByLabelText(/to confirm/i), "linear");
+    await userEvent.click(dialog.getByRole("button", { name: "Delete Service" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    // Index pane is visible again (not hidden by mobileDetailOpen) with working Vault picker
+    const picker = screen.getByLabelText("Filter by Vault");
+    expect(picker.closest(".hidden")).toBeNull();
+
+    // Switching to a Vault whose load failed still keeps the picker visible so user can switch away
+    await userEvent.selectOptions(picker, "v-work");
+    expect(await screen.findByText(/could not load services in work/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Filter by Vault")).toBeInTheDocument();
+  });
+
+  it("omits the warning dot for a locked expired OAuth Service so index and detail agree", async () => {
+    const expiredLocked = service({
+      id: "s-locked-oauth",
+      vault_id: "v-work",
+      vault_slug: "work",
+      display_name: "Locked OAuth",
+      auth_mode: "oauth21",
+      has_credential: true,
+      has_refresh_token: true,
+      credential_expires_at: Date.now() - 60_000,
+    });
+    renderWithApi(
+      <AllServicesPage />,
+      stubApi({
+        listVaults: async () => ({ vaults: [vWork] }),
+        listServices: async () => ({ services: [expiredLocked] }),
+      }),
+    );
+    expect(await screen.findByText(/expired · unlock to check/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Credential attention")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Needs credential")).not.toBeInTheDocument();
   });
 });

@@ -126,20 +126,26 @@ function History() {
           <Link
             to={`/approve/${encodeURIComponent(a.id)}`}
             state={{ fromTab: "history" }}
-            className="flex items-center gap-3 px-5 py-3.5 hover:bg-surface-2"
+            className="flex items-start gap-3 px-4 py-3.5 hover:bg-surface-2 sm:items-center sm:px-5"
           >
-            <Badge tone={tone[a.status]} className="w-22 shrink-0 justify-center">{a.status}</Badge>
-            <div className="min-w-0 flex-1">
-              <div className="text-[15px]">
-                <InspectedPreview text={a.capability} max={200} />
+            <Badge tone={tone[a.status]} className="mt-0.5 w-22 shrink-0 justify-center sm:mt-0">
+              {a.status}
+            </Badge>
+            <div className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[15px]">
+                  <InspectedPreview text={a.capability} max={200} />
+                </div>
+                <span className="block break-words text-[13px] text-muted">
+                  {a.agent_slug} → {a.vault_slug}/{a.service_slug} · {relativeTime(a.created_at, now)}
+                </span>
               </div>
-              <span className="text-[13px] text-muted">
-                {a.agent_slug} → {a.vault_slug}/{a.service_slug} · {relativeTime(a.created_at, now)}
-              </span>
+              {a.status === "pending" && (
+                <span className="w-fit shrink-0 font-mono text-[13px] text-ask-ink">{countdown(a.expires_at, now)}</span>
+              )}
+              {a.decision_scope && <Badge className="w-fit shrink-0">{scopeLabel[a.decision_scope]}</Badge>}
             </div>
-            {a.status === "pending" && <span className="shrink-0 font-mono text-[13px] text-ask-ink">{countdown(a.expires_at, now)}</span>}
-            {a.decision_scope && <Badge className="shrink-0">{scopeLabel[a.decision_scope]}</Badge>}
-            <ChevronRight className="h-4 w-4 shrink-0 text-muted" />
+            <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-muted sm:mt-0" />
           </Link>
         </li>
       ))}
