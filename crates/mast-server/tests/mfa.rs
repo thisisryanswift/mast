@@ -1402,6 +1402,110 @@ async fn service_dto_reports_has_refresh_token_without_exposing_tokens_or_extend
     );
 }
 
+#[tokio::test]
+async fn service_dto_reports_ram_only_static_token_hint_and_updated_at() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+
+    let v_resp = h
+        .req(
+            Method::POST,
+            "/vaults",
+            Some(json!({
+                "slug": "hint-check",
+                "display_name": "Hint Check",
+                "lock_policy": "ram_locked",
+                "auto_lock_seconds": 1,
+                "master_password": PASSWORD
+            })),
+        )
+        .await;
+    assert_eq!(v_resp.status, StatusCode::CREATED);
+    let vault_id = v_resp.body["vault"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Long static bearer token -> emits ••••last4 when unlocked, never full secret, sets updated_at
+    let long_secret = "sk_live_0123456789abcd9f2a";
+    let long_svc = h
+        .req(
+            Method::POST,
+            &format!("/vaults/{vault_id}/services"),
+            Some(json!({
+                "slug": "long-bearer",
+                "display_name": "Long Bearer",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://api.example.test/",
+                "auth_mode": "static_bearer",
+                "static_secret": { "value": long_secret }
+            })),
+        )
+        .await;
+    assert_eq!(long_svc.status, StatusCode::CREATED);
+    assert_eq!(long_svc.body["service"]["credential_hint"], "••••9f2a");
+    assert!(long_svc.body["service"]["credential_updated_at"].is_i64());
+    assert!(!long_svc.body.to_string().contains("0123456789"));
+    assert!(!long_svc.body.to_string().contains(long_secret));
+    let long_id = long_svc.body["service"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Short static bearer token (< 16 chars) -> omits hint, keeps updated_at
+    let short_svc = h
+        .req(
+            Method::POST,
+            &format!("/vaults/{vault_id}/services"),
+            Some(json!({
+                "slug": "short-bearer",
+                "display_name": "Short Bearer",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://api.example.test/",
+                "auth_mode": "static_bearer",
+                "static_secret": { "value": "short-token" }
+            })),
+        )
+        .await;
+    assert_eq!(short_svc.status, StatusCode::CREATED);
+    assert!(short_svc.body["service"].get("credential_hint").is_none());
+    assert!(short_svc.body["service"]["credential_updated_at"].is_i64());
+
+    // 3. Generic login password (even >= 16 chars) -> NEVER emits hint
+    let login_svc = h
+        .req(
+            Method::POST,
+            &format!("/vaults/{vault_id}/services"),
+            Some(json!({
+                "slug": "login-item",
+                "display_name": "Login Item",
+                "service_kind": "generic_secret",
+                "auth_mode": "http_basic",
+                "generic_login": {
+                    "username": "alice",
+                    "password": "super-long-password-9f2a"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(login_svc.status, StatusCode::CREATED);
+    assert!(login_svc.body["service"].get("credential_hint").is_none());
+    assert!(login_svc.body["service"]["credential_updated_at"].is_i64());
+
+    // 4. Listing Services across the 1s idle timeout must NOT keep the Vault unlocked;
+    // once locked, credential_hint disappears while credential_updated_at remains.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let list = h
+            .req(Method::GET, &format!("/vaults/{vault_id}/services"), None)
+            .await;
+        assert_eq!(list.status, StatusCode::OK);
+    }
+    let after_idle = h
+        .req(Method::GET, &format!("/services/{long_id}"), None)
+        .await;
+    assert_eq!(after_idle.status, StatusCode::OK);
+    assert!(
+        after_idle.body["service"].get("credential_hint").is_none(),
+        "credential_hint must be omitted once Vault auto-locks"
+    );
+    assert!(after_idle.body["service"]["credential_updated_at"].is_i64());
+}
+
 /// Registers `passkey` for the signed-in User, enables TOTP and signs out.
 async fn enroll_both_factors(h: &mut Harness, passkey: &SoftEs256Passkey) {
     let start = h

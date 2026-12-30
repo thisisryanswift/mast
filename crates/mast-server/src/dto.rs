@@ -141,6 +141,22 @@ impl ToolNames {
     }
 }
 
+/// Masked last-4 identifier for an unlocked high-entropy static API token. Computed in RAM
+/// only (never stored unencrypted, never emitted for passwords, OAuth tokens, SSH keys, or
+/// short secrets).
+fn static_token_hint(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let count = trimmed.chars().count();
+    if count < 16 {
+        return None;
+    }
+    let tail: String = trimmed.chars().skip(count - 4).collect();
+    if !tail.chars().all(|c| c.is_ascii_graphic()) {
+        return None;
+    }
+    Some(format!("••••{tail}"))
+}
+
 pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> ApiResult<Value> {
     let store = &*state.store;
     let credentials = store.list_credentials_for_service(&service.id).await?;
@@ -194,6 +210,29 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
         .filter(|c| c.credential_kind != CredentialKind::Oauth21Client)
         .filter_map(|c| c.expires_at)
         .min();
+    let credential_updated_at = credentials
+        .iter()
+        .filter(|c| c.credential_kind != CredentialKind::Oauth21Client)
+        .map(|c| c.updated_at)
+        .max();
+    let credential_hint = if matches!(
+        service.auth_mode,
+        AuthMode::StaticBearer | AuthMode::StaticHeader
+    ) && state.is_vault_unlocked(vault)
+    {
+        credentials
+            .iter()
+            .find(|c| c.credential_kind == CredentialKind::StaticSecret)
+            .and_then(|cred| {
+                state
+                    .credentials
+                    .peek_sealed::<mast_broker::http_proxy::StaticSecretPayload>(cred)
+                    .ok()
+            })
+            .and_then(|payload| static_token_hint(&payload.value))
+    } else {
+        None
+    };
     let cfg: Value = serde_json::from_str(&service.config_json).unwrap_or(Value::Null);
     let allow_break_glass_checkout = cfg["allow_break_glass_checkout"].as_bool().unwrap_or(false);
     let static_header_name = cfg["inject_header"]
@@ -228,6 +267,7 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
         "has_credential": has_credential,
         "has_oauth_client": has_oauth_client,
         "credential_expires_at": credential_expires_at,
+        "credential_updated_at": credential_updated_at,
         "allow_break_glass_checkout": allow_break_glass_checkout,
         "static_header_name": static_header_name,
         "allowed_hosts": allowed_hosts,
@@ -246,6 +286,9 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
     }
     if let Some(has_refresh) = has_refresh_token {
         out["has_refresh_token"] = json!(has_refresh);
+    }
+    if let Some(hint) = credential_hint {
+        out["credential_hint"] = json!(hint);
     }
     Ok(out)
 }

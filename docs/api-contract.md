@@ -387,7 +387,10 @@ type ServiceDto = {
   };
   /** Present for unlocked OAuth 2.1 Services with stored tokens; true only when refresh token + client material are both stored. */
   has_refresh_token?: boolean;
+  /** RAM-only masked suffix (`••••last4`) for an unlocked high-entropy static token (>= 16 chars); never persisted or emitted for passwords/OAuth/SSH. */
+  credential_hint?: string;
   credential_expires_at: number | null;
+  credential_updated_at: number | null;
   allowed_cidrs: string[]; // Admin-set egress exceptions
   allow_loopback: boolean;
   mcp_endpoint_path: string; // e.g. /mcp/<vault>/<service>

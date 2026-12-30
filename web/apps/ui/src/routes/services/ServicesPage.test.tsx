@@ -200,6 +200,7 @@ describe("ServicesPage — management", () => {
     const dialog = await screen.findByRole("region", { name: "Edit Google" });
 
     expect(within(dialog).queryByText(/invalidates stored credentials/i)).not.toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: /^advanced/i }));
     await userEvent.type(within(dialog).getByLabelText(/allowed hosts/i), ", gmail.googleapis.com");
     expect(await within(dialog).findByText(/invalidates stored credentials/i)).toBeInTheDocument();
     expect(within(dialog).getByText(/reconnect oauth 2\.1 after saving/i)).toBeInTheDocument();
@@ -269,6 +270,7 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 3" }));
     const dialog = await screen.findByRole("region", { name: "Edit Todoist 3" });
 
+    await userEvent.click(within(dialog).getByRole("button", { name: /^advanced/i }));
     await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
     expect(within(dialog).getByLabelText("Client ID")).toHaveValue("cid-existing");
     expect(within(dialog).getByLabelText("Scopes")).toHaveValue("data:read");
@@ -314,6 +316,7 @@ describe("ServicesPage — management", () => {
     const api = renderPage([stored], { patchService: async () => ({ service: stored }) });
     await userEvent.click(await screen.findByRole("button", { name: "Edit Todoist 5" }));
     const dialog = await screen.findByRole("region", { name: "Edit Todoist 5" });
+    await userEvent.click(within(dialog).getByRole("button", { name: /^advanced/i }));
     await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
     await userEvent.selectOptions(within(dialog).getByLabelText("Token auth method"), "basic");
     await userEvent.click(within(dialog).getByRole("button", { name: /save changes/i }));
@@ -359,6 +362,7 @@ describe("ServicesPage — management", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Edit Todoist 4" }));
     const dialog = await screen.findByRole("region", { name: "Edit Todoist 4" });
 
+    await userEvent.click(within(dialog).getByRole("button", { name: /^advanced/i }));
     await userEvent.click(within(dialog).getByRole("button", { name: /static oauth client credentials/i }));
     const tokenInput = within(dialog).getByLabelText(/token url/i);
     await userEvent.clear(tokenInput);
@@ -1267,5 +1271,44 @@ describe("AllServicesPage (/services)", () => {
     expect(screen.queryByRole("region", { name: "Edit Linear" })).not.toBeInTheDocument();
     expect(screen.getByRole("generic", { name: "Service Stripe API" })).toBeInTheDocument();
     expect(patchService).not.toHaveBeenCalled();
+  });
+
+  it("shows token hint, updated time, MAST endpoint explanation, and collapses Advanced by default", async () => {
+    const hinted = service({
+      id: "s-hint",
+      vault_id: "v-personal",
+      vault_slug: "personal",
+      slug: "missive",
+      display_name: "Missive (read)",
+      service_kind: "http_upstream",
+      auth_mode: "static_bearer",
+      upstream_url: "https://public.example.test/",
+      mcp_transport: null,
+      path_prefix: "/v1",
+      credential_hint: "••••9f2a",
+      credential_updated_at: Date.now() - 3 * 86_400_000,
+    });
+    renderWithApi(
+      <AllServicesPage />,
+      stubApi({
+        listVaults: async () => ({ vaults: [vPersonal] }),
+        listServices: async () => ({ services: [hinted] }),
+      }),
+    );
+
+    const card = await screen.findByRole("generic", { name: "Service Missive (read)" });
+    expect(within(card).getByText("MAST endpoint")).toBeInTheDocument();
+    expect(within(card).getByLabelText("Token hint")).toHaveTextContent("••••9f2a");
+    expect(within(card).getByText(/Static Bearer · updated/)).toBeInTheDocument();
+
+    await userEvent.click(within(card).getByRole("button", { name: "Edit Missive (read)" }));
+    const editor = await screen.findByRole("region", { name: "Edit Missive (read)" });
+    expect(within(editor).getByText(/fixed by vault\/slug/i)).toBeInTheDocument();
+    expect(within(editor).queryByLabelText(/allowed hosts/i)).not.toBeInTheDocument();
+    expect(within(editor).getByRole("button", { name: /^advanced/i })).toHaveTextContent("Path /v1");
+
+    await userEvent.click(within(editor).getByRole("button", { name: /^advanced/i }));
+    expect(within(editor).getByLabelText(/allowed hosts/i)).toBeInTheDocument();
+    expect(within(editor).getByLabelText(/path prefix/i)).toHaveValue("/v1");
   });
 });

@@ -426,7 +426,10 @@ export type ServiceDto = Partial<EgressPolicy> & {
   has_oauth_client?: boolean;
   oauth_client?: OAuthClientSummaryDto;
   has_refresh_token?: boolean;
+  /** RAM-only masked suffix (`••••last4`) for unlocked static API tokens (>= 16 chars). */
+  credential_hint?: string;
   credential_expires_at: number | null;
+  credential_updated_at?: number | null;
   allow_break_glass_checkout?: boolean;
   static_header_name?: string | null;
   allowed_hosts?: string[];

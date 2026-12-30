@@ -42,6 +42,13 @@ export const AUDIT_REDACTION_LABEL: Record<AuditRedactionMode, string> = {
   keys_only: "Argument keys only",
 };
 
+export function credentialSubtitle(s: ServiceDto): string | null {
+  if (s.auth_mode === "none") return null;
+  const parts = [AUTH_MODE_LABEL[s.auth_mode]];
+  if (s.credential_updated_at) parts.push(`updated ${relativeTime(s.credential_updated_at)}`);
+  return parts.join(" · ");
+}
+
 export const MCP_TRANSPORT_LABEL: Record<McpTransport, string> = {
   auto: "Auto-detect",
   streamable_http: "Streamable HTTP",
@@ -218,14 +225,17 @@ export function ServiceCard({
       {/* Zero-box hairline ledger table */}
       <dl className="divide-y divide-border/70 border-t border-border/70 text-sm">
         {agentPath && (
-          <div className={LEDGER_ROW}>
-            <dt className="text-xs font-medium text-muted">Endpoint</dt>
-            <dd className="flex min-w-0 items-center justify-between gap-2">
-              <code aria-label="Agent endpoint" className="min-w-0 truncate font-mono text-[13px] text-fg" title={url}>
-                {agentPath}
-                {!isMcp && <span className="text-muted">&lt;path&gt;</span>}
-              </code>
-              <CopyButton value={url} label="Copy URL" />
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="text-xs font-medium text-muted sm:pt-1">MAST endpoint</dt>
+            <dd className="min-w-0">
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <code aria-label="Agent endpoint" className="min-w-0 truncate font-mono text-[13px] text-fg" title={url}>
+                  {agentPath}
+                  {!isMcp && <span className="text-muted">&lt;path&gt;</span>}
+                </code>
+                <CopyButton value={url} label="Copy URL" />
+              </div>
+              <p className="mt-0.5 text-xs text-muted">URL Agents call on MAST</p>
             </dd>
           </div>
         )}
@@ -249,13 +259,20 @@ export function ServiceCard({
           </div>
         )}
 
-        <div className={LEDGER_ROW}>
-          <dt className="text-xs font-medium text-muted">Credential</dt>
-          <dd className="flex flex-wrap items-center justify-between gap-2">
-            <span className="flex flex-wrap items-baseline gap-1.5" title={cred.title}>
-              <span className={statusToneClass[cred.tone]}>{cred.text}</span>
-              {s.auth_mode !== "none" && <span className="text-xs text-muted">({AUTH_MODE_LABEL[s.auth_mode]})</span>}
-            </span>
+        <div className={LEDGER_ROW_TOP}>
+          <dt className="text-xs font-medium text-muted sm:pt-0.5">Credential</dt>
+          <dd className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0" title={cred.title}>
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span className={statusToneClass[cred.tone]}>{cred.text}</span>
+                {s.credential_hint && (
+                  <code aria-label="Token hint" className="font-mono text-xs text-muted">
+                    {s.credential_hint}
+                  </code>
+                )}
+              </div>
+              {credentialSubtitle(s) && <p className="mt-0.5 text-xs text-muted">{credentialSubtitle(s)}</p>}
+            </div>
             {onAction && (
               <div className="flex items-center gap-1">
                 {s.auth_mode === "oauth21" && s.has_credential && (
@@ -284,17 +301,17 @@ export function ServiceCard({
 
         {s.upstream_url && (
           <div className={LEDGER_ROW}>
-            <dt className="text-xs font-medium text-muted">Upstream</dt>
+            <dt className="text-xs font-medium text-muted">Upstream URL</dt>
             <dd className="min-w-0 truncate font-mono text-[13px] text-fg" title={s.upstream_url}>
               {s.upstream_url}
             </dd>
           </div>
         )}
 
-        {isMcp && (
+        {isMcp && s.mcp_transport && s.mcp_transport !== "auto" && (
           <div className={LEDGER_ROW}>
             <dt className="text-xs font-medium text-muted">Transport</dt>
-            <dd className="text-[13px] text-fg">{MCP_TRANSPORT_LABEL[s.mcp_transport ?? "auto"]}</dd>
+            <dd className="text-[13px] text-fg">{MCP_TRANSPORT_LABEL[s.mcp_transport]}</dd>
           </div>
         )}
 
