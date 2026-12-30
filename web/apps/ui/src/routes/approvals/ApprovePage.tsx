@@ -1,4 +1,4 @@
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
 import { ChevronLeft } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
@@ -9,10 +9,13 @@ import { useSharedVaults } from "./useSharedVaults";
 
 export function ApprovePage() {
   const { id = "" } = useParams();
+  const loc = useLocation();
+  const fromTab = (loc.state as { fromTab?: string } | null)?.fromTab;
+  const backTo = fromTab === "history" ? "/approvals?tab=history" : "/approvals";
   return (
-    <div className="mx-auto max-w-2xl">
-      <Link to="/approvals" className="mb-3 inline-flex items-center gap-1 text-xs text-muted hover:text-fg">
-        <ChevronLeft className="h-3 w-3" /> Approvals
+    <div>
+      <Link to={backTo} className="mb-3 inline-flex items-center gap-1 text-xs text-muted hover:text-fg">
+        <ChevronLeft className="h-3 w-3" /> {fromTab === "history" ? "History" : "Approvals"}
       </Link>
       <h1 className="mb-4 text-[32px] leading-none">Approval Request</h1>
       {/* Nothing of one request may stay on the page of another, least of all its buttons. */}

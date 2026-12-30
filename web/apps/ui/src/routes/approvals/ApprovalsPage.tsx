@@ -72,7 +72,7 @@ function PendingInbox() {
       </EmptyState>
     );
   return (
-    <ul aria-label="Pending approvals inbox" className="mx-auto flex max-w-2xl flex-col gap-7">
+    <ul aria-label="Pending approvals inbox" className="flex flex-col gap-7">
       {items.map((a) => (
         <li key={a.id}>
           <ApprovalCard
@@ -118,7 +118,11 @@ function History() {
       {r.data?.approvals.length === 0 && <li className="p-5 text-sm text-muted">No Approval Requests yet.</li>}
       {r.data?.approvals.map((a) => (
         <li key={a.id}>
-          <Link to={`/approve/${encodeURIComponent(a.id)}`} className="flex items-center gap-3 px-5 py-3.5 hover:bg-surface-2">
+          <Link
+            to={`/approve/${encodeURIComponent(a.id)}`}
+            state={{ fromTab: "history" }}
+            className="flex items-center gap-3 px-5 py-3.5 hover:bg-surface-2"
+          >
             <Badge tone={tone[a.status]}>{a.status}</Badge>
             <div className="min-w-0 flex-1">
               <div className="text-[15px]">

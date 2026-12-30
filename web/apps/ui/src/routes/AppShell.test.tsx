@@ -18,6 +18,7 @@ function renderApp(initialRoute: string, api = baseApi()) {
             <Routes>
               <Route element={<AppShell />}>
                 <Route path="/approvals" element={<div>Approvals view</div>} />
+                <Route path="/approve/:id" element={<div>Approval detail view</div>} />
                 <Route path="/services" element={<div>All Services view</div>} />
                 <Route path="/vaults" element={<div>Vaults view</div>} />
                 <Route path="/vaults/:slug/services" element={<div>Services view</div>} />
@@ -98,6 +99,19 @@ describe("AppShell expanding sidebar", () => {
     await userEvent.click(channels);
     await waitFor(() => expect(channels).toHaveAttribute("aria-current", "page"));
     expect(history).not.toHaveAttribute("aria-current");
+  });
+
+  it("keeps Approvals active and expanded on /approve/:id", async () => {
+    renderApp("/approve/01APPROVAL");
+    expect(await screen.findByText("Approval detail view")).toBeInTheDocument();
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    const approvals = within(nav).getByRole("link", { name: "Approvals" });
+    expect(approvals.className).toContain("bg-surface-2");
+    expect(within(nav).getByRole("link", { name: "Inbox" })).toBeInTheDocument();
+    expect(within(nav).getByRole("link", { name: "History" })).toBeInTheDocument();
+    expect(within(nav).getByRole("link", { name: "Notification Channels" })).toBeInTheDocument();
+    const mobile = screen.getByRole("navigation", { name: "Mobile" });
+    expect(within(mobile).getByRole("link", { name: "Approvals" }).className).toContain("text-fg");
   });
 
   it("orders Option A nav groups, makes MAST wordmarks link to /approvals, and toggles mobile More navigation", async () => {

@@ -110,7 +110,7 @@ function ShellLayout() {
 
   const inVaults = loc.pathname === "/vaults" || loc.pathname.startsWith("/vaults/");
   const inAgents = loc.pathname === "/agents";
-  const inApprovals = loc.pathname === "/approvals";
+  const inApprovals = loc.pathname === "/approvals" || loc.pathname.startsWith("/approve/");
 
   const closeMore = (restoreFocus = false) => {
     setMoreOpen(false);
@@ -165,8 +165,17 @@ function ShellLayout() {
   }, [loc.pathname]);
   const tabParam = searchParams.get("tab");
   const activeAgentsTab = tabParam === "policies" || tabParam === "grants" ? "policies" : "identities";
+  const fromApprovalsTab = (loc.state as { fromTab?: string } | null)?.fromTab;
   const activeApprovalsTab =
-    tabParam === "history" ? "history" : tabParam === "channels" ? "channels" : "pending";
+    loc.pathname === "/approvals"
+      ? tabParam === "history"
+        ? "history"
+        : tabParam === "channels"
+          ? "channels"
+          : "pending"
+      : fromApprovalsTab === "history" || fromApprovalsTab === "pending" || fromApprovalsTab === "channels"
+        ? fromApprovalsTab
+        : null;
 
   const logout = async () => {
     try {
@@ -226,12 +235,13 @@ function ShellLayout() {
                   <div key={to} className="flex flex-col">
                     <NavLink
                       to={to}
-                      className={({ isActive }) =>
-                        cn(
+                      className={({ isActive }) => {
+                        const active = isActive || (to === "/approvals" && inApprovals);
+                        return cn(
                           "flex items-center gap-2.5 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
-                          isActive ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
-                        )
-                      }
+                          active ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
+                        );
+                      }}
                     >
                       <Icon className="h-4 w-4 shrink-0" aria-hidden />
                       <span className="flex-1 truncate">{label}</span>
@@ -420,12 +430,13 @@ function ShellLayout() {
           <NavLink
             key={to}
             to={to}
-            className={({ isActive }) =>
-              cn(
+            className={({ isActive }) => {
+              const active = isActive || (to === "/approvals" && inApprovals);
+              return cn(
                 "relative flex min-h-13 flex-col items-center justify-center gap-0.5 pt-1.5 text-[11px] font-medium transition-colors",
-                isActive ? "text-fg [&>svg]:text-accent" : "text-muted",
-              )
-            }
+                active ? "text-fg [&>svg]:text-accent" : "text-muted",
+              );
+            }}
           >
             <Icon className="h-5 w-5" aria-hidden />
             {label}

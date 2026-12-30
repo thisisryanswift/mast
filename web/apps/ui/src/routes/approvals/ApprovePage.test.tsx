@@ -125,6 +125,19 @@ describe("History", () => {
       for (const note of [...code.parentElement!.children].slice(1)) expect(note).toHaveClass("shrink-0");
     }
   });
+
+  it("returns to History when opened from the History tab", async () => {
+    const item = approval({ id: "hist-1", status: "denied", capability: "delete_repo" });
+    const api = stubApi({
+      listApprovals: async () => approvalList([item]),
+      getApproval: async () => ({ approval: item }),
+      listVaults: async () => ({ vaults: [] }),
+    });
+    renderPage("/approvals?tab=history", api);
+    await userEvent.click(await screen.findByRole("link", { name: /delete_repo/i }));
+    const back = await screen.findByRole("link", { name: "History" });
+    expect(back).toHaveAttribute("href", "/approvals?tab=history");
+  });
 });
 
 describe("a long Inbox", () => {
