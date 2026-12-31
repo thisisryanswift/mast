@@ -27,9 +27,9 @@ export function ThemeSwitcher({ className }: { className?: string }) {
           <label
             key={value}
             className={cn(
-              "relative inline-flex cursor-pointer items-center justify-center gap-1.5 px-3.5 py-2 text-[13px] font-medium transition-colors",
+              "relative inline-flex min-h-11 cursor-pointer items-center justify-center gap-1.5 px-3.5 py-2 text-[13px] font-medium transition-colors sm:min-h-0",
               index > 0 && "border-l border-border",
-              checked ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2/50 hover:text-fg",
+              checked ? "bg-accent text-accent-fg" : "text-muted hover:bg-surface-2/60 hover:text-fg",
               "has-focus-visible:outline-2 has-focus-visible:-outline-offset-2 has-focus-visible:outline-accent",
             )}
           >

@@ -120,18 +120,81 @@ function unwrap(json: Record<string, unknown>): Record<string, unknown> {
   return inner && typeof inner === "object" ? (inner as Record<string, unknown>) : json;
 }
 
-export async function createPasskey(options: Record<string, unknown>): Promise<RegistrationCredentialJson> {
+export class PasskeyCancelledError extends Error {
+  constructor(message = "Passkey request was cancelled") {
+    super(message);
+    this.name = "PasskeyCancelledError";
+  }
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return (err as { name?: unknown }).name === "AbortError";
+}
+
+export function isWebAuthnCancel(err: unknown): boolean {
+  if (err instanceof PasskeyCancelledError) return true;
+  if (!err || typeof err !== "object") return false;
+  const name = (err as { name?: unknown }).name;
+  return name === "NotAllowedError" || name === "AbortError";
+}
+
+/**
+ * Translates browser WebAuthn DOMExceptions into plain actionable guidance without spec URLs.
+ * Returns `null` when the User explicitly cancelled or dismissed the prompt.
+ */
+export function describeWebAuthnError(err: unknown, flow: "register" | "verify"): string | null {
+  if (isWebAuthnCancel(err)) return null;
+  if (!err || typeof err !== "object") return null;
+  const name = (err as { name?: unknown }).name;
+  if (typeof name !== "string") return null;
+  switch (name) {
+    case "InvalidStateError":
+      return flow === "register"
+        ? "This Passkey or security key is already registered for your User."
+        : "This Passkey cannot be used with this browser or User.";
+    case "SecurityError":
+      return "Passkeys require HTTPS (or localhost) matching MAST’s configured address. Check the browser URL and try again.";
+    case "NotSupportedError":
+      return flow === "register"
+        ? "This browser or device does not support that key type. Try selecting “Any Passkey”."
+        : "This browser or device does not support this Passkey method.";
+    case "ConstraintError":
+      return flow === "register"
+        ? "Your device or security key could not complete Passkey setup. Try another key or select “Any Passkey”."
+        : "Your device or security key could not verify this Passkey. Try another key or sign-in method.";
+    case "UnknownError":
+      return "The authenticator did not complete the Passkey request. Reconnect your security key and try again.";
+    default:
+      if (typeof DOMException !== "undefined" && err instanceof DOMException) {
+        return flow === "register"
+          ? "Passkey registration could not be completed. Try again or choose a different key type."
+          : "Passkey verification could not be completed. Try again or use another factor.";
+      }
+      return null;
+  }
+}
+
+export async function createPasskey(
+  options: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<RegistrationCredentialJson> {
   const cred = (await navigator.credentials.create({
     publicKey: decodeCreationOptions(unwrap(options)),
+    ...(signal ? { signal } : {}),
   })) as PublicKeyCredential | null;
-  if (!cred) throw new Error("Passkey registration was cancelled");
+  if (!cred) throw new PasskeyCancelledError("Passkey registration was cancelled");
   return encodeRegistration(cred);
 }
 
-export async function getPasskeyAssertion(options: Record<string, unknown>): Promise<AssertionCredentialJson> {
+export async function getPasskeyAssertion(
+  options: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<AssertionCredentialJson> {
   const cred = (await navigator.credentials.get({
     publicKey: decodeRequestOptions(unwrap(options)),
+    ...(signal ? { signal } : {}),
   })) as PublicKeyCredential | null;
-  if (!cred) throw new Error("Passkey verification was cancelled");
+  if (!cred) throw new PasskeyCancelledError("Passkey verification was cancelled");
   return encodeAssertion(cred);
 }

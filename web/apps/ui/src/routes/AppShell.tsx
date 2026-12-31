@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
 import { ApprovalsProvider, useApprovals } from "@/app/ApprovalsContext";
+import { RecoveryCodesProvider } from "@/app/RecoveryCodesContext";
 import { cn } from "@/lib/cn";
 import { useVaults, vaultDisplayLabel, VaultsProvider } from "@/lib/vaults";
 import { PanicLockDialog } from "./vaults/PanicLock";
@@ -77,7 +78,9 @@ export function AppShell() {
   return (
     <ApprovalsProvider>
       <VaultsProvider>
-        <ShellLayout />
+        <RecoveryCodesProvider>
+          <ShellLayout />
+        </RecoveryCodesProvider>
       </VaultsProvider>
     </ApprovalsProvider>
   );
@@ -319,11 +322,11 @@ function ShellLayout() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Mobile top bar (desktop uses the sidebar) */}
-        <header className="sticky top-0 z-30 flex h-12 items-center gap-1.5 bg-bg/95 px-4 backdrop-blur-xs sm:px-6 md:hidden">
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-2 bg-bg/95 px-4 backdrop-blur-xs sm:px-6 md:hidden">
           <Link
             to="/approvals"
             aria-label="MAST home"
-            className="inline-flex rounded-sm text-fg transition-opacity hover:opacity-85"
+            className="inline-flex min-h-11 items-center rounded-sm text-fg transition-opacity hover:opacity-85"
           >
             <Wordmark />
           </Link>
@@ -331,7 +334,7 @@ function ShellLayout() {
           <Button
             variant="danger"
             size="sm"
-            className="h-8 gap-1 px-2.5 text-xs"
+            className="min-h-11 gap-1.5 px-3 text-xs"
             aria-label="Panic Lock"
             title="Panic Lock"
             onClick={() => setPanicOpen(true)}
@@ -343,7 +346,7 @@ function ShellLayout() {
             to="/account"
             className={({ isActive }) =>
               cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-sm px-2 text-xs font-medium transition-colors",
+                "inline-flex h-11 min-w-11 items-center justify-center gap-1.5 rounded-sm px-2.5 text-xs font-medium transition-colors",
                 isActive ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg",
               )
             }
@@ -353,7 +356,7 @@ function ShellLayout() {
             <UserRound className="h-4 w-4 shrink-0" aria-hidden />
             <span className="hidden sm:inline">Account</span>
           </NavLink>
-          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Log out" title="Log out" onClick={logout}>
+          <Button variant="ghost" size="icon" className="h-11 w-11" aria-label="Log out" title="Log out" onClick={logout}>
             <LogOut className="h-4 w-4 shrink-0" aria-hidden />
           </Button>
         </header>

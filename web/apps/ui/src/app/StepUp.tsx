@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input, Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { errorMessage } from "@/lib/api";
-import { getPasskeyAssertion, isWebAuthnAvailable } from "@/lib/webauthn";
+import { describeWebAuthnError, getPasskeyAssertion, isWebAuthnAvailable, isWebAuthnCancel } from "@/lib/webauthn";
 import { useApi } from "./ApiContext";
 
 /**
@@ -74,10 +74,13 @@ function StepUpDialog({
   const [totpCode, setTotpCode] = useState("");
   const [busy, setBusy] = useState<"passkey" | "password" | "totp" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const passkeyAbort = useRef<AbortController | null>(null);
   const webauthn = isWebAuthnAvailable();
 
   useEffect(() => {
     if (!open) {
+      passkeyAbort.current?.abort();
+      passkeyAbort.current = null;
       setTotpEnabled(false);
       setRequireStrongAuth(false);
       setMode("password");
@@ -108,17 +111,27 @@ function StepUpDialog({
     };
   }, [open, api]);
 
+  useEffect(() => () => passkeyAbort.current?.abort(), []);
+
   const viaPasskey = async () => {
+    passkeyAbort.current?.abort();
+    const controller = new AbortController();
+    passkeyAbort.current = controller;
     setBusy("passkey");
     setError(null);
     try {
       const start = await api.stepUpPasskeyStart();
-      const credential = await getPasskeyAssertion(start.publicKey);
+      if (controller.signal.aborted) return;
+      const credential = await getPasskeyAssertion(start.publicKey, controller.signal);
+      if (controller.signal.aborted) return;
       const r = await api.stepUpPasskeyFinish({ challenge_id: start.challenge_id, credential });
+      if (controller.signal.aborted) return;
       onVerified(r.step_up_valid_until);
     } catch (e) {
-      setError(errorMessage(e));
+      if (controller.signal.aborted || isWebAuthnCancel(e)) return;
+      setError(describeWebAuthnError(e, "verify") ?? errorMessage(e));
     } finally {
+      if (passkeyAbort.current === controller) passkeyAbort.current = null;
       setBusy(null);
     }
   };

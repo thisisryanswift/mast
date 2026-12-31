@@ -131,6 +131,16 @@
   input[type="radio"] {
     accent-color: var(--color-accent);
   }
+  @media (max-width: 767px) {
+    html:has([data-mast-shell]) {
+      scroll-padding-block-end: calc(5.25rem + env(safe-area-inset-bottom));
+      scroll-padding-block-start: 4.5rem;
+    }
+    [data-mast-shell] main :is(a, button, input, select, textarea, summary, [tabindex]) {
+      scroll-margin-bottom: calc(5.25rem + env(safe-area-inset-bottom));
+      scroll-margin-top: 4.5rem;
+    }
+  }
   @media (min-width: 768px) {
     body:has([data-mast-shell]) {
       --mast-sidebar-w: 14rem;

@@ -12,6 +12,8 @@ type ConfirmDialogProps = {
   confirmLabel?: string;
   confirmVariant?: ButtonProps["variant"];
   confirmText?: string;
+  /** Disable confirmation when a precondition blocks the action. */
+  confirmDisabled?: boolean;
   /** Closing the dialog aborts `signal`. */
   onConfirm: (signal: AbortSignal) => Promise<void>;
   /** It was closed while `onConfirm` was under way, which may have had its effect nevertheless. */
@@ -37,6 +39,7 @@ function OpenConfirmDialog({
   confirmLabel = "Delete",
   confirmVariant = "danger",
   confirmText,
+  confirmDisabled = false,
   onConfirm,
   onAborted,
   onUnavailable,
@@ -55,14 +58,19 @@ function OpenConfirmDialog({
       title={title}
       footer={
         <>
-          <Button variant="ghost" className="min-h-11 sm:min-h-0" onClick={onClose}>
+          <Button
+            variant="ghost"
+            className="min-h-11 sm:min-h-0"
+            autoFocus={confirmVariant === "danger" && !confirmText}
+            onClick={onClose}
+          >
             Cancel
           </Button>
           <Button
             variant={confirmVariant}
             className="min-h-11 sm:min-h-0"
             loading={confirm.pending}
-            disabled={!!confirmText && typed !== confirmText}
+            disabled={confirmDisabled || (!!confirmText && typed !== confirmText)}
             onClick={confirm.run}
           >
             {confirmLabel}

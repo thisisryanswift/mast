@@ -387,6 +387,17 @@ pub async fn totp_disable(
     state
         .auth_limiter
         .check_and_record(&format!("mfa_disable:{}", auth.user.id), now)?;
+    if auth.user.require_strong_auth
+        && state
+            .store
+            .list_passkeys_for_user(&auth.user.id)
+            .await?
+            .is_empty()
+    {
+        return Err(ApiError::conflict(
+            "Disable 'Require 2FA or Passkey' or register a Passkey before disabling 2FA",
+        ));
+    }
     let verified = require_factor(
         &state,
         &auth,

@@ -78,6 +78,15 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== null && e.key !== THEME_KEY) return;
+      setPrefState(storedPreference());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
   const setPreference = useCallback((next: ThemePreference) => {
     applyTheme(resolveTheme(next, systemPrefersDark()));
     try {

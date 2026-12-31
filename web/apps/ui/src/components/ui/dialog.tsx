@@ -106,7 +106,12 @@ export function Dialog({
       const idx = openDialogStack.lastIndexOf(token);
       if (idx >= 0) openDialogStack.splice(idx, 1);
       const prev = restore.current;
-      if (prev instanceof HTMLElement && prev.isConnected) {
+      if (
+        prev instanceof HTMLElement &&
+        prev !== document.body &&
+        prev !== document.documentElement &&
+        prev.isConnected
+      ) {
         prev.focus();
       } else {
         const fallback = restoreFallbackRef.current?.current;

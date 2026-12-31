@@ -342,7 +342,7 @@ impl MfaRepo for SqliteStore {
                         .map_err(map_sqlx)?;
                 if passkeys == 0 {
                     return Err(MastError::Conflict(
-                        "Disable 'Require Passkey or 2FA' or register a Passkey before disabling 2FA"
+                        "Disable 'Require 2FA or Passkey' or register a Passkey before disabling 2FA"
                             .to_string(),
                     ));
                 }

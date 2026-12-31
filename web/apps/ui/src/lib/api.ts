@@ -15,6 +15,8 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: T.ErrorCode;
   readonly details: Record<string, unknown>;
+  /** True when the User explicitly cancelled the inline step-up prompt. */
+  stepUpCancelled = false;
 
   constructor(status: number, code: T.ErrorCode, message: string, details: Record<string, unknown> = {}) {
     super(message);
@@ -92,7 +94,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
         signal?.throwIfAborted();
         const ok = await stepUpHandler(signal);
         signal?.throwIfAborted();
-        if (!ok) throw err;
+        if (!ok) {
+          err.stepUpCancelled = true;
+          throw err;
+        }
         res = await send(method, path, body, signal);
         if (!res.ok) fail(path, await toApiError(res));
       } else {
@@ -128,29 +133,39 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       post<T.MfaPasskeyStartResponse>("/auth/mfa/passkey/start", { challenge_id }),
     mfaPasskeyFinish: (b: T.MfaPasskeyFinishRequest) =>
       post<T.LoginSuccessResponse>("/auth/mfa/passkey/finish", b),
-    totpSetup: () => post<T.TotpSetupResponse>("/auth/mfa/totp/setup"),
-    totpConfirm: (code: string) => post<T.TotpConfirmResponse>("/auth/mfa/totp/confirm", { code }),
-    totpDisable: (code: string) => post<T.TotpDisableResponse>("/auth/mfa/totp/disable", { code }),
-    regenerateRecoveryCodes: (code: string) =>
-      post<T.RecoveryCodesResponse>("/auth/mfa/recovery-codes/regenerate", { code }),
-    updateMfaPolicy: (require_strong_auth: boolean) =>
-      post<T.MfaPolicyResponse>("/auth/mfa/policy", { require_strong_auth }),
+    totpSetup: (signal?: AbortSignal) => post<T.TotpSetupResponse>("/auth/mfa/totp/setup", undefined, signal),
+    totpConfirm: (code: string, signal?: AbortSignal) =>
+      post<T.TotpConfirmResponse>("/auth/mfa/totp/confirm", { code }, signal),
+    totpDisable: (code: string, signal?: AbortSignal) =>
+      post<T.TotpDisableResponse>("/auth/mfa/totp/disable", { code }, signal),
+    regenerateRecoveryCodes: (code: string, signal?: AbortSignal) =>
+      post<T.RecoveryCodesResponse>("/auth/mfa/recovery-codes/regenerate", { code }, signal),
+    updateMfaPolicy: (require_strong_auth: boolean, signal?: AbortSignal) =>
+      post<T.MfaPolicyResponse>("/auth/mfa/policy", { require_strong_auth }, signal),
     logout: () => post<void>("/auth/logout"),
     inspectCliLogin: (b: T.CliLoginRef) => post<T.CliLoginDto>("/auth/cli/inspect", b),
     approveCliLogin: (b: T.CliLoginDecision) => post<{ status: "approved" }>("/auth/cli/approve", b),
     denyCliLogin: (b: T.CliLoginDecision) => post<{ status: "denied" }>("/auth/cli/deny", b),
-    me: () => get<T.MeResponse>("/auth/me"),
+    me: (signal?: AbortSignal) => get<T.MeResponse>("/auth/me", signal),
     stepUpPassword: (password: string) => post<T.StepUpResponse>("/auth/step-up/password", { password }),
     stepUpTotp: (code: string) => post<T.StepUpResponse>("/auth/step-up/totp", { code }),
-    changePassword: (b: T.ChangePasswordRequest) => post<T.ChangePasswordResponse>("/auth/change-password", b),
-    passkeyRegisterStart: (label: string, authenticator_type?: T.PasskeyAuthenticatorType) =>
+    changePassword: (b: T.ChangePasswordRequest, signal?: AbortSignal) =>
+      post<T.ChangePasswordResponse>("/auth/change-password", b, signal),
+    passkeyRegisterStart: (
+      label: string,
+      authenticator_type?: T.PasskeyAuthenticatorType,
+      signal?: AbortSignal,
+    ) =>
       post<T.PasskeyRegisterStart>(
         "/auth/passkeys/register/start",
         authenticator_type ? { label, authenticator_type } : { label },
+        signal,
       ),
-    passkeyRegisterFinish: (b: { challenge_id: string; label: string; credential: object }) =>
-      post<{ passkey: T.PasskeyDto }>("/auth/passkeys/register/finish", b),
-    deletePasskey: (id: string) => del(`/auth/passkeys/${enc(id)}`),
+    passkeyRegisterFinish: (
+      b: { challenge_id: string; label: string; credential: object },
+      signal?: AbortSignal,
+    ) => post<{ passkey: T.PasskeyDto }>("/auth/passkeys/register/finish", b, signal),
+    deletePasskey: (id: string, signal?: AbortSignal) => del(`/auth/passkeys/${enc(id)}`, signal),
     passkeyLoginStart: (username: string) =>
       post<T.PasskeyAssertionStart>("/auth/passkeys/login/start", { username }),
     passkeyLoginFinish: (b: { challenge_id: string; credential: object }) =>

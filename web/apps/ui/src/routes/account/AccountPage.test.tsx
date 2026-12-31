@@ -1,9 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { authStatus, renderWithApi, renderWithAuth, stubApi, user } from "@/test/utils";
+import { authStatus, deferred, renderWithAuth, stubApi, user } from "@/test/utils";
 import { AppRoutes } from "@/App";
-import { TwoFactorDialog } from "./TwoFactorDialog";
+import { AppShell } from "../AppShell";
 
 const CODES = [
   "AAAA-BBBB-CCCC",
@@ -18,106 +18,186 @@ const CODES = [
   "6666-7777-8888",
 ];
 
-describe("AccountPage & Dialog dismissal protection", () => {
-  it("renders 2FA, Passkeys, and Change Password on a dedicated /account page", async () => {
-    const api = stubApi({
-      authStatus: async () => authStatus({ authenticated: true, user: user() }),
-      listApprovals: async () => ({ approvals: [] }),
-      approvalsStreamUrl: () => "/api/v1/approvals/stream",
-      me: async () => ({
-        user: user(),
-        passkeys: [],
-        mfa: { totp_enabled: false, recovery_codes_remaining: 0, require_strong_auth: false },
-        step_up_valid_until: Date.now() + 60_000,
-      }),
-    });
+function baseAccountApi(over: Parameters<typeof stubApi>[0] = {}) {
+  return stubApi({
+    authStatus: async () => authStatus({ authenticated: true, user: user() }),
+    listApprovals: async () => ({ approvals: [] }),
+    approvalsStreamUrl: () => "/api/v1/approvals/stream",
+    listVaults: async () => ({ vaults: [] }),
+    me: async () => ({
+      user: user({ display_name: "Alice Admin", username: "alice", email: "alice@example.com", role: "admin" }),
+      passkeys: [],
+      mfa: { totp_enabled: false, recovery_codes_remaining: 0, require_strong_auth: false },
+      step_up_valid_until: Date.now() + 60_000,
+    }),
+    ...over,
+  });
+}
+
+describe("AccountPage Admiralty Ledger", () => {
+  it("renders Profile, Sign-In Posture, Credentials, and Preferences with progressive disclosure and a single /auth/me fetch", async () => {
+    const api = baseAccountApi();
     renderWithAuth(<AppRoutes />, api, "/account", "/*");
+
     expect(await screen.findByRole("heading", { name: "Account & Security" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: /two-factor authentication/i })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Passkeys" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Change Password" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Appearance" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /profile & sign-in posture/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /credentials & factors/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /preferences/i })).toBeInTheDocument();
+
+    // Profile shows formatted role and details; no warning role="alert" on empty Passkeys.
+    expect(await screen.findByText("Alice Admin")).toBeInTheDocument();
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    expect(screen.getAllByText("Admin").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Forms are progressively disclosed (collapsed at rest).
+    expect(screen.queryByLabelText("Current password")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("New Passkey label")).not.toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "System" })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "Light" })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "Dark" })).toBeInTheDocument();
-    // Single shared /auth/me fetch for both 2FA and Passkeys sections
-    expect(await screen.findByText(/no passkeys/i)).toBeInTheDocument();
+
     expect(api.me).toHaveBeenCalledTimes(1);
   });
 
-  it("refuses accidental backdrop click and Escape while 2FA setup or recovery codes are open", async () => {
-    const onClose = vi.fn();
-    const api = stubApi({
+  it("edits self profile via PATCH /users/:id, restores focus, and shows a dismissible receipt", async () => {
+    const u = user({ id: "01USER", display_name: "Alice Admin", username: "alice", email: "alice@example.com" });
+    const api = baseAccountApi({
       me: async () => ({
-        user: user(),
+        user: u,
         passkeys: [],
         mfa: { totp_enabled: false, recovery_codes_remaining: 0, require_strong_auth: false },
         step_up_valid_until: Date.now() + 60_000,
       }),
-      totpSetup: async () => ({
-        secret_base32: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
-        otpauth_uri:
-          "otpauth://totp/MAST:alice?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=MAST&algorithm=SHA1&digits=6&period=30",
-        issuer: "MAST",
-        account: "alice",
-        digits: 6,
-        period: 30,
+      patchUser: async (_id: string, body: { display_name?: string; email?: string | null }) => ({
+        user: { ...u, ...body },
       }),
-      totpConfirm: async () => ({ totp_enabled: true, recovery_codes: CODES }),
     });
+    renderWithAuth(<AppRoutes />, api, "/account", "/*");
 
-    renderWithApi(<TwoFactorDialog open onClose={onClose} />, api);
-    await userEvent.click(await screen.findByRole("button", { name: /set up authenticator app/i }));
-    await screen.findByRole("img", { name: /authenticator setup qr code/i });
+    const editBtn = await screen.findByRole("button", { name: /edit profile/i });
+    await userEvent.click(editBtn);
 
-    // Backdrop click and Escape must NOT close an active setup flow
-    const scrim = document.querySelector(".bg-scrim");
-    expect(scrim).not.toBeNull();
-    await userEvent.click(scrim!);
-    await userEvent.keyboard("{Escape}");
-    expect(onClose).not.toHaveBeenCalled();
+    const nameInput = screen.getByLabelText("Display name");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "Alice A.");
+    const emailInput = screen.getByLabelText("Email");
+    await userEvent.clear(emailInput);
+    await userEvent.type(emailInput, "alice.new@example.com");
+    await userEvent.click(screen.getByRole("button", { name: "Save profile" }));
 
-    // Confirm and verify recovery codes also resist backdrop click and Escape even after ack
-    await userEvent.type(screen.getByLabelText(/enter the 6-digit code/i), "123456");
-    await userEvent.click(screen.getByRole("button", { name: /verify & enable 2fa/i }));
-    const list = await screen.findByRole("list", { name: /recovery codes/i });
-    expect(within(list).getAllByRole("listitem")).toHaveLength(10);
+    expect(api.patchUser).toHaveBeenCalledWith(
+      "01USER",
+      { display_name: "Alice A.", email: "alice.new@example.com" },
+      expect.any(AbortSignal),
+    );
+    expect(await screen.findByText("Alice A.")).toBeInTheDocument();
+    expect(screen.getByText("alice.new@example.com")).toBeInTheDocument();
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(/profile updated/i);
+    expect(screen.getByRole("button", { name: /edit profile/i })).toHaveFocus();
 
-    await userEvent.click(screen.getByRole("checkbox"));
-    await userEvent.click(document.querySelector(".bg-scrim")!);
-    await userEvent.keyboard("{Escape}");
-    expect(onClose).not.toHaveBeenCalled();
-
-    // Only explicit Done closes the recovery codes view
-    await userEvent.click(screen.getByRole("button", { name: "Done" }));
-    expect(onClose).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole("button", { name: /dismiss status message/i }));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("covers /account navigation with a non-dismissible overlay while shown-once recovery codes are active", async () => {
-    const api = stubApi({
-      authStatus: async () => authStatus({ authenticated: true, user: user() }),
-      listApprovals: async () => ({ approvals: [] }),
-      approvalsStreamUrl: () => "/api/v1/approvals/stream",
+  it("confirms session revocation before enabling 'Require 2FA or Passkey' and prints unambiguous notices", async () => {
+    const api = baseAccountApi({
+      me: async () => ({
+        user: user(),
+        passkeys: [],
+        mfa: { totp_enabled: true, recovery_codes_remaining: 10, require_strong_auth: false },
+        step_up_valid_until: Date.now() + 60_000,
+      }),
+      updateMfaPolicy: async (require_strong_auth: boolean) => ({ require_strong_auth }),
+    });
+    renderWithAuth(<AppRoutes />, api, "/account", "/*");
+
+    const checkbox = await screen.findByRole("checkbox", { name: /require 2fa or passkey/i });
+    expect(checkbox).not.toBeChecked();
+
+    await userEvent.click(checkbox);
+    const dialog = await screen.findByRole("dialog", { name: /require 2fa or passkey/i });
+    expect(dialog).toHaveTextContent(/other active sessions will be signed out/i);
+    expect(api.updateMfaPolicy).not.toHaveBeenCalled();
+
+    await userEvent.click(within(dialog).getByRole("button", { name: /enable requirement/i }));
+    expect(api.updateMfaPolicy).toHaveBeenCalledWith(true, expect.any(AbortSignal));
+    expect(await screen.findByRole("status")).toHaveTextContent(/strong auth is now required/i);
+    expect(checkbox).toBeChecked();
+
+    // Turning off prints an unambiguous positive notice.
+    await userEvent.click(checkbox);
+    expect(api.updateMfaPolicy).toHaveBeenCalledWith(false, expect.any(AbortSignal));
+    expect(await screen.findByRole("status")).toHaveTextContent(/strong auth requirement turned off/i);
+    expect(checkbox).not.toBeChecked();
+  });
+
+  it("shows a single top-level LoadError when /auth/me fails while keeping Preferences usable", async () => {
+    const api = baseAccountApi({
+      me: async () => {
+        throw new Error("Network offline");
+      },
+    });
+    renderWithAuth(<AppRoutes />, api, "/account", "/*");
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/could not load your user settings/i);
+    expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Dark" })).toBeInTheDocument();
+  });
+
+  it("preserves shown-once recovery codes across in-app navigation and supports Select all, Escape after ack, and manual copy fallback", async () => {
+    const pendingRegen = deferred<{ recovery_codes: string[] }>();
+    const api = baseAccountApi({
       me: async () => ({
         user: user(),
         passkeys: [],
         mfa: { totp_enabled: true, recovery_codes_remaining: 5, require_strong_auth: false },
         step_up_valid_until: Date.now() + 60_000,
       }),
-      regenerateRecoveryCodes: async () => ({ recovery_codes: CODES }),
+      regenerateRecoveryCodes: () => pendingRegen.promise,
     });
     renderWithAuth(<AppRoutes />, api, "/account", "/*");
+
     await userEvent.click(await screen.findByRole("button", { name: /regenerate recovery codes/i }));
     await userEvent.type(screen.getByLabelText("Authenticator code"), "123456");
     await userEvent.click(screen.getByRole("button", { name: /confirm regenerate codes/i }));
 
-    const overlay = await screen.findByRole("dialog", { name: /save your recovery codes/i });
+    // Navigate away to /vaults while regeneration is still in flight.
+    await userEvent.click(screen.getAllByRole("link", { name: "Vaults" })[0]!);
+    expect(await screen.findByRole("heading", { name: "Vaults" })).toBeInTheDocument();
+
+    // Server answers 200 OK after /account unmounted: RecoveryCodesProvider STILL surfaces the modal!
+    pendingRegen.resolve({ recovery_codes: CODES });
+    const overlay = await screen.findByRole("dialog", { name: /save your new recovery codes/i });
     expect(within(overlay).getAllByRole("listitem")).toHaveLength(10);
+    expect(overlay).toHaveTextContent(/previous recovery codes are no longer valid/i);
+    expect(overlay).not.toHaveTextContent(/offline vault/i);
+
+    // Escape is blocked before acknowledgement.
     await userEvent.keyboard("{Escape}");
-    expect(screen.getByRole("dialog", { name: /save your recovery codes/i })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: /save your new recovery codes/i })).toBeInTheDocument();
     expect(within(overlay).getByRole("button", { name: "Done" })).toBeDisabled();
+
+    // Select all renders a selectable newline textarea.
+    await userEvent.click(within(overlay).getByRole("button", { name: /select all/i }));
+    expect(within(overlay).getByLabelText(/recovery codes as plain text/i)).toHaveValue(CODES.join("\n"));
+
+    // Once acknowledged, Escape dismisses cleanly without requiring extra Back clicks.
     await userEvent.click(within(overlay).getByRole("checkbox"));
-    await userEvent.click(within(overlay).getByRole("button", { name: "Done" }));
-    expect(screen.queryByRole("dialog", { name: /save your recovery codes/i })).not.toBeInTheDocument();
+    expect(within(overlay).getByRole("button", { name: "Done" })).toBeEnabled();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: /save your new recovery codes/i })).not.toBeInTheDocument(),
+    );
+  });
+
+  it("navigates to /account from the shell link", async () => {
+    const api = baseAccountApi();
+    renderWithAuth(<AppShell />, api, "/", "/");
+    const link = await screen.findByRole("link", { name: "Account & Security" });
+    expect(link).toHaveAttribute("href", "/account");
   });
 });

@@ -1,32 +1,63 @@
-import { useCallback, useEffect, useState } from "react";
-import { Fingerprint, KeyRound, ShieldCheck, SunMoon } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { X } from "lucide-react";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { PageHeader } from "@/components/PageHeader";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
-import { Badge } from "@/components/ui/badge";
 import { useApi } from "@/app/ApiContext";
-import { useAuth } from "@/app/AuthContext";
+import { useOptionalAuth } from "@/app/AuthContext";
 import { useResource } from "@/lib/hooks";
-import { ChangePasswordSection } from "./ChangePasswordDialog";
-import { PasskeysSection } from "./PasskeysDialog";
-import { TwoFactorSection } from "./TwoFactorDialog";
+import { LEDGER_ROW_TOP } from "../services/serviceMeta";
+import { PasskeysRow } from "./PasskeysRow";
+import { PasswordRow } from "./PasswordRow";
+import { ProfilePostureSection } from "./ProfilePostureSection";
+import { TwoFactorRow } from "./TwoFactorRow";
 
 /**
- * Full-page Account & Security console (`/account`) so sensitive multi-step flows
- * (2FA enrollment, shown-once recovery codes, Passkey registration, password changes)
- * cannot be accidentally dismissed by clicking outside a modal.
+ * Full-page Account & Security Admiralty Ledger (`/account`).
+ * Displays User profile, sign-in protection, credentials (2FA, Passkeys, password),
+ * and appearance preferences with progressive disclosure for multi-step flows.
  */
 export function AccountPage() {
   const api = useApi();
-  const auth = useAuth();
+  const auth = useOptionalAuth();
   const me = useResource(() => api.me(), []);
-  const [dirty, setDirty] = useState({ twoFactor: false, passkeys: false, password: false });
-  const hasActiveWork = dirty.twoFactor || dirty.passkeys || dirty.password;
 
-  const setTwoFactorDirty = useCallback((v: boolean) => setDirty((d) => (d.twoFactor === v ? d : { ...d, twoFactor: v })), []);
-  const setPasskeysDirty = useCallback((v: boolean) => setDirty((d) => (d.passkeys === v ? d : { ...d, passkeys: v })), []);
-  const setPasswordDirty = useCallback((v: boolean) => setDirty((d) => (d.password === v ? d : { ...d, password: v })), []);
+  const profileHeadingId = useId();
+  const credentialsHeadingId = useId();
+  const preferencesHeadingId = useId();
 
-  // Warn before browser refresh/close while recovery codes or an in-progress security form are active.
+  const policyCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const totpTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const passkeyTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const [registerPasskeyOpen, setRegisterPasskeyOpen] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [dirty, setDirty] = useState({
+    profile: false,
+    twoFactor: false,
+    passkeys: false,
+    password: false,
+  });
+  const hasActiveWork = dirty.profile || dirty.twoFactor || dirty.passkeys || dirty.password;
+
+  const setProfileDirty = useCallback(
+    (v: boolean) => setDirty((d) => (d.profile === v ? d : { ...d, profile: v })),
+    [],
+  );
+  const setTwoFactorDirty = useCallback(
+    (v: boolean) => setDirty((d) => (d.twoFactor === v ? d : { ...d, twoFactor: v })),
+    [],
+  );
+  const setPasskeysDirty = useCallback(
+    (v: boolean) => setDirty((d) => (d.passkeys === v ? d : { ...d, passkeys: v })),
+    [],
+  );
+  const setPasswordDirty = useCallback(
+    (v: boolean) => setDirty((d) => (d.password === v ? d : { ...d, password: v })),
+    [],
+  );
+
+  // Warn before browser refresh/close while an in-progress security form is open.
   useEffect(() => {
     if (!hasActiveWork) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -37,101 +68,140 @@ export function AccountPage() {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [hasActiveWork]);
 
-  const user = me.data?.user ?? auth.status?.user;
+  const hasAnyStrongFactor = Boolean(me.data?.mfa?.totp_enabled || (me.data?.passkeys.length ?? 0) > 0);
+  const stepUpUntil = Math.max(me.data?.step_up_valid_until ?? 0, auth?.status?.step_up_valid_until ?? 0);
+  const stepUpActive = stepUpUntil > Date.now();
+
+  const jumpToPolicy = useCallback(() => {
+    window.setTimeout(() => {
+      policyCheckboxRef.current?.scrollIntoView?.({ block: "center" });
+      policyCheckboxRef.current?.focus();
+    }, 0);
+  }, []);
+
+  const jumpToTwoFactor = useCallback(() => {
+    window.setTimeout(() => {
+      totpTriggerRef.current?.scrollIntoView?.({ block: "center" });
+      totpTriggerRef.current?.focus();
+    }, 0);
+  }, []);
+
+  const jumpToPasskeys = useCallback(() => {
+    setRegisterPasskeyOpen(true);
+    window.setTimeout(() => {
+      document.getElementById("passkeys")?.scrollIntoView?.({ block: "center" });
+    }, 0);
+  }, []);
 
   return (
     <>
       <PageHeader
         plate="key"
         title="Account & Security"
-        description={
-          user ? (
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <code className="font-mono">@{user.username}</code>
-              <Badge>{user.role}</Badge>
-            </span>
-          ) : (
-            "Manage two-factor authentication, Passkeys, and your account password."
-          )
-        }
+        description="Manage your User profile, sign-in protection, credentials, and appearance."
       />
 
-      <div className="flex flex-col gap-6">
-        <section
-          id="two-factor"
-          aria-labelledby="account-2fa-heading"
-          className="rounded-sm border border-border bg-surface p-5"
+      {statusMsg && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mb-5 flex items-center justify-between gap-3 rounded-sm border border-allow/35 bg-allow/10 px-3.5 py-2.5 text-sm text-allow-ink"
         >
-          <div className="mb-4 flex items-start gap-2.5 border-b border-border/70 pb-3">
-            <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-accent" aria-hidden />
-            <div>
-              <h2 id="account-2fa-heading" className="text-lg font-semibold text-fg">
-                Two-Factor Authentication (2FA)
-              </h2>
-              <p className="text-sm text-muted">
-                Require an authenticator code or Passkey second factor after password sign-in, and manage recovery codes.
-              </p>
-            </div>
-          </div>
-          <TwoFactorSection me={me} onDirtyChange={setTwoFactorDirty} recoveryOverlay />
-        </section>
+          <span className="min-w-0 break-words [overflow-wrap:anywhere]">{statusMsg}</span>
+          <button
+            type="button"
+            onClick={() => setStatusMsg(null)}
+            aria-label="Dismiss status message"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-sm text-allow-ink/80 hover:bg-allow/15 hover:text-allow-ink sm:h-8 sm:w-8"
+          >
+            <X className="h-4 w-4" aria-hidden />
+          </button>
+        </div>
+      )}
 
-        <section
-          id="passkeys"
-          aria-labelledby="account-passkeys-heading"
-          className="rounded-sm border border-border bg-surface p-5"
-        >
-          <div className="mb-4 flex items-start gap-2.5 border-b border-border/70 pb-3">
-            <Fingerprint className="mt-0.5 h-5 w-5 shrink-0 text-accent" aria-hidden />
-            <div>
-              <h2 id="account-passkeys-heading" className="text-lg font-semibold text-fg">
-                Passkeys
-              </h2>
-              <p className="text-sm text-muted">
-                Face ID, Touch ID, Windows Hello, or hardware security keys for sign-in and step-up approvals.
-              </p>
-            </div>
-          </div>
-          <PasskeysSection me={me} onDirtyChange={setPasskeysDirty} />
-        </section>
+      <div className="flex flex-col gap-8">
+        {me.error && !me.data ? (
+          <LoadError
+            title="Could not load your User settings"
+            error={me.error}
+            reloading={me.reloading}
+            onRetry={me.reload}
+          />
+        ) : !me.data ? (
+          <LoadingSkeleton what="User settings" />
+        ) : (
+          <>
+            <ProfilePostureSection
+              me={me}
+              sectionHeadingId={profileHeadingId}
+              policyCheckboxRef={policyCheckboxRef}
+              onDirtyChange={setProfileDirty}
+              onNotice={setStatusMsg}
+            />
 
-        <section
-          id="password"
-          aria-labelledby="account-password-heading"
-          className="rounded-sm border border-border bg-surface p-5"
-        >
-          <div className="mb-4 flex items-start gap-2.5 border-b border-border/70 pb-3">
-            <KeyRound className="mt-0.5 h-5 w-5 shrink-0 text-accent" aria-hidden />
-            <div>
-              <h2 id="account-password-heading" className="text-lg font-semibold text-fg">
-                Change Password
-              </h2>
-              <p className="text-sm text-muted">
-                Your other active sessions are signed out, and your per-User post-quantum keypair is re-sealed automatically.
-              </p>
-            </div>
-          </div>
-          <ChangePasswordSection onDirtyChange={setPasswordDirty} />
-        </section>
-
-        <section
-          id="appearance"
-          aria-labelledby="account-appearance-heading"
-          className="rounded-sm border border-border bg-surface p-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-2.5">
-              <SunMoon className="mt-0.5 h-5 w-5 shrink-0 text-accent" aria-hidden />
-              <div>
-                <h2 id="account-appearance-heading" className="text-lg font-semibold text-fg">
-                  Appearance
+            <section id="credentials" aria-labelledby={credentialsHeadingId}>
+              <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2">
+                <h2
+                  id={credentialsHeadingId}
+                  className="font-sans text-xs font-semibold uppercase tracking-[0.06em] text-muted"
+                >
+                  Credentials &amp; Factors
                 </h2>
-                <p className="text-sm text-muted">
-                  Match your system theme, or keep MAST in light or dark mode.
-                </p>
               </div>
-            </div>
-            <ThemeSwitcher />
+              <div className="rounded-sm border border-border bg-surface px-4 sm:px-5">
+                <dl className="divide-y divide-border/70 text-sm">
+                  <TwoFactorRow
+                    me={me}
+                    primaryCta={!hasAnyStrongFactor}
+                    setupTriggerRef={totpTriggerRef}
+                    onDirtyChange={setTwoFactorDirty}
+                    onNotice={setStatusMsg}
+                    onJumpToPasskeys={jumpToPasskeys}
+                    onJumpToPolicy={jumpToPolicy}
+                  />
+                  <PasskeysRow
+                    me={me}
+                    registerOpen={registerPasskeyOpen}
+                    onRegisterOpenChange={setRegisterPasskeyOpen}
+                    registerBtnRef={passkeyTriggerRef}
+                    onDirtyChange={setPasskeysDirty}
+                    onNotice={setStatusMsg}
+                    onJumpToTwoFactor={jumpToTwoFactor}
+                    onJumpToPolicy={jumpToPolicy}
+                  />
+                  <PasswordRow
+                    username={me.data.user.username}
+                    stepUpActive={stepUpActive}
+                    onDirtyChange={setPasswordDirty}
+                    onNotice={setStatusMsg}
+                  />
+                </dl>
+              </div>
+            </section>
+          </>
+        )}
+
+        <section id="appearance" aria-labelledby={preferencesHeadingId}>
+          <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2">
+            <h2
+              id={preferencesHeadingId}
+              className="font-sans text-xs font-semibold uppercase tracking-[0.06em] text-muted"
+            >
+              Preferences
+            </h2>
+          </div>
+          <div className="rounded-sm border border-border bg-surface px-4 sm:px-5">
+            <dl className="divide-y divide-border/70 text-sm">
+              <div className={LEDGER_ROW_TOP}>
+                <dt className="text-xs font-medium text-muted sm:pt-0.5">Appearance</dt>
+                <dd className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs text-muted">
+                    Match your system theme, or keep MAST in light or dark mode.
+                  </p>
+                  <ThemeSwitcher />
+                </dd>
+              </div>
+            </dl>
           </div>
         </section>
       </div>

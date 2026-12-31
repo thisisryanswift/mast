@@ -89,4 +89,24 @@ describe("appearance preference", () => {
     expect(screen.getByRole("radio", { name: "System" })).toBeChecked();
     expect(active()).toBe("vellum");
   });
+
+  it("syncs theme preference across open tabs via window storage events", () => {
+    stubSystemDark(false);
+    mount();
+    expect(active()).toBe("vellum");
+
+    localStorage.setItem(THEME_KEY, "dark");
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: THEME_KEY, newValue: "dark" }));
+    });
+    expect(screen.getByRole("radio", { name: "Dark" })).toBeChecked();
+    expect(active()).toBe("slate");
+
+    localStorage.removeItem(THEME_KEY);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: null, newValue: null }));
+    });
+    expect(screen.getByRole("radio", { name: "System" })).toBeChecked();
+    expect(active()).toBe("vellum");
+  });
 });

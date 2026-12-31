@@ -499,7 +499,7 @@ impl UserRepo for SqliteStore {
             .map_err(map_sqlx)?;
             if passkey_count <= 1 && totp_enabled == 0 {
                 return Err(MastError::Conflict(
-                    "Disable 'Require Passkey or 2FA' or enable an authenticator app before removing your last Passkey"
+                    "Disable 'Require 2FA or Passkey' or enable an authenticator app before removing your last Passkey"
                         .to_string(),
                 ));
             }

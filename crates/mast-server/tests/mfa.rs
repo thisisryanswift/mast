@@ -532,6 +532,7 @@ async fn require_strong_auth_policy_and_offline_mfa_disable_recovery() {
     assert_eq!(enable_policy.body["require_strong_auth"], true);
 
     // Disabling TOTP while require_strong_auth is true and no Passkey exists MUST fail (409)
+    // WITHOUT consuming the supplied recovery code.
     let blocked_disable = h
         .req(
             Method::POST,
@@ -540,6 +541,23 @@ async fn require_strong_auth_policy_and_offline_mfa_disable_recovery() {
         )
         .await;
     assert_eq!(blocked_disable.status, StatusCode::CONFLICT);
+    assert!(
+        blocked_disable.body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Require 2FA or Passkey")
+    );
+    let me_after = h.req(Method::GET, "/auth/me", None).await;
+    assert_eq!(me_after.status, StatusCode::OK);
+    assert_eq!(me_after.body["mfa"]["recovery_codes_remaining"], 10);
+    assert_eq!(
+        h.state
+            .store
+            .count_unused_recovery_codes(&user_id)
+            .await
+            .unwrap(),
+        10
+    );
 
     // Offline break-glass disable (`enforce_strong_auth_policy = false`) clears BOTH TOTP and policy
     let cleared = h
