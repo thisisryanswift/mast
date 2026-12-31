@@ -60,9 +60,9 @@ describe("ApprovalCard (editorial warrant)", () => {
     await userEvent.click(screen.getByRole("button", { name: /lease 1h/i }));
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "approve_lease", lease_ttl_seconds: 3600 });
     expect(await screen.findByText("Approved with 1h Lease")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /manage policy \/ revoke/i })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: /manage grant \/ revoke/i })).toHaveAttribute(
       "href",
-      "/agents?tab=policies&service_id=01SVC",
+      "/grants?agent_id=01AGENT&service_id=01SVC",
     );
   });
 
@@ -110,7 +110,7 @@ describe("ApprovalCard (editorial warrant)", () => {
     await userEvent.click(within(reopened).getByRole("button", { name: "Approve & Promote" }));
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "promote_allow" });
     expect(await screen.findByText("Approved and promoted to Allow")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /manage policy \/ revoke/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /manage grant \/ revoke/i })).toBeInTheDocument();
   });
 
   it("hides decision actions for expired or already-decided requests", () => {

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Navigate, useSearchParams } from "react-router-dom";
 import { Download, Inbox, Plus, ShieldCheck, UserRoundPlus, XCircle } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
@@ -11,9 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
-import { TabPanel, Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
-import { cn } from "@/lib/cn";
 import { useResource } from "@/lib/hooks";
 import { ApiError, errorMessage } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
@@ -26,21 +24,21 @@ import { AgentsTab } from "./AgentsTab";
 import { PolicyEditor, type EvaluateDraft, type PolicyDraft } from "./PolicyEditor";
 import { RestoreDialog } from "./RestoreDialog";
 
-export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | "grants" }) {
+export function AgentsPage() {
   const api = useApi();
-  const [params, setParams] = useSearchParams();
-  const tabIdBase = useId();
-  const paramTab = params.get("tab");
-  const tab: "agents" | "grants" =
-    paramTab === "policies" || paramTab === "grants"
-      ? "grants"
-      : paramTab === "identities" || paramTab === "agents"
-        ? "agents"
-        : initialTab;
-  const draft = useDraftGuard();
+  const [params] = useSearchParams();
   const [creatingAgent, setCreatingAgent] = useState(false);
   const [caBusy, setCaBusy] = useState(false);
   const [caError, setCaError] = useState<string | null>(null);
+
+  // Preserve legacy deep links (`/agents?tab=policies&...` or `/agents?tab=grants&...`).
+  const paramTab = params.get("tab");
+  if (paramTab === "policies" || paramTab === "grants") {
+    const next = new URLSearchParams(params);
+    next.delete("tab");
+    const qs = next.toString();
+    return <Navigate to={qs ? `/grants?${qs}` : "/grants"} replace />;
+  }
 
   const downloadCaCert = async () => {
     setCaBusy(true);
@@ -64,64 +62,53 @@ export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | 
     }
   };
 
-  const isIdentities = tab === "agents";
-
   return (
-    <div className={cn(isIdentities && "lg:flex lg:h-[calc(100dvh-5rem)] lg:flex-col")}>
+    <div className="lg:flex lg:h-[calc(100dvh-5rem)] lg:flex-col">
       <div className="shrink-0">
         <PageHeader
           plate="compass"
           title="Agents"
-          description="Agent identities, revocable tokens, and Service Grants."
+          description="Agent identities and revocable Bearer tokens."
           actions={
-            isIdentities ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  title="Root CA PEM for agent hosts routing HTTPS through MAST's CONNECT proxy"
-                  onClick={downloadCaCert}
-                  loading={caBusy}
-                >
-                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden /> Download MITM CA Cert
-                </Button>
-                <Button variant="primary" onClick={() => setCreatingAgent(true)}>
-                  <Plus className="h-4 w-4 shrink-0" aria-hidden /> New Agent
-                </Button>
-              </div>
-            ) : undefined
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                title="Root CA PEM for agent hosts routing HTTPS through MAST's CONNECT proxy"
+                onClick={downloadCaCert}
+                loading={caBusy}
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" aria-hidden /> Download MITM CA Cert
+              </Button>
+              <Button variant="primary" onClick={() => setCreatingAgent(true)}>
+                <Plus className="h-4 w-4 shrink-0" aria-hidden /> New Agent
+              </Button>
+            </div>
           }
         />
-        {isIdentities && caError && (
+        {caError && (
           <Alert tone="warning" className="mb-4">
             {caError}
           </Alert>
         )}
-        {/* Desktop uses the expanded Agents sub-nav in the sidebar; mobile shows horizontal tabs. */}
-        <Tabs
-          idBase={tabIdBase}
-          className="mb-5 md:hidden"
-          items={[
-            { key: "agents", label: "Identities" },
-            { key: "grants", label: "Policies" },
-          ]}
-          value={tab}
-          onChange={(t) => {
-            if (t === tab || !draft.mayDiscard()) return;
-            setParams(
-              t === "grants" ? { tab: "policies" } : initialTab === "grants" ? { tab: "identities" } : {},
-              { replace: true },
-            );
-          }}
-        />
       </div>
-      <TabPanel idBase={tabIdBase} k={tab} className={cn(isIdentities && "flex min-h-0 flex-1 flex-col")}>
-        {isIdentities ? (
-          <AgentsTab creating={creatingAgent} onCreating={setCreatingAgent} />
-        ) : (
-          <GrantsTab draft={draft} />
-        )}
-      </TabPanel>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <AgentsTab creating={creatingAgent} onCreating={setCreatingAgent} />
+      </div>
+    </div>
+  );
+}
+
+export function GrantsPage() {
+  const draft = useDraftGuard();
+  return (
+    <div>
+      <PageHeader
+        plate="seal"
+        title="Grants"
+        description="Explicit Agent-to-Service authorizations and their Policy Rules."
+      />
+      <GrantsTab draft={draft} />
     </div>
   );
 }

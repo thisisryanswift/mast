@@ -42,7 +42,7 @@ function activeTokenCount(a: AgentDto, now = Date.now()): number {
 
 /**
  * 2-pane editorial master-detail Agents workbench (matching Services, Vaults, and Bundles).
- * Shows each Agent's tokens and Grants with inline Edit and deep links into `Policies`.
+ * Shows each Agent's tokens and Grants with inline Edit and deep links into `Grants`.
  */
 export function AgentsTab({
   creating,
@@ -336,7 +336,7 @@ function AgentDetail({
   onBack: () => void;
 }) {
   const disabled = a.disabled_at !== null;
-  const addGrantHref = `/agents?tab=policies&agent_id=${encodeURIComponent(a.id)}`;
+  const addGrantHref = `/grants?agent_id=${encodeURIComponent(a.id)}`;
 
   return (
     <div className="flex flex-col gap-6 p-5 sm:p-6" aria-label={`Agent ${a.display_name}`}>
@@ -464,8 +464,8 @@ function AgentDetail({
             {grants.map((g) => {
               const inbound = g.direction === "inbound";
               const editHref = inbound
-                ? "/agents?tab=policies"
-                : `/agents?tab=policies&agent_id=${encodeURIComponent(a.id)}&service_id=${encodeURIComponent(g.service_id)}`;
+                ? "/grants"
+                : `/grants?agent_id=${encodeURIComponent(a.id)}&service_id=${encodeURIComponent(g.service_id)}`;
               return (
                 <li key={g.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-sm">
                   <div className="min-w-0 flex-1">
@@ -496,7 +496,7 @@ function AgentDetail({
                     to={editHref}
                     className="inline-flex h-8 shrink-0 items-center gap-1 rounded-sm px-2.5 text-[13px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg"
                   >
-                    {inbound ? "View" : "Edit policy"} <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                    {inbound ? "View" : "Edit Grant"} <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
                   </Link>
                 </li>
               );

@@ -193,7 +193,7 @@ function PendingInbox() {
       <span className="flex shrink-0 items-center gap-3 text-xs">
         {receipt.manageHref && (
           <Link to={receipt.manageHref} className="font-medium underline underline-offset-4 hover:opacity-80">
-            Manage Policy / Revoke
+            Manage Grant / Revoke
           </Link>
         )}
         <button
@@ -272,7 +272,7 @@ function PendingInbox() {
       text: `${summary} · ${plainLabel(r.approval.capability, 60)}${unlockedNote}`,
       tone: r.approval.status === "denied" ? "warning" : "success",
       manageHref: hasOngoingScope
-        ? `/agents?tab=policies&service_id=${encodeURIComponent(r.approval.service_id)}`
+        ? `/grants?agent_id=${encodeURIComponent(r.approval.agent_id)}&service_id=${encodeURIComponent(r.approval.service_id)}`
         : undefined,
     });
     void refresh();

@@ -208,7 +208,7 @@ export function ApprovalCard({
 
   const approveVerb = needsPassword ? "Unlock & Approve" : "Approve";
   const displayStatus = expired && a.status === "pending" ? "expired" : a.status;
-  const policyHref = `/agents?tab=policies&service_id=${encodeURIComponent(a.service_id)}`;
+  const grantHref = `/grants?agent_id=${encodeURIComponent(a.agent_id)}&service_id=${encodeURIComponent(a.service_id)}`;
   const showManageLink = Boolean(
     result &&
       (result.response.lease_id ||
@@ -383,10 +383,10 @@ export function ApprovalCard({
             {result.response.vault_unlocked && <span className="block">Vault unlocked.</span>}
             {showManageLink && inRouter && (
               <Link
-                to={policyHref}
+                to={grantHref}
                 className="mt-1 inline-block text-xs font-medium underline underline-offset-4 hover:opacity-80"
               >
-                Manage Policy / Revoke →
+                Manage Grant / Revoke →
               </Link>
             )}
           </Alert>

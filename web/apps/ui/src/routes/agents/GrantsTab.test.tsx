@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Link } from "react-router-dom";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { fakePreview, grantDto, presetsFor, presetTool, renderWithApi, ruleDto, service, stubApi, vault } from "@/test/utils";
 import { ApiError } from "@/lib/api";
 import type { AgentDto, CreateGrantRequest, GrantDto, PolicyPreviewRequest, PutGrantRulesRequest, ServiceDto } from "@/lib/types";
-import { AgentsPage } from "./AgentsPage";
+import { AgentsPage, GrantsPage } from "./AgentsPage";
 
 const mine: AgentDto = {
   id: "01MINE",
@@ -32,7 +33,7 @@ function setup(directory: () => Promise<unknown>) {
       fakePreview(service().discovered_tools, null, b.unknown_tool_action ?? "deny", b.rules),
     createGrant: async (b: CreateGrantRequest) => ({ grant: grantFor(b) }),
   });
-  renderWithApi(<AgentsPage initialTab="grants" />, api);
+  renderWithApi(<GrantsPage />, api, "/grants");
   return api;
 }
 
@@ -107,7 +108,7 @@ describe("Grants — Shared With My Agents (inbound cross-User Grants)", () => {
       listGrants: async () => ({ grants: [outgoing, inbound] }),
       directory: async () => ({ users: [], agents: [] }),
     });
-    renderWithApi(<AgentsPage initialTab="grants" />, api);
+    renderWithApi(<GrantsPage />, api, "/grants");
 
     const shared = await screen.findByRole("generic", { name: "Shared With My Agents" });
     const row = within(shared).getByRole("listitem", { name: "Inbound grant bob-bot from @admin" });
@@ -180,7 +181,14 @@ function twoGrants(over: { services?: ServiceDto[]; grants?: GrantDto[]; api?: P
     putGrantRules: put,
     ...over.api,
   });
-  renderWithApi(<AgentsPage initialTab="grants" />, api);
+  renderWithApi(
+    <>
+      <Link to="/agents">Agents</Link>
+      <GrantsPage />
+    </>,
+    api,
+    "/grants",
+  );
   return { api, stored, put };
 }
 
@@ -590,13 +598,13 @@ describe("Grants — uncovered tools and unsaved drafts", () => {
     expect(screen.queryByRole("button", { name: /revoke grant/i })).not.toBeInTheDocument();
   });
 
-  it("asks before another selection or tab discards a draft", async () => {
+  it("asks before another selection or link discards a draft", async () => {
     twoGrants();
     const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
     await openGrant("github");
     await edit("list_repos", "allow");
     await openGrant("linear");
-    await userEvent.click(screen.getByRole("tab", { name: "Identities" }));
+    await userEvent.click(screen.getByRole("link", { name: "Agents" }));
     expect(ask).toHaveBeenCalledTimes(2);
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
     expect(isPressed("list_repos", "allow")).toBe(true);
@@ -613,7 +621,7 @@ describe("Grants — uncovered tools and unsaved drafts", () => {
 describe("Grants — choosing a Service", () => {
   const open = (route: string, listServices: (vaultId: string) => Promise<{ services: ServiceDto[] }>) =>
     renderWithApi(
-      <AgentsPage />,
+      <GrantsPage />,
       stubApi({
         listAgents: async () => ({ agents: [mine] }),
         listVaults: async () => ({ vaults: [vault(), vault({ id: "v-work", slug: "work", display_name: "Work" })] }),
@@ -625,7 +633,7 @@ describe("Grants — choosing a Service", () => {
     );
 
   it("names a Vault that fails to load and offers the Services of the others", async () => {
-    open("/agents?tab=policies", async (id) => {
+    open("/grants", async (id) => {
       if (id === "v-work") throw new Error("down");
       return { services: [service()] };
     });
@@ -634,7 +642,7 @@ describe("Grants — choosing a Service", () => {
   });
 
   it("starts with the Agent and Service named in the URL", async () => {
-    open("/agents?tab=policies&agent_id=01MINE&service_id=01SVC", async (id) => ({
+    open("/grants?agent_id=01MINE&service_id=01SVC", async (id) => ({
       services: id === "v-work" ? [] : [service()],
     }));
     await screen.findByRole("option", { name: "GitHub" });
@@ -653,7 +661,7 @@ describe("Grants — choosing a Service", () => {
       },
       createGrant: async (b: CreateGrantRequest) => ({ grant: grantFor(b) }),
     });
-    renderWithApi(<AgentsPage />, api, "/agents?tab=policies&agent_id=01UNLISTED&service_id=01SVC");
+    renderWithApi(<GrantsPage />, api, "/grants?agent_id=01UNLISTED&service_id=01SVC");
     await screen.findByRole("option", { name: "GitHub" });
     expect(screen.getByLabelText("Agent")).toHaveValue("");
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
@@ -663,7 +671,7 @@ describe("Grants — choosing a Service", () => {
 });
 
 describe("Agents — MITM proxy CA download", () => {
-  it("downloads the MITM CA cert from the Identities tab and explains a 404 disabled proxy", async () => {
+  it("downloads the MITM CA cert from the Agents page and explains a 404 disabled proxy", async () => {
     const api = stubApi({
       listAgents: async () => ({ agents: [mine] }),
       downloadCaCert: async () => {

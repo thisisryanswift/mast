@@ -302,9 +302,9 @@ describe("Single-focus Inbox (Option B)", () => {
 
     expect(await screen.findByRole("heading", { level: 2, name: "delete_item" })).toBeInTheDocument();
     expect(screen.getByText("Approved with 15m Lease · edit_item")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Manage Policy / Revoke" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "Manage Grant / Revoke" })).toHaveAttribute(
       "href",
-      "/agents?tab=policies&service_id=01SVC",
+      "/grants?agent_id=01AGENT&service_id=01SVC",
     );
 
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));

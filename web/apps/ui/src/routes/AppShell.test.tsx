@@ -24,6 +24,7 @@ function renderApp(initialRoute: string, api = baseApi()) {
                 <Route path="/vaults/:slug/services" element={<div>Services view</div>} />
                 <Route path="/bundles" element={<div>Bundles view</div>} />
                 <Route path="/agents" element={<div>Agents view</div>} />
+                <Route path="/grants" element={<div>Grants view</div>} />
                 <Route path="/audit" element={<div>Audit view</div>} />
                 <Route path="/users" element={<div>Users view</div>} />
               </Route>
@@ -76,17 +77,20 @@ describe("AppShell expanding sidebar", () => {
     expect(await within(nav).findByRole("link", { name: "Media" })).toBeInTheDocument();
   });
 
-  it("expands Identities and Policies under Agents", async () => {
+  it("shows Agents and Grants as flat peers under Access without nested sub-sections", async () => {
     renderApp("/agents");
     const nav = screen.getByRole("navigation", { name: "Primary" });
-    const identities = await within(nav).findByRole("link", { name: "Identities" });
-    const policies = within(nav).getByRole("link", { name: "Policies" });
-    expect(identities).toHaveAttribute("aria-current", "page");
-    expect(policies).not.toHaveAttribute("aria-current");
+    const agents = await within(nav).findByRole("link", { name: "Agents" });
+    const grants = within(nav).getByRole("link", { name: "Grants" });
+    expect(agents).toHaveAttribute("aria-current", "page");
+    expect(grants).not.toHaveAttribute("aria-current");
+    expect(within(nav).queryByRole("link", { name: "Identities" })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole("link", { name: "Policies" })).not.toBeInTheDocument();
 
-    await userEvent.click(policies);
-    await waitFor(() => expect(policies).toHaveAttribute("aria-current", "page"));
-    expect(identities).not.toHaveAttribute("aria-current");
+    await userEvent.click(grants);
+    expect(await screen.findByText("Grants view")).toBeInTheDocument();
+    expect(grants).toHaveAttribute("aria-current", "page");
+    expect(agents).not.toHaveAttribute("aria-current");
   });
 
   it("expands Inbox, History, and Notification Channels under Approvals", async () => {
@@ -121,7 +125,7 @@ describe("AppShell expanding sidebar", () => {
 
     const nav = screen.getByRole("navigation", { name: "Primary" });
     const links = within(nav).getAllByRole("link").map((el) => el.textContent?.trim());
-    expect(links).toEqual(["Approvals", "Services", "Vaults", "Bundles", "Agents", "Users", "Audit"]);
+    expect(links).toEqual(["Approvals", "Services", "Vaults", "Bundles", "Agents", "Grants", "Users", "Audit"]);
     expect(within(nav).getByText("Credentials")).toBeInTheDocument();
     expect(within(nav).getByText("Access")).toBeInTheDocument();
     expect(within(nav).getByText("Log")).toBeInTheDocument();
@@ -149,6 +153,7 @@ describe("AppShell expanding sidebar", () => {
     expect(moreBtn).toHaveAttribute("aria-expanded", "true");
     const moreNav = screen.getByRole("navigation", { name: "More navigation" });
     expect(within(moreNav).getAllByRole("link").map((el) => el.textContent?.trim())).toEqual([
+      "Grants",
       "Bundles",
       "Audit",
       "Users",

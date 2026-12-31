@@ -48,6 +48,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: "Access",
     items: [
       { to: "/agents", label: "Agents", icon: Bot },
+      { to: "/grants", label: "Grants", icon: ShieldCheck },
       { to: "/users", label: "Users", icon: Users, adminOnly: true },
     ],
   },
@@ -66,6 +67,7 @@ const MOBILE_PRIMARY: NavItem[] = [
 ];
 
 const MOBILE_MORE: NavItem[] = [
+  { to: "/grants", label: "Grants", icon: ShieldCheck },
   { to: "/bundles", label: "Bundles", icon: Boxes },
   { to: "/audit", label: "Audit", icon: ScrollText },
   { to: "/users", label: "Users", icon: Users, adminOnly: true },
@@ -108,7 +110,6 @@ function ShellLayout() {
   const inMore = Boolean(activeMoreItem);
 
   const inVaults = loc.pathname === "/vaults" || loc.pathname.startsWith("/vaults/");
-  const inAgents = loc.pathname === "/agents";
   const inApprovals = loc.pathname === "/approvals" || loc.pathname.startsWith("/approve/");
 
   const closeMore = (restoreFocus = false) => {
@@ -163,7 +164,6 @@ function ShellLayout() {
     return m ? decodeURIComponent(m[1]!) : null;
   }, [loc.pathname]);
   const tabParam = searchParams.get("tab");
-  const activeAgentsTab = tabParam === "policies" || tabParam === "grants" ? "policies" : "identities";
   const fromApprovalsTab = (loc.state as { fromTab?: string } | null)?.fromTab;
   const activeApprovalsTab =
     loc.pathname === "/approvals"
@@ -217,12 +217,7 @@ function ShellLayout() {
                         locked: !v.unlocked,
                         badge: 0,
                       }))
-                    : to === "/agents" && inAgents
-                      ? [
-                          { key: "identities", to: "/agents", label: "Identities", active: activeAgentsTab === "identities", locked: false, badge: 0 },
-                          { key: "policies", to: "/agents?tab=policies", label: "Policies", active: activeAgentsTab === "policies", locked: false, badge: 0 },
-                        ]
-                      : to === "/approvals" && inApprovals
+                    : to === "/approvals" && inApprovals
                         ? [
                             { key: "pending", to: "/approvals", label: "Inbox", active: activeApprovalsTab === "pending", locked: false, badge: count },
                             { key: "history", to: "/approvals?tab=history", label: "History", active: activeApprovalsTab === "history", locked: false, badge: 0 },

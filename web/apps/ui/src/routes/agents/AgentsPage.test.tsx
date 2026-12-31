@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { Route, Routes } from "react-router-dom";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { grantDto, renderWithApi, ruleDto, service, stubApi, vault } from "@/test/utils";
 import type { AgentDto, PatchAgentRequest } from "@/lib/types";
-import { AgentsPage } from "./AgentsPage";
+import { AgentsPage, GrantsPage } from "./AgentsPage";
 
 function agent(over: Partial<AgentDto> = {}): AgentDto {
   return {
@@ -60,13 +61,13 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     const detail = screen.getByLabelText("Agent Ops Assistant");
     expect(within(detail).getByText("qSMmpK149NmJ…")).toBeInTheDocument();
     expect(within(detail).getByText("personal/github")).toBeInTheDocument();
-    expect(within(detail).getByRole("link", { name: /edit policy/i })).toHaveAttribute(
+    expect(within(detail).getByRole("link", { name: /edit grant/i })).toHaveAttribute(
       "href",
-      "/agents?tab=policies&agent_id=01AG1&service_id=01SVC",
+      "/grants?agent_id=01AG1&service_id=01SVC",
     );
     expect(within(detail).getByRole("link", { name: /add grant/i })).toHaveAttribute(
       "href",
-      "/agents?tab=policies&agent_id=01AG1",
+      "/grants?agent_id=01AG1",
     );
 
     // Selecting another Agent switches the inspector.
@@ -176,7 +177,7 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     expect(await screen.findByText("No Agents yet")).toBeInTheDocument();
   });
 
-  it("navigates from Edit policy link in Identities straight to the matching Agent and Service in Policies", async () => {
+  it("navigates from Edit Grant link straight to the matching Agent and Service in Grants", async () => {
     const a1 = agent();
     const g1 = grantDto({
       id: "g1",
@@ -198,8 +199,39 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
       }),
     });
 
-    renderWithApi(<AgentsPage />, api, "/agents");
-    await userEvent.click(await screen.findByRole("link", { name: /edit policy/i }));
+    renderWithApi(
+      <Routes>
+        <Route path="/agents" element={<AgentsPage />} />
+        <Route path="/grants" element={<GrantsPage />} />
+      </Routes>,
+      api,
+      "/agents",
+    );
+    await userEvent.click(await screen.findByRole("link", { name: /edit grant/i }));
+    expect(await screen.findByLabelText("Agent")).toHaveValue("01AG1");
+    expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
+  });
+
+  it("redirects legacy /agents?tab=policies links to /grants preserving query params", async () => {
+    const a1 = agent();
+    const api = stubApi({
+      listAgents: async () => ({ agents: [a1] }),
+      listVaults: async () => ({ vaults: [vault()] }),
+      listServices: async () => ({ services: [service()] }),
+      listGrants: async () => ({ grants: [] }),
+      directory: async () => ({ users: [], agents: [] }),
+      getServicePresets: async () => ({ service_revision: "s1", tools: [] }),
+    });
+
+    renderWithApi(
+      <Routes>
+        <Route path="/agents" element={<AgentsPage />} />
+        <Route path="/grants" element={<GrantsPage />} />
+      </Routes>,
+      api,
+      "/agents?tab=policies&agent_id=01AG1&service_id=01SVC",
+    );
+    expect(await screen.findByRole("heading", { name: "Grants" })).toBeInTheDocument();
     expect(await screen.findByLabelText("Agent")).toHaveValue("01AG1");
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
   });
