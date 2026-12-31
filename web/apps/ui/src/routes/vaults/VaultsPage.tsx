@@ -138,12 +138,14 @@ export function VaultsPage() {
                           <div className="truncate text-[13.5px] font-semibold leading-snug">{v.display_name}</div>
                           <div className="truncate text-xs tabular-nums text-muted">
                             {v.service_count} service{v.service_count === 1 ? "" : "s"}
-                            {v.unlocked ? "" : " · Locked"}
+                            {!v.unlocked && (
+                              <>
+                                {" · "}
+                                <span className="font-medium text-ask-ink">Locked</span>
+                              </>
+                            )}
                           </div>
                         </div>
-                        {!v.unlocked && (
-                          <span className="h-2 w-2 shrink-0 rounded-full bg-ask" aria-label="Locked" />
-                        )}
                         {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
                       </button>
                     </li>

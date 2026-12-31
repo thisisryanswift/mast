@@ -189,15 +189,20 @@ export function AgentsTab({
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-[13.5px] font-semibold leading-snug">{a.display_name}</div>
                             <div className="truncate text-xs tabular-nums text-muted">
-                              <span className={disabled ? "text-deny-ink" : undefined}>{tokText}</span>
+                              <span
+                                className={
+                                  disabled
+                                    ? "font-medium text-deny-ink"
+                                    : tokCount === 0
+                                      ? "font-medium text-ask-ink"
+                                      : undefined
+                                }
+                              >
+                                {tokText}
+                              </span>
                               {grantCount !== null && ` · ${grantCount} grant${grantCount === 1 ? "" : "s"}`}
                             </div>
                           </div>
-                          {disabled ? (
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-deny" aria-label="Disabled" />
-                          ) : tokCount === 0 ? (
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-ask" aria-label="No active tokens" />
-                          ) : null}
                           {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
                         </button>
                       </li>

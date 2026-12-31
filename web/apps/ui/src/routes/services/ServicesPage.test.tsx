@@ -1440,7 +1440,7 @@ describe("AllServicesPage (/services)", () => {
     expect(screen.getByLabelText("Filter by Vault")).toBeInTheDocument();
   });
 
-  it("omits the warning dot for a locked expired OAuth Service so index and detail agree", async () => {
+  it("omits attention text in the index for a locked expired OAuth Service so index and detail agree", async () => {
     const expiredLocked = service({
       id: "s-locked-oauth",
       vault_id: "v-work",
@@ -1459,7 +1459,7 @@ describe("AllServicesPage (/services)", () => {
       }),
     );
     expect(await screen.findByText(/expired · unlock to check/i)).toBeInTheDocument();
-    expect(screen.queryByLabelText("Credential attention")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Needs credential")).not.toBeInTheDocument();
+    const list = screen.getByRole("list", { name: "Services" });
+    expect(within(list).getByRole("button", { name: /Locked OAuth/ })).not.toHaveTextContent(/expired|no credential/i);
   });
 });

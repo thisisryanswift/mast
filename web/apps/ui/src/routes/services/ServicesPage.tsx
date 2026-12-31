@@ -314,17 +314,18 @@ function ServiceWorkbench({
                       >
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-[13.5px] font-semibold leading-snug">{s.display_name}</div>
-                          <div className="truncate text-xs text-muted">{sub}</div>
-                        </div>
-                        {attn && (
-                          <span
-                            className={cn(
-                              "h-2 w-2 shrink-0 rounded-full",
-                              attn === "error" ? "bg-deny" : "bg-ask",
+                          <div className="truncate text-xs text-muted">
+                            {sub}
+                            {attn && (
+                              <>
+                                {" · "}
+                                <span className={attn === "error" ? "font-medium text-deny-ink" : "font-medium text-ask-ink"}>
+                                  {attn === "error" ? "No credential" : "Expired"}
+                                </span>
+                              </>
                             )}
-                            aria-label={attn === "error" ? "Needs credential" : "Credential attention"}
-                          />
-                        )}
+                          </div>
+                        </div>
                         {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
                       </button>
                     </li>

@@ -315,12 +315,19 @@ function PendingInbox() {
                 const holdMs = item.hold_until ? item.hold_until - now : 0;
                 const dotClass =
                   holdMs > 0 ? (holdMs <= 15_000 ? "bg-ask" : "bg-allow") : "bg-border-strong";
+                const dotTitle =
+                  holdMs > 0
+                    ? holdMs <= 15_000
+                      ? "Agent hold expiring soon"
+                      : "Agent waiting live"
+                    : "Agent hold window elapsed";
                 const { cap, suffix } = queueTabParts(item, pending);
                 return (
                   <li key={item.id} className="shrink-0">
                     <button
                       type="button"
                       aria-current={selected ? "true" : undefined}
+                      title={dotTitle}
                       onClick={() => setSelectedId(item.id)}
                       className={cn(
                         "inline-flex max-w-[260px] items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-xs transition-colors",
