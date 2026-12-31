@@ -620,8 +620,15 @@ type NotificationChannelDto = {
 
 - `GET /api/v1/audit` (optional `?limit=100&before_seq=...&decision=allow|ask|deny|error|info&service_id=...&agent_id=...`)
   Response `200 OK`: `{ "events": AuditEventDto[], "next_before_seq": number | null }`
+  Optional `event_type` includes exact matches and `exclude_event_types` removes matches before pagination.
+  Each is a comma-separated list of 1–32 names matching `[a-z0-9._-]{1,128}`.
+  Empty items or invalid lists return `422 validation_error`. All filters apply together, so exclusions win.
 - `POST /api/v1/audit/verify`
-  Response `200 OK`: `{ "valid": boolean, "checked_count": number, "first_invalid_seq": number | null, "head_hash_hex": string | null }`
+  Response `200 OK`: `{ "valid": boolean, "checked_count": number, "first_invalid_seq": number | null, "head_hash_hex": string | null, "checkpoint_seq": number | null, "checkpoint_hash_hex": string | null }`
+  Verification starts after the latest archive checkpoint or at genesis when both checkpoint fields are null.
+  `checked_count` counts live Audit Events through the first failure. `head_hash_hex` is null if no live event verified.
+  Verify archived segments separately with `mast audit verify-archive`. Compare the reported SHA-256 and final sequence
+  with a trusted archive summary to detect replacement or the removal of a valid suffix.
 
 ```ts
 type AuditEventDto = {

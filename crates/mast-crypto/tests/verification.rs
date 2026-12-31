@@ -112,3 +112,50 @@ fn tls_config_and_installed_provider_offer_hybrid_key_exchange() {
     install_pq_crypto_provider().unwrap();
     assert!(pq_kex_groups_enabled());
 }
+
+#[test]
+fn checkpoint_verification_stops_at_the_first_invalid_event() {
+    assert!(AuditChainVerifier::from_checkpoint(-1, vec![0; 64]).is_err());
+    assert!(AuditChainVerifier::from_checkpoint(1, vec![0; 63]).is_err());
+    assert!(AuditChainVerifier::from_checkpoint(i64::MAX, vec![0; 64]).is_err());
+    let first = event(1, &AUDIT_GENESIS_PREV_HASH);
+    let second = event(2, &first.event_hash);
+    let third = event(3, &second.event_hash);
+    let mut verifier = AuditChainVerifier::from_checkpoint(1, first.event_hash).unwrap();
+    assert!(verifier.push(&second));
+    let mut bad = third.clone();
+    bad.reason.clear();
+    assert!(!verifier.push(&bad));
+    assert!(!verifier.push(&third));
+    let report = verifier.finish();
+    assert!(!report.valid);
+    assert_eq!(report.first_invalid_seq, Some(3));
+    assert_eq!(report.checked_count, 2);
+    assert_eq!(report.head_hash_hex, Some(hex::encode(second.event_hash)));
+}
+
+#[test]
+fn archive_digest_covers_the_exact_canonical_lines_including_line_endings() {
+    let first = event(1, &AUDIT_GENESIS_PREV_HASH);
+    let second = event(2, &first.event_hash);
+    let mut archive = AuditArchive::new(0, AUDIT_GENESIS_PREV_HASH.to_vec()).unwrap();
+    let a = archive.push(&first).unwrap();
+    let b = archive.push(&second).unwrap();
+    let contents = format!("{a}{b}");
+    assert_eq!(contents.matches('\n').count(), 2);
+    let summary = archive.finish().unwrap();
+    assert_eq!(
+        summary.archive_sha256,
+        sha2::Sha256::digest(contents.as_bytes()).to_vec()
+    );
+    assert_eq!(summary.event_hash, second.event_hash);
+    for damaged in [
+        format!("{a}{a}"),
+        format!("{b}{a}"),
+        format!(" {a}{b}"),
+        a.replacen('{', "{\"extra\":0,", 1),
+        a.replace(",\"vault_id\":null", ""),
+    ] {
+        assert!(verify_audit_archive(damaged.as_bytes(), None, None).is_err());
+    }
+}

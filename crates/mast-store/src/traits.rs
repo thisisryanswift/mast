@@ -820,10 +820,18 @@ pub struct AuditListFilter {
     pub limit: Option<u32>,
     /// Only events with `seq < before_seq` (keyset pagination).
     pub before_seq: Option<i64>,
+    pub event_types: Vec<String>,
+    pub exclude_event_types: Vec<String>,
     pub decision: Option<AuditDecision>,
     pub service_id: Option<ServiceId>,
     pub actor_id: Option<String>,
     pub owner_user_id: Option<UserId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AuditCutoff {
+    BeforeSeq(i64),
+    BeforeTime(i64),
 }
 
 #[async_trait]
@@ -832,7 +840,21 @@ pub trait AuditRepo: Send + Sync {
     /// `seq = last_seq + 1` and `event_hash = compute_audit_event_hash(seq, prev_hash, event)`.
     async fn append_audit_event(&self, event: NewAuditEvent) -> MastResult<AuditEvent>;
     async fn list_audit_events(&self, filter: &AuditListFilter) -> MastResult<Vec<AuditEvent>>;
-    /// Entire chain in ascending `seq` order (for `mast audit verify`).
+    async fn latest_audit_checkpoint(&self) -> MastResult<Option<AuditCheckpoint>>;
+    async fn min_audit_seq(&self) -> MastResult<Option<i64>>;
+    async fn list_audit_events_after_seq(
+        &self,
+        after_seq: i64,
+        limit: u32,
+    ) -> MastResult<Vec<AuditEvent>>;
+    /// Highest qualifying live sequence, excluding the live head.
+    async fn audit_archive_target(&self, cutoff: AuditCutoff) -> MastResult<Option<i64>>;
+    async fn record_checkpoint_and_prune_audit(
+        &self,
+        checkpoint: &AuditCheckpoint,
+    ) -> MastResult<u64>;
+    async fn vacuum_after_archive(&self) -> MastResult<()>;
+    /// Entire live segment in ascending order. Use bounded pages for verification.
     async fn list_all_audit_events_ordered(&self) -> MastResult<Vec<AuditEvent>>;
 }
 
@@ -1067,6 +1089,14 @@ pub trait MfaTestSupport: Send + Sync {
     /// Stores any text as the `suite_id` of the User's TOTP secret. Reading the secret fails
     /// until it is a known suite again. `NotFound` if the User has none.
     async fn overwrite_totp_suite_id(&self, user_id: &UserId, suite_id: &str) -> MastResult<()>;
+}
+
+/// Corrupt stored Audit Events without recomputing their hashes. Test builds only.
+#[cfg(feature = "test-support")]
+#[async_trait]
+pub trait AuditTestSupport: Send + Sync {
+    async fn alter_audit_reason(&self, seq: i64) -> MastResult<()>;
+    async fn move_audit_event(&self, from: i64, to: i64) -> MastResult<()>;
 }
 
 /// Every repository, for callers that want a single `Arc<dyn Store>`.

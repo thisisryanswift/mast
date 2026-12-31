@@ -6,7 +6,7 @@ use super::map_all;
 use crate::error::{corrupt, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{AuditListFilter, AuditRepo};
+use crate::traits::{AuditCutoff, AuditListFilter, AuditRepo};
 
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 1000;
@@ -17,17 +17,38 @@ pub(super) async fn append_event(
     conn: &mut SqliteConnection,
     event: NewAuditEvent,
 ) -> MastResult<AuditEvent> {
-    let last: Option<(i64, Vec<u8>)> =
-        sqlx::query_as("SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1")
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(map_sqlx)?;
+    let live: Option<(i64, Vec<u8>, Option<i64>)> = sqlx::query_as(
+        "SELECT seq, event_hash, (SELECT MAX(seq) FROM audit_checkpoints)
+         FROM audit_events ORDER BY seq DESC LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let last = match live {
+        Some((seq, _, Some(checkpoint))) if seq <= checkpoint => {
+            return Err(MastError::Storage(
+                "live audit head overlaps an archive".into(),
+            ));
+        }
+        Some((seq, hash, _)) => Some((seq, hash)),
+        None => sqlx::query_as(
+            "SELECT seq, event_hash FROM audit_checkpoints ORDER BY seq DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx)?,
+    };
     let (last_seq, prev_hash) = match last {
+        Some((seq, _)) if seq <= 0 => {
+            return Err(MastError::Storage("invalid audit sequence".into()));
+        }
         Some((seq, hash)) if hash.len() == AUDIT_HASH_LEN => (seq, hash),
         Some((_, hash)) => return Err(corrupt("event_hash", &format!("{} bytes", hash.len()))),
         None => (0, AUDIT_GENESIS_PREV_HASH.to_vec()),
     };
-    let seq = last_seq + 1;
+    let seq = last_seq
+        .checked_add(1)
+        .ok_or_else(|| MastError::Storage("audit sequence exhausted".into()))?;
     let event_hash = compute_audit_event_hash(seq, &prev_hash, &event);
 
     sqlx::query(
@@ -91,6 +112,18 @@ impl AuditRepo for SqliteStore {
         if let Some(before) = filter.before_seq {
             qb.push(" AND seq < ").push_bind(before);
         }
+        for (clause, types) in [
+            (" AND event_type IN (", &filter.event_types),
+            (" AND event_type NOT IN (", &filter.exclude_event_types),
+        ] {
+            if !types.is_empty() {
+                let mut values = qb.push(clause).separated(", ");
+                for name in types {
+                    values.push_bind(name);
+                }
+                qb.push(")");
+            }
+        }
         if let Some(decision) = filter.decision {
             qb.push(" AND decision = ").push_bind(decision.as_str());
         }
@@ -108,6 +141,137 @@ impl AuditRepo for SqliteStore {
         map_all(qb.build().fetch_all(self.pool()).await, rows::audit_event)
     }
 
+    async fn latest_audit_checkpoint(&self) -> MastResult<Option<AuditCheckpoint>> {
+        let row = sqlx::query_as(
+            "SELECT seq, event_hash, archived_count, archive_sha256, archived_at
+             FROM audit_checkpoints ORDER BY seq DESC LIMIT 1",
+        )
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.map(
+            |(seq, event_hash, archived_count, archive_sha256, archived_at)| AuditCheckpoint {
+                seq,
+                event_hash,
+                archived_count,
+                archive_sha256,
+                archived_at,
+            },
+        ))
+    }
+
+    async fn min_audit_seq(&self) -> MastResult<Option<i64>> {
+        sqlx::query_scalar("SELECT MIN(seq) FROM audit_events")
+            .fetch_one(self.pool())
+            .await
+            .map_err(map_sqlx)
+    }
+
+    async fn list_audit_events_after_seq(
+        &self,
+        after_seq: i64,
+        limit: u32,
+    ) -> MastResult<Vec<AuditEvent>> {
+        map_all(
+            sqlx::query("SELECT * FROM audit_events WHERE seq > ? ORDER BY seq ASC LIMIT ?")
+                .bind(after_seq)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await,
+            rows::audit_event,
+        )
+    }
+
+    async fn audit_archive_target(&self, cutoff: AuditCutoff) -> MastResult<Option<i64>> {
+        let mut query = QueryBuilder::new(
+            "SELECT MAX(seq) FROM audit_events
+             WHERE seq < (SELECT MAX(seq) FROM audit_events)
+             AND seq > COALESCE((SELECT MAX(seq) FROM audit_checkpoints), 0)",
+        );
+        match cutoff {
+            AuditCutoff::BeforeSeq(seq) => query.push(" AND seq < ").push_bind(seq),
+            AuditCutoff::BeforeTime(time) => query.push(" AND occurred_at < ").push_bind(time),
+        };
+        query
+            .build_query_scalar()
+            .fetch_one(self.pool())
+            .await
+            .map_err(map_sqlx)
+    }
+
+    async fn record_checkpoint_and_prune_audit(
+        &self,
+        checkpoint: &AuditCheckpoint,
+    ) -> MastResult<u64> {
+        let mut tx = self.begin_immediate().await?;
+        let seq = checkpoint.seq;
+        if seq <= 0
+            || checkpoint.archived_count <= 0
+            || checkpoint.event_hash.len() != AUDIT_HASH_LEN
+            || checkpoint.archive_sha256.len() != 32
+        {
+            return Err(MastError::Validation("invalid audit checkpoint".into()));
+        }
+        let previous: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM audit_checkpoints")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        if previous < 0 || seq <= previous || seq - previous != checkpoint.archived_count {
+            return Err(MastError::Conflict(
+                "audit checkpoint does not extend the previous archive".into(),
+            ));
+        }
+        // Require a matching boundary on both sides, keeping at least one live event.
+        let anchored: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_events a JOIN audit_events b ON b.seq = a.seq + 1
+             WHERE a.seq = ? AND a.event_hash = ? AND b.prev_hash = a.event_hash)",
+        )
+        .bind(seq)
+        .bind(&checkpoint.event_hash)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if !anchored {
+            return Err(MastError::Conflict(
+                "audit archive boundary is missing or changed".into(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO audit_checkpoints (seq, event_hash, archived_count, archive_sha256, archived_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(seq)
+        .bind(&checkpoint.event_hash)
+        .bind(checkpoint.archived_count)
+        .bind(&checkpoint.archive_sha256)
+        .bind(checkpoint.archived_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let deleted = sqlx::query("DELETE FROM audit_events WHERE seq <= ?")
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?
+            .rows_affected();
+        if deleted != checkpoint.archived_count as u64 {
+            return Err(MastError::Conflict(
+                "audit archive row count changed".into(),
+            ));
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(deleted)
+    }
+
+    async fn vacuum_after_archive(&self) -> MastResult<()> {
+        sqlx::query("VACUUM")
+            .execute(self.pool())
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
     async fn list_all_audit_events_ordered(&self) -> MastResult<Vec<AuditEvent>> {
         map_all(
             sqlx::query("SELECT * FROM audit_events ORDER BY seq ASC")
@@ -115,5 +279,28 @@ impl AuditRepo for SqliteStore {
                 .await,
             rows::audit_event,
         )
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[async_trait]
+impl crate::traits::AuditTestSupport for SqliteStore {
+    async fn alter_audit_reason(&self, seq: i64) -> MastResult<()> {
+        sqlx::query("UPDATE audit_events SET reason = 'changed' WHERE seq = ?")
+            .bind(seq)
+            .execute(self.pool())
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn move_audit_event(&self, from: i64, to: i64) -> MastResult<()> {
+        sqlx::query("UPDATE audit_events SET seq = ? WHERE seq = ?")
+            .bind(to)
+            .bind(from)
+            .execute(self.pool())
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
     }
 }

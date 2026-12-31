@@ -340,6 +340,41 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AuditCommand {
+    /// Offline only. Write a verified JSONL prefix and prune it, retaining the live head.
+    Archive {
+        #[arg(
+            long,
+            default_value = "./mast.db",
+            env = "MAST_DB",
+            hide_env_values = true
+        )]
+        db: PathBuf,
+        /// New, private archive file (never overwritten).
+        #[arg(long)]
+        out: PathBuf,
+        /// Archive through the last event older than this many days.
+        #[arg(
+            long,
+            required_unless_present = "before_seq",
+            conflicts_with = "before_seq"
+        )]
+        older_than_days: Option<u64>,
+        /// Archive events with sequence numbers strictly below this value.
+        #[arg(long, required_unless_present = "older_than_days")]
+        before_seq: Option<i64>,
+        /// Reclaim unused SQLite space after pruning.
+        #[arg(long)]
+        vacuum: bool,
+    },
+    /// Verify a JSONL segment. Compare the reported SHA-256 with the saved archive summary.
+    VerifyArchive {
+        file: PathBuf,
+        /// Trusted SHA-512 head of the preceding segment.
+        #[arg(long)]
+        expected_prev_hash: Option<String>,
+        #[arg(long)]
+        expected_start_seq: Option<i64>,
+    },
     /// Replay the SHA-512 audit hash chain; exits non-zero if it was tampered with.
     Verify {
         #[arg(
@@ -998,6 +1033,24 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             let username = requested_username(args.username.as_deref())?;
             login::whoami(&args.session.config(username)?).await
         }
+        Command::Audit {
+            command:
+                AuditCommand::Archive {
+                    db,
+                    out,
+                    older_than_days,
+                    before_seq,
+                    vacuum,
+                },
+        } => offline::audit_archive(&db, &out, older_than_days, before_seq, vacuum).await,
+        Command::Audit {
+            command:
+                AuditCommand::VerifyArchive {
+                    file,
+                    expected_prev_hash,
+                    expected_start_seq,
+                },
+        } => offline::verify_archive(&file, expected_prev_hash.as_deref(), expected_start_seq),
         Command::Audit {
             command: AuditCommand::Verify { db },
         } => match offline::audit_verify(&db).await {

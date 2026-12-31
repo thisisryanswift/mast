@@ -1,16 +1,17 @@
 //! Offline commands operating directly on the SQLite database and host key file.
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use mast_core::*;
 use mast_crypto::{
-    Argon2KdfParams, EnvelopeAad, Key256, PqRecoveryKeypair, SealedRecord, VaultKeyRing,
-    decrypt_record, seal_recovery_kit, unseal_recovery_kit, verify_audit_chain,
+    Argon2KdfParams, AuditArchive, AuditArchiveSummary, EnvelopeAad, Key256, PqRecoveryKeypair,
+    SealedRecord, VaultKeyRing, decrypt_record, seal_recovery_kit, unseal_recovery_kit,
     wrap_vault_key_with_host_key, wrap_vault_key_with_password,
 };
 use mast_server::vault_keys::{self, AdminBootstrap};
+use mast_store::traits::AuditCutoff;
 use mast_store::{
     AuditRepo, CredentialRepo, MfaRepo, ServiceRepo, SqliteStore, UserRepo, VaultRepo,
 };
@@ -24,7 +25,7 @@ fn load_host_key(path: &Path) -> Result<Key256, String> {
     mast_crypto::load_or_create_host_key(path).map_err(|e| format!("{e} ({})", path.display()))
 }
 
-fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+fn create_private(path: &Path) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -32,12 +33,16 @@ fn write_private(path: &Path, contents: &str) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|e| {
+    options.open(path).map_err(|e| {
         format!(
             "could not create {} (refusing to overwrite): {e}",
             path.display()
         )
-    })?;
+    })
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+    let mut file = create_private(path)?;
     file.write_all(contents.as_bytes())
         .and_then(|_| file.sync_all())
         .map_err(|e| format!("could not write {}: {e}", path.display()))
@@ -180,26 +185,158 @@ pub async fn init(args: InitArgs) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn audit_verify(db: &Path) -> Result<bool, String> {
+async fn audit_store(db: &Path) -> Result<SqliteStore, String> {
     if !db.exists() {
         return Err(format!("database {} does not exist", db.display()));
     }
-    let store = open_store(db).await?;
-    let events = store
-        .list_all_audit_events_ordered()
+    open_store(db).await
+}
+
+pub fn verify_archive(file: &Path, prev: Option<&str>, start: Option<i64>) -> Result<(), String> {
+    let reader =
+        BufReader::new(File::open(file).map_err(|e| format!("could not open archive: {e}"))?);
+    let summary =
+        mast_crypto::verify_audit_archive(reader, prev, start).map_err(|e| e.to_string())?;
+    let mut output = json!(summary);
+    output["valid"] = json!(true);
+    println!("{output}");
+    Ok(())
+}
+
+pub async fn audit_archive(
+    db: &Path,
+    out: &Path,
+    days: Option<u64>,
+    before_seq: Option<i64>,
+    vacuum: bool,
+) -> Result<(), String> {
+    let cutoff = match (days, before_seq) {
+        (None, Some(seq)) => AuditCutoff::BeforeSeq(seq),
+        (Some(days), None) => {
+            let age = days
+                .checked_mul(86_400_000)
+                .and_then(|n| i64::try_from(n).ok())
+                .ok_or("day count is too large")?;
+            AuditCutoff::BeforeTime(now_ms() - age)
+        }
+        _ => return Err("specify one archive cutoff".into()),
+    };
+    let store = audit_store(db).await?;
+    let checkpoint = store
+        .latest_audit_checkpoint()
         .await
         .map_err(|e| e.to_string())?;
-    let report = verify_audit_chain(&events);
+    let (after, previous) = match checkpoint {
+        Some(cp) => (cp.seq, cp.event_hash),
+        None => (0, AUDIT_GENESIS_PREV_HASH.to_vec()),
+    };
+    let archive = AuditArchive::new(after, previous).map_err(|e| e.to_string())?;
+    if store
+        .min_audit_seq()
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some_and(|seq| seq <= after)
+    {
+        return Err("unexpected Audit Event before the live segment".into());
+    }
+    let Some(target) = store
+        .audit_archive_target(cutoff)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        println!("{}", json!({ "archived_count": 0 }));
+        return Ok(());
+    };
+    let file = create_private(out)?;
+    let summary = match write_archive(&store, archive, after, target, file, out).await {
+        Ok(summary) => summary,
+        Err(error) => {
+            std::fs::remove_file(out)
+                .map_err(|e| format!("{error}. Could not remove partial archive: {e}"))?;
+            return Err(error);
+        }
+    };
+
+    // From here on, keep the durable archive even in case of an ambiguous commit failure.
+    let checkpoint = AuditCheckpoint {
+        seq: summary.to_seq,
+        event_hash: summary.event_hash.clone(),
+        archived_count: summary.archived_count,
+        archive_sha256: summary.archive_sha256.clone(),
+        archived_at: now_ms(),
+    };
+    store
+        .record_checkpoint_and_prune_audit(&checkpoint)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut output = json!(summary);
+    output["out_path"] = json!(out.to_string_lossy());
+    println!("{output}");
+    if vacuum {
+        store
+            .vacuum_after_archive()
+            .await
+            .map_err(|e| format!("archive committed but VACUUM failed: {e}"))?;
+    }
+    Ok(())
+}
+
+async fn write_archive(
+    store: &dyn AuditRepo,
+    mut archive: AuditArchive,
+    mut cursor: i64,
+    target: i64,
+    file: File,
+    path: &Path,
+) -> Result<AuditArchiveSummary, String> {
+    let mut writer = BufWriter::new(file);
+    while cursor < target {
+        let events = store
+            .list_audit_events_after_seq(cursor, 1000)
+            .await
+            .map_err(|e| e.to_string())?;
+        if events.is_empty() {
+            return Err("audit archive target disappeared".into());
+        }
+        for event in events {
+            let line = archive.push(&event).map_err(|e| e.to_string())?;
+            writer
+                .write_all(line.as_bytes())
+                .map_err(|e| format!("archive write failed: {e}"))?;
+            cursor = event.seq;
+            if cursor == target {
+                break;
+            }
+        }
+    }
+    writer
+        .flush()
+        .and_then(|_| writer.get_ref().sync_all())
+        .map_err(|e| format!("archive sync failed: {e}"))?;
+    // Persist the new directory entry as well as the file before deleting any rows.
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("archive directory sync failed: {e}"))?;
+    }
+    archive.finish().map_err(|e| e.to_string())
+}
+
+pub async fn audit_verify(db: &Path) -> Result<bool, String> {
+    let store = audit_store(db).await?;
+    let result = mast_server::routes::audit::verify_store_audit_chain(&store)
+        .await
+        .map_err(|e| e.to_string())?;
     println!(
         "{}",
-        serde_json::to_string_pretty(&json!({
-            "valid": report.valid,
-            "checked_count": report.checked_count,
-            "first_invalid_seq": report.first_invalid_seq,
-            "head_hash_hex": report.head_hash_hex,
-        }))
-        .unwrap_or_default()
+        serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
     );
+    let report = result.report;
     if report.valid {
         eprintln!("audit chain OK: {} event(s) verified", report.checked_count);
     } else {

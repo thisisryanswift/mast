@@ -201,6 +201,14 @@ export class MastAdminClient {
     return this.#get<T.ApprovalListResponse>(`/approvals${queryString({ status, ...page })}`);
   }
 
+  // Audit (§6)
+  listAudit(q: T.AuditQuery = {}) {
+    return this.#get<T.AuditListResponse>(`/audit${queryString(q)}`);
+  }
+  verifyAudit() {
+    return this.#post<T.AuditVerifyResponse>("/audit/verify");
+  }
+
   // Users, Invites & directory (§10)
   listUsers() {
     return this.#get<T.UserListResponse>("/users");

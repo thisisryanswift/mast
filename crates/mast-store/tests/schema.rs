@@ -6,7 +6,7 @@ use mast_store::*;
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
-const TABLES: [&str; 17] = [
+const TABLES: [&str; 18] = [
     "users",
     "user_passkeys",
     "user_sessions",
@@ -23,6 +23,7 @@ const TABLES: [&str; 17] = [
     "ephemeral_leases",
     "notification_channels",
     "audit_events",
+    "audit_checkpoints",
     "approval_action_tokens",
 ];
 

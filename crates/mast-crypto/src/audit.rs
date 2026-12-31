@@ -1,6 +1,9 @@
-use mast_core::{AUDIT_GENESIS_PREV_HASH, AuditEvent, NewAuditEvent, compute_audit_event_hash};
+use mast_core::{
+    AUDIT_GENESIS_PREV_HASH, AUDIT_HASH_LEN, AuditEvent, MastError, MastResult, NewAuditEvent,
+    compute_audit_event_hash,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AuditVerificationReport {
     pub valid: bool,
     /// Number of entries examined, including the first invalid entry if present.
@@ -10,31 +13,77 @@ pub struct AuditVerificationReport {
     pub head_hash_hex: Option<String>,
 }
 
+/// A single pass over live events or an archived segment.
+pub struct AuditChainVerifier {
+    next_seq: Option<i64>,
+    previous: Vec<u8>,
+    verified: usize,
+    first_invalid_seq: Option<i64>,
+}
+
+impl AuditChainVerifier {
+    pub fn from_genesis() -> Self {
+        Self {
+            next_seq: Some(1),
+            previous: AUDIT_GENESIS_PREV_HASH.to_vec(),
+            verified: 0,
+            first_invalid_seq: None,
+        }
+    }
+
+    pub fn from_checkpoint(checkpoint_seq: i64, checkpoint_hash: Vec<u8>) -> MastResult<Self> {
+        if !(0..i64::MAX).contains(&checkpoint_seq) || checkpoint_hash.len() != AUDIT_HASH_LEN {
+            return Err(MastError::Validation("invalid audit checkpoint".into()));
+        }
+        Ok(Self {
+            next_seq: Some(checkpoint_seq + 1),
+            previous: checkpoint_hash,
+            verified: 0,
+            first_invalid_seq: None,
+        })
+    }
+
+    /// Failure is sticky. Later calls cannot advance the last verified head.
+    pub fn push(&mut self, event: &AuditEvent) -> bool {
+        if self.first_invalid_seq.is_some() {
+            return false;
+        }
+        if Some(event.seq) != self.next_seq
+            || event.prev_hash != self.previous
+            || !valid_hash(event)
+        {
+            self.first_invalid_seq = Some(event.seq);
+            return false;
+        }
+        self.verified += 1;
+        self.previous.clone_from(&event.event_hash);
+        self.next_seq = event.seq.checked_add(1);
+        true
+    }
+
+    /// The head covers only successfully verified events. An empty segment
+    /// returns no head even if verification started at a checkpoint.
+    pub fn finish(self) -> AuditVerificationReport {
+        let valid = self.first_invalid_seq.is_none();
+        AuditVerificationReport {
+            valid,
+            checked_count: self.verified + usize::from(!valid),
+            first_invalid_seq: self.first_invalid_seq,
+            head_hash_hex: (self.verified > 0).then(|| hex::encode(self.previous)),
+        }
+    }
+}
+
 /// Verify a chain from genesis. Detecting removal of a valid suffix requires
 /// comparing the resulting head to a trusted checkpoint.
 pub fn verify_audit_chain(events: &[AuditEvent]) -> AuditVerificationReport {
-    let mut previous = AUDIT_GENESIS_PREV_HASH.as_slice();
-    let mut checked_count = 0;
-    let mut first_invalid_seq = None;
-    let mut head = None;
-    for (index, event) in events.iter().enumerate() {
-        checked_count += 1;
-        if Some(event.seq) != i64::try_from(index + 1).ok()
-            || event.prev_hash != previous
-            || !valid_hash(event)
-        {
-            first_invalid_seq = Some(event.seq);
+    let mut verifier = AuditChainVerifier::from_genesis();
+    for event in events {
+        if !verifier.push(event) {
             break;
         }
-        previous = &event.event_hash;
-        head = Some(previous);
     }
-    AuditVerificationReport {
-        valid: first_invalid_seq.is_none(),
-        checked_count,
-        first_invalid_seq,
-        head_hash_hex: head.map(hex::encode),
-    }
+    verifier.finish()
 }
 
 fn valid_hash(event: &AuditEvent) -> bool {
@@ -58,3 +107,6 @@ fn valid_hash(event: &AuditEvent) -> bool {
     };
     event.event_hash == compute_audit_event_hash(event.seq, &event.prev_hash, &input)
 }
+
+mod archive;
+pub use archive::{AuditArchive, AuditArchiveSummary, verify_audit_archive};

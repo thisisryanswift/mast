@@ -976,6 +976,10 @@ export type AuditEventDto = {
   event_hash_hex: string;
 };
 export type AuditQuery = {
+  /** Comma-separated exact Audit Event names. */
+  event_type?: string;
+  /** Applied after inclusion, before pagination. */
+  exclude_event_types?: string;
   limit?: number;
   before_seq?: number;
   decision?: AuditDecision;
@@ -988,6 +992,8 @@ export type AuditVerifyResponse = {
   checked_count: number;
   first_invalid_seq: number | null;
   head_hash_hex: string | null;
+  checkpoint_seq?: number | null;
+  checkpoint_hash_hex?: string | null;
 };
 
 // §9 OIDC SSO

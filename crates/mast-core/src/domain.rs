@@ -916,6 +916,16 @@ pub struct AuditEvent {
     pub event_hash: Vec<u8>,
 }
 
+/// Last Audit Event in a durably archived segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditCheckpoint {
+    pub seq: i64,
+    pub event_hash: Vec<u8>,
+    pub archived_count: i64,
+    pub archive_sha256: Vec<u8>,
+    pub archived_at: i64,
+}
+
 /// Input payload for appending a new hash-chained AuditEvent (seq/hashes computed atomically by store).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewAuditEvent {

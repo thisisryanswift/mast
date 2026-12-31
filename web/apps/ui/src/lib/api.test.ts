@@ -81,14 +81,19 @@ describe("api client", () => {
     const api = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
 
     await api.decideApproval("ap/1", { decision: "approve_lease", lease_ttl_seconds: 900 });
-    await api.listAudit({ decision: "deny", limit: 50, agent_id: undefined });
+    await api.listAudit({
+      decision: "deny", limit: 50, agent_id: undefined,
+      event_type: "auth.setup,auth.login", exclude_event_types: "auth.login",
+    });
 
     expect(fetch.mock.calls[0]![0]).toBe("/api/v1/approvals/ap%2F1/decide");
     expect(JSON.parse((fetch.mock.calls[0]![1] as RequestInit).body as string)).toEqual({
       decision: "approve_lease",
       lease_ttl_seconds: 900,
     });
-    expect(fetch.mock.calls[1]![0]).toBe("/api/v1/audit?decision=deny&limit=50");
+    expect(fetch.mock.calls[1]![0]).toBe(
+      "/api/v1/audit?decision=deny&limit=50&event_type=auth.setup%2Cauth.login&exclude_event_types=auth.login",
+    );
   });
 
   it("returns undefined for 204 No Content", async () => {
