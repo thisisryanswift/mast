@@ -111,6 +111,7 @@ function ShellLayout() {
 
   const inVaults = loc.pathname === "/vaults" || loc.pathname.startsWith("/vaults/");
   const inApprovals = loc.pathname === "/approvals" || loc.pathname.startsWith("/approve/");
+  const widePage = loc.pathname === "/audit";
 
   const closeMore = (restoreFocus = false) => {
     setMoreOpen(false);
@@ -358,7 +359,12 @@ function ShellLayout() {
           </Button>
         </header>
 
-        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 sm:px-8 md:py-8 md:pb-12">
+        <main
+          className={cn(
+            "mx-auto w-full flex-1 px-4 py-6 pb-24 sm:px-8 md:py-8 md:pb-12",
+            widePage ? "max-w-[90rem]" : "max-w-5xl",
+          )}
+        >
           <Outlet />
         </main>
       </div>

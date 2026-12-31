@@ -37,8 +37,8 @@ export function AuditInspector({
 
   return (
     <div className="flex min-w-0 flex-1 flex-col">
-      {/* Mobile & tablet back bar */}
-      <div className="flex items-center border-b border-border px-4 py-2 lg:hidden">
+      {/* Mobile & compact-viewport back bar */}
+      <div className="flex items-center border-b border-border px-4 py-2 xl:hidden">
         <button
           type="button"
           onClick={onMobileBack}

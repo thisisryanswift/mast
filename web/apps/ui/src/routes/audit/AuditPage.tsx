@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { ChevronRight, Link2, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
+import { Bot, ChevronRight, Link2, RefreshCw, Search, Server, SlidersHorizontal, UserRound, X } from "lucide-react";
 import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { EmptyState, PageHeader } from "@/components/PageHeader";
 import { Alert } from "@/components/ui/alert";
@@ -13,7 +13,7 @@ import { errorMessage } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { formatShortTime, formatTime, truncateHash } from "@/lib/format";
 import { useResource } from "@/lib/hooks";
-import type { AuditDecision, AuditListResponse, AuditQuery, AuditVerifyResponse, ServiceDto } from "@/lib/types";
+import type { AuditDecision, AuditEventDto, AuditListResponse, AuditQuery, AuditVerifyResponse, ServiceDto } from "@/lib/types";
 import { useVaults, vaultDisplayLabel } from "@/lib/vaults";
 import { AuditInspector } from "./AuditInspector";
 import { AuditVerifyBanner } from "./AuditVerifyBanner";
@@ -40,6 +40,12 @@ import {
 
 function isAbortError(e: unknown): boolean {
   return (e instanceof DOMException || e instanceof Error) && e.name === "AbortError";
+}
+
+function ActorKindIcon({ kind }: { kind: AuditEventDto["actor_kind"] }) {
+  if (kind === "agent") return <Bot className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />;
+  if (kind === "user") return <UserRound className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />;
+  return <Server className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />;
 }
 
 export function AuditPage() {
@@ -629,23 +635,23 @@ export function AuditPage() {
         </div>
 
         {/* Secondary forensic controls: Quick search, Before seq #, Page size, Hide noise */}
-        <div className="mt-3 flex flex-col gap-2.5 border-t border-border pt-3 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative min-w-0 flex-1 sm:w-48 sm:flex-initial">
-              <Search
-                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
-                aria-hidden
-              />
-              <Input
-                type="search"
-                aria-label="Search loaded events"
-                placeholder="Search loaded events…"
-                value={quickQuery}
-                onChange={(e) => updateParams({ q: e.target.value })}
-                className="h-11 bg-bg pl-8 text-[13px] sm:h-9"
-              />
-            </div>
+        <div className="mt-3 flex flex-col gap-2.5 border-t border-border pt-3 lg:flex-row lg:items-center lg:gap-4">
+          <div className="relative min-w-0 flex-1 lg:max-w-sm">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+              aria-hidden
+            />
+            <Input
+              type="search"
+              aria-label="Search loaded events"
+              placeholder="Search loaded events…"
+              value={quickQuery}
+              onChange={(e) => updateParams({ q: e.target.value })}
+              className="h-11 bg-bg pl-8 text-[13px] sm:h-9"
+            />
+          </div>
 
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 lg:ml-auto">
             <form onSubmit={applyBeforeSeq} className="inline-flex items-center gap-1.5">
               <label htmlFor={beforeSeqId} className="text-xs font-medium whitespace-nowrap text-muted">
                 Before seq #
@@ -699,23 +705,23 @@ export function AuditPage() {
                 ))}
               </Select>
             </div>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]">
-            <label
-              title="Excludes HTTP proxy calls and MCP discovery."
-              className="inline-flex min-h-11 cursor-pointer items-center gap-2 font-medium whitespace-nowrap has-disabled:cursor-not-allowed has-disabled:text-muted sm:min-h-7"
-            >
-              <input
-                type="checkbox"
-                className="size-4 accent-accent"
-                checked={hideNoise && !showExplicit}
-                onChange={(e) => updateParams({ hide_noise: e.target.checked ? "1" : null })}
-                disabled={showExplicit}
-              />
-              Hide polling &amp; discovery
-            </label>
-            {showExplicit && <span className="text-xs text-muted">Paused for this event group.</span>}
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
+              <label
+                title="Excludes HTTP proxy calls and MCP discovery."
+                className="inline-flex min-h-11 cursor-pointer items-center gap-2 font-medium whitespace-nowrap has-disabled:cursor-not-allowed has-disabled:text-muted sm:min-h-7"
+              >
+                <input
+                  type="checkbox"
+                  className="size-4 accent-accent"
+                  checked={hideNoise && !showExplicit}
+                  onChange={(e) => updateParams({ hide_noise: e.target.checked ? "1" : null })}
+                  disabled={showExplicit}
+                />
+                Hide polling &amp; discovery
+              </label>
+              {showExplicit && <span className="text-xs text-muted">Paused for this event group.</span>}
+            </div>
           </div>
         </div>
       </div>
@@ -789,7 +795,7 @@ export function AuditPage() {
           <div
             className={cn(
               "mb-2 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums text-muted",
-              showMobileDetail && "hidden lg:flex",
+              showMobileDetail && "hidden xl:flex",
             )}
           >
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -836,15 +842,15 @@ export function AuditPage() {
             </div>
           </div>
 
-          {/* 2-pane Admiralty Ledger workbench (desktop) + stacked drill-down (mobile) */}
-          <div className="grid grid-cols-1 items-start rounded-sm border border-border bg-surface lg:grid-cols-[minmax(0,1.35fr)_minmax(340px,0.85fr)]">
+          {/* 2-pane Admiralty Ledger workbench (xl+) + drill-down (mobile & compact) */}
+          <div className="grid grid-cols-1 items-stretch rounded-sm border border-border bg-surface xl:grid-cols-[minmax(0,1fr)_356px] 2xl:grid-cols-[minmax(0,1fr)_430px]">
             {/* Left ledger pane */}
             <div
               aria-busy={loading || undefined}
               className={cn(
-                "flex min-w-0 flex-col border-border transition-opacity lg:border-r",
+                "flex min-w-0 flex-col border-border transition-opacity xl:border-r",
                 loading && "opacity-60",
-                showMobileDetail ? "hidden lg:flex" : "flex",
+                showMobileDetail ? "hidden xl:flex" : "flex",
               )}
             >
               {/* Mobile stacked card list (<md, 0px horizontal overflow) */}
@@ -919,11 +925,12 @@ export function AuditPage() {
                 className="hidden w-full table-fixed text-sm tabular-nums md:table"
               >
                 <colgroup>
-                  <col className="w-[3.75rem]" />
+                  <col className="w-[4.5rem]" />
                   <col className="w-[6.25rem]" />
                   <col className="w-[4.75rem]" />
                   <col />
-                  <col className="w-[8.5rem]" />
+                  <col className="hidden w-[13.5rem] 2xl:table-column" />
+                  <col className="w-[10.5rem] 2xl:w-[13rem]" />
                 </colgroup>
                 <thead className="border-b-[3px] border-double border-border-strong text-left font-mono text-[11px] uppercase tracking-wider text-muted">
                   <tr>
@@ -939,6 +946,9 @@ export function AuditPage() {
                     <th scope="col" className="px-2 py-2.5 font-medium">
                       Event
                     </th>
+                    <th scope="col" className="hidden px-2 py-2.5 font-medium 2xl:table-cell">
+                      Target
+                    </th>
                     <th scope="col" className="px-2.5 py-2.5 font-medium">
                       Actor
                     </th>
@@ -949,6 +959,11 @@ export function AuditPage() {
                     const selected = activeSeq === e.seq;
                     const flagged = brokenSeq === e.seq || highlightSeq === e.seq;
                     const actor = resolveActor(e, names);
+                    const targetLabel = e.service_id
+                      ? (names.services.get(e.service_id) ?? truncateHash(e.service_id, 6, 4))
+                      : e.vault_id
+                        ? (names.vaults.get(e.vault_id) ?? truncateHash(e.vault_id, 6, 4))
+                        : null;
                     const occurredIso = new Date(e.occurred_at).toISOString();
                     return (
                       <tr
@@ -1006,10 +1021,19 @@ export function AuditPage() {
                             </span>
                           )}
                         </td>
+                        <td
+                          className="hidden min-w-0 whitespace-nowrap px-2 py-2.5 font-mono text-xs text-muted 2xl:table-cell"
+                          title={targetLabel ?? undefined}
+                        >
+                          <span className="block truncate">{targetLabel ?? "—"}</span>
+                        </td>
                         <td className="min-w-0 whitespace-nowrap px-2.5 py-2.5 text-xs" title={actor.title}>
-                          <div className="truncate">
-                            <span className="text-muted">{e.actor_kind}</span>{" "}
-                            {e.actor_id && <span className="font-mono text-fg">{actor.label}</span>}
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <ActorKindIcon kind={e.actor_kind} />
+                            <span className="sr-only">{e.actor_kind} </span>
+                            <span className="truncate font-mono text-fg">
+                              {e.actor_id ? actor.label : e.actor_kind}
+                            </span>
                           </div>
                         </td>
                       </tr>
@@ -1019,7 +1043,7 @@ export function AuditPage() {
               </table>
 
               {/* Pagination footer + inline pagination error + end-of-log cue */}
-              <div className="flex flex-col gap-2.5 border-t border-border bg-bg/35 px-4 py-3">
+              <div className="mt-auto flex flex-col gap-2.5 border-t border-border bg-bg/35 px-4 py-3">
                 {loadMoreError && (
                   <Alert tone="danger" title="Could not load older events">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1074,12 +1098,12 @@ export function AuditPage() {
               </div>
             </div>
 
-            {/* Sticky right inspector pane (desktop) / full-width detail view (mobile & tablet) */}
+            {/* Sticky right inspector pane (xl+) / full-width detail view (mobile & compact) */}
             <aside
               aria-label="Audit Event details"
               className={cn(
-                "min-w-0 flex-col lg:sticky lg:top-6 lg:flex lg:max-h-[calc(100dvh-3rem)] lg:overflow-y-auto",
-                showMobileDetail ? "flex" : "hidden lg:flex",
+                "min-w-0 flex-col xl:sticky xl:top-6 xl:flex xl:self-start xl:max-h-[calc(100dvh-3rem)] xl:overflow-y-auto",
+                showMobileDetail ? "flex" : "hidden xl:flex",
               )}
             >
               <AuditInspector
