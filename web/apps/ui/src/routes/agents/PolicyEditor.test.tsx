@@ -594,4 +594,49 @@ describe("PolicyEditor — Grant Presets and review", () => {
       await waitFor(() => expect(pressed()).toMatchObject({ "prompt:x": "deny", list_repos: "allow" }));
     });
   });
+
+  it("reserves the trailing remove slot on discovered tools only when custom rules are shown", async () => {
+    const { container } = setup();
+    expect(container.querySelectorAll("[data-remove-slot]")).toHaveLength(0);
+
+    await userEvent.type(screen.getByLabelText("Custom capability glob"), "dns_*");
+    await click(/add rule/i);
+    // All 3 discovered tool rows reserve the slot to stay aligned with the custom rule's trash button.
+    expect(container.querySelectorAll("[data-remove-slot]")).toHaveLength(3);
+
+    await click("Remove dns_*");
+    expect(container.querySelectorAll("[data-remove-slot]")).toHaveLength(0);
+  });
+
+  it("wraps tool descriptions and offers Show more / Show less for long descriptions", async () => {
+    const longDesc =
+      "Runs JavaScript against the upstream API, which can read, create, update or delete resources across multiple accounts. ".repeat(
+        3,
+      );
+    const tools = [
+      { name: "list_repos", capability: "list_repos", callable: true, description: "List repositories visible to this token." },
+      { name: "execute", capability: "execute", callable: true, description: longDesc },
+    ];
+    setup({
+      service: service({ discovered_tools: tools }),
+      grant: null,
+      presets: presetsFor(presetTool("list_repos", "read"), presetTool("execute", "destructive")),
+    });
+
+    const shortP = screen.getByText("List repositories visible to this token.");
+    expect(shortP.className).not.toContain("truncate");
+    expect(shortP.className).not.toContain("line-clamp-3");
+    expect(screen.queryByRole("button", { name: /show more for list_repos/i })).not.toBeInTheDocument();
+
+    const longP = screen.getByText(longDesc.trim());
+    expect(longP.className).toContain("line-clamp-3");
+    const more = button("Show more for execute");
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(more);
+    expect(longP.className).not.toContain("line-clamp-3");
+    const less = button("Show less for execute");
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(less);
+    expect(longP.className).toContain("line-clamp-3");
+  });
 });

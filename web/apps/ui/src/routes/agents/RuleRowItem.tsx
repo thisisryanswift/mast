@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { Braces, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
@@ -86,12 +86,15 @@ function permitted(r: RuleRow, tool: ToolPresetDto | undefined) {
   };
 }
 
+const LONG_DESCRIPTION_CHARS = 240;
+
 /** One rule row. Memoized with stable callbacks so editing one of 400 rows renders one row. */
 export const RuleRowItem = memo(function RuleRowItem({
   row: r,
   tool,
   access,
   showCustomBadge = true,
+  reserveRemoveSlot = false,
   expanded,
   onToggle,
   onExpand,
@@ -104,13 +107,18 @@ export const RuleRowItem = memo(function RuleRowItem({
   access: ToolView | undefined;
   /** Only needed when custom patterns sit alongside discovered tools. */
   showCustomBadge?: boolean;
+  /** Reserves the trailing trash-button column on tool rows when custom rules are visible alongside them. */
+  reserveRemoveSlot?: boolean;
   expanded: boolean;
   onToggle: (key: string, effect: PolicyEffect) => void;
   onExpand: (key: string) => void;
   onConstraints: (key: string, text: string) => void;
   onRemove: (key: string) => void;
 }) {
+  const [descExpanded, setDescExpanded] = useState(false);
   const name = rowName(r);
+  const description = r.description ? printable(r.description) : "";
+  const isLongDescription = description.length > LONG_DESCRIPTION_CHARS;
   const permits = permitted(r, tool);
   const elsewhere = access?.decided_by && access.decided_by.capability !== r.pattern ? access.decided_by : null;
   const overridden = elsewhere && access!.effect !== r.effect;
@@ -122,8 +130,8 @@ export const RuleRowItem = memo(function RuleRowItem({
   const others = access?.possible.filter((e) => e !== access.effect) ?? [];
   return (
     <li className="flex flex-col gap-2 py-2.5">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="min-w-0 flex-1">
+      <div className={cn("flex flex-wrap gap-2", description ? "items-start" : "items-center")}>
+        <div className="min-w-[12rem] flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <code className="whitespace-pre-wrap break-all font-mono text-xs">{printable(r.label)}</code>
             {r.kind === "custom" && showCustomBadge && <Badge>custom</Badge>}
@@ -159,24 +167,56 @@ export const RuleRowItem = memo(function RuleRowItem({
               </Badge>
             )}
           </div>
-          {r.description && <p className="truncate text-[11px] text-muted">{printable(r.description)}</p>}
+          {description && (
+            <div className="mt-0.5">
+              <p
+                className={cn(
+                  "break-words text-[11px] leading-snug text-muted",
+                  isLongDescription && !descExpanded && "line-clamp-3",
+                )}
+              >
+                {description}
+              </p>
+              {isLongDescription && (
+                <button
+                  type="button"
+                  aria-expanded={descExpanded}
+                  aria-label={descExpanded ? `Show less for ${name}` : `Show more for ${name}`}
+                  onClick={() => setDescExpanded((v) => !v)}
+                  className="mt-0.5 text-[11px] font-medium text-muted underline-offset-2 hover:text-fg hover:underline"
+                >
+                  {descExpanded ? "Show less" : "Show more"}
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        <EffectToggle capability={name} value={r.effect} permits={permits} onToggle={(e) => onToggle(r.key, e)} />
-        <Button
-          size="icon"
-          variant="ghost"
-          className="h-7 w-7"
-          aria-label={`Constraints for ${name}`}
-          aria-expanded={expanded}
-          onClick={() => onExpand(r.key)}
-        >
-          <Braces className={cn("h-3.5 w-3.5", r.constraintsText && "text-accent")} />
-        </Button>
-        {r.kind === "custom" && (
-          <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={`Remove ${r.label}`} onClick={() => onRemove(r.key)}>
-            <Trash2 className="h-3.5 w-3.5" />
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          <EffectToggle capability={name} value={r.effect} permits={permits} onToggle={(e) => onToggle(r.key, e)} />
+          <Button
+            size="icon"
+            variant="ghost"
+            className="h-7 w-7"
+            aria-label={`Constraints for ${name}`}
+            aria-expanded={expanded}
+            onClick={() => onExpand(r.key)}
+          >
+            <Braces className={cn("h-3.5 w-3.5", r.constraintsText && "text-accent")} />
           </Button>
-        )}
+          {r.kind === "custom" ? (
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-7 w-7"
+              aria-label={`Remove ${r.label}`}
+              onClick={() => onRemove(r.key)}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          ) : reserveRemoveSlot ? (
+            <span className="h-7 w-7 shrink-0" aria-hidden data-remove-slot="" />
+          ) : null}
+        </div>
       </div>
       {expanded && (
         <Textarea

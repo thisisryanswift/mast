@@ -223,6 +223,7 @@ export function PolicyEditor({
 
   const byKey = new Map(rows.map((r) => [r.key, r]));
   const shown = shownKeys ? shownKeys.flatMap((k) => byKey.get(k) ?? []) : rows;
+  const hasCustomRows = shown.some((r) => r.kind === "custom");
   const bulk = shown.filter((r) => isBulkEditable(r) && infoOf(info, r)?.supported);
   const uncovered = evaluated ? rows.filter((r) => r.kind === "tool" && isUncovered(access.get(r.pattern))).length : null;
   const denied = evaluated ? denyRemaining(rows, info, access) : rows;
@@ -498,11 +499,27 @@ export function PolicyEditor({
                 type="search"
                 aria-label="Search rules"
                 placeholder={hasDiscoveredTools ? "Search tools and rules" : "Filter rules…"}
-                className="h-8 w-full text-[13px] sm:w-52"
+                className="h-8 min-w-[12rem] flex-1 text-[13px]"
                 value={filter.text}
                 onChange={(e) => changeFilter({ text: e.target.value })}
               />
-              {hasDiscoveredTools && (
+              <div className="w-36 shrink-0">
+                <Select
+                  aria-label="Filter by effect"
+                  className="h-8 text-[13px]"
+                  value={filter.effect}
+                  onChange={(e) => changeFilter({ effect: e.target.value as RuleFilter["effect"] })}
+                >
+                  <option value="any">All effects</option>
+                  <option value="allow">Allow</option>
+                  <option value="ask">Ask</option>
+                  <option value="deny">Deny</option>
+                  <option value="inherit">Inherit</option>
+                </Select>
+              </div>
+            </div>
+            {hasDiscoveredTools && (
+              <div className="flex flex-wrap items-center gap-2">
                 <div role="group" aria-label="Show" className="flex flex-wrap gap-1">
                   {PILLS.map((p) => (
                     <Button
@@ -520,41 +537,27 @@ export function PolicyEditor({
                     </Button>
                   ))}
                 </div>
-              )}
-              {hasDiscoveredTools && filter.show === "flagged" && (
-                <div className="w-52">
-                  <Select
-                    aria-label="Filter by reason"
-                    className="h-8 text-[13px]"
-                    value={filter.reason}
-                    onChange={(e) => changeFilter({ reason: e.target.value as RuleFilter["reason"] })}
-                  >
-                    <option value="any">All reasons</option>
-                    {flagCounts
-                      .filter((f) => f.count > 0)
-                      .map((f) => (
-                        <option key={f.flag} value={f.flag}>
-                          {FLAGS[f.flag].label} ({f.count})
-                        </option>
-                      ))}
-                  </Select>
-                </div>
-              )}
-              <div className="w-36 sm:ml-auto">
-                <Select
-                  aria-label="Filter by effect"
-                  className="h-8 text-[13px]"
-                  value={filter.effect}
-                  onChange={(e) => changeFilter({ effect: e.target.value as RuleFilter["effect"] })}
-                >
-                  <option value="any">All effects</option>
-                  <option value="allow">Allow</option>
-                  <option value="ask">Ask</option>
-                  <option value="deny">Deny</option>
-                  <option value="inherit">Inherit</option>
-                </Select>
+                {filter.show === "flagged" && (
+                  <div className="w-48">
+                    <Select
+                      aria-label="Filter by reason"
+                      className="h-8 text-[13px]"
+                      value={filter.reason}
+                      onChange={(e) => changeFilter({ reason: e.target.value as RuleFilter["reason"] })}
+                    >
+                      <option value="any">All reasons</option>
+                      {flagCounts
+                        .filter((f) => f.count > 0)
+                        .map((f) => (
+                          <option key={f.flag} value={f.flag}>
+                            {FLAGS[f.flag].label} ({f.count})
+                          </option>
+                        ))}
+                    </Select>
+                  </div>
+                )}
               </div>
-            </div>
+            )}
             {hasDiscoveredTools && (
               <div
                 role="group"
@@ -594,6 +597,7 @@ export function PolicyEditor({
                   tool={infoOf(info, r)}
                   access={r.kind === "tool" ? access.get(r.pattern) : undefined}
                   showCustomBadge={hasDiscoveredTools}
+                  reserveRemoveSlot={hasCustomRows}
                   expanded={expanded === r.key}
                   onToggle={onToggle}
                   onExpand={onExpand}
