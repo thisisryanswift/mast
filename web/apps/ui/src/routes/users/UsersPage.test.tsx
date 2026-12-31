@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { authStatus, renderWithAuth, stubApi, user } from "@/test/utils";
-import type { UserInviteDto } from "@/lib/types";
+import { ApiError } from "@/lib/api";
+import type { PatchUserRequest, UserDto, UserInviteDto } from "@/lib/types";
 import { UsersPage } from "./UsersPage";
 
 const invite = (over: Partial<UserInviteDto> = {}): UserInviteDto => ({
@@ -17,10 +18,22 @@ const invite = (over: Partial<UserInviteDto> = {}): UserInviteDto => ({
   ...over,
 });
 
+const bob = (over: Partial<UserDto> = {}) => user({ id: "u2", username: "bob", display_name: "Bob", role: "member", ...over });
+const row = (name: string) => screen.findByRole("listitem", { name: `User ${name}` });
+const press = async (name: string) => userEvent.click(await screen.findByRole("button", { name }));
+/** The server, for the one other User it has. */
+const patching = (stored: UserDto) => async (_id: string, { disabled, role }: PatchUserRequest) => ({
+  user: {
+    ...stored,
+    ...(role ? { role } : {}),
+    ...(disabled === undefined ? {} : { disabled_at: disabled ? Date.now() : null }),
+  },
+});
+
 function setup(role: "admin" | "member", extra: Parameters<typeof stubApi>[0] = {}) {
   const api = stubApi({
     authStatus: async () => authStatus({ authenticated: true, user: user({ role }) }),
-    listUsers: async () => ({ users: [user(), user({ id: "u2", username: "bob", display_name: "Bob", role: "member" })] }),
+    listUsers: async () => ({ users: [user(), bob()] }),
     listInvites: async () => ({ invites: [invite()] }),
     ...extra,
   });
@@ -35,6 +48,112 @@ describe("UsersPage", () => {
     expect(within(users).getByText("@bob")).toBeInTheDocument();
     const inv = await screen.findByRole("listitem", { name: "Invite carol@example.com" });
     expect(within(inv).getByText("pending")).toBeInTheDocument();
+  });
+
+  it("says so in one line when there are no Invites", async () => {
+    setup("admin", { listInvites: async () => ({ invites: [] }) });
+    expect(
+      await screen.findByText("No pending invites. Create an Invite to let someone register their own account."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Invites" })).not.toBeInTheDocument();
+  });
+
+  it("shows each User's status, and actions on every row but one's own", async () => {
+    setup("admin", {
+      listUsers: async () => ({
+        users: [
+          user({ totp_enabled: true, require_strong_auth: true }),
+          bob({ disabled_at: 1_700_000_000_000 }),
+        ],
+      }),
+    });
+    const mine = await row("admin");
+    for (const text of ["(you)", "Admin", "2FA", "Strong auth"]) {
+      expect(within(mine).getAllByText(text).length).toBeGreaterThan(0);
+    }
+    expect(within(mine).queryByRole("button")).not.toBeInTheDocument();
+
+    const other = await row("bob");
+    expect(within(other).getByText("Member")).toBeInTheDocument();
+    expect(within(other).getByText("Disabled")).toBeInTheDocument();
+    expect(within(other).queryByText("(you)")).not.toBeInTheDocument();
+    // Bob has no second factor to reset.
+    expect(within(other).getAllByRole("button").map((b) => b.textContent)).toEqual(["Make admin", "Re-enable"]);
+    expect(screen.getByRole("heading", { name: "Accounts (2)" })).toBeInTheDocument();
+  });
+
+  it("promotes at once, and demotes after a confirmation", async () => {
+    const api = setup("admin", { patchUser: patching(bob()) });
+    await press("Make admin: Bob");
+    expect(api.patchUser).toHaveBeenCalledWith("u2", { role: "admin" });
+    expect(await within(await row("bob")).findByText("Admin")).toBeInTheDocument();
+
+    await press("Make member: Bob");
+    const dialog = await screen.findByRole("dialog", { name: "Make Bob a member?" });
+    expect(api.patchUser).toHaveBeenCalledTimes(1);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Make member" }));
+    expect(api.patchUser).toHaveBeenLastCalledWith("u2", { role: "member" }, expect.any(AbortSignal));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(within(await row("bob")).getByText("Member")).toBeInTheDocument();
+  });
+
+  it("disables a User after a confirmation, and re-enables them at once", async () => {
+    const api = setup("admin", { patchUser: patching(bob()) });
+    await press("Disable Bob");
+    const dialog = await screen.findByRole("dialog", { name: "Disable Bob?" });
+    expect(dialog).toHaveTextContent(/sessions are revoked immediately.*cannot sign in until you re-enable/);
+    expect(api.patchUser).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Disable User" }));
+    expect(api.patchUser).toHaveBeenLastCalledWith("u2", { disabled: true }, expect.any(AbortSignal));
+    expect(await within(await row("bob")).findByText("Disabled")).toBeInTheDocument();
+
+    await press("Re-enable Bob");
+    expect(api.patchUser).toHaveBeenLastCalledWith("u2", { disabled: false });
+    await waitFor(() => expect(screen.queryByText("Disabled")).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Disable Bob" })).toBeEnabled();
+  });
+
+  it.each([{ totp_enabled: true }, { require_strong_auth: true }])("resets the MFA of a User with %o", async (factor) => {
+    const api = setup("admin", {
+      listUsers: async () => ({ users: [user(), bob(factor)] }),
+      resetUserMfa: async () => ({ user: bob(), changed: true }),
+    });
+    await press("Reset MFA for Bob");
+    const dialog = await screen.findByRole("dialog", { name: "Reset MFA for Bob?" });
+    for (const effect of [/TOTP/, /recovery codes/, /strong-auth/, /signs out/, /Passkeys stay/]) {
+      expect(dialog).toHaveTextContent(effect);
+    }
+    await userEvent.click(within(dialog).getByRole("button", { name: "Reset MFA" }));
+    expect(api.resetUserMfa).toHaveBeenCalledWith("u2", expect.any(AbortSignal));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Reset MFA for Bob" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps the dialog open with what the server refused", async () => {
+    const message = "Cannot demote or disable the last enabled admin";
+    setup("admin", {
+      patchUser: async () => {
+        throw new ApiError(409, "conflict", message);
+      },
+    });
+    await press("Disable Bob");
+    const dialog = await screen.findByRole("dialog", { name: "Disable Bob?" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Disable User" }));
+    expect(await within(dialog).findByText(message)).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(within(await row("bob")).queryByText("Disabled")).not.toBeInTheDocument();
+  });
+
+  it("shows why a change without a dialog failed, and reloads when the User is gone", async () => {
+    const api = setup("admin", {
+      patchUser: async () => {
+        throw new ApiError(404, "not_found", "user not found");
+      },
+    });
+    await press("Make admin: Bob");
+    expect(await screen.findByText("user not found")).toBeInTheDocument();
+    expect(within(await row("bob")).getByText("Member")).toBeInTheDocument();
+    await waitFor(() => expect(api.listUsers).toHaveBeenCalledTimes(2));
   });
 
   it("creates a single-use Invite and shows the one-time /register?token= link", async () => {

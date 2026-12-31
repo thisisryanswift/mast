@@ -267,6 +267,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
 
     // §10 Users, Invites & Bundles
     listUsers: () => get<T.UserListResponse>("/users"),
+    patchUser: (id: string, b: T.PatchUserRequest, signal?: AbortSignal) =>
+      patch<T.UserResponse>(`/users/${enc(id)}`, b, signal),
+    resetUserMfa: (id: string, signal?: AbortSignal) =>
+      post<T.ResetUserMfaResponse>(`/users/${enc(id)}/reset-mfa`, undefined, signal),
     directory: () => get<T.DirectoryResponse>("/users/directory"),
     listInvites: () => get<T.InviteListResponse>("/users/invites"),
     createInvite: (b: T.CreateInviteRequest) => post<T.CreateInviteResponse>("/users/invites", b),

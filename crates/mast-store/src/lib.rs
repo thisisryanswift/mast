@@ -18,14 +18,15 @@ pub use traits::{LeaseClaim, LeaseRef};
 pub use repos::grants::resolve_rules;
 pub use store::SqliteStore;
 pub use traits::{
-    AgentPatch, AgentRepo, ApprovalActionTokenRepo, ApprovalDecision, ApprovalDisplay,
-    ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary, AuditListFilter, AuditRepo,
-    BundleRepo, CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
-    GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, InboundOAuthRepo, InviteRepo,
-    LoginProof, MAX_POLICY_BYTES, MfaFactor, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo,
-    OidcRepo, PasskeyUse, PasswordChange, PendingOverview, ReencryptedCredential, ReviewedCall,
-    RuleConstraints, RuleDraft, ServiceEditSnapshot, ServicePatch, ServiceRepo, Store,
-    UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
+    AdminUserPatch, AgentPatch, AgentRepo, ApprovalActionTokenRepo, ApprovalDecision,
+    ApprovalDisplay, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
+    AuditListFilter, AuditRepo, BundleRepo, CliSessionApproval, CliSessionOutcome,
+    CredentialInvalidation, CredentialRepo, GrantExpectation, GrantListFilter, GrantRepo,
+    GrantWrite, InboundOAuthRepo, InviteRepo, LoginProof, MAX_POLICY_BYTES, MfaFactor, MfaRepo,
+    NewGrant, NotificationRepo, OAuthFlowRepo, OidcRepo, PasskeyUse, PasswordChange,
+    PendingOverview, ReencryptedCredential, ReviewedCall, RuleConstraints, RuleDraft,
+    ServiceEditSnapshot, ServicePatch, ServiceRepo, Store, UserPqKeyRepo, UserRepo,
+    VaultMemberRepo, VaultRepo,
 };
 #[cfg(feature = "test-support")]
 pub use traits::{HeldWrite, MfaTestSupport, UserChange, UserTestSupport};

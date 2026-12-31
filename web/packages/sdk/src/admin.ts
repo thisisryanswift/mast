@@ -213,6 +213,13 @@ export class MastAdminClient {
   listUsers() {
     return this.#get<T.UserListResponse>("/users");
   }
+  patchUser(id: string, b: T.PatchUserRequest) {
+    return this.#patch<T.UserResponse>(`/users/${enc(id)}`, b);
+  }
+  /** Removes another User's TOTP, recovery codes and strong-auth policy, and signs them out. Passkeys stay. */
+  resetUserMfa(id: string) {
+    return this.#post<T.ResetUserMfaResponse>(`/users/${enc(id)}/reset-mfa`);
+  }
   directory() {
     return this.#get<T.DirectoryResponse>("/users/directory");
   }

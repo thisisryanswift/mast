@@ -70,6 +70,7 @@ export type UserDto = {
   mfa_enabled?: boolean;
   totp_enabled?: boolean;
   require_strong_auth?: boolean;
+  disabled_at?: number | null;
   created_at: number;
 };
 
@@ -1005,6 +1006,11 @@ export type DirectoryAgentDto = { id: string; slug: string; display_name: string
 export type DirectoryResponse = { users: DirectoryUserDto[]; agents: DirectoryAgentDto[] };
 
 export type UserListResponse = { users: UserDto[] };
+/** At least one field. Never for the caller's own account. */
+export type PatchUserRequest = { role?: UserRole; disabled?: boolean };
+export type UserResponse = { user: UserDto };
+/** `changed` is false if the User had neither TOTP nor `require_strong_auth`. */
+export type ResetUserMfaResponse = { user: UserDto; changed: boolean };
 
 export type UserInviteDto = {
   id: string;

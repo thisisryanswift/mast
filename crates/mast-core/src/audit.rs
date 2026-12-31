@@ -469,6 +469,13 @@ pub enum AuditRecord<'a> {
         /// Whether there was anything to disable.
         changed: bool,
     },
+    /// By an admin, for another User.
+    UserMfaResetByAdmin {
+        actor: &'a UserId,
+        target: &'a User,
+        /// Whether there was anything to reset.
+        changed: bool,
+    },
     MfaVerified {
         user: &'a UserId,
         by: MfaVerification,
@@ -509,6 +516,15 @@ pub enum AuditRecord<'a> {
         /// The new User's default Vault.
         vault: &'a VaultId,
         invite: &'a UserInviteId,
+    },
+    /// By an admin, for another User.
+    UserUpdated {
+        actor: &'a UserId,
+        /// As stored by the update.
+        target: &'a User,
+        role_changed: bool,
+        /// Whether this disabled or re-enabled the User.
+        disabled_changed: bool,
     },
     AgentCreated {
         actor: &'a UserId,
@@ -1055,6 +1071,21 @@ impl AuditRecord<'_> {
                 scope: Scope::cli(&user.id),
                 meta: json!({ "username": user.username, "changed": changed }),
             },
+            Self::UserMfaResetByAdmin {
+                actor,
+                target,
+                changed,
+            } => Row {
+                event_type: "mfa.reset_by_admin",
+                decision: Info,
+                reason: "2FA and strong-auth login policy reset by an admin",
+                scope: Scope::user(actor),
+                meta: json!({
+                    "user_id": target.id,
+                    "username": target.username,
+                    "changed": changed,
+                }),
+            },
             Self::MfaVerified { user, by } => {
                 let (reason, meta) = match by {
                     MfaVerification::Totp {
@@ -1219,6 +1250,25 @@ impl AuditRecord<'_> {
                     "invite_id": invite,
                     "username": user.username,
                     "role": user.role.as_str(),
+                }),
+            },
+            Self::UserUpdated {
+                actor,
+                target,
+                role_changed,
+                disabled_changed,
+            } => Row {
+                event_type: "user.updated",
+                decision: Info,
+                reason: "user updated by an admin",
+                scope: Scope::user(actor),
+                meta: json!({
+                    "user_id": target.id,
+                    "username": target.username,
+                    "role": target.role.as_str(),
+                    "role_changed": role_changed,
+                    "disabled": target.disabled_at.is_some(),
+                    "disabled_changed": disabled_changed,
                 }),
             },
             Self::AgentCreated { actor, agent } => Row {

@@ -68,6 +68,11 @@ type UserDto = {
   display_name: string;
   email: string | null;
   role: "admin" | "member";
+  disabled_at: number | null; // set while an admin keeps the User from signing in
+  // Only from the admin endpoints of §10
+  mfa_enabled?: boolean; // totp_enabled || require_strong_auth
+  totp_enabled?: boolean;
+  require_strong_auth?: boolean;
   created_at: number;
 };
 
@@ -732,6 +737,18 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 
 - **Users & Invites:**
   - `GET /api/v1/users` (admin) → `{ "users": UserDto[] }`
+  - `PATCH /api/v1/users/:id` (admin + step-up)
+    Body: `{ "role"?: "admin" | "member", "disabled"?: boolean }` → `200 OK` `{ "user": UserDto }`
+    - Changes only the fields sent, at least one. No field, or another `role`, is `422 validation_error`.
+    - `"disabled": true` deletes the User's sessions in the same transaction and refuses every login from then on. Disabling again keeps the first `disabled_at`.
+    - It does not disable the User's Agents, whose tokens still authenticate. MCP calls and secret checkouts through a Grant the User made are refused while they are disabled; HTTP proxy and SSH CA requests are not.
+    - `"disabled": false` lets the User sign in again, but restores no session.
+    - `409 conflict`: `:id` is the caller, or no enabled admin would be left. `404`: no such User. Neither changes anything.
+    - Writes a `user.updated` Audit Event in the same transaction.
+  - `POST /api/v1/users/:id/reset-mfa` (admin + step-up), for a User who lost their second factor → `200 OK` `{ "user": UserDto, "changed": boolean }`
+    - Deletes the User's TOTP secret, recovery codes and sessions and clears `require_strong_auth`, all in one transaction. The password and Passkeys stay. `changed` is `false` if there was neither a TOTP secret nor the policy; sessions end regardless.
+    - `409 conflict`: `:id` is the caller, who uses §14 instead. `404`: no such User.
+    - Writes an `mfa.reset_by_admin` Audit Event in the same transaction.
   - `GET /api/v1/users/directory` (authenticated) → `{ "users": [{ "id": string, "username": string, "display_name": string }], "agents": [{ "id": string, "slug": string, "display_name": string, "owner_username": string }] }` *(minimal directory for creating opt-in cross-user Grants)*
   - `GET /api/v1/users/invites` (admin) → `{ "invites": UserInviteDto[] }`
   - `POST /api/v1/users/invites` (admin + step-up)
@@ -976,10 +993,11 @@ type VaultMemberDto = {
   - Errors: `403 forbidden` (invalid/replayed code), `429 rate_limited`.
 - **DTO, CLI & offline recovery updates:**
   - `GET /api/v1/auth/me` includes `"mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }`.
-  - `GET /api/v1/users` (admin) includes `"mfa_enabled": boolean`, `"totp_enabled": boolean`, and `"require_strong_auth": boolean` on each User.
+  - `GET /api/v1/users`, `PATCH /api/v1/users/:id` and `POST /api/v1/users/:id/reset-mfa` (admin, §10) include `"mfa_enabled": boolean`, `"totp_enabled": boolean`, and `"require_strong_auth": boolean` on each User.
   - `mast` CLI automatically handles `mfa_required: true` via `MAST_TOTP_CODE` (single command; configurable via `--totp-code-env`) or a no-echo `/dev/tty` prompt, and skips redundant password step-up after fresh login. Accounts whose only second factor is a Passkey use `mast login --browser` (see §15).
+  - An admin can reset the second factors of another User with `POST /api/v1/users/:id/reset-mfa` (§10).
   - Offline break-glass recovery: `mast mfa disable --db <path> <username>` disables TOTP, removes recovery codes, clears `require_strong_auth`, and appends a tamper-evident `mfa.disabled_offline` audit event.
-  - Audit events: `mfa.enrolled`, `mfa.verified`, `mfa.recovery_code_used`, `mfa.recovery_codes_regenerated`, `mfa.failed`, `mfa.lockout`, `mfa.policy_updated`, `mfa.disabled`, `mfa.disabled_offline`, and `auth.step_up` (`method: "totp"`). Secrets and codes are never logged.
+  - Audit events: `mfa.enrolled`, `mfa.verified`, `mfa.recovery_code_used`, `mfa.recovery_codes_regenerated`, `mfa.failed`, `mfa.lockout`, `mfa.policy_updated`, `mfa.disabled`, `mfa.disabled_offline`, `mfa.reset_by_admin`, and `auth.step_up` (`method: "totp"`). Secrets and codes are never logged.
 
 ---
 

@@ -272,6 +272,15 @@ fn user() -> Scope {
     }
 }
 
+/// An admin acting on someone else.
+fn admin() -> Scope {
+    Scope {
+        actor: Some(("user", Some("user-2"))),
+        owner: Some("user-2"),
+        ..Scope::default()
+    }
+}
+
 /// An Agent calling the Service, which belongs to the Vault owner.
 fn agent() -> Scope {
     Scope {
@@ -381,8 +390,8 @@ variants! {
     SetupCompleted UserPqKeyCreated LoggedIn OidcLoggedIn PasswordLoginDenied
     PasswordOnlyLoginDenied OidcLoginDenied AgentTokenDenied StepUpVerified StepUpFailed
     PasswordChanged PasswordChangeFailed PasskeyRegistered PasskeyDeleted CliLoginApproved
-    CliLoginDenied MfaEnrolled MfaDisabled MfaDisabledOffline MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
-    RecoveryCodeUsed RecoveryCodesRegenerated InviteCreated InviteDeleted UserRegistered
+    CliLoginDenied MfaEnrolled MfaDisabled MfaDisabledOffline UserMfaResetByAdmin MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
+    RecoveryCodeUsed RecoveryCodesRegenerated InviteCreated InviteDeleted UserRegistered UserUpdated
     AgentCreated AgentUpdated AgentDeleted AgentTokenCreated AgentTokenRevoked VaultCreated VaultUpdated
     VaultDeleted VaultLocked VaultUnlocked VaultUnlockFailed VaultUnlockedForApproval
     VaultUnlockFailedForApproval VaultPanicLocked VaultKeyRotated RecoveryKitExported
@@ -885,6 +894,40 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
             "user registered via invite",
             user().vault(),
             json!({ "invite_id": "invite-1", "username": "alice", "role": "admin" }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::UserUpdated {
+            actor: &w.target,
+            target: &w.user,
+            role_changed: true,
+            disabled_changed: false,
+        },
+        (
+            "user.updated",
+            Info,
+            "user updated by an admin",
+            admin(),
+            json!({
+                "user_id": "user-1", "username": "alice", "role": "admin",
+                "role_changed": true, "disabled": false, "disabled_changed": false,
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::UserMfaResetByAdmin {
+            actor: &w.target,
+            target: &w.user,
+            changed: true,
+        },
+        (
+            "mfa.reset_by_admin",
+            Info,
+            "2FA and strong-auth login policy reset by an admin",
+            admin(),
+            json!({ "user_id": "user-1", "username": "alice", "changed": true }),
         ),
     );
     let (agent, token) = (&w.agent, &w.token);

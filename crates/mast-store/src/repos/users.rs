@@ -8,7 +8,9 @@ use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{CliSessionApproval, CliSessionOutcome, LoginProof, PasswordChange, UserRepo};
+use crate::traits::{
+    AdminUserPatch, CliSessionApproval, CliSessionOutcome, LoginProof, PasswordChange, UserRepo,
+};
 
 async fn delete_other_sessions(
     conn: &mut SqliteConnection,
@@ -22,6 +24,26 @@ async fn delete_other_sessions(
             .execute(conn)
             .await,
     )
+}
+
+async fn delete_all_sessions(conn: &mut SqliteConnection, user_id: &UserId) -> MastResult<()> {
+    exec_done(
+        sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
+            .bind(user_id.as_str())
+            .execute(conn)
+            .await,
+    )
+}
+
+async fn require_user(conn: &mut SqliteConnection, id: &UserId) -> MastResult<User> {
+    map_opt(
+        sqlx::query("SELECT * FROM users WHERE id = ?")
+            .bind(id.as_str())
+            .fetch_optional(conn)
+            .await,
+        rows::user,
+    )?
+    .ok_or_else(|| MastError::NotFound("user not found".to_string()))
 }
 
 async fn insert_session(conn: &mut SqliteConnection, s: &UserSession) -> MastResult<()> {
@@ -248,6 +270,109 @@ impl UserRepo for SqliteStore {
                 .await,
             rows::user,
         )
+    }
+
+    async fn admin_update_user(
+        &self,
+        id: &UserId,
+        actor: &UserId,
+        patch: AdminUserPatch,
+        now_ms: i64,
+    ) -> MastResult<User> {
+        // Every early return below drops, and so rolls back, the transaction.
+        let mut tx = self.begin_immediate().await?;
+        let before = require_user(&mut tx, id).await?;
+        let mut user = before.clone();
+        if let Some(role) = patch.role {
+            user.role = role;
+        }
+        if let Some(disabled) = patch.disabled {
+            user.disabled_at = disabled.then(|| before.disabled_at.unwrap_or(now_ms));
+        }
+        user.updated_at = now_ms;
+        let enabled_admin = |u: &User| u.role == UserRole::Admin && u.disabled_at.is_none();
+        if enabled_admin(&before) && !enabled_admin(&user) {
+            let others: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM users \
+                 WHERE role = 'admin' AND disabled_at IS NULL AND id <> ?",
+            )
+            .bind(id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            if others < 1 {
+                return Err(MastError::Conflict(
+                    "Cannot demote or disable the last enabled admin".to_string(),
+                ));
+            }
+        }
+        exec_done(
+            sqlx::query("UPDATE users SET role = ?, disabled_at = ?, updated_at = ? WHERE id = ?")
+                .bind(user.role.as_str())
+                .bind(user.disabled_at)
+                .bind(user.updated_at)
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await,
+        )?;
+        let disabled_changed = user.disabled_at.is_some() != before.disabled_at.is_some();
+        // Re-enabling clears as well: a login that was under way when the User was disabled may
+        // have added a session since, which must not come alive now.
+        if user.disabled_at.is_some() || disabled_changed {
+            delete_all_sessions(&mut tx, id).await?;
+        }
+        let event = AuditRecord::UserUpdated {
+            actor,
+            target: &user,
+            role_changed: user.role != before.role,
+            disabled_changed,
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(user)
+    }
+
+    async fn admin_reset_user_mfa(
+        &self,
+        id: &UserId,
+        actor: &UserId,
+        now_ms: i64,
+    ) -> MastResult<(User, bool)> {
+        let mut tx = self.begin_immediate().await?;
+        let mut user = require_user(&mut tx, id).await?;
+        let removed_totp = affected(
+            sqlx::query("DELETE FROM user_totp WHERE user_id = ?")
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await,
+        )?;
+        exec_done(
+            sqlx::query("DELETE FROM user_mfa_recovery_codes WHERE user_id = ?")
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await,
+        )?;
+        let changed = removed_totp > 0 || user.require_strong_auth;
+        user.require_strong_auth = false;
+        user.updated_at = now_ms;
+        exec_done(
+            sqlx::query("UPDATE users SET require_strong_auth = 0, updated_at = ? WHERE id = ?")
+                .bind(user.updated_at)
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await,
+        )?;
+        delete_all_sessions(&mut tx, id).await?;
+        let event = AuditRecord::UserMfaResetByAdmin {
+            actor,
+            target: &user,
+            changed,
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok((user, changed))
     }
 
     async fn create_passkey(&self, p: &UserPasskey) -> MastResult<()> {

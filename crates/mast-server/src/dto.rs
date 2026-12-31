@@ -20,6 +20,7 @@ pub fn user_dto(user: &User) -> Value {
         "display_name": user.display_name,
         "email": user.email,
         "role": user.role.as_str(),
+        "disabled_at": user.disabled_at,
         "created_at": user.created_at,
     })
 }

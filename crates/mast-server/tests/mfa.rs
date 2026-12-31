@@ -26,26 +26,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod common;
-use common::{Harness, PASSWORD, extract_session_cookie};
+use common::{Harness, PASSWORD, base32_decode, extract_session_cookie};
 
 const NEW_PASSWORD: &str = "another very strong passphrase 99";
-
-fn base32_decode(input: &str) -> Vec<u8> {
-    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
-    let mut out = Vec::new();
-    for ch in input.bytes() {
-        let val = ALPHA.iter().position(|&b| b == ch).expect("valid base32") as u32;
-        buf = (buf << 5) | val;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    out
-}
 
 #[tokio::test]
 async fn totp_enrollment_enforced_login_replay_guard_recovery_and_disable() {

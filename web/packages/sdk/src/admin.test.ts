@@ -80,6 +80,26 @@ describe("MastAdminClient", () => {
     ]);
   });
 
+  it("changes, disables and resets the 2FA of another User at contract paths", async () => {
+    const fetch = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(json(200, { user: { id: "u/2", role: "admin", disabled_at: 5 } }))
+      .mockResolvedValueOnce(json(200, { user: { id: "u/2", mfa_enabled: false }, changed: true }));
+    const c = new MastAdminClient({ baseUrl: BASE, sessionCookie: "s", fetch });
+
+    const patched = await c.patchUser("u/2", { role: "admin", disabled: true });
+    const reset = await c.resetUserMfa("u/2");
+
+    expect(patched.user.disabled_at).toBe(5);
+    expect(reset.changed).toBe(true);
+    expect(fetch.mock.calls.map(([u, i]) => `${i!.method} ${u}`)).toEqual([
+      `PATCH ${BASE}/api/v1/users/u%2F2`,
+      `POST ${BASE}/api/v1/users/u%2F2/reset-mfa`,
+    ]);
+    expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string)).toEqual({ role: "admin", disabled: true });
+    for (const [, init] of fetch.mock.calls) expect(new Headers(init!.headers).get("x-mast-csrf")).toBe("1");
+  });
+
   it("manages Vault Memberships and rotates the Vault Key at contract paths", async () => {
     const fetch = vi.fn<FetchLike>(async () => json(200, {}));
     const c = new MastAdminClient({ baseUrl: BASE, fetch });

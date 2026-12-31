@@ -95,6 +95,8 @@ pub fn build_router(state: AppState) -> Router {
             get(users::list_invites).post(users::create_invite),
         )
         .route("/users/invites/{id}", delete(users::delete_invite))
+        .route("/users/{id}", patch(users::patch))
+        .route("/users/{id}/reset-mfa", post(users::reset_mfa))
         .route("/bundles", get(bundles::list).post(bundles::create))
         .route(
             "/bundles/{id}",

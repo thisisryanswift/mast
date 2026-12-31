@@ -348,6 +348,24 @@ pub fn id_of(dto: &Value) -> String {
     id.expect("a DTO with an id").to_owned()
 }
 
+/// The TOTP secret that `/auth/mfa/totp/setup` shows, as bytes.
+pub fn base32_decode(input: &str) -> Vec<u8> {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut out = Vec::new();
+    for ch in input.bytes() {
+        let val = ALPHA.iter().position(|&b| b == ch).expect("valid base32") as u32;
+        buf = (buf << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
 /// The session cookie that a response sets, if any. It has no value if the session ends.
 pub fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<&str> {
     headers

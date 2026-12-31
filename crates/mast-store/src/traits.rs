@@ -101,6 +101,13 @@ pub enum CliSessionOutcome {
     TooLate,
 }
 
+/// Changes an admin makes to another User. `None` keeps what is stored.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdminUserPatch {
+    pub role: Option<UserRole>,
+    pub disabled: Option<bool>,
+}
+
 #[async_trait]
 pub trait UserRepo: Send + Sync {
     async fn count_users(&self) -> MastResult<i64>;
@@ -116,6 +123,29 @@ pub trait UserRepo: Send + Sync {
     async fn get_user_by_id(&self, id: &UserId) -> MastResult<Option<User>>;
     async fn get_user_by_username(&self, username: &str) -> MastResult<Option<User>>;
     async fn list_users(&self) -> MastResult<Vec<User>>;
+    /// Updates the User, ends all their sessions if they are disabled now or were until now, and
+    /// appends `user.updated`, all in one `BEGIN IMMEDIATE` transaction. Returns the User as
+    /// stored. Disabling again keeps the first `disabled_at`.
+    ///
+    /// Fails with `NotFound`, or with `Conflict` if no enabled admin would be left, changing
+    /// nothing.
+    async fn admin_update_user(
+        &self,
+        id: &UserId,
+        actor: &UserId,
+        patch: AdminUserPatch,
+        now_ms: i64,
+    ) -> MastResult<User>;
+    /// Deletes the User's TOTP secret, recovery codes and sessions, clears
+    /// `require_strong_auth`, and appends `mfa.reset_by_admin`, all in one `BEGIN IMMEDIATE`
+    /// transaction. Passkeys stay. Returns the User as stored, and whether there was a TOTP
+    /// secret or policy to remove. Fails with `NotFound`, changing nothing.
+    async fn admin_reset_user_mfa(
+        &self,
+        id: &UserId,
+        actor: &UserId,
+        now_ms: i64,
+    ) -> MastResult<(User, bool)>;
 
     async fn create_passkey(&self, passkey: &UserPasskey) -> MastResult<()>;
     async fn list_passkeys_for_user(&self, user_id: &UserId) -> MastResult<Vec<UserPasskey>>;

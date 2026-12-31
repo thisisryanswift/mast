@@ -1,5 +1,7 @@
-//! Slice 4 multi-user management: admin User list, minimal directory for opt-in
+//! Slice 4 multi-user management: admin User list and changes, minimal directory for opt-in
 //! cross-user Grants, single-use invites, and invite-based registration.
+
+use std::collections::HashSet;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -9,7 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::StatusCode;
 use mast_core::*;
 use mast_crypto::{Key256, hash_password, wrap_vault_key_with_host_key};
-use mast_store::{AgentRepo, InviteRepo, MfaRepo, UserRepo};
+use mast_store::{AdminUserPatch, AgentRepo, InviteRepo, MfaRepo, UserRepo};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::Deserialize;
@@ -33,6 +35,10 @@ fn require_admin(auth: &AuthUser) -> ApiResult<()> {
     Ok(())
 }
 
+fn parse_role(raw: &str) -> ApiResult<UserRole> {
+    UserRole::parse(raw).ok_or_else(|| ApiError::validation("role must be admin or member"))
+}
+
 pub fn invite_dto(invite: &UserInvite) -> Value {
     json!({
         "id": invite.id,
@@ -50,30 +56,96 @@ fn invite_token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-/// `GET /api/v1/users` (admin).
-pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
-    require_admin(&auth)?;
-    let users = state.store.list_users().await?;
-    let mfa_enabled: std::collections::HashSet<UserId> = state
+/// `UserDto`s as admins see them: with the state of each User's second factors.
+async fn admin_user_dtos(state: &AppState, users: &[User]) -> ApiResult<Vec<Value>> {
+    let with_totp: HashSet<UserId> = state
         .store
         .list_mfa_enabled_user_ids()
         .await?
         .into_iter()
         .collect();
-    let payload: Vec<Value> = users
-        .iter()
-        .map(|u| {
-            let mut dto = user_dto(u);
-            if let Some(obj) = dto.as_object_mut() {
-                let totp = mfa_enabled.contains(&u.id);
-                obj.insert("mfa_enabled".into(), json!(totp || u.require_strong_auth));
-                obj.insert("totp_enabled".into(), json!(totp));
-                obj.insert("require_strong_auth".into(), json!(u.require_strong_auth));
-            }
-            dto
-        })
-        .collect();
-    Ok(Json(json!({ "users": payload })))
+    let dto = |user: &User| {
+        let totp = with_totp.contains(&user.id);
+        let mut dto = user_dto(user);
+        dto["mfa_enabled"] = json!(totp || user.require_strong_auth);
+        dto["totp_enabled"] = json!(totp);
+        dto["require_strong_auth"] = json!(user.require_strong_auth);
+        dto
+    };
+    Ok(users.iter().map(dto).collect())
+}
+
+async fn admin_user_dto(state: &AppState, user: User) -> ApiResult<Value> {
+    let mut dtos = admin_user_dtos(state, &[user]).await?;
+    dtos.pop().ok_or_else(ApiError::internal)
+}
+
+/// `GET /api/v1/users` (admin).
+pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    let users = state.store.list_users().await?;
+    Ok(Json(
+        json!({ "users": admin_user_dtos(&state, &users).await? }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct PatchBody {
+    role: Option<String>,
+    disabled: Option<bool>,
+}
+
+/// `PATCH /api/v1/users/{id}` (admin + step-up): another User's role, and whether they can sign in.
+pub async fn patch(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PatchBody>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    require_step_up(&auth, state.step_up_window_ms)?;
+    let patch = AdminUserPatch {
+        role: body.role.as_deref().map(parse_role).transpose()?,
+        disabled: body.disabled,
+    };
+    if patch.role.is_none() && patch.disabled.is_none() {
+        return Err(ApiError::validation("provide at least one field to update"));
+    }
+    let id = UserId::from(id);
+    if id == auth.user.id {
+        return Err(ApiError::conflict(
+            "You cannot change the role of or disable your own account",
+        ));
+    }
+    let user = state
+        .store
+        .admin_update_user(&id, &auth.user.id, patch, now_ms())
+        .await?;
+    Ok(Json(json!({ "user": admin_user_dto(&state, user).await? })))
+}
+
+/// `POST /api/v1/users/{id}/reset-mfa` (admin + step-up), for a User who lost their second factor.
+pub async fn reset_mfa(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    require_step_up(&auth, state.step_up_window_ms)?;
+    let id = UserId::from(id);
+    if id == auth.user.id {
+        return Err(ApiError::conflict(
+            "Use your Account page to manage your own 2FA",
+        ));
+    }
+    let (user, changed) = state
+        .store
+        .admin_reset_user_mfa(&id, &auth.user.id, now_ms())
+        .await?;
+    Ok(Json(json!({
+        "user": admin_user_dto(&state, user).await?,
+        "changed": changed,
+    })))
 }
 
 /// `GET /api/v1/users/directory` (any User): minimal identities for opt-in Grants.
@@ -141,8 +213,7 @@ pub async fn create_invite(
     require_step_up(&auth, state.step_up_window_ms)?;
     let role = match body.role.as_deref() {
         None => UserRole::Member,
-        Some(raw) => UserRole::parse(raw)
-            .ok_or_else(|| ApiError::validation("role must be admin or member"))?,
+        Some(raw) => parse_role(raw)?,
     };
     let email = normalize_email(body.email)?;
     let hours = body

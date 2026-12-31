@@ -1,38 +1,54 @@
-import { useState } from "react";
-import { MailPlus, ShieldCheck, Trash2 } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { MailPlus, Trash2 } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
-import { LoadedList } from "@/components/Loaded";
-import { PageHeader, EmptyState } from "@/components/PageHeader";
+import { LoadedList, LoadError } from "@/components/Loaded";
+import { PageHeader } from "@/components/PageHeader";
 import { ShownOnceDialog } from "@/components/ShownOnceDialog";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
+import { ApiError } from "@/lib/api";
+import { cn } from "@/lib/cn";
 import { useAction, useResource } from "@/lib/hooks";
 import { relativeTime } from "@/lib/format";
-import type { UserInviteDto, UserRole } from "@/lib/types";
+import type { PatchUserRequest, UserDto, UserInviteDto, UserRole } from "@/lib/types";
 
 function inviteLink(token: string): string {
   const origin = typeof window === "undefined" ? "" : window.location.origin;
   return `${origin}/register?token=${encodeURIComponent(token)}`;
 }
 
-function inviteState(i: UserInviteDto, now = Date.now()): { tone: "allow" | "ask" | "neutral"; label: string } {
-  if (i.accepted_at) return { tone: "allow", label: "accepted" };
-  if (i.expires_at < now) return { tone: "neutral", label: "expired" };
-  return { tone: "ask", label: "pending" };
+function inviteState(i: UserInviteDto, now = Date.now()): { cls: string; label: string } {
+  if (i.accepted_at) return { cls: "text-allow-ink", label: "accepted" };
+  if (i.expires_at < now) return { cls: "text-muted", label: "expired" };
+  return { cls: "text-ask-ink", label: "pending" };
+}
+
+const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" };
+
+/** A list ruled by hairlines alone, without the box of `LoadedList`. */
+const LEDGER = "divide-border/70 rounded-none border-x-0 border-border/70 bg-transparent text-sm";
+const LEDGER_ROW = "flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3";
+
+function SectionHeading({ children, note }: { children: ReactNode; note?: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2">
+      <h2 className="font-sans text-xs font-semibold uppercase tracking-[0.06em] text-muted">{children}</h2>
+      {note && <span className="text-xs text-muted">{note}</span>}
+    </div>
+  );
 }
 
 /** Admin-only: Users list and single-use Invite management. */
 export function UsersPage() {
   const auth = useAuth();
-  const role = auth.status?.user?.role;
-  if (!role) return <p className="text-sm text-muted">Loading…</p>;
-  if (role !== "admin") {
+  const me = auth.status?.user;
+  if (!me) return <p className="text-sm text-muted">Loading…</p>;
+  if (me.role !== "admin") {
     return (
       <>
         <PageHeader plate="helm" title="Users" />
@@ -40,15 +56,38 @@ export function UsersPage() {
       </>
     );
   }
-  return <UsersAdmin />;
+  return <UsersAdmin myId={me.id} />;
 }
 
-function UsersAdmin() {
+/** A change to another User that is confirmed first. */
+type UserDialog = { kind: "demote" | "reset-mfa" | "disable"; user: UserDto };
+
+function UsersAdmin({ myId }: { myId: string }) {
   const api = useApi();
   const users = useResource(() => api.listUsers().then((r) => r.users), []);
   const invites = useResource(() => api.listInvites().then((r) => r.invites), []);
   const [creating, setCreating] = useState(false);
   const [revoking, setRevoking] = useState<UserInviteDto | null>(null);
+  const [dialog, setDialog] = useState<UserDialog | null>(null);
+  const [changing, setChanging] = useState<string | null>(null);
+
+  const replace = (saved: UserDto) => users.setData((l) => l?.map((u) => (u.id === saved.id ? saved : u)));
+  /** For what needs no confirmation: it takes nothing away from the User. */
+  const change = useAction(async (user: UserDto, patch: PatchUserRequest) => {
+    setChanging(user.id);
+    try {
+      replace((await api.patchUser(user.id, patch)).user);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) void users.reload();
+      throw e;
+    } finally {
+      setChanging(null);
+    }
+  });
+  const confirmFirst = (kind: UserDialog["kind"], user: UserDto) => {
+    change.setError(null);
+    setDialog({ kind, user });
+  };
 
   return (
     <>
@@ -62,72 +101,51 @@ function UsersAdmin() {
           </Button>
         }
       />
-      <div className="flex flex-col gap-8">
+      <div className="flex flex-col gap-9">
         <section>
-          <h2 className="mb-3 text-base font-semibold text-fg">Accounts</h2>
-          {users.error && <Alert tone="danger" className="mb-3">{users.error}</Alert>}
-          <LoadedList
-            what="Users"
-            loading={users.loading && !users.data}
-            items={users.data}
-            label="Users"
-            className="text-sm"
-          >
-            {(u) => (
-              <li key={u.id} className="flex flex-wrap items-center gap-2.5 px-5 py-3.5">
-                <span className="font-medium text-fg">{u.display_name}</span>
-                <code className="font-mono text-[13px] text-muted">@{u.username}</code>
-                {u.email && <span className="text-[13px] text-muted">{u.email}</span>}
-                {u.mfa_enabled && <Badge tone="allow">2FA</Badge>}
-                <Badge tone={u.role === "admin" ? "accent" : "neutral"} className="ml-auto">
-                  {u.role === "admin" && <ShieldCheck className="h-3 w-3" />} {u.role}
-                </Badge>
-                <span className="text-xs text-muted">joined {relativeTime(u.created_at)}</span>
-              </li>
-            )}
-          </LoadedList>
+          <SectionHeading>Accounts{users.data && ` (${users.data.length})`}</SectionHeading>
+          {users.error && <LoadError error={users.error} onRetry={users.reload} />}
+          {change.error && <Alert tone="danger" className="mb-3">{change.error}</Alert>}
+          {(users.data || !users.error) && (
+            <LoadedList what="Users" loading={!users.data} items={users.data} label="Users" className={LEDGER}>
+              {(u) => (
+                <UserRow
+                  key={u.id}
+                  user={u}
+                  isMe={u.id === myId}
+                  busy={change.pending}
+                  changing={changing === u.id}
+                  onChange={(patch) => void change.run(u, patch)}
+                  onConfirm={(kind) => confirmFirst(kind, u)}
+                />
+              )}
+            </LoadedList>
+          )}
         </section>
 
         <section>
-          <div className="mb-3 flex items-baseline justify-between gap-2">
-            <h2 className="text-base font-semibold text-fg">Invites</h2>
-            <span className="text-[13px] text-muted">Single-use links; token is shown once.</span>
-          </div>
-          {invites.error && <Alert tone="danger" className="mb-3">{invites.error}</Alert>}
-          <LoadedList
-            what="Invites"
-            loading={invites.loading && !invites.data}
-            items={invites.data}
-            label="Invites"
-            className="text-sm"
-            empty={
-              <EmptyState icon={<MailPlus className="h-8 w-8" />} title="No Invites">
-                Create an Invite to let someone register their own MAST account.
-              </EmptyState>
-            }
-          >
-            {(i) => {
-              const st = inviteState(i);
-              return (
-                <li key={i.id} aria-label={`Invite ${i.email ?? i.id}`} className="flex flex-wrap items-center gap-2.5 px-5 py-3.5">
-                  <span>{i.email ?? <span className="text-muted">any email</span>}</span>
-                  <Badge>{i.role}</Badge>
-                  <Badge tone={st.tone}>{st.label}</Badge>
-                  <span className="ml-auto text-xs text-muted">
-                    {i.accepted_at ? `accepted ${relativeTime(i.accepted_at)}` : `expires ${relativeTime(i.expires_at)}`}
-                  </span>
-                  {!i.accepted_at && (
-                    <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Revoke invite ${i.email ?? i.id}`} onClick={() => setRevoking(i)}>
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  )}
-                </li>
-              );
-            }}
-          </LoadedList>
+          <SectionHeading note="Single-use links; token is shown once.">Invites</SectionHeading>
+          {invites.error && <LoadError error={invites.error} onRetry={invites.reload} />}
+          {(invites.data || !invites.error) && (
+            <LoadedList
+              what="Invites"
+              loading={!invites.data}
+              items={invites.data}
+              label="Invites"
+              className={LEDGER}
+              empty={
+                <p className="border-t border-border/70 py-3 text-[13px] text-muted">
+                  No pending invites. Create an Invite to let someone register their own account.
+                </p>
+              }
+            >
+              {(i) => <InviteRow key={i.id} invite={i} onRevoke={() => setRevoking(i)} />}
+            </LoadedList>
+          )}
         </section>
       </div>
 
+      <UserConfirmDialog dialog={dialog} onClose={() => setDialog(null)} onSaved={replace} onReload={users.reload} />
       <CreateInviteDialog open={creating} onClose={() => setCreating(false)} onCreated={(i) => invites.setData((l) => [i, ...(l ?? [])])} />
       <ConfirmDialog
         open={!!revoking}
@@ -140,10 +158,153 @@ function UsersAdmin() {
           const id = revoking.id;
           invites.setData((l) => l?.filter((x) => x.id !== id));
         }}
+        onAborted={invites.reload}
+        onUnavailable={invites.reload}
       >
         <p className="text-muted">The registration link stops working immediately.</p>
       </ConfirmDialog>
     </>
+  );
+}
+
+function UserRow({
+  user: u,
+  isMe,
+  busy,
+  changing,
+  onChange,
+  onConfirm,
+}: {
+  user: UserDto;
+  isMe: boolean;
+  /** Some User is being changed, `changing` if it is this one. */
+  busy: boolean;
+  changing: boolean;
+  onChange: (patch: PatchUserRequest) => void;
+  onConfirm: (kind: UserDialog["kind"]) => void;
+}) {
+  const disabled = !!u.disabled_at;
+  return (
+    <li aria-label={`User ${u.username}`} className={LEDGER_ROW}>
+      <div className="min-w-0 flex-1 basis-64">
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+          <span className={cn("font-medium", disabled ? "text-muted" : "text-fg")}>{u.display_name}</span>
+          <code className="font-mono text-[13px] text-muted">@{u.username}</code>
+          {isMe && <span className="text-xs text-muted">(you)</span>}
+          <span className={cn("text-xs font-medium", u.role === "admin" ? "text-fg" : "text-muted")}>{ROLE_LABEL[u.role]}</span>
+          {u.totp_enabled && <span className="text-xs font-medium text-allow-ink">2FA</span>}
+          {u.require_strong_auth && <span className="text-xs font-medium text-allow-ink">Strong auth</span>}
+          {disabled && <span className="text-xs font-medium text-deny-ink">Disabled</span>}
+        </div>
+        <p className="mt-0.5 text-xs text-muted">
+          {u.email && `${u.email} · `}joined {relativeTime(u.created_at)}
+          {disabled && ` · disabled ${relativeTime(u.disabled_at)}`}
+        </p>
+      </div>
+      {/* The server refuses all of these for one's own account. */}
+      {!isMe && (
+        <div className="flex shrink-0 flex-wrap items-center gap-1">
+          {u.role === "admin" ? (
+            <Button size="sm" variant="ghost" aria-label={`Make member: ${u.display_name}`} disabled={busy} onClick={() => onConfirm("demote")}>
+              Make member
+            </Button>
+          ) : (
+            <Button size="sm" variant="ghost" aria-label={`Make admin: ${u.display_name}`} disabled={busy} onClick={() => onChange({ role: "admin" })}>
+              Make admin
+            </Button>
+          )}
+          {(u.totp_enabled || u.require_strong_auth) && (
+            <Button size="sm" variant="ghost" aria-label={`Reset MFA for ${u.display_name}`} disabled={busy} onClick={() => onConfirm("reset-mfa")}>
+              Reset MFA
+            </Button>
+          )}
+          {disabled ? (
+            <Button size="sm" variant="ghost" aria-label={`Re-enable ${u.display_name}`} disabled={busy} loading={changing} onClick={() => onChange({ disabled: false })}>
+              Re-enable
+            </Button>
+          ) : (
+            <Button size="sm" variant="ghost" className="text-deny-ink hover:text-deny-ink" aria-label={`Disable ${u.display_name}`} disabled={busy} onClick={() => onConfirm("disable")}>
+              Disable
+            </Button>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+const CONFIRM: Record<UserDialog["kind"], { title: (name: string) => string; label: string; body: string }> = {
+  demote: {
+    title: (name) => `Make ${name} a member?`,
+    label: "Make member",
+    body: "They can no longer manage Users and Invites. Their Vaults, Agents and Grants stay as they are.",
+  },
+  "reset-mfa": {
+    title: (name) => `Reset MFA for ${name}?`,
+    label: "Reset MFA",
+    body: "This disables their authenticator app (TOTP), deletes their recovery codes, clears the strong-auth requirement and signs out their active sessions. Passkeys stay registered, and their password works on its own again.",
+  },
+  disable: {
+    title: (name) => `Disable ${name}?`,
+    label: "Disable User",
+    body: "Their sessions are revoked immediately, and they cannot sign in until you re-enable them. This does not disable their Agents, whose tokens stay valid.",
+  },
+};
+
+function UserConfirmDialog({
+  dialog,
+  onClose,
+  onSaved,
+  onReload,
+}: {
+  dialog: UserDialog | null;
+  onClose: () => void;
+  onSaved: (user: UserDto) => void;
+  onReload: () => void;
+}) {
+  const api = useApi();
+  if (!dialog) return null;
+  const { kind, user } = dialog;
+  const { title, label, body } = CONFIRM[kind];
+  const write = (signal: AbortSignal) => {
+    if (kind === "reset-mfa") return api.resetUserMfa(user.id, signal);
+    return api.patchUser(user.id, kind === "demote" ? { role: "member" } : { disabled: true }, signal);
+  };
+  return (
+    <ConfirmDialog
+      open
+      title={title(user.display_name)}
+      confirmLabel={label}
+      onClose={onClose}
+      onConfirm={async (signal) => onSaved((await write(signal)).user)}
+      onAborted={onReload}
+      onUnavailable={onReload}
+    >
+      <p className="text-muted">{body}</p>
+    </ConfirmDialog>
+  );
+}
+
+function InviteRow({ invite: i, onRevoke }: { invite: UserInviteDto; onRevoke: () => void }) {
+  const st = inviteState(i);
+  return (
+    <li aria-label={`Invite ${i.email ?? i.id}`} className={LEDGER_ROW}>
+      <div className="min-w-0 flex-1 basis-64">
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+          <span className={i.email ? "font-medium text-fg" : "text-muted"}>{i.email ?? "any email"}</span>
+          <span className="text-xs font-medium text-muted">{ROLE_LABEL[i.role]}</span>
+          <span className={cn("text-xs font-medium", st.cls)}>{st.label}</span>
+        </div>
+        <p className="mt-0.5 text-xs text-muted">
+          {i.accepted_at ? `accepted ${relativeTime(i.accepted_at)}` : `expires ${relativeTime(i.expires_at)}`}
+        </p>
+      </div>
+      {!i.accepted_at && (
+        <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Revoke invite ${i.email ?? i.id}`} onClick={onRevoke}>
+          <Trash2 className="h-4 w-4" />
+        </Button>
+      )}
+    </li>
   );
 }
 
