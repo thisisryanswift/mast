@@ -5,6 +5,7 @@ export type Resource<T> = {
   data: T | undefined;
   error: string | null;
   loading: boolean;
+  reloading: boolean;
   reload: () => Promise<void>;
   setData: (updater: (prev: T | undefined) => T | undefined) => void;
 };
@@ -14,6 +15,7 @@ export function useResource<T>(fn: () => Promise<T>, deps: unknown[] = [], pollM
   const [data, setDataState] = useState<T | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reloading, setReloading] = useState(false);
   const fnRef = useRef(fn);
   fnRef.current = fn;
   // Requests are numbered; anything at or below `settled` is superseded, either by a
@@ -23,11 +25,13 @@ export function useResource<T>(fn: () => Promise<T>, deps: unknown[] = [], pollM
 
   const reload = useCallback(async () => {
     const mine = ++issued.current;
+    setReloading(true);
     const settle = (apply: () => void) => {
       if (mine <= settled.current) return;
       settled.current = mine;
       apply();
       setLoading(false);
+      setReloading(false);
     };
     try {
       const v = await fnRef.current();
@@ -62,7 +66,7 @@ export function useResource<T>(fn: () => Promise<T>, deps: unknown[] = [], pollM
     },
     [reload],
   );
-  return { data, error, loading, reload, setData };
+  return { data, error, loading, reloading, reload, setData };
 }
 
 /** Ticking clock for countdowns. */

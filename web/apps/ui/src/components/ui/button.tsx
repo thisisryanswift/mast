@@ -37,8 +37,11 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       aria-busy={loading || undefined}
       className={cn(
         "inline-flex items-center justify-center whitespace-nowrap rounded-sm transition-colors",
-        "disabled:pointer-events-none disabled:opacity-50 select-none",
+        "disabled:pointer-events-none select-none",
         variants[variant],
+        !loading && variant === "primary"
+          ? "disabled:border disabled:border-border disabled:bg-surface-3 disabled:text-muted"
+          : "disabled:opacity-50",
         sizes[size],
         className,
       )}

@@ -16,6 +16,7 @@ export function ActionForm({
   submit,
   variant = "primary",
   disabled,
+  cancelDisabled,
   onCancel,
   className,
   children,
@@ -25,6 +26,7 @@ export function ActionForm({
   submit: ReactNode;
   variant?: ButtonProps["variant"];
   disabled?: boolean;
+  cancelDisabled?: boolean;
   /** Adds a Cancel button. */
   onCancel?: () => void;
   className?: string;
@@ -41,8 +43,12 @@ export function ActionForm({
       {action.error && <Alert tone="danger" className="sm:col-span-2">{action.error}</Alert>}
       {children}
       <div className="flex justify-end gap-2 sm:col-span-2">
-        {onCancel && <Button variant="ghost" onClick={onCancel}>Cancel</Button>}
-        <Button type="submit" variant={variant} loading={action.pending} disabled={disabled}>
+        {onCancel && (
+          <Button variant="ghost" className="min-h-11 sm:min-h-0" disabled={cancelDisabled} onClick={onCancel}>
+            Cancel
+          </Button>
+        )}
+        <Button type="submit" variant={variant} className="min-h-11 sm:min-h-0" loading={action.pending} disabled={disabled}>
           {submit}
         </Button>
       </div>

@@ -84,6 +84,7 @@
   }
   html {
     scrollbar-color: var(--color-border-strong) transparent;
+    scrollbar-gutter: stable;
   }
   body {
     @apply bg-bg text-fg font-sans text-[15px] leading-relaxed;

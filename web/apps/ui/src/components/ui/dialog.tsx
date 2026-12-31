@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "@/lib/cn";
@@ -15,14 +15,25 @@ type DialogProps = {
   dismissible?: boolean;
   /** Allow clicking the dimmed backdrop to close the dialog (defaults to false to prevent accidental loss). */
   closeOnBackdrop?: boolean;
+  /** Fallback element to focus on close if the triggering element unmounted. */
+  restoreFocusRef?: RefObject<HTMLElement | null>;
 };
 
 const widths = { sm: "sm:max-w-sm", md: "sm:max-w-lg", lg: "sm:max-w-2xl" } as const;
 
-/** Tracks open Dialog instances so Escape only ever targets the topmost modal. */
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableDescendants(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute("hidden") && el.closest("[hidden],[aria-hidden='true']") === null,
+  );
+}
+
+/** Tracks open Dialog instances so Escape and Tab focus trapping only target the topmost modal. */
 const openDialogStack: symbol[] = [];
 
-/** Accessible modal: role=dialog, aria-modal, labelled, topmost-only Escape to close, focus moved inside. */
+/** Accessible modal: role=dialog, aria-modal, labelled, topmost-only Escape & Tab trap, focus restored. */
 export function Dialog({
   open,
   onClose,
@@ -33,6 +44,7 @@ export function Dialog({
   size = "md",
   dismissible = true,
   closeOnBackdrop = false,
+  restoreFocusRef,
 }: DialogProps) {
   const titleId = useId();
   const descId = useId();
@@ -44,6 +56,8 @@ export function Dialog({
   onCloseRef.current = onClose;
   const dismissibleRef = useRef(dismissible);
   dismissibleRef.current = dismissible;
+  const restoreFallbackRef = useRef(restoreFocusRef);
+  restoreFallbackRef.current = restoreFocusRef;
 
   useEffect(() => {
     if (!open) return;
@@ -56,11 +70,34 @@ export function Dialog({
     );
     (first ?? el)?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
       if (openDialogStack[openDialogStack.length - 1] !== token) return;
-      if (dismissibleRef.current) {
-        e.stopPropagation();
-        onCloseRef.current();
+      if (e.key === "Escape") {
+        if (dismissibleRef.current) {
+          e.stopPropagation();
+          onCloseRef.current();
+        }
+        return;
+      }
+      if (e.key === "Tab" && panel.current) {
+        const focusables = getFocusableDescendants(panel.current);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          panel.current.focus();
+          return;
+        }
+        const firstEl = focusables[0]!;
+        const lastEl = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (!panel.current.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? lastEl : firstEl).focus();
+        } else if (e.shiftKey && (active === firstEl || active === panel.current)) {
+          e.preventDefault();
+          lastEl.focus();
+        } else if (!e.shiftKey && active === lastEl) {
+          e.preventDefault();
+          firstEl.focus();
+        }
       }
     };
     document.addEventListener("keydown", onKey);
@@ -68,7 +105,13 @@ export function Dialog({
       document.removeEventListener("keydown", onKey);
       const idx = openDialogStack.lastIndexOf(token);
       if (idx >= 0) openDialogStack.splice(idx, 1);
-      if (restore.current instanceof HTMLElement) restore.current.focus();
+      const prev = restore.current;
+      if (prev instanceof HTMLElement && prev.isConnected) {
+        prev.focus();
+      } else {
+        const fallback = restoreFallbackRef.current?.current;
+        if (fallback?.isConnected) fallback.focus();
+      }
     };
   }, [open]);
 
@@ -112,7 +155,7 @@ export function Dialog({
               type="button"
               data-dialog-close
               onClick={onClose}
-              className="rounded-sm p-1 text-muted hover:bg-surface-2 hover:text-fg"
+              className="-mr-2 -mt-2 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg sm:mr-0 sm:mt-0 sm:h-8 sm:w-8"
               aria-label="Close"
             >
               <X className="h-4 w-4" />

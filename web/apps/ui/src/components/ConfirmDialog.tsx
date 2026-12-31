@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
+import { useState, type ReactNode, type RefObject } from "react";
 import { Dialog } from "./ui/dialog";
-import { Button } from "./ui/button";
+import { Button, type ButtonProps } from "./ui/button";
 import { Alert } from "./ui/alert";
 import { Field, Input } from "./ui/input";
 import { useDialogWrite } from "@/lib/useDialogWrite";
@@ -10,6 +10,7 @@ type ConfirmDialogProps = {
   title: string;
   children?: ReactNode;
   confirmLabel?: string;
+  confirmVariant?: ButtonProps["variant"];
   confirmText?: string;
   /** Closing the dialog aborts `signal`. */
   onConfirm: (signal: AbortSignal) => Promise<void>;
@@ -17,12 +18,14 @@ type ConfirmDialogProps = {
   onAborted?: () => void;
   /** What it is about is gone (`404`) or locked (`423`). The dialog stays, and shows the error. */
   onUnavailable?: () => void;
+  /** Fallback element to focus on close if the triggering button was removed or swapped. */
+  restoreFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
 };
 
 /**
- * Destructive-action confirmation. Optionally require typing `confirmText` (e.g. a slug)
- * before the action button enables. Errors from `onConfirm` render inline.
+ * Destructive or high-stakes action confirmation. Optionally require typing `confirmText`
+ * (e.g. a slug) before the action button enables. Errors from `onConfirm` render inline.
  */
 export function ConfirmDialog(props: ConfirmDialogProps) {
   return props.open ? <OpenConfirmDialog {...props} /> : null;
@@ -32,10 +35,12 @@ function OpenConfirmDialog({
   title,
   children,
   confirmLabel = "Delete",
+  confirmVariant = "danger",
   confirmText,
   onConfirm,
   onAborted,
   onUnavailable,
+  restoreFocusRef,
   onClose,
 }: ConfirmDialogProps) {
   const [typed, setTyped] = useState("");
@@ -45,14 +50,21 @@ function OpenConfirmDialog({
     <Dialog
       open
       onClose={onClose}
+      restoreFocusRef={restoreFocusRef}
       size="sm"
       title={title}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11 sm:min-h-0" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="danger" loading={confirm.pending} disabled={!!confirmText && typed !== confirmText} onClick={confirm.run}>
+          <Button
+            variant={confirmVariant}
+            className="min-h-11 sm:min-h-0"
+            loading={confirm.pending}
+            disabled={!!confirmText && typed !== confirmText}
+            onClick={confirm.run}
+          >
             {confirmLabel}
           </Button>
         </>

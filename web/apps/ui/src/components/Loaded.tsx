@@ -4,8 +4,25 @@ import { Button } from "./ui/button";
 import { cn } from "@/lib/cn";
 import type { Resource } from "@/lib/hooks";
 
-function Loading({ what }: { what: string }) {
-  return <p className="text-sm text-muted">{`Loading ${what}…`}</p>;
+export function LoadingSkeleton({ what, rows = 3 }: { what: string; rows?: number }) {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      className="divide-y divide-border/70 rounded-sm border border-border bg-surface"
+    >
+      <span className="sr-only">{`Loading ${what}…`}</span>
+      {Array.from({ length: rows }).map((_, i) => (
+        <div key={i} aria-hidden="true" className="flex items-center justify-between gap-4 px-4 py-3.5">
+          <div className="flex flex-1 flex-col gap-2">
+            <div className="h-3.5 w-40 animate-pulse rounded-sm bg-surface-2" />
+            <div className="h-3 w-56 animate-pulse rounded-sm bg-surface-2/80" />
+          </div>
+          <div className="h-7 w-16 animate-pulse rounded-sm bg-surface-2/80" />
+        </div>
+      ))}
+    </div>
+  );
 }
 
 /**
@@ -33,7 +50,7 @@ export function LoadedList<T>({
   /** Renders one item as an `li` with a key. */
   children: (item: T) => ReactNode;
 }) {
-  if (loading) return <Loading what={what} />;
+  if (loading) return <LoadingSkeleton what={what} />;
   if (empty && items?.length === 0) return <>{empty}</>;
   return (
     <ul
@@ -46,12 +63,22 @@ export function LoadedList<T>({
 }
 
 /** Says that loading failed, above whatever there still is to show. */
-export function LoadError({ title, error, onRetry }: { title?: string; error: string; onRetry: () => void }) {
+export function LoadError({
+  title,
+  error,
+  onRetry,
+  reloading,
+}: {
+  title?: string;
+  error: string;
+  onRetry: () => void;
+  reloading?: boolean;
+}) {
   return (
     <Alert tone="danger" title={title} className="mb-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span>{error}</span>
-        <Button size="sm" onClick={onRetry}>
+        <Button size="sm" loading={reloading} onClick={onRetry}>
           Retry
         </Button>
       </div>
@@ -60,15 +87,21 @@ export function LoadError({ title, error, onRetry }: { title?: string; error: st
 }
 
 /** Stands in for a section whose `resource` has no data yet, with a retry if loading failed. */
-export function NotLoaded({ what, resource }: { what: string; resource: Pick<Resource<unknown>, "loading" | "error" | "reload"> }) {
-  if (resource.loading || !resource.error) return <Loading what={what} />;
+export function NotLoaded({
+  what,
+  resource,
+}: {
+  what: string;
+  resource: Pick<Resource<unknown>, "loading" | "error" | "reload"> & { reloading?: boolean };
+}) {
+  if (resource.loading || !resource.error) return <LoadingSkeleton what={what} />;
   return (
     <div className="flex flex-col gap-3">
       <Alert tone="danger" title={`Could not load ${what}`}>
         {resource.error}
       </Alert>
       <div className="flex justify-end">
-        <Button variant="secondary" onClick={resource.reload}>
+        <Button variant="secondary" loading={resource.reloading} onClick={resource.reload}>
           Retry
         </Button>
       </div>

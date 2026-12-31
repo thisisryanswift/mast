@@ -273,8 +273,9 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       post<T.ResetUserMfaResponse>(`/users/${enc(id)}/reset-mfa`, undefined, signal),
     directory: () => get<T.DirectoryResponse>("/users/directory"),
     listInvites: () => get<T.InviteListResponse>("/users/invites"),
-    createInvite: (b: T.CreateInviteRequest) => post<T.CreateInviteResponse>("/users/invites", b),
-    deleteInvite: (id: string) => del(`/users/invites/${enc(id)}`),
+    createInvite: (b: T.CreateInviteRequest, signal?: AbortSignal) =>
+      post<T.CreateInviteResponse>("/users/invites", b, signal),
+    deleteInvite: (id: string, signal?: AbortSignal) => del(`/users/invites/${enc(id)}`, signal),
     listBundles: () => get<T.BundleListResponse>("/bundles"),
     createBundle: (b: T.CreateBundleRequest) => post<T.BundleResponse>("/bundles", b),
     patchBundle: (id: string, b: T.PatchBundleRequest) => patch<T.BundleResponse>(`/bundles/${enc(id)}`, b),

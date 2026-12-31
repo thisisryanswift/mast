@@ -13,9 +13,13 @@ type Shared = keyof ApiClient & keyof MastAdminClient;
 type AnswerDiffers = {
   [M in Shared]: Same<Answer<ApiClient[M]>, Answer<MastAdminClient[M]>> extends true ? never : M;
 }[Shared];
-/** The arguments, without the `AbortSignal` that only this client takes after an ID and a body. */
+/** The arguments, without the trailing `AbortSignal` that only this client takes. */
 type Request<F extends (...args: never[]) => unknown> =
-  Parameters<F> extends [infer Id, infer Body, AbortSignal?] ? [Id, Body] : Parameters<F>;
+  Parameters<F> extends [infer A, infer B, AbortSignal?]
+    ? [A, B]
+    : Parameters<F> extends [infer A, AbortSignal?]
+      ? [A]
+      : Parameters<F>;
 type RequestDiffers = {
   [M in Shared]: Same<Request<ApiClient[M]>, Request<MastAdminClient[M]>> extends true ? never : M;
 }[Shared];
