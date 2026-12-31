@@ -198,9 +198,6 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   }, []);
   const [agentId, setAgentId] = useState(() => params.get("agent_id") ?? "");
   const [serviceId, setServiceId] = useState(() => params.get("service_id") ?? "");
-  const target = `${agentId}/${serviceId}`;
-  const targetRef = useRef(target);
-  targetRef.current = target;
   /** Target whose save is under way. */
   const [saving, setSaving] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -218,28 +215,36 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     if (paramServiceId !== null) setServiceId(paramServiceId);
   }, [paramAgentId, paramServiceId]);
 
-  const select = (agent: string, svc: string) => {
-    if ((agent === agentId && svc === serviceId) || !draft.mayDiscard()) return;
-    setAgentId(agent);
-    setServiceId(svc);
-    setNotice(null);
-  };
-
   const service = useMemo(() => data.data?.services.find((s) => s.id === serviceId) ?? null, [data.data, serviceId]);
   const crossById = useMemo(() => new Map((data.data?.crossAgents ?? []).map((a) => [a.id, a])), [data.data]);
+  const ownAgent = useMemo(() => data.data?.agents.find((a) => a.id === agentId) ?? null, [data.data, agentId]);
   const crossAgent = crossById.get(agentId) ?? null;
   const grant = useMemo(
     () => data.data?.grants.find((g) => g.agent_id === agentId && g.service_id === serviceId) ?? null,
     [data.data, agentId, serviceId],
   );
+  // Resolve against loaded options so a stale or directory-missing Agent ID cannot create a Grant blindly.
+  const knownAgent = Boolean(ownAgent || crossAgent);
+  const selectedAgentId = knownAgent || grant ? agentId : "";
+  const selectedServiceId = service ? service.id : "";
+  const target = `${selectedAgentId}/${selectedServiceId}`;
+  const targetRef = useRef(target);
+  targetRef.current = target;
+
+  const select = (agent: string, svc: string) => {
+    if ((agent === selectedAgentId && svc === selectedServiceId) || !draft.mayDiscard()) return;
+    setAgentId(agent);
+    setServiceId(svc);
+    setNotice(null);
+  };
 
   // Tagged with what they were loaded for: a late response must not describe another Service.
-  const presetsFor = `${serviceId}/${revision}`;
+  const presetsFor = `${selectedServiceId}/${revision}`;
   const hasPresets = service?.service_kind === "mcp_remote" || service?.service_kind === "http_upstream";
   const presets = useResource(async () => {
     if (!hasPresets) return null;
     try {
-      return { key: presetsFor, value: await api.getServicePresets(serviceId), error: null };
+      return { key: presetsFor, value: await api.getServicePresets(selectedServiceId), error: null };
     } catch (e) {
       return { key: presetsFor, value: undefined, error: errorMessage(e) };
     }
@@ -256,12 +261,12 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   const evaluate = useCallback<EvaluateDraft>(
     (grant_id, unknown_tool_action, rules) =>
       api.previewPolicy(
-        serviceId,
+        selectedServiceId,
         grant_id === null
           ? { unknown_tool_action, rules: asNewRules(rules) }
           : { grant_id, unknown_tool_action, rules },
       ),
-    [api, serviceId],
+    [api, selectedServiceId],
   );
 
   const label = grant ? `${grant.agent_slug} → ${grant.vault_slug}/${grant.service_slug}` : "the new Grant";
@@ -284,6 +289,9 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     // that: it makes the draft stale.
     const updates = submitted.operation === "update" ? submitted.grant_id : null;
     if ((grant?.id ?? null) !== updates) return setNotice({ kind: "conflict", target, label });
+    if (submitted.operation === "create" && (!knownAgent || !selectedServiceId)) {
+      return setNotice({ kind: "error", target, label, message: "Select an available Agent and Service." });
+    }
     setSaving(target);
     setNotice(null);
     const { settings, expected_service_revision } = submitted;
@@ -297,8 +305,8 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               expected_service_revision,
             })
           : await api.createGrant({
-              agent_id: agentId,
-              service_id: serviceId,
+              agent_id: selectedAgentId,
+              service_id: selectedServiceId,
               ...settings,
               rules: submitted.rules,
               expected_service_revision,
@@ -325,15 +333,18 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     const before = draft.live.current.signature;
     try {
       const [{ grants }, fresh] = await Promise.all([
-        api.listGrants({ agent_id: agentId, service_id: serviceId }),
-        api.getService(serviceId),
+        api.listGrants({ agent_id: selectedAgentId, service_id: selectedServiceId }),
+        api.getService(selectedServiceId),
       ]);
       data.setData((d) =>
         d
           ? {
               ...d,
-              services: d.services.map((s) => (s.id === serviceId ? fresh.service : s)),
-              grants: [...d.grants.filter((g) => g.agent_id !== agentId || g.service_id !== serviceId), ...grants],
+              services: d.services.map((s) => (s.id === selectedServiceId ? fresh.service : s)),
+              grants: [
+                ...d.grants.filter((g) => g.agent_id !== selectedAgentId || g.service_id !== selectedServiceId),
+                ...grants,
+              ],
             }
           : d,
       );
@@ -347,9 +358,9 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   };
 
   /** The draft is kept if it has edits, and must then be reloaded before saving. */
-  const setRevoked = async (id: string, request: PatchGrantRequest, signal?: AbortSignal) => {
+  const setRevoked = async (id: string, request: PatchGrantRequest) => {
     try {
-      const res = signal ? await api.patchGrant(id, request, signal) : await api.patchGrant(id, request);
+      const res = await api.patchGrant(id, request);
       upsert(res.grant);
       setNotice(null);
       if (!draft.live.current.dirty) restart();
@@ -377,7 +388,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Agent">
           {(id) => (
-            <Select id={id} value={agentId} onChange={(e) => select(e.target.value, serviceId)}>
+            <Select id={id} value={selectedAgentId} onChange={(e) => select(e.target.value, selectedServiceId)}>
               <option value="">Select an Agent…</option>
               <optgroup label="My Agents">
                 {data.data?.agents.map((a) => (
@@ -395,12 +406,15 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
                   ))}
                 </optgroup>
               )}
+              {!knownAgent && grant && (
+                <option value={grant.agent_id}>{grant.agent_slug}</option>
+              )}
             </Select>
           )}
         </Field>
         <Field label="Service">
           {(id) => (
-            <Select id={id} value={serviceId} onChange={(e) => select(agentId, e.target.value)}>
+            <Select id={id} value={selectedServiceId} onChange={(e) => select(selectedAgentId, e.target.value)}>
               <option value="">Select a Service…</option>
               {servicesByVault.map(([vault, list]) => (
                 <optgroup key={vault} label={vault}>
@@ -416,7 +430,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
         </Field>
       </div>
 
-      {agentId && service ? (
+      {selectedAgentId && service ? (
         <Card>
           <CardHeader className="flex-row items-center justify-between">
             <div>
@@ -501,7 +515,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               </Alert>
             )}
             <PolicyEditor
-              key={`${agentId}/${serviceId}/${revision}`}
+              key={`${selectedAgentId}/${selectedServiceId}/${revision}`}
               service={service}
               grant={grant}
               presets={outdated ? undefined : loaded?.value}
@@ -595,7 +609,11 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
           const targetGrant = confirmGrantAction.grant;
           if (confirmGrantAction.kind === "revoke") {
             // Never conditional: revoking has to work however out of date this page is.
-            await setRevoked(targetGrant.id, { revoked: true }, signal);
+            // Let errors propagate so ConfirmDialog keeps open and allows retry.
+            const res = await api.patchGrant(targetGrant.id, { revoked: true }, signal);
+            upsert(res.grant);
+            setNotice(null);
+            if (!draft.live.current.dirty) restart();
           } else {
             await api.deleteGrant(targetGrant.id, signal);
             data.setData((d) => (d ? { ...d, grants: d.grants.filter((x) => x.id !== targetGrant.id) } : d));

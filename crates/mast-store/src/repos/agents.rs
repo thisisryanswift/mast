@@ -75,9 +75,10 @@ impl AgentRepo for SqliteStore {
     async fn update_agent(
         &self,
         id: &AgentId,
+        actor: &UserId,
         patch: AgentPatch,
         now_ms: i64,
-    ) -> MastResult<(Agent, bool)> {
+    ) -> MastResult<Agent> {
         let mut tx = self.begin_immediate().await?;
         let stored = map_opt(
             sqlx::query("SELECT * FROM agents WHERE id = ?")
@@ -137,8 +138,15 @@ impl AgentRepo for SqliteStore {
                 .await,
             )?;
         }
+        let event = AuditRecord::AgentUpdated {
+            actor,
+            agent: &agent,
+            disabled_changed,
+        }
+        .at(now_ms);
+        super::audit::append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)?;
-        Ok((agent, disabled_changed))
+        Ok(agent)
     }
 
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool> {

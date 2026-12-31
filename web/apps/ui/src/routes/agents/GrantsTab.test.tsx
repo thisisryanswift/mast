@@ -507,6 +507,29 @@ describe("Grants — restoring", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Revoke Grant" }));
     expect(api.patchGrant).toHaveBeenCalledWith("g1", { revoked: true }, expect.any(AbortSignal));
   });
+
+  it("keeps the Revoke Grant dialog open on error so the User can retry", async () => {
+    let fail = true;
+    const { api } = twoGrants({
+      api: {
+        patchGrant: async () => {
+          if (fail) throw new ApiError(500, "internal_error", "temporary failure");
+          return { grant: revoked };
+        },
+      },
+    });
+    await openGrant("github");
+    await userEvent.click(screen.getByRole("button", { name: /revoke grant/i }));
+    const dialog = screen.getByRole("dialog", { name: "Revoke Grant?" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Revoke Grant" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("temporary failure");
+    expect(screen.getByRole("dialog", { name: "Revoke Grant?" })).toBeInTheDocument();
+
+    fail = false;
+    await userEvent.click(within(dialog).getByRole("button", { name: "Revoke Grant" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Revoke Grant?" })).not.toBeInTheDocument());
+    expect(api.patchGrant).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("Grants — stale and disabled Services", () => {
@@ -617,6 +640,25 @@ describe("Grants — choosing a Service", () => {
     await screen.findByRole("option", { name: "GitHub" });
     expect(screen.getByLabelText("Agent")).toHaveValue("01MINE");
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
+  });
+
+  it("refuses to create a Grant for an unlisted Agent ID from the URL when the directory is unavailable", async () => {
+    const api = stubApi({
+      listAgents: async () => ({ agents: [mine] }),
+      listVaults: async () => ({ vaults: [vault()] }),
+      listServices: async () => ({ services: [service()] }),
+      listGrants: async () => ({ grants: [] }),
+      directory: async () => {
+        throw new Error("directory unavailable");
+      },
+      createGrant: async (b: CreateGrantRequest) => ({ grant: grantFor(b) }),
+    });
+    renderWithApi(<AgentsPage />, api, "/agents?tab=policies&agent_id=01UNLISTED&service_id=01SVC");
+    await screen.findByRole("option", { name: "GitHub" });
+    expect(screen.getByLabelText("Agent")).toHaveValue("");
+    expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
+    expect(screen.queryByRole("button", { name: /create grant/i })).not.toBeInTheDocument();
+    expect(screen.getByText("Select an Agent and a Service")).toBeInTheDocument();
   });
 });
 

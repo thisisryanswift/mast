@@ -55,8 +55,8 @@ export function AgentsTab({
   const data = useResource(async () => {
     const [{ agents }, grants] = await Promise.all([
       api.listAgents(),
-      // Best-effort: Agents view remains usable even if grants cannot be listed.
-      api.listGrants().then((r) => r.grants).catch(() => [] as GrantDto[]),
+      // Best-effort: Agents view remains usable if Grants fail, without claiming zero access.
+      api.listGrants().then((r) => r.grants).catch(() => null),
     ]);
     return { agents, grants };
   }, []);
@@ -70,8 +70,9 @@ export function AgentsTab({
   const [deleting, setDeleting] = useState<AgentDto | null>(null);
 
   const allAgents = data.data?.agents ?? [];
-  const allGrants = data.data?.grants ?? [];
+  const allGrants = data.data?.grants ?? null;
   const grantsByAgent = useMemo(() => {
+    if (!allGrants) return null;
     const map = new Map<string, GrantDto[]>();
     for (const g of allGrants) {
       const list = map.get(g.agent_id);
@@ -164,13 +165,12 @@ export function AgentsTab({
                     const active = activeId === a.id;
                     const disabled = a.disabled_at !== null;
                     const tokCount = activeTokenCount(a, now);
-                    const grantCount = (grantsByAgent.get(a.id) ?? []).length;
+                    const grantCount = grantsByAgent ? (grantsByAgent.get(a.id) ?? []).length : null;
                     const tokText = disabled
                       ? "Disabled"
                       : tokCount === 0
                         ? "No active tokens"
                         : `${tokCount} token${tokCount === 1 ? "" : "s"}`;
-                    const grantText = `${grantCount} grant${grantCount === 1 ? "" : "s"}`;
                     return (
                       <li key={a.id}>
                         <button
@@ -190,8 +190,7 @@ export function AgentsTab({
                             <div className="truncate text-[13.5px] font-semibold leading-snug">{a.display_name}</div>
                             <div className="truncate text-xs tabular-nums text-muted">
                               <span className={disabled ? "text-deny-ink" : undefined}>{tokText}</span>
-                              {" · "}
-                              {grantText}
+                              {grantCount !== null && ` · ${grantCount} grant${grantCount === 1 ? "" : "s"}`}
                             </div>
                           </div>
                           {disabled ? (
@@ -224,6 +223,7 @@ export function AgentsTab({
                 onSaved={(saved) => {
                   upsertAgent(saved);
                   setSelectedId(saved.id);
+                  if (trimmedQuery && !matchesAgent(saved, trimmedQuery)) setQuery("");
                   void data.reload();
                 }}
                 onUnavailable={data.reload}
@@ -232,7 +232,8 @@ export function AgentsTab({
               <AgentDetail
                 key={selected.id}
                 agent={selected}
-                grants={grantsByAgent.get(selected.id) ?? []}
+                grants={grantsByAgent ? (grantsByAgent.get(selected.id) ?? []) : null}
+                onRetryGrants={data.reload}
                 onEdit={() => setEditing(selected)}
                 onMint={() => setMinting(selected)}
                 onRevoke={(token) => setRevoking({ agent: selected, token })}
@@ -250,6 +251,7 @@ export function AgentsTab({
         onCreated={(created) => {
           upsertAgent(created);
           setSelectedId(created.id);
+          if (trimmedQuery && !matchesAgent(created, trimmedQuery)) setQuery("");
           setMobileDetailOpen(true);
           setEditing(null);
         }}
@@ -289,7 +291,7 @@ export function AgentsTab({
             d
               ? {
                   agents: d.agents.filter((x) => x.id !== id),
-                  grants: d.grants.filter((g) => g.agent_id !== id),
+                  grants: d.grants ? d.grants.filter((g) => g.agent_id !== id) : null,
                 }
               : d,
           );
@@ -312,6 +314,7 @@ export function AgentsTab({
 function AgentDetail({
   agent: a,
   grants,
+  onRetryGrants,
   onEdit,
   onMint,
   onRevoke,
@@ -319,7 +322,8 @@ function AgentDetail({
   onBack,
 }: {
   agent: AgentDto;
-  grants: GrantDto[];
+  grants: GrantDto[] | null;
+  onRetryGrants: () => void;
   onEdit: () => void;
   onMint: () => void;
   onRevoke: (token: AgentTokenDto) => void;
@@ -437,7 +441,14 @@ function AgentDetail({
             <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden /> Add Grant
           </Link>
         </div>
-        {grants.length === 0 ? (
+        {grants === null ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 py-3 text-[13px] text-muted">
+            <span>Could not load Grants for this Agent.</span>
+            <Button size="sm" variant="ghost" onClick={onRetryGrants}>
+              Retry
+            </Button>
+          </div>
+        ) : grants.length === 0 ? (
           <p className="border-t border-border/70 py-3 text-[13px] text-muted">
             No Grants yet. MAST refuses all calls until this Agent is granted a Service.
           </p>

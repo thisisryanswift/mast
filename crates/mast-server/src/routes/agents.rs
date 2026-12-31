@@ -97,13 +97,9 @@ pub async fn patch(
             .transpose()?,
         disabled: body.disabled,
     };
-    let (agent, disabled_changed) = state.store.update_agent(&agent.id, patch, now_ms()).await?;
-    state
-        .audit(AuditRecord::AgentUpdated {
-            actor: &auth.user.id,
-            agent: &agent,
-            disabled_changed,
-        })
+    let agent = state
+        .store
+        .update_agent(&agent.id, &auth.user.id, patch, now_ms())
         .await?;
     Ok(Json(
         json!({ "agent": agent_dto(&*state.store, &agent).await? }),

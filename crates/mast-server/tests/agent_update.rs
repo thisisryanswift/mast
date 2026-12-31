@@ -64,7 +64,9 @@ async fn an_update_needs_a_step_up_the_owner_and_valid_fields() {
         json!({ "slug": "other" }),
         json!({ "display_name": "  " }),
         json!({ "display_name": "x".repeat(129) }),
+        json!({ "display_name": "é".repeat(129) }),
         json!({ "description": "x".repeat(1025) }),
+        json!({ "description": "é".repeat(1025) }),
         // One bad field stops the others.
         json!({ "disabled": true, "display_name": "" }),
     ] {
@@ -76,6 +78,25 @@ async fn an_update_needs_a_step_up_the_owner_and_valid_fields() {
         );
         assert_eq!(refused.body["error"]["code"], "validation_error");
     }
+
+    assert_eq!(h.get("/agents").await.body, before);
+    assert!(updates(&mut h).await.is_empty());
+
+    // Character limits count Unicode scalar values, not UTF-8 bytes.
+    let multibyte_name = "é".repeat(128);
+    let multibyte_desc = "é".repeat(1024);
+    let ok = h
+        .patch(
+            &path,
+            json!({ "display_name": multibyte_name, "description": multibyte_desc }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(ok["agent"]["display_name"], multibyte_name);
+    assert_eq!(ok["agent"]["description"], multibyte_desc);
+    let before = h.get("/agents").await.body;
+    let updates_so_far = updates(&mut h).await.len();
+    assert_eq!(updates_so_far, 1);
 
     let (bob, ..) = h.invite_user("bob", "bob-password-123456").await;
     let alice = std::mem::replace(&mut h.cookie, bob);
@@ -91,7 +112,7 @@ async fn an_update_needs_a_step_up_the_owner_and_valid_fields() {
     assert_eq!(stale["error"]["code"], "step_up_required");
 
     assert_eq!(h.get("/agents").await.body, before);
-    assert!(updates(&mut h).await.is_empty());
+    assert_eq!(updates(&mut h).await.len(), updates_so_far);
 }
 
 #[tokio::test]

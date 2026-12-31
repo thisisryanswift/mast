@@ -3,6 +3,8 @@ mod common;
 use common::*;
 use mast_core::*;
 use mast_store::*;
+use sqlx::Connection;
+use sqlx::sqlite::SqliteConnection;
 
 #[tokio::test]
 async fn users_round_trip() {
@@ -1500,10 +1502,22 @@ async fn disabling_an_agent_cancels_its_approvals_and_leases_for_good() {
         (leases, stored.status, stored.full_args_enc.is_some())
     };
     let update = async |patch: AgentPatch, now_ms: i64| {
-        let (agent, changed) = s.update_agent(&f.agent.id, patch, now_ms).await.unwrap();
+        let before_events = s.list_all_audit_events_ordered().await.unwrap().len();
+        let agent = s
+            .update_agent(&f.agent.id, &f.user.id, patch, now_ms)
+            .await
+            .unwrap();
         let stored = s.get_agent_by_id(&f.agent.id).await.unwrap().unwrap();
         assert_eq!(agent.disabled_at, stored.disabled_at);
-        (stored.disabled_at, changed)
+        let events = s.list_all_audit_events_ordered().await.unwrap();
+        assert_eq!(events.len(), before_events + 1);
+        let last = events.last().unwrap();
+        assert_eq!(last.event_type, "agent.updated");
+        let meta: serde_json::Value = serde_json::from_str(&last.sanitized_meta_json).unwrap();
+        (
+            stored.disabled_at,
+            meta["disabled_changed"].as_bool().unwrap(),
+        )
     };
     let set_disabled = |disabled: bool| AgentPatch {
         disabled: Some(disabled),
@@ -1542,8 +1556,95 @@ async fn disabling_an_agent_cancels_its_approvals_and_leases_for_good() {
     assert_eq!(state(&late).await, gone);
     assert_eq!(state(&untouched).await, live);
 
-    let missing = s.update_agent(&AgentId::new(), rename(), T0).await;
+    let missing = s
+        .update_agent(&AgentId::new(), &f.user.id, rename(), T0)
+        .await;
     assert!(matches!(missing, Err(MastError::NotFound(_))));
+}
+
+/// If appending `agent.updated` fails, the Agent row, approvals, and Leases stay untouched.
+#[tokio::test]
+async fn a_failed_audit_append_rolls_back_agent_update() {
+    let db = TempDb::new();
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
+    let f = fixture(&s, "alice").await;
+    let url = f.service.upstream_url.as_deref();
+    let disabled = s
+        .update_agent(
+            &f.agent.id,
+            &f.user.id,
+            AgentPatch {
+                disabled: Some(true),
+                ..AgentPatch::default()
+            },
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled.disabled_at, Some(T0 + 1));
+
+    let late = approval(&f.grant, &f.user.id, vec![1; 64]);
+    s.create_approval_request(&late, url).await.unwrap();
+    s.create_lease(&ttl_lease(&late), url).await.unwrap();
+
+    let mut conn = SqliteConnection::connect(&db.url()).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fault BEFORE INSERT ON audit_events \
+         WHEN NEW.event_type = 'agent.updated' \
+         BEGIN SELECT RAISE(ABORT, 'injected fault'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let failed = s
+        .update_agent(
+            &f.agent.id,
+            &f.user.id,
+            AgentPatch {
+                display_name: Some("Should Roll Back".into()),
+                disabled: Some(false),
+                ..AgentPatch::default()
+            },
+            T0 + 2,
+        )
+        .await;
+    assert!(failed.is_err());
+
+    // The Agent stays disabled with its original name, and its pending approval/Lease remain.
+    let stored = s.get_agent_by_id(&f.agent.id).await.unwrap().unwrap();
+    assert_eq!(stored.disabled_at, Some(T0 + 1));
+    assert_eq!(stored.display_name, f.agent.display_name);
+    let req = s.get_approval_request(&late.id).await.unwrap().unwrap();
+    assert_eq!(req.status, ApprovalStatus::Pending);
+    assert_eq!(
+        s.list_active_leases(&f.grant.id, &late.capability, T0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 1);
+
+    // Once the fault clears, re-enabling succeeds and appends the audit event atomically.
+    sqlx::query("DROP TRIGGER fault")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let enabled = s
+        .update_agent(
+            &f.agent.id,
+            &f.user.id,
+            AgentPatch {
+                disabled: Some(false),
+                ..AgentPatch::default()
+            },
+            T0 + 3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(enabled.disabled_at, None);
+    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 2);
 }
 
 /// Work that loaded the Service before the move must not recreate what it cancelled.

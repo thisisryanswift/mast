@@ -201,4 +201,80 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     expect(await screen.findByLabelText("Agent")).toHaveValue("01AG1");
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
   });
+
+  it("omits grant counts and denial copy when listGrants fails, and reloads on Retry", async () => {
+    let failGrants = true;
+    const a1 = agent();
+    const g1 = grantDto({
+      id: "g1",
+      agent_id: a1.id,
+      agent_slug: a1.slug,
+      service_id: "01SVC",
+      vault_slug: "personal",
+      service_slug: "github",
+    });
+    const api = stubApi({
+      listAgents: async () => ({ agents: [a1] }),
+      listGrants: async () => {
+        if (failGrants) throw new Error("temporary outage");
+        return { grants: [g1] };
+      },
+    });
+
+    renderWithApi(<AgentsPage />, api, "/agents");
+    const list = await screen.findByRole("list", { name: "Agents" });
+    expect(within(list).getByRole("button", { name: /Ops Assistant/ })).not.toHaveTextContent(/0 grants/i);
+    const detail = screen.getByLabelText("Agent Ops Assistant");
+    expect(within(detail).getByText(/could not load grants/i)).toBeInTheDocument();
+    expect(within(detail).queryByText(/no grants yet|refuses all calls/i)).not.toBeInTheDocument();
+
+    failGrants = false;
+    await userEvent.click(within(detail).getByRole("button", { name: "Retry" }));
+    expect(await within(detail).findByText("personal/github")).toBeInTheDocument();
+    expect(within(list).getByRole("button", { name: /Ops Assistant/ })).toHaveTextContent(/1 grant/i);
+  });
+
+  it("clears an excluding search filter after creating or renaming an Agent so the target Agent opens", async () => {
+    let current = agent({ id: "01AG1", slug: "ops", display_name: "Ops Assistant", description: "Checks." });
+    const created = agent({ id: "01AG2", slug: "builder", display_name: "Builder", description: "Builds.", tokens: [] });
+    const api = stubApi({
+      listAgents: async () => ({ agents: [current, created].filter((x) => x.id === current.id || createdAdded) }),
+      listGrants: async () => ({ grants: [] }),
+      createAgent: async () => {
+        createdAdded = true;
+        return { agent: created };
+      },
+      patchAgent: async (_id: string, body: PatchAgentRequest) => {
+        current = { ...current, display_name: body.display_name ?? current.display_name };
+        return { agent: current };
+      },
+    });
+    let createdAdded = false;
+
+    renderWithApi(<AgentsPage />, api, "/agents");
+    await screen.findByLabelText("Agent Ops Assistant");
+
+    // Filter to "Assistant", then create "Builder" (which does not match "Assistant").
+    const search = screen.getByLabelText("Search agents");
+    await userEvent.type(search, "Assistant");
+    await userEvent.click(screen.getByRole("button", { name: /new agent/i }));
+    const dlg = screen.getByRole("dialog", { name: "New Agent" });
+    await userEvent.type(within(dlg).getByLabelText("Display name"), "Builder");
+    await userEvent.click(within(dlg).getByRole("button", { name: "Create Agent" }));
+
+    expect(await screen.findByLabelText("Agent Builder")).toBeInTheDocument();
+    expect(search).toHaveValue("");
+
+    // Now filter by "Assistant", edit Ops Assistant -> "Platform Worker" (excluded by "Assistant").
+    await userEvent.type(search, "Assistant");
+    await userEvent.click(screen.getByRole("button", { name: "Edit Ops Assistant" }));
+    const editPane = screen.getByLabelText("Edit Ops Assistant");
+    const nameInput = within(editPane).getByLabelText("Display name");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "Platform Worker");
+    await userEvent.click(within(editPane).getByRole("button", { name: "Save" }));
+
+    expect(await screen.findByLabelText("Agent Platform Worker")).toBeInTheDocument();
+    expect(search).toHaveValue("");
+  });
 });

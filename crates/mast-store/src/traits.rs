@@ -424,14 +424,16 @@ pub trait AgentRepo: Send + Sync {
     ) -> MastResult<Option<Agent>>;
     async fn list_agents_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Agent>>;
     async fn list_all_agents(&self) -> MastResult<Vec<Agent>>;
-    /// Returns the updated Agent, and whether this disabled or re-enabled it. Either one expires
-    /// its pending Approval Requests and revokes its Leases in the same transaction.
+    /// Updates the Agent, appends `agent.updated`, and (when disabled status changes) expires
+    /// its pending Approval Requests and revokes its Leases, all in one `BEGIN IMMEDIATE`
+    /// transaction. Nothing changes on error.
     async fn update_agent(
         &self,
         id: &AgentId,
+        actor: &UserId,
         patch: AgentPatch,
         now_ms: i64,
-    ) -> MastResult<(Agent, bool)>;
+    ) -> MastResult<Agent>;
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool>;
 
     async fn create_agent_token(&self, token: &AgentToken) -> MastResult<()>;

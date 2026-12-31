@@ -123,7 +123,7 @@ async fn build_services(
 
 pub(super) fn validate_display_name(name: &str) -> ApiResult<String> {
     let name = name.trim();
-    if name.is_empty() || name.len() > 128 {
+    if name.is_empty() || name.chars().count() > 128 {
         return Err(ApiError::validation(
             "display_name must be 1-128 characters",
         ));
@@ -133,7 +133,7 @@ pub(super) fn validate_display_name(name: &str) -> ApiResult<String> {
 
 pub(super) fn validate_description(description: Option<String>) -> ApiResult<String> {
     let description = description.unwrap_or_default().trim().to_owned();
-    if description.len() > 1024 {
+    if description.chars().count() > 1024 {
         return Err(ApiError::validation(
             "description must be at most 1024 characters",
         ));
