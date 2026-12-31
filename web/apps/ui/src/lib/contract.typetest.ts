@@ -34,6 +34,9 @@ export const requests = none<Exclude<RequestDiffers, OwnSignature>>();
 export const compared: Shared[] = ["me", "oauthStart", "listApprovals", "putGrantRules"];
 
 export const userPatches: PatchUserRequest[] = [
+  { display_name: "Alice" },
+  { email: "alice@example.com" },
+  { email: null },
   { role: "admin" },
   { disabled: false },
   { role: "member", disabled: true },
@@ -41,6 +44,8 @@ export const userPatches: PatchUserRequest[] = [
   {},
   // @ts-expect-error `null` is no way to leave a field out
   { role: null, disabled: true },
+  // @ts-expect-error display_name cannot be null
+  { display_name: null },
 ];
 export const disabledAt: Same<Pick<UserDto, "disabled_at">, { disabled_at: number | null }> = true;
 

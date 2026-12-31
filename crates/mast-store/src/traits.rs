@@ -101,9 +101,11 @@ pub enum CliSessionOutcome {
     TooLate,
 }
 
-/// Changes an admin makes to another User. `None` keeps what is stored.
-#[derive(Clone, Copy, Debug, Default)]
+/// Changes an admin makes to a User. `None` keeps what is stored; `email: Some(None)` clears it.
+#[derive(Clone, Debug, Default)]
 pub struct AdminUserPatch {
+    pub display_name: Option<String>,
+    pub email: Option<Option<String>>,
     pub role: Option<UserRole>,
     pub disabled: Option<bool>,
 }

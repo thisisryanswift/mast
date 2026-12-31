@@ -77,17 +77,35 @@ pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Js
     Ok(Json(json!({ "users": users.collect::<Vec<_>>() })))
 }
 
-/// An explicit `null` is refused, not taken for an absent field.
+/// An explicit `null` is refused for non-nullable fields; `email: null` clears the email.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchBody {
+    #[serde(default, deserialize_with = "double_option")]
+    display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    email: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     role: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     disabled: Option<Option<bool>>,
 }
 
-/// `PATCH /api/v1/users/{id}` (admin + step-up): another User's role, and whether they can sign in.
+fn normalize_display_name(raw: Option<String>) -> ApiResult<String> {
+    let name = raw
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::validation("display_name must be 1-128 characters"))?;
+    if name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err(ApiError::validation(
+            "display_name must be 1-128 printable characters",
+        ));
+    }
+    Ok(name)
+}
+
+/// `PATCH /api/v1/users/{id}` (admin + step-up): profile (`display_name`, `email`), and for
+/// other Users their `role` and whether they can sign in.
 pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -96,21 +114,33 @@ pub async fn patch(
 ) -> ApiResult<Json<Value>> {
     require_admin(&auth)?;
     require_step_up(&auth, state.step_up_window_ms)?;
+    let display_name = body.display_name.map(normalize_display_name).transpose()?;
+    let email = body.email.map(normalize_email).transpose()?;
     let role = body
         .role
-        .map(|role| parse_role(role.as_deref().unwrap_or_default()));
-    let disabled = body.disabled.map(|disabled| {
-        disabled.ok_or_else(|| ApiError::validation("disabled must be true or false"))
-    });
+        .map(|role| parse_role(role.as_deref().unwrap_or_default()))
+        .transpose()?;
+    let disabled = body
+        .disabled
+        .map(|disabled| {
+            disabled.ok_or_else(|| ApiError::validation("disabled must be true or false"))
+        })
+        .transpose()?;
     let patch = AdminUserPatch {
-        role: role.transpose()?,
-        disabled: disabled.transpose()?,
+        display_name,
+        email,
+        role,
+        disabled,
     };
-    if patch.role.is_none() && patch.disabled.is_none() {
+    if patch.display_name.is_none()
+        && patch.email.is_none()
+        && patch.role.is_none()
+        && patch.disabled.is_none()
+    {
         return Err(ApiError::validation("provide at least one field to update"));
     }
     let id = UserId::from(id);
-    if id == auth.user.id {
+    if id == auth.user.id && (patch.role.is_some() || patch.disabled.is_some()) {
         return Err(ApiError::conflict(
             "You cannot change the role of or disable your own account",
         ));

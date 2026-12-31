@@ -389,8 +389,8 @@ async fn an_issuance_that_races_a_disable_comes_before_it_or_stores_nothing() {
             })
             .collect();
         let patch = AdminUserPatch {
-            role: None,
             disabled: Some(true),
+            ..Default::default()
         };
         let admin = UserId::new();
         s.admin_update_user(&f.user.id, &admin, patch, T0)

@@ -99,8 +99,8 @@ async fn an_agent_works_only_while_its_owner_is_enabled() {
 
     for disabled in [false, true, false] {
         let patch = AdminUserPatch {
-            role: None,
             disabled: Some(disabled),
+            ..Default::default()
         };
         let updated = store.admin_update_user(&owner.id, &admin.id, patch, now_ms());
         updated.await.unwrap();

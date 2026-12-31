@@ -472,8 +472,8 @@ async fn every_surface_refuses_a_grant_while_its_granter_is_disabled() {
         (false, Verdict::Allowed),
     ] {
         let patch = AdminUserPatch {
-            role: None,
             disabled: Some(disabled),
+            ..Default::default()
         };
         let store = &surfaces.state.store;
         let updated = store.admin_update_user(&rows.carol.id, &rows.bob.id, patch, now_ms());

@@ -763,12 +763,12 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - **Users & Invites:**
   - `GET /api/v1/users` (admin) → `{ "users": UserDto[] }`
   - `PATCH /api/v1/users/:id` (admin + step-up)
-    Body: `{ "role"?: "admin" | "member", "disabled"?: boolean }` → `200 OK` `{ "user": UserDto }`
-    - Changes only the fields sent, at least one. No field, an unknown one, an explicit `null`, another `role`, or a body that is no object is `422 validation_error` and changes nothing.
+    Body: `{ "display_name"?: string, "email"?: string | null, "role"?: "admin" | "member", "disabled"?: boolean }` → `200 OK` `{ "user": UserDto }`
+    - Changes only the fields sent, at least one. No field, an unknown one, an explicit `null` for `display_name`/`role`/`disabled`, an invalid `display_name`/`email`/`role`, or a body that is no object is `422 validation_error` and changes nothing. Sending `"email": null` or `""` clears the stored email.
     - `"disabled": true` ends the User's sessions and refuses every login from then on. It also blocks the User's Agents: every Agent endpoint and the forward proxy refuse their tokens (`401`, or `407` from the forward proxy), and `POST /oauth2/token` issues them none (`invalid_grant`). No surface accepts a Grant the User made, whoever owns the Agent. The same transaction expires those Agents' pending Approval Requests, deletes the stored arguments and revokes their Leases. Disabling again keeps the first `disabled_at`.
     - `"disabled": false` lets the User sign in again, and makes the unrevoked, unexpired tokens and the Grants of their enabled Agents, and the Grants they made, work again. It restores no session, Approval Request or Lease.
-    - `409 conflict`: `:id` is the caller, or no enabled admin would be left. `404`: no such User. Neither changes anything.
-    - Writes a `user.updated` Audit Event in the same transaction.
+    - `409 conflict`: `:id` is the caller and `role` or `disabled` was sent, no enabled admin would be left, or `email` is already used by another User. `404`: no such User. Neither changes anything.
+    - Writes a `user.updated` Audit Event in the same transaction (`profile_changed`, `role_changed`, `disabled_changed`; no raw email/display name).
   - `POST /api/v1/users/:id/reset-mfa` (admin + step-up), for a User who lost their second factor → `200 OK` `{ "user": UserDto, "changed": boolean }`
     - Deletes the User's TOTP secret, recovery codes and sessions and clears `require_strong_auth`, all in one transaction. The password and Passkeys stay. `changed` is `false` if there was neither a TOTP secret nor the policy; sessions end regardless.
     - `409 conflict`: `:id` is the caller, who uses §14 instead. `404`: no such User.

@@ -284,6 +284,12 @@ impl UserRepo for SqliteStore {
         let mut tx = self.begin_immediate().await?;
         let before = require_user(&mut tx, id).await?;
         let mut user = before.clone();
+        if let Some(display_name) = patch.display_name {
+            user.display_name = display_name;
+        }
+        if let Some(email) = patch.email {
+            user.email = email;
+        }
         if let Some(role) = patch.role {
             user.role = role;
         }
@@ -308,13 +314,18 @@ impl UserRepo for SqliteStore {
             }
         }
         exec_done(
-            sqlx::query("UPDATE users SET role = ?, disabled_at = ?, updated_at = ? WHERE id = ?")
-                .bind(user.role.as_str())
-                .bind(user.disabled_at)
-                .bind(user.updated_at)
-                .bind(id.as_str())
-                .execute(&mut *tx)
-                .await,
+            sqlx::query(
+                "UPDATE users SET display_name = ?, email = ?, role = ?, disabled_at = ?, \
+                 updated_at = ? WHERE id = ?",
+            )
+            .bind(&user.display_name)
+            .bind(&user.email)
+            .bind(user.role.as_str())
+            .bind(user.disabled_at)
+            .bind(user.updated_at)
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await,
         )?;
         let disabled_changed = user.disabled_at.is_some() != before.disabled_at.is_some();
         // Re-enabling clears as well: a login or an Agent's call that was under way when the User
@@ -338,9 +349,12 @@ impl UserRepo for SqliteStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        let profile_changed =
+            user.display_name != before.display_name || user.email != before.email;
         let event = AuditRecord::UserUpdated {
             actor,
             target: &user,
+            profile_changed,
             role_changed: user.role != before.role,
             disabled_changed,
         }

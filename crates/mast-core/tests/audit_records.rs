@@ -901,6 +901,7 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
         AuditRecord::UserUpdated {
             actor: &w.target,
             target: &w.user,
+            profile_changed: false,
             role_changed: true,
             disabled_changed: false,
         },
@@ -910,7 +911,7 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
             "user updated by an admin",
             admin(),
             json!({
-                "user_id": "user-1", "username": "alice", "role": "admin",
+                "user_id": "user-1", "username": "alice", "profile_changed": false, "role": "admin",
                 "role_changed": true, "disabled": false, "disabled_changed": false,
             }),
         ),

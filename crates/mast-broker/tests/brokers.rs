@@ -1205,8 +1205,8 @@ async fn unmatched_connect_requires_vault_opt_in_and_validated_egress() {
     fixture.store.create_grant(&grant).await.unwrap();
     for (disabled, status) in [(false, 200), (true, 403), (false, 200)] {
         let patch = AdminUserPatch {
-            role: None,
             disabled: Some(disabled),
+            ..Default::default()
         };
         let owner = &fixture.vault.owner_user_id;
         let updated = fixture.store.admin_update_user(&editor, owner, patch, NOW);

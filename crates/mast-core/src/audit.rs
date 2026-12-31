@@ -524,11 +524,12 @@ pub enum AuditRecord<'a> {
         vault: &'a VaultId,
         invite: &'a UserInviteId,
     },
-    /// By an admin, for another User.
+    /// By an admin, for a User (self-edits allow profile fields only).
     UserUpdated {
         actor: &'a UserId,
         /// As stored by the update.
         target: &'a User,
+        profile_changed: bool,
         role_changed: bool,
         /// Whether this disabled or re-enabled the User.
         disabled_changed: bool,
@@ -1281,6 +1282,7 @@ impl AuditRecord<'_> {
             Self::UserUpdated {
                 actor,
                 target,
+                profile_changed,
                 role_changed,
                 disabled_changed,
             } => Row {
@@ -1291,6 +1293,7 @@ impl AuditRecord<'_> {
                 meta: json!({
                     "user_id": target.id,
                     "username": target.username,
+                    "profile_changed": profile_changed,
                     "role": target.role.as_str(),
                     "role_changed": role_changed,
                     "disabled": target.disabled_at.is_some(),

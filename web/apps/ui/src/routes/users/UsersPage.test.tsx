@@ -21,12 +21,14 @@ const invite = (over: Partial<UserInviteDto> = {}): UserInviteDto => ({
 const bob = (over: Partial<UserDto> = {}) => user({ id: "u2", username: "bob", display_name: "Bob", role: "member", ...over });
 const row = (name: string) => screen.findByRole("listitem", { name: `User ${name}` });
 const press = async (name: string) => userEvent.click(await screen.findByRole("button", { name }));
-/** The server, for the one other User it has. */
-const patching = (stored: UserDto) => async (_id: string, { disabled, role }: PatchUserRequest) => ({
+/** The server, for one User it stores. */
+const patching = (stored: UserDto) => async (_id: string, patch: PatchUserRequest) => ({
   user: {
     ...stored,
-    ...(role ? { role } : {}),
-    ...(disabled === undefined ? {} : { disabled_at: disabled ? Date.now() : null }),
+    ...("display_name" in patch && patch.display_name !== undefined ? { display_name: patch.display_name } : {}),
+    ...("email" in patch && patch.email !== undefined ? { email: patch.email } : {}),
+    ...(patch.role ? { role: patch.role } : {}),
+    ...(patch.disabled === undefined ? {} : { disabled_at: patch.disabled ? Date.now() : null }),
   },
 });
 
@@ -71,15 +73,38 @@ describe("UsersPage", () => {
     for (const text of ["(you)", "Admin", "2FA", "Strong auth"]) {
       expect(within(mine).getAllByText(text).length).toBeGreaterThan(0);
     }
-    expect(within(mine).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(mine).getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Edit"]);
 
     const other = await row("bob");
     expect(within(other).getByText("Member")).toBeInTheDocument();
     expect(within(other).getByText("Disabled")).toBeInTheDocument();
     expect(within(other).queryByText("(you)")).not.toBeInTheDocument();
     // Bob has no second factor to reset.
-    expect(within(other).getAllByRole("button").map((b) => b.textContent)).toEqual(["Make admin", "Re-enable"]);
+    expect(within(other).getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Edit", "Make admin", "Re-enable"]);
     expect(screen.getByRole("heading", { name: "Accounts (2)" })).toBeInTheDocument();
+  });
+
+  it("edits own display name and email inline and links to Account & Security", async () => {
+    const me = user({ display_name: "Alice", email: "alice@example.com" });
+    const api = setup("admin", {
+      listUsers: async () => ({ users: [me, bob()] }),
+      patchUser: patching(me),
+    });
+    await press("Edit Alice (@admin)");
+    const form = await screen.findByRole("form", { name: "Edit profile for Alice (@admin)" });
+    expect(within(form).getByRole("link", { name: /account & security/i })).toHaveAttribute("href", "/account");
+    expect(within(form).getByRole("button", { name: "Save changes" })).toBeDisabled();
+
+    const nameInput = within(form).getByLabelText("Display name");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "Alice Captain");
+    const emailInput = within(form).getByLabelText("Email (optional)");
+    await userEvent.clear(emailInput);
+    await userEvent.click(within(form).getByRole("button", { name: "Save changes" }));
+
+    expect(api.patchUser).toHaveBeenCalledWith("01USER", { display_name: "Alice Captain", email: null });
+    expect(await within(await row("admin")).findByText("Alice Captain")).toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: /edit profile/i })).not.toBeInTheDocument();
   });
 
   it("promotes at once, and demotes after a confirmation", async () => {
@@ -142,8 +167,8 @@ describe("UsersPage", () => {
     await row("bob2");
     const names = screen.getAllByRole("button").map((button) => button.getAttribute("aria-label"));
     const actions = names.filter((name) => name?.includes("Bob"));
-    expect(actions).toHaveLength(6);
-    expect(new Set(actions).size).toBe(6);
+    expect(actions).toHaveLength(8);
+    expect(new Set(actions).size).toBe(8);
 
     for (const [action, title] of [
       ["Reset MFA for Bob (@bob2)", "Reset MFA for Bob (@bob2)?"],

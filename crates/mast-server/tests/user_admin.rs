@@ -96,7 +96,8 @@ async fn an_admin_changes_the_role_of_another_user() {
         .expect_status(StatusCode::OK);
 
     let update = |role: &str, role_changed: bool| {
-        json!({ "user_id": bob_id, "username": "bob", "role": role, "role_changed": role_changed,
+        json!({ "user_id": bob_id, "username": "bob", "profile_changed": false,
+                "role": role, "role_changed": role_changed,
                 "disabled": false, "disabled_changed": false })
     };
     assert_eq!(
@@ -484,7 +485,8 @@ async fn refusals_change_and_audit_nothing() {
 
     for invalid in [
         json!({}),
-        json!({ "display_name": "Robert" }),
+        json!({ "username": "robert" }),
+        json!({ "display_name": null }),
         json!({ "role": "owner" }),
         json!({ "role": "Admin" }),
         json!({ "role": "" }),
@@ -588,11 +590,11 @@ async fn the_last_enabled_admin_stays_one() {
     let bob_id = UserId::from(bob_id.as_str());
     let demote = AdminUserPatch {
         role: Some(UserRole::Member),
-        disabled: None,
+        ..Default::default()
     };
     let disable = AdminUserPatch {
-        role: None,
         disabled: Some(true),
+        ..Default::default()
     };
 
     // A disabled admin does not count.
@@ -601,7 +603,7 @@ async fn the_last_enabled_admin_stays_one() {
         .expect_status(StatusCode::OK);
     let store = h.state.store.clone();
     // Self-protection hides this from a single admin. The store has to hold against two at once.
-    for patch in [demote, disable] {
+    for patch in [demote.clone(), disable.clone()] {
         let refused = store.admin_update_user(&alice_id, &bob_id, patch, now_ms());
         let refused = refused.await.unwrap_err();
         assert!(
@@ -636,4 +638,75 @@ async fn the_last_enabled_admin_stays_one() {
         .iter()
         .filter(|user| user.role == UserRole::Admin && user.disabled_at.is_none());
     assert_eq!(admins.count(), 1);
+}
+
+#[tokio::test]
+async fn admin_can_edit_own_and_others_profile_without_bypassing_self_role_or_disable_guards() {
+    let mut h = Harness::start().await;
+    let (alice_id, _) = h.setup_admin().await;
+    let (_, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+
+    // Self profile edit succeeds for display_name and email (including clearing email).
+    let res = h
+        .patch(
+            &format!("/users/{alice_id}"),
+            json!({ "display_name": "Alice Captain", "email": "alice.new@example.com" }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(res["user"]["display_name"], "Alice Captain");
+    assert_eq!(res["user"]["email"], "alice.new@example.com");
+
+    let cleared = h
+        .patch(&format!("/users/{alice_id}"), json!({ "email": null }))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(cleared["user"]["email"], Value::Null);
+
+    // Self role/disabled edits remain refused even when paired with display_name.
+    h.patch(
+        &format!("/users/{alice_id}"),
+        json!({ "display_name": "Nope", "role": "member" }),
+    )
+    .await
+    .expect_status(StatusCode::CONFLICT);
+    h.patch(
+        &format!("/users/{alice_id}"),
+        json!({ "display_name": "Nope", "disabled": true }),
+    )
+    .await
+    .expect_status(StatusCode::CONFLICT);
+
+    // Invalid display_name / explicit null display_name / invalid email -> 422.
+    for bad in [
+        json!({ "display_name": null }),
+        json!({ "display_name": "   " }),
+        json!({ "email": "not-an-email" }),
+    ] {
+        h.patch(&format!("/users/{bob_id}"), bad)
+            .await
+            .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // Editing another user's profile works and enforces email uniqueness (409).
+    let updated_bob = h
+        .patch(
+            &format!("/users/{bob_id}"),
+            json!({ "display_name": "Bob Navigator", "email": "bob@example.com" }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(updated_bob["user"]["display_name"], "Bob Navigator");
+    assert_eq!(updated_bob["user"]["email"], "bob@example.com");
+
+    h.patch(
+        &format!("/users/{alice_id}"),
+        json!({ "email": "bob@example.com" }),
+    )
+    .await
+    .expect_status(StatusCode::CONFLICT);
+
+    let audit = events(&mut h, "user.updated").await;
+    assert_eq!(audit.len(), 3);
+    assert_eq!(audit[0]["profile_changed"], true);
 }
