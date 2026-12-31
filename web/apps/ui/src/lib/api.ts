@@ -282,8 +282,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     deleteBundle: (id: string) => del(`/bundles/${enc(id)}`),
 
     // §6 Audit
-    listAudit: (q: T.AuditQuery = {}) => get<T.AuditListResponse>(`/audit${queryString(q)}`),
-    verifyAudit: () => post<T.AuditVerifyResponse>("/audit/verify"),
+    listAudit: (q: T.AuditQuery = {}, signal?: AbortSignal) => get<T.AuditListResponse>(`/audit${queryString(q)}`, signal),
+    verifyAudit: (signal?: AbortSignal) => post<T.AuditVerifyResponse>("/audit/verify", undefined, signal),
   };
 }
 

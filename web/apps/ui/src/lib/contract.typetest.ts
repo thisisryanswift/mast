@@ -15,11 +15,15 @@ type AnswerDiffers = {
 }[Shared];
 /** The arguments, without the trailing `AbortSignal` that only this client takes. */
 type Request<F extends (...args: never[]) => unknown> =
-  Parameters<F> extends [infer A, infer B, AbortSignal?]
-    ? [A, B]
-    : Parameters<F> extends [infer A, AbortSignal?]
-      ? [A]
-      : Parameters<F>;
+  Parameters<F> extends [AbortSignal?]
+    ? []
+    : Parameters<F> extends [infer A, infer B, AbortSignal?]
+      ? [A, B]
+      : Parameters<F> extends [infer A, AbortSignal?]
+        ? [A]
+        : Parameters<F> extends [(infer A)?, AbortSignal?]
+          ? [A?]
+          : Parameters<F>;
 type RequestDiffers = {
   [M in Shared]: Same<Request<ApiClient[M]>, Request<MastAdminClient[M]>> extends true ? never : M;
 }[Shared];

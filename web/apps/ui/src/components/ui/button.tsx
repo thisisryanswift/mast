@@ -36,7 +36,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       className={cn(
-        "inline-flex items-center justify-center whitespace-nowrap rounded-sm transition-colors",
+        "inline-flex items-center justify-center whitespace-nowrap rounded-sm transition-[color,background-color,border-color]",
         "disabled:pointer-events-none select-none",
         variants[variant],
         !loading && variant === "primary"
