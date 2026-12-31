@@ -175,6 +175,31 @@ export function formatClock(ms: number): string {
   return new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+const DECISION_TEXT_CLASS: Record<AuditDecision, string> = {
+  allow: "font-medium text-allow-ink",
+  ask: "font-medium text-ask-ink",
+  deny: "font-medium text-deny-ink",
+  error: "font-semibold text-deny-ink",
+  info: "font-medium text-muted",
+};
+
+/** Quiet tinted status text for the left index rail, matching Users, Services, Vaults, and Agents. */
+export function DecisionText({ decision }: { decision: AuditDecision }) {
+  if (decision === "error") {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-semibold text-deny-ink">
+        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+        {DECISION_LABEL.error}
+      </span>
+    );
+  }
+  return (
+    <span className={`shrink-0 whitespace-nowrap text-xs ${DECISION_TEXT_CLASS[decision]}`}>
+      {DECISION_LABEL[decision]}
+    </span>
+  );
+}
+
 export function DecisionBadge({ decision }: { decision: AuditDecision }) {
   if (decision === "error") {
     return (

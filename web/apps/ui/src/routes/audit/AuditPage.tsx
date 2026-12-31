@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Bot, ChevronRight, Link2, RefreshCw, Search, Server, SlidersHorizontal, UserRound, X } from "lucide-react";
+import { Link2, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { EmptyState, PageHeader } from "@/components/PageHeader";
 import { Alert } from "@/components/ui/alert";
@@ -13,7 +13,7 @@ import { errorMessage } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { formatShortTime, formatTime, truncateHash } from "@/lib/format";
 import { useResource } from "@/lib/hooks";
-import type { AuditDecision, AuditEventDto, AuditListResponse, AuditQuery, AuditVerifyResponse, ServiceDto } from "@/lib/types";
+import type { AuditDecision, AuditListResponse, AuditQuery, AuditVerifyResponse, ServiceDto } from "@/lib/types";
 import { useVaults, vaultDisplayLabel } from "@/lib/vaults";
 import { AuditInspector } from "./AuditInspector";
 import { AuditVerifyBanner } from "./AuditVerifyBanner";
@@ -22,7 +22,7 @@ import {
   DECISIONS,
   DEFAULT_PAGE_SIZE,
   DISCOVERY_EVENTS,
-  DecisionBadge,
+  DecisionText,
   EVENT_CATEGORIES,
   KNOWN_EVENT_GROUP_VALUES,
   NOISE_EXCLUSION,
@@ -40,12 +40,6 @@ import {
 
 function isAbortError(e: unknown): boolean {
   return (e instanceof DOMException || e instanceof Error) && e.name === "AbortError";
-}
-
-function ActorKindIcon({ kind }: { kind: AuditEventDto["actor_kind"] }) {
-  if (kind === "agent") return <Bot className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />;
-  if (kind === "user") return <UserRound className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />;
-  return <Server className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />;
 }
 
 export function AuditPage() {
@@ -260,7 +254,7 @@ export function AuditPage() {
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [highlightSeq, setHighlightSeq] = useState<number | null>(null);
   const pendingJumpSeqRef = useRef<number | null>(null);
-  const rowRefs = useRef<Map<number, HTMLTableRowElement | null>>(new Map());
+  const rowRefs = useRef<Map<number, HTMLLIElement | null>>(new Map());
   const loadMoreAbortRef = useRef<AbortController | null>(null);
   const loadingMoreRef = useRef(false);
   const queryGenRef = useRef(0);
@@ -635,8 +629,8 @@ export function AuditPage() {
         </div>
 
         {/* Secondary forensic controls: Quick search, Before seq #, Page size, Hide noise */}
-        <div className="mt-3 flex flex-col gap-2.5 border-t border-border pt-3 lg:flex-row lg:items-center lg:gap-4">
-          <div className="relative min-w-0 flex-1 lg:max-w-sm">
+        <div className="mt-3 flex flex-col gap-2.5 border-t border-border pt-3 lg:flex-row lg:items-center lg:gap-3">
+          <div className="relative min-w-0 flex-1 lg:max-w-xs">
             <Search
               className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
               aria-hidden
@@ -651,7 +645,7 @@ export function AuditPage() {
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 lg:ml-auto">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 lg:ml-auto">
             <form onSubmit={applyBeforeSeq} className="inline-flex items-center gap-1.5">
               <label htmlFor={beforeSeqId} className="text-xs font-medium whitespace-nowrap text-muted">
                 Before seq #
@@ -795,7 +789,7 @@ export function AuditPage() {
           <div
             className={cn(
               "mb-2 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums text-muted",
-              showMobileDetail && "hidden xl:flex",
+              showMobileDetail && "hidden lg:flex",
             )}
           >
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -842,208 +836,75 @@ export function AuditPage() {
             </div>
           </div>
 
-          {/* 2-pane Admiralty Ledger workbench (xl+) + drill-down (mobile & compact) */}
-          <div className="grid grid-cols-1 items-stretch rounded-sm border border-border bg-surface xl:grid-cols-[minmax(0,1fr)_356px] 2xl:grid-cols-[minmax(0,1fr)_430px]">
-            {/* Left ledger pane */}
+          {/* 2-pane Admiralty Ledger workbench matching Services, Vaults, Agents, Grants, and Users */}
+          <div className="grid grid-cols-1 items-stretch rounded-sm border border-border bg-surface lg:grid-cols-[316px_minmax(0,1fr)] xl:grid-cols-[336px_minmax(0,1fr)]">
+            {/* Left index rail */}
             <div
               aria-busy={loading || undefined}
               className={cn(
-                "flex min-w-0 flex-col border-border transition-opacity xl:border-r",
+                "flex min-w-0 flex-col border-border bg-bg/35 transition-opacity lg:border-r",
                 loading && "opacity-60",
-                showMobileDetail ? "hidden xl:flex" : "flex",
+                showMobileDetail ? "hidden lg:flex" : "flex",
               )}
             >
-              {/* Mobile stacked card list (<md, 0px horizontal overflow) */}
-              <ul aria-label="Audit Events" className="divide-y divide-border md:hidden">
+              <ul aria-label="Audit Events" className="divide-y divide-border/70">
                 {visibleEvents.map((e) => {
                   const selected = activeSeq === e.seq;
                   const flagged = brokenSeq === e.seq || highlightSeq === e.seq;
                   const actor = resolveActor(e, names);
                   const occurredIso = new Date(e.occurred_at).toISOString();
                   return (
-                    <li key={e.seq}>
+                    <li
+                      key={e.seq}
+                      ref={(el) => {
+                        if (el) rowRefs.current.set(e.seq, el);
+                        else rowRefs.current.delete(e.seq);
+                      }}
+                    >
                       <button
                         type="button"
                         aria-label={`Inspect Audit Event #${e.seq}`}
                         aria-current={selected ? "true" : undefined}
                         onClick={() => selectRow(e.seq, true)}
                         className={cn(
-                          "flex min-h-11 w-full items-start gap-2.5 px-3.5 py-3 text-left transition-colors",
+                          "flex min-h-11 w-full flex-col gap-1 px-3.5 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
                           flagged
                             ? "bg-deny/10 ring-1 ring-inset ring-deny/60"
                             : selected
                               ? "bg-surface-2"
-                              : "hover:bg-surface-2/60",
+                              : "hover:bg-surface-2/55",
                         )}
                       >
-                        <div className="flex min-w-0 flex-1 flex-col gap-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <DecisionBadge decision={e.decision} />
-                              <span className="font-mono text-xs tabular-nums text-muted">
-                                #{e.seq.toLocaleString()}
-                              </span>
-                            </div>
-                            <time
-                              dateTime={occurredIso}
-                              title={formatTime(e.occurred_at)}
-                              className="shrink-0 text-xs tabular-nums text-muted"
-                            >
-                              {formatShortTime(e.occurred_at)}
-                            </time>
-                          </div>
-                          <div className="break-all font-mono text-[13px] font-semibold leading-snug text-fg">
+                        <div className="flex w-full min-w-0 items-baseline justify-between gap-2.5">
+                          <span
+                            className="min-w-0 truncate font-mono text-[13px] font-semibold leading-snug text-fg"
+                            title={e.event_type}
+                          >
                             {e.event_type}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted">
-                            <span>{e.actor_kind}</span>
-                            {e.actor_id && (
-                              <span className="truncate font-mono text-fg" title={actor.title}>
-                                {actor.label}
-                              </span>
-                            )}
-                            {e.capability && (
-                              <>
-                                <span aria-hidden>·</span>
-                                <span className="truncate font-mono" title={e.capability}>
-                                  {e.capability}
-                                </span>
-                              </>
-                            )}
-                          </div>
+                          </span>
+                          <DecisionText decision={e.decision} />
                         </div>
-                        <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-muted" aria-hidden />
+                        <div className="flex w-full min-w-0 items-baseline justify-between gap-2.5 text-xs text-muted">
+                          <span className="min-w-0 truncate font-mono" title={actor.title}>
+                            <span className="sr-only">{e.actor_kind} </span>
+                            {e.actor_id ? actor.label : e.actor_kind}
+                          </span>
+                          <time
+                            dateTime={occurredIso}
+                            title={formatTime(e.occurred_at)}
+                            className="shrink-0 whitespace-nowrap tabular-nums"
+                          >
+                            {formatShortTime(e.occurred_at)}
+                          </time>
+                        </div>
                       </button>
                     </li>
                   );
                 })}
               </ul>
 
-              {/* Desktop & tablet fixed-column ledger (md+) */}
-              <table
-                aria-label="Audit Events"
-                className="hidden w-full table-fixed text-sm tabular-nums md:table"
-              >
-                <colgroup>
-                  <col className="w-[4.5rem]" />
-                  <col className="w-[6.25rem]" />
-                  <col className="w-[4.75rem]" />
-                  <col />
-                  <col className="hidden w-[13.5rem] 2xl:table-column" />
-                  <col className="w-[10.5rem] 2xl:w-[13rem]" />
-                </colgroup>
-                <thead className="border-b-[3px] border-double border-border-strong text-left font-mono text-[11px] uppercase tracking-wider text-muted">
-                  <tr>
-                    <th scope="col" className="px-2.5 py-2.5 text-right font-medium">
-                      Seq
-                    </th>
-                    <th scope="col" className="px-2 py-2.5 font-medium">
-                      Time
-                    </th>
-                    <th scope="col" className="px-2 py-2.5 font-medium">
-                      Decision
-                    </th>
-                    <th scope="col" className="px-2 py-2.5 font-medium">
-                      Event
-                    </th>
-                    <th scope="col" className="hidden px-2 py-2.5 font-medium 2xl:table-cell">
-                      Target
-                    </th>
-                    <th scope="col" className="px-2.5 py-2.5 font-medium">
-                      Actor
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {visibleEvents.map((e) => {
-                    const selected = activeSeq === e.seq;
-                    const flagged = brokenSeq === e.seq || highlightSeq === e.seq;
-                    const actor = resolveActor(e, names);
-                    const targetLabel = e.service_id
-                      ? (names.services.get(e.service_id) ?? truncateHash(e.service_id, 6, 4))
-                      : e.vault_id
-                        ? (names.vaults.get(e.vault_id) ?? truncateHash(e.vault_id, 6, 4))
-                        : null;
-                    const occurredIso = new Date(e.occurred_at).toISOString();
-                    return (
-                      <tr
-                        key={e.seq}
-                        ref={(el) => {
-                          if (el) rowRefs.current.set(e.seq, el);
-                          else rowRefs.current.delete(e.seq);
-                        }}
-                        data-selected={selected ? "true" : undefined}
-                        onClick={() => {
-                          const sel = window.getSelection();
-                          if (sel && sel.type === "Range" && sel.toString().length > 0) return;
-                          selectRow(e.seq, true);
-                        }}
-                        className={cn(
-                          "cursor-pointer transition-colors",
-                          flagged
-                            ? "bg-deny/10 ring-1 ring-inset ring-deny/60"
-                            : selected
-                              ? "bg-surface-2"
-                              : "hover:bg-surface-2/60",
-                        )}
-                      >
-                        <td className="whitespace-nowrap px-2.5 py-2.5 text-right font-mono text-xs text-muted">
-                          {e.seq.toLocaleString()}
-                        </td>
-                        <td className="whitespace-nowrap px-2 py-2.5 text-xs text-muted">
-                          <time dateTime={occurredIso} title={formatTime(e.occurred_at)}>
-                            {formatShortTime(e.occurred_at)}
-                          </time>
-                        </td>
-                        <td className="whitespace-nowrap px-2 py-2.5">
-                          <DecisionBadge decision={e.decision} />
-                        </td>
-                        <td className="min-w-0 px-2 py-2.5">
-                          <button
-                            type="button"
-                            aria-label={`Inspect Audit Event #${e.seq}`}
-                            aria-current={selected ? "true" : undefined}
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              selectRow(e.seq, true);
-                            }}
-                            className="block w-full truncate text-left font-mono text-[13px] font-medium text-fg focus-visible:outline-2 focus-visible:outline-accent"
-                            title={e.event_type}
-                          >
-                            {e.event_type}
-                          </button>
-                          {e.capability && (
-                            <span
-                              className="block truncate font-mono text-xs text-muted"
-                              title={e.capability}
-                            >
-                              {e.capability}
-                            </span>
-                          )}
-                        </td>
-                        <td
-                          className="hidden min-w-0 whitespace-nowrap px-2 py-2.5 font-mono text-xs text-muted 2xl:table-cell"
-                          title={targetLabel ?? undefined}
-                        >
-                          <span className="block truncate">{targetLabel ?? "—"}</span>
-                        </td>
-                        <td className="min-w-0 whitespace-nowrap px-2.5 py-2.5 text-xs" title={actor.title}>
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <ActorKindIcon kind={e.actor_kind} />
-                            <span className="sr-only">{e.actor_kind} </span>
-                            <span className="truncate font-mono text-fg">
-                              {e.actor_id ? actor.label : e.actor_kind}
-                            </span>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-
               {/* Pagination footer + inline pagination error + end-of-log cue */}
-              <div className="mt-auto flex flex-col gap-2.5 border-t border-border bg-bg/35 px-4 py-3">
+              <div className="mt-auto flex flex-col gap-2.5 border-t border-border bg-bg/35 px-3.5 py-3">
                 {loadMoreError && (
                   <Alert tone="danger" title="Could not load older events">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1072,9 +933,9 @@ export function AuditPage() {
                 )}
 
                 {cursor !== null ? (
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-muted">
-                      Next page starts before <code className="font-mono">#{cursor.toLocaleString()}</code>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs tabular-nums text-muted">
+                      Before <code className="font-mono">#{cursor.toLocaleString()}</code>
                     </span>
                     <Button
                       variant="secondary"
@@ -1098,12 +959,12 @@ export function AuditPage() {
               </div>
             </div>
 
-            {/* Sticky right inspector pane (xl+) / full-width detail view (mobile & compact) */}
+            {/* Sticky right inspector pane (lg+) / full-width detail view (mobile & tablet) */}
             <aside
               aria-label="Audit Event details"
               className={cn(
-                "min-w-0 flex-col xl:sticky xl:top-6 xl:flex xl:self-start xl:max-h-[calc(100dvh-3rem)] xl:overflow-y-auto",
-                showMobileDetail ? "flex" : "hidden xl:flex",
+                "min-w-0 flex-col bg-surface lg:sticky lg:top-6 lg:flex lg:self-start lg:max-h-[calc(100dvh-3rem)] lg:overflow-y-auto",
+                showMobileDetail ? "flex" : "hidden lg:flex",
               )}
             >
               <AuditInspector

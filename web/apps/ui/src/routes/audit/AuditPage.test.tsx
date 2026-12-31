@@ -161,9 +161,9 @@ describe("Audit Log", () => {
     });
     renderWithApi(<AuditPage />, api);
 
-    const table = await screen.findByRole("table", { name: "Audit Events" });
-    expect(within(table).getByText("@operator")).toBeInTheDocument();
-    expect(within(table).getByText("build")).toBeInTheDocument();
+    const list = await screen.findByRole("list", { name: "Audit Events" });
+    expect(within(list).getByText("@operator")).toBeInTheDocument();
+    expect(within(list).getByText("build")).toBeInTheDocument();
 
     // First row is selected by default in the right inspector.
     const inspector = screen.getByRole("complementary", { name: "Audit Event details" });
@@ -171,7 +171,7 @@ describe("Audit Log", () => {
     expect(within(inspector).getByText("e12")).toBeInTheDocument();
 
     // Keyboard activation selects event #11 into the inspector.
-    const rowButton = within(table).getByRole("button", { name: "Inspect Audit Event #11" });
+    const rowButton = within(list).getByRole("button", { name: "Inspect Audit Event #11" });
     rowButton.focus();
     await userEvent.keyboard("{Enter}");
     expect(rowButton).toHaveAttribute("aria-current", "true");
@@ -236,8 +236,8 @@ describe("Audit Log", () => {
     });
     const { unmount } = renderWithAuth(<AuditPage />, adminApi, "/audit", "/audit");
 
-    const table = await screen.findByRole("table", { name: "Audit Events" });
-    expect(await within(table).findByText("@former (disabled)")).toBeInTheDocument();
+    const list = await screen.findByRole("list", { name: "Audit Events" });
+    expect(await within(list).findByText("@former (disabled)")).toBeInTheDocument();
     const actorSelect = screen.getByLabelText<HTMLSelectElement>("Actor");
     expect(Array.from(actorSelect.options, (o) => o.text)).toContain("@former (disabled)");
     unmount();
@@ -292,8 +292,8 @@ describe("Audit Log", () => {
 
     const warning = await screen.findByRole("alert");
     expect(warning).toHaveTextContent(/Some Services could not be loaded/);
-    const table = screen.getByRole("table", { name: "Audit Events" });
-    expect(within(table).getByText("@alice/build")).toBeInTheDocument();
+    const list = screen.getByRole("list", { name: "Audit Events" });
+    expect(within(list).getByText("@alice/build")).toBeInTheDocument();
 
     const actors = screen.getByLabelText<HTMLSelectElement>("Actor");
     expect(Array.from(actors.options, (option) => option.text)).toEqual([
@@ -326,8 +326,8 @@ describe("Audit Log", () => {
     });
     renderWithApi(<AuditPage />, api);
 
-    const table = await screen.findByRole("table", { name: "Audit Events" });
-    expect(within(table).getByText("01USER")).toBeInTheDocument();
+    const list = await screen.findByRole("list", { name: "Audit Events" });
+    expect(within(list).getByText("01USER")).toBeInTheDocument();
     await userEvent.selectOptions(screen.getByLabelText("Actor"), "build");
     await userEvent.selectOptions(screen.getByLabelText("Service"), "01SVC");
     expect(api.listAudit).toHaveBeenLastCalledWith(
@@ -403,7 +403,7 @@ describe("Audit Log", () => {
 
     fail = false;
     await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("table", { name: "Audit Events" })).toBeInTheDocument();
+    expect(await screen.findByRole("list", { name: "Audit Events" })).toBeInTheDocument();
   });
 
   it("hydrates URL search params and supports Before seq # jump and quick search", async () => {
@@ -419,7 +419,7 @@ describe("Audit Log", () => {
     });
     renderWithApi(<AuditPage />, api, "/audit?decision=info&before_seq=500&limit=250");
 
-    await screen.findByRole("table", { name: "Audit Events" });
+    await screen.findByRole("list", { name: "Audit Events" });
     expect(api.listAudit).toHaveBeenCalledWith(
       expect.objectContaining({ decision: "info", before_seq: 500, limit: 250 }),
       expect.any(AbortSignal),
@@ -432,9 +432,9 @@ describe("Audit Log", () => {
     const callsBefore = (api.listAudit as ReturnType<typeof vi.fn>).mock.calls.length;
     await userEvent.type(screen.getByLabelText("Search loaded events"), "Auto-locked");
     expect((api.listAudit as ReturnType<typeof vi.fn>).mock.calls.length).toBe(callsBefore);
-    const table = screen.getByRole("table", { name: "Audit Events" });
-    expect(within(table).getByText("vault.locked")).toBeInTheDocument();
-    expect(within(table).queryByText("auth.login")).not.toBeInTheDocument();
+    const list = screen.getByRole("list", { name: "Audit Events" });
+    expect(within(list).getByText("vault.locked")).toBeInTheDocument();
+    expect(within(list).queryByText("auth.login")).not.toBeInTheDocument();
 
     // Jump to a different seq via the form.
     const beforeInput = screen.getByLabelText("Before seq #");
