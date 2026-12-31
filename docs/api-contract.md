@@ -764,9 +764,9 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   - `GET /api/v1/users` (admin) → `{ "users": UserDto[] }`
   - `PATCH /api/v1/users/:id` (admin + step-up)
     Body: `{ "role"?: "admin" | "member", "disabled"?: boolean }` → `200 OK` `{ "user": UserDto }`
-    - Changes only the fields sent, at least one. No field, or another `role`, is `422 validation_error`.
-    - `"disabled": true` ends the User's sessions and refuses every login from then on. It also blocks the User's Agents: every Agent endpoint and the forward proxy refuse their tokens (`401`, or `407` from the forward proxy), and `POST /oauth2/token` issues them none. The same transaction expires those Agents' pending Approval Requests, deletes the stored arguments and revokes their Leases. Disabling again keeps the first `disabled_at`.
-    - `"disabled": false` lets the User sign in again, and makes the unrevoked, unexpired tokens and the Grants of their enabled Agents work again. It restores no session, Approval Request or Lease.
+    - Changes only the fields sent, at least one. No field, an unknown one, an explicit `null`, another `role`, or a body that is no object is `422 validation_error` and changes nothing.
+    - `"disabled": true` ends the User's sessions and refuses every login from then on. It also blocks the User's Agents: every Agent endpoint and the forward proxy refuse their tokens (`401`, or `407` from the forward proxy), and `POST /oauth2/token` issues them none (`invalid_grant`). No surface accepts a Grant the User made, whoever owns the Agent. The same transaction expires those Agents' pending Approval Requests, deletes the stored arguments and revokes their Leases. Disabling again keeps the first `disabled_at`.
+    - `"disabled": false` lets the User sign in again, and makes the unrevoked, unexpired tokens and the Grants of their enabled Agents, and the Grants they made, work again. It restores no session, Approval Request or Lease.
     - `409 conflict`: `:id` is the caller, or no enabled admin would be left. `404`: no such User. Neither changes anything.
     - Writes a `user.updated` Audit Event in the same transaction.
   - `POST /api/v1/users/:id/reset-mfa` (admin + step-up), for a User who lost their second factor → `200 OK` `{ "user": UserDto, "changed": boolean }`
@@ -856,7 +856,7 @@ type BundleDto = {
     - `owner`: `PATCH`/`DELETE /vaults/:id`, `recovery-kit`, `members` (write), `rotate-key`.
     - `owner` | `editor`: create/patch/delete Services, Credentials, OAuth enrollment, tool sync, `POST /vaults/:id/lock`, Grants for **any** Agent, viewing/deciding Approval Requests.
     - any member: `GET /vaults`, `GET /vaults/:id/members`, `GET /vaults/:id/services`, `GET /services/:id`, `POST /vaults/:id/unlock`, and Grants for **their own** Agents only.
-    - A Grant stays effective only while its granter still holds a role entitling them to it.
+    - A Grant stays effective only while its granter is enabled and still holds a role entitling them to it.
 
 - **Real-Time Approvals SSE Stream & Live Hold Metadata:**
   - `GET /api/v1/approvals/stream` (authenticated human session; `text/event-stream`):

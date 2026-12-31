@@ -21,11 +21,14 @@ pub mod ssh;
 pub mod users;
 pub mod vaults;
 
+use std::marker::PhantomData;
+
 use axum::extract::{FromRequest, Request};
 use mast_core::*;
 use mast_store::{AgentRepo, GrantRepo, ServiceRepo, VaultMemberRepo, VaultRepo};
 use serde::Deserialize;
-use serde::de::{DeserializeOwned, Deserializer};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, Deserializer, MapAccess, Visitor};
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -89,6 +92,31 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// A `T` that is written as a JSON object. Derived structs also accept an array of their fields
+/// in order, which this refuses.
+pub struct JsonObject<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectOf<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectOf<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        let object = deserializer.deserialize_map(ObjectOf(PhantomData))?;
+        Ok(Self(object))
+    }
 }
 
 /// Resolves a Vault the caller holds a Vault Membership on, with the caller's role.

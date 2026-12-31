@@ -822,16 +822,6 @@ pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Byte
     if !constant_time_eq(computed.as_bytes(), record.code_challenge.as_bytes()) {
         return invalid_grant("PKCE verification failed");
     }
-    let agent = match state.store.get_agent_by_id(&record.agent_id).await {
-        Ok(Some(agent)) if agent.disabled_at.is_none() => agent,
-        Ok(_) => return invalid_grant("Agent is no longer available"),
-        Err(error) => return ApiError::from(error).into_response(),
-    };
-    match mast_access::agent::owner_is_enabled(&*state.store, &agent).await {
-        Ok(true) => {}
-        Ok(false) => return invalid_grant("Agent is no longer available"),
-        Err(error) => return ApiError::from(error).into_response(),
-    }
     let generated = generate_agent_token();
     let label: String = format!("oauth:{}", record.client_name)
         .chars()
@@ -839,7 +829,7 @@ pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Byte
         .collect();
     let token = AgentToken {
         id: AgentTokenId::new(),
-        agent_id: agent.id.clone(),
+        agent_id: record.agent_id.clone(),
         label,
         token_prefix: generated.prefix.clone(),
         token_hash: generated.hash.clone(),
@@ -848,17 +838,11 @@ pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Byte
         last_used_at: None,
         created_at: now,
     };
-    if let Err(error) = state.store.create_agent_token(&token).await {
-        return ApiError::from(error).into_response();
-    }
-    if let Err(error) = state
-        .audit(AuditRecord::InboundTokenIssued {
-            code: &record,
-            token: &token,
-        })
-        .await
-    {
-        return ApiError::from(error).into_response();
+    let issued = state.store.issue_agent_token_if_enabled(&token, &record);
+    match issued.await {
+        Ok(true) => {}
+        Ok(false) => return invalid_grant("Agent is no longer available"),
+        Err(error) => return ApiError::from(error).into_response(),
     }
     let mut response = Json(json!({
         "access_token": generated.plaintext.expose_secret(),

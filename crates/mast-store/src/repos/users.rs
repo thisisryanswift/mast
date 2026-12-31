@@ -279,7 +279,7 @@ impl UserRepo for SqliteStore {
         actor: &UserId,
         patch: AdminUserPatch,
         now_ms: i64,
-    ) -> MastResult<User> {
+    ) -> MastResult<(User, bool)> {
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
         let before = require_user(&mut tx, id).await?;
@@ -331,6 +331,13 @@ impl UserRepo for SqliteStore {
                 end_pending_access(&mut tx, &agent.into(), now_ms).await?;
             }
         }
+        let totp_enabled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM user_totp WHERE user_id = ? AND enabled = 1)",
+        )
+        .bind(id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         let event = AuditRecord::UserUpdated {
             actor,
             target: &user,
@@ -340,7 +347,7 @@ impl UserRepo for SqliteStore {
         .at(now_ms);
         append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)?;
-        Ok(user)
+        Ok((user, totp_enabled))
     }
 
     async fn admin_reset_user_mfa(

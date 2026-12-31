@@ -28,6 +28,9 @@ function inviteState(i: UserInviteDto, now = Date.now()): { cls: string; label: 
   return { cls: "text-ask-ink", label: "pending" };
 }
 
+/** Only the username is unique. */
+const nameOf = (u: UserDto) => `${u.display_name} (@${u.username})`;
+
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" };
 
 /** A list ruled by hairlines alone, without the box of `LoadedList`. */
@@ -205,25 +208,25 @@ function UserRow({
       {!isMe && (
         <div className="flex shrink-0 flex-wrap items-center gap-1">
           {u.role === "admin" ? (
-            <Button size="sm" variant="ghost" aria-label={`Make member: ${u.display_name}`} disabled={busy} onClick={() => onConfirm("demote")}>
+            <Button size="sm" variant="ghost" aria-label={`Make member: ${nameOf(u)}`} disabled={busy} onClick={() => onConfirm("demote")}>
               Make member
             </Button>
           ) : (
-            <Button size="sm" variant="ghost" aria-label={`Make admin: ${u.display_name}`} disabled={busy} onClick={() => onChange({ role: "admin" })}>
+            <Button size="sm" variant="ghost" aria-label={`Make admin: ${nameOf(u)}`} disabled={busy} onClick={() => onChange({ role: "admin" })}>
               Make admin
             </Button>
           )}
           {(u.totp_enabled || u.require_strong_auth) && (
-            <Button size="sm" variant="ghost" aria-label={`Reset MFA for ${u.display_name}`} disabled={busy} onClick={() => onConfirm("reset-mfa")}>
+            <Button size="sm" variant="ghost" aria-label={`Reset MFA for ${nameOf(u)}`} disabled={busy} onClick={() => onConfirm("reset-mfa")}>
               Reset MFA
             </Button>
           )}
           {disabled ? (
-            <Button size="sm" variant="ghost" aria-label={`Re-enable ${u.display_name}`} disabled={busy} loading={changing} onClick={() => onChange({ disabled: false })}>
+            <Button size="sm" variant="ghost" aria-label={`Re-enable ${nameOf(u)}`} disabled={busy} loading={changing} onClick={() => onChange({ disabled: false })}>
               Re-enable
             </Button>
           ) : (
-            <Button size="sm" variant="ghost" className="text-deny-ink hover:text-deny-ink" aria-label={`Disable ${u.display_name}`} disabled={busy} onClick={() => onConfirm("disable")}>
+            <Button size="sm" variant="ghost" className="text-deny-ink hover:text-deny-ink" aria-label={`Disable ${nameOf(u)}`} disabled={busy} onClick={() => onConfirm("disable")}>
               Disable
             </Button>
           )}
@@ -242,7 +245,7 @@ const CONFIRM: Record<UserDialog["kind"], { title: (name: string) => string; lab
   "reset-mfa": {
     title: (name) => `Reset MFA for ${name}?`,
     label: "Reset MFA",
-    body: "This disables their authenticator app (TOTP), deletes their recovery codes, clears the strong-auth requirement and signs out their active sessions. Passkeys stay registered, and their password works on its own again.",
+    body: "This disables their authenticator app (TOTP), deletes their recovery codes, clears the strong-auth login requirement and signs out their active sessions. Their Passkeys and any existing password stay unchanged. It does not re-enable a disabled account.",
   },
   disable: {
     title: (name) => `Disable ${name}?`,
@@ -273,7 +276,7 @@ function UserConfirmDialog({
   return (
     <ConfirmDialog
       open
-      title={title(user.display_name)}
+      title={title(nameOf(user))}
       confirmLabel={label}
       onClose={onClose}
       onConfirm={async (signal) => onSaved((await write(signal)).user)}

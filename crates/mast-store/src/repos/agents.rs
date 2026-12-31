@@ -36,6 +36,27 @@ pub(super) async fn end_pending_access(
     )
 }
 
+async fn insert_token(conn: &mut SqliteConnection, t: &AgentToken) -> MastResult<()> {
+    exec_done(
+        sqlx::query(
+            "INSERT INTO agent_tokens (id, agent_id, label, token_prefix, token_hash, \
+             expires_at, revoked_at, last_used_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(t.id.as_str())
+        .bind(t.agent_id.as_str())
+        .bind(&t.label)
+        .bind(&t.token_prefix)
+        .bind(&t.token_hash)
+        .bind(t.expires_at)
+        .bind(t.revoked_at)
+        .bind(t.last_used_at)
+        .bind(t.created_at)
+        .execute(conn)
+        .await,
+    )
+}
+
 #[async_trait]
 impl AgentRepo for SqliteStore {
     async fn create_agent(&self, a: &Agent) -> MastResult<()> {
@@ -171,24 +192,32 @@ impl AgentRepo for SqliteStore {
     }
 
     async fn create_agent_token(&self, t: &AgentToken) -> MastResult<()> {
-        exec_done(
-            sqlx::query(
-                "INSERT INTO agent_tokens (id, agent_id, label, token_prefix, token_hash, \
-                 expires_at, revoked_at, last_used_at, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(t.id.as_str())
-            .bind(t.agent_id.as_str())
-            .bind(&t.label)
-            .bind(&t.token_prefix)
-            .bind(&t.token_hash)
-            .bind(t.expires_at)
-            .bind(t.revoked_at)
-            .bind(t.last_used_at)
-            .bind(t.created_at)
-            .execute(self.pool())
-            .await,
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        insert_token(&mut conn, t).await
+    }
+
+    async fn issue_agent_token_if_enabled(
+        &self,
+        token: &AgentToken,
+        code: &InboundOAuthCode,
+    ) -> MastResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let enabled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM agents JOIN users ON users.id = agents.owner_user_id \
+             WHERE agents.id = ? AND agents.disabled_at IS NULL AND users.disabled_at IS NULL)",
         )
+        .bind(token.agent_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if !enabled {
+            return Ok(false);
+        }
+        insert_token(&mut tx, token).await?;
+        let event = AuditRecord::InboundTokenIssued { code, token }.at(token.created_at);
+        super::audit::append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
     }
 
     async fn get_agent_token_by_id(&self, id: &AgentTokenId) -> MastResult<Option<AgentToken>> {

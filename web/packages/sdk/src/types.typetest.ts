@@ -285,7 +285,7 @@ export const legacyLabel = (e: MastSdkError): string => legacyCodes[e.code];
 export const legacyError: MastSdkError = { name: "", message: "", status: 403, code: "forbidden", details: {} };
 
 export const legacyMe: Awaited<ReturnType<MastAdminClient["me"]>> = {
-  user: { id: "u", username: "u", display_name: "U", email: null, role: "admin", created_at: 0 },
+  user: { id: "u", username: "u", display_name: "U", email: null, role: "admin", disabled_at: null, created_at: 0 },
   step_up_valid_until: null,
 };
 

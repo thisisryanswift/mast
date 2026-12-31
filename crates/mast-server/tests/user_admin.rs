@@ -6,7 +6,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mast_core::*;
 use mast_crypto::totp_code_for_step;
 use mast_store::{
-    AdminUserPatch, AgentRepo, ApprovalRepo, AuditRepo, InboundOAuthRepo, MfaRepo, UserRepo,
+    AdminUserPatch, AgentPatch, AgentRepo, ApprovalRepo, AuditRepo, InboundOAuthRepo, MfaRepo,
+    UserRepo,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -326,7 +327,7 @@ async fn the_agents_of_a_disabled_user_are_refused_on_every_route_until_enabled_
 }
 
 #[tokio::test]
-async fn an_oauth_client_gets_no_token_for_the_agent_of_a_disabled_user() {
+async fn an_oauth_client_gets_no_token_for_a_disabled_agent_or_the_agent_of_a_disabled_user() {
     let mut h = Harness::start().await;
     h.setup_admin().await;
     let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
@@ -346,9 +347,11 @@ async fn an_oauth_client_gets_no_token_for_the_agent_of_a_disabled_user() {
     };
     store.create_inbound_oauth_client(&client).await.unwrap();
     let verifier = "v".repeat(43);
-    for (code, disabled, status) in [
-        ("first", true, StatusCode::BAD_REQUEST),
-        ("second", false, StatusCode::OK),
+    let user_path = format!("/users/{bob_id}");
+    for (code, user_disabled, agent_disabled) in [
+        ("first", true, false),
+        ("second", false, true),
+        ("third", false, false),
     ] {
         // Bob consented just before.
         let consent = InboundOAuthCode {
@@ -363,21 +366,39 @@ async fn an_oauth_client_gets_no_token_for_the_agent_of_a_disabled_user() {
             created_at: now_ms(),
         };
         store.create_inbound_oauth_code(&consent).await.unwrap();
-        h.patch(&format!("/users/{bob_id}"), json!({ "disabled": disabled }))
+        let agent_id = AgentId::from(agent.as_str());
+        let agent_patch = AgentPatch {
+            disabled: Some(agent_disabled),
+            ..Default::default()
+        };
+        let owner = UserId::from(bob_id.as_str());
+        let updated = store.update_agent(&agent_id, &owner, agent_patch, now_ms());
+        updated.await.unwrap();
+        h.patch(&user_path, json!({ "disabled": user_disabled }))
             .await
             .expect_status(StatusCode::OK);
+        let refused = user_disabled || agent_disabled;
+        let status = if refused {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::OK
+        };
         let exchange = json!({
             "grant_type": "authorization_code", "code": code, "client_id": client.client_id,
             "redirect_uri": redirect_uri, "code_verifier": verifier,
         });
         let issued = h.anonymous(Method::POST, "/oauth2/token", Some(exchange));
         let issued = issued.await.expect_status(status);
-        let tokens = store.list_tokens_for_agent(&agent.as_str().into()).await;
-        assert_eq!(tokens.unwrap().is_empty(), disabled);
-        if disabled {
+        let tokens = store.list_tokens_for_agent(&agent_id).await.unwrap();
+        assert_eq!(tokens.is_empty(), refused);
+        let issuances = events(&mut h, "oauth.inbound_token_issued").await;
+        assert_eq!(issuances.len(), tokens.len());
+        if refused {
             assert_eq!(issued["error"], "invalid_grant");
+            assert_eq!(issued.get("access_token"), None);
         }
     }
+    h.assert_audit_valid().await;
 }
 
 #[tokio::test]
@@ -410,6 +431,11 @@ async fn an_mfa_reset_leaves_the_password_and_passkeys_and_ends_every_session() 
     assert_eq!(me(&h, &bob).await, StatusCode::OK);
     let asked = log_in_as_bob(&h).await.expect_status(StatusCode::OK);
     assert_eq!(asked["mfa_required"], true);
+    // Another change to the User says so, too.
+    let same = json!({ "role": "member" });
+    let patched = h.patch(&format!("/users/{bob_id}"), same).await;
+    let patched = patched.expect_status(StatusCode::OK);
+    assert_eq!(patched["user"], before);
 
     let path = format!("/users/{bob_id}/reset-mfa");
     let reset = h.post(&path, json!({})).await;
@@ -464,6 +490,19 @@ async fn refusals_change_and_audit_nothing() {
         json!({ "role": "" }),
         // One bad field stops the other.
         json!({ "disabled": true, "role": "root" }),
+        json!({ "role": null, "disabled": true }),
+        json!({ "role": "admin", "disabled": null }),
+        json!({ "role": null }),
+        json!({ "role": 1, "disabled": true }),
+        json!({ "role": "admin", "disabled": "true" }),
+        json!({ "role": "admin", "disabled": 1 }),
+        json!({ "role": "admin", "enabled": true }),
+        // Only an object names its fields.
+        json!(["admin", false]),
+        json!(["admin", null]),
+        json!([]),
+        json!(null),
+        json!("admin"),
     ] {
         let refused = h.patch(&path, invalid.clone()).await;
         assert_eq!(
@@ -473,6 +512,12 @@ async fn refusals_change_and_audit_nothing() {
         );
         assert_eq!(refused.body["error"]["code"], "validation_error");
     }
+    // Which of the two would count depends on the parser.
+    let repeated = h.api(Method::PATCH, &path);
+    let repeated = repeated.body(r#"{"disabled":true,"disabled":false}"#);
+    h.send(repeated)
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
 
     let own = format!("/users/{alice_id}");
     for change in [

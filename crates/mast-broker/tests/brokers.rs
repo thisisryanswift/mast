@@ -11,8 +11,8 @@ use mast_crypto::{
 };
 use mast_jit::{JitApprovalHook, JitCallContext, JitResolution, RejectAskJitHook};
 use mast_store::{
-    AgentRepo, ApprovalRepo, AuditRepo, CredentialRepo, GrantRepo, ServiceRepo, SqliteStore,
-    UserRepo, VaultRepo,
+    AdminUserPatch, AgentRepo, ApprovalRepo, AuditRepo, CredentialRepo, GrantRepo, ServiceRepo,
+    SqliteStore, UserRepo, VaultMemberRepo, VaultRepo,
 };
 use serde_json::json;
 use ssh_key::{
@@ -1134,7 +1134,7 @@ async fn unmatched_connect_requires_vault_opt_in_and_validated_egress() {
         .build()
         .unwrap();
     let reply = client
-        .get(target_url)
+        .get(&target_url)
         .headers(client_headers())
         .send()
         .await
@@ -1184,6 +1184,37 @@ async fn unmatched_connect_requires_vault_opt_in_and_validated_egress() {
         headers.starts_with("http/1.1 403 "),
         "ungranted agent must not use passthrough vault: {headers}"
     );
+
+    // Nor does a Grant count while the editor who made it is disabled.
+    let editor = Fixture::create_user(&fixture.store, "editor").await;
+    let member = VaultMember {
+        vault_id: fixture.vault.id.clone(),
+        user_id: editor.clone(),
+        role: VaultMemberRole::Editor,
+        added_by_user_id: None,
+        created_at: NOW,
+        updated_at: NOW,
+    };
+    fixture.store.upsert_vault_member(&member).await.unwrap();
+    fixture.store.delete_grant(&fixture.grant.id).await.unwrap();
+    let grant = Grant {
+        id: GrantId::new(),
+        granted_by_user_id: editor.clone(),
+        ..fixture.grant.clone()
+    };
+    fixture.store.create_grant(&grant).await.unwrap();
+    for (disabled, status) in [(false, 200), (true, 403), (false, 200)] {
+        let patch = AdminUserPatch {
+            role: None,
+            disabled: Some(disabled),
+        };
+        let owner = &fixture.vault.owner_user_id;
+        let updated = fixture.store.admin_update_user(&editor, owner, patch, NOW);
+        updated.await.unwrap();
+        let reply = client.get(&target_url).headers(client_headers()).send();
+        let reply = reply.await.unwrap();
+        assert_eq!(reply.status(), status, "granter disabled = {disabled}");
+    }
 
     upstream.abort();
     proxy.abort();

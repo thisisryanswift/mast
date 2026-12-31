@@ -84,12 +84,12 @@ describe("UsersPage", () => {
 
   it("promotes at once, and demotes after a confirmation", async () => {
     const api = setup("admin", { patchUser: patching(bob()) });
-    await press("Make admin: Bob");
+    await press("Make admin: Bob (@bob)");
     expect(api.patchUser).toHaveBeenCalledWith("u2", { role: "admin" });
     expect(await within(await row("bob")).findByText("Admin")).toBeInTheDocument();
 
-    await press("Make member: Bob");
-    const dialog = await screen.findByRole("dialog", { name: "Make Bob a member?" });
+    await press("Make member: Bob (@bob)");
+    const dialog = await screen.findByRole("dialog", { name: "Make Bob (@bob) a member?" });
     expect(api.patchUser).toHaveBeenCalledTimes(1);
     await userEvent.click(within(dialog).getByRole("button", { name: "Make member" }));
     expect(api.patchUser).toHaveBeenLastCalledWith("u2", { role: "member" }, expect.any(AbortSignal));
@@ -99,18 +99,18 @@ describe("UsersPage", () => {
 
   it("disables a User after a confirmation, and re-enables them at once", async () => {
     const api = setup("admin", { patchUser: patching(bob()) });
-    await press("Disable Bob");
-    const dialog = await screen.findByRole("dialog", { name: "Disable Bob?" });
+    await press("Disable Bob (@bob)");
+    const dialog = await screen.findByRole("dialog", { name: "Disable Bob (@bob)?" });
     expect(dialog).toHaveTextContent(/immediately ends their sessions and blocks their Agents.*until you re-enable them/);
     expect(api.patchUser).not.toHaveBeenCalled();
     await userEvent.click(within(dialog).getByRole("button", { name: "Disable User" }));
     expect(api.patchUser).toHaveBeenLastCalledWith("u2", { disabled: true }, expect.any(AbortSignal));
     expect(await within(await row("bob")).findByText("Disabled")).toBeInTheDocument();
 
-    await press("Re-enable Bob");
+    await press("Re-enable Bob (@bob)");
     expect(api.patchUser).toHaveBeenLastCalledWith("u2", { disabled: false });
     await waitFor(() => expect(screen.queryByText("Disabled")).not.toBeInTheDocument());
-    expect(screen.getByRole("button", { name: "Disable Bob" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Disable Bob (@bob)" })).toBeEnabled();
   });
 
   it.each([{ totp_enabled: true }, { require_strong_auth: true }])("resets the MFA of a User with %o", async (factor) => {
@@ -118,15 +118,44 @@ describe("UsersPage", () => {
       listUsers: async () => ({ users: [user(), bob(factor)] }),
       resetUserMfa: async () => ({ user: bob(), changed: true }),
     });
-    await press("Reset MFA for Bob");
-    const dialog = await screen.findByRole("dialog", { name: "Reset MFA for Bob?" });
-    for (const effect of [/TOTP/, /recovery codes/, /strong-auth/, /signs out/, /Passkeys stay/]) {
+    await press("Reset MFA for Bob (@bob)");
+    const dialog = await screen.findByRole("dialog", { name: "Reset MFA for Bob (@bob)?" });
+    for (const effect of [/TOTP/, /recovery codes/, /strong-auth login requirement/, /signs out/]) {
       expect(dialog).toHaveTextContent(effect);
     }
+    // They may have no password, or be disabled.
+    expect(dialog).toHaveTextContent(/Passkeys and any existing password stay unchanged/);
+    expect(dialog).toHaveTextContent(/does not re-enable a disabled account/);
+    expect(dialog).not.toHaveTextContent(/password works/);
     await userEvent.click(within(dialog).getByRole("button", { name: "Reset MFA" }));
     expect(api.resetUserMfa).toHaveBeenCalledWith("u2", expect.any(AbortSignal));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Reset MFA for Bob" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Reset MFA for Bob (@bob)" })).not.toBeInTheDocument());
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("tells Users with the same display name apart", async () => {
+    const other = bob({ id: "u3", username: "bob2", totp_enabled: true });
+    const api = setup("admin", {
+      listUsers: async () => ({ users: [user(), bob({ totp_enabled: true }), other] }),
+      patchUser: patching(other),
+    });
+    await row("bob2");
+    const names = screen.getAllByRole("button").map((button) => button.getAttribute("aria-label"));
+    const actions = names.filter((name) => name?.includes("Bob"));
+    expect(actions).toHaveLength(6);
+    expect(new Set(actions).size).toBe(6);
+
+    for (const [action, title] of [
+      ["Reset MFA for Bob (@bob2)", "Reset MFA for Bob (@bob2)?"],
+      ["Disable Bob (@bob2)", "Disable Bob (@bob2)?"],
+    ] as const) {
+      await press(action);
+      const dialog = await screen.findByRole("dialog", { name: title });
+      expect(within(dialog).getByText(title)).toBeVisible();
+      await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    }
+    await press("Make admin: Bob (@bob2)");
+    expect(api.patchUser).toHaveBeenCalledExactlyOnceWith("u3", { role: "admin" });
   });
 
   it("keeps the dialog open with what the server refused", async () => {
@@ -136,8 +165,8 @@ describe("UsersPage", () => {
         throw new ApiError(409, "conflict", message);
       },
     });
-    await press("Disable Bob");
-    const dialog = await screen.findByRole("dialog", { name: "Disable Bob?" });
+    await press("Disable Bob (@bob)");
+    const dialog = await screen.findByRole("dialog", { name: "Disable Bob (@bob)?" });
     await userEvent.click(within(dialog).getByRole("button", { name: "Disable User" }));
     expect(await within(dialog).findByText(message)).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
@@ -150,7 +179,7 @@ describe("UsersPage", () => {
         throw new ApiError(404, "not_found", "user not found");
       },
     });
-    await press("Make admin: Bob");
+    await press("Make admin: Bob (@bob)");
     expect(await screen.findByText("user not found")).toBeInTheDocument();
     expect(within(await row("bob")).getByText("Member")).toBeInTheDocument();
     await waitFor(() => expect(api.listUsers).toHaveBeenCalledTimes(2));

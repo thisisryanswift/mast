@@ -4,7 +4,7 @@
  */
 import type { MastAdminClient } from "@mast/sdk";
 import type { ApiClient } from "./api";
-import type { OAuthStartRequest, OAuthStartResponse } from "./types";
+import type { OAuthStartRequest, OAuthStartResponse, PatchUserRequest, UserDto } from "./types";
 
 type Answer<F> = F extends (...args: never[]) => Promise<infer R> ? R : never;
 type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -32,6 +32,17 @@ export const mePasskeys: Same<SdkMe["passkeys"], UiMe["passkeys"] | undefined> =
 export const requests = none<Exclude<RequestDiffers, OwnSignature>>();
 // Names both clients use, so that the checks above cannot pass for want of any.
 export const compared: Shared[] = ["me", "oauthStart", "listApprovals", "putGrantRules"];
+
+export const userPatches: PatchUserRequest[] = [
+  { role: "admin" },
+  { disabled: false },
+  { role: "member", disabled: true },
+  // @ts-expect-error at least one field
+  {},
+  // @ts-expect-error `null` is no way to leave a field out
+  { role: null, disabled: true },
+];
+export const disabledAt: Same<Pick<UserDto, "disabled_at">, { disabled_at: number | null }> = true;
 
 export const unreachableMast: OAuthStartRequest = { callback_mode: "paste_redirect", prefer_dcr: true };
 export const registration = (started: OAuthStartResponse): "static" | "cimd" | "dcr" => started.registration_method;

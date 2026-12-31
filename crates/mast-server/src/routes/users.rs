@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::ApiJson;
+use super::{ApiJson, JsonObject, double_option};
 use crate::auth::{AuthUser, create_session, require_step_up, set_cookie_headers};
 use crate::dto::{user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
@@ -56,43 +56,35 @@ fn invite_token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-/// `UserDto`s as admins see them: with the state of each User's second factors.
-async fn admin_user_dtos(state: &AppState, users: &[User]) -> ApiResult<Vec<Value>> {
-    let with_totp: HashSet<UserId> = state
-        .store
-        .list_mfa_enabled_user_ids()
-        .await?
-        .into_iter()
-        .collect();
-    let dto = |user: &User| {
-        let totp = with_totp.contains(&user.id);
-        let mut dto = user_dto(user);
-        dto["mfa_enabled"] = json!(totp || user.require_strong_auth);
-        dto["totp_enabled"] = json!(totp);
-        dto["require_strong_auth"] = json!(user.require_strong_auth);
-        dto
-    };
-    Ok(users.iter().map(dto).collect())
-}
-
-async fn admin_user_dto(state: &AppState, user: User) -> ApiResult<Value> {
-    let mut dtos = admin_user_dtos(state, &[user]).await?;
-    dtos.pop().ok_or_else(ApiError::internal)
+/// The `UserDto` as admins see it: with the state of the User's second factors.
+fn admin_user_dto(user: &User, totp_enabled: bool) -> Value {
+    let mut dto = user_dto(user);
+    dto["mfa_enabled"] = json!(totp_enabled || user.require_strong_auth);
+    dto["totp_enabled"] = json!(totp_enabled);
+    dto["require_strong_auth"] = json!(user.require_strong_auth);
+    dto
 }
 
 /// `GET /api/v1/users` (admin).
 pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     require_admin(&auth)?;
     let users = state.store.list_users().await?;
-    Ok(Json(
-        json!({ "users": admin_user_dtos(&state, &users).await? }),
-    ))
+    let with_totp = state.store.list_mfa_enabled_user_ids().await?;
+    let with_totp: HashSet<UserId> = with_totp.into_iter().collect();
+    let users = users
+        .iter()
+        .map(|user| admin_user_dto(user, with_totp.contains(&user.id)));
+    Ok(Json(json!({ "users": users.collect::<Vec<_>>() })))
 }
 
+/// An explicit `null` is refused, not taken for an absent field.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchBody {
-    role: Option<String>,
-    disabled: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    role: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    disabled: Option<Option<bool>>,
 }
 
 /// `PATCH /api/v1/users/{id}` (admin + step-up): another User's role, and whether they can sign in.
@@ -100,13 +92,19 @@ pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<PatchBody>,
+    ApiJson(JsonObject(body)): ApiJson<JsonObject<PatchBody>>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&auth)?;
     require_step_up(&auth, state.step_up_window_ms)?;
+    let role = body
+        .role
+        .map(|role| parse_role(role.as_deref().unwrap_or_default()));
+    let disabled = body.disabled.map(|disabled| {
+        disabled.ok_or_else(|| ApiError::validation("disabled must be true or false"))
+    });
     let patch = AdminUserPatch {
-        role: body.role.as_deref().map(parse_role).transpose()?,
-        disabled: body.disabled,
+        role: role.transpose()?,
+        disabled: disabled.transpose()?,
     };
     if patch.role.is_none() && patch.disabled.is_none() {
         return Err(ApiError::validation("provide at least one field to update"));
@@ -117,11 +115,11 @@ pub async fn patch(
             "You cannot change the role of or disable your own account",
         ));
     }
-    let user = state
+    let (user, totp_enabled) = state
         .store
         .admin_update_user(&id, &auth.user.id, patch, now_ms())
         .await?;
-    Ok(Json(json!({ "user": admin_user_dto(&state, user).await? })))
+    Ok(Json(json!({ "user": admin_user_dto(&user, totp_enabled) })))
 }
 
 /// `POST /api/v1/users/{id}/reset-mfa` (admin + step-up), for a User who lost their second factor.
@@ -143,7 +141,7 @@ pub async fn reset_mfa(
         .admin_reset_user_mfa(&id, &auth.user.id, now_ms())
         .await?;
     Ok(Json(json!({
-        "user": admin_user_dto(&state, user).await?,
+        "user": admin_user_dto(&user, false),
         "changed": changed,
     })))
 }

@@ -15,6 +15,7 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, upgrade::Upgraded};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use mast_access::agent::grant_is_effective;
 use mast_core::*;
 use mast_store::Store;
 use rcgen::{
@@ -734,7 +735,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
     }
 
     /// Passthrough requires `unmatched_host_policy = passthrough`, Vault ownership, AND
-    /// at least one active Grant for this Agent in the Vault so ungranted Agents owned by
+    /// at least one effective Grant for this Agent in the Vault so ungranted Agents owned by
     /// the same User cannot hijack open public egress.
     async fn check_passthrough(
         &self,
@@ -760,14 +761,16 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                 },
             )
             .await?;
-        let has_active_grant = grants.iter().any(|grant| {
-            grant.revoked_at.is_none() && grant.expires_at.is_none_or(|exp| exp > now_ms)
-        });
-        if has_active_grant {
-            Ok(())
-        } else {
-            Err(ProxyFailure::forbidden("forbidden", message))
+        let store = &*self.broker.store;
+        for grant in &grants {
+            let Some(service) = store.get_service_by_id(&grant.service_id).await? else {
+                continue;
+            };
+            if grant_is_effective(store, grant, agent, vault, &service, now_ms).await? {
+                return Ok(());
+            }
         }
+        Err(ProxyFailure::forbidden("forbidden", message))
     }
 }
 

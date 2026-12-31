@@ -2,7 +2,9 @@
 
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
-use mast_core::{Agent, AgentId, AgentTokenId, Grant, MastResult, SecretString, Service, Vault};
+use mast_core::{
+    Agent, AgentId, AgentTokenId, Grant, MastResult, SecretString, Service, UserId, Vault,
+};
 use mast_crypto::{parse_agent_token_prefix, verify_agent_token};
 use mast_store::Store;
 
@@ -58,7 +60,7 @@ pub async fn verify_token<S: Store + ?Sized>(
     let Some(agent) = agent.filter(|agent| agent.disabled_at.is_none()) else {
         return deny("agent disabled or missing", Some(row.agent_id));
     };
-    if !owner_is_enabled(store, &agent).await? {
+    if !user_is_enabled(store, &agent.owner_user_id).await? {
         return deny("agent owner disabled or missing", Some(row.agent_id));
     }
     Ok(Ok(VerifiedAgent {
@@ -67,15 +69,14 @@ pub async fn verify_token<S: Store + ?Sized>(
     }))
 }
 
-/// Whether the User who owns `agent` exists and is enabled. No Agent works without one.
-pub async fn owner_is_enabled<S: Store + ?Sized>(store: &S, agent: &Agent) -> MastResult<bool> {
-    let owner = store.get_user_by_id(&agent.owner_user_id).await?;
-    Ok(owner.is_some_and(|owner| owner.disabled_at.is_none()))
+async fn user_is_enabled<S: Store + ?Sized>(store: &S, id: &UserId) -> MastResult<bool> {
+    let user = store.get_user_by_id(id).await?;
+    Ok(user.is_some_and(|user| user.disabled_at.is_none()))
 }
 
 /// Whether `grant` currently entitles `agent` to `service` in `vault`: it belongs to
-/// them, the Agent and its owner are enabled, the Grant is neither revoked nor expired, and its granter
-/// is still entitled to it.
+/// them, the Agent and its owner are enabled, the Grant is neither revoked nor expired, and its
+/// granter is enabled and still entitled to it.
 pub async fn grant_is_effective<S: Store + ?Sized>(
     store: &S,
     grant: &Grant,
@@ -90,17 +91,18 @@ pub async fn grant_is_effective<S: Store + ?Sized>(
         && agent.disabled_at.is_none()
         && grant.revoked_at.is_none()
         && grant.expires_at.is_none_or(|expiry| expiry > now_ms)
-        && owner_is_enabled(store, agent).await?
+        && user_is_enabled(store, &agent.owner_user_id).await?
         && granter_is_authorized(store, grant, agent, vault).await?)
 }
 
 /// ADR-0006 Grant entitlement: a Grant remains effective ONLY while its granter
-/// (`grant.granted_by_user_id`) still holds a live membership in `vault_members`
-/// entitling them to grant that Agent:
+/// (`grant.granted_by_user_id`) is enabled and still holds a live membership in
+/// `vault_members` entitling them to grant that Agent:
 /// - `owner` or `editor`: may grant any Agent
 /// - `member`: may grant only their own Agents (`agent.owner_user_id == granter`)
 ///
-/// Removed or demoted founders/members immediately lose Grant authority.
+/// Removed or demoted founders/members immediately lose Grant authority. Disabled Users keep
+/// their memberships, so their Grants work again once they are re-enabled.
 async fn granter_is_authorized<S: Store + ?Sized>(
     store: &S,
     grant: &Grant,
@@ -112,7 +114,8 @@ async fn granter_is_authorized<S: Store + ?Sized>(
         .await?
         .is_some_and(|member| {
             member.role.can_grant_any_agent() || agent.owner_user_id == grant.granted_by_user_id
-        }))
+        })
+        && user_is_enabled(store, &grant.granted_by_user_id).await?)
 }
 
 /// The Agent's effective Grant on `service`, whether or not the Service is enabled. This

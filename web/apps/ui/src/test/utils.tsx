@@ -105,6 +105,7 @@ export function user(over: Partial<UserDto> = {}): UserDto {
     display_name: "Admin",
     email: null,
     role: "admin",
+    disabled_at: null,
     created_at: 1_700_000_000_000,
     ...over,
   };

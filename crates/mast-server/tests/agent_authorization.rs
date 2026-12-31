@@ -1,6 +1,6 @@
 //! Every Agent-facing surface makes the same access decision: the Axum routes, the MCP
-//! gateway called directly, the HTTP broker called directly, and the CONNECT proxy
-//! listener. Each case changes one fact and is checked against all of them.
+//! gateway called directly, the HTTP broker called directly, the CONNECT proxy
+//! listener, and SSH signing. Each case changes one fact and is checked against all of them.
 
 use std::sync::Arc;
 
@@ -14,6 +14,8 @@ use mast_mcp::McpHttpRequest;
 use mast_server::{AppState, ServerConfig};
 use mast_store::*;
 use serde_json::json;
+
+const SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyoQOmbsFI4Oym0wkeuL70/J2ECo90BRdVL agent@example.test";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
@@ -43,7 +45,7 @@ impl Verdict {
 }
 
 /// The rows a request depends on, before they are stored. By default `alice` owns the
-/// Agent, and `bob` owns the Vault and granted her Agent both of its Services.
+/// Agent, and `bob` owns the Vault and granted her Agent all of its Services.
 struct Rows {
     alice: User,
     bob: User,
@@ -55,8 +57,8 @@ struct Rows {
     agent: Agent,
     token: AgentToken,
     vault: Vault,
-    services: [Service; 2],
-    grants: [Grant; 2],
+    services: [Service; 3],
+    grants: [Grant; 3],
     /// What the client presents.
     presented: String,
 }
@@ -124,6 +126,11 @@ impl Rows {
         let services = [
             service("mcp", ServiceKind::McpRemote, "/mcp"),
             service("api", ServiceKind::HttpUpstream, ""),
+            Service {
+                auth_mode: AuthMode::SshCa,
+                upstream_url: Some("ssh://bastion.example.test:22".into()),
+                ..service("bastion", ServiceKind::SshTarget, "")
+            },
         ];
         let grants = services.each_ref().map(|service| Grant {
             id: GrantId::new(),
@@ -193,13 +200,16 @@ impl Rows {
         }
         store.create_agent(&self.agent).await.unwrap();
         store.create_agent_token(&self.token).await.unwrap();
-        for (service, grant) in self.services.iter().zip(&self.grants) {
+        let capabilities = ["GET /widgets", "GET /widgets", "ssh:sign"];
+        for ((service, grant), capability) in
+            self.services.iter().zip(&self.grants).zip(capabilities)
+        {
             store.create_service(service).await.unwrap();
             store.create_grant(grant).await.unwrap();
             let rule = PolicyRule {
                 id: PolicyRuleId::new(),
                 grant_id: grant.id.clone(),
-                capability: "GET /widgets".into(),
+                capability: capability.into(),
                 effect: PolicyEffect::Allow,
                 constraints_json: "{}".into(),
                 priority: 0,
@@ -221,89 +231,127 @@ async fn upstream() -> String {
     base
 }
 
+/// Every surface, serving the same store.
+struct Surfaces {
+    state: AppState,
+    base: String,
+    proxy: String,
+}
+
+impl Surfaces {
+    async fn serve(rows: &Rows) -> Self {
+        let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
+        rows.store(&store).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = AppState::new(store, Key256::generate(), ServerConfig::new(&base)).unwrap();
+        state.keyring.unlock(&rows.vault, Key256::generate());
+        let bastion = &rows.services[2];
+        let guard = state.credentials.lock(&bastion.id).await;
+        let ca = state
+            .ssh_broker
+            .generate_and_store_ca(&guard, bastion, now_ms());
+        ca.await.unwrap();
+        drop(guard);
+        tokio::spawn(mast_server::serve(listener, state.clone()));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let mitm = Arc::new(MitmProxyServer::new(
+            state.http_broker.clone(),
+            Arc::new(MitmCa::generate().unwrap()),
+        ));
+        tokio::spawn(mitm.serve(proxy_listener));
+        Self { state, base, proxy }
+    }
+}
+
 /// The decision of each surface for one stored set of rows.
 async fn verdicts(rows: &Rows) -> Vec<(&'static str, Verdict)> {
-    let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
-    rows.store(&store).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let state = AppState::new(store, Key256::generate(), ServerConfig::new(&base)).unwrap();
-    state.keyring.unlock(&rows.vault, Key256::generate());
-    tokio::spawn(mast_server::serve(listener, state.clone()));
-    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = format!("http://{}", proxy_listener.local_addr().unwrap());
-    let mitm = Arc::new(MitmProxyServer::new(
-        state.http_broker.clone(),
-        Arc::new(MitmCa::generate().unwrap()),
-    ));
-    tokio::spawn(mitm.serve(proxy_listener));
+    Surfaces::serve(rows).await.verdicts(rows).await
+}
 
-    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
-    let bearer = format!("Bearer {}", rows.presented);
-    let client = reqwest::Client::new();
-    let mcp_route = client
-        .post(format!("{base}/mcp/u/bob/team/mcp"))
-        .header(AUTHORIZATION, &bearer)
-        .body(ping.clone())
-        .send();
-    let proxy_route = client
-        .get(format!("{base}/proxy/u/bob/team/api/widgets"))
-        .header(AUTHORIZATION, &bearer)
-        .send();
-    let proxied = reqwest::Client::builder()
-        .proxy(
-            reqwest::Proxy::http(proxy)
-                .unwrap()
-                .basic_auth(&rows.presented, "team"),
-        )
-        .build()
-        .unwrap()
-        .get("http://api.widgets.test/widgets")
-        .send();
+impl Surfaces {
+    async fn verdicts(&self, rows: &Rows) -> Vec<(&'static str, Verdict)> {
+        let Self { state, base, proxy } = self;
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
+        let bearer = format!("Bearer {}", rows.presented);
+        let client = reqwest::Client::new();
+        let mcp_route = client
+            .post(format!("{base}/mcp/u/bob/team/mcp"))
+            .header(AUTHORIZATION, &bearer)
+            .body(ping.clone())
+            .send();
+        let proxy_route = client
+            .get(format!("{base}/proxy/u/bob/team/api/widgets"))
+            .header(AUTHORIZATION, &bearer)
+            .send();
+        let ssh_route = client
+            .post(format!(
+                "{base}/api/v1/services/{}/ssh/sign",
+                rows.services[2].id
+            ))
+            .header(AUTHORIZATION, &bearer)
+            .json(&json!({ "public_key": SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 60 }))
+            .send();
+        let proxied = reqwest::Client::builder()
+            .proxy(
+                reqwest::Proxy::http(proxy)
+                    .unwrap()
+                    .basic_auth(&rows.presented, "team"),
+            )
+            .build()
+            .unwrap()
+            .get("http://api.widgets.test/widgets")
+            .send();
 
-    let mut headers = HeaderMap::new();
-    headers.insert(AUTHORIZATION, bearer.parse().unwrap());
-    let gateway = state.gateway.handle_streamable_http(McpHttpRequest {
-        method: Method::POST,
-        service_id: rows.services[0].id.clone(),
-        endpoint_path: "/mcp/team/mcp".into(),
-        headers,
-        body: ping.into(),
-        now_ms: now_ms(),
-    });
-    let broker = state.http_broker.broker_http_request(BrokerHttpRequest {
-        agent_id: rows.agent.id.clone(),
-        service_id: rows.services[1].id.clone(),
-        method: Method::GET,
-        raw_path: "/widgets".into(),
-        query: None,
-        headers: HeaderMap::new(),
-        body: Bytes::new(),
-        now_ms: now_ms(),
-    });
-    vec![
-        (
-            "/mcp route",
-            Verdict::from_status(mcp_route.await.unwrap().status()),
-        ),
-        (
-            "/proxy route",
-            Verdict::from_status(proxy_route.await.unwrap().status()),
-        ),
-        (
-            "CONNECT proxy",
-            Verdict::from_status(proxied.await.unwrap().status()),
-        ),
-        (
-            "MCP gateway",
-            Verdict::from_result(gateway.await.map(|r| (r.status, ()))),
-        ),
-        // Authenticated by its caller, so it only decides Grants.
-        (
-            "HTTP broker",
-            Verdict::from_result(broker.await.map(|r| (r.status, ()))),
-        ),
-    ]
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, bearer.parse().unwrap());
+        let gateway = state.gateway.handle_streamable_http(McpHttpRequest {
+            method: Method::POST,
+            service_id: rows.services[0].id.clone(),
+            endpoint_path: "/mcp/team/mcp".into(),
+            headers,
+            body: ping.into(),
+            now_ms: now_ms(),
+        });
+        let broker = state.http_broker.broker_http_request(BrokerHttpRequest {
+            agent_id: rows.agent.id.clone(),
+            service_id: rows.services[1].id.clone(),
+            method: Method::GET,
+            raw_path: "/widgets".into(),
+            query: None,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            now_ms: now_ms(),
+        });
+        vec![
+            (
+                "/mcp route",
+                Verdict::from_status(mcp_route.await.unwrap().status()),
+            ),
+            (
+                "/proxy route",
+                Verdict::from_status(proxy_route.await.unwrap().status()),
+            ),
+            (
+                "SSH signing",
+                Verdict::from_status(ssh_route.await.unwrap().status()),
+            ),
+            (
+                "CONNECT proxy",
+                Verdict::from_status(proxied.await.unwrap().status()),
+            ),
+            (
+                "MCP gateway",
+                Verdict::from_result(gateway.await.map(|r| (r.status, ()))),
+            ),
+            // Authenticated by its caller, so it only decides Grants.
+            (
+                "HTTP broker",
+                Verdict::from_result(broker.await.map(|r| (r.status, ()))),
+            ),
+        ]
+    }
 }
 
 type Case = (&'static str, fn(&mut Rows));
@@ -392,6 +440,14 @@ async fn every_surface_refuses_an_ineffective_grant() {
                 r.carol_role = Some(VaultMemberRole::Member);
                 r.granted_by(&r.carol.id.clone());
             }),
+            ("granting editor disabled", |r| {
+                r.carol_role = Some(VaultMemberRole::Editor);
+                r.carol.disabled_at = Some(now_ms() - 1);
+                r.granted_by(&r.carol.id.clone());
+            }),
+            ("granting vault owner disabled", |r| {
+                r.bob.disabled_at = Some(now_ms() - 1);
+            }),
             ("agent owner granted themselves from outside", |r| {
                 r.granted_by(&r.alice.id.clone());
             }),
@@ -401,6 +457,34 @@ async fn every_surface_refuses_an_ineffective_grant() {
         ],
     )
     .await;
+}
+
+/// The Agent's owner stays enabled and the granter stays an editor throughout.
+#[tokio::test]
+async fn every_surface_refuses_a_grant_while_its_granter_is_disabled() {
+    let mut rows = Rows::new(&upstream().await);
+    rows.carol_role = Some(VaultMemberRole::Editor);
+    rows.granted_by(&rows.carol.id.clone());
+    let surfaces = Surfaces::serve(&rows).await;
+    for (disabled, expected) in [
+        (false, Verdict::Allowed),
+        (true, Verdict::Unauthorized),
+        (false, Verdict::Allowed),
+    ] {
+        let patch = AdminUserPatch {
+            role: None,
+            disabled: Some(disabled),
+        };
+        let store = &surfaces.state.store;
+        let updated = store.admin_update_user(&rows.carol.id, &rows.bob.id, patch, now_ms());
+        updated.await.unwrap();
+        for (surface, verdict) in surfaces.verdicts(&rows).await {
+            assert_eq!(
+                verdict, expected,
+                "granter disabled = {disabled}: {surface}"
+            );
+        }
+    }
 }
 
 /// The broker trusts its caller's Agent ID, but not that the Agent is still enabled.

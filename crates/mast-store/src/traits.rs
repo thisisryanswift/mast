@@ -126,7 +126,7 @@ pub trait UserRepo: Send + Sync {
     /// Updates the User and appends `user.updated`. If they are disabled now or were until now,
     /// also ends all their sessions, expires the pending Approval Requests of their Agents and
     /// revokes those Agents' Leases. All in one `BEGIN IMMEDIATE` transaction. Returns the User as
-    /// stored. Disabling again keeps the first `disabled_at`.
+    /// stored, and whether they have TOTP enabled. Disabling again keeps the first `disabled_at`.
     ///
     /// Fails with `NotFound`, or with `Conflict` if no enabled admin would be left, changing
     /// nothing.
@@ -136,11 +136,11 @@ pub trait UserRepo: Send + Sync {
         actor: &UserId,
         patch: AdminUserPatch,
         now_ms: i64,
-    ) -> MastResult<User>;
+    ) -> MastResult<(User, bool)>;
     /// Deletes the User's TOTP secret, recovery codes and sessions, clears
     /// `require_strong_auth`, and appends `mfa.reset_by_admin`, all in one `BEGIN IMMEDIATE`
-    /// transaction. Passkeys stay. Returns the User as stored, and whether there was a TOTP
-    /// secret or policy to remove. Fails with `NotFound`, changing nothing.
+    /// transaction. Passkeys stay. Returns the User as stored, who has no TOTP then, and whether
+    /// there was a TOTP secret or policy to remove. Fails with `NotFound`, changing nothing.
     async fn admin_reset_user_mfa(
         &self,
         id: &UserId,
@@ -468,6 +468,14 @@ pub trait AgentRepo: Send + Sync {
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool>;
 
     async fn create_agent_token(&self, token: &AgentToken) -> MastResult<()>;
+    /// Exchanges the consumed `code` for `token`: stores the token and appends
+    /// `oauth.inbound_token_issued` in one `BEGIN IMMEDIATE` transaction. Returns `false`, having
+    /// stored neither, unless the token's Agent and the User who owns it are enabled then.
+    async fn issue_agent_token_if_enabled(
+        &self,
+        token: &AgentToken,
+        code: &InboundOAuthCode,
+    ) -> MastResult<bool>;
     async fn get_agent_token_by_id(&self, id: &AgentTokenId) -> MastResult<Option<AgentToken>>;
     /// Returns the token row for `token_prefix` as stored (including revoked/expired);
     /// the caller must constant-time compare `token_hash` and check revocation/expiry.

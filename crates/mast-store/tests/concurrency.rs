@@ -302,3 +302,109 @@ async fn an_edit_snapshot_never_mixes_two_states_of_a_service() {
     }
     assert!(before > 0 && after > 0, "{before} before, {after} after");
 }
+
+fn oauth_token(f: &Fixture, n: u8) -> (AgentToken, InboundOAuthCode) {
+    let token = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: f.agent.id.clone(),
+        label: "oauth:App".into(),
+        token_prefix: format!("mast_ag_{n:04}"),
+        token_hash: vec![n; 64],
+        expires_at: Some(FAR_FUTURE),
+        revoked_at: None,
+        last_used_at: None,
+        created_at: T0,
+    };
+    let code = InboundOAuthCode {
+        code_hash: vec![n; 32],
+        client_id: "client".into(),
+        client_name: "App".into(),
+        agent_id: f.agent.id.clone(),
+        user_id: f.user.id.clone(),
+        redirect_uri: "https://app.example.test/cb".into(),
+        code_challenge: "c".into(),
+        expires_at: FAR_FUTURE,
+        created_at: T0,
+    };
+    (token, code)
+}
+
+/// The numbers of the events of `event_type`.
+async fn seqs(s: &SqliteStore, event_type: &str) -> Vec<i64> {
+    let events = s.list_all_audit_events_ordered().await.unwrap();
+    assert_valid_chain(&events);
+    let events = events.iter().filter(|e| e.event_type == event_type);
+    events.map(|event| event.seq).collect()
+}
+
+/// The issuance starts while both are still enabled as far as it can read, and waits for the
+/// write lock of whoever disables one.
+#[tokio::test]
+async fn no_token_is_issued_once_a_disable_that_was_first_to_write_commits() {
+    for (disabled, issues) in [
+        (Some("users"), false),
+        (Some("agents"), false),
+        (None, true),
+    ] {
+        let db = TempDb::new();
+        let s = SqliteStore::connect(&db.url()).await.unwrap();
+        let raw = sqlx::SqlitePool::connect(&db.url()).await.unwrap();
+        let f = fixture(&s, "alice").await;
+        let (token, code) = oauth_token(&f, 1);
+        let mut writer = raw.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        if let Some(table) = disabled {
+            sqlx::query(&format!("UPDATE {table} SET disabled_at = 1"))
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+        }
+        let mut issue = Box::pin(s.issue_agent_token_if_enabled(&token, &code));
+        let waited = tokio::time::timeout(Duration::from_millis(100), &mut issue).await;
+        assert!(waited.is_err(), "it has to wait for the write lock");
+        writer.commit().await.unwrap();
+
+        assert_eq!(issue.await.unwrap(), issues, "{disabled:?}");
+        let stored = s.list_tokens_for_agent(&f.agent.id).await.unwrap();
+        assert_eq!(stored.len(), usize::from(issues), "{disabled:?}");
+        let issued = seqs(&s, "oauth.inbound_token_issued").await;
+        assert_eq!(issued.len(), usize::from(issues), "{disabled:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_issuance_that_races_a_disable_comes_before_it_or_stores_nothing() {
+    for round in 0..20 {
+        let db = TempDb::new();
+        let s = SqliteStore::connect(&db.url()).await.unwrap();
+        let f = fixture(&s, "alice").await;
+        let tokens: Vec<_> = (0..4).map(|n| oauth_token(&f, n)).collect();
+        let issuers: Vec<_> = tokens
+            .into_iter()
+            .map(|(token, code)| {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let issued = s.issue_agent_token_if_enabled(&token, &code).await;
+                    issued.unwrap()
+                })
+            })
+            .collect();
+        let patch = AdminUserPatch {
+            role: None,
+            disabled: Some(true),
+        };
+        let admin = UserId::new();
+        s.admin_update_user(&f.user.id, &admin, patch, T0)
+            .await
+            .unwrap();
+        let mut issued = 0;
+        for issuer in issuers {
+            issued += usize::from(issuer.await.unwrap());
+        }
+        let stored = s.list_tokens_for_agent(&f.agent.id).await.unwrap();
+        assert_eq!(stored.len(), issued, "round {round}");
+        let events = seqs(&s, "oauth.inbound_token_issued").await;
+        assert_eq!(events.len(), issued, "round {round}");
+        let disabled = seqs(&s, "user.updated").await[0];
+        assert!(events.iter().all(|seq| *seq < disabled), "round {round}");
+    }
+}

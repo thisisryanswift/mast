@@ -612,14 +612,9 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             return Ok(None);
         };
         let grant = authorize_service(self.store, &agent, &vault, &service, now).await?;
-        let Some(grant) = grant.filter(|grant| grant.id == self.call.grant.id) else {
-            return Ok(None);
-        };
-        // The claim of a Lease requires this, too.
-        let granter = self.store.get_user_by_id(&grant.granted_by_user_id).await?;
-        Ok(granter
-            .is_some_and(|user| user.disabled_at.is_none())
-            .then_some(Access {
+        Ok(grant
+            .filter(|grant| grant.id == self.call.grant.id)
+            .map(|grant| Access {
                 agent,
                 vault,
                 service,
