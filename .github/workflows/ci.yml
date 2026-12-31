@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  RUSTFLAGS: -D warnings -C linker=clang -C link-arg=-fuse-ld=lld
 
 jobs:
   ci:
@@ -30,6 +30,18 @@ jobs:
       - name: Enable corepack (pnpm from packageManager)
         run: corepack enable
 
+      - name: Resolve pnpm store directory
+        id: pnpm-store
+        working-directory: web
+        run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.dir }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('web/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
       - name: Web — install, typecheck, test, build
         working-directory: web
         run: |
@@ -38,9 +50,14 @@ jobs:
           pnpm test
           pnpm build
 
+      - name: Install clang and lld for faster Rust linking
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - uses: taiki-e/install-action@nextest
 
       - uses: Swatinem/rust-cache@v2
 
@@ -50,8 +67,10 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: cargo test
-        run: cargo test --workspace
+      - name: cargo test (nextest + doctests)
+        run: |
+          cargo nextest run --workspace --no-fail-fast
+          cargo test --workspace --doc
 
       - name: Demo smoke test
         run: ./scripts/demo.sh --smoke

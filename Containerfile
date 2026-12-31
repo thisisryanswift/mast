@@ -27,7 +27,7 @@ RUN pnpm build
 # --- 2. Rust binary --------------------------------------------------------------
 FROM docker.io/library/rust:1-bookworm AS build
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake clang pkg-config \
+    && apt-get install -y --no-install-recommends cmake clang lld pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -36,9 +36,17 @@ COPY --from=web /src/web/apps/ui/dist web/apps/ui/dist
 RUN --mount=type=cache,id=mast-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=mast-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=mast-cargo-target,target=/src/target,sharing=locked \
-    cargo clean --release --workspace \
-    && cargo build --release --locked -p mast \
-    && install -m 0755 target/release/mast /usr/local/bin/mast
+    set -eu; \
+    RUST_HASH=$( { sha256sum Cargo.toml Cargo.lock; find crates -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum | cut -d' ' -f1 ); \
+    if [ -f /src/target/.mast-crates.sha256 ] && [ "$(cat /src/target/.mast-crates.sha256)" = "$RUST_HASH" ]; then \
+        cargo clean --release -p mast-server -p mast; \
+    else \
+        rm -f /src/target/.mast-crates.sha256; \
+        cargo clean --release --workspace; \
+    fi; \
+    RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld" cargo build --release --locked -p mast; \
+    printf '%s\n' "$RUST_HASH" > /src/target/.mast-crates.sha256; \
+    install -m 0755 target/release/mast /usr/local/bin/mast
 
 # --- 3. Runtime ------------------------------------------------------------------
 FROM docker.io/library/debian:bookworm-slim
