@@ -696,6 +696,7 @@ export type AgentListResponse = { agents: AgentDto[] };
 export type AgentResponse = { agent: AgentDto };
 
 export type CreateAgentRequest = { slug: string; display_name: string; description?: string };
+export type PatchAgentRequest = { display_name?: string; description?: string; disabled?: boolean };
 export type MintTokenRequest = { label: string; expires_at?: number | null };
 export type MintTokenResponse = { token: AgentTokenDto; plaintext_token: string };
 

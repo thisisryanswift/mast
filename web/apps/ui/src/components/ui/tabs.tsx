@@ -64,9 +64,19 @@ export function Tabs<K extends string>({
   );
 }
 
-export function TabPanel({ idBase, k, children }: { idBase: string; k: string; children: ReactNode }) {
+export function TabPanel({
+  idBase,
+  k,
+  className,
+  children,
+}: {
+  idBase: string;
+  k: string;
+  className?: string;
+  children: ReactNode;
+}) {
   return (
-    <div role="tabpanel" id={`${idBase}-panel-${k}`} aria-labelledby={`${idBase}-tab-${k}`}>
+    <div role="tabpanel" id={`${idBase}-panel-${k}`} aria-labelledby={`${idBase}-tab-${k}`} className={className}>
       {children}
     </div>
   );

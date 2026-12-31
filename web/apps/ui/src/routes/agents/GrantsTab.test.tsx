@@ -498,13 +498,14 @@ describe("Grants — restoring", () => {
     );
   });
 
-  it("revokes without conditions", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("revokes without conditions after dialog confirmation", async () => {
     const { api } = twoGrants({ api: { patchGrant: async () => ({ grant: revoked }) } });
     await openGrant("github");
     await userEvent.click(screen.getByRole("button", { name: /revoke grant/i }));
-    expect(api.patchGrant).toHaveBeenCalledWith("g1", { revoked: true });
-    vi.restoreAllMocks();
+    expect(api.patchGrant).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "Revoke Grant?" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Revoke Grant" }));
+    expect(api.patchGrant).toHaveBeenCalledWith("g1", { revoked: true }, expect.any(AbortSignal));
   });
 });
 
@@ -609,9 +610,12 @@ describe("Grants — choosing a Service", () => {
     expect(screen.getByRole("option", { name: "GitHub" })).toBeInTheDocument();
   });
 
-  it("starts with the Service named in the URL", async () => {
-    open("/agents?tab=policies&service_id=01SVC", async (id) => ({ services: id === "v-work" ? [] : [service()] }));
+  it("starts with the Agent and Service named in the URL", async () => {
+    open("/agents?tab=policies&agent_id=01MINE&service_id=01SVC", async (id) => ({
+      services: id === "v-work" ? [] : [service()],
+    }));
     await screen.findByRole("option", { name: "GitHub" });
+    expect(screen.getByLabelText("Agent")).toHaveValue("01MINE");
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
   });
 });

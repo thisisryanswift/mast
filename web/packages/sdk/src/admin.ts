@@ -174,6 +174,9 @@ export class MastAdminClient {
   listAgents() {
     return this.#get<T.AgentListResponse>("/agents");
   }
+  patchAgent(agentId: string, b: T.PatchAgentRequest) {
+    return this.#patch<T.AgentResponse>(`/agents/${enc(agentId)}`, b);
+  }
   mintToken(agentId: string, label: string, expires_at: number | null = null) {
     return this.#post<T.MintTokenResponse>(`/agents/${enc(agentId)}/tokens`, {
       label,

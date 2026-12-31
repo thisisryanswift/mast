@@ -128,13 +128,20 @@ describe("MastAdminClient", () => {
     await c.syncTools("s1");
     await c.previewPolicy("s1", { grant_id: "g1", rules: [] });
     await c.patchGrant("g1", { revoked: false, expected_grant_revision: "rev", expected_service_revision: "s" });
+    await c.patchAgent("a1", { display_name: "Ops Bot", description: "Updated", disabled: true });
     expect(fetch.mock.calls.map(([url, init]) => `${init!.method} ${url}`)).toEqual([
       `GET ${BASE}/api/v1/services/s1/presets`,
       `GET ${BASE}/api/v1/services/s1/presets?grant_id=g1&preset=read_ask`,
       `POST ${BASE}/api/v1/services/s1/tools/sync`,
       `POST ${BASE}/api/v1/services/s1/policy-preview`,
       `PATCH ${BASE}/api/v1/grants/g1`,
+      `PATCH ${BASE}/api/v1/agents/a1`,
     ]);
+    expect(JSON.parse(fetch.mock.calls[5]![1]!.body as string)).toEqual({
+      display_name: "Ops Bot",
+      description: "Updated",
+      disabled: true,
+    });
   });
 
   /** A whole answer of the preview endpoint. */

@@ -1,34 +1,35 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Download, Inbox, KeyRound, Plus, ShieldCheck, Trash2, UserRoundPlus, XCircle } from "lucide-react";
-import { ActionForm } from "@/components/ActionForm";
-import { LoadedList } from "@/components/Loaded";
+import { Download, Inbox, Plus, ShieldCheck, UserRoundPlus, XCircle } from "lucide-react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
-import { ShownOnceDialog } from "@/components/ShownOnceDialog";
 import { EffectChip } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
-import { Dialog } from "@/components/ui/dialog";
-import { Input, Field } from "@/components/ui/input";
+import { Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
-import { Tabs } from "@/components/ui/tabs";
+import { TabPanel, Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
-import { useAction, useResource } from "@/lib/hooks";
+import { cn } from "@/lib/cn";
+import { useResource } from "@/lib/hooks";
 import { ApiError, errorMessage } from "@/lib/api";
-import { relativeTime, slugify } from "@/lib/format";
+import { relativeTime } from "@/lib/format";
 import { groupByVault } from "@/lib/services";
 import { loadVaultServicesSettled } from "@/lib/useVaultServices";
 import { vaultDisplayLabel } from "@/lib/vaults";
 import { asNewRules } from "@/lib/policy";
-import type { AgentDto, AgentTokenDto, DirectoryAgentDto, GrantDto, PatchGrantRequest, ServiceDto } from "@/lib/types";
+import type { DirectoryAgentDto, GrantDto, PatchGrantRequest, ServiceDto } from "@/lib/types";
+import { AgentsTab } from "./AgentsTab";
 import { PolicyEditor, type EvaluateDraft, type PolicyDraft } from "./PolicyEditor";
 import { RestoreDialog } from "./RestoreDialog";
 
 export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | "grants" }) {
+  const api = useApi();
   const [params, setParams] = useSearchParams();
+  const tabIdBase = useId();
   const paramTab = params.get("tab");
   const tab: "agents" | "grants" =
     paramTab === "policies" || paramTab === "grants"
@@ -37,30 +38,91 @@ export function AgentsPage({ initialTab = "agents" }: { initialTab?: "agents" | 
         ? "agents"
         : initialTab;
   const draft = useDraftGuard();
+  const [creatingAgent, setCreatingAgent] = useState(false);
+  const [caBusy, setCaBusy] = useState(false);
+  const [caError, setCaError] = useState<string | null>(null);
+
+  const downloadCaCert = async () => {
+    setCaBusy(true);
+    setCaError(null);
+    try {
+      const pem = await api.downloadCaCert();
+      if (typeof URL.createObjectURL === "function") {
+        const href = URL.createObjectURL(new Blob([pem], { type: "application/x-pem-file" }));
+        const a = Object.assign(document.createElement("a"), { href, download: "mast-proxy-ca.pem" });
+        a.click();
+        URL.revokeObjectURL(href);
+      }
+    } catch (e) {
+      setCaError(
+        e instanceof ApiError && e.status === 404
+          ? "The HTTPS CONNECT MITM proxy is disabled (start the server with --proxy-bind)."
+          : errorMessage(e),
+      );
+    } finally {
+      setCaBusy(false);
+    }
+  };
+
+  const isIdentities = tab === "agents";
+
   return (
-    <>
-      <PageHeader
-        plate="compass"
-        title="Agents"
-        description="Agent identities, revocable tokens, and Service Grants."
-      />
-      <Tabs
-        className="mb-5"
-        items={[
-          { key: "agents", label: "Identities" },
-          { key: "grants", label: "Policies" },
-        ]}
-        value={tab}
-        onChange={(t) => {
-          if (t === tab || !draft.mayDiscard()) return;
-          setParams(
-            t === "grants" ? { tab: "policies" } : initialTab === "grants" ? { tab: "identities" } : {},
-            { replace: true },
-          );
-        }}
-      />
-      {tab === "agents" ? <AgentsTab /> : <GrantsTab draft={draft} />}
-    </>
+    <div className={cn(isIdentities && "lg:flex lg:h-[calc(100dvh-5rem)] lg:flex-col")}>
+      <div className="shrink-0">
+        <PageHeader
+          plate="compass"
+          title="Agents"
+          description="Agent identities, revocable tokens, and Service Grants."
+          actions={
+            isIdentities ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  title="Root CA PEM for agent hosts routing HTTPS through MAST's CONNECT proxy"
+                  onClick={downloadCaCert}
+                  loading={caBusy}
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden /> Download MITM CA Cert
+                </Button>
+                <Button variant="primary" onClick={() => setCreatingAgent(true)}>
+                  <Plus className="h-4 w-4 shrink-0" aria-hidden /> New Agent
+                </Button>
+              </div>
+            ) : undefined
+          }
+        />
+        {isIdentities && caError && (
+          <Alert tone="warning" className="mb-4">
+            {caError}
+          </Alert>
+        )}
+        {/* Desktop uses the expanded Agents sub-nav in the sidebar; mobile shows horizontal tabs. */}
+        <Tabs
+          idBase={tabIdBase}
+          className="mb-5 md:hidden"
+          items={[
+            { key: "agents", label: "Identities" },
+            { key: "grants", label: "Policies" },
+          ]}
+          value={tab}
+          onChange={(t) => {
+            if (t === tab || !draft.mayDiscard()) return;
+            setParams(
+              t === "grants" ? { tab: "policies" } : initialTab === "grants" ? { tab: "identities" } : {},
+              { replace: true },
+            );
+          }}
+        />
+      </div>
+      <TabPanel idBase={tabIdBase} k={tab} className={cn(isIdentities && "flex min-h-0 flex-1 flex-col")}>
+        {isIdentities ? (
+          <AgentsTab creating={creatingAgent} onCreating={setCreatingAgent} />
+        ) : (
+          <GrantsTab draft={draft} />
+        )}
+      </TabPanel>
+    </div>
   );
 }
 
@@ -109,249 +171,6 @@ type Notice = { target: string; label: string } & (
   | { kind: "error"; message: string }
 );
 
-function tokenState(t: AgentTokenDto): { tone: "allow" | "deny" | "ask"; label: string } {
-  if (t.revoked_at) return { tone: "deny", label: "revoked" };
-  if (t.expires_at && t.expires_at < Date.now()) return { tone: "ask", label: "expired" };
-  return { tone: "allow", label: "active" };
-}
-
-/** Save MAST's MITM proxy root CA (PEM) for agent hosts using the HTTPS CONNECT proxy. */
-function CaCertButton() {
-  const api = useApi();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const download = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const pem = await api.downloadCaCert();
-      if (typeof URL.createObjectURL === "function") {
-        const href = URL.createObjectURL(new Blob([pem], { type: "application/x-pem-file" }));
-        const a = Object.assign(document.createElement("a"), { href, download: "mast-proxy-ca.pem" });
-        a.click();
-        URL.revokeObjectURL(href);
-      }
-    } catch (e) {
-      setError(
-        e instanceof ApiError && e.status === 404
-          ? "The HTTPS CONNECT MITM proxy is disabled (start the server with --proxy-bind)."
-          : errorMessage(e),
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <span className="flex flex-col items-start gap-1">
-      <Button
-        size="sm"
-        variant="outline"
-        title="Root CA PEM for agent hosts routing HTTPS through MAST's CONNECT proxy"
-        onClick={download}
-        loading={busy}
-      >
-        <Download className="h-3.5 w-3.5" /> Download MITM CA Cert
-      </Button>
-      {error && <span role="alert" className="max-w-xs text-[11px] text-ask-ink">{error}</span>}
-    </span>
-  );
-}
-
-function AgentsTab() {
-  const api = useApi();
-  const agents = useResource(() => api.listAgents().then((r) => r.agents), []);
-  const [creating, setCreating] = useState(false);
-  const [minting, setMinting] = useState<AgentDto | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const revoke = async (a: AgentDto, t: AgentTokenDto) => {
-    if (!confirm(`Revoke token “${t.label}” (${t.token_prefix}…)? Agents using it will be rejected immediately.`)) return;
-    setError(null);
-    try {
-      await api.revokeToken(a.id, t.id);
-      await agents.reload();
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
-
-  const remove = async (a: AgentDto) => {
-    if (!confirm(`Delete Agent “${a.display_name}” and revoke all its tokens and Grants?`)) return;
-    setError(null);
-    try {
-      await api.deleteAgent(a.id);
-      agents.setData((l) => l?.filter((x) => x.id !== a.id));
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
-
-  return (
-    <>
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <CaCertButton />
-        <Button variant="primary" onClick={() => setCreating(true)}>
-          <Plus className="h-4 w-4" /> New Agent
-        </Button>
-      </div>
-      {(agents.error || error) && <Alert tone="danger" className="mb-4">{agents.error ?? error}</Alert>}
-      <LoadedList
-        what="Agents"
-        loading={agents.loading && !agents.data}
-        items={agents.data}
-        empty={
-          <EmptyState plate="compass" title="No Agents yet">
-            Register an Agent (e.g. a coding harness) and mint it a token.
-          </EmptyState>
-        }
-      >
-        {(a) => (
-          <li key={a.id} className="px-5 py-4">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-[17px] font-semibold leading-snug text-fg">{a.display_name}</h3>
-                  {a.slug !== a.display_name.trim().toLowerCase() && (
-                    <span className="font-mono text-xs text-muted">{a.slug}</span>
-                  )}
-                  {a.disabled_at && <Badge tone="deny">disabled</Badge>}
-                </div>
-                {a.description && <p className="mt-0.5 text-[13px] text-muted">{a.description}</p>}
-              </div>
-              <div className="flex items-center gap-1">
-                <Button size="sm" onClick={() => setMinting(a)}>
-                  <KeyRound className="h-3.5 w-3.5" /> Mint token
-                </Button>
-                <Button size="icon" variant="ghost" className="h-8 w-8 text-muted hover:text-deny-ink" aria-label={`Delete ${a.display_name}`} onClick={() => remove(a)}>
-                  <Trash2 className="h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-            {a.tokens.length === 0 ? (
-              <p className="mt-2.5 text-[13px] text-muted">No tokens minted yet.</p>
-            ) : (
-              <ul className="mt-3 divide-y divide-border/60 border-t border-border/60">
-                {a.tokens.map((t) => {
-                  const st = tokenState(t);
-                  return (
-                    <li key={t.id} className="flex flex-wrap items-center gap-2.5 py-2 text-sm">
-                      <code className="font-mono text-[13px]">{t.token_prefix}…</code>
-                      <span className="text-muted">{t.label}</span>
-                      <Badge tone={st.tone}>{st.label}</Badge>
-                      <span className="ml-auto text-xs text-muted">
-                        used {relativeTime(t.last_used_at)}
-                        {t.expires_at ? ` · expires ${relativeTime(t.expires_at)}` : ""}
-                      </span>
-                      {!t.revoked_at && (
-                        <Button size="sm" variant="ghost" className="text-deny-ink" onClick={() => revoke(a, t)}>
-                          <XCircle className="h-3.5 w-3.5" /> Revoke
-                        </Button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </li>
-        )}
-      </LoadedList>
-      <CreateAgentDialog open={creating} onClose={() => setCreating(false)} onCreated={(a) => agents.setData((l) => [...(l ?? []), a])} />
-      <MintTokenDialog agent={minting} onClose={() => setMinting(null)} onMinted={() => void agents.reload()} />
-    </>
-  );
-}
-
-function CreateAgentDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (a: AgentDto) => void }) {
-  const api = useApi();
-  const [f, setF] = useState({ display_name: "", slug: "", description: "" });
-  const create = useAction(async () => {
-    const r = await api.createAgent({ slug: f.slug || slugify(f.display_name), display_name: f.display_name.trim(), description: f.description.trim() || undefined });
-    onCreated(r.agent);
-    close();
-  });
-
-  const close = () => {
-    setF({ display_name: "", slug: "", description: "" });
-    create.setError(null);
-    onClose();
-  };
-
-  return (
-    <Dialog open={open} onClose={close} title="New Agent">
-      <ActionForm action={create} submit="Create Agent">
-        <Field label="Display name">{(id) => <Input id={id} required value={f.display_name} onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))} />}</Field>
-        <Field label="Slug">
-          {(id) => <Input id={id} className="font-mono" placeholder={slugify(f.display_name) || "claude-code-laptop"} value={f.slug} onChange={(e) => setF((s) => ({ ...s, slug: e.target.value }))} />}
-        </Field>
-        <Field label="Description (optional)">{(id) => <Input id={id} value={f.description} onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))} />}</Field>
-      </ActionForm>
-    </Dialog>
-  );
-}
-
-const EXPIRY_OPTIONS = [
-  { label: "Never", days: 0 },
-  { label: "7 days", days: 7 },
-  { label: "30 days", days: 30 },
-  { label: "90 days", days: 90 },
-];
-
-function MintTokenDialog({ agent, onClose, onMinted }: { agent: AgentDto | null; onClose: () => void; onMinted: () => void }) {
-  const api = useApi();
-  const [label, setLabel] = useState("");
-  const [days, setDays] = useState(90);
-  const [plaintext, setPlaintext] = useState<string | null>(null);
-  const mint = useAction(async () => {
-    if (!agent) return;
-    const r = await api.mintToken(agent.id, {
-      label: label.trim() || "default",
-      expires_at: days ? Date.now() + days * 86_400_000 : null,
-    });
-    setPlaintext(r.plaintext_token);
-    onMinted();
-  });
-
-  const close = () => {
-    setPlaintext(null); // drop the one-time token
-    setLabel("");
-    mint.setError(null);
-    onClose();
-  };
-
-  return (
-    <ShownOnceDialog
-      open={!!agent}
-      onClose={close}
-      title={`Mint token for ${agent?.display_name ?? ""}`}
-      secret={
-        plaintext === null ? null : {
-          title: "Copy your Agent token now",
-          warning: (
-            <Alert tone="danger" title="This token will never be shown again">
-              MAST stores only a hash. Configure your Agent with it now, e.g. <code className="font-mono">Authorization: Bearer …</code>
-            </Alert>
-          ),
-          label: "Plaintext token",
-          value: plaintext,
-          copyLabel: "Copy token",
-          acknowledgement: "I have copied the token somewhere safe.",
-        }
-      }
-    >
-      <ActionForm action={mint} submit={<><KeyRound className="h-4 w-4" /> Mint token</>}>
-        <Field label="Label">{(id) => <Input id={id} placeholder="e.g. laptop" value={label} onChange={(e) => setLabel(e.target.value)} />}</Field>
-        <Field label="Expires">
-          {(id) => (
-            <Select id={id} value={days} onChange={(e) => setDays(Number(e.target.value))}>
-              {EXPIRY_OPTIONS.map((o) => <option key={o.days} value={o.days}>{o.label}</option>)}
-            </Select>
-          )}
-        </Field>
-      </ActionForm>
-    </ShownOnceDialog>
-  );
-}
-
 function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   const api = useApi();
   const [params] = useSearchParams();
@@ -377,7 +196,7 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
     const inbound = grants.filter((g) => g.direction === "inbound");
     return { agents, services, failedVaults, grants: grants.filter((g) => g.direction !== "inbound"), inbound, crossAgents };
   }, []);
-  const [agentId, setAgentId] = useState("");
+  const [agentId, setAgentId] = useState(() => params.get("agent_id") ?? "");
   const [serviceId, setServiceId] = useState(() => params.get("service_id") ?? "");
   const target = `${agentId}/${serviceId}`;
   const targetRef = useRef(target);
@@ -387,8 +206,17 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   const [notice, setNotice] = useState<Notice | null>(null);
   /** The revoked Grant and the Service under review, as shown in the confirmation. */
   const [restoring, setRestoring] = useState<{ grant: GrantDto; service: ServiceDto } | null>(null);
+  const [confirmGrantAction, setConfirmGrantAction] = useState<{ kind: "revoke" | "delete"; grant: GrantDto } | null>(null);
   // Bumped to restart the editor from the latest Grant, discarding its draft.
   const [revision, setRevision] = useState(0);
+
+  // Sync deep-link params when navigating from an Agent's detail inspector (`Edit policy →` / `+ Add Grant`).
+  const paramAgentId = params.get("agent_id");
+  const paramServiceId = params.get("service_id");
+  useEffect(() => {
+    if (paramAgentId !== null) setAgentId(paramAgentId);
+    if (paramServiceId !== null) setServiceId(paramServiceId);
+  }, [paramAgentId, paramServiceId]);
 
   const select = (agent: string, svc: string) => {
     if ((agent === agentId && svc === serviceId) || !draft.mayDiscard()) return;
@@ -519,29 +347,12 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
   };
 
   /** The draft is kept if it has edits, and must then be reloaded before saving. */
-  const setRevoked = async (id: string, request: PatchGrantRequest) => {
+  const setRevoked = async (id: string, request: PatchGrantRequest, signal?: AbortSignal) => {
     try {
-      upsert((await api.patchGrant(id, request)).grant);
+      const res = signal ? await api.patchGrant(id, request, signal) : await api.patchGrant(id, request);
+      upsert(res.grant);
       setNotice(null);
       if (!draft.live.current.dirty) restart();
-    } catch (e) {
-      setNotice(failed(e));
-    }
-  };
-
-  // Never conditional: revoking has to work however out of date this page is.
-  const revokeGrant = () => {
-    if (grant && confirm("Revoke this Grant? The Agent will lose all access to this Service.")) {
-      void setRevoked(grant.id, { revoked: true });
-    }
-  };
-
-  const deleteGrant = async () => {
-    if (!grant || !confirm("Permanently delete this Grant and its Policy Rules?")) return;
-    try {
-      await api.deleteGrant(grant.id);
-      data.setData((d) => (d ? { ...d, grants: d.grants.filter((x) => x.id !== grant.id) } : d));
-      restart();
     } catch (e) {
       setNotice(failed(e));
     }
@@ -569,12 +380,18 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
             <Select id={id} value={agentId} onChange={(e) => select(e.target.value, serviceId)}>
               <option value="">Select an Agent…</option>
               <optgroup label="My Agents">
-                {data.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.display_name} ({a.slug})</option>)}
+                {data.data?.agents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.display_name} ({a.slug})
+                  </option>
+                ))}
               </optgroup>
               {data.data && data.data.crossAgents.length > 0 && (
                 <optgroup label="Other Users’ Agents — Cross-User Opt-In Grant">
                   {data.data.crossAgents.map((a) => (
-                    <option key={a.id} value={a.id}>@{a.owner_username} / {a.slug}</option>
+                    <option key={a.id} value={a.id}>
+                      @{a.owner_username} / {a.slug}
+                    </option>
                   ))}
                 </optgroup>
               )}
@@ -587,7 +404,11 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               <option value="">Select a Service…</option>
               {servicesByVault.map(([vault, list]) => (
                 <optgroup key={vault} label={vault}>
-                  {list.map((s) => <option key={s.id} value={s.id}>{s.display_name}</option>)}
+                  {list.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.display_name}
+                    </option>
+                  ))}
                 </optgroup>
               ))}
             </Select>
@@ -602,11 +423,13 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               <CardTitle className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-accent" />
                 {grant ? "Edit Grant" : "New Grant"}
-                {crossAgent && <Badge tone="ask"><UserRoundPlus className="h-3 w-3" /> Cross-User Opt-In Grant</Badge>}
+                {crossAgent && (
+                  <Badge tone="ask">
+                    <UserRoundPlus className="h-3 w-3" /> Cross-User Opt-In Grant
+                  </Badge>
+                )}
               </CardTitle>
-              <CardDescription className="font-mono text-xs">
-                {service.mcp_endpoint_path}
-              </CardDescription>
+              <CardDescription className="font-mono text-xs">{service.mcp_endpoint_path}</CardDescription>
             </div>
             {grant?.manageable && (
               <div className="flex items-center gap-2">
@@ -615,12 +438,22 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
                     <Button size="sm" variant="primary" onClick={() => setRestoring({ grant, service })}>
                       Restore Grant
                     </Button>
-                    <Button size="sm" variant="ghost" className="text-deny-ink" onClick={deleteGrant}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-deny-ink"
+                      onClick={() => setConfirmGrantAction({ kind: "delete", grant })}
+                    >
                       Delete
                     </Button>
                   </>
                 ) : (
-                  <Button size="sm" variant="ghost" className="text-deny-ink" onClick={revokeGrant}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-deny-ink"
+                    onClick={() => setConfirmGrantAction({ kind: "revoke", grant })}
+                  >
                     <XCircle className="h-3.5 w-3.5" /> Revoke Grant
                   </Button>
                 )}
@@ -630,13 +463,18 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
           <CardContent>
             {crossAgent && (
               <Alert tone="warning" title="Cross-User Opt-In Grant" className="mb-3">
-                You are granting <code className="font-mono">@{crossAgent.owner_username} / {crossAgent.slug}</code> — an Agent owned by
-                another User — access to your Service <code className="font-mono">{service.vault_slug}/{service.slug}</code>. Prefer{" "}
-                <b>ask</b> rules so every call needs your approval. Revoke at any time.
+                You are granting <code className="font-mono">@{crossAgent.owner_username} / {crossAgent.slug}</code> — an
+                Agent owned by another User — access to your Service{" "}
+                <code className="font-mono">
+                  {service.vault_slug}/{service.slug}
+                </code>
+                . Prefer <b>ask</b> rules so every call needs your approval. Revoke at any time.
               </Alert>
             )}
             {notice?.target === target && notice.kind === "error" && (
-              <Alert tone="danger" className="mb-3">{notice.message}</Alert>
+              <Alert tone="danger" className="mb-3">
+                {notice.message}
+              </Alert>
             )}
             {notice?.target === target && notice.kind === "conflict" && (
               <Alert tone="danger" title="This Grant or its Service changed" className="mb-3">
@@ -651,7 +489,9 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               </Alert>
             )}
             {notice?.target === target && notice.kind === "saved" && (
-              <Alert tone="success" className="mb-3">Policy saved.</Alert>
+              <Alert tone="success" className="mb-3">
+                Policy saved.
+              </Alert>
             )}
             {outdated && (
               <Alert title="The tool catalog changed since this page loaded" className="mb-3">
@@ -705,37 +545,70 @@ function GrantsTab({ draft }: { draft: ReturnType<typeof useDraftGuard> }) {
               {data.data.grants.map((g) => {
                 const cross = crossById.get(g.agent_id);
                 return (
-                <li key={g.id}>
-                  <button
-                    type="button"
-                    className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left hover:bg-surface-2"
-                    onClick={() => select(g.agent_id, g.service_id)}
-                  >
-                    <code className="font-mono text-xs">{cross ? `@${cross.owner_username} / ${g.agent_slug}` : g.agent_slug}</code>
-                    <span className="text-muted">→</span>
-                    <code className="font-mono text-xs">{g.vault_slug}/{g.service_slug}</code>
-                    <span className="ml-auto flex flex-wrap gap-1">
-                      {!!g.unreviewed_tool_count && (
-                        <Badge
-                          tone="ask"
-                          title={`${g.unknown_tool_action === "ask" ? "They require approval" : "They are denied"}. Tools the upstream added since the last sync are not counted.`}
-                        >
-                          {g.unreviewed_tool_count} {g.unreviewed_tool_count === 1 ? "tool" : "tools"} without a rule · last
-                          synced {relativeTime(syncedAt.get(g.service_id))}
-                        </Badge>
-                      )}
-                      {cross && <Badge tone="ask">cross-user</Badge>}
-                      {g.status === "active" ? <Badge>{g.rules.length} rules</Badge> : <Badge tone="deny">{g.status}</Badge>}
-                      <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>
-                    </span>
-                  </button>
-                </li>
+                  <li key={g.id}>
+                    <button
+                      type="button"
+                      className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left hover:bg-surface-2"
+                      onClick={() => select(g.agent_id, g.service_id)}
+                    >
+                      <code className="font-mono text-xs">
+                        {cross ? `@${cross.owner_username} / ${g.agent_slug}` : g.agent_slug}
+                      </code>
+                      <span className="text-muted">→</span>
+                      <code className="font-mono text-xs">
+                        {g.vault_slug}/{g.service_slug}
+                      </code>
+                      <span className="ml-auto flex flex-wrap gap-1">
+                        {!!g.unreviewed_tool_count && (
+                          <Badge
+                            tone="ask"
+                            title={`${g.unknown_tool_action === "ask" ? "They require approval" : "They are denied"}. Tools the upstream added since the last sync are not counted.`}
+                          >
+                            {g.unreviewed_tool_count} {g.unreviewed_tool_count === 1 ? "tool" : "tools"} without a rule ·
+                            last synced {relativeTime(syncedAt.get(g.service_id))}
+                          </Badge>
+                        )}
+                        {cross && <Badge tone="ask">cross-user</Badge>}
+                        {g.status === "active" ? (
+                          <Badge>{g.rules.length} rules</Badge>
+                        ) : (
+                          <Badge tone="deny">{g.status}</Badge>
+                        )}
+                        <Badge tone={g.unknown_tool_action}>unknown → {g.unknown_tool_action}</Badge>
+                      </span>
+                    </button>
+                  </li>
                 );
               })}
             </ul>
           </CardContent>
         </Card>
       )}
+
+      <ConfirmDialog
+        open={!!confirmGrantAction}
+        title={confirmGrantAction?.kind === "delete" ? "Delete Grant?" : "Revoke Grant?"}
+        confirmLabel={confirmGrantAction?.kind === "delete" ? "Delete Grant" : "Revoke Grant"}
+        onClose={() => setConfirmGrantAction(null)}
+        onConfirm={async (signal) => {
+          if (!confirmGrantAction) return;
+          const targetGrant = confirmGrantAction.grant;
+          if (confirmGrantAction.kind === "revoke") {
+            // Never conditional: revoking has to work however out of date this page is.
+            await setRevoked(targetGrant.id, { revoked: true }, signal);
+          } else {
+            await api.deleteGrant(targetGrant.id, signal);
+            data.setData((d) => (d ? { ...d, grants: d.grants.filter((x) => x.id !== targetGrant.id) } : d));
+            restart();
+          }
+        }}
+      >
+        <p className="text-muted">
+          {confirmGrantAction?.kind === "delete"
+            ? "Permanently deletes this Grant and its Policy Rules. This cannot be undone."
+            : "The Agent will immediately lose all access to this Service and its active Leases will be revoked."}
+        </p>
+      </ConfirmDialog>
     </div>
   );
 }
@@ -769,7 +642,9 @@ function InboundGrants({ grants }: { grants: GrantDto[] }) {
         <CardTitle className="flex items-center gap-2">
           <Inbox className="h-4 w-4 text-accent" /> Shared With My Agents
         </CardTitle>
-        <CardDescription>Cross-User Grants other Users gave your Agents. Read-only — the owning User manages the policy.</CardDescription>
+        <CardDescription>
+          Cross-User Grants other Users gave your Agents. Read-only — the owning User manages the policy.
+        </CardDescription>
       </CardHeader>
       <CardContent>
         <ul className="flex flex-col gap-3">
@@ -784,7 +659,9 @@ function InboundGrants({ grants }: { grants: GrantDto[] }) {
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone="info">@{g.owner_username ?? "unknown"}</Badge>
                   <span className="text-muted">shared</span>
-                  <code className="font-mono text-xs">{g.vault_slug}/{g.service_slug}</code>
+                  <code className="font-mono text-xs">
+                    {g.vault_slug}/{g.service_slug}
+                  </code>
                   <span className="text-muted">with</span>
                   <code className="font-mono text-xs">{g.agent_slug}</code>
                   <span className="ml-auto flex gap-1">
@@ -795,7 +672,9 @@ function InboundGrants({ grants }: { grants: GrantDto[] }) {
                 {ep.mcp && <EndpointRow label="MCP" path={ep.mcp} />}
                 {ep.proxy && <EndpointRow label="HTTP proxy" path={ep.proxy} />}
                 {g.rules.length === 0 ? (
-                  <p className="text-xs text-muted">No Policy Rules — unknown capabilities fall back to {g.unknown_tool_action}.</p>
+                  <p className="text-xs text-muted">
+                    No Policy Rules — unknown capabilities fall back to {g.unknown_tool_action}.
+                  </p>
                 ) : (
                   <ul aria-label="Granted rules" className="flex flex-wrap gap-1.5">
                     {g.rules.map((r) => (

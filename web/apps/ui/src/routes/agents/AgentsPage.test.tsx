@@ -1,0 +1,204 @@
+import { describe, expect, it } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { grantDto, renderWithApi, ruleDto, service, stubApi, vault } from "@/test/utils";
+import type { AgentDto, PatchAgentRequest } from "@/lib/types";
+import { AgentsPage } from "./AgentsPage";
+
+function agent(over: Partial<AgentDto> = {}): AgentDto {
+  return {
+    id: "01AG1",
+    owner_user_id: "01USER",
+    slug: "ops-assistant",
+    display_name: "Ops Assistant",
+    description: "Handles routine checks.",
+    disabled_at: null,
+    tokens: [
+      {
+        id: "01TOK1",
+        label: "workstation",
+        token_prefix: "qSMmpK149NmJ",
+        expires_at: null,
+        revoked_at: null,
+        last_used_at: null,
+        created_at: 1_700_000_000_000,
+      },
+    ],
+    created_at: 1_700_000_000_000,
+    ...over,
+  };
+}
+
+describe("AgentsPage — 2-pane Identities workbench", () => {
+  it("lists Agents in the left rail, filters by search, and shows tokens and Grants in the detail pane", async () => {
+    const a1 = agent();
+    const a2 = agent({
+      id: "01AG2",
+      slug: "build-bot",
+      display_name: "Build Bot",
+      description: "CI worker.",
+      tokens: [],
+    });
+    const g1 = grantDto({
+      id: "g1",
+      agent_id: a1.id,
+      agent_slug: a1.slug,
+      service_id: "01SVC",
+      vault_slug: "personal",
+      service_slug: "github",
+      rules: [ruleDto("r1", "list_repos", "allow")],
+    });
+    const api = stubApi({
+      listAgents: async () => ({ agents: [a1, a2] }),
+      listGrants: async () => ({ grants: [g1] }),
+    });
+
+    renderWithApi(<AgentsPage />, api, "/agents");
+
+    const list = await screen.findByRole("list", { name: "Agents" });
+    expect(within(list).getByRole("button", { name: /Ops Assistant/ })).toHaveAttribute("aria-current", "true");
+    const detail = screen.getByLabelText("Agent Ops Assistant");
+    expect(within(detail).getByText("qSMmpK149NmJ…")).toBeInTheDocument();
+    expect(within(detail).getByText("personal/github")).toBeInTheDocument();
+    expect(within(detail).getByRole("link", { name: /edit policy/i })).toHaveAttribute(
+      "href",
+      "/agents?tab=policies&agent_id=01AG1&service_id=01SVC",
+    );
+    expect(within(detail).getByRole("link", { name: /add grant/i })).toHaveAttribute(
+      "href",
+      "/agents?tab=policies&agent_id=01AG1",
+    );
+
+    // Selecting another Agent switches the inspector.
+    await userEvent.click(within(list).getByRole("button", { name: /Build Bot/ }));
+    const buildDetail = screen.getByLabelText("Agent Build Bot");
+    expect(within(buildDetail).getByText(/no tokens minted yet/i)).toBeInTheDocument();
+    expect(within(buildDetail).getByText(/no grants yet/i)).toBeInTheDocument();
+
+    // Search filters the rail and offers Clear search on zero matches.
+    const search = screen.getByLabelText("Search agents");
+    await userEvent.type(search, "nonexistent");
+    expect(screen.getByText(/no agents match/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(within(screen.getByRole("list", { name: "Agents" })).getAllByRole("listitem")).toHaveLength(2);
+  });
+
+  it("edits display name, description, and disabled status inline via PATCH /agents/:id without discarding on search Escape", async () => {
+    let current = agent();
+    const api = stubApi({
+      listAgents: async () => ({ agents: [current] }),
+      listGrants: async () => ({ grants: [] }),
+      patchAgent: async (_id: string, body: PatchAgentRequest) => {
+        current = {
+          ...current,
+          display_name: body.display_name ?? current.display_name,
+          description: body.description ?? current.description,
+          disabled_at: body.disabled === undefined ? current.disabled_at : body.disabled ? 1_700_000_001_000 : null,
+        };
+        return { agent: current };
+      },
+    });
+
+    renderWithApi(<AgentsPage />, api, "/agents");
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Ops Assistant" }));
+
+    const form = screen.getByLabelText("Edit Ops Assistant");
+    const nameInput = within(form).getByLabelText("Display name");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "Ops Bot Prime");
+
+    // Pressing Escape inside the search box must NOT discard the inline edit draft.
+    const search = screen.getByLabelText("Search agents");
+    await userEvent.click(search);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByLabelText("Edit Ops Assistant")).toBeInTheDocument();
+
+    await userEvent.clear(within(form).getByLabelText("Description"));
+    await userEvent.type(within(form).getByLabelText("Description"), "Paused for audit.");
+    await userEvent.selectOptions(within(form).getByLabelText("Status"), "disabled");
+    expect(within(form).getByText(/immediately rejects this agent’s tokens/i)).toBeInTheDocument();
+
+    await userEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.patchAgent).toHaveBeenCalledWith(
+        "01AG1",
+        { display_name: "Ops Bot Prime", description: "Paused for audit.", disabled: true },
+        expect.any(AbortSignal),
+      ),
+    );
+
+    const updated = await screen.findByLabelText("Agent Ops Bot Prime");
+    expect(within(updated).getByText("Paused for audit.")).toBeInTheDocument();
+    expect(within(updated).getByText("This Agent is disabled")).toBeInTheDocument();
+  });
+
+  it("closes inline Edit without calling patchAgent when nothing changed", async () => {
+    const api = stubApi({
+      listAgents: async () => ({ agents: [agent()] }),
+      listGrants: async () => ({ grants: [] }),
+      patchAgent: async () => ({ agent: agent() }),
+    });
+    renderWithApi(<AgentsPage />, api, "/agents");
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Ops Assistant" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.patchAgent).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Agent Ops Assistant")).toBeInTheDocument();
+  });
+
+  it("confirms token revocation and Agent deletion in dialogs instead of window.confirm", async () => {
+    let list = [agent()];
+    const api = stubApi({
+      listAgents: async () => ({ agents: list }),
+      listGrants: async () => ({ grants: [] }),
+      revokeToken: async () => {
+        list = [agent({ tokens: [{ ...agent().tokens[0]!, revoked_at: 1_700_000_002_000 }] })];
+      },
+      deleteAgent: async (id: string) => {
+        list = list.filter((x) => x.id !== id);
+      },
+    });
+    renderWithApi(<AgentsPage />, api, "/agents");
+
+    await userEvent.click(await screen.findByRole("button", { name: "Revoke workstation" }));
+    expect(api.revokeToken).not.toHaveBeenCalled();
+    const revokeDlg = screen.getByRole("dialog", { name: "Revoke token “workstation”?" });
+    await userEvent.click(within(revokeDlg).getByRole("button", { name: "Revoke token" }));
+    expect(api.revokeToken).toHaveBeenCalledWith("01AG1", "01TOK1", expect.any(AbortSignal));
+    expect(await screen.findByText("revoked")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Delete Ops Assistant" }));
+    expect(api.deleteAgent).not.toHaveBeenCalled();
+    const deleteDlg = screen.getByRole("dialog", { name: "Delete Ops Assistant?" });
+    await userEvent.click(within(deleteDlg).getByRole("button", { name: "Delete Agent" }));
+    expect(api.deleteAgent).toHaveBeenCalledWith("01AG1", expect.any(AbortSignal));
+    expect(await screen.findByText("No Agents yet")).toBeInTheDocument();
+  });
+
+  it("navigates from Edit policy link in Identities straight to the matching Agent and Service in Policies", async () => {
+    const a1 = agent();
+    const g1 = grantDto({
+      id: "g1",
+      agent_id: a1.id,
+      agent_slug: a1.slug,
+      service_id: "01SVC",
+      vault_slug: "personal",
+      service_slug: "github",
+    });
+    const api = stubApi({
+      listAgents: async () => ({ agents: [a1] }),
+      listVaults: async () => ({ vaults: [vault()] }),
+      listServices: async () => ({ services: [service()] }),
+      listGrants: async () => ({ grants: [g1] }),
+      directory: async () => ({ users: [], agents: [] }),
+      getServicePresets: async () => ({
+        service_revision: "s1",
+        tools: [],
+      }),
+    });
+
+    renderWithApi(<AgentsPage />, api, "/agents");
+    await userEvent.click(await screen.findByRole("link", { name: /edit policy/i }));
+    expect(await screen.findByLabelText("Agent")).toHaveValue("01AG1");
+    expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
+  });
+});

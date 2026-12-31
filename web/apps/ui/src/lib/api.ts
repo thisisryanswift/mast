@@ -235,17 +235,21 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     // §4 Agents, Tokens & Grants
     listAgents: () => get<T.AgentListResponse>("/agents"),
     createAgent: (b: T.CreateAgentRequest) => post<T.AgentResponse>("/agents", b),
-    deleteAgent: (id: string) => del(`/agents/${enc(id)}`),
+    patchAgent: (id: string, b: T.PatchAgentRequest, signal?: AbortSignal) =>
+      patch<T.AgentResponse>(`/agents/${enc(id)}`, b, signal),
+    deleteAgent: (id: string, signal?: AbortSignal) => del(`/agents/${enc(id)}`, signal),
     mintToken: (agentId: string, b: T.MintTokenRequest) =>
       post<T.MintTokenResponse>(`/agents/${enc(agentId)}/tokens`, b),
-    revokeToken: (agentId: string, tokenId: string) => del(`/agents/${enc(agentId)}/tokens/${enc(tokenId)}`),
+    revokeToken: (agentId: string, tokenId: string, signal?: AbortSignal) =>
+      del(`/agents/${enc(agentId)}/tokens/${enc(tokenId)}`, signal),
     listGrants: (q: T.GrantListQuery = {}) =>
       get<T.GrantListResponse>(`/grants${queryString(q)}`),
     createGrant: (b: T.CreateGrantRequest) => post<T.GrantResponse>("/grants", b),
-    patchGrant: (id: string, b: T.PatchGrantRequest) => patch<T.GrantResponse>(`/grants/${enc(id)}`, b),
+    patchGrant: (id: string, b: T.PatchGrantRequest, signal?: AbortSignal) =>
+      patch<T.GrantResponse>(`/grants/${enc(id)}`, b, signal),
     putGrantRules: (id: string, b: T.PutGrantRulesRequest) =>
       put<T.GrantResponse>(`/grants/${enc(id)}/rules`, b),
-    deleteGrant: (id: string) => del(`/grants/${enc(id)}`),
+    deleteGrant: (id: string, signal?: AbortSignal) => del(`/grants/${enc(id)}`, signal),
 
     // §5 Approvals & Notifications
     listApprovals: (status?: T.ApprovalStatus, page: T.ApprovalListOptions = {}) =>
