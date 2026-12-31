@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Plus, Save, Undo2 } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Plus, Save, Undo2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { Input, Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
+import { LEDGER_ROW_TOP } from "../services/serviceMeta";
 import {
   EFFECTS,
   FLAG_ORDER,
@@ -126,6 +126,7 @@ export function PolicyEditor({
   presetsUnavailable,
   evaluate,
   onSave,
+  onCancel,
   onStale,
   onDraftChange,
   saving,
@@ -138,11 +139,14 @@ export function PolicyEditor({
   presetsUnavailable?: string | null;
   evaluate: EvaluateDraft;
   onSave: (draft: PolicyDraft) => Promise<void> | void;
+  /** Optional cancel button in the sticky footer when editing inline. */
+  onCancel?: () => void;
   /** The Grant or Service is no longer what the draft was based on. */
   onStale?: () => void;
   onDraftChange?: (draft: { dirty: boolean; signature: string }) => void;
   saving?: boolean;
 }) {
+  const unknownId = useId();
   const [base] = useState({ grant, serviceRevision: service.service_revision });
   const baseId = base.grant?.id ?? null;
   /** The Grant was created, deleted or replaced by another since the editor opened. */
@@ -151,6 +155,7 @@ export function PolicyEditor({
   const [savedRows] = useState<RuleRow[]>(() => buildRuleRows(service.discovered_tools, grant?.rules ?? []));
   const [rows, setRows] = useState(savedRows);
   const [settings, setSettings] = useState<GrantSettings>(() => initialSettings(grant));
+  const [limitsOpen, setLimitsOpen] = useState(false);
   const [custom, setCustom] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -168,6 +173,8 @@ export function PolicyEditor({
   const info = useMemo(() => toolInfo(presets), [presets]);
   const isHttp = service.service_kind === "http_upstream";
   const isMcp = service.service_kind === "mcp_remote";
+  const hasDiscoveredTools = useMemo(() => service.discovered_tools.some((t) => t.callable), [service.discovered_tools]);
+  const hasPresetsRow = isHttp || isMcp;
   const unknown = settings.unknown_tool_action;
   const counts = effectCounts(rows);
   const asksOverHttp = isHttp && (counts.ask > 0 || unknown === "ask");
@@ -316,7 +323,7 @@ export function PolicyEditor({
   };
 
   return (
-    <fieldset disabled={saving || readOnly} className="flex min-w-0 flex-col gap-4">
+    <fieldset disabled={saving || readOnly} className="flex min-w-0 flex-1 flex-col gap-5">
       {readOnly && (
         <Alert title="Read-only">
           A Vault owner or editor made this Grant, so only they can change it.
@@ -327,89 +334,143 @@ export function PolicyEditor({
           The Agent has no access. Everything below describes what would apply if the Grant were active.
         </Alert>
       )}
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Field label="Unknown tool action" hint="Applied to tools with no explicit rule">
-          {(id) => (
-            <Select
-              id={id}
-              value={settings.unknown_tool_action}
-              onChange={(e) => setSettings((s) => ({ ...s, unknown_tool_action: e.target.value as UnknownToolAction }))}
-            >
-              <option value="deny">deny (fail-closed)</option>
-              <option value="ask">ask (JIT approval)</option>
-            </Select>
-          )}
-        </Field>
-        <Field label="Max pending approvals">
-          {(id) => (
-            <Input
-              id={id}
-              type="number"
-              min={1}
-              max={100}
-              value={settings.max_pending_approvals}
-              onChange={(e) => setSettings((s) => ({ ...s, max_pending_approvals: Number(e.target.value) }))}
-            />
-          )}
-        </Field>
-        <Field label="Deny cooldown (seconds)">
-          {(id) => (
-            <Input
-              id={id}
-              type="number"
-              min={0}
-              value={settings.deny_cooldown_seconds}
-              onChange={(e) => setSettings((s) => ({ ...s, deny_cooldown_seconds: Number(e.target.value) }))}
-            />
-          )}
-        </Field>
-      </div>
 
-      <PresetBar
-        service={service}
-        presets={presets}
-        unavailable={presetsUnavailable}
-        info={info}
-        rows={rows}
-        access={evaluated ? access : null}
-        unknownAsks={unknown === "ask"}
-        draftSignature={signature}
-        evaluate={readOnly ? undefined : (next) => evaluate(baseId, "deny", rowsToRuleInputs(next))}
-        onStage={(next, summary) => {
-          change(next.rows, next.replaced ? { ...settings, unknown_tool_action: "deny" } : settings);
-          setStaged(summary);
-          // Replacing can merge several rows into one; filling keeps the rows on screen.
-          if (next.replaced) setShownKeys(filterRows(next.rows, info, new Map<string, ToolView>(), filter));
-        }}
-      />
+      {/* Editorial hairline settings ledger (matches Services, Vaults, Bundles, and Agents) */}
+      <dl className="divide-y divide-border/70 border-y border-border/70 text-sm">
+        <div className={LEDGER_ROW_TOP}>
+          <dt className="text-xs font-medium text-muted sm:pt-2">
+            <label htmlFor={unknownId}>Unknown tool action</label>
+          </dt>
+          <dd className="flex min-w-0 flex-col gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="w-full sm:w-56">
+                <Select
+                  id={unknownId}
+                  value={settings.unknown_tool_action}
+                  onChange={(e) => setSettings((s) => ({ ...s, unknown_tool_action: e.target.value as UnknownToolAction }))}
+                >
+                  <option value="deny">deny (fail-closed)</option>
+                  <option value="ask">ask (JIT approval)</option>
+                </Select>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-expanded={limitsOpen}
+                onClick={() => setLimitsOpen((v) => !v)}
+              >
+                {limitsOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                )}
+                Limits ({settings.max_pending_approvals} pending · {settings.deny_cooldown_seconds}s)
+              </Button>
+            </div>
+            {limitsOpen && (
+              <div className="grid gap-3 rounded-sm border border-border/75 bg-bg/50 p-3 sm:grid-cols-2">
+                <Field label="Max pending approvals">
+                  {(id) => (
+                    <Input
+                      id={id}
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={settings.max_pending_approvals}
+                      onChange={(e) => setSettings((s) => ({ ...s, max_pending_approvals: Number(e.target.value) }))}
+                    />
+                  )}
+                </Field>
+                <Field label="Deny cooldown (seconds)">
+                  {(id) => (
+                    <Input
+                      id={id}
+                      type="number"
+                      min={0}
+                      value={settings.deny_cooldown_seconds}
+                      onChange={(e) => setSettings((s) => ({ ...s, deny_cooldown_seconds: Number(e.target.value) }))}
+                    />
+                  )}
+                </Field>
+              </div>
+            )}
+          </dd>
+        </div>
+
+        {hasPresetsRow && (
+          <div className={LEDGER_ROW_TOP}>
+            <dt className="text-xs font-medium text-muted sm:pt-1.5">Grant Preset</dt>
+            <dd className="min-w-0">
+              <PresetBar
+                service={service}
+                presets={presets}
+                unavailable={presetsUnavailable}
+                info={info}
+                rows={rows}
+                access={evaluated ? access : null}
+                unknownAsks={unknown === "ask"}
+                draftSignature={signature}
+                evaluate={readOnly ? undefined : (next) => evaluate(baseId, "deny", rowsToRuleInputs(next))}
+                onStage={(next, summary) => {
+                  change(next.rows, next.replaced ? { ...settings, unknown_tool_action: "deny" } : settings);
+                  setStaged(summary);
+                  // Replacing can merge several rows into one; filling keeps the rows on screen.
+                  if (next.replaced) setShownKeys(filterRows(next.rows, info, new Map<string, ToolView>(), filter));
+                }}
+              />
+            </dd>
+          </div>
+        )}
+      </dl>
+
       {staged && <Alert tone="info">{staged}</Alert>}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <Badge tone="allow">{counts.allow} allow</Badge>
-        <Badge tone="ask">{counts.ask} ask</Badge>
-        <Badge tone="deny">{counts.deny} deny</Badge>
-        <Badge>{counts.inherit} inherit → {settings.unknown_tool_action}</Badge>
-        {undo && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="ml-auto"
-            onClick={() => {
-              setRows(undo.rows);
-              setSettings(undo.settings);
-              setShownKeys(filterRows(undo.rows, info, access, filter));
-              setUndo(null);
-              setStaged(null);
-            }}
-          >
-            <Undo2 className="h-3.5 w-3.5" /> Undo bulk change
-          </Button>
-        )}
-      </div>
+      {asksOverHttp && (
+        <Alert tone="warning" title="ask blocks calls on HTTP Services">
+          HTTP Services do not support approvals yet, so MAST refuses every request that resolves to <b>ask</b> without
+          notifying anyone. Use <b>allow</b> or <b>deny</b>.
+        </Alert>
+      )}
 
-      {isMcp && !readOnly && (
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <p className="mr-auto text-muted" aria-live="polite">
+      {/* Policy Rules section */}
+      <section aria-label="Policy Rules" className="flex min-w-0 flex-col gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.06em] text-muted">Policy Rules</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            {undo && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setRows(undo.rows);
+                  setSettings(undo.settings);
+                  setShownKeys(filterRows(undo.rows, info, access, filter));
+                  setUndo(null);
+                  setStaged(null);
+                }}
+              >
+                <Undo2 className="h-3.5 w-3.5" /> Undo bulk change
+              </Button>
+            )}
+            {isMcp && !readOnly && hasDiscoveredTools && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!deniable}
+                title="Adds an explicit Deny for every tool no rule matches"
+                onClick={() => {
+                  setStaged(null);
+                  change(denied);
+                }}
+              >
+                Deny remaining
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {isMcp && !readOnly && (hasDiscoveredTools || evaluationError) && (
+          <p className="text-xs text-muted" aria-live="polite">
             {evaluationError
               ? `Which rule applies to each tool could not be checked: ${evaluationError}`
               : uncovered === null
@@ -420,156 +481,156 @@ export function PolicyEditor({
                       unknown === "ask" ? "each call requires approval" : "calls are denied"
                     }.`}
           </p>
-          <Button
-            size="sm"
-            disabled={!deniable}
-            title="Adds an explicit Deny for every tool no rule matches"
-            onClick={() => {
-              setStaged(null);
-              change(denied);
-            }}
-          >
-            Deny remaining
-          </Button>
-        </div>
-      )}
-      {excluded.length > 0 && (
-        <p className="text-xs text-muted">
-          MAST never calls {excluded.length === 1 ? "this tool" : "these tools"}, because names starting with prompt: or
-          resource: belong to MCP prompts and resources:{" "}
-          <code className="break-all font-mono">{excluded.join(", ")}</code>
-        </p>
-      )}
-
-      {asksOverHttp && (
-        <Alert tone="warning" title="ask blocks calls on HTTP Services">
-          HTTP Services do not support approvals yet, so MAST refuses every request that resolves to <b>ask</b> without
-          notifying anyone. Use <b>allow</b> or <b>deny</b>.
-        </Alert>
-      )}
-
-      <div className="flex flex-col gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Input
-            type="search"
-            aria-label="Search rules"
-            placeholder="Search tools and rules"
-            className="h-8 w-full text-[13px] sm:w-56"
-            value={filter.text}
-            onChange={(e) => changeFilter({ text: e.target.value })}
-          />
-          <div role="group" aria-label="Show" className="flex flex-wrap gap-1">
-            {PILLS.map((p) => (
-              <Button
-                key={p.key}
-                size="sm"
-                variant={filter.show === p.key ? "outline" : "ghost"}
-                aria-pressed={filter.show === p.key}
-                disabled={(p.key === "uncovered" && !evaluated) || (p.key !== "all" && pillCounts[p.key] === null)}
-                onClick={() => changeFilter({ show: p.key })}
-              >
-                {p.label}{" "}
-                {pillCounts[p.key] !== null && (
-                  <span className="font-mono text-xs tabular-nums">{pillCounts[p.key]}</span>
-                )}
-              </Button>
-            ))}
-          </div>
-          {filter.show === "flagged" && (
-            <div className="w-52">
-              <Select
-                aria-label="Filter by reason"
-                className="h-8 text-[13px]"
-                value={filter.reason}
-                onChange={(e) => changeFilter({ reason: e.target.value as RuleFilter["reason"] })}
-              >
-                <option value="any">All reasons</option>
-                {flagCounts
-                  .filter((f) => f.count > 0)
-                  .map((f) => (
-                    <option key={f.flag} value={f.flag}>
-                      {FLAGS[f.flag].label} ({f.count})
-                    </option>
-                  ))}
-              </Select>
-            </div>
-          )}
-          <div className="w-36">
-            <Select
-              aria-label="Filter by effect"
-              className="h-8 text-[13px]"
-              value={filter.effect}
-              onChange={(e) => changeFilter({ effect: e.target.value as RuleFilter["effect"] })}
-            >
-              <option value="any">All effects</option>
-              <option value="allow">Allow</option>
-              <option value="ask">Ask</option>
-              <option value="deny">Deny</option>
-              <option value="inherit">Inherit</option>
-            </Select>
-          </div>
-        </div>
-        <div
-          role="group"
-          aria-label="Bulk edit"
-          className="flex flex-wrap items-center gap-1 text-xs text-muted"
-          title="Discovered tools only. Custom globs, constrained rules and tools with several rules are left alone."
-        >
-          <span className="mr-1">
-            {shownKeys ? "Set shown" : "Set all"} ({bulk.length} {bulk.length === 1 ? "tool" : "tools"}):
-          </span>
-          {EFFECTS.map((e) => (
-            <Button key={e} size="sm" variant="ghost" disabled={!bulk.length} onClick={() => requestBulk(e)}>
-              {shownKeys ? "Shown" : "All"} {e}
-            </Button>
-          ))}
-          <Button size="sm" variant="ghost" disabled={!bulk.length} onClick={() => requestBulk(null)}>
-            {shownKeys ? "Shown" : "All"} inherit
-          </Button>
-        </div>
-      </div>
-
-      <div className="overflow-hidden rounded-sm border border-border">
-        {rows.length === 0 ? (
-          <p className="p-4 text-sm text-muted">No discovered tools. Sync tools on the Service or add a custom capability glob below.</p>
-        ) : shown.length === 0 ? (
-          <p className="p-4 text-sm text-muted">No rules match this filter.</p>
-        ) : (
-          <ul className="divide-y divide-border" aria-label="Policy rules">
-            {shown.map((r) => (
-              <RuleRowItem
-                key={r.key}
-                row={r}
-                tool={infoOf(info, r)}
-                access={r.kind === "tool" ? access.get(r.pattern) : undefined}
-                expanded={expanded === r.key}
-                onToggle={onToggle}
-                onExpand={onExpand}
-                onConstraints={onConstraints}
-                onRemove={onRemove}
-              />
-            ))}
-          </ul>
         )}
-      </div>
 
-      <form
-        className="flex gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const next = addCustomRow(rows, custom);
-          setUndo(null);
-          setRows(next);
-          const added = next.find((r) => !rows.includes(r));
-          if (added) setShownKeys((keys) => keys && [...keys, added.key]);
-          setCustom("");
-        }}
-      >
-        <Input aria-label="Custom capability glob" className="font-mono" placeholder="e.g. repo.* or delete_*" value={custom} onChange={(e) => setCustom(e.target.value)} />
-        <Button type="submit" disabled={!custom.trim()}>
-          <Plus className="h-4 w-4" /> Add glob
-        </Button>
-      </form>
+        {excluded.length > 0 && (
+          <p className="text-xs text-muted">
+            MAST never calls {excluded.length === 1 ? "this tool" : "these tools"}, because names starting with prompt: or
+            resource: belong to MCP prompts and resources:{" "}
+            <code className="break-all font-mono">{excluded.join(", ")}</code>
+          </p>
+        )}
+
+        {(hasDiscoveredTools || rows.length > 0) && (
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                type="search"
+                aria-label="Search rules"
+                placeholder={hasDiscoveredTools ? "Search tools and rules" : "Filter rules…"}
+                className="h-8 w-full text-[13px] sm:w-52"
+                value={filter.text}
+                onChange={(e) => changeFilter({ text: e.target.value })}
+              />
+              {hasDiscoveredTools && (
+                <div role="group" aria-label="Show" className="flex flex-wrap gap-1">
+                  {PILLS.map((p) => (
+                    <Button
+                      key={p.key}
+                      size="sm"
+                      variant={filter.show === p.key ? "outline" : "ghost"}
+                      aria-pressed={filter.show === p.key}
+                      disabled={(p.key === "uncovered" && !evaluated) || (p.key !== "all" && pillCounts[p.key] === null)}
+                      onClick={() => changeFilter({ show: p.key })}
+                    >
+                      {p.label}{" "}
+                      {pillCounts[p.key] !== null && (
+                        <span className="font-mono text-xs tabular-nums">{pillCounts[p.key]}</span>
+                      )}
+                    </Button>
+                  ))}
+                </div>
+              )}
+              {hasDiscoveredTools && filter.show === "flagged" && (
+                <div className="w-52">
+                  <Select
+                    aria-label="Filter by reason"
+                    className="h-8 text-[13px]"
+                    value={filter.reason}
+                    onChange={(e) => changeFilter({ reason: e.target.value as RuleFilter["reason"] })}
+                  >
+                    <option value="any">All reasons</option>
+                    {flagCounts
+                      .filter((f) => f.count > 0)
+                      .map((f) => (
+                        <option key={f.flag} value={f.flag}>
+                          {FLAGS[f.flag].label} ({f.count})
+                        </option>
+                      ))}
+                  </Select>
+                </div>
+              )}
+              <div className="w-36 sm:ml-auto">
+                <Select
+                  aria-label="Filter by effect"
+                  className="h-8 text-[13px]"
+                  value={filter.effect}
+                  onChange={(e) => changeFilter({ effect: e.target.value as RuleFilter["effect"] })}
+                >
+                  <option value="any">All effects</option>
+                  <option value="allow">Allow</option>
+                  <option value="ask">Ask</option>
+                  <option value="deny">Deny</option>
+                  <option value="inherit">Inherit</option>
+                </Select>
+              </div>
+            </div>
+            {hasDiscoveredTools && (
+              <div
+                role="group"
+                aria-label="Bulk edit"
+                className="flex flex-wrap items-center gap-1 text-xs text-muted"
+                title="Discovered tools only. Custom globs, constrained rules and tools with several rules are left alone."
+              >
+                <span className="mr-1">
+                  {shownKeys ? "Set shown" : "Set all"} ({bulk.length} {bulk.length === 1 ? "tool" : "tools"}):
+                </span>
+                {EFFECTS.map((e) => (
+                  <Button key={e} size="sm" variant="ghost" disabled={!bulk.length} onClick={() => requestBulk(e)}>
+                    {shownKeys ? "Shown" : "All"} {e}
+                  </Button>
+                ))}
+                <Button size="sm" variant="ghost" disabled={!bulk.length} onClick={() => requestBulk(null)}>
+                  {shownKeys ? "Shown" : "All"} inherit
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="border-y border-border/75">
+          {rows.length === 0 ? (
+            <p className="py-4 text-sm text-muted">
+              No discovered tools. Sync tools on the Service or add a custom capability rule below.
+            </p>
+          ) : shown.length === 0 ? (
+            <p className="py-4 text-sm text-muted">No rules match this filter.</p>
+          ) : (
+            <ul className="divide-y divide-border/70" aria-label="Policy rules">
+              {shown.map((r) => (
+                <RuleRowItem
+                  key={r.key}
+                  row={r}
+                  tool={infoOf(info, r)}
+                  access={r.kind === "tool" ? access.get(r.pattern) : undefined}
+                  showCustomBadge={hasDiscoveredTools}
+                  expanded={expanded === r.key}
+                  onToggle={onToggle}
+                  onExpand={onExpand}
+                  onConstraints={onConstraints}
+                  onRemove={onRemove}
+                />
+              ))}
+            </ul>
+          )}
+
+          {!readOnly && (
+            <form
+              className="flex gap-2 border-t border-border/70 bg-bg/35 py-2.5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const next = addCustomRow(rows, custom);
+                setUndo(null);
+                setRows(next);
+                const added = next.find((r) => !rows.includes(r));
+                if (added) setShownKeys((keys) => keys && [...keys, added.key]);
+                setCustom("");
+              }}
+            >
+              <Input
+                aria-label="Custom capability glob"
+                className="h-8 bg-surface font-mono text-[13px]"
+                placeholder="Add rule pattern, e.g. repo.* or delete_*"
+                value={custom}
+                onChange={(e) => setCustom(e.target.value)}
+              />
+              <Button size="sm" variant="secondary" type="submit" disabled={!custom.trim()}>
+                <Plus className="h-3.5 w-3.5" /> Add rule
+              </Button>
+            </form>
+          )}
+        </div>
+      </section>
 
       {riskyAllows > 0 && (
         <p className="text-sm text-deny-ink">
@@ -582,11 +643,40 @@ export function PolicyEditor({
         </p>
       )}
       {error && <Alert tone="danger">{error}</Alert>}
-      <div className="flex flex-wrap items-center justify-end gap-3">
-        {base.grant && <p className="text-xs text-muted">Saving changes revokes active Leases on this Grant.</p>}
-        <Button variant="primary" onClick={save} loading={saving || checking}>
-          <Save className="h-4 w-4" /> {base.grant ? "Save policy" : "Create Grant"}
-        </Button>
+
+      {/* Sticky Save bar: always reachable without scrolling past hundreds of discovered tools */}
+      <div className="sticky bottom-0 z-10 -mx-5 mt-auto flex flex-wrap items-center justify-between gap-3 border-t border-border bg-bg/95 px-5 py-3 backdrop-blur-xs sm:-mx-6 sm:px-6">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted">
+          <span className="font-medium text-allow-ink">{counts.allow} allow</span>
+          <span aria-hidden>·</span>
+          <span className="font-medium text-ask-ink">{counts.ask} ask</span>
+          <span aria-hidden>·</span>
+          <span className="font-medium text-deny-ink">{counts.deny} deny</span>
+          {counts.inherit > 0 && (
+            <>
+              <span aria-hidden>·</span>
+              <span>
+                {counts.inherit} inherit → {settings.unknown_tool_action}
+              </span>
+            </>
+          )}
+          {base.grant && (
+            <>
+              <span aria-hidden>·</span>
+              <span>Saving revokes active Leases</span>
+            </>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          {onCancel && (
+            <Button size="sm" variant="ghost" onClick={onCancel} disabled={saving || checking}>
+              Cancel
+            </Button>
+          )}
+          <Button size="sm" variant="primary" onClick={save} loading={saving || checking}>
+            <Save className="h-3.5 w-3.5" /> {base.grant ? "Save policy" : "Create Grant"}
+          </Button>
+        </div>
       </div>
 
       <ConfirmDialog

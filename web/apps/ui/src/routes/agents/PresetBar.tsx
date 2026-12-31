@@ -116,31 +116,32 @@ export function PresetBar({
     }
   };
 
+  const visiblePresets = isHttp ? PRESETS.filter((p) => p.key === "read_only") : PRESETS;
+
   return (
-    <section aria-label="Grant Presets" className="flex flex-col gap-3 rounded-sm border border-border p-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-[13px] font-medium text-fg/85">Grant Preset</span>
-        {PRESETS.map((p) => {
-          const unsupported = isHttp && p.key !== "read_only";
-          return (
+    <section aria-label="Grant Presets" className="flex flex-col gap-2.5">
+      {noCatalog ? (
+        <p className="text-xs text-muted">
+          No tools synced on this Service yet — sync tools on the Service to enable presets.
+        </p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          {visiblePresets.map((p) => (
             <Button
               key={p.key}
               size="sm"
               variant={selected === p.key ? "primary" : "secondary"}
               aria-pressed={selected === p.key}
-              disabled={!usable || unsupported || noCatalog}
-              title={
-                unsupported ? "HTTP Services do not support approvals yet" : noCatalog ? "Sync tools first" : p.about
-              }
+              disabled={!usable}
+              title={p.about}
               onClick={() => setSelected(p.key)}
             >
               {p.label}
             </Button>
-          );
-        })}
-        {noCatalog && <span className="text-xs text-muted">Sync tools first: this Service has no cached tools.</span>}
-        {isHttp && <span className="text-xs text-muted">HTTP Services do not support approvals yet.</span>}
-      </div>
+          ))}
+          {isHttp && <span className="text-xs text-muted">HTTP Services support Read-Only (no approvals yet).</span>}
+        </div>
+      )}
       {unavailable && (
         <p role="status" className="text-xs text-muted">
           Presets are unavailable: {unavailable}
@@ -151,8 +152,8 @@ export function PresetBar({
           Tools are classified by name alone. Click Sync Tools on the Service to refresh.
         </Alert>
       )}
-      {preset && usable && (
-        <div className="flex flex-wrap items-center gap-2">
+      {preset && usable && !noCatalog && (
+        <div className="flex flex-wrap items-center gap-2 rounded-sm border border-border/75 bg-bg/50 px-3 py-2">
           <p className="mr-auto text-xs text-muted">
             {isHttp ? (
               <>

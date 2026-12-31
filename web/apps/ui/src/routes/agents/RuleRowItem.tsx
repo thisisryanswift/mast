@@ -91,6 +91,7 @@ export const RuleRowItem = memo(function RuleRowItem({
   row: r,
   tool,
   access,
+  showCustomBadge = true,
   expanded,
   onToggle,
   onExpand,
@@ -101,6 +102,8 @@ export const RuleRowItem = memo(function RuleRowItem({
   tool: ToolPresetDto | undefined;
   /** What the draft does with the tool. Absent while that is being worked out. */
   access: ToolView | undefined;
+  /** Only needed when custom patterns sit alongside discovered tools. */
+  showCustomBadge?: boolean;
   expanded: boolean;
   onToggle: (key: string, effect: PolicyEffect) => void;
   onExpand: (key: string) => void;
@@ -118,12 +121,12 @@ export const RuleRowItem = memo(function RuleRowItem({
   ].join(", ");
   const others = access?.possible.filter((e) => e !== access.effect) ?? [];
   return (
-    <li className="flex flex-col gap-2 px-3 py-2.5">
+    <li className="flex flex-col gap-2 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <code className="whitespace-pre-wrap break-all font-mono text-xs">{printable(r.label)}</code>
-            {r.kind === "custom" && <Badge>custom</Badge>}
+            {r.kind === "custom" && showCustomBadge && <Badge>custom</Badge>}
             {r.part && (
               <Badge>
                 rule {r.part.index} of {r.part.count}

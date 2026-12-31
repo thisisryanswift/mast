@@ -208,8 +208,10 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
       "/agents",
     );
     await userEvent.click(await screen.findByRole("link", { name: /edit grant/i }));
-    expect(await screen.findByLabelText("Agent")).toHaveValue("01AG1");
-    expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
+    const grantDetail = await screen.findByLabelText("Grant ops-assistant to personal/github");
+    expect(within(grantDetail).getByRole("heading", { name: /Ops Assistant → GitHub/ })).toBeInTheDocument();
+    await userEvent.click(within(grantDetail).getByRole("button", { name: "Edit" }));
+    expect(await screen.findByRole("button", { name: /save policy/i })).toBeInTheDocument();
   });
 
   it("redirects legacy /agents?tab=policies links to /grants preserving query params", async () => {

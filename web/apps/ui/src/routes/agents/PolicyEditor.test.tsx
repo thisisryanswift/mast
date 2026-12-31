@@ -73,7 +73,7 @@ describe("PolicyEditor", () => {
     await userEvent.click(effect("create_issue", "ask"));
     await userEvent.click(effect("create_issue", "ask")); // toggle off → inherit
     await userEvent.type(screen.getByLabelText("Custom capability glob"), "admin_*");
-    await click(/add glob/i);
+    await click(/add rule/i);
     await userEvent.click(effect("admin_*", "deny"));
 
     expect(await save(onSave)).toMatchObject({
@@ -129,7 +129,7 @@ describe("PolicyEditor", () => {
     setup({ service: service({ service_kind: "http_upstream", discovered_tools: [] }), grant: null, presets: undefined });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     await userEvent.type(screen.getByLabelText("Custom capability glob"), "POST /**");
-    await click(/add glob/i);
+    await click(/add rule/i);
     expect(screen.getByRole("alert")).toHaveTextContent(/do not support approvals yet/);
     await userEvent.click(effect("POST /**", "deny"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -393,7 +393,7 @@ describe("PolicyEditor — Grant Presets and review", () => {
     expect(screen.getAllByText("no rule")).toHaveLength(2);
     await click("Read + Ask-to-Act");
     await userEvent.type(screen.getByLabelText("Custom capability glob"), "list_*");
-    await click(/add glob/i);
+    await click(/add rule/i);
     expect(button("Apply preset to uncovered tools (…)")).toBeDisabled();
     await click(await screen.findByRole("button", { name: /uncovered tools \(1\)/ }).then((b) => b.textContent!));
     expect(pressed()).toEqual({ list_repos: null, create_issue: "ask", delete_repo: "deny", "list_*": "ask" });
@@ -458,15 +458,32 @@ describe("PolicyEditor — Grant Presets and review", () => {
     expect(pressed().list_repos).toBe("deny");
   });
 
-  it("offers nothing to apply without a catalog, and says when hints are missing", () => {
+  it("offers nothing to apply without a catalog, hides dead bulk controls, and says when hints are missing", () => {
     const { unmount } = setup({ service: service({ discovered_tools: [] }), grant: null, presets: presetsFor() });
+    expect(screen.getByText(/no tools synced on this service yet/i)).toBeInTheDocument();
     for (const name of ["Read-Only", "Read + Ask-to-Act", "Ask Everything"]) {
-      expect(button(name)).toBeDisabled();
-      expect(button(name)).toHaveAttribute("title", "Sync tools first");
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
     }
+    expect(screen.queryByRole("group", { name: "Bulk edit" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Deny remaining" })).not.toBeInTheDocument();
     unmount();
     setup({ presets: { ...presets, has_annotations: false } });
     expect(screen.getByText(/No MCP annotations cached/)).toBeInTheDocument();
+  });
+
+  it("tucks approval limits behind a Limits disclosure and submits edited limits", async () => {
+    const { onSave } = setup();
+    expect(screen.queryByLabelText("Max pending approvals")).not.toBeInTheDocument();
+    await click(/limits \(3 pending/i);
+    const maxPending = screen.getByLabelText("Max pending approvals");
+    const cooldown = screen.getByLabelText("Deny cooldown (seconds)");
+    await userEvent.clear(maxPending);
+    await userEvent.type(maxPending, "7");
+    await userEvent.clear(cooldown);
+    await userEvent.type(cooldown, "60");
+    expect(await save(onSave)).toMatchObject({
+      settings: { max_pending_approvals: 7, deny_cooldown_seconds: 60 },
+    });
   });
 
   describe("on HTTP Services", () => {
@@ -488,9 +505,9 @@ describe("PolicyEditor — Grant Presets and review", () => {
     it("offers only Read-Only", async () => {
       const { onSave } = setup({ service: svc, grant: null, presets: http });
       for (const name of ["Read + Ask-to-Act", "Ask Everything"]) {
-        expect(button(name)).toBeDisabled();
-        expect(button(name)).toHaveAttribute("title", "HTTP Services do not support approvals yet");
+        expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
       }
+      expect(screen.getByText(/HTTP Services support Read-Only/i)).toBeInTheDocument();
       await click("Read-Only");
       await click("Replace all rules with Read-Only");
       expect((await save(onSave, /create grant/i)).rules).toEqual(http.read_only);

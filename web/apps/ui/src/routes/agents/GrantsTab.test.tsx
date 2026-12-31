@@ -47,6 +47,7 @@ describe("Grants — Cross-User Opt-In Grant picker", () => {
       ],
     }));
 
+    await userEvent.click(await screen.findByRole("button", { name: /new grant/i }));
     const agentSelect = await screen.findByLabelText("Agent");
     const crossGroup = await within(agentSelect).findByRole("group", { name: /cross-user opt-in grant/i });
     expect(within(crossGroup).getByRole("option", { name: "@alice / alice-bot" })).toBeInTheDocument();
@@ -65,7 +66,7 @@ describe("Grants — Cross-User Opt-In Grant picker", () => {
         expect.objectContaining({ agent_id: "01ALICE", service_id: "01SVC", expected_service_revision: "s1" }),
       ),
     );
-    const row = await screen.findByRole("button", { name: /@alice \/ alice-bot.*personal\/github/ });
+    const row = await screen.findByRole("button", { name: /@alice \/ alice-bot → personal\/github/ });
     expect(within(row).getByText("cross-user")).toBeInTheDocument();
   });
 
@@ -73,6 +74,7 @@ describe("Grants — Cross-User Opt-In Grant picker", () => {
     setup(async () => {
       throw new Error("forbidden");
     });
+    await userEvent.click(await screen.findByRole("button", { name: /new grant/i }));
     const agentSelect = await screen.findByLabelText("Agent");
     await within(agentSelect).findByRole("option", { name: "Claude laptop (claude-laptop)" });
     expect(within(agentSelect).queryByRole("group", { name: /cross-user/i })).not.toBeInTheDocument();
@@ -110,24 +112,24 @@ describe("Grants — Shared With My Agents (inbound cross-User Grants)", () => {
     });
     renderWithApi(<GrantsPage />, api, "/grants");
 
-    const shared = await screen.findByRole("generic", { name: "Shared With My Agents" });
-    const row = within(shared).getByRole("listitem", { name: "Inbound grant bob-bot from @admin" });
-    expect(within(row).getByText("@admin")).toBeInTheDocument();
-    expect(within(row).getByLabelText("MCP endpoint")).toHaveTextContent("/mcp/u/admin/work/github");
-    expect(within(row).queryByLabelText("HTTP proxy endpoint")).not.toBeInTheDocument();
-    const rules = within(row).getByRole("list", { name: "Granted rules" });
+    // Inbound Grants are separated from My Services' Grants via the rail scope toggle.
+    const mineRegion = await screen.findByLabelText("My Services’ Grants");
+    expect(within(mineRegion).queryByText(/bob-bot/)).not.toBeInTheDocument();
+    expect(within(mineRegion).getByRole("button", { name: /claude-laptop → personal\/github/ })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Shared (1)" }));
+    const detail = await screen.findByLabelText("Inbound grant bob-bot from @admin");
+    expect(within(detail).getByText(/Shared by @admin/)).toBeInTheDocument();
+    expect(within(detail).getByLabelText("MCP endpoint")).toHaveTextContent("/mcp/u/admin/work/github");
+    expect(within(detail).queryByLabelText("HTTP proxy endpoint")).not.toBeInTheDocument();
+    const rules = within(detail).getByRole("list", { name: "Granted rules" });
     expect(within(rules).getByText("list_repos")).toBeInTheDocument();
     expect(within(rules).getByText("create_issue")).toBeInTheDocument();
-    // Read-only: nothing to revoke/edit in the inbound section.
-    expect(within(shared).queryByRole("button", { name: /revoke|delete|edit/i })).not.toBeInTheDocument();
+    // Read-only: nothing to revoke/delete/edit in the inbound detail view.
+    expect(within(detail).queryByRole("button", { name: /revoke|delete|edit/i })).not.toBeInTheDocument();
 
-    await userEvent.click(within(row).getByRole("button", { name: "Copy MCP URL" }));
+    await userEvent.click(within(detail).getByRole("button", { name: "Copy MCP URL" }));
     expect(writes).toEqual([`${window.location.origin}/mcp/u/admin/work/github`]);
-
-    // Inbound Grants are not mixed into my own Services' Grants.
-    const ownList = screen.getByText("My Services’ Grants").closest("div")!.parentElement!;
-    expect(within(ownList).queryByText(/bob-bot/)).not.toBeInTheDocument();
-    expect(within(ownList).getByText("claude-laptop")).toBeInTheDocument();
   });
 });
 
@@ -193,7 +195,11 @@ function twoGrants(over: { services?: ServiceDto[]; grants?: GrantDto[]; api?: P
 }
 
 const openGrant = async (slug: "github" | "linear") =>
-  userEvent.click(await screen.findByRole("button", { name: new RegExp(`claude-laptop.*personal/${slug}`) }));
+  userEvent.click(await screen.findByRole("button", { name: new RegExp(`claude-laptop → personal/${slug}`) }));
+const editGrant = async (slug: "github" | "linear") => {
+  await openGrant(slug);
+  await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+};
 const effect = (tool: string, name: string) =>
   within(screen.getByRole("group", { name: `Effect for ${tool}` })).getByRole("button", { name });
 const isPressed = (tool: string, name: string) => effect(tool, name).getAttribute("aria-pressed") === "true";
@@ -224,7 +230,7 @@ describe("Grants — saving an existing policy", () => {
     const { api, stored } = twoGrants({
       grants: [grantDto({ rules: [ruleDto("r1", "create_issue", "ask")] })],
     });
-    await openGrant("github");
+    await editGrant("github");
     await edit("list_repos", "allow");
     // Meanwhile an approval is promoted to Allow.
     stored.set(
@@ -266,18 +272,20 @@ describe("Grants — saving an existing policy", () => {
       return put(id, b);
     });
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    await openGrant("github");
+    await editGrant("github");
     await edit("list_repos", "allow");
     await saveAndConfirm();
     // Nothing can be edited into a draft that is being saved.
     await waitFor(() => expect(effect("create_issue", "ask")).toBeDisabled());
 
-    await openGrant("linear");
+    await editGrant("linear");
     await edit("create_issue", "deny");
     pending.resolve();
-    // The list shows the save, the open draft does not notice it.
-    expect(await screen.findByRole("button", { name: /personal\/github.*1 rules/ })).toBeInTheDocument();
-    expect(screen.getByLabelText("Service")).toHaveValue("01SVC2");
+    // The rail shows the save, the open draft does not notice it.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /claude-laptop → personal\/github/ })).toHaveTextContent(/1 rule/),
+    );
+    expect(screen.getByRole("heading", { name: /Claude laptop → Linear/ })).toBeInTheDocument();
     expect(isPressed("create_issue", "deny")).toBe(true);
     expect(screen.queryByText("Policy saved.")).not.toBeInTheDocument();
     expect(screen.queryByText(/was not saved|Grant or its Service changed/)).not.toBeInTheDocument();
@@ -288,10 +296,10 @@ describe("Grants — saving an existing policy", () => {
     const { api } = twoGrants();
     vi.mocked(api.putGrantRules).mockImplementationOnce(() => pending.promise);
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    await openGrant("github");
+    await editGrant("github");
     await edit("list_repos", "allow");
     await saveAndConfirm();
-    await openGrant("linear");
+    await editGrant("linear");
     await edit("create_issue", "deny");
     pending.reject(new ApiError(409, "conflict", "changed"));
     expect(await screen.findByText(/claude-laptop → personal\/github was not saved/)).toBeInTheDocument();
@@ -307,14 +315,16 @@ describe("Grants — saving an existing policy", () => {
       return put(id, b);
     });
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    await openGrant("github");
+    await editGrant("github");
     await edit("list_repos", "allow");
     await saveAndConfirm();
     await openGrant("linear");
-    await openGrant("github"); // back before the save is done, on the old policy
+    await editGrant("github"); // back before the save is done, on the old policy
     pending.resolve();
-    // Untouched since, so it simply shows the saved policy.
-    await waitFor(() => expect(isPressed("list_repos", "allow")).toBe(true));
+    // Untouched since, so it completes into View showing the saved rule.
+    expect(await screen.findByText("Policy saved.")).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "Saved policy rules" })).toHaveTextContent(/list_repos.*allow/i);
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
     await edit("create_issue", "deny");
     expect(isPressed("create_issue", "deny")).toBe(true);
   });
@@ -323,7 +333,7 @@ describe("Grants — saving an existing policy", () => {
     const pending = deferred<void>();
     const { api, stored } = twoGrants();
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    await openGrant("github");
+    await editGrant("github");
     await edit("list_repos", "deny");
     stored.set("g1", grantDto({ grant_revision: "rev2" }));
     await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
@@ -333,12 +343,12 @@ describe("Grants — saving an existing policy", () => {
       return list(q);
     });
     await userEvent.click(await screen.findByRole("button", { name: /discard draft and reload/i }));
-    await openGrant("linear");
+    await editGrant("linear");
     await edit("create_issue", "deny");
     pending.resolve();
     await new Promise((r) => setTimeout(r, 50));
     expect(isPressed("create_issue", "deny")).toBe(true);
-    expect(screen.getByLabelText("Service")).toHaveValue("01SVC2");
+    expect(screen.getByRole("heading", { name: /Claude laptop → Linear/ })).toBeInTheDocument();
   });
 
   describe("when the Grant itself appears or disappears", () => {
@@ -351,10 +361,15 @@ describe("Grants — saving an existing policy", () => {
         grants: first,
         api: { createGrant: conflict, putGrantRules: conflict },
       });
-      const agentSelect = await screen.findByLabelText("Agent");
-      await within(agentSelect).findByRole("option", { name: /Claude laptop/ });
-      await userEvent.selectOptions(agentSelect, "01MINE");
-      await userEvent.selectOptions(screen.getByLabelText("Service"), "01SVC");
+      if (first.length === 0) {
+        await userEvent.click(await screen.findByRole("button", { name: /new grant/i }));
+        const agentSelect = await screen.findByLabelText("Agent");
+        await within(agentSelect).findByRole("option", { name: /Claude laptop/ });
+        await userEvent.selectOptions(agentSelect, "01MINE");
+        await userEvent.selectOptions(screen.getByLabelText("Service"), "01SVC");
+      } else {
+        await editGrant("github");
+      }
       await edit("list_repos", "deny");
       await userEvent.click(screen.getByRole("button", { name: /save policy|create grant/i }));
       const reload = await screen.findByRole("button", { name: /discard draft and reload/i });
@@ -376,8 +391,10 @@ describe("Grants — saving an existing policy", () => {
 
     it("never turns a draft for a new Grant into a replacement", async () => {
       const { api } = await reloadRace([], [theirs]);
-      // The list knows the new Grant, but the draft on screen was not made for it.
-      expect(await screen.findByRole("button", { name: /personal\/github.*1 rules/ })).toBeInTheDocument();
+      // The rail knows the new Grant, but the draft on screen was not made for it.
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: /claude-laptop → personal\/github/ })).toHaveTextContent(/1 rule/),
+      );
       expect(isPressed("create_issue", "deny")).toBe(true);
       await userEvent.click(screen.getByRole("button", { name: /create grant/i }));
       expect(await screen.findByText(/This Grant or its Service changed/)).toBeInTheDocument();
@@ -414,6 +431,7 @@ describe("Grants — saving an existing policy", () => {
         },
       });
       const { api } = server;
+      await userEvent.click(await screen.findByRole("button", { name: /new grant/i }));
       const agentSelect = await screen.findByLabelText("Agent");
       await within(agentSelect).findByRole("option", { name: /Claude laptop/ });
       await userEvent.selectOptions(agentSelect, "01MINE");
@@ -423,9 +441,13 @@ describe("Grants — saving an existing policy", () => {
       await waitFor(() => expect(api.createGrant).toHaveBeenCalled());
       // Away and back: a second draft for the pair, opened before the first one was created.
       await openGrant("linear");
+      await userEvent.click(screen.getByRole("button", { name: /new grant/i }));
+      await userEvent.selectOptions(screen.getByLabelText("Agent"), "01MINE");
       await userEvent.selectOptions(screen.getByLabelText("Service"), "01SVC");
       await waitFor(() => expect(effect("list_repos", "deny")).toBeDisabled());
       pending.resolve();
+      expect(await screen.findByText("Policy saved.")).toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Edit" }));
       await waitFor(() => expect(isPressed("list_repos", "deny")).toBe(true));
       await edit("create_issue", "deny");
       await userEvent.click(screen.getByRole("button", { name: /save policy/i }));
@@ -483,7 +505,7 @@ describe("Grants — restoring", () => {
         patchGrant: async () => Promise.reject(new ApiError(409, "conflict", "changed")),
       },
     });
-    await openGrant("github");
+    await editGrant("github");
     await edit("list_repos", "deny");
     await userEvent.click(screen.getByRole("button", { name: "Restore Grant" }));
     const review = await screen.findByRole("dialog");
@@ -550,7 +572,7 @@ describe("Grants — stale and disabled Services", () => {
         getServicePresets: async () => ({ ...presetsFor(presetTool("list_repos", "read")), service_revision: "s2" }),
       },
     });
-    await openGrant("github");
+    await editGrant("github");
     expect(await screen.findByText(/tool catalog changed since this page loaded$/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Read-Only" })).toBeDisabled();
     expect(effect("list_repos", "allow")).toBeDisabled();
@@ -565,7 +587,7 @@ describe("Grants — stale and disabled Services", () => {
       services: [service({ enabled: false })],
       grants: [grantDto({ rules: [ruleDto("r1", "list_repos", "allow")] })],
     });
-    await openGrant("github");
+    await editGrant("github");
     expect(await screen.findByText(/this Service is disabled/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Read-Only" })).toBeDisabled();
     await edit("list_repos", "deny");
@@ -577,7 +599,7 @@ describe("Grants — stale and disabled Services", () => {
 describe("Grants — uncovered tools and unsaved drafts", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("badges Grants with tools no rule covers, and only those", async () => {
+  it("marks Grants with tools no rule covers in the rail and View ledger, and only those", async () => {
     twoGrants({
       grants: [
         grantDto({ unreviewed_tool_count: 2 }),
@@ -585,36 +607,62 @@ describe("Grants — uncovered tools and unsaved drafts", () => {
         grantDto({ id: "g3", agent_slug: "someone", direction: "outgoing", manageable: false }),
       ],
     });
-    const row = await screen.findByRole("button", { name: /claude-laptop.*personal\/github/ });
-    expect(row).toHaveTextContent(/2 tools without a rule · last synced 3/);
-    expect(screen.getAllByText(/without a rule/)).toHaveLength(1);
-    expect(screen.getByRole("button", { name: /personal\/linear/ })).toHaveTextContent("expired");
+    const row = await screen.findByRole("button", { name: /claude-laptop → personal\/github/ });
+    expect(row).toHaveTextContent(/2 unreviewed/);
+    expect(screen.getAllByText(/unreviewed/)).toHaveLength(1);
+    expect(screen.getByText(/2 tools without a rule · last synced 3/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /claude-laptop → personal\/linear/ })).toHaveTextContent("expired");
   });
 
   it("offers no actions on a Grant the User may not manage", async () => {
     twoGrants({ grants: [grantDto({ manageable: false })] });
     await openGrant("github");
     expect(screen.getByText(/only they can change it/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /revoke grant/i })).not.toBeInTheDocument();
   });
 
   it("asks before another selection or link discards a draft", async () => {
     twoGrants();
     const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
-    await openGrant("github");
+    await editGrant("github");
     await edit("list_repos", "allow");
     await openGrant("linear");
     await userEvent.click(screen.getByRole("link", { name: "Agents" }));
     expect(ask).toHaveBeenCalledTimes(2);
-    expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
+    expect(screen.getByRole("heading", { name: /Claude laptop → GitHub/ })).toBeInTheDocument();
     expect(isPressed("list_repos", "allow")).toBe(true);
 
     ask.mockReturnValue(true);
-    await openGrant("linear");
-    expect(screen.getByLabelText("Service")).toHaveValue("01SVC2");
+    await editGrant("linear");
+    expect(screen.getByRole("heading", { name: /Claude laptop → Linear/ })).toBeInTheDocument();
     expect(isPressed("list_repos", "allow")).toBe(false);
     await openGrant("github");
     expect(ask).toHaveBeenCalledTimes(3);
+  });
+
+  it("groups Grants by Agent or Vault and supports searching without discarding View flow", async () => {
+    twoGrants();
+    expect(await screen.findByText("Claude laptop")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "By Vault" }));
+    expect(screen.getByText("personal")).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("Search grants"), "linear");
+    expect(screen.getByRole("button", { name: /claude-laptop → personal\/linear/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /claude-laptop → personal\/github/ })).not.toBeInTheDocument();
+  });
+
+  it("ignores Escape in left-rail search during inline Edit, and exits cleanly on Escape inside the editor", async () => {
+    twoGrants();
+    await editGrant("github");
+    const search = screen.getByLabelText("Search grants");
+    await userEvent.click(search);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: /save policy/i })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByLabelText("Unknown tool action"));
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("button", { name: /save policy/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
   });
 });
 
@@ -638,6 +686,7 @@ describe("Grants — choosing a Service", () => {
       return { services: [service()] };
     });
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the Services of Work");
+    await userEvent.click(screen.getByRole("button", { name: /new grant/i }));
     expect(screen.getByRole("option", { name: "GitHub" })).toBeInTheDocument();
   });
 
@@ -666,7 +715,7 @@ describe("Grants — choosing a Service", () => {
     expect(screen.getByLabelText("Agent")).toHaveValue("");
     expect(screen.getByLabelText("Service")).toHaveValue("01SVC");
     expect(screen.queryByRole("button", { name: /create grant/i })).not.toBeInTheDocument();
-    expect(screen.getByText("Select an Agent and a Service")).toBeInTheDocument();
+    expect(screen.getByText(/Select an Agent and a Service above/i)).toBeInTheDocument();
   });
 });
 
