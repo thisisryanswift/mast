@@ -229,7 +229,14 @@ describe("AppShell expanding sidebar", () => {
     expect(await screen.findByText("All Services view")).toBeInTheDocument();
     expect(screen.getByRole("banner").className).toContain("md:hidden");
     const sidebar = screen.getByRole("complementary");
-    await userEvent.click(within(sidebar).getByRole("button", { name: "Log out" }));
+    const panicBtn = within(sidebar).getByRole("button", { name: "Panic Lock" });
+    expect(panicBtn.className).toContain("bg-deny-fill");
+    expect(within(sidebar).queryByRole("group", { name: "Appearance" })).not.toBeInTheDocument();
+    const accountLink = within(sidebar).getByRole("link", { name: "admin" });
+    const logoutBtn = within(sidebar).getByRole("button", { name: "Log out" });
+    expect(accountLink.className).toContain("text-[15px]");
+    expect(logoutBtn.className).toContain("text-[15px]");
+    await userEvent.click(logoutBtn);
     expect(api.logout).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("Login view")).toBeInTheDocument();
   });

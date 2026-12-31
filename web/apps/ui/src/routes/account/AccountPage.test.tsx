@@ -36,6 +36,10 @@ describe("AccountPage & Dialog dismissal protection", () => {
     expect(screen.getByRole("heading", { name: /two-factor authentication/i })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Passkeys" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Change Password" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Appearance" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "System" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Light" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Dark" })).toBeInTheDocument();
     // Single shared /auth/me fetch for both 2FA and Passkeys sections
     expect(await screen.findByText(/no passkeys/i)).toBeInTheDocument();
     expect(api.me).toHaveBeenCalledTimes(1);

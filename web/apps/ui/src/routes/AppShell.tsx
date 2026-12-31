@@ -12,12 +12,12 @@ import {
   ScrollText,
   ShieldAlert,
   ShieldCheck,
+  UserRound,
   Users,
   Vault as VaultIcon,
   X,
 } from "lucide-react";
 import { Wordmark } from "@/components/Logo";
-import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { Button } from "@/components/ui/button";
 import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
@@ -282,40 +282,38 @@ function ShellLayout() {
             </div>
           ))}
         </nav>
-        <div className="mt-auto flex flex-col gap-3 border-t border-border/60 pt-4">
+        <div className="pt-4 pb-3">
           <Button
-            variant="ghost"
+            variant="danger"
             size="sm"
-            className="w-full justify-start border border-deny/30 text-deny-ink hover:border-deny-fill hover:bg-deny-fill hover:text-on-deny-fill"
+            className="h-9 w-full justify-center gap-2 text-[13.5px]"
             onClick={() => setPanicOpen(true)}
           >
-            <ShieldAlert className="h-3.5 w-3.5" /> Panic Lock
+            <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden /> Panic Lock
           </Button>
-          <div className="flex flex-col items-start gap-1 px-1 text-[13px] text-muted">
-            <ThemeSwitcher className="-ml-1 mb-1" />
-            <NavLink
-              to="/account"
-              title="Account & Security (2FA, Passkeys, Password)"
-              className={({ isActive }) =>
-                cn(
-                  "flex w-full items-center gap-2 rounded-sm px-1.5 py-1.5 text-[13px] transition-colors",
-                  isActive ? "bg-surface-2 font-medium text-fg" : "text-muted hover:bg-surface-2/60 hover:text-fg",
-                )
-              }
-            >
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden />
-              <span className="truncate">{auth.status?.user?.username}</span>
-            </NavLink>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-8 w-full justify-start gap-2 px-1.5 text-[13px] font-normal text-muted hover:bg-surface-2/60 hover:text-fg"
-              onClick={logout}
-            >
-              <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden />
-              <span>Log out</span>
-            </Button>
-          </div>
+        </div>
+        <div className="flex flex-col gap-0.5 border-t border-border/60 pt-3">
+          <NavLink
+            to="/account"
+            title="Account & Security (2FA, Passkeys, Password, Appearance)"
+            className={({ isActive }) =>
+              cn(
+                "flex items-center gap-2.5 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
+                isActive ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
+              )
+            }
+          >
+            <UserRound className="h-4 w-4 shrink-0" aria-hidden />
+            <span className="flex-1 truncate">{auth.status?.user?.username}</span>
+          </NavLink>
+          <button
+            type="button"
+            className="flex w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-left text-[15px] font-medium text-muted transition-colors hover:bg-surface-2/60 hover:text-fg"
+            onClick={logout}
+          >
+            <LogOut className="h-4 w-4 shrink-0" aria-hidden />
+            <span className="flex-1 truncate">Log out</span>
+          </button>
         </div>
       </aside>
 
@@ -331,9 +329,9 @@ function ShellLayout() {
           </Link>
           <div className="flex-1" />
           <Button
-            variant="ghost"
+            variant="danger"
             size="sm"
-            className="h-8 gap-1 border border-deny/30 px-2 text-xs text-deny-ink hover:border-deny-fill hover:bg-deny-fill hover:text-on-deny-fill"
+            className="h-8 gap-1 px-2.5 text-xs"
             aria-label="Panic Lock"
             title="Panic Lock"
             onClick={() => setPanicOpen(true)}
@@ -350,10 +348,10 @@ function ShellLayout() {
               )
             }
             aria-label="Account & Security"
-            title="Account & Security (2FA, Passkeys, Password)"
+            title="Account & Security (2FA, Passkeys, Password, Appearance)"
           >
-            <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden />
-            <span className="hidden sm:inline">Security</span>
+            <UserRound className="h-4 w-4 shrink-0" aria-hidden />
+            <span className="hidden sm:inline">Account</span>
           </NavLink>
           <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Log out" title="Log out" onClick={logout}>
             <LogOut className="h-4 w-4 shrink-0" aria-hidden />
@@ -362,7 +360,6 @@ function ShellLayout() {
 
         <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 sm:px-8 md:py-8 md:pb-12">
           <Outlet />
-          <ThemeSwitcher className="mt-10 justify-center md:hidden" />
         </main>
       </div>
 

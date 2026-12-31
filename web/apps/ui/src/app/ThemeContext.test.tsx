@@ -1,6 +1,6 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { THEME_KEY, ThemeProvider } from "./ThemeContext";
 
@@ -9,35 +9,84 @@ const active = () => document.documentElement.dataset.theme;
 const reset = () => {
   localStorage.clear();
   delete document.documentElement.dataset.theme;
+  vi.unstubAllGlobals();
 };
 
-describe("ink palettes", () => {
+function stubSystemDark(initial: boolean) {
+  let listener: ((e: { matches: boolean }) => void) | null = null;
+  let matches = initial;
+  vi.stubGlobal("matchMedia", () => ({
+    get matches() {
+      return matches;
+    },
+    addEventListener: (_type: string, fn: (e: { matches: boolean }) => void) => {
+      listener = fn;
+    },
+    removeEventListener: () => {
+      listener = null;
+    },
+  }));
+  return {
+    setDark(next: boolean) {
+      matches = next;
+      listener?.({ matches: next });
+    },
+  };
+}
+
+describe("appearance preference", () => {
   beforeEach(reset);
   afterEach(reset);
 
-  it("defaults to vellum", () => {
+  it("defaults to System and tracks OS dark mode changes live", () => {
+    const os = stubSystemDark(false);
     mount();
-    expect(screen.getByRole("group", { name: "Ink palette" })).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: "Admiralty Vellum" })).toBeChecked();
+    expect(screen.getByRole("group", { name: "Appearance" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "System" })).toBeChecked();
+    expect(active()).toBe("vellum");
+
+    act(() => os.setDark(true));
+    expect(active()).toBe("slate");
+
+    act(() => os.setDark(false));
     expect(active()).toBe("vellum");
   });
 
-  it("switches to Slate & Chalk and keeps it after a reload", async () => {
+  it("switches to Dark and Light and persists across reload", async () => {
+    stubSystemDark(false);
     const first = mount();
-    await userEvent.click(screen.getByRole("radio", { name: "Slate & Chalk" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Dark" }));
     expect(active()).toBe("slate");
-    expect(localStorage.getItem(THEME_KEY)).toBe("slate");
+    expect(localStorage.getItem(THEME_KEY)).toBe("dark");
 
     first.unmount();
     delete document.documentElement.dataset.theme;
     mount();
-    expect(screen.getByRole("radio", { name: "Slate & Chalk" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Dark" })).toBeChecked();
     expect(active()).toBe("slate");
+
+    await userEvent.click(screen.getByRole("radio", { name: "Light" }));
+    expect(active()).toBe("vellum");
+    expect(localStorage.getItem(THEME_KEY)).toBe("light");
   });
 
-  it("falls back to vellum when the stored value is unknown", () => {
+  it("migrates legacy stored palette values and falls back to system on unknown values", () => {
+    stubSystemDark(false);
+    localStorage.setItem(THEME_KEY, "slate");
+    const first = mount();
+    expect(screen.getByRole("radio", { name: "Dark" })).toBeChecked();
+    expect(active()).toBe("slate");
+    first.unmount();
+
+    localStorage.setItem(THEME_KEY, "vellum");
+    const second = mount();
+    expect(screen.getByRole("radio", { name: "Light" })).toBeChecked();
+    expect(active()).toBe("vellum");
+    second.unmount();
+
     localStorage.setItem(THEME_KEY, "neon");
     mount();
+    expect(screen.getByRole("radio", { name: "System" })).toBeChecked();
     expect(active()).toBe("vellum");
   });
 });

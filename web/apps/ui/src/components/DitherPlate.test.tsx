@@ -44,7 +44,7 @@ describe("DitherPlate", () => {
     mockContext(ctx);
     const { getByRole } = render(<ThemeProvider><DitherPlate variant="lock" /><ThemeSwitcher /></ThemeProvider>);
     ctx.fillRect.mockClear();
-    await userEvent.click(getByRole("radio", { name: "Slate & Chalk" }));
+    await userEvent.click(getByRole("radio", { name: "Dark" }));
     expect(ctx.fillRect).toHaveBeenCalledWith(0, 0, 72, 72);
   });
 

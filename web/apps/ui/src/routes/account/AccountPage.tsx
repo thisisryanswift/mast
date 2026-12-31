@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { Fingerprint, KeyRound, ShieldCheck } from "lucide-react";
+import { Fingerprint, KeyRound, ShieldCheck, SunMoon } from "lucide-react";
 import { PageHeader } from "@/components/PageHeader";
+import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { Badge } from "@/components/ui/badge";
 import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
@@ -111,6 +112,27 @@ export function AccountPage() {
             </div>
           </div>
           <ChangePasswordSection onDirtyChange={setPasswordDirty} />
+        </section>
+
+        <section
+          id="appearance"
+          aria-labelledby="account-appearance-heading"
+          className="rounded-sm border border-border bg-surface p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-2.5">
+              <SunMoon className="mt-0.5 h-5 w-5 shrink-0 text-accent" aria-hidden />
+              <div>
+                <h2 id="account-appearance-heading" className="text-lg font-semibold text-fg">
+                  Appearance
+                </h2>
+                <p className="text-sm text-muted">
+                  Match your system theme, or keep MAST in light or dark mode.
+                </p>
+              </div>
+            </div>
+            <ThemeSwitcher />
+          </div>
         </section>
       </div>
     </>

@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import { DitherPlate } from "@/components/DitherPlate";
 import { Wordmark } from "@/components/Logo";
-import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 
 export function AuthLayout({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) {
   return (
@@ -21,10 +20,7 @@ export function AuthLayout({ title, subtitle, children }: { title: string; subti
             <p className="mb-6 mt-2 text-sm text-muted">{subtitle}</p>
             {children}
           </div>
-          <div className="mt-6 flex items-center justify-between gap-4">
-            <p className="text-xs text-muted">MCP, Access &amp; Secrets Trust · self-hosted capability broker</p>
-            <ThemeSwitcher />
-          </div>
+          <p className="mt-6 text-center text-xs text-muted">MCP, Access &amp; Secrets Trust · self-hosted capability broker</p>
         </div>
       </div>
     </div>

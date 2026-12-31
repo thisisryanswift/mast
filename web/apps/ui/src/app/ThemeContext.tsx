@@ -1,20 +1,42 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 
-export const THEMES = [
-  { value: "vellum", label: "Admiralty Vellum" },
-  { value: "slate", label: "Slate & Chalk" },
+export const THEME_PREFERENCES = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
 ] as const;
-export type Theme = (typeof THEMES)[number]["value"];
+export type ThemePreference = (typeof THEME_PREFERENCES)[number]["value"];
+/** Resolved CSS palette applied to `document.documentElement.dataset.theme`. */
+export type Theme = "vellum" | "slate";
 
 export const THEME_KEY = "mast.theme";
-const DEFAULT_THEME: Theme = "vellum";
+const DEFAULT_PREFERENCE: ThemePreference = "system";
+const DARK_QUERY = "(prefers-color-scheme: dark)";
 
-function storedTheme(): Theme {
+function systemPrefersDark(): boolean {
+  try {
+    return typeof window !== "undefined" && Boolean(window.matchMedia?.(DARK_QUERY).matches);
+  } catch {
+    return false;
+  }
+}
+
+function resolveTheme(preference: ThemePreference, prefersDark: boolean): Theme {
+  if (preference === "dark") return "slate";
+  if (preference === "light") return "vellum";
+  return prefersDark ? "slate" : "vellum";
+}
+
+function storedPreference(): ThemePreference {
   try {
     const v = localStorage.getItem(THEME_KEY);
-    return THEMES.find((t) => t.value === v)?.value ?? DEFAULT_THEME;
+    if (v === "system" || v === "light" || v === "dark") return v;
+    // Migrate legacy palette names seamlessly.
+    if (v === "vellum") return "light";
+    if (v === "slate") return "dark";
+    return DEFAULT_PREFERENCE;
   } catch {
-    return DEFAULT_THEME; // storage blocked
+    return DEFAULT_PREFERENCE; // storage blocked
   }
 }
 
@@ -25,28 +47,48 @@ function applyTheme(theme: Theme) {
   if (ground) document.querySelector('meta[name="theme-color"]')?.setAttribute("content", ground);
 }
 
-type ThemeState = { theme: Theme; setTheme: (t: Theme) => void };
-const ThemeContext = createContext<ThemeState>({ theme: DEFAULT_THEME, setTheme: () => {} });
+type ThemeState = {
+  /** Resolved active CSS palette (`vellum` = light, `slate` = dark). */
+  theme: Theme;
+  /** User's saved choice (`system`, `light`, or `dark`). */
+  preference: ThemePreference;
+  setPreference: (p: ThemePreference) => void;
+};
+
+const ThemeContext = createContext<ThemeState>({
+  theme: "vellum",
+  preference: DEFAULT_PREFERENCE,
+  setPreference: () => {},
+});
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  // The palette is applied before React commits, so effects that read it (DitherPlate) see the new one.
-  const [theme, set] = useState<Theme>(() => {
-    const t = storedTheme();
-    applyTheme(t);
-    return t;
-  });
+  const [preference, setPrefState] = useState<ThemePreference>(storedPreference);
+  const [prefersDark, setPrefersDark] = useState<boolean>(systemPrefersDark);
+  const theme = resolveTheme(preference, prefersDark);
 
-  const setTheme = useCallback((t: Theme) => {
-    applyTheme(t);
+  useLayoutEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const mq = window.matchMedia?.(DARK_QUERY);
+    if (!mq) return;
+    const onChange = (e: MediaQueryListEvent) => setPrefersDark(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const setPreference = useCallback((next: ThemePreference) => {
+    applyTheme(resolveTheme(next, systemPrefersDark()));
     try {
-      localStorage.setItem(THEME_KEY, t);
+      localStorage.setItem(THEME_KEY, next);
     } catch {
       /* storage blocked: the choice lasts for this page only */
     }
-    set(t);
+    setPrefState(next);
   }, []);
 
-  const value = useMemo(() => ({ theme, setTheme }), [theme, setTheme]);
+  const value = useMemo(() => ({ theme, preference, setPreference }), [theme, preference, setPreference]);
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
 

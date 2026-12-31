@@ -1,40 +1,48 @@
 import { useId } from "react";
-import { THEMES, useTheme, type Theme } from "@/app/ThemeContext";
+import { Monitor, Moon, Sun } from "lucide-react";
+import { THEME_PREFERENCES, useTheme, type ThemePreference } from "@/app/ThemeContext";
 import { cn } from "@/lib/cn";
 
-/** Ground and accent of each palette; swatches show their own palette, not the active one. */
-const SWATCH: Record<Theme, [ground: string, ink: string]> = {
-  vellum: ["#f3ede0", "#24425c"],
-  slate: ["#1d2128", "#f0ede6"],
+const ICONS: Record<ThemePreference, typeof Monitor> = {
+  system: Monitor,
+  light: Sun,
+  dark: Moon,
 };
 
 export function ThemeSwitcher({ className }: { className?: string }) {
-  const { theme, setTheme } = useTheme();
+  const { preference, setPreference } = useTheme();
   const name = useId();
   return (
-    <fieldset className={cn("flex items-center gap-1", className)}>
-      <legend className="sr-only">Ink palette</legend>
-      {THEMES.map((t) => {
-        const [ground, ink] = SWATCH[t.value];
+    <fieldset
+      className={cn(
+        "inline-grid grid-cols-3 overflow-hidden rounded-sm border border-border bg-bg text-sm",
+        className,
+      )}
+    >
+      <legend className="sr-only">Appearance</legend>
+      {THEME_PREFERENCES.map(({ value, label }, index) => {
+        const Icon = ICONS[value];
+        const checked = preference === value;
         return (
           <label
-            key={t.value}
-            title={t.label}
-            className="relative inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-sm border border-transparent hover:border-border-strong has-checked:border-accent has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-accent"
+            key={value}
+            className={cn(
+              "relative inline-flex cursor-pointer items-center justify-center gap-1.5 px-3.5 py-2 text-[13px] font-medium transition-colors",
+              index > 0 && "border-l border-border",
+              checked ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2/50 hover:text-fg",
+              "has-focus-visible:outline-2 has-focus-visible:-outline-offset-2 has-focus-visible:outline-accent",
+            )}
           >
             <input
               type="radio"
               name={name}
-              value={t.value}
-              checked={theme === t.value}
-              onChange={() => setTheme(t.value)}
-              aria-label={t.label}
-              className="absolute inset-0 cursor-pointer opacity-0"
+              value={value}
+              checked={checked}
+              onChange={() => setPreference(value)}
+              className="sr-only"
             />
-            <svg viewBox="0 0 20 20" className="h-5 w-5" aria-hidden>
-              <rect x=".5" y=".5" width="19" height="19" fill={ground} stroke="var(--color-control)" />
-              <path d="M1 19 19 1v18z" fill={ink} />
-            </svg>
+            <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            <span>{label}</span>
           </label>
         );
       })}
