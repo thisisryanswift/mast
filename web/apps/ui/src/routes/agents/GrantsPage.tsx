@@ -21,11 +21,26 @@ import { loadVaultServicesSettled } from "@/lib/useVaultServices";
 import { vaultDisplayLabel } from "@/lib/vaults";
 import { asNewRules, minifyJson, printable } from "@/lib/policy";
 import type { AgentDto, DirectoryAgentDto, GrantDto, PatchGrantRequest, ServiceDto } from "@/lib/types";
-import { LEDGER_ROW } from "../services/serviceMeta";
+import { LEDGER_ROW, proxyPath } from "../services/serviceMeta";
 import { PolicyEditor, type EvaluateDraft, type PolicyDraft } from "./PolicyEditor";
 import { RestoreDialog } from "./RestoreDialog";
 
 const DISCARD = "Discard your unsaved policy changes?";
+
+/** Agent-plane endpoint path for a Grant, respecting Service kind and cross-User prefixes. */
+function grantEndpointPath(grant: GrantDto | null, service: ServiceDto | null): string | null {
+  if (grant?.mcp_endpoint_path !== undefined) {
+    if (grant.mcp_endpoint_path === "") return null;
+    if (grant.mcp_endpoint_path.startsWith("/proxy/")) {
+      return grant.mcp_endpoint_path.endsWith("/") ? grant.mcp_endpoint_path : `${grant.mcp_endpoint_path}/`;
+    }
+    return grant.mcp_endpoint_path;
+  }
+  if (!service) return null;
+  if (service.service_kind === "http_upstream") return proxyPath(service);
+  if (service.service_kind === "mcp_remote") return service.mcp_endpoint_path;
+  return null;
+}
 
 /** Asks before an unsaved policy draft is lost to a selection change, link or page unload. */
 function useDraftGuard() {
@@ -963,14 +978,21 @@ export function GrantsPage() {
                       )}{" "}
                       → {service.display_name}
                     </h2>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted">
-                      <code className="font-mono">{service.mcp_endpoint_path}</code>
-                      {crossAgent && (
-                        <Badge tone="ask">
-                          <UserRoundPlus className="h-3 w-3" /> Cross-User Opt-In Grant
-                        </Badge>
-                      )}
-                    </div>
+                    {(() => {
+                      const editEndpointPath = grantEndpointPath(activeGrant, service);
+                      return (
+                        (editEndpointPath || crossAgent) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted">
+                            {editEndpointPath && <code className="font-mono">{editEndpointPath}</code>}
+                            {crossAgent && (
+                              <Badge tone="ask">
+                                <UserRoundPlus className="h-3 w-3" /> Cross-User Opt-In Grant
+                              </Badge>
+                            )}
+                          </div>
+                        )
+                      );
+                    })()}
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     {activeGrant?.manageable && activeGrant.revoked_at && (
@@ -1190,7 +1212,7 @@ function GrantDetail({
   }, [g.rules, ruleFilter]);
 
   const serviceTitle = service?.display_name ?? `${g.vault_slug}/${g.service_slug}`;
-  const endpointPath = service?.mcp_endpoint_path ?? g.mcp_endpoint_path;
+  const endpointPath = grantEndpointPath(g, service);
 
   return (
     <div

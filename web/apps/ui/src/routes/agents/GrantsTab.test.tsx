@@ -717,6 +717,67 @@ describe("Grants — choosing a Service", () => {
     expect(screen.queryByRole("button", { name: /create grant/i })).not.toBeInTheDocument();
     expect(screen.getByText(/Select an Agent and a Service above/i)).toBeInTheDocument();
   });
+
+  it("displays the /proxy/ path for HTTP Services and hides endpoint paths for Services without one", async () => {
+    const httpSvc = service({
+      id: "01HTTP",
+      slug: "google",
+      display_name: "Google Personal",
+      service_kind: "http_upstream",
+      mcp_endpoint_path: "/mcp/personal/google",
+      discovered_tools: [],
+    });
+    const secretSvc = service({
+      id: "01SEC",
+      slug: "portal-login",
+      display_name: "Portal Login",
+      service_kind: "generic_secret",
+      mcp_endpoint_path: "/mcp/personal/portal-login",
+      discovered_tools: [],
+    });
+    const httpGrant = grantDto({
+      id: "g-http",
+      agent_id: mine.id,
+      agent_slug: mine.slug,
+      service_id: httpSvc.id,
+      service_slug: httpSvc.slug,
+      mcp_endpoint_path: "/proxy/personal/google",
+    });
+    const secretGrant = grantDto({
+      id: "g-sec",
+      agent_id: mine.id,
+      agent_slug: mine.slug,
+      service_id: secretSvc.id,
+      service_slug: secretSvc.slug,
+      mcp_endpoint_path: "",
+    });
+    const api = stubApi({
+      listAgents: async () => ({ agents: [mine] }),
+      listVaults: async () => ({ vaults: [vault()] }),
+      listServices: async () => ({ services: [httpSvc, secretSvc] }),
+      listGrants: async () => ({ grants: [httpGrant, secretGrant] }),
+      directory: async () => ({ users: [], agents: [] }),
+      getServicePresets: async () => presetsFor(),
+      previewPolicy: async (_id: string, b: PolicyPreviewRequest) =>
+        fakePreview([], httpGrant, b.unknown_tool_action ?? "deny", b.rules),
+    });
+    renderWithApi(<GrantsPage />, api, "/grants");
+
+    const httpDetail = await screen.findByLabelText("Grant claude-laptop to personal/google");
+    expect(within(httpDetail).getByText("/proxy/personal/google/")).toBeInTheDocument();
+    expect(within(httpDetail).queryByText("/mcp/personal/google")).not.toBeInTheDocument();
+
+    await userEvent.click(within(httpDetail).getByRole("button", { name: /^edit$/i }));
+    const editPane = await screen.findByLabelText("Edit Grant claude-laptop to google");
+    expect(within(editPane).getByText("/proxy/personal/google/")).toBeInTheDocument();
+    expect(within(editPane).queryByText("/mcp/personal/google")).not.toBeInTheDocument();
+    await userEvent.click(within(editPane).getByRole("button", { name: /^cancel$/i }));
+
+    await userEvent.click(screen.getByRole("button", { name: /claude-laptop → personal\/portal-login/ }));
+    const secDetail = await screen.findByLabelText("Grant claude-laptop to personal/portal-login");
+    expect(within(secDetail).queryByText(/\/mcp\/personal\/portal-login/)).not.toBeInTheDocument();
+    expect(within(secDetail).queryByText(/\/proxy\//)).not.toBeInTheDocument();
+  });
 });
 
 describe("Agents — MITM proxy CA download", () => {
