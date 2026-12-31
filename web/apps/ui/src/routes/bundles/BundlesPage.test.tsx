@@ -62,15 +62,16 @@ describe("BundlesPage", () => {
       }),
     });
     await userEvent.click(await screen.findByRole("button", { name: /new bundle/i }));
-    const dialog = await screen.findByRole("dialog", { name: "New Bundle" });
-    await userEvent.type(within(dialog).getByLabelText("Display name"), "Work Stack");
-    await userEvent.click(within(dialog).getByRole("checkbox", { name: "Include GitHub" }));
-    await userEvent.click(within(dialog).getByRole("checkbox", { name: "Include Linear" }));
-    const prefix = within(dialog).getByLabelText("Tool prefix for GitHub");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const pane = await screen.findByRole("region", { name: "New Bundle" });
+    await userEvent.type(within(pane).getByLabelText("Display name"), "Work Stack");
+    await userEvent.click(within(pane).getByRole("checkbox", { name: "Include GitHub" }));
+    await userEvent.click(within(pane).getByRole("checkbox", { name: "Include Linear" }));
+    const prefix = within(pane).getByLabelText("Tool prefix for GitHub");
     expect(prefix).toHaveValue("github");
     await userEvent.clear(prefix);
     await userEvent.type(prefix, "gh");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Create Bundle" }));
+    await userEvent.click(within(pane).getByRole("button", { name: "Create Bundle" }));
 
     expect(api.createBundle).toHaveBeenCalledWith({
       slug: "work-stack",
@@ -86,16 +87,17 @@ describe("BundlesPage", () => {
   it("blocks duplicate prefixes client-side", async () => {
     const api = setup({ createBundle: async () => ({ bundle: bundle() }) });
     await userEvent.click(await screen.findByRole("button", { name: /new bundle/i }));
-    const dialog = await screen.findByRole("dialog", { name: "New Bundle" });
-    await userEvent.type(within(dialog).getByLabelText("Display name"), "Dup");
-    await userEvent.click(within(dialog).getByRole("checkbox", { name: "Include GitHub" }));
-    await userEvent.click(within(dialog).getByRole("checkbox", { name: "Include Linear" }));
-    const p = within(dialog).getByLabelText("Tool prefix for Linear");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const pane = await screen.findByRole("region", { name: "New Bundle" });
+    await userEvent.type(within(pane).getByLabelText("Display name"), "Dup");
+    await userEvent.click(within(pane).getByRole("checkbox", { name: "Include GitHub" }));
+    await userEvent.click(within(pane).getByRole("checkbox", { name: "Include Linear" }));
+    const p = within(pane).getByLabelText("Tool prefix for Linear");
     await userEvent.clear(p);
     await userEvent.type(p, "github");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Create Bundle" }));
+    await userEvent.click(within(pane).getByRole("button", { name: "Create Bundle" }));
 
-    expect(await within(dialog).findByText(/must be unique/)).toBeInTheDocument();
+    expect(await within(pane).findByText(/must be unique/)).toBeInTheDocument();
     expect(api.createBundle).not.toHaveBeenCalled();
   });
 

@@ -61,11 +61,12 @@ describe.each(DIALOGS)("$dialog", ({ page, route, open, dialog: title, submit, c
     return api;
   };
   const show = async () => {
-    // The page's button; the dialog may have one of the same name.
+    // The page's button; the inline pane may have one of the same name.
     const button = await screen.findByRole("button", { name: open });
     await waitFor(() => expect(button).toBeEnabled());
     await userEvent.click(button);
-    return within(await screen.findByRole("dialog", { name: title }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    return within(await screen.findByRole("region", { name: title }));
   };
 
   it("derives the slug from the name until it is edited, and starts over when reopened", async () => {
@@ -77,7 +78,7 @@ describe.each(DIALOGS)("$dialog", ({ page, route, open, dialog: title, submit, c
     await userEvent.type(dialog.getByLabelText("Slug"), "mine");
     await userEvent.type(dialog.getByLabelText("Display name"), " Again");
     expect(dialog.getByLabelText("Slug")).toHaveValue("mine");
-    await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
 
     dialog = await show();
     expect(dialog.getByLabelText("Display name")).toHaveValue("");
@@ -100,7 +101,7 @@ describe.each(DIALOGS)("$dialog", ({ page, route, open, dialog: title, submit, c
     expect(api[call as "createVault"]).toHaveBeenCalledTimes(1);
     expect(dialog.getByLabelText("Slug")).toHaveValue("taken");
     expect(dialog.getByRole("button", { name: submit })).toBeEnabled();
-    await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
 
     dialog = await show();
     expect(dialog.queryByText("the slug is taken")).not.toBeInTheDocument();

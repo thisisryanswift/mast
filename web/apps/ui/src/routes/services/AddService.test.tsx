@@ -7,7 +7,7 @@ import { ApiProvider } from "@/app/ApiContext";
 import { ApiError, type ApiClient } from "@/lib/api";
 import { deferred, renderWithApi, service, stubApi, vault } from "@/test/utils";
 import type { CreateServiceRequest, CreateServiceResponse } from "@/lib/types";
-import { AddServiceDialog, blankServiceForm, buildCreateServiceRequest } from "./AddService";
+import { AddServicePane, blankServiceForm, buildCreateServiceRequest } from "./AddService";
 
 const base = { ...blankServiceForm, display_name: "Thing", slug: "thing" };
 
@@ -111,14 +111,14 @@ describe("buildCreateServiceRequest", () => {
   });
 });
 
-describe("AddServiceDialog", () => {
+describe("AddServicePane", () => {
   it("creates an SSH target and displays the generated TrustedUserCAKeys public key", async () => {
     const created = service({ id: "ssh1", service_kind: "ssh_target", auth_mode: "ssh_ca", display_name: "Prod SSH", slug: "prod-ssh", upstream_url: null });
     const api = stubApi({
       createService: async () => ({ service: created }),
       getSshCaPublicKey: async () => ({ service_id: "ssh1", ca_public_key: "ssh-ed25519 AAAAC3Nza mast-ca" }),
     });
-    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
+    renderWithApi(<AddServicePane vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
 
     await userEvent.click(screen.getByRole("radio", { name: /ssh target/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "Prod SSH");
@@ -126,14 +126,14 @@ describe("AddServiceDialog", () => {
 
     const body = (api.createService as unknown as { mock: { calls: [string, CreateServiceRequest][] } }).mock.calls[0]![1];
     expect(body).toMatchObject({ service_kind: "ssh_target", auth_mode: "ssh_ca", generate_ssh_ca: true, slug: "prod-ssh" });
-    const dialog = await screen.findByRole("dialog", { name: /ssh ca ready/i });
-    expect(await within(dialog).findByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 AAAAC3Nza mast-ca");
-    expect(within(dialog).getAllByText(/TrustedUserCAKeys/).length).toBeGreaterThan(0);
+    const pane = await screen.findByRole("region", { name: /ssh ca ready/i });
+    expect(await within(pane).findByLabelText("SSH CA public key")).toHaveTextContent("ssh-ed25519 AAAAC3Nza mast-ca");
+    expect(within(pane).getAllByText(/TrustedUserCAKeys/).length).toBeGreaterThan(0);
   });
 
   it("does not submit an OAuth client with HTTP Basic until it has a secret", async () => {
     const api = stubApi({ createService: async () => ({ service: service() }) });
-    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
+    renderWithApi(<AddServicePane vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
     await userEvent.type(screen.getByLabelText("Display name"), "Mail");
     await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://mcp.example.com/mcp");
     await userEvent.selectOptions(screen.getByLabelText("Authentication"), "oauth_static");
@@ -155,7 +155,7 @@ describe("AddServiceDialog", () => {
   });
 
   it("asks for no secret while an HTTP Service without a client ID registers its own client", async () => {
-    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
+    renderWithApi(<AddServicePane vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
     await userEvent.click(screen.getByRole("radio", { name: /http/i }));
     await userEvent.selectOptions(screen.getByLabelText("Credential injection"), "oauth21");
     await userEvent.selectOptions(screen.getByLabelText("Token auth method"), "basic");
@@ -166,7 +166,7 @@ describe("AddServiceDialog", () => {
 
   it("generic login: break-glass toggle is off by default and must be explicitly enabled", async () => {
     const api = stubApi({ createService: async () => ({ service: service({ service_kind: "generic_secret" }) }) });
-    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
+    renderWithApi(<AddServicePane vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
 
     await userEvent.click(screen.getByRole("radio", { name: /login \/ password/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "Bank");
@@ -184,7 +184,7 @@ describe("AddServiceDialog", () => {
   });
 
   it("http_upstream shows the /proxy URL hint and keeps advanced proxy fields behind Advanced options", async () => {
-    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
+    renderWithApi(<AddServicePane vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, stubApi({}));
     await userEvent.click(screen.getByRole("radio", { name: /api token \/ http proxy/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "OpenAI");
     expect(screen.getByText("/proxy/personal/openai/…")).toBeInTheDocument();
@@ -207,8 +207,7 @@ describe("AddServiceDialog", () => {
     const api = stubApi({ createService: async () => ({ service: created }) });
 
     renderWithApi(
-      <AddServiceDialog
-        open
+      <AddServicePane
         vaults={[vLocked, vOpen]}
         onClose={() => {}}
         onCreated={(s, opts) => calls.push({ service: s, connectOAuth: opts?.connectOAuth })}
@@ -244,7 +243,7 @@ describe("AddServiceDialog", () => {
     const vB = vault({ id: "vB", slug: "beta", display_name: "Beta", unlocked: true });
     const api = stubApi({ createService: async () => ({ service: service() }) });
     const view = renderWithApi(
-      <AddServiceDialog open vaults={[vA, vB]} onClose={() => {}} onCreated={() => {}} />,
+      <AddServicePane vaults={[vA, vB]} onClose={() => {}} onCreated={() => {}} />,
       api,
     );
 
@@ -263,7 +262,7 @@ describe("AddServiceDialog", () => {
     view.rerender(
       <ApiProvider client={api}>
         <MemoryRouter>
-          <AddServiceDialog open vaults={[vB]} onClose={() => {}} onCreated={() => {}} />
+          <AddServicePane vaults={[vB]} onClose={() => {}} onCreated={() => {}} />
         </MemoryRouter>
       </ApiProvider>,
     );
@@ -279,7 +278,7 @@ describe("AddServiceDialog", () => {
     const vB = vault({ id: "vB", slug: "beta", display_name: "Beta", unlocked: true });
     const api = stubApi({ createService: async () => ({ service: service() }) });
     const view = renderWithApi(
-      <AddServiceDialog open vaults={[vA]} onClose={() => {}} onCreated={() => {}} />,
+      <AddServicePane vaults={[vA]} onClose={() => {}} onCreated={() => {}} />,
       api,
     );
 
@@ -289,7 +288,7 @@ describe("AddServiceDialog", () => {
     view.rerender(
       <ApiProvider client={api}>
         <MemoryRouter>
-          <AddServiceDialog open vaults={[vB]} onClose={() => {}} onCreated={() => {}} />
+          <AddServicePane vaults={[vB]} onClose={() => {}} onCreated={() => {}} />
         </MemoryRouter>
       </ApiProvider>,
     );
@@ -301,7 +300,7 @@ describe("AddServiceDialog", () => {
 
   it("drops inaccessible cookie_value when switching from static_header to static_bearer", async () => {
     const api = stubApi({ createService: async () => ({ service: service({ service_kind: "http_upstream" }) }) });
-    renderWithApi(<AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
+    renderWithApi(<AddServicePane vaults={[vault()]} onClose={() => {}} onCreated={() => {}} />, api);
 
     await userEvent.click(screen.getByRole("radio", { name: /api token \/ http proxy/i }));
     await userEvent.type(screen.getByLabelText("Display name"), "API");
@@ -325,25 +324,23 @@ describe("AddServiceDialog", () => {
     const vOpen = vault({ id: "vOpen", slug: "personal", display_name: "Personal", unlocked: true });
     const api = stubApi({});
     const view = renderWithApi(
-      <AddServiceDialog open vaults={[vLocked, vOpen]} onClose={() => {}} onCreated={() => {}} />,
+      <AddServicePane vaults={[vLocked, vOpen]} onClose={() => {}} onCreated={() => {}} />,
       api,
     );
 
     await userEvent.selectOptions(screen.getByLabelText("Vault"), "vLock");
     expect(screen.getByLabelText("Vault")).toHaveValue("vLock");
 
-    // Close and reopen
+    // Close (unmount) and reopen
     view.rerender(
       <ApiProvider client={api}>
-        <MemoryRouter>
-          <AddServiceDialog open={false} vaults={[vLocked, vOpen]} onClose={() => {}} onCreated={() => {}} />
-        </MemoryRouter>
+        <MemoryRouter>{null}</MemoryRouter>
       </ApiProvider>,
     );
     view.rerender(
       <ApiProvider client={api}>
         <MemoryRouter>
-          <AddServiceDialog open vaults={[vLocked, vOpen]} onClose={() => {}} onCreated={() => {}} />
+          <AddServicePane vaults={[vLocked, vOpen]} onClose={() => {}} onCreated={() => {}} />
         </MemoryRouter>
       </ApiProvider>,
     );
@@ -361,22 +358,23 @@ describe("AddServiceDialog", () => {
         return first.promise;
       },
     });
-    const renderDlg = (open: boolean) => (
+    const renderPane = (open: boolean) => (
       <ApiProvider client={api}>
         <MemoryRouter>
-          <AddServiceDialog
-            open={open}
-            vaults={[vault()]}
-            onClose={() => {
-              openState = false;
-            }}
-            onCreated={onCreated}
-          />
+          {open && (
+            <AddServicePane
+              vaults={[vault()]}
+              onClose={() => {
+                openState = false;
+              }}
+              onCreated={onCreated}
+            />
+          )}
         </MemoryRouter>
       </ApiProvider>
     );
     const view = renderWithApi(<div />, api);
-    view.rerender(renderDlg(true));
+    view.rerender(renderPane(true));
 
     await userEvent.type(screen.getByLabelText("Display name"), "First");
     await userEvent.type(screen.getByLabelText("Upstream MCP URL"), "https://first.example.test/mcp");
@@ -387,8 +385,8 @@ describe("AddServiceDialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(openState).toBe(false);
     expect(signals[0]!.aborted).toBe(true);
-    view.rerender(renderDlg(false));
-    view.rerender(renderDlg(true));
+    view.rerender(renderPane(false));
+    view.rerender(renderPane(true));
 
     await userEvent.type(screen.getByLabelText("Display name"), "Second");
 
@@ -400,8 +398,8 @@ describe("AddServiceDialog", () => {
     expect(screen.getByLabelText("Display name")).toHaveValue("Second");
   });
 
-  const add = (props: Partial<Parameters<typeof AddServiceDialog>[0]> = {}) => (
-    <AddServiceDialog open vaults={[vault()]} onClose={() => {}} onCreated={() => {}} {...props} />
+  const add = (props: Partial<Parameters<typeof AddServicePane>[0]> = {}) => (
+    <AddServicePane vaults={[vault()]} onClose={() => {}} onCreated={() => {}} {...props} />
   );
   const rerendered = (api: ApiClient, ui: ReactElement) => (
     <ApiProvider client={api}>

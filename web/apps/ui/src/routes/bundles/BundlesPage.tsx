@@ -7,7 +7,6 @@ import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
-import { Dialog } from "@/components/ui/dialog";
 import { AutoTextarea, Field, Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
@@ -65,8 +64,8 @@ export function BundlesPage() {
     );
 
   const selected = bundles.find((b) => b.id === selectedId) ?? bundles[0] ?? null;
-  const activeId = editing?.id ?? selected?.id;
-  const showMobileDetail = mobileDetailOpen && Boolean(editing || selected);
+  const activeId = creating ? null : (editing?.id ?? selected?.id);
+  const showMobileDetail = mobileDetailOpen && Boolean(creating || editing || selected);
 
   return (
     // Matches AppShell <main>'s desktop vertical padding (md:py-8 md:pb-12 = 5rem).
@@ -77,7 +76,15 @@ export function BundlesPage() {
           title="Bundles"
           description="Single MCP endpoints combining tools from multiple Services."
           actions={
-            <Button variant="primary" onClick={() => setCreating(true)} disabled={!data.data}>
+            <Button
+              variant="primary"
+              onClick={() => {
+                setCreating(true);
+                setEditing(null);
+                setMobileDetailOpen(true);
+              }}
+              disabled={!data.data}
+            >
               <Plus className="h-4 w-4" /> New Bundle
             </Button>
           }
@@ -87,7 +94,7 @@ export function BundlesPage() {
 
       {data.loading && !data.data ? (
         <p className="text-sm text-muted">Loading Bundles…</p>
-      ) : !data.data ? null : bundles.length === 0 && !editing ? (
+      ) : !data.data ? null : bundles.length === 0 && !editing && !creating ? (
         <EmptyState plate="lantern" title="No Bundles yet">
           Combine Services into one MCP endpoint for harnesses that prefer a single server.
         </EmptyState>
@@ -101,47 +108,66 @@ export function BundlesPage() {
             )}
           >
             <div className="min-h-0 flex-1 lg:overflow-y-auto">
-              <ul aria-label="Bundles" className="divide-y divide-border/55">
-                {bundles.map((b) => {
-                  const active = activeId === b.id;
-                  return (
-                    <li key={b.id}>
-                      <button
-                        type="button"
-                        aria-current={active ? "true" : undefined}
-                        onClick={() => {
-                          setSelectedId(b.id);
-                          setMobileDetailOpen(true);
-                          if (editing && editing.id !== b.id) setEditing(null);
-                        }}
-                        className={cn(
-                          "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
-                          active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
-                        )}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-[13.5px] font-semibold leading-snug">{b.display_name}</div>
-                          <div className="truncate text-xs tabular-nums text-muted">
-                            {b.services.length} service{b.services.length === 1 ? "" : "s"}
+              {bundles.length === 0 ? (
+                <p className="px-4 py-6 text-xs text-muted">No Bundles yet.</p>
+              ) : (
+                <ul aria-label="Bundles" className="divide-y divide-border/55">
+                  {bundles.map((b) => {
+                    const active = activeId === b.id;
+                    return (
+                      <li key={b.id}>
+                        <button
+                          type="button"
+                          aria-current={active ? "true" : undefined}
+                          onClick={() => {
+                            setCreating(false);
+                            setSelectedId(b.id);
+                            setMobileDetailOpen(true);
+                            if (editing && editing.id !== b.id) setEditing(null);
+                          }}
+                          className={cn(
+                            "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                            active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
+                          )}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13.5px] font-semibold leading-snug">{b.display_name}</div>
+                            <div className="truncate text-xs tabular-nums text-muted">
+                              {b.services.length} service{b.services.length === 1 ? "" : "s"}
+                            </div>
                           </div>
-                        </div>
-                        {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+                          {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </div>
           </div>
 
-          {/* Right editorial inspector / inline edit pane */}
+          {/* Right editorial inspector / inline edit or create pane */}
           <div
             className={cn(
               "flex min-h-0 min-w-0 flex-col bg-surface lg:overflow-y-auto",
               showMobileDetail ? "flex" : "hidden lg:flex",
             )}
           >
-            {editing ? (
+            {creating ? (
+              <CreateBundlePane
+                services={services}
+                onClose={() => {
+                  setCreating(false);
+                  if (bundles.length === 0) setMobileDetailOpen(false);
+                }}
+                onCreated={(created) => {
+                  upsert(created);
+                  setSelectedId(created.id);
+                  setMobileDetailOpen(true);
+                  setEditing(null);
+                }}
+              />
+            ) : editing ? (
               <EditBundlePane
                 key={editing.id}
                 bundle={editing}
@@ -166,19 +192,6 @@ export function BundlesPage() {
         </div>
       )}
 
-      {data.data && (
-        <CreateBundleDialog
-          open={creating}
-          services={services}
-          onClose={() => setCreating(false)}
-          onCreated={(created) => {
-            upsert(created);
-            setSelectedId(created.id);
-            setMobileDetailOpen(true);
-            setEditing(null);
-          }}
-        />
-      )}
       <ConfirmDialog
         open={!!deleting}
         title={`Delete ${deleting?.display_name ?? "Bundle"}?`}
@@ -443,19 +456,8 @@ function EditBundlePane({
   );
 }
 
-function CreateBundleDialog({
-  open,
-  ...props
-}: {
-  open: boolean;
-  services: ServiceDto[];
-  onClose: () => void;
-  onCreated: (b: BundleDto) => void;
-}) {
-  return open ? <CreateBundle {...props} /> : null;
-}
-
-function CreateBundle({
+/** Inline Bundle creator inside the right detail pane (matching EditBundlePane and Grants). */
+function CreateBundlePane({
   services,
   onClose,
   onCreated,
@@ -465,6 +467,7 @@ function CreateBundle({
   onCreated: (b: BundleDto) => void;
 }) {
   const api = useApi();
+  const sectionRef = useRef<HTMLElement>(null);
   const [f, setF] = useState({ display_name: "", slug: "", description: "" });
   const [selected, setSelected] = useState<Map<string, string>>(new Map());
   const save = useAction(async () => {
@@ -482,29 +485,65 @@ function CreateBundle({
     onClose();
   });
 
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !sectionRef.current?.contains(target)
+      ) {
+        return;
+      }
+      e.stopPropagation();
+      closeRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
   return (
-    <Dialog open onClose={onClose} size="lg" title="New Bundle">
-      <ActionForm action={save} submit="Create Bundle" onCancel={onClose} className="grid sm:grid-cols-2">
-        <NameSlugFields
-          value={f}
-          onChange={(change) => setF((s) => ({ ...s, ...change }))}
-          slugHint={`/mcp/bundles/${f.slug || "<bundle>"}`}
-        />
-        <Field label="Description (optional)" className="sm:col-span-2">
-          {(id) => (
-            <AutoTextarea
-              id={id}
-              value={f.description}
-              onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))}
-            />
-          )}
-        </Field>
-        <fieldset className="flex flex-col gap-2 sm:col-span-2">
-          <legend className="mb-1 text-xs font-medium text-muted">Services &amp; tool prefixes</legend>
-          <BundleServicePicker services={services} selected={selected} onChange={setSelected} />
-        </fieldset>
-      </ActionForm>
-    </Dialog>
+    <section ref={sectionRef} aria-label="New Bundle" className="flex flex-col gap-5 p-5 sm:p-6">
+      <button
+        type="button"
+        onClick={onClose}
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+      >
+        <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Bundles
+      </button>
+
+      <div className="min-w-0">
+        <h2 className="font-display text-[30px] font-normal leading-tight text-fg">New Bundle</h2>
+        <p className="mt-1 text-[13px] text-muted">Combine multiple MCP Services under one endpoint with unique tool prefixes.</p>
+      </div>
+
+      <div className="border-t border-border/70 pt-5">
+        <ActionForm action={save} submit="Create Bundle" onCancel={onClose} className="grid sm:grid-cols-2">
+          <NameSlugFields
+            value={f}
+            onChange={(change) => setF((s) => ({ ...s, ...change }))}
+            slugHint={`/mcp/bundles/${f.slug || "<bundle>"}`}
+          />
+          <Field label="Description (optional)" className="sm:col-span-2">
+            {(id) => (
+              <AutoTextarea
+                id={id}
+                value={f.description}
+                onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))}
+              />
+            )}
+          </Field>
+          <fieldset className="flex flex-col gap-2 sm:col-span-2">
+            <legend className="mb-1 text-xs font-medium text-muted">Services &amp; tool prefixes</legend>
+            <BundleServicePicker services={services} selected={selected} onChange={setSelected} />
+          </fieldset>
+        </ActionForm>
+      </div>
+    </section>
   );
 }
 

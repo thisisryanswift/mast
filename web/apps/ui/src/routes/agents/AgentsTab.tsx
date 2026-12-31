@@ -9,7 +9,6 @@ import { ShownOnceDialog } from "@/components/ShownOnceDialog";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Dialog } from "@/components/ui/dialog";
 import { AutoTextarea, Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
@@ -85,8 +84,15 @@ export function AgentsTab({
   const trimmedQuery = query.trim();
   const items = trimmedQuery ? allAgents.filter((a) => matchesAgent(a, trimmedQuery)) : allAgents;
   const selected = items.find((a) => a.id === selectedId) ?? items[0] ?? null;
-  const activeId = editing?.id ?? selected?.id;
-  const showMobileDetail = mobileDetailOpen && Boolean(editing || selected);
+  const activeId = creating ? null : (editing?.id ?? selected?.id);
+  const showMobileDetail = mobileDetailOpen && Boolean(creating || editing || selected);
+
+  useEffect(() => {
+    if (creating) {
+      setEditing(null);
+      setMobileDetailOpen(true);
+    }
+  }, [creating]);
 
   const upsertAgent = (updated: AgentDto) =>
     data.setData((d) =>
@@ -121,7 +127,7 @@ export function AgentsTab({
 
       {data.loading && !data.data ? (
         <p className="text-sm text-muted">Loading Agents…</p>
-      ) : !data.data ? null : allAgents.length === 0 && !editing ? (
+      ) : !data.data ? null : allAgents.length === 0 && !editing && !creating ? (
         <EmptyState plate="compass" title="No Agents yet">
           Register an Agent (e.g. a coding harness) and mint it a token.
         </EmptyState>
@@ -154,10 +160,12 @@ export function AgentsTab({
             <div className="min-h-0 flex-1 lg:overflow-y-auto">
               {items.length === 0 ? (
                 <div className="flex flex-col items-start gap-2 px-4 py-6 text-xs text-muted">
-                  <p>No Agents match “{trimmedQuery}”.</p>
-                  <Button size="sm" variant="ghost" onClick={() => applySearch("")}>
-                    Clear search
-                  </Button>
+                  <p>{trimmedQuery ? `No Agents match “${trimmedQuery}”.` : "No Agents yet."}</p>
+                  {trimmedQuery && (
+                    <Button size="sm" variant="ghost" onClick={() => applySearch("")}>
+                      Clear search
+                    </Button>
+                  )}
                 </div>
               ) : (
                 <ul aria-label="Agents" className="divide-y divide-border/55">
@@ -177,6 +185,7 @@ export function AgentsTab({
                           type="button"
                           aria-current={active ? "true" : undefined}
                           onClick={() => {
+                            onCreating(false);
                             setSelectedId(a.id);
                             setMobileDetailOpen(true);
                             if (editing && editing.id !== a.id) setEditing(null);
@@ -213,14 +222,28 @@ export function AgentsTab({
             </div>
           </div>
 
-          {/* Right editorial inspector / inline edit pane */}
+          {/* Right editorial inspector / inline edit or create pane */}
           <div
             className={cn(
               "flex min-h-0 min-w-0 flex-col bg-surface lg:overflow-y-auto",
               showMobileDetail ? "flex" : "hidden lg:flex",
             )}
           >
-            {editing ? (
+            {creating ? (
+              <CreateAgentPane
+                onClose={() => {
+                  onCreating(false);
+                  if (allAgents.length === 0) setMobileDetailOpen(false);
+                }}
+                onCreated={(created) => {
+                  upsertAgent(created);
+                  setSelectedId(created.id);
+                  if (trimmedQuery && !matchesAgent(created, trimmedQuery)) setQuery("");
+                  setMobileDetailOpen(true);
+                  setEditing(null);
+                }}
+              />
+            ) : editing ? (
               <EditAgentPane
                 key={editing.id}
                 agent={editing}
@@ -249,18 +272,6 @@ export function AgentsTab({
           </div>
         </div>
       )}
-
-      <CreateAgentDialog
-        open={creating}
-        onClose={() => onCreating(false)}
-        onCreated={(created) => {
-          upsertAgent(created);
-          setSelectedId(created.id);
-          if (trimmedQuery && !matchesAgent(created, trimmedQuery)) setQuery("");
-          setMobileDetailOpen(true);
-          setEditing(null);
-        }}
-      />
 
       <MintTokenDialog agent={minting} onClose={() => setMinting(null)} onMinted={() => void data.reload()} />
 
@@ -656,16 +667,16 @@ function EditAgentPane({
   );
 }
 
-function CreateAgentDialog({
-  open,
+/** Inline Agent creator inside the right detail pane (matching EditAgentPane and Grants). */
+function CreateAgentPane({
   onClose,
   onCreated,
 }: {
-  open: boolean;
   onClose: () => void;
   onCreated: (a: AgentDto) => void;
 }) {
   const api = useApi();
+  const sectionRef = useRef<HTMLElement>(null);
   const [f, setF] = useState({ display_name: "", slug: "", description: "" });
   const create = useAction(async () => {
     const r = await api.createAgent({
@@ -674,50 +685,81 @@ function CreateAgentDialog({
       description: f.description.trim() || undefined,
     });
     onCreated(r.agent);
-    close();
+    onClose();
   });
 
-  const close = () => {
-    setF({ display_name: "", slug: "", description: "" });
-    create.setError(null);
-    onClose();
-  };
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !sectionRef.current?.contains(target)
+      ) {
+        return;
+      }
+      e.stopPropagation();
+      closeRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
 
   return (
-    <Dialog open={open} onClose={close} title="New Agent">
-      <ActionForm action={create} submit="Create Agent">
-        <Field label="Display name">
-          {(id) => (
-            <Input
-              id={id}
-              required
-              value={f.display_name}
-              onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))}
-            />
-          )}
-        </Field>
-        <Field label="Slug">
-          {(id) => (
-            <Input
-              id={id}
-              className="font-mono"
-              placeholder={slugify(f.display_name) || "coding-harness"}
-              value={f.slug}
-              onChange={(e) => setF((s) => ({ ...s, slug: e.target.value }))}
-            />
-          )}
-        </Field>
-        <Field label="Description (optional)">
-          {(id) => (
-            <AutoTextarea
-              id={id}
-              value={f.description}
-              onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))}
-            />
-          )}
-        </Field>
-      </ActionForm>
-    </Dialog>
+    <section ref={sectionRef} aria-label="New Agent" className="flex flex-col gap-5 p-5 sm:p-6">
+      <button
+        type="button"
+        onClick={onClose}
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+      >
+        <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Agents
+      </button>
+
+      <div className="min-w-0">
+        <h2 className="font-display text-[30px] font-normal leading-tight text-fg">New Agent</h2>
+        <p className="mt-1 text-[13px] text-muted">Register an Agent identity, then mint it a Bearer token.</p>
+      </div>
+
+      <div className="border-t border-border/70 pt-5">
+        <ActionForm action={create} submit="Create Agent" onCancel={onClose}>
+          <Field label="Display name">
+            {(id) => (
+              <Input
+                id={id}
+                required
+                autoFocus
+                value={f.display_name}
+                onChange={(e) => setF((s) => ({ ...s, display_name: e.target.value }))}
+              />
+            )}
+          </Field>
+          <Field label="Slug">
+            {(id) => (
+              <Input
+                id={id}
+                className="font-mono"
+                placeholder={slugify(f.display_name) || "coding-harness"}
+                value={f.slug}
+                onChange={(e) => setF((s) => ({ ...s, slug: e.target.value }))}
+              />
+            )}
+          </Field>
+          <Field label="Description (optional)">
+            {(id) => (
+              <AutoTextarea
+                id={id}
+                value={f.description}
+                onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))}
+              />
+            )}
+          </Field>
+        </ActionForm>
+      </div>
+    </section>
   );
 }
 

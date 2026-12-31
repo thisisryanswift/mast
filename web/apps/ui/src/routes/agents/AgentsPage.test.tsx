@@ -294,9 +294,10 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     const search = screen.getByLabelText("Search agents");
     await userEvent.type(search, "Assistant");
     await userEvent.click(screen.getByRole("button", { name: /new agent/i }));
-    const dlg = screen.getByRole("dialog", { name: "New Agent" });
-    await userEvent.type(within(dlg).getByLabelText("Display name"), "Builder");
-    await userEvent.click(within(dlg).getByRole("button", { name: "Create Agent" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const pane = screen.getByRole("region", { name: "New Agent" });
+    await userEvent.type(within(pane).getByLabelText("Display name"), "Builder");
+    await userEvent.click(within(pane).getByRole("button", { name: "Create Agent" }));
 
     expect(await screen.findByLabelText("Agent Builder")).toBeInTheDocument();
     expect(search).toHaveValue("");

@@ -72,8 +72,8 @@ export function VaultsPage() {
 
   const items = vaults ?? [];
   const selected = items.find((v) => v.id === selectedId) ?? items[0] ?? null;
-  const activeId = editing?.id ?? selected?.id;
-  const showMobileDetail = mobileDetailOpen && Boolean(editing || selected);
+  const activeId = creating ? null : (editing?.id ?? selected?.id);
+  const showMobileDetail = mobileDetailOpen && Boolean(creating || editing || selected);
 
   return (
     // Matches AppShell <main>'s desktop vertical padding (md:py-8 md:pb-12 = 5rem).
@@ -84,7 +84,14 @@ export function VaultsPage() {
           title="Vaults"
           description="Encrypted lock boundaries for Services and Credentials."
           actions={
-            <Button variant="primary" onClick={() => setCreating(true)}>
+            <Button
+              variant="primary"
+              onClick={() => {
+                setCreating(true);
+                setDialog((cur) => (cur?.kind === "edit" ? null : cur));
+                setMobileDetailOpen(true);
+              }}
+            >
               <Plus className="h-4 w-4" /> Create Vault
             </Button>
           }
@@ -102,7 +109,7 @@ export function VaultsPage() {
 
       {loading && !vaults ? (
         <p className="text-sm text-muted">Loading Vaults…</p>
-      ) : !vaults ? null : items.length === 0 && !editing ? (
+      ) : !vaults ? null : items.length === 0 && !editing && !creating ? (
         <EmptyState plate="lock" title="No Vaults yet">
           Create a Vault to start adding MCP Services and Credentials.
         </EmptyState>
@@ -116,53 +123,71 @@ export function VaultsPage() {
             )}
           >
             <div className="min-h-0 flex-1 lg:overflow-y-auto">
-              <ul aria-label="Vaults" className="divide-y divide-border/55">
-                {items.map((v) => {
-                  const active = activeId === v.id;
-                  return (
-                    <li key={v.id}>
-                      <button
-                        type="button"
-                        aria-current={active ? "true" : undefined}
-                        onClick={() => {
-                          setSelectedId(v.id);
-                          setMobileDetailOpen(true);
-                          if (dialog?.kind === "edit" && dialog.vault.id !== v.id) setDialog(null);
-                        }}
-                        className={cn(
-                          "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
-                          active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
-                        )}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-[13.5px] font-semibold leading-snug">{v.display_name}</div>
-                          <div className="truncate text-xs tabular-nums text-muted">
-                            {v.service_count} service{v.service_count === 1 ? "" : "s"}
-                            {!v.unlocked && (
-                              <>
-                                {" · "}
-                                <span className="font-medium text-ask-ink">Locked</span>
-                              </>
-                            )}
+              {items.length === 0 ? (
+                <p className="px-4 py-6 text-xs text-muted">No Vaults yet.</p>
+              ) : (
+                <ul aria-label="Vaults" className="divide-y divide-border/55">
+                  {items.map((v) => {
+                    const active = activeId === v.id;
+                    return (
+                      <li key={v.id}>
+                        <button
+                          type="button"
+                          aria-current={active ? "true" : undefined}
+                          onClick={() => {
+                            setCreating(false);
+                            setSelectedId(v.id);
+                            setMobileDetailOpen(true);
+                            if (dialog?.kind === "edit" && dialog.vault.id !== v.id) setDialog(null);
+                          }}
+                          className={cn(
+                            "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                            active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
+                          )}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13.5px] font-semibold leading-snug">{v.display_name}</div>
+                            <div className="truncate text-xs tabular-nums text-muted">
+                              {v.service_count} service{v.service_count === 1 ? "" : "s"}
+                              {!v.unlocked && (
+                                <>
+                                  {" · "}
+                                  <span className="font-medium text-ask-ink">Locked</span>
+                                </>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                        {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+                          {active && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </div>
           </div>
 
-          {/* Right editorial inspector / inline edit pane */}
+          {/* Right editorial inspector / inline edit or create pane */}
           <div
             className={cn(
               "flex min-h-0 min-w-0 flex-col bg-surface lg:overflow-y-auto",
               showMobileDetail ? "flex" : "hidden lg:flex",
             )}
           >
-            {editing ? (
+            {creating ? (
+              <CreateVaultPane
+                onClose={() => {
+                  setCreating(false);
+                  if (items.length === 0) setMobileDetailOpen(false);
+                }}
+                onCreated={(v) => {
+                  setVaults((l) => [...l, v]);
+                  setSelectedId(v.id);
+                  setMobileDetailOpen(true);
+                }}
+                onRefresh={refresh}
+              />
+            ) : editing ? (
               <EditVaultPane
                 key={editing.id}
                 vault={editing}
@@ -183,16 +208,6 @@ export function VaultsPage() {
         </div>
       )}
 
-      <CreateVaultDialog
-        open={creating}
-        onClose={() => setCreating(false)}
-        onCreated={(v) => {
-          setVaults((l) => [...l, v]);
-          setSelectedId(v.id);
-          setMobileDetailOpen(true);
-        }}
-        onRefresh={refresh}
-      />
       <UnlockVaultDialog vault={about("unlock")} onClose={closeDialog} onUnlocked={replace} onRefresh={refresh} />
       <RecoveryKitDialog vault={about("recovery")} onClose={closeDialog} />
       <VaultMembersDialog
@@ -633,15 +648,10 @@ function UnlockVault({
   );
 }
 
-function CreateVaultDialog({
-  open,
-  ...props
-}: VaultWriteProps & { open: boolean; onCreated: (v: VaultDto) => void }) {
-  return open && <CreateVault {...props} />;
-}
-
-function CreateVault({ onClose, onCreated, onRefresh }: VaultWriteProps & { onCreated: (v: VaultDto) => void }) {
+/** Inline Vault creator inside the right detail pane (matching EditVaultPane and Grants). */
+function CreateVaultPane({ onClose, onCreated, onRefresh }: VaultWriteProps & { onCreated: (v: VaultDto) => void }) {
   const api = useApi();
+  const sectionRef = useRef<HTMLElement>(null);
   const [f, setF] = useState({
     display_name: "",
     slug: "",
@@ -674,40 +684,80 @@ function CreateVault({ onClose, onCreated, onRefresh }: VaultWriteProps & { onCr
     },
   );
 
+  const close = () => {
+    create.cancel();
+    onClose();
+  };
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !sectionRef.current?.contains(target)
+      ) {
+        return;
+      }
+      e.stopPropagation();
+      closeRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
   return (
-    <Dialog open onClose={onClose} title="Create Vault" description="A new lock boundary with its own Vault Key.">
-      <ActionForm action={create} submit="Create Vault">
-        <NameSlugFields
-          value={f}
-          onChange={(change) => setF((s) => ({ ...s, ...change }))}
-          slugHint="Used in MCP endpoint URLs: /mcp/<vault>/<service>"
-        />
-        <Field label="Vault Lock Policy">
-          {(id) => (
-            <Select id={id} value={f.lock_policy} onChange={(e) => setF((s) => ({ ...s, lock_policy: e.target.value as LockPolicy }))}>
-              <option value="auto_unlock">Auto-Unlock — unseals on boot via host sealed key</option>
-              <option value="ram_locked">RAM-Locked — requires master password after every restart</option>
-            </Select>
-          )}
-        </Field>
-        {f.lock_policy === "ram_locked" && (
-          <Field
-            label="Vault master password (optional)"
-            hint="Leave blank to unlock with your account password via ML-KEM-768 + X25519 key wrapping, or set a 12+ character fallback master password."
-          >
+    <section ref={sectionRef} aria-label="Create Vault" className="flex flex-col gap-5 p-5 sm:p-6">
+      <button
+        type="button"
+        onClick={close}
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+      >
+        <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Vaults
+      </button>
+
+      <div className="min-w-0">
+        <h2 className="font-display text-[30px] font-normal leading-tight text-fg">Create Vault</h2>
+        <p className="mt-1 text-[13px] text-muted">A new lock boundary with its own Vault Key.</p>
+      </div>
+
+      <div className="border-t border-border/70 pt-5">
+        <ActionForm action={create} submit="Create Vault" onCancel={close}>
+          <NameSlugFields
+            value={f}
+            onChange={(change) => setF((s) => ({ ...s, ...change }))}
+            slugHint="Used in MCP endpoint URLs: /mcp/<vault>/<service>"
+          />
+          <Field label="Vault Lock Policy">
             {(id) => (
-              <Input id={id} type="password" autoComplete="new-password" minLength={12} value={f.master_password} onChange={(e) => setF((s) => ({ ...s, master_password: e.target.value }))} />
+              <Select id={id} value={f.lock_policy} onChange={(e) => setF((s) => ({ ...s, lock_policy: e.target.value as LockPolicy }))}>
+                <option value="auto_unlock">Auto-Unlock — unseals on boot via host sealed key</option>
+                <option value="ram_locked">RAM-Locked — requires master password after every restart</option>
+              </Select>
             )}
           </Field>
-        )}
-        <UnmatchedHostPolicyField value={f.unmatched_host_policy} onChange={(p) => setF((s) => ({ ...s, unmatched_host_policy: p }))} />
-        <Field label="Auto-lock after (minutes, optional)">
-          {(id) => (
-            <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />
+          {f.lock_policy === "ram_locked" && (
+            <Field
+              label="Vault master password (optional)"
+              hint="Leave blank to unlock with your account password via ML-KEM-768 + X25519 key wrapping, or set a 12+ character fallback master password."
+            >
+              {(id) => (
+                <Input id={id} type="password" autoComplete="new-password" minLength={12} value={f.master_password} onChange={(e) => setF((s) => ({ ...s, master_password: e.target.value }))} />
+              )}
+            </Field>
           )}
-        </Field>
-      </ActionForm>
-    </Dialog>
+          <UnmatchedHostPolicyField value={f.unmatched_host_policy} onChange={(p) => setF((s) => ({ ...s, unmatched_host_policy: p }))} />
+          <Field label="Auto-lock after (minutes, optional)">
+            {(id) => (
+              <Input id={id} type="number" min={1} inputMode="numeric" value={f.auto_lock_minutes} onChange={(e) => setF((s) => ({ ...s, auto_lock_minutes: e.target.value }))} />
+            )}
+          </Field>
+        </ActionForm>
+      </div>
+    </section>
   );
 }
 

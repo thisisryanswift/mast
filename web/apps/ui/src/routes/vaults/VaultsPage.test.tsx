@@ -152,12 +152,13 @@ describe("VaultsPage", () => {
     });
     renderWithApi(<VaultsPage />, api);
     await userEvent.click(await screen.findByRole("button", { name: /create vault/i }));
-    const dialog = await screen.findByRole("dialog", { name: "Create Vault" });
-    await userEvent.type(within(dialog).getByLabelText("Display name"), "Scraping");
-    const policy = within(dialog).getByLabelText("Unmatched host policy");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const pane = await screen.findByRole("region", { name: "Create Vault" });
+    await userEvent.type(within(pane).getByLabelText("Display name"), "Scraping");
+    const policy = within(pane).getByLabelText("Unmatched host policy");
     expect(policy).toHaveValue("deny");
     await userEvent.selectOptions(policy, "passthrough");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Create Vault" }));
+    await userEvent.click(within(pane).getByRole("button", { name: "Create Vault" }));
 
     expect(api.createVault).toHaveBeenCalledWith(
       expect.objectContaining({ slug: "scraping", unmatched_host_policy: "passthrough" }),

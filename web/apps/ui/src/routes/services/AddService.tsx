@@ -1,8 +1,7 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
-import { ChevronDown, ChevronRight, Globe, KeyRound, Plug, Terminal } from "lucide-react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { ChevronDown, ChevronLeft, ChevronRight, Globe, KeyRound, Plug, Terminal } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
 import { NameSlugFields } from "@/components/NameSlugFields";
-import { Dialog } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
@@ -218,13 +217,10 @@ type AddServiceProps = {
   onRefresh?: () => void;
 };
 
-export function AddServiceDialog({ open, ...props }: AddServiceProps & { open: boolean }) {
-  // Unmounted when closed, so that typed secrets never outlive the dialog.
-  return open && <AddServiceDraft {...props} />;
-}
-
-function AddServiceDraft({ vaults, onClose, onCreated, onRefresh }: AddServiceProps) {
+/** Inline Service creator rendered inside the right detail pane (matching EditServicePane and Grants). */
+export function AddServicePane({ vaults, onClose, onCreated, onRefresh }: AddServiceProps) {
   const api = useApi();
+  const sectionRef = useRef<HTMLElement>(null);
   // A draft is for one Vault, and never moves to another one by itself.
   const [bound, setBound] = useState(() => vaults.find((v) => v.unlocked) ?? vaults[0]);
   const targetVault = vaults.find((v) => v.id === bound?.id);
@@ -303,6 +299,26 @@ function AddServiceDraft({ vaults, onClose, onCreated, onRefresh }: AddServicePr
     create.cancel();
     onClose();
   };
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !sectionRef.current?.contains(target)
+      ) {
+        return;
+      }
+      e.stopPropagation();
+      closeRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
 
   const kind = f.service_kind;
   const isHttp = kind === "http_upstream";
@@ -311,16 +327,28 @@ function AddServiceDraft({ vaults, onClose, onCreated, onRefresh }: AddServicePr
 
   if (createdSsh) {
     return (
-      <Dialog
-        open
-        onClose={onClose}
-        size="lg"
-        title={`SSH CA ready for ${createdSsh.service.display_name}`}
-        description="MAST generated an Ed25519 OpenSSH Certificate Authority. Trust it on your hosts."
-        footer={<Button variant="primary" onClick={onClose}>Done</Button>}
+      <section
+        ref={sectionRef}
+        aria-label={`SSH CA ready for ${createdSsh.service.display_name}`}
+        className="flex flex-col gap-5 p-5 sm:p-6"
       >
-        <SshCaKeyPanel serviceId={createdSsh.service.id} initialKey={createdSsh.key} />
-      </Dialog>
+        <div className="min-w-0">
+          <h2 className="font-display text-[30px] font-normal leading-tight text-fg">
+            SSH CA ready for {createdSsh.service.display_name}
+          </h2>
+          <p className="mt-1 text-[13px] text-muted">
+            MAST generated an Ed25519 OpenSSH Certificate Authority. Trust it on your hosts.
+          </p>
+        </div>
+        <div className="border-t border-border/70 pt-5">
+          <SshCaKeyPanel serviceId={createdSsh.service.id} initialKey={createdSsh.key} />
+        </div>
+        <div className="flex justify-end border-t border-border/70 pt-4">
+          <Button variant="primary" className="min-h-11 sm:min-h-0" onClick={onClose}>
+            Done
+          </Button>
+        </div>
+      </section>
     );
   }
 
@@ -337,32 +365,40 @@ function AddServiceDraft({ vaults, onClose, onCreated, onRefresh }: AddServicePr
   const showVaultPicker = vaults.length > 1 && !vaultLost;
 
   return (
-    <Dialog
-      open
-      onClose={close}
-      size="lg"
-      title="Add Service"
-      description={
-        vaultLost
-          ? `Draft target Vault${boundLabel ? ` “${boundLabel}”` : ""} is no longer editable.`
-          : showVaultPicker
-            ? "Choose a Service kind and target Vault to store and broker its Credential."
-            : `Register a Service and Credential inside ${boundLabel}.`
-      }
-    >
-      <ActionForm
-        action={create}
-        submit={isOAuth(f) ? "Save & Connect OAuth 2.1" : "Add Service"}
-        disabled={vaultLost || lockedOut}
-        onCancel={close}
-        className="grid sm:grid-cols-2"
+    <section ref={sectionRef} aria-label="Add Service" className="flex flex-col gap-5 p-5 sm:p-6">
+      <button
+        type="button"
+        onClick={close}
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
       >
-        {vaultLost && (
-          <Alert tone="danger" title="Target Vault unavailable" className="sm:col-span-2">
-            You can no longer add Services to {boundLabel ? `“${boundLabel}”` : "the selected Vault"}, and nothing is
-            saved to a different Vault instead. Close this dialog to start over.
-          </Alert>
-        )}
+        <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Services
+      </button>
+
+      <div className="min-w-0">
+        <h2 className="font-display text-[30px] font-normal leading-tight text-fg">Add Service</h2>
+        <p className="mt-1 text-[13px] text-muted">
+          {vaultLost
+            ? `Draft target Vault${boundLabel ? ` “${boundLabel}”` : ""} is no longer editable.`
+            : showVaultPicker
+              ? "Choose a Service kind and target Vault to store and broker its Credential."
+              : `Register a Service and Credential inside ${boundLabel}.`}
+        </p>
+      </div>
+
+      <div className="border-t border-border/70 pt-5">
+        <ActionForm
+          action={create}
+          submit={isOAuth(f) ? "Save & Connect OAuth 2.1" : "Add Service"}
+          disabled={vaultLost || lockedOut}
+          onCancel={close}
+          className="grid sm:grid-cols-2"
+        >
+          {vaultLost && (
+            <Alert tone="danger" title="Target Vault unavailable" className="sm:col-span-2">
+              You can no longer add Services to {boundLabel ? `“${boundLabel}”` : "the selected Vault"}, and nothing is
+              saved to a different Vault instead. Cancel to start over.
+            </Alert>
+          )}
 
         <fieldset disabled={vaultLost} className="contents">
         <fieldset className="sm:col-span-2">
@@ -633,7 +669,8 @@ function AddServiceDraft({ vaults, onClose, onCreated, onRefresh }: AddServicePr
         </div>
         </fieldset>
       </ActionForm>
-    </Dialog>
+      </div>
+    </section>
   );
 }
 

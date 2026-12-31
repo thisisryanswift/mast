@@ -15,7 +15,7 @@ import { canEditServices } from "@/lib/roles";
 import type { ServiceDto, ServiceKind, VaultDto } from "@/lib/types";
 import { useVaultServices, type VaultServices } from "@/lib/useVaultServices";
 import { useVaults, vaultDisplayLabel, type VaultsState } from "@/lib/vaults";
-import { AddServiceDialog } from "./AddService";
+import { AddServicePane } from "./AddService";
 import { ConnectOAuthDialog } from "./ConnectOAuth";
 import { ServiceCard, type ServiceAction } from "./ServiceCard";
 import { EditServicePane, RotateCredentialDialog } from "./ServiceDialogs";
@@ -174,13 +174,20 @@ function ServiceWorkbench({
     setKindFilter("");
   };
 
+  useEffect(() => {
+    if (adding) {
+      setDialog((cur) => (cur?.action === "edit" ? null : cur));
+      setMobileDetailOpen(true);
+    }
+  }, [adding]);
+
   const loading = !state.vaults || (data.loading && allItems.length === 0);
   const showVaultSelect = Boolean(vaultPicker && vaultPicker.vaults.length > 1);
   const hasVaultSwitch = showVaultSelect && vaultPicker!.selectedId !== "";
   // Failing to load is not the same as having none — keep the picker usable when other Vaults exist.
-  const nothingToShow = state.vaults ? allItems.length === 0 && failed.length > 0 && !hasVaultSwitch : !state.loading;
-  // Show the split shell whenever Services exist, an inline edit is open, or switching Vaults on an empty/failed filtered Vault.
-  const showSplit = !loading && (allItems.length > 0 || Boolean(editing) || hasVaultSwitch);
+  const nothingToShow = !adding && (state.vaults ? allItems.length === 0 && failed.length > 0 && !hasVaultSwitch : !state.loading);
+  // Show the split shell whenever Services exist, an inline edit/create is open, or switching Vaults on an empty/failed filtered Vault.
+  const showSplit = !loading && (allItems.length > 0 || Boolean(editing) || adding || hasVaultSwitch);
 
   let body: ReactNode;
   if (instead) {
@@ -211,8 +218,8 @@ function ServiceWorkbench({
     );
   } else {
     const selectedVault = selected ? vaultOf(selected) : undefined;
-    const activeId = editing?.id ?? selected?.id;
-    const showMobileDetail = mobileDetailOpen && Boolean(editing || (selected && selectedVault));
+    const activeId = adding ? null : (editing?.id ?? selected?.id);
+    const showMobileDetail = mobileDetailOpen && Boolean(adding || editing || (selected && selectedVault));
     const applyFilter = (nextQuery: string, nextKind: ServiceKind | "") => {
       setQuery(nextQuery);
       setKindFilter(nextKind);
@@ -249,6 +256,7 @@ function ServiceWorkbench({
                   value={vaultPicker!.selectedId}
                   onChange={(e) => {
                     if (dialog?.action === "edit") setDialog(null);
+                    if (adding) onAdding(false);
                     setMobileDetailOpen(false);
                     vaultPicker!.onSelect(e.target.value || null);
                   }}
@@ -303,6 +311,7 @@ function ServiceWorkbench({
                         type="button"
                         aria-current={active ? "true" : undefined}
                         onClick={() => {
+                          if (adding) onAdding(false);
                           setSelectedId(s.id);
                           setMobileDetailOpen(true);
                           if (dialog?.action === "edit" && dialog.service.id !== s.id) setDialog(null);
@@ -336,14 +345,29 @@ function ServiceWorkbench({
           </div>
         </div>
 
-        {/* Right editorial detail pane */}
+        {/* Right editorial detail / inline edit or create pane */}
         <div
           className={cn(
             "flex min-h-0 min-w-0 flex-col bg-surface lg:overflow-y-auto",
             showMobileDetail ? "flex" : "hidden lg:flex",
           )}
         >
-          {editing ? (
+          {adding ? (
+            <AddServicePane
+              vaults={addable}
+              onClose={() => {
+                onAdding(false);
+                if (allItems.length === 0) setMobileDetailOpen(false);
+              }}
+              onCreated={(s, opts) => {
+                data.setVaultServices(s.vault_id, (services) => [...services, s]);
+                setSelectedId(s.id);
+                setMobileDetailOpen(true);
+                if (opts?.connectOAuth) setDialog({ action: "connect", service: s });
+              }}
+              onRefresh={refresh}
+            />
+          ) : editing ? (
             <EditServicePane
               service={editing}
               vault={vaultOf(editing)}
@@ -403,18 +427,6 @@ function ServiceWorkbench({
       ))}
       {body}
 
-      <AddServiceDialog
-        open={adding}
-        vaults={addable}
-        onClose={() => onAdding(false)}
-        onCreated={(s, opts) => {
-          data.setVaultServices(s.vault_id, (services) => [...services, s]);
-          setSelectedId(s.id);
-          setMobileDetailOpen(true);
-          if (opts?.connectOAuth) setDialog({ action: "connect", service: s });
-        }}
-        onRefresh={refresh}
-      />
       <ConnectOAuthDialog service={about("connect")} onClose={closeDialog} onConnected={replace} onRefresh={refresh} />
       <RotateCredentialDialog service={about("rotate")} onClose={closeDialog} onRotated={replace} onRefresh={refresh} />
       <ConfirmDialog

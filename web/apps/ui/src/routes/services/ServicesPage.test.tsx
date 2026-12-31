@@ -1135,10 +1135,11 @@ describe("AllServicesPage (/services)", () => {
     // Create an OAuth Service and land directly on Connect OAuth 2.1 (and select the new Service)
 
     await userEvent.click(screen.getByRole("button", { name: "Add Service" }));
-    const dialog = await screen.findByRole("dialog", { name: "Add Service" });
-    await userEvent.type(within(dialog).getByLabelText("Display name"), "Sentry");
-    await userEvent.type(within(dialog).getByLabelText("Upstream MCP URL"), "https://mcp.sentry.dev/mcp");
-    await userEvent.click(within(dialog).getByRole("button", { name: "Save & Connect OAuth 2.1" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const pane = await screen.findByRole("region", { name: "Add Service" });
+    await userEvent.type(within(pane).getByLabelText("Display name"), "Sentry");
+    await userEvent.type(within(pane).getByLabelText("Upstream MCP URL"), "https://mcp.sentry.dev/mcp");
+    await userEvent.click(within(pane).getByRole("button", { name: "Save & Connect OAuth 2.1" }));
 
     expect(api.createService).toHaveBeenCalledWith(
       "v-personal",
