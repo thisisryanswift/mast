@@ -247,7 +247,7 @@ const CONFIRM: Record<UserDialog["kind"], { title: (name: string) => string; lab
   disable: {
     title: (name) => `Disable ${name}?`,
     label: "Disable User",
-    body: "Their sessions are revoked immediately, and they cannot sign in until you re-enable them. This does not disable their Agents, whose tokens stay valid.",
+    body: "This immediately ends their sessions and blocks their Agents. They cannot sign in, and their Agents are refused, until you re-enable them.",
   },
 };
 

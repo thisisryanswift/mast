@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use mast_core::*;
 use sqlx::SqliteConnection;
 
+use super::agents::end_pending_access;
 use super::audit::append_event;
 use super::shared_vaults::upsert_pq_key;
 use super::{affected, exec_done, map_all, map_opt, require_one};
@@ -316,10 +317,19 @@ impl UserRepo for SqliteStore {
                 .await,
         )?;
         let disabled_changed = user.disabled_at.is_some() != before.disabled_at.is_some();
-        // Re-enabling clears as well: a login that was under way when the User was disabled may
-        // have added a session since, which must not come alive now.
+        // Re-enabling clears as well: a login or an Agent's call that was under way when the User
+        // was disabled may have added a session or request since, which must not come alive now.
         if user.disabled_at.is_some() || disabled_changed {
             delete_all_sessions(&mut tx, id).await?;
+            let agents: Vec<String> =
+                sqlx::query_scalar("SELECT id FROM agents WHERE owner_user_id = ?")
+                    .bind(id.as_str())
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+            for agent in agents {
+                end_pending_access(&mut tx, &agent.into(), now_ms).await?;
+            }
         }
         let event = AuditRecord::UserUpdated {
             actor,

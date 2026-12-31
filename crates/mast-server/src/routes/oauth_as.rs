@@ -827,6 +827,11 @@ pub async fn token(State(state): State<AppState>, headers: HeaderMap, body: Byte
         Ok(_) => return invalid_grant("Agent is no longer available"),
         Err(error) => return ApiError::from(error).into_response(),
     };
+    match mast_access::agent::owner_is_enabled(&*state.store, &agent).await {
+        Ok(true) => {}
+        Ok(false) => return invalid_grant("Agent is no longer available"),
+        Err(error) => return ApiError::from(error).into_response(),
+    }
     let generated = generate_agent_token();
     let label: String = format!("oauth:{}", record.client_name)
         .chars()

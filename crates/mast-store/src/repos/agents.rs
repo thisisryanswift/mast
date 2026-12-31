@@ -1,11 +1,40 @@
 use async_trait::async_trait;
 use mast_core::*;
+use sqlx::SqliteConnection;
 
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{AgentPatch, AgentRepo};
+
+/// Expires the pending Approval Requests of an Agent, deletes their stored arguments, and revokes
+/// its Leases, so that nothing it was in the middle of goes on.
+pub(super) async fn end_pending_access(
+    conn: &mut SqliteConnection,
+    id: &AgentId,
+    now_ms: i64,
+) -> MastResult<()> {
+    exec_done(
+        sqlx::query(
+            "UPDATE approval_requests SET status = 'expired', full_args_enc = NULL \
+             WHERE agent_id = ? AND status = 'pending'",
+        )
+        .bind(id.as_str())
+        .execute(&mut *conn)
+        .await,
+    )?;
+    exec_done(
+        sqlx::query(
+            "UPDATE ephemeral_leases SET revoked_at = ? WHERE revoked_at IS NULL \
+             AND grant_id IN (SELECT id FROM grants WHERE agent_id = ?)",
+        )
+        .bind(now_ms)
+        .bind(id.as_str())
+        .execute(conn)
+        .await,
+    )
+}
 
 #[async_trait]
 impl AgentRepo for SqliteStore {
@@ -118,25 +147,7 @@ impl AgentRepo for SqliteStore {
         // Re-enabling clears as well: a call that was authenticated before the Agent was disabled
         // may have added a request since.
         if disabled_changed {
-            exec_done(
-                sqlx::query(
-                    "UPDATE approval_requests SET status = 'expired', full_args_enc = NULL \
-                     WHERE agent_id = ? AND status = 'pending'",
-                )
-                .bind(id.as_str())
-                .execute(&mut *tx)
-                .await,
-            )?;
-            exec_done(
-                sqlx::query(
-                    "UPDATE ephemeral_leases SET revoked_at = ? WHERE revoked_at IS NULL \
-                     AND grant_id IN (SELECT id FROM grants WHERE agent_id = ?)",
-                )
-                .bind(now_ms)
-                .bind(id.as_str())
-                .execute(&mut *tx)
-                .await,
-            )?;
+            end_pending_access(&mut tx, id, now_ms).await?;
         }
         let event = AuditRecord::AgentUpdated {
             actor,

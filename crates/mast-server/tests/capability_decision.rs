@@ -110,6 +110,14 @@ impl World {
     /// Someone else owns the Vault from now on and decides on requests. The User who granted
     /// the Agent access is no member anymore.
     async fn replace_owner(&mut self) {
+        let former = self.add_owner().await;
+        let removed = self.store().remove_vault_member(&self.vault, &former).await;
+        assert!(removed.unwrap());
+    }
+
+    /// Someone else owns the Vault, too, and decides on requests from now on. Returns the User
+    /// who did until now, and who owns the Agent.
+    async fn add_owner(&mut self) -> UserId {
         let store = self.store();
         let former = store.get_user_by_id(&self.owner).await.unwrap().unwrap();
         let next = User {
@@ -128,9 +136,7 @@ impl World {
             updated_at: now_ms(),
         };
         store.upsert_vault_member(&member).await.unwrap();
-        let removed = store.remove_vault_member(&self.vault, &self.owner).await;
-        assert!(removed.unwrap());
-        self.owner = next.id;
+        std::mem::replace(&mut self.owner, next.id)
     }
 
     /// Replaces the Policy Rules, which also revokes every Lease.
@@ -502,6 +508,9 @@ enum Change {
     ServiceDisabled,
     ServiceReconfigured,
     GranterRemoved,
+    /// The User who owns the Agent. Without what else disabling them does, which would end the
+    /// request.
+    AgentOwnerDisabled,
 }
 
 #[tokio::test]
@@ -514,6 +523,7 @@ async fn whatever_was_withdrawn_during_the_hold_refuses_the_approved_call() {
         (ServiceDisabled, StatusCode::FORBIDDEN),
         (ServiceReconfigured, StatusCode::CONFLICT),
         (GranterRemoved, StatusCode::FORBIDDEN),
+        (AgentOwnerDisabled, StatusCode::UNAUTHORIZED),
     ];
     let cases = CALLERS
         .iter()
@@ -532,9 +542,14 @@ async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
     if matches!(change, GranterRemoved) {
         world.replace_owner().await;
     }
+    if matches!(change, AgentOwnerDisabled) {
+        let owner = world.add_owner().await;
+        let disabled = world.store().hold_user_change(&owner, UserChange::Disabled);
+        disabled.await.unwrap().commit().await.unwrap();
+    }
     let store = world.store();
     match change {
-        GranterRemoved => {}
+        GranterRemoved | AgentOwnerDisabled => {}
         ExplicitDeny => world.rules(&[PolicyEffect::Ask, PolicyEffect::Deny]).await,
         RuleRemoved => world.rules(&[]).await,
         TokenRevoked => {
@@ -562,7 +577,7 @@ async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
     match (caller, &answer) {
         (Caller::Mcp, Answer::Refused(status, got)) => {
             let expected = match change {
-                TokenRevoked => (StatusCode::UNAUTHORIZED, "unauthorized"),
+                TokenRevoked | AgentOwnerDisabled => (StatusCode::UNAUTHORIZED, "unauthorized"),
                 ServiceDisabled | GranterRemoved => (StatusCode::FORBIDDEN, "forbidden"),
                 _ => (StatusCode::OK, "policy_denied"),
             };

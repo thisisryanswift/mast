@@ -410,7 +410,7 @@ See [ADR 0003](./adr/0003-auth-plane-and-fail-closed-policy.md).
 ### 4.2 Agent Auth
 - Each Agent receives one or more revocable opaque tokens (`mast_ag_<12-char-prefix>_<43-char-random>`).
 - Requests authenticate via `Authorization: Bearer <token>`.
-- Lookup resolves `token_prefix`, verifies constant-time `SHA-512` equality against `token_hash`, checks `revoked_at IS NULL`, `expires_at`, and `agents.disabled_at IS NULL`. Any failure returns `401 Unauthorized` and writes a refusal `AuditEvent`.
+- Lookup resolves `token_prefix`, verifies constant-time `SHA-512` equality against `token_hash`, checks `revoked_at IS NULL`, `expires_at`, `agents.disabled_at IS NULL`, and that the User who owns the Agent has `users.disabled_at IS NULL`. Any failure returns `401 Unauthorized` and writes a refusal `AuditEvent`.
 
 ### 4.3 Deterministic Policy Evaluation
 

@@ -68,7 +68,7 @@ type UserDto = {
   display_name: string;
   email: string | null;
   role: "admin" | "member";
-  disabled_at: number | null; // set while an admin keeps the User from signing in
+  disabled_at: number | null; // while set, the User cannot sign in and their Agents are refused
   // Only from the admin endpoints of §10
   mfa_enabled?: boolean; // totp_enabled || require_strong_auth
   totp_enabled?: boolean;
@@ -740,9 +740,8 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   - `PATCH /api/v1/users/:id` (admin + step-up)
     Body: `{ "role"?: "admin" | "member", "disabled"?: boolean }` → `200 OK` `{ "user": UserDto }`
     - Changes only the fields sent, at least one. No field, or another `role`, is `422 validation_error`.
-    - `"disabled": true` deletes the User's sessions in the same transaction and refuses every login from then on. Disabling again keeps the first `disabled_at`.
-    - It does not disable the User's Agents, whose tokens still authenticate. MCP calls and secret checkouts through a Grant the User made are refused while they are disabled; HTTP proxy and SSH CA requests are not.
-    - `"disabled": false` lets the User sign in again, but restores no session.
+    - `"disabled": true` ends the User's sessions and refuses every login from then on. It also blocks the User's Agents: every Agent endpoint and the forward proxy refuse their tokens (`401`, or `407` from the forward proxy), and `POST /oauth2/token` issues them none. The same transaction expires those Agents' pending Approval Requests, deletes the stored arguments and revokes their Leases. Disabling again keeps the first `disabled_at`.
+    - `"disabled": false` lets the User sign in again, and makes the unrevoked, unexpired tokens and the Grants of their enabled Agents work again. It restores no session, Approval Request or Lease.
     - `409 conflict`: `:id` is the caller, or no enabled admin would be left. `404`: no such User. Neither changes anything.
     - Writes a `user.updated` Audit Event in the same transaction.
   - `POST /api/v1/users/:id/reset-mfa` (admin + step-up), for a User who lost their second factor → `200 OK` `{ "user": UserDto, "changed": boolean }`

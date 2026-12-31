@@ -123,8 +123,9 @@ pub trait UserRepo: Send + Sync {
     async fn get_user_by_id(&self, id: &UserId) -> MastResult<Option<User>>;
     async fn get_user_by_username(&self, username: &str) -> MastResult<Option<User>>;
     async fn list_users(&self) -> MastResult<Vec<User>>;
-    /// Updates the User, ends all their sessions if they are disabled now or were until now, and
-    /// appends `user.updated`, all in one `BEGIN IMMEDIATE` transaction. Returns the User as
+    /// Updates the User and appends `user.updated`. If they are disabled now or were until now,
+    /// also ends all their sessions, expires the pending Approval Requests of their Agents and
+    /// revokes those Agents' Leases. All in one `BEGIN IMMEDIATE` transaction. Returns the User as
     /// stored. Disabling again keeps the first `disabled_at`.
     ///
     /// Fails with `NotFound`, or with `Conflict` if no enabled admin would be left, changing
@@ -787,7 +788,8 @@ pub trait ApprovalRepo: Send + Sync {
     /// The Lease has to be for this Grant + capability, unrevoked, unexpired, with uses
     /// remaining, and its `call_hash` NULL or equal to the call's. Call-bound Leases are
     /// preferred over TTL Leases. Everything the call is authorized by must still hold, too:
-    /// - the Agent token and the Grant are neither revoked nor expired, and the Agent is enabled;
+    /// - the Agent token and the Grant are neither revoked nor expired, and the Agent and the
+    ///   User who owns it are enabled;
     /// - the User who granted it is enabled and still a Vault member who may grant this Agent;
     /// - the Service is enabled, and goes to the same endpoint with the same configuration;
     /// - the Policy Rules and the Grant's action for unknown tools are the ones in `claim`.

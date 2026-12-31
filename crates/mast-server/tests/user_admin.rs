@@ -1,16 +1,24 @@
 //! `PATCH /api/v1/users/{id}` and `POST /api/v1/users/{id}/reset-mfa`: what an admin changes about
 //! another User, what that ends, and whom it refuses.
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mast_core::*;
 use mast_crypto::totp_code_for_step;
-use mast_store::{AdminUserPatch, MfaRepo, UserRepo};
+use mast_store::{
+    AdminUserPatch, AgentRepo, ApprovalRepo, AuditRepo, InboundOAuthRepo, MfaRepo, UserRepo,
+};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 mod common;
-use common::{Cookie, Harness, base32_decode};
+use common::agents::rpc;
+use common::upstreams::{demo_servers, serve};
+use common::{Cookie, Harness, base32_decode, id_of, spawn};
 
 const BOB_PASSWORD: &str = "bob-password-123456";
+const SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyoQOmbsFI4Oym0wkeuL70/J2ECo90BRdVL agent@example.test";
 
 /// The metadata of every event of `event_type`, oldest first.
 async fn events(h: &mut Harness, event_type: &str) -> Vec<Value> {
@@ -154,6 +162,222 @@ async fn a_disabled_user_is_signed_out_and_stays_out_until_enabled_again() {
         .collect();
     assert_eq!(changes, [[true, true], [true, false], [false, true]]);
     h.assert_audit_valid().await;
+}
+
+#[tokio::test]
+async fn the_agents_of_a_disabled_user_are_refused_on_every_route_until_enabled_again() {
+    let mut h = Harness::start().await;
+    let demo = demo_servers().await;
+    let upstream = serve(axum::Router::new().fallback(|| async { "hello" })).await;
+    h.setup_admin().await;
+    // An admin, whose Services may be on loopback addresses.
+    let (bob, bob_id, vault) = h.invite_user_with_role("bob", BOB_PASSWORD, "admin").await;
+    let alice = std::mem::replace(&mut h.cookie, bob);
+    let (agent, token) = h.agent_with_token("laptop").await;
+    let dns = h.connect_dns(&demo, &vault, "dns").await;
+    let mut services = vec![(dns, "create_dns_record", "allow")];
+    for (service, capability, effect) in [
+        (
+            json!({ "slug": "api", "display_name": "API", "service_kind": "http_upstream",
+                    "upstream_url": upstream, "auth_mode": "none" }),
+            "GET /*",
+            "allow",
+        ),
+        (
+            json!({ "slug": "bastion", "display_name": "Bastion", "service_kind": "ssh_target",
+                    "auth_mode": "ssh_ca", "upstream_url": "ssh://bastion.example.test:22",
+                    "generate_ssh_ca": true }),
+            "ssh:sign",
+            "allow",
+        ),
+        (
+            json!({ "slug": "db", "display_name": "DB", "service_kind": "generic_secret",
+                    "auth_mode": "http_basic",
+                    "generic_login": { "username": "root", "password": "db-pa55word",
+                                       "allow_break_glass_checkout": true } }),
+            "secret:checkout",
+            "ask",
+        ),
+    ] {
+        let id = id_of(&h.create_service(&vault, service).await);
+        services.push((id, capability, effect));
+    }
+    let mut grants = Vec::new();
+    for (service, capability, effect) in &services {
+        let rules = json!([{ "capability": capability, "effect": effect }]);
+        grants.push(id_of(&h.grant(&agent, service, rules).await));
+    }
+    let [_, _, ssh, secret] = services
+        .iter()
+        .map(|(id, ..)| format!("/api/v1/services/{id}"))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let checkout_path = format!("{secret}/secret/checkout");
+    let checkout_body = json!({ "reason": "incident" });
+
+    // Leaves a Lease, which lets the checkout go through, and another request that still waits.
+    let request = h.agent_request(Method::POST, &checkout_path, &token);
+    let held = spawn(request.json(&checkout_body));
+    let approval = h.wait_for_pending("db").await;
+    let lease = json!({ "decision": "approve_lease", "lease_ttl_seconds": 900 });
+    h.decide(&id_of(&approval), lease)
+        .await
+        .expect_status(StatusCode::OK);
+    held.await.unwrap().expect_status(StatusCode::OK);
+    let store = h.state.store.clone();
+    let grant = GrantId::from(grants[3].as_str());
+    let decided = store
+        .get_approval_request(&id_of(&approval).as_str().into())
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        status: ApprovalStatus::Pending,
+        decision_scope: None,
+        decided_by_user_id: None,
+        decided_at: None,
+        ..decided
+    };
+    assert!(pending.full_args_enc.is_some());
+    store.create_approval_request(&pending, None).await.unwrap();
+    let left = async || {
+        let leases = store.list_active_leases(&grant, "secret:checkout", now_ms());
+        let request = store.get_approval_request(&pending.id).await;
+        let request = request.unwrap().unwrap();
+        (
+            leases.await.unwrap().len(),
+            request.status,
+            request.full_args_enc.is_some(),
+        )
+    };
+    assert_eq!(left().await, (1, ApprovalStatus::Pending, true));
+
+    let sign = json!({ "public_key": SSH_PUBKEY, "principals": ["deploy"], "ttl_seconds": 60 });
+    let mcp = "/mcp/personal/dns";
+    let session = h.mcp_session(mcp, &token).await;
+    let calls = async |h: &Harness| {
+        let list = rpc(2, "tools/list", json!({}));
+        let as_agent = |method, path: String, body| {
+            let token = &token;
+            async move { h.as_agent(method, &path, token, body).await }
+        };
+        [
+            h.mcp(mcp, &token, list, Some(&session)).await,
+            as_agent(Method::GET, "/proxy/personal/api/x".into(), None).await,
+            as_agent(Method::GET, format!("{ssh}/ssh/ca-pubkey"), None).await,
+            as_agent(Method::POST, format!("{ssh}/ssh/sign"), Some(sign.clone())).await,
+        ]
+    };
+    let checkout = async |h: &Harness| {
+        let body = Some(checkout_body.clone());
+        h.as_agent(Method::POST, &checkout_path, &token, body).await
+    };
+    for (n, reply) in calls(&h).await.into_iter().enumerate() {
+        assert_eq!(reply.status, StatusCode::OK, "call {n}");
+    }
+    checkout(&h).await.expect_status(StatusCode::OK);
+
+    let bob = std::mem::replace(&mut h.cookie, alice);
+    let path = format!("/users/{bob_id}");
+    h.patch(&path, json!({ "disabled": true }))
+        .await
+        .expect_status(StatusCode::OK);
+    for (n, reply) in calls(&h).await.into_iter().enumerate() {
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "call {n}");
+    }
+    checkout(&h).await.expect_status(StatusCode::UNAUTHORIZED);
+    assert_eq!(left().await, (0, ApprovalStatus::Expired, false));
+    let denied = store.list_all_audit_events_ordered().await.unwrap();
+    let denied = denied
+        .iter()
+        .filter(|event| event.reason == "agent owner disabled or missing");
+    assert_eq!(denied.count(), 5);
+
+    // A call that raced the update may still have added a request.
+    let raced = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        ..pending.clone()
+    };
+    store.create_approval_request(&raced, None).await.unwrap();
+    h.patch(&path, json!({ "disabled": false }))
+        .await
+        .expect_status(StatusCode::OK);
+    let raced = store.get_approval_request(&raced.id).await.unwrap();
+    assert_eq!(raced.unwrap().status, ApprovalStatus::Expired);
+    for (n, reply) in calls(&h).await.into_iter().enumerate() {
+        assert_eq!(reply.status, StatusCode::OK, "call {n}");
+    }
+    // The Lease stays revoked, so the checkout has to ask again.
+    assert_eq!(left().await, (0, ApprovalStatus::Expired, false));
+    let request = h.agent_request(Method::POST, &checkout_path, &token);
+    let again = spawn(request.json(&checkout_body));
+    h.cookie = bob;
+    assert_eq!(h.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    let login = json!({ "username": "bob", "password": BOB_PASSWORD });
+    h.post("/auth/login", login)
+        .await
+        .expect_status(StatusCode::OK);
+    let asked = h.wait_for_pending("db").await;
+    assert_ne!(id_of(&asked), id_of(&approval));
+    again.abort();
+    h.assert_audit_valid().await;
+}
+
+#[tokio::test]
+async fn an_oauth_client_gets_no_token_for_the_agent_of_a_disabled_user() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let alice = std::mem::replace(&mut h.cookie, bob);
+    let agent = h.create_agent("laptop").await;
+    h.cookie = alice;
+    let store = h.state.store.clone();
+    let redirect_uri = "http://127.0.0.1/callback";
+    let client = InboundOAuthClient {
+        id: InboundOAuthClientId::new(),
+        client_id: "client".into(),
+        client_name: "Client".into(),
+        redirect_uris_json: json!([redirect_uri]).to_string(),
+        client_kind: InboundOAuthClientKind::Dcr,
+        cached_until: None,
+        created_at: now_ms(),
+    };
+    store.create_inbound_oauth_client(&client).await.unwrap();
+    let verifier = "v".repeat(43);
+    for (code, disabled, status) in [
+        ("first", true, StatusCode::BAD_REQUEST),
+        ("second", false, StatusCode::OK),
+    ] {
+        // Bob consented just before.
+        let consent = InboundOAuthCode {
+            code_hash: Sha256::digest(code).to_vec(),
+            client_id: client.client_id.clone(),
+            client_name: client.client_name.clone(),
+            agent_id: agent.as_str().into(),
+            user_id: bob_id.as_str().into(),
+            redirect_uri: redirect_uri.into(),
+            code_challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier)),
+            expires_at: now_ms() + 60_000,
+            created_at: now_ms(),
+        };
+        store.create_inbound_oauth_code(&consent).await.unwrap();
+        h.patch(&format!("/users/{bob_id}"), json!({ "disabled": disabled }))
+            .await
+            .expect_status(StatusCode::OK);
+        let exchange = json!({
+            "grant_type": "authorization_code", "code": code, "client_id": client.client_id,
+            "redirect_uri": redirect_uri, "code_verifier": verifier,
+        });
+        let issued = h.anonymous(Method::POST, "/oauth2/token", Some(exchange));
+        let issued = issued.await.expect_status(status);
+        let tokens = store.list_tokens_for_agent(&agent.as_str().into()).await;
+        assert_eq!(tokens.unwrap().is_empty(), disabled);
+        if disabled {
+            assert_eq!(issued["error"], "invalid_grant");
+        }
+    }
 }
 
 #[tokio::test]

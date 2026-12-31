@@ -6,7 +6,7 @@ use mast_core::{Agent, AgentId, AgentTokenId, Grant, MastResult, SecretString, S
 use mast_crypto::{parse_agent_token_prefix, verify_agent_token};
 use mast_store::Store;
 
-/// An enabled Agent, authenticated by a current token.
+/// An enabled Agent of an enabled User, authenticated by a current token.
 #[derive(Clone, Debug)]
 pub struct VerifiedAgent {
     pub agent: Agent,
@@ -31,7 +31,8 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<SecretString> {
 }
 
 /// Authenticates an opaque `mast_ag_...` token (architecture §4.2): it must match a
-/// stored hash, be neither revoked nor expired, and belong to an enabled Agent.
+/// stored hash, be neither revoked nor expired, and belong to an enabled Agent of an
+/// enabled User.
 pub async fn verify_token<S: Store + ?Sized>(
     store: &S,
     token: &str,
@@ -53,17 +54,27 @@ pub async fn verify_token<S: Store + ?Sized>(
     if row.expires_at.is_some_and(|expiry| expiry <= now_ms) {
         return deny("expired agent token", Some(row.agent_id));
     }
-    match store.get_agent_by_id(&row.agent_id).await? {
-        Some(agent) if agent.disabled_at.is_none() => Ok(Ok(VerifiedAgent {
-            agent,
-            token_id: row.id,
-        })),
-        _ => deny("agent disabled or missing", Some(row.agent_id)),
+    let agent = store.get_agent_by_id(&row.agent_id).await?;
+    let Some(agent) = agent.filter(|agent| agent.disabled_at.is_none()) else {
+        return deny("agent disabled or missing", Some(row.agent_id));
+    };
+    if !owner_is_enabled(store, &agent).await? {
+        return deny("agent owner disabled or missing", Some(row.agent_id));
     }
+    Ok(Ok(VerifiedAgent {
+        agent,
+        token_id: row.id,
+    }))
+}
+
+/// Whether the User who owns `agent` exists and is enabled. No Agent works without one.
+pub async fn owner_is_enabled<S: Store + ?Sized>(store: &S, agent: &Agent) -> MastResult<bool> {
+    let owner = store.get_user_by_id(&agent.owner_user_id).await?;
+    Ok(owner.is_some_and(|owner| owner.disabled_at.is_none()))
 }
 
 /// Whether `grant` currently entitles `agent` to `service` in `vault`: it belongs to
-/// them, the Agent is enabled, the Grant is neither revoked nor expired, and its granter
+/// them, the Agent and its owner are enabled, the Grant is neither revoked nor expired, and its granter
 /// is still entitled to it.
 pub async fn grant_is_effective<S: Store + ?Sized>(
     store: &S,
@@ -79,6 +90,7 @@ pub async fn grant_is_effective<S: Store + ?Sized>(
         && agent.disabled_at.is_none()
         && grant.revoked_at.is_none()
         && grant.expires_at.is_none_or(|expiry| expiry > now_ms)
+        && owner_is_enabled(store, agent).await?
         && granter_is_authorized(store, grant, agent, vault).await?)
 }
 

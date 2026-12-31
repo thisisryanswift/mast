@@ -470,6 +470,7 @@ impl ApprovalRepo for SqliteStore {
              JOIN vault_members m ON m.vault_id = s.vault_id \
                  AND m.user_id = g.granted_by_user_id \
              JOIN users u ON u.id = m.user_id \
+             JOIN users o ON o.id = a.owner_user_id \
              WHERE l.grant_id = ?1 AND l.capability = ?2 \
              AND l.revoked_at IS NULL AND l.expires_at > ?3 \
              AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
@@ -479,7 +480,7 @@ impl ApprovalRepo for SqliteStore {
              AND a.disabled_at IS NULL \
              AND t.id = ?5 AND t.revoked_at IS NULL \
              AND (t.expires_at IS NULL OR t.expires_at > ?3) \
-             AND u.disabled_at IS NULL \
+             AND u.disabled_at IS NULL AND o.disabled_at IS NULL \
              AND (m.role IN ('owner', 'editor') OR a.owner_user_id = m.user_id) \
              AND s.enabled = 1 AND s.id = ?8 AND s.vault_id = ?9 AND s.service_kind = ?10 \
              AND s.auth_mode = ?11 AND s.upstream_url IS ?12 AND s.config_json = ?13 \

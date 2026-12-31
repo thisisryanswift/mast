@@ -1078,6 +1078,54 @@ async fn a_claim_needs_a_granter_who_may_still_grant_the_agent() {
     }
 }
 
+/// Whoever granted it access, and however the owner came to be disabled.
+#[tokio::test]
+async fn a_claim_needs_an_agent_whose_owner_is_enabled() {
+    let db = TempDb::new();
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
+    let raw = sqlx::SqlitePool::connect(&db.url()).await.unwrap();
+    let f = fixture(&s, "alice").await;
+    let bob = user("bob");
+    s.create_user(&bob).await.unwrap();
+    let member = VaultMember {
+        vault_id: f.vault.id.clone(),
+        user_id: bob.id.clone(),
+        role: VaultMemberRole::Owner,
+        added_by_user_id: Some(f.user.id.clone()),
+        created_at: T0,
+        updated_at: T0,
+    };
+    s.upsert_vault_member(&member).await.unwrap();
+    let grant = regrant(&s, &f, &bob.id).await;
+    let hash = vec![1; 64];
+    let url = f.service.upstream_url.as_deref();
+    let req = approval(&grant, &bob.id, hash.clone());
+    s.create_approval_request(&req, url).await.unwrap();
+    let lease = EphemeralLease {
+        id: LeaseId::new(),
+        approval_request_id: req.id,
+        grant_id: grant.id.clone(),
+        capability: "delete_dns".to_string(),
+        call_hash: Some(hash.clone()),
+        remaining_uses: Some(1),
+        expires_at: FAR_FUTURE,
+        revoked_at: None,
+        created_at: T0,
+    };
+    s.create_lease(&lease, url).await.unwrap();
+
+    for disabled_at in [Some(T0), None] {
+        sqlx::query("UPDATE users SET disabled_at = ? WHERE id = ?")
+            .bind(disabled_at)
+            .bind(f.user.id.as_str())
+            .execute(&raw)
+            .await
+            .unwrap();
+        let claimed = claim_any(&s, &grant, "delete_dns", &hash, T0).await;
+        assert_eq!(claimed.is_none(), disabled_at.is_some());
+    }
+}
+
 /// What ends while a claim waits for the write lock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ends {

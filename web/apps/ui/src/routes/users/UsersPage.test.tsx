@@ -101,7 +101,7 @@ describe("UsersPage", () => {
     const api = setup("admin", { patchUser: patching(bob()) });
     await press("Disable Bob");
     const dialog = await screen.findByRole("dialog", { name: "Disable Bob?" });
-    expect(dialog).toHaveTextContent(/sessions are revoked immediately.*cannot sign in until you re-enable/);
+    expect(dialog).toHaveTextContent(/immediately ends their sessions and blocks their Agents.*until you re-enable them/);
     expect(api.patchUser).not.toHaveBeenCalled();
     await userEvent.click(within(dialog).getByRole("button", { name: "Disable User" }));
     expect(api.patchUser).toHaveBeenLastCalledWith("u2", { disabled: true }, expect.any(AbortSignal));
