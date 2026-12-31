@@ -113,8 +113,10 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     await userEvent.keyboard("{Escape}");
     expect(screen.getByLabelText("Edit Ops Assistant")).toBeInTheDocument();
 
-    await userEvent.clear(within(form).getByLabelText("Description"));
-    await userEvent.type(within(form).getByLabelText("Description"), "Paused for audit.");
+    const descInput = within(form).getByLabelText("Description");
+    expect(descInput.tagName).toBe("TEXTAREA");
+    await userEvent.clear(descInput);
+    await userEvent.type(descInput, "Paused for audit.");
     await userEvent.selectOptions(within(form).getByLabelText("Status"), "disabled");
     expect(within(form).getByText(/immediately rejects this agent’s tokens/i)).toBeInTheDocument();
 

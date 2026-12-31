@@ -8,7 +8,7 @@ import { CopyButton } from "@/components/CopyButton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { Field, Input } from "@/components/ui/input";
+import { AutoTextarea, Field, Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
 import { cn } from "@/lib/cn";
@@ -238,7 +238,9 @@ function BundleDetail({
               {b.services.length} service{b.services.length === 1 ? "" : "s"}
             </span>
           </div>
-          {b.description && <p className="mt-2 text-[13.5px] leading-snug text-muted">{b.description}</p>}
+          {b.description && (
+            <p className="mt-2 whitespace-pre-line text-[13.5px] leading-snug text-muted">{b.description}</p>
+          )}
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-1">
@@ -418,10 +420,10 @@ function EditBundlePane({
                 Description
               </label>
             </dt>
-            <dd>
-              <Input
+            <dd className="min-w-0">
+              <AutoTextarea
                 id={descId}
-                className="h-8 text-[13px]"
+                className="min-h-9 py-1.5 text-[13.5px]"
                 placeholder="Optional — what this Bundle is for"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
@@ -489,7 +491,13 @@ function CreateBundle({
           slugHint={`/mcp/bundles/${f.slug || "<bundle>"}`}
         />
         <Field label="Description (optional)" className="sm:col-span-2">
-          {(id) => <Input id={id} value={f.description} onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))} />}
+          {(id) => (
+            <AutoTextarea
+              id={id}
+              value={f.description}
+              onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))}
+            />
+          )}
         </Field>
         <fieldset className="flex flex-col gap-2 sm:col-span-2">
           <legend className="mb-1 text-xs font-medium text-muted">Services &amp; tool prefixes</legend>

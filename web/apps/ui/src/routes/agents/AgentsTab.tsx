@@ -10,7 +10,7 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { Field, Input } from "@/components/ui/input";
+import { AutoTextarea, Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
 import { cn } from "@/lib/cn";
@@ -358,7 +358,9 @@ function AgentDetail({
               <span className="font-medium text-allow-ink">Active</span>
             )}
           </div>
-          {a.description && <p className="mt-2 text-[13.5px] leading-snug text-muted">{a.description}</p>}
+          {a.description && (
+            <p className="mt-2 whitespace-pre-line text-[13.5px] leading-snug text-muted">{a.description}</p>
+          )}
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-1">
@@ -607,7 +609,7 @@ function EditAgentPane({
               <label htmlFor={descId}>Description</label>
             </dt>
             <dd className="min-w-0">
-              <Input
+              <AutoTextarea
                 id={descId}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
@@ -702,7 +704,7 @@ function CreateAgentDialog({
         </Field>
         <Field label="Description (optional)">
           {(id) => (
-            <Input
+            <AutoTextarea
               id={id}
               value={f.description}
               onChange={(e) => setF((s) => ({ ...s, description: e.target.value }))}
