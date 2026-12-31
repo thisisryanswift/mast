@@ -250,7 +250,7 @@ const CONFIRM: Record<UserDialog["kind"], { title: (name: string) => string; lab
   disable: {
     title: (name) => `Disable ${name}?`,
     label: "Disable User",
-    body: "This immediately ends their sessions and blocks their Agents. They cannot sign in, and their Agents are refused, until you re-enable them.",
+    body: "This immediately ends their sessions, blocks their Agents, and suspends Grants they created. They cannot sign in, and those Agents and Grants stay refused until you re-enable them.",
   },
 };
 

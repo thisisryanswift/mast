@@ -192,7 +192,7 @@ export function AuditPage() {
           )}
         </Field>
         <div className="col-span-full flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border pt-3 text-[13px]">
-          <label className="inline-flex items-center gap-2 font-medium has-disabled:text-muted">
+          <label className="inline-flex cursor-pointer items-center gap-2 font-medium has-disabled:cursor-not-allowed has-disabled:text-muted">
             <input
               type="checkbox"
               className="size-4 accent-accent"

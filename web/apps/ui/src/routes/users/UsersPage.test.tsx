@@ -101,7 +101,7 @@ describe("UsersPage", () => {
     const api = setup("admin", { patchUser: patching(bob()) });
     await press("Disable Bob (@bob)");
     const dialog = await screen.findByRole("dialog", { name: "Disable Bob (@bob)?" });
-    expect(dialog).toHaveTextContent(/immediately ends their sessions and blocks their Agents.*until you re-enable them/);
+    expect(dialog).toHaveTextContent(/immediately ends their sessions, blocks their Agents, and suspends Grants they created.*until you re-enable them/);
     expect(api.patchUser).not.toHaveBeenCalled();
     await userEvent.click(within(dialog).getByRole("button", { name: "Disable User" }));
     expect(api.patchUser).toHaveBeenLastCalledWith("u2", { disabled: true }, expect.any(AbortSignal));
