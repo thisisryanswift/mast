@@ -6,10 +6,11 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
 use mast_crypto::generate_agent_token;
-use mast_store::AgentRepo;
+use mast_store::{AgentPatch, AgentRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::bundles::{validate_description, validate_display_name};
 use super::{ApiJson, owned_agent};
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{agent_dto, token_dto};
@@ -63,6 +64,50 @@ pub async fn create(
         .await?;
     let dto = agent_dto(&*state.store, &agent).await?;
     Ok((StatusCode::CREATED, Json(json!({ "agent": dto }))).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct PatchBody {
+    display_name: Option<String>,
+    description: Option<String>,
+    disabled: Option<bool>,
+}
+
+/// `PATCH /api/v1/agents/{id}` (step-up). The slug is part of the Agent's identity and stays.
+pub async fn patch(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PatchBody>,
+) -> ApiResult<Json<Value>> {
+    require_step_up(&auth, state.step_up_window_ms)?;
+    let agent = owned_agent(&state, &auth, &id).await?;
+    if body.display_name.is_none() && body.description.is_none() && body.disabled.is_none() {
+        return Err(ApiError::validation("provide at least one field to update"));
+    }
+    let patch = AgentPatch {
+        display_name: body
+            .display_name
+            .as_deref()
+            .map(validate_display_name)
+            .transpose()?,
+        description: body
+            .description
+            .map(|description| validate_description(Some(description)))
+            .transpose()?,
+        disabled: body.disabled,
+    };
+    let (agent, disabled_changed) = state.store.update_agent(&agent.id, patch, now_ms()).await?;
+    state
+        .audit(AuditRecord::AgentUpdated {
+            actor: &auth.user.id,
+            agent: &agent,
+            disabled_changed,
+        })
+        .await?;
+    Ok(Json(
+        json!({ "agent": agent_dto(&*state.store, &agent).await? }),
+    ))
 }
 
 pub async fn delete(

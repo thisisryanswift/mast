@@ -18,9 +18,9 @@ pub use traits::{LeaseClaim, LeaseRef};
 pub use repos::grants::resolve_rules;
 pub use store::SqliteStore;
 pub use traits::{
-    AgentRepo, ApprovalActionTokenRepo, ApprovalDecision, ApprovalDisplay, ApprovalListFilter,
-    ApprovalOutcome, ApprovalRepo, ApprovalSummary, AuditListFilter, AuditRepo, BundleRepo,
-    CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
+    AgentPatch, AgentRepo, ApprovalActionTokenRepo, ApprovalDecision, ApprovalDisplay,
+    ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary, AuditListFilter, AuditRepo,
+    BundleRepo, CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
     GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, InboundOAuthRepo, InviteRepo,
     LoginProof, MAX_POLICY_BYTES, MfaFactor, MfaRepo, NewGrant, NotificationRepo, OAuthFlowRepo,
     OidcRepo, PasskeyUse, PasswordChange, PendingOverview, ReencryptedCredential, ReviewedCall,

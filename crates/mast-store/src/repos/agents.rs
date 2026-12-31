@@ -2,9 +2,10 @@ use async_trait::async_trait;
 use mast_core::*;
 
 use super::{affected, exec_done, map_all, map_opt, require_one};
+use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::AgentRepo;
+use crate::traits::{AgentPatch, AgentRepo};
 
 #[async_trait]
 impl AgentRepo for SqliteStore {
@@ -69,6 +70,75 @@ impl AgentRepo for SqliteStore {
                 .await,
             rows::agent,
         )
+    }
+
+    async fn update_agent(
+        &self,
+        id: &AgentId,
+        patch: AgentPatch,
+        now_ms: i64,
+    ) -> MastResult<(Agent, bool)> {
+        let mut tx = self.begin_immediate().await?;
+        let stored = map_opt(
+            sqlx::query("SELECT * FROM agents WHERE id = ?")
+                .bind(id.as_str())
+                .fetch_optional(&mut *tx)
+                .await,
+            rows::agent,
+        )?;
+        let Some(mut agent) = stored else {
+            return Err(MastError::NotFound("agent not found".to_string()));
+        };
+        let was_disabled = agent.disabled_at.is_some();
+        if let Some(display_name) = patch.display_name {
+            agent.display_name = display_name;
+        }
+        if let Some(description) = patch.description {
+            agent.description = description;
+        }
+        if let Some(disabled) = patch.disabled {
+            agent.disabled_at = disabled.then(|| agent.disabled_at.unwrap_or(now_ms));
+        }
+        agent.updated_at = now_ms;
+        exec_done(
+            sqlx::query(
+                "UPDATE agents SET display_name = ?, description = ?, disabled_at = ?, \
+                 updated_at = ? WHERE id = ?",
+            )
+            .bind(&agent.display_name)
+            .bind(&agent.description)
+            .bind(agent.disabled_at)
+            .bind(agent.updated_at)
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await,
+        )?;
+        let disabled_changed = agent.disabled_at.is_some() != was_disabled;
+        // Re-enabling clears as well: a call that was authenticated before the Agent was disabled
+        // may have added a request since.
+        if disabled_changed {
+            exec_done(
+                sqlx::query(
+                    "UPDATE approval_requests SET status = 'expired', full_args_enc = NULL \
+                     WHERE agent_id = ? AND status = 'pending'",
+                )
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await,
+            )?;
+            exec_done(
+                sqlx::query(
+                    "UPDATE ephemeral_leases SET revoked_at = ? WHERE revoked_at IS NULL \
+                     AND grant_id IN (SELECT id FROM grants WHERE agent_id = ?)",
+                )
+                .bind(now_ms)
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await,
+            )?;
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok((agent, disabled_changed))
     }
 
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool> {

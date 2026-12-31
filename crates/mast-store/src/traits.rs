@@ -405,6 +405,14 @@ pub trait OAuthFlowRepo: Send + Sync {
     async fn purge_expired_oauth_flows(&self, now_ms: i64) -> MastResult<u64>;
 }
 
+/// Changes to an Agent. `None` keeps what is stored.
+#[derive(Clone, Debug, Default)]
+pub struct AgentPatch {
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub disabled: Option<bool>,
+}
+
 #[async_trait]
 pub trait AgentRepo: Send + Sync {
     async fn create_agent(&self, agent: &Agent) -> MastResult<()>;
@@ -416,6 +424,14 @@ pub trait AgentRepo: Send + Sync {
     ) -> MastResult<Option<Agent>>;
     async fn list_agents_for_user(&self, owner_user_id: &UserId) -> MastResult<Vec<Agent>>;
     async fn list_all_agents(&self) -> MastResult<Vec<Agent>>;
+    /// Returns the updated Agent, and whether this disabled or re-enabled it. Either one expires
+    /// its pending Approval Requests and revokes its Leases in the same transaction.
+    async fn update_agent(
+        &self,
+        id: &AgentId,
+        patch: AgentPatch,
+        now_ms: i64,
+    ) -> MastResult<(Agent, bool)>;
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool>;
 
     async fn create_agent_token(&self, token: &AgentToken) -> MastResult<()>;

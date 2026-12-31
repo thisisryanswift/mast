@@ -412,6 +412,12 @@ type ServiceDto = {
 - `GET /api/v1/agents` → `{ "agents": AgentDto[] }`
 - `POST /api/v1/agents`
   Body: `{ "slug": string, "display_name": string, "description"?: string }` → `201 Created` `{ "agent": AgentDto }`
+- `PATCH /api/v1/agents/:id` (step-up required)
+  Body: `{ "display_name"?: string, "description"?: string, "disabled"?: boolean }` → `{ "agent": AgentDto }`
+  - Changes only the fields sent, at least one (`422`). `display_name` has 1-128 characters and `description` at most 1024; an empty one clears it. The `slug` cannot be changed.
+  - `"disabled": true` refuses the Agent's tokens from then on (`401`), and in the same transaction expires its pending Approval Requests, deletes their stored arguments and revokes its Leases. Disabling it again keeps the first `disabled_at`.
+  - `"disabled": false` makes its unrevoked, unexpired tokens and its Grants work again, but restores no Approval Request or Lease.
+  - Another User's Agent is `404`. Writes an `agent.updated` Audit Event.
 - `DELETE /api/v1/agents/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/agents/:id/tokens` (step-up required)
   Body: `{ "label": string, "expires_at"?: number | null }`

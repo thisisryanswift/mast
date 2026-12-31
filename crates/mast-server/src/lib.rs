@@ -144,7 +144,7 @@ pub fn build_router(state: AppState) -> Router {
             put(services::rotate_credential),
         )
         .route("/agents", get(agents::list).post(agents::create))
-        .route("/agents/{id}", delete(agents::delete))
+        .route("/agents/{id}", patch(agents::patch).delete(agents::delete))
         .route("/agents/{id}/tokens", post(agents::mint_token))
         .route(
             "/agents/{id}/tokens/{token_id}",

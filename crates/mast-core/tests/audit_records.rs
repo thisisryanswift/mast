@@ -383,7 +383,7 @@ variants! {
     PasswordChanged PasswordChangeFailed PasskeyRegistered PasskeyDeleted CliLoginApproved
     CliLoginDenied MfaEnrolled MfaDisabled MfaDisabledOffline MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
     RecoveryCodeUsed RecoveryCodesRegenerated InviteCreated InviteDeleted UserRegistered
-    AgentCreated AgentDeleted AgentTokenCreated AgentTokenRevoked VaultCreated VaultUpdated
+    AgentCreated AgentUpdated AgentDeleted AgentTokenCreated AgentTokenRevoked VaultCreated VaultUpdated
     VaultDeleted VaultLocked VaultUnlocked VaultUnlockFailed VaultUnlockedForApproval
     VaultUnlockFailedForApproval VaultPanicLocked VaultKeyRotated RecoveryKitExported
     RecoveryKitExportedOffline VaultRecovered
@@ -893,6 +893,24 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
         seen,
         AuditRecord::AgentCreated { actor, agent },
         ("agent.created", Info, "agent created", user(), slug.clone()),
+    );
+    check(
+        seen,
+        AuditRecord::AgentUpdated {
+            actor,
+            agent,
+            disabled_changed: true,
+        },
+        (
+            "agent.updated",
+            Info,
+            "agent updated",
+            user(),
+            json!({
+                "agent_id": "agent-1", "slug": "harness",
+                "disabled": false, "disabled_changed": true,
+            }),
+        ),
     );
     check(
         seen,

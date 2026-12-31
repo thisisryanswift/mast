@@ -1477,6 +1477,75 @@ async fn moving_a_service_cancels_its_approvals_and_leases() {
     );
 }
 
+#[tokio::test]
+async fn disabling_an_agent_cancels_its_approvals_and_leases_for_good() {
+    let s = store().await;
+    let f = fixture(&s, "alice").await;
+    let other = agent(&f.user.id, "other");
+    s.create_agent(&other).await.unwrap();
+    let other_grant = grant(&other.id, &f.service.id, &f.user.id);
+    s.create_grant(&other_grant).await.unwrap();
+    let url = f.service.upstream_url.as_deref();
+    let hold = async |grant: &Grant| {
+        let pending = approval(grant, &f.user.id, vec![1; 64]);
+        s.create_approval_request(&pending, url).await.unwrap();
+        s.create_lease(&ttl_lease(&pending), url).await.unwrap();
+        pending
+    };
+    // Usable Leases, the status, and whether the sealed arguments are still there.
+    let state = async |request: &ApprovalRequest| {
+        let leases = s.list_active_leases(&request.grant_id, &request.capability, T0);
+        let leases = leases.await.unwrap().len();
+        let stored = s.get_approval_request(&request.id).await.unwrap().unwrap();
+        (leases, stored.status, stored.full_args_enc.is_some())
+    };
+    let update = async |patch: AgentPatch, now_ms: i64| {
+        let (agent, changed) = s.update_agent(&f.agent.id, patch, now_ms).await.unwrap();
+        let stored = s.get_agent_by_id(&f.agent.id).await.unwrap().unwrap();
+        assert_eq!(agent.disabled_at, stored.disabled_at);
+        (stored.disabled_at, changed)
+    };
+    let set_disabled = |disabled: bool| AgentPatch {
+        disabled: Some(disabled),
+        ..AgentPatch::default()
+    };
+    let rename = || AgentPatch {
+        display_name: Some("Renamed".into()),
+        ..AgentPatch::default()
+    };
+    let live = (1, ApprovalStatus::Pending, true);
+    let gone = (0, ApprovalStatus::Expired, false);
+
+    let first = hold(&f.grant).await;
+    let untouched = hold(&other_grant).await;
+    assert_eq!(update(rename(), T0 + 1).await, (None, false));
+    assert_eq!(update(set_disabled(false), T0 + 1).await, (None, false));
+    assert_eq!(state(&first).await, live);
+
+    assert_eq!(
+        update(set_disabled(true), T0 + 2).await,
+        (Some(T0 + 2), true)
+    );
+    assert_eq!(state(&first).await, gone);
+
+    // Neither disabling it again nor another edit moves or clears `disabled_at`.
+    assert_eq!(
+        update(set_disabled(true), T0 + 3).await,
+        (Some(T0 + 2), false)
+    );
+    assert_eq!(update(rename(), T0 + 3).await, (Some(T0 + 2), false));
+
+    // What a call from before the Agent was disabled adds late does not come back to life.
+    let late = hold(&f.grant).await;
+    assert_eq!(update(set_disabled(false), T0 + 4).await, (None, true));
+    assert_eq!(state(&first).await, gone);
+    assert_eq!(state(&late).await, gone);
+    assert_eq!(state(&untouched).await, live);
+
+    let missing = s.update_agent(&AgentId::new(), rename(), T0).await;
+    assert!(matches!(missing, Err(MastError::NotFound(_))));
+}
+
 /// Work that loaded the Service before the move must not recreate what it cancelled.
 #[tokio::test]
 async fn approvals_and_leases_for_a_replaced_endpoint_are_rejected() {

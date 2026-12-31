@@ -514,6 +514,12 @@ pub enum AuditRecord<'a> {
         actor: &'a UserId,
         agent: &'a Agent,
     },
+    AgentUpdated {
+        actor: &'a UserId,
+        agent: &'a Agent,
+        /// Whether this disabled or re-enabled the Agent.
+        disabled_changed: bool,
+    },
     AgentDeleted {
         actor: &'a UserId,
         agent: &'a Agent,
@@ -1221,6 +1227,22 @@ impl AuditRecord<'_> {
                 reason: "agent created",
                 scope: Scope::user(actor),
                 meta: json!({ "agent_id": agent.id, "slug": agent.slug }),
+            },
+            Self::AgentUpdated {
+                actor,
+                agent,
+                disabled_changed,
+            } => Row {
+                event_type: "agent.updated",
+                decision: Info,
+                reason: "agent updated",
+                scope: Scope::user(actor),
+                meta: json!({
+                    "agent_id": agent.id,
+                    "slug": agent.slug,
+                    "disabled": agent.disabled_at.is_some(),
+                    "disabled_changed": disabled_changed,
+                }),
             },
             Self::AgentDeleted { actor, agent } => Row {
                 event_type: "agent.deleted",

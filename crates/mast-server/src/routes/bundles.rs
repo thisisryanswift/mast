@@ -121,7 +121,7 @@ async fn build_services(
     Ok(out)
 }
 
-fn validate_display_name(name: &str) -> ApiResult<String> {
+pub(super) fn validate_display_name(name: &str) -> ApiResult<String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 128 {
         return Err(ApiError::validation(
@@ -131,7 +131,7 @@ fn validate_display_name(name: &str) -> ApiResult<String> {
     Ok(name.to_owned())
 }
 
-fn validate_description(description: Option<String>) -> ApiResult<String> {
+pub(super) fn validate_description(description: Option<String>) -> ApiResult<String> {
     let description = description.unwrap_or_default().trim().to_owned();
     if description.len() > 1024 {
         return Err(ApiError::validation(
