@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ArrowRight, ChevronLeft, ChevronRight, FileKey2, Lock, LockOpen, Pencil, Plus, Trash2, Users } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
-import { LoadError } from "@/components/Loaded";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { NameSlugFields } from "@/components/NameSlugFields";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { Button } from "@/components/ui/button";
@@ -52,7 +52,16 @@ const fmtAutoLock = (seconds: number) => (seconds % 60 ? `${seconds}s` : `${seco
 export function VaultsPage() {
   const api = useApi();
   const [params, setParams] = useSearchParams();
+  const oauthConnected = params.get("oauth") === "connected" ? params.get("service") : null;
   const oauthError = params.get("oauth") === "error" ? (params.get("reason") ?? "unknown") : null;
+  const dismissOAuth = () =>
+    setParams(
+      (prev) => {
+        for (const key of ["oauth", "service", "reason"]) prev.delete(key);
+        return prev;
+      },
+      { replace: true },
+    );
   const { vaults, loading, error, refresh, setVaults } = useVaults();
   const [creating, setCreating] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -86,20 +95,29 @@ export function VaultsPage() {
           actions={
             <Button
               variant="primary"
+              className="min-h-11 sm:min-h-0"
               onClick={() => {
                 setCreating(true);
                 setDialog((cur) => (cur?.kind === "edit" ? null : cur));
                 setMobileDetailOpen(true);
               }}
             >
-              <Plus className="h-4 w-4" /> Create Vault
+              <Plus className="h-4 w-4" aria-hidden /> Create Vault
             </Button>
           }
         />
+        {oauthConnected && (
+          <Alert tone="success" title="OAuth 2.1 connected" className="mb-4">
+            Credential for <code className="font-mono">{oauthConnected}</code> stored encrypted.{" "}
+            <button type="button" className="underline" onClick={dismissOAuth}>
+              Dismiss
+            </button>
+          </Alert>
+        )}
         {oauthError && (
           <Alert tone="danger" title="OAuth 2.1 enrollment failed" className="mb-4">
             Upstream authorization did not complete (<code className="font-mono">{oauthError}</code>).{" "}
-            <button className="underline" onClick={() => setParams({}, { replace: true })}>
+            <button type="button" className="underline" onClick={dismissOAuth}>
               Dismiss
             </button>
           </Alert>
@@ -108,7 +126,7 @@ export function VaultsPage() {
       </div>
 
       {loading && !vaults ? (
-        <p className="text-sm text-muted">Loading Vaults…</p>
+        <LoadingSkeleton what="Vaults" rows={4} />
       ) : !vaults ? null : items.length === 0 && !editing && !creating ? (
         <EmptyState plate="lock" title="No Vaults yet">
           Create a Vault to start adding MCP Services and Credentials.
@@ -141,7 +159,7 @@ export function VaultsPage() {
                             if (dialog?.kind === "edit" && dialog.vault.id !== v.id) setDialog(null);
                           }}
                           className={cn(
-                            "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                            "flex min-h-11 w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors sm:min-h-0",
                             active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
                           )}
                         >
@@ -270,7 +288,7 @@ function VaultDetail({
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg sm:my-0 sm:min-h-0 lg:hidden"
       >
         <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Vaults
       </button>
@@ -278,7 +296,9 @@ function VaultDetail({
       {/* Editorial header: matches ServiceCard ([Edit] [Trash] only) */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
-          <h2 className="font-display text-[30px] font-normal leading-tight text-fg">{v.display_name}</h2>
+          <h2 className="break-words [overflow-wrap:anywhere] font-display text-[30px] font-normal leading-tight text-fg">
+            {v.display_name}
+          </h2>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted">
             <code className="font-mono text-xs">{v.slug}</code>
             <span aria-hidden className="text-border-strong">·</span>
@@ -288,17 +308,17 @@ function VaultDetail({
 
         {canManageVault(v) && (
           <div className="flex shrink-0 flex-wrap items-center gap-1">
-            <Button size="sm" variant="ghost" aria-label={`Edit ${v.display_name}`} onClick={() => onOpen("edit")}>
-              <Pencil className="h-3.5 w-3.5" /> Edit
+            <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" aria-label={`Edit ${v.display_name}`} onClick={() => onOpen("edit")}>
+              <Pencil className="h-3.5 w-3.5" aria-hidden /> Edit
             </Button>
             <Button
               size="icon"
               variant="ghost"
-              className="h-8 w-8 text-muted hover:text-deny-ink"
+              className="h-11 w-11 text-muted hover:text-deny-ink sm:h-8 sm:w-8"
               aria-label={`Delete ${v.display_name}`}
               onClick={() => onOpen("delete")}
             >
-              <Trash2 className="h-4 w-4" />
+              <Trash2 className="h-4 w-4" aria-hidden />
             </Button>
           </div>
         )}
@@ -317,7 +337,7 @@ function VaultDetail({
             <Link
               to={servicesUrl}
               aria-label={`Open ${v.display_name} services`}
-              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-3 text-[13px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg active:bg-surface-3"
+              className="inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-3 text-[13px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg active:bg-surface-3 sm:h-8 sm:min-h-0"
             >
               View Services <ArrowRight className="h-3.5 w-3.5" aria-hidden />
             </Link>
@@ -343,11 +363,11 @@ function VaultDetail({
               <Button
                 size="sm"
                 variant={v.unlocked ? "ghost" : "success"}
-                className="shrink-0"
+                className="min-h-11 shrink-0 sm:min-h-0"
                 onClick={!v.unlocked && v.lock_policy === "ram_locked" ? () => onOpen("unlock") : toggle.run}
                 loading={toggle.pending}
               >
-                {v.unlocked ? <Lock className="h-3.5 w-3.5" /> : <LockOpen className="h-3.5 w-3.5" />}
+                {v.unlocked ? <Lock className="h-3.5 w-3.5" aria-hidden /> : <LockOpen className="h-3.5 w-3.5" aria-hidden />}
                 {v.unlocked ? "Lock" : "Unlock"}
               </Button>
             )}
@@ -370,11 +390,11 @@ function VaultDetail({
             <Button
               size="sm"
               variant="ghost"
-              className="shrink-0"
+              className="min-h-11 shrink-0 sm:min-h-0"
               onClick={() => onOpen("members")}
               aria-label={`Members of ${v.display_name}`}
             >
-              <Users className="h-3.5 w-3.5" /> Manage
+              <Users className="h-3.5 w-3.5" aria-hidden /> Manage
             </Button>
           </dd>
         </div>
@@ -394,13 +414,13 @@ function VaultDetail({
               <Button
                 size="sm"
                 variant="ghost"
-                className="shrink-0"
+                className="min-h-11 shrink-0 sm:min-h-0"
                 disabled={!v.unlocked}
                 aria-label="Recovery Kit"
                 title={v.unlocked ? "Export Recovery Kit" : "Unlock the Vault first to export a Recovery Kit"}
                 onClick={() => onOpen("recovery")}
               >
-                <FileKey2 className="h-3.5 w-3.5" /> Export kit
+                <FileKey2 className="h-3.5 w-3.5" aria-hidden /> Export kit
               </Button>
             </dd>
           </div>
@@ -516,10 +536,10 @@ function EditVaultPane({
             </div>
           </div>
           <div className="flex shrink-0 items-center justify-end gap-1.5 sm:mt-1">
-            <Button type="button" size="sm" variant="ghost" onClick={close}>
+            <Button type="button" size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={close}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" variant="primary" loading={save.pending}>
+            <Button type="submit" size="sm" variant="primary" className="min-h-11 sm:min-h-0" loading={save.pending}>
               Save changes
             </Button>
           </div>
@@ -625,7 +645,7 @@ function UnlockVault({
       onClose={onClose}
       size="sm"
       title={`Unlock ${vault.display_name}`}
-      description="This Vault is RAM-Locked. Enter your account password (PQ-wrapped Vault Key) or the vault's master password to unseal it into memory."
+      description="This Vault is RAM-Locked. Enter your User password (PQ-wrapped Vault Key) or the Vault master password to unseal it into memory."
     >
       <form
         onSubmit={(e) => {
@@ -635,14 +655,19 @@ function UnlockVault({
         className="flex flex-col gap-4"
       >
         {unlock.error && <Alert tone="danger">{unlock.error}</Alert>}
-        <Field label="Account password (or master password)">
+        <Field label="User password (or Vault master password)">
           {(id) => (
             <Input id={id} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
           )}
         </Field>
-        <Button type="submit" variant="success" loading={unlock.pending} disabled={!password}>
-          <LockOpen className="h-4 w-4" /> Unlock Vault
-        </Button>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button type="button" variant="ghost" className="min-h-11 sm:min-h-0" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" variant="success" className="min-h-11 sm:min-h-0" loading={unlock.pending} disabled={!password}>
+            <LockOpen className="h-4 w-4" aria-hidden /> Unlock Vault
+          </Button>
+        </div>
       </form>
     </Dialog>
   );
@@ -735,14 +760,14 @@ function CreateVaultPane({ onClose, onCreated, onRefresh }: VaultWriteProps & { 
             {(id) => (
               <Select id={id} value={f.lock_policy} onChange={(e) => setF((s) => ({ ...s, lock_policy: e.target.value as LockPolicy }))}>
                 <option value="auto_unlock">Auto-Unlock — unseals on boot via host sealed key</option>
-                <option value="ram_locked">RAM-Locked — requires master password after every restart</option>
+                <option value="ram_locked">RAM-Locked — requires unlock with your User password (or Vault master password) after restart</option>
               </Select>
             )}
           </Field>
           {f.lock_policy === "ram_locked" && (
             <Field
               label="Vault master password (optional)"
-              hint="Leave blank to unlock with your account password via ML-KEM-768 + X25519 key wrapping, or set a 12+ character fallback master password."
+              hint="Leave blank to unlock with your User password via ML-KEM-768 + X25519 key wrapping, or set a 12+ character fallback Vault master password."
             >
               {(id) => (
                 <Input id={id} type="password" autoComplete="new-password" minLength={12} value={f.master_password} onChange={(e) => setF((s) => ({ ...s, master_password: e.target.value }))} />

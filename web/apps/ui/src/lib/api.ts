@@ -143,12 +143,16 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     updateMfaPolicy: (require_strong_auth: boolean, signal?: AbortSignal) =>
       post<T.MfaPolicyResponse>("/auth/mfa/policy", { require_strong_auth }, signal),
     logout: () => post<void>("/auth/logout"),
-    inspectCliLogin: (b: T.CliLoginRef) => post<T.CliLoginDto>("/auth/cli/inspect", b),
-    approveCliLogin: (b: T.CliLoginDecision) => post<{ status: "approved" }>("/auth/cli/approve", b),
-    denyCliLogin: (b: T.CliLoginDecision) => post<{ status: "denied" }>("/auth/cli/deny", b),
+    inspectCliLogin: (b: T.CliLoginRef, signal?: AbortSignal) => post<T.CliLoginDto>("/auth/cli/inspect", b, signal),
+    approveCliLogin: (b: T.CliLoginDecision, signal?: AbortSignal) =>
+      post<{ status: "approved" }>("/auth/cli/approve", b, signal),
+    denyCliLogin: (b: T.CliLoginDecision, signal?: AbortSignal) =>
+      post<{ status: "denied" }>("/auth/cli/deny", b, signal),
     me: (signal?: AbortSignal) => get<T.MeResponse>("/auth/me", signal),
-    stepUpPassword: (password: string) => post<T.StepUpResponse>("/auth/step-up/password", { password }),
-    stepUpTotp: (code: string) => post<T.StepUpResponse>("/auth/step-up/totp", { code }),
+    stepUpPassword: (password: string, signal?: AbortSignal) =>
+      post<T.StepUpResponse>("/auth/step-up/password", { password }, signal),
+    stepUpTotp: (code: string, signal?: AbortSignal) =>
+      post<T.StepUpResponse>("/auth/step-up/totp", { code }, signal),
     changePassword: (b: T.ChangePasswordRequest, signal?: AbortSignal) =>
       post<T.ChangePasswordResponse>("/auth/change-password", b, signal),
     passkeyRegisterStart: (
@@ -170,9 +174,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       post<T.PasskeyAssertionStart>("/auth/passkeys/login/start", { username }),
     passkeyLoginFinish: (b: { challenge_id: string; credential: object }) =>
       post<T.LoginResponse>("/auth/passkeys/login/finish", b),
-    stepUpPasskeyStart: () => post<T.PasskeyAssertionStart>("/auth/step-up/passkey/start"),
-    stepUpPasskeyFinish: (b: { challenge_id: string; credential: object }) =>
-      post<T.StepUpResponse>("/auth/step-up/passkey/finish", b),
+    stepUpPasskeyStart: (signal?: AbortSignal) =>
+      post<T.PasskeyAssertionStart>("/auth/step-up/passkey/start", undefined, signal),
+    stepUpPasskeyFinish: (b: { challenge_id: string; credential: object }, signal?: AbortSignal) =>
+      post<T.StepUpResponse>("/auth/step-up/passkey/finish", b, signal),
     register: (b: T.RegisterRequest) => post<T.RegisterResponse>("/auth/register", b),
     oidcProviders: () => get<{ providers: T.OidcProviderDto[] }>("/auth/oidc/providers"),
     /** Full-page navigation target (302 to the IdP); not fetched. */
@@ -292,9 +297,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       post<T.CreateInviteResponse>("/users/invites", b, signal),
     deleteInvite: (id: string, signal?: AbortSignal) => del(`/users/invites/${enc(id)}`, signal),
     listBundles: () => get<T.BundleListResponse>("/bundles"),
-    createBundle: (b: T.CreateBundleRequest) => post<T.BundleResponse>("/bundles", b),
-    patchBundle: (id: string, b: T.PatchBundleRequest) => patch<T.BundleResponse>(`/bundles/${enc(id)}`, b),
-    deleteBundle: (id: string) => del(`/bundles/${enc(id)}`),
+    createBundle: (b: T.CreateBundleRequest, signal?: AbortSignal) => post<T.BundleResponse>("/bundles", b, signal),
+    patchBundle: (id: string, b: T.PatchBundleRequest, signal?: AbortSignal) =>
+      patch<T.BundleResponse>(`/bundles/${enc(id)}`, b, signal),
+    deleteBundle: (id: string, signal?: AbortSignal) => del(`/bundles/${enc(id)}`, signal),
 
     // §6 Audit
     listAudit: (q: T.AuditQuery = {}, signal?: AbortSignal) => get<T.AuditListResponse>(`/audit${queryString(q)}`, signal),

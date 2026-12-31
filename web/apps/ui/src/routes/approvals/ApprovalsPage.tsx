@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
@@ -222,7 +223,7 @@ function PendingInbox() {
       </>
     );
   }
-  if (loading && !pending.length) return <p className="text-sm text-muted">Loading…</p>;
+  if (loading && !pending.length) return <LoadingSkeleton what="Approval Requests" rows={3} />;
 
   if (!active) {
     return (
@@ -444,7 +445,7 @@ function History() {
               aria-pressed={active}
               onClick={() => setStatusFilter(f.key)}
               className={cn(
-                "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
+                "min-h-11 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0",
                 active ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2/60 hover:text-fg",
               )}
             >
@@ -455,9 +456,9 @@ function History() {
       </div>
 
       {r.error ? (
-        <Alert tone="danger">{r.error}</Alert>
+        <LoadError title="Could not load Approval history" error={r.error} reloading={r.reloading} onRetry={r.reload} />
       ) : r.loading && !r.data ? (
-        <p className="text-sm text-muted">Loading…</p>
+        <LoadingSkeleton what="Approval history" rows={4} />
       ) : (
         <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
           {r.data?.approvals.length === 0 && (
@@ -475,7 +476,7 @@ function History() {
                   className="flex items-start gap-3 px-4 py-3.5 hover:bg-surface-2 sm:items-center sm:px-5"
                 >
                   <Badge tone={tone[a.status]} className="mt-0.5 w-22 shrink-0 justify-center sm:mt-0">
-                    {a.status}
+                    {a.status.charAt(0).toUpperCase() + a.status.slice(1)}
                   </Badge>
                   <div className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
                     <div className="min-w-0 flex-1">

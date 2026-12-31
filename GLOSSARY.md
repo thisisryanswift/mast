@@ -1,14 +1,14 @@
 # MAST
 
-MAST (MCP, Access & Secrets Trust) is a self-hosted capability broker, encrypted secret vault, and central MCP OAuth 2.1 gateway that lets AI agents invoke scoped capabilities without holding raw long-lived credentials.
+MAST (Managed Access, Secrets, and Trust) is a self-hosted capability broker, encrypted secret vault, and central MCP OAuth 2.1 gateway that lets AI agents invoke scoped capabilities without holding raw long-lived credentials.
 
 ## Language
 
 ### Principals & Organization
 
 **User**:
-A human principal who owns vaults, registers agents, configures policies, and approves or denies high-privilege requests.
-_Avoid_: Account, admin, human
+A human principal who owns vaults, registers agents, configures policies, and approves or denies high-privilege requests. ("Account & Security" is an accepted UI page title for a User's self-service security console.)
+_Avoid_: Account (in body copy/labels), admin (as a standalone noun), human
 
 **Agent**:
 A non-human client identity (such as a coding harness, workspace context, or unattended background worker) owned by a User and authorized to invoke brokered capabilities.

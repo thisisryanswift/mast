@@ -7,6 +7,7 @@ import { Input, Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Alert } from "@/components/ui/alert";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { EmptyState } from "@/components/PageHeader";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
@@ -14,6 +15,13 @@ import { errorMessage } from "@/lib/api";
 import type { ChannelKind, NotificationChannelDto } from "@/lib/types";
 
 type ConfigField = { key: string; label: string; type?: "password" | "url" | "text"; placeholder?: string; optional?: boolean };
+
+const KIND_LABEL: Record<ChannelKind, string> = {
+  ntfy: "ntfy",
+  matrix: "Matrix",
+  slack: "Slack",
+  webhook: "Webhook",
+};
 
 export const CHANNEL_FIELDS: Record<ChannelKind, ConfigField[]> = {
   ntfy: [
@@ -59,40 +67,46 @@ export function ChannelsPanel() {
         <p className="text-[14px] text-muted">
           Where MAST notifies you for <code className="font-mono text-xs">ask</code> Policy Rules. Payloads never include secrets or raw arguments.
         </p>
-        <Button variant="primary" size="sm" onClick={() => setAdding(true)}>
+        <Button variant="primary" size="sm" className="min-h-11 sm:min-h-8" onClick={() => setAdding(true)}>
           <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden /> Add channel
         </Button>
       </div>
-      {r.error && <Alert tone="danger" className="mb-3">{r.error}</Alert>}
-      {r.data?.length === 0 ? (
+      {r.error && (
+        <div className="mb-3">
+          <LoadError title="Could not load Notification Channels" error={r.error} reloading={r.reloading} onRetry={r.reload} />
+        </div>
+      )}
+      {!r.data && !r.error ? (
+        <LoadingSkeleton what="Notification Channels" rows={2} />
+      ) : !r.data ? null : r.data.length === 0 ? (
         <EmptyState icon={<BellRing className="h-8 w-8" />} title="No channels configured">
           Add ntfy for instant mobile push to the PWA approval card.
         </EmptyState>
       ) : (
         <ul className="divide-y divide-border rounded-sm border border-border bg-surface">
-          {r.data?.map((c) => {
+          {r.data.map((c) => {
             const t = tests[c.id];
             return (
-              <li key={c.id} className="flex flex-wrap items-center gap-2.5 px-5 py-3.5 text-sm">
-                <Badge tone="accent">{c.kind}</Badge>
-                <span className="font-medium text-fg">{c.display_name}</span>
-                <code className="truncate font-mono text-[13px] text-muted">{c.target_preview}</code>
+              <li key={c.id} className="flex flex-wrap items-center gap-2.5 px-4 py-3.5 text-sm sm:px-5">
+                <Badge tone="accent">{KIND_LABEL[c.kind] ?? c.kind}</Badge>
+                <span className="min-w-0 break-words font-medium text-fg">{c.display_name}</span>
+                <code className="min-w-0 max-w-full truncate font-mono text-[13px] text-muted">{c.target_preview}</code>
                 {c.allow_quick_actions && <Badge tone="info">Quick actions</Badge>}
-                {!c.enabled && <Badge>disabled</Badge>}
+                {!c.enabled && <Badge>Disabled</Badge>}
                 <span className="ml-auto flex min-w-0 items-center gap-2">
                   {t && t !== "pending" && (
                     <span role="status" className="flex min-w-0 flex-wrap items-center gap-2">
-                      <Badge tone={t.delivered ? "allow" : "deny"}>{t.delivered ? "delivered" : "failed"}</Badge>
+                      <Badge tone={t.delivered ? "allow" : "deny"}>{t.delivered ? "Delivered" : "Failed"}</Badge>
                       {!t.delivered && <span className="min-w-0 text-[13px] text-deny-ink wrap-anywhere">{t.detail}</span>}
                     </span>
                   )}
-                  <Button size="sm" onClick={() => test(c)} loading={t === "pending"}>
+                  <Button size="sm" className="min-h-11 sm:min-h-8" onClick={() => test(c)} loading={t === "pending"}>
                     <Send className="h-3.5 w-3.5 shrink-0" aria-hidden /> Test
                   </Button>
                   <Button
                     size="icon"
                     variant="ghost"
-                    className="h-8 w-8 text-muted hover:text-deny-ink"
+                    className="h-11 w-11 text-muted hover:text-deny-ink sm:h-8 sm:w-8"
                     aria-label={`Delete ${c.display_name}`}
                     onClick={() => setDeleting(c)}
                   >
@@ -141,6 +155,7 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
   const [error, setError] = useState<string | null>(null);
 
   const close = () => {
+    setKind("ntfy");
     setName("");
     setConfig({});
     setQuickActions(false);
@@ -166,12 +181,23 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
   };
 
   return (
-    <Dialog open={open} onClose={close} title="Add Notification Channel">
+    <Dialog open={open} onClose={close} dismissible={!busy} title="Add Notification Channel">
       <form onSubmit={submit} className="flex flex-col gap-4">
         {error && <Alert tone="danger">{error}</Alert>}
         <Field label="Kind">
           {(id) => (
-            <Select id={id} value={kind} onChange={(e) => setKind(e.target.value as ChannelKind)}>
+            <Select
+              id={id}
+              value={kind}
+              disabled={busy}
+              onChange={(e) => {
+                setKind(e.target.value as ChannelKind);
+                // Clear per-kind credentials so secrets (e.g. access_token) never leak across channel kinds.
+                setConfig({});
+                setQuickActions(false);
+                setError(null);
+              }}
+            >
               <option value="ntfy">ntfy (mobile push)</option>
               <option value="matrix">Matrix</option>
               <option value="slack">Slack</option>
@@ -179,7 +205,7 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
             </Select>
           )}
         </Field>
-        <Field label="Display name">{(id) => <Input id={id} value={name} onChange={(e) => setName(e.target.value)} placeholder="Phone" />}</Field>
+        <Field label="Display name">{(id) => <Input id={id} value={name} disabled={busy} onChange={(e) => setName(e.target.value)} placeholder="Phone" />}</Field>
         {CHANNEL_FIELDS[kind].map((f) => (
           <Field key={`${kind}-${f.key}`} label={`${f.label}${f.optional ? " (optional)" : ""}`}>
             {(id) => (
@@ -188,6 +214,7 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
                 type={f.type ?? "text"}
                 autoComplete="off"
                 required={!f.optional}
+                disabled={busy}
                 placeholder={f.placeholder}
                 value={config[f.key] ?? ""}
                 onChange={(e) => setConfig((c) => ({ ...c, [f.key]: e.target.value }))}
@@ -202,6 +229,7 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
               type="checkbox"
               className="mt-0.5 h-4 w-4 shrink-0"
               checked={quickActions}
+              disabled={busy}
               onChange={(e) => setQuickActions(e.target.checked)}
               aria-describedby={`${quickId}-hint`}
             />
@@ -213,8 +241,13 @@ function AddChannelDialog({ open, onClose, onCreated }: { open: boolean; onClose
             </div>
           </div>
         )}
-        <div className="flex justify-end">
-          <Button type="submit" variant="primary" loading={busy}>Add channel</Button>
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" className="min-h-11 sm:min-h-0" disabled={busy} onClick={close}>
+            Cancel
+          </Button>
+          <Button type="submit" variant="primary" className="min-h-11 sm:min-h-0" loading={busy}>
+            Add channel
+          </Button>
         </div>
       </form>
     </Dialog>

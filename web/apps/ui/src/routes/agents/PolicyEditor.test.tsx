@@ -56,7 +56,7 @@ const editable = async (tool: string, name: string) => {
 const settled = () => waitFor(() => expect(screen.queryByText(/^Checking which rule/)).not.toBeInTheDocument());
 
 /** Saves, confirming if asked to, and returns the submitted draft. */
-async function save(onSave: ReturnType<typeof setup>["onSave"], name: RegExp = /save policy/i) {
+async function save(onSave: ReturnType<typeof setup>["onSave"], name: RegExp = /save grant/i) {
   await click(name);
   await waitFor(() => expect(onSave.mock.calls.length + screen.queryAllByRole("dialog").length).toBeGreaterThan(0));
   const confirm = screen.queryByRole("dialog");
@@ -164,7 +164,7 @@ describe("PolicyEditor", () => {
     const { props } = setup({ grant: grant({ manageable: false }) });
     expect(screen.getByText(/only they can change it/)).toBeInTheDocument();
     expect(effect("list_repos", "deny")).toBeDisabled();
-    expect(button(/save policy/i)).toBeDisabled();
+    expect(button(/save grant/i)).toBeDisabled();
     expect(props.evaluate).not.toHaveBeenCalled();
   });
 
@@ -191,7 +191,7 @@ describe("PolicyEditor — effective access", () => {
     await waitFor(() => expect(pressed().list_repos).toBe("allow"));
 
     // Saving asks again, about the policy as a whole.
-    await click(/save policy/i);
+    await click(/save grant/i);
     expect(within(await dialog()).getByRole("list", { name: "Newly allowed" })).toHaveTextContent("list_repos");
     await click("Cancel");
     expect(onSave).not.toHaveBeenCalled();
@@ -208,7 +208,7 @@ describe("PolicyEditor — effective access", () => {
     expect(await screen.findByText("Every tool is covered by a rule.")).toBeInTheDocument();
     expect(screen.getAllByText(/^allow by/)).toHaveLength(3);
     expect(screen.queryByText("no rule")).not.toBeInTheDocument();
-    await click(/save policy/i);
+    await click(/save grant/i);
     const confirm = await dialog();
     expect(within(confirm).getByRole("list", { name: "Newly allowed" })).toHaveTextContent("delete_repo");
     expect(within(confirm).getByRole("list", { name: "Removed protections" })).toHaveTextContent("delete_repo = deny");
@@ -225,7 +225,7 @@ describe("PolicyEditor — effective access", () => {
     const box = screen.getByLabelText("Constraints JSON for list_*");
     await userEvent.clear(box);
     expect(screen.queryByText(/for some arguments/)).not.toBeInTheDocument();
-    await click(/save policy/i);
+    await click(/save grant/i);
     expect(await dialog()).toHaveTextContent("list_* = allow");
     expect(onSave).not.toHaveBeenCalled();
   });
@@ -233,7 +233,7 @@ describe("PolicyEditor — effective access", () => {
   it("saves a tightening without asking", async () => {
     const { onSave } = setup({ grant: grant({ rules: [ruleDto("r1", "list_repos", "allow")] }) });
     await userEvent.click(effect("list_repos", "deny"));
-    await click(/save policy/i);
+    await click(/save grant/i);
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
@@ -245,7 +245,7 @@ describe("PolicyEditor — effective access", () => {
       grant_revision: "rev2",
     });
     const { onSave } = setup({ evaluate, onStale });
-    await click(/save policy/i);
+    await click(/save grant/i);
     await waitFor(() => expect(onStale).toHaveBeenCalled());
     expect(onSave).not.toHaveBeenCalled();
   });
@@ -259,7 +259,7 @@ describe("PolicyEditor — effective access", () => {
     const { onSave, props, rerender } = setup({ grant: opened, onStale });
     await userEvent.click(await editable("list_repos", "deny"));
     rerender(<PolicyEditor {...props} grant={now} />);
-    await click(opened ? /save policy/i : /create grant/i);
+    await click(opened ? /save grant/i : /create grant/i);
     await waitFor(() => expect(onStale).toHaveBeenCalled());
     expect(onSave).not.toHaveBeenCalled();
     // The draft is still there, and is still evaluated for what it was opened on.
@@ -274,7 +274,7 @@ describe("PolicyEditor — effective access", () => {
       loosens: true,
     });
     const { onSave } = setup({ evaluate });
-    await click(/save policy/i);
+    await click(/save grant/i);
     const confirm = await dialog();
     expect(within(confirm).getByRole("list", { name: "Possibly newly allowed" })).toHaveTextContent("create_issue");
     expect(confirm).toHaveTextContent(/cannot rule out/);
@@ -288,7 +288,7 @@ describe("PolicyEditor — effective access", () => {
     expect(screen.queryByText("no rule")).not.toBeInTheDocument();
     expect(button("Uncovered")).toBeDisabled();
     expect(button("Deny remaining")).toBeDisabled();
-    await click(/save policy/i);
+    await click(/save grant/i);
     expect(await screen.findByRole("alert")).toHaveTextContent("offline");
     expect(onSave).not.toHaveBeenCalled();
   });
@@ -484,6 +484,17 @@ describe("PolicyEditor — Grant Presets and review", () => {
     expect(await save(onSave)).toMatchObject({
       settings: { max_pending_approvals: 7, deny_cooldown_seconds: 60 },
     });
+  });
+
+  it("validates cleared or out-of-range numeric approval limits instead of saving 0", async () => {
+    const { onSave } = setup();
+    await click(/limits \(3 pending/i);
+    const maxPending = screen.getByLabelText("Max pending approvals");
+    await userEvent.clear(maxPending);
+    expect(maxPending).toHaveValue(null);
+    expect(screen.getByText(/enter a whole number from 1 to 100/i)).toBeInTheDocument();
+    await click(/save grant/i);
+    expect(onSave).not.toHaveBeenCalled();
   });
 
   describe("on HTTP Services", () => {

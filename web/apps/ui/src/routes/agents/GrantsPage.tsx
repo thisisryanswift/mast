@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { ChevronLeft, ChevronRight, Inbox, Pencil, Plus, Search, Trash2, UserRoundPlus, XCircle } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { ChevronLeft, ChevronRight, Inbox, Pencil, Plus, Search, Trash2, UserRoundPlus, X, XCircle } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { LoadError } from "@/components/Loaded";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { EffectChip } from "@/components/badges";
 import { CopyButton } from "@/components/CopyButton";
@@ -25,7 +25,7 @@ import { LEDGER_ROW, proxyPath } from "../services/serviceMeta";
 import { PolicyEditor, type EvaluateDraft, type PolicyDraft } from "./PolicyEditor";
 import { RestoreDialog } from "./RestoreDialog";
 
-const DISCARD = "Discard your unsaved policy changes?";
+const DISCARD = "Discard your unsaved Grant changes?";
 
 /** Agent-plane endpoint path for a Grant, respecting Service kind and cross-User prefixes. */
 function grantEndpointPath(grant: GrantDto | null, service: ServiceDto | null): string | null {
@@ -42,22 +42,48 @@ function grantEndpointPath(grant: GrantDto | null, service: ServiceDto | null): 
   return null;
 }
 
-/** Asks before an unsaved policy draft is lost to a selection change, link or page unload. */
-function useDraftGuard() {
+/** Asks via ConfirmDialog before an unsaved Grant draft is lost to a selection change, link or page unload. */
+function useDraftGuard(navigate: ReturnType<typeof useNavigate>) {
   const [dirty, setDirty] = useState(false);
+  const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
   /** The draft on screen right now, for requests that complete later. */
   const live = useRef({ dirty: false, signature: "" });
+  const requestDiscard = useCallback((action: () => void) => {
+    if (live.current.dirty) {
+      setPendingAction(() => action);
+      return;
+    }
+    live.current = { dirty: false, signature: "" };
+    setDirty(false);
+    action();
+  }, []);
+  const confirmDiscard = useCallback(() => {
+    const action = pendingAction;
+    setPendingAction(null);
+    live.current = { dirty: false, signature: "" };
+    setDirty(false);
+    action?.();
+  }, [pendingAction]);
+  const cancelDiscard = useCallback(() => setPendingAction(null), []);
+
   useEffect(() => {
     if (!dirty) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault();
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
     // Runs before the router sees the click.
     const onClick = (e: MouseEvent) => {
       const link = e.target instanceof Element && e.target.closest("a[href]");
       if (!link || link.getAttribute("target") === "_blank" || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      if (!confirm(DISCARD)) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
+      const href = link.getAttribute("href");
+      if (!href) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setPendingAction(() => () => {
+        if (href.startsWith("/") && !href.startsWith("//")) navigate(href);
+        else window.location.assign(href);
+      });
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     document.addEventListener("click", onClick, true);
@@ -65,22 +91,27 @@ function useDraftGuard() {
       window.removeEventListener("beforeunload", onBeforeUnload);
       document.removeEventListener("click", onClick, true);
     };
-  }, [dirty]);
-  const mayDiscard = useCallback(() => {
-    if (live.current.dirty && !confirm(DISCARD)) return false;
-    live.current = { dirty: false, signature: "" };
-    setDirty(false);
-    return true;
-  }, []);
+  }, [dirty, navigate]);
+
   const clearDirty = useCallback(() => {
     live.current = { dirty: false, signature: "" };
     setDirty(false);
+    setPendingAction(null);
   }, []);
   const onDraftChange = useCallback((draft: { dirty: boolean; signature: string }) => {
     live.current = draft;
     setDirty(draft.dirty);
   }, []);
-  return { live, dirty, onDraftChange, mayDiscard, clearDirty };
+  return {
+    live,
+    dirty,
+    pendingDiscard: pendingAction !== null,
+    onDraftChange,
+    requestDiscard,
+    confirmDiscard,
+    cancelDiscard,
+    clearDirty,
+  };
 }
 
 /** Shown with the Grant it is about, even if another one is selected by then. */
@@ -132,8 +163,9 @@ function agentDisplay(
  */
 export function GrantsPage() {
   const api = useApi();
+  const navigate = useNavigate();
   const [params] = useSearchParams();
-  const draft = useDraftGuard();
+  const draft = useDraftGuard(navigate);
 
   const loadServices = async () => {
     const { vaults } = await api.listVaults();
@@ -330,10 +362,10 @@ export function GrantsPage() {
       ) {
         return;
       }
-      if (draft.mayDiscard()) {
+      draft.requestDiscard(() => {
         setMode("view");
         setNotice(null);
-      }
+      });
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
@@ -348,13 +380,14 @@ export function GrantsPage() {
       setMobileDetailOpen(true);
       return;
     }
-    if (!draft.mayDiscard()) return;
-    setRailScope("mine");
-    setAgentId(g.agent_id);
-    setServiceId(g.service_id);
-    setMode("view");
-    setMobileDetailOpen(true);
-    setNotice(null);
+    draft.requestDiscard(() => {
+      setRailScope("mine");
+      setAgentId(g.agent_id);
+      setServiceId(g.service_id);
+      setMode("view");
+      setMobileDetailOpen(true);
+      setNotice(null);
+    });
   };
 
   const openNewGrant = () => {
@@ -362,20 +395,23 @@ export function GrantsPage() {
       setMobileDetailOpen(true);
       return;
     }
-    if (!draft.mayDiscard()) return;
-    setRailScope("mine");
-    setAgentId("");
-    setServiceId("");
-    setMode("new");
-    setMobileDetailOpen(true);
-    setNotice(null);
+    draft.requestDiscard(() => {
+      setRailScope("mine");
+      setAgentId("");
+      setServiceId("");
+      setMode("new");
+      setMobileDetailOpen(true);
+      setNotice(null);
+    });
   };
 
   const selectPairInNew = (nextAgent: string, nextService: string) => {
-    if ((nextAgent === selectedAgentId && nextService === selectedServiceId) || !draft.mayDiscard()) return;
-    setAgentId(nextAgent);
-    setServiceId(nextService);
-    setNotice(null);
+    if (nextAgent === selectedAgentId && nextService === selectedServiceId) return;
+    draft.requestDiscard(() => {
+      setAgentId(nextAgent);
+      setServiceId(nextService);
+      setNotice(null);
+    });
   };
 
   const startEditing = (g: GrantDto) => {
@@ -386,13 +422,28 @@ export function GrantsPage() {
   };
 
   const cancelEditing = () => {
-    if (!draft.mayDiscard()) return;
-    setNotice(null);
-    if (mode === "new" && activeGrant === null && allGrants.length > 0) {
-      setAgentId(allGrants[0]!.agent_id);
-      setServiceId(allGrants[0]!.service_id);
-    }
-    setMode("view");
+    draft.requestDiscard(() => {
+      setNotice(null);
+      if (mode === "new" && activeGrant === null && allGrants.length > 0) {
+        setAgentId(allGrants[0]!.agent_id);
+        setServiceId(allGrants[0]!.service_id);
+      }
+      setMode("view");
+    });
+  };
+
+  const backToGrantList = () => {
+    draft.requestDiscard(() => {
+      setNotice(null);
+      if (mode !== "view") {
+        if (mode === "new" && activeGrant === null && allGrants.length > 0) {
+          setAgentId(allGrants[0]!.agent_id);
+          setServiceId(allGrants[0]!.service_id);
+        }
+        setMode("view");
+      }
+      setMobileDetailOpen(false);
+    });
   };
 
   // Load presets only when editing or creating a Grant with a selected MCP/HTTP Service.
@@ -559,7 +610,7 @@ export function GrantsPage() {
           title="Grants"
           description="Explicit Agent-to-Service authorizations and their Policy Rules."
           actions={
-            <Button variant="primary" onClick={openNewGrant}>
+            <Button variant="primary" className="min-h-11 sm:min-h-0" onClick={openNewGrant}>
               <Plus className="h-4 w-4 shrink-0" aria-hidden /> New Grant
             </Button>
           }
@@ -583,13 +634,13 @@ export function GrantsPage() {
       </div>
 
       {data.loading && !data.data ? (
-        <p className="text-sm text-muted">Loading Grants…</p>
+        <LoadingSkeleton what="Grants" rows={4} />
       ) : !data.data ? null : !showWorkbench ? (
         <EmptyState plate="seal" title="No Grants yet">
           Every Agent ↔ Service pair needs an explicit Grant. Without one, MAST refuses all calls.
         </EmptyState>
       ) : (
-        <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[284px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[304px_minmax(0,1fr)]">
+        <div className="grid grid-cols-1 rounded-sm border border-border bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[284px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden xl:grid-cols-[304px_minmax(0,1fr)]">
           {/* Left index rail */}
           <div
             className={cn(
@@ -608,13 +659,15 @@ export function GrantsPage() {
                     type="button"
                     aria-pressed={railScope === "mine"}
                     onClick={() => {
-                      if (railScope === "mine" || !draft.mayDiscard()) return;
-                      setRailScope("mine");
-                      setMode("view");
-                      setNotice(null);
+                      if (railScope === "mine") return;
+                      draft.requestDiscard(() => {
+                        setRailScope("mine");
+                        setMode("view");
+                        setNotice(null);
+                      });
                     }}
                     className={cn(
-                      "px-2 py-1.5 font-medium transition-colors",
+                      "min-h-11 px-2 py-1.5 font-medium transition-colors sm:min-h-0",
                       railScope === "mine" ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
                     )}
                   >
@@ -624,13 +677,15 @@ export function GrantsPage() {
                     type="button"
                     aria-pressed={railScope === "shared"}
                     onClick={() => {
-                      if (railScope === "shared" || !draft.mayDiscard()) return;
-                      setRailScope("shared");
-                      setMode("view");
-                      setNotice(null);
+                      if (railScope === "shared") return;
+                      draft.requestDiscard(() => {
+                        setRailScope("shared");
+                        setMode("view");
+                        setNotice(null);
+                      });
                     }}
                     className={cn(
-                      "border-l border-border px-2 py-1.5 font-medium transition-colors",
+                      "min-h-11 border-l border-border px-2 py-1.5 font-medium transition-colors sm:min-h-0",
                       railScope === "shared" ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
                     )}
                   >
@@ -650,7 +705,7 @@ export function GrantsPage() {
                   placeholder="Search grants…"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  className="h-8 bg-surface pl-8 text-[13px]"
+                  className="h-11 bg-surface pl-8 text-[13px] sm:h-8"
                 />
               </div>
 
@@ -665,7 +720,7 @@ export function GrantsPage() {
                     aria-pressed={groupBy === "agent"}
                     onClick={() => setGroupBy("agent")}
                     className={cn(
-                      "px-2 py-1 font-medium transition-colors",
+                      "min-h-11 px-2 py-1 font-medium transition-colors sm:min-h-0",
                       groupBy === "agent" ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
                     )}
                   >
@@ -676,7 +731,7 @@ export function GrantsPage() {
                     aria-pressed={groupBy === "vault"}
                     onClick={() => setGroupBy("vault")}
                     className={cn(
-                      "border-l border-border px-2 py-1 font-medium transition-colors",
+                      "min-h-11 border-l border-border px-2 py-1 font-medium transition-colors sm:min-h-0",
                       groupBy === "vault" ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
                     )}
                   >
@@ -712,7 +767,7 @@ export function GrantsPage() {
                               setMobileDetailOpen(true);
                             }}
                             className={cn(
-                              "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                              "flex min-h-11 w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors sm:min-h-0",
                               active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
                             )}
                           >
@@ -725,7 +780,7 @@ export function GrantsPage() {
                                 {g.status !== "active" && (
                                   <>
                                     {" · "}
-                                    <span className="font-medium text-deny-ink">{g.status}</span>
+                                    <span className="font-medium capitalize text-deny-ink">{g.status}</span>
                                   </>
                                 )}
                               </div>
@@ -752,7 +807,7 @@ export function GrantsPage() {
                     <div key={group.heading}>
                       <div
                         className={cn(
-                          "sticky top-0 z-10 flex items-center justify-between border-b border-border/70 bg-bg/95 px-3.5 py-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted",
+                          "sticky top-0 z-10 flex items-center justify-between border-b border-border/70 bg-bg/95 px-3.5 py-1.5 text-xs font-semibold uppercase tracking-[0.06em] text-muted",
                           idx > 0 && "border-t",
                         )}
                       >
@@ -774,7 +829,7 @@ export function GrantsPage() {
                                 aria-label={`${agentLabel} → ${g.vault_slug}/${g.service_slug}`}
                                 onClick={() => openExistingGrant(g)}
                                 className={cn(
-                                  "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                                  "flex min-h-11 w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors sm:min-h-0",
                                   active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
                                 )}
                               >
@@ -786,7 +841,7 @@ export function GrantsPage() {
                                         {g.rules.length} {g.rules.length === 1 ? "rule" : "rules"}
                                       </span>
                                     ) : (
-                                      <span className="font-medium text-deny-ink">{g.status}</span>
+                                      <span className="font-medium capitalize text-deny-ink">{g.status}</span>
                                     )}
                                     {" · "}
                                     <span>unknown → {g.unknown_tool_action}</span>
@@ -845,15 +900,15 @@ export function GrantsPage() {
               >
                 <button
                   type="button"
-                  onClick={() => setMobileDetailOpen(false)}
-                  className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+                  onClick={backToGrantList}
+                  className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg sm:my-0 sm:min-h-0 lg:hidden"
                 >
                   <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Grants
                 </button>
 
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0 flex-1">
-                    <h2 className="font-display text-[30px] font-normal leading-tight text-fg">
+                    <h2 className="break-words [overflow-wrap:anywhere] font-display text-[30px] font-normal leading-tight text-fg">
                       {activeGrant ? "Edit Grant" : "New Grant"}
                     </h2>
                     <p className="mt-1 text-xs text-muted">
@@ -861,7 +916,7 @@ export function GrantsPage() {
                     </p>
                   </div>
                   {hasAnyGrants && (
-                    <Button size="sm" variant="ghost" onClick={cancelEditing}>
+                    <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={cancelEditing}>
                       Cancel
                     </Button>
                   )}
@@ -939,8 +994,9 @@ export function GrantsPage() {
                       notice={notice}
                       target={target}
                       outdated={outdated}
+                      onDismiss={() => setNotice(null)}
                       onReload={() => void reloadGrant()}
-                      onReloadTools={() => draft.mayDiscard() && void reloadGrant()}
+                      onReloadTools={() => draft.requestDiscard(() => void reloadGrant())}
                     />
                     <PolicyEditor
                       key={`${selectedAgentId}/${selectedServiceId}/${revision}`}
@@ -967,9 +1023,17 @@ export function GrantsPage() {
                 className="flex min-h-full flex-col gap-5 px-5 pt-5 pb-0 sm:px-6 sm:pt-6"
                 aria-label={`Edit Grant ${activeGrant ? `${activeGrant.agent_slug} to ${activeGrant.service_slug}` : ""}`}
               >
+                <button
+                  type="button"
+                  onClick={backToGrantList}
+                  className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg sm:my-0 sm:min-h-0 lg:hidden"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Grants
+                </button>
+
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0 flex-1">
-                    <h2 className="font-display text-[28px] font-normal leading-tight text-fg">
+                    <h2 className="break-words [overflow-wrap:anywhere] font-display text-[28px] font-normal leading-tight text-fg">
                       {agentDisplay(
                         selectedAgentId,
                         activeGrant?.agent_slug ?? selectedAgentId,
@@ -983,10 +1047,10 @@ export function GrantsPage() {
                       return (
                         (editEndpointPath || crossAgent) && (
                           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted">
-                            {editEndpointPath && <code className="font-mono">{editEndpointPath}</code>}
+                            {editEndpointPath && <code className="break-all font-mono">{editEndpointPath}</code>}
                             {crossAgent && (
                               <Badge tone="ask">
-                                <UserRoundPlus className="h-3 w-3" /> Cross-User Opt-In Grant
+                                <UserRoundPlus className="h-3 w-3" aria-hidden /> Cross-User Opt-In Grant
                               </Badge>
                             )}
                           </div>
@@ -996,7 +1060,7 @@ export function GrantsPage() {
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     {activeGrant?.manageable && activeGrant.revoked_at && (
-                      <Button size="sm" variant="secondary" onClick={() => setRestoring({ grant: activeGrant, service })}>
+                      <Button size="sm" variant="secondary" className="min-h-11 sm:min-h-0" onClick={() => setRestoring({ grant: activeGrant, service })}>
                         Restore Grant
                       </Button>
                     )}
@@ -1004,7 +1068,7 @@ export function GrantsPage() {
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="text-deny-ink"
+                        className="min-h-11 text-deny-ink sm:min-h-0"
                         onClick={() => setConfirmGrantAction({ kind: "revoke", grant: activeGrant })}
                       >
                         <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden /> Revoke Grant
@@ -1031,8 +1095,9 @@ export function GrantsPage() {
                   notice={notice}
                   target={target}
                   outdated={outdated}
+                  onDismiss={() => setNotice(null)}
                   onReload={() => void reloadGrant()}
-                  onReloadTools={() => draft.mayDiscard() && void reloadGrant()}
+                  onReloadTools={() => draft.requestDiscard(() => void reloadGrant())}
                 />
 
                 <PolicyEditor
@@ -1068,6 +1133,7 @@ export function GrantsPage() {
                 crossAgent={crossAgent}
                 syncedAt={syncedAt.get(activeGrant.service_id)}
                 notice={notice?.target === target ? notice : null}
+                onDismissNotice={() => setNotice(null)}
                 onReload={() => void reloadGrant()}
                 onEdit={() => startEditing(activeGrant)}
                 onRestore={() => service && setRestoring({ grant: activeGrant, service })}
@@ -1124,6 +1190,16 @@ export function GrantsPage() {
             : "The Agent will immediately lose all access to this Service and its active Leases will be revoked."}
         </p>
       </ConfirmDialog>
+
+      <ConfirmDialog
+        open={draft.pendingDiscard}
+        title={DISCARD}
+        confirmLabel="Discard changes"
+        onClose={draft.cancelDiscard}
+        onConfirm={async () => draft.confirmDiscard()}
+      >
+        <p className="text-muted">Your edits to this Grant have not been saved yet.</p>
+      </ConfirmDialog>
     </div>
   );
 }
@@ -1132,12 +1208,14 @@ function GrantNotices({
   notice,
   target,
   outdated,
+  onDismiss,
   onReload,
   onReloadTools,
 }: {
   notice: Notice | null;
   target: string;
   outdated: boolean;
+  onDismiss: () => void;
   onReload: () => void;
   onReloadTools: () => void;
 }) {
@@ -1150,17 +1228,33 @@ function GrantNotices({
           <p>
             Nothing was saved or restored. Another User changed the Grant, its Service or its tools, or an approval was
             promoted to Allow. What is below is out of date; reloading replaces it, and any draft, with the current
-            policy.
+            Grant.
           </p>
-          <Button size="sm" className="mt-2" onClick={onReload}>
+          <Button size="sm" className="mt-2 min-h-11 sm:min-h-0" onClick={onReload}>
             Discard draft and reload
           </Button>
         </Alert>
       )}
-      {mine?.kind === "saved" && <Alert tone="success">Policy saved.</Alert>}
+      {mine?.kind === "saved" && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-3 rounded-sm border border-allow/35 bg-allow/10 px-3.5 py-2.5 text-sm text-allow-ink"
+        >
+          <span>Grant saved.</span>
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Dismiss status message"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-sm text-allow-ink/80 hover:bg-allow/15 hover:text-allow-ink sm:h-8 sm:w-8"
+          >
+            <X className="h-4 w-4" aria-hidden />
+          </button>
+        </div>
+      )}
       {outdated && (
         <Alert title="The tool catalog changed since this page loaded">
-          <Button size="sm" onClick={onReloadTools}>
+          <Button size="sm" className="min-h-11 sm:min-h-0" onClick={onReloadTools}>
             Reload tools
           </Button>
         </Alert>
@@ -1177,6 +1271,7 @@ function GrantDetail({
   crossAgent,
   syncedAt,
   notice,
+  onDismissNotice,
   onReload,
   onEdit,
   onRestore,
@@ -1190,6 +1285,7 @@ function GrantDetail({
   crossAgent: DirectoryAgentDto | null;
   syncedAt: number | null | undefined;
   notice: Notice | null;
+  onDismissNotice: () => void;
   onReload: () => void;
   onEdit: () => void;
   onRestore: () => void;
@@ -1222,7 +1318,7 @@ function GrantDetail({
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg sm:my-0 sm:min-h-0 lg:hidden"
       >
         <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Grants
       </button>
@@ -1230,11 +1326,11 @@ function GrantDetail({
       {/* Editorial header: Agent → Service + endpoint + status on left, actions on right */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
-          <h2 className="font-display text-[30px] font-normal leading-tight text-fg">
+          <h2 className="break-words [overflow-wrap:anywhere] font-display text-[30px] font-normal leading-tight text-fg">
             {agentName} → {serviceTitle}
           </h2>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted">
-            {endpointPath && <code className="font-mono text-xs">{endpointPath}</code>}
+            {endpointPath && <code className="break-all font-mono text-xs">{endpointPath}</code>}
             {endpointPath && (
               <span aria-hidden className="text-border-strong">
                 ·
@@ -1243,11 +1339,11 @@ function GrantDetail({
             {g.status === "active" ? (
               <span className="font-medium text-allow-ink">Active</span>
             ) : (
-              <span className="font-medium text-deny-ink capitalize">{g.status}</span>
+              <span className="font-medium capitalize text-deny-ink">{g.status}</span>
             )}
             {crossAgent && (
               <Badge tone="ask">
-                <UserRoundPlus className="h-3 w-3" /> Cross-User Opt-In Grant
+                <UserRoundPlus className="h-3 w-3" aria-hidden /> Cross-User Opt-In Grant
               </Badge>
             )}
           </div>
@@ -1256,21 +1352,21 @@ function GrantDetail({
         {g.manageable && (
           <div className="flex shrink-0 flex-wrap items-center gap-1">
             {service && (
-              <Button size="sm" variant="ghost" onClick={onEdit}>
+              <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={onEdit}>
                 <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden /> Edit
               </Button>
             )}
             {g.revoked_at ? (
               <>
                 {service && (
-                  <Button size="sm" variant="primary" onClick={onRestore}>
+                  <Button size="sm" variant="primary" className="min-h-11 sm:min-h-0" onClick={onRestore}>
                     Restore Grant
                   </Button>
                 )}
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="h-8 w-8 text-muted hover:text-deny-ink"
+                  className="h-11 w-11 text-muted hover:text-deny-ink sm:h-8 sm:w-8"
                   aria-label="Delete Grant"
                   onClick={onDelete}
                 >
@@ -1278,7 +1374,7 @@ function GrantDetail({
                 </Button>
               </>
             ) : (
-              <Button size="sm" variant="ghost" className="text-deny-ink" onClick={onRevoke}>
+              <Button size="sm" variant="ghost" className="min-h-11 text-deny-ink sm:min-h-0" onClick={onRevoke}>
                 <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden /> Revoke Grant
               </Button>
             )}
@@ -1298,12 +1394,28 @@ function GrantDetail({
         </Alert>
       )}
 
-      {notice?.kind === "saved" && <Alert tone="success">Policy saved.</Alert>}
+      {notice?.kind === "saved" && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-3 rounded-sm border border-allow/35 bg-allow/10 px-3.5 py-2.5 text-sm text-allow-ink"
+        >
+          <span>Grant saved.</span>
+          <button
+            type="button"
+            onClick={onDismissNotice}
+            aria-label="Dismiss status message"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-sm text-allow-ink/80 hover:bg-allow/15 hover:text-allow-ink sm:h-8 sm:w-8"
+          >
+            <X className="h-4 w-4" aria-hidden />
+          </button>
+        </div>
+      )}
       {notice?.kind === "error" && <Alert tone="danger">{notice.message}</Alert>}
       {notice?.kind === "conflict" && (
         <Alert tone="danger" title="This Grant or its Service changed">
-          <p>Nothing was saved or restored. Reload to view the latest policy.</p>
-          <Button size="sm" className="mt-2" onClick={onReload}>
+          <p>Nothing was saved or restored. Reload to view the latest Grant.</p>
+          <Button size="sm" className="mt-2 min-h-11 sm:min-h-0" onClick={onReload}>
             Discard draft and reload
           </Button>
         </Alert>
@@ -1432,13 +1544,13 @@ function InboundGrantDetail({ grant: g, onBack }: { grant: GrantDto; onBack: () 
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg sm:my-0 sm:min-h-0 lg:hidden"
       >
         <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> Shared With My Agents
       </button>
 
       <div>
-        <h2 className="font-display text-[30px] font-normal leading-tight text-fg">
+        <h2 className="break-words [overflow-wrap:anywhere] font-display text-[30px] font-normal leading-tight text-fg">
           {g.vault_slug}/{g.service_slug}
         </h2>
         <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted">
@@ -1449,14 +1561,14 @@ function InboundGrantDetail({ grant: g, onBack }: { grant: GrantDto; onBack: () 
           <span aria-hidden className="text-border-strong">
             ·
           </span>
-          <span className={g.status === "active" ? "font-medium text-allow-ink" : "font-medium text-deny-ink"}>
+          <span className={g.status === "active" ? "font-medium capitalize text-allow-ink" : "font-medium capitalize text-deny-ink"}>
             {g.status}
           </span>
         </div>
       </div>
 
       <Alert title="Shared With My Agents">
-        Cross-User Grant owned by @{g.owner_username ?? "unknown"}. Read-only — the owning User manages the policy.
+        Cross-User Grant owned by @{g.owner_username ?? "unknown"}. Read-only — the owning User manages the Grant.
       </Alert>
 
       {(ep.mcp || ep.proxy) && (

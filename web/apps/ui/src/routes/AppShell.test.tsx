@@ -191,7 +191,7 @@ describe("AppShell expanding sidebar", () => {
     renderApp("/vaults", api);
     const work = await screen.findByRole("link", { name: "Work" });
     await userEvent.click(screen.getAllByRole("button", { name: "Panic Lock" })[0]!);
-    await userEvent.click(screen.getByRole("button", { name: /lock everything now/i }));
+    await userEvent.click(screen.getByRole("button", { name: /engage panic lock/i }));
     expect(await within(work).findByLabelText("Locked")).toBeInTheDocument();
     expect(calls).toBe(2);
   });

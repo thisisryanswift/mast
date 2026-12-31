@@ -143,14 +143,16 @@ export function ApprovalCard({
   const cannotApprove = !!busy || !reviewable || lockedByHand;
   const remainingMs = a.expires_at - now;
   const holdMs = a.hold_until ? a.hold_until - now : 0;
-  const passwordLabel = sharedVault ? "Vault master password or your account password" : "Vault master password";
+  const passwordLabel = sharedVault
+    ? "Vault master password or your User password"
+    : "User password (or Vault master password)";
 
   const checkPassword = () => {
     if (needsPassword && !password) {
       setError(
         sharedVault
-          ? "Enter the Vault master password or your account password to unlock and approve."
-          : "Enter the Vault master password to unlock and approve.",
+          ? "Enter the Vault master password or your User password to unlock and approve."
+          : "Enter your User password (or the Vault master password) to unlock and approve.",
       );
       return false;
     }
@@ -230,7 +232,9 @@ export function ApprovalCard({
           <div className="min-w-0 flex-1">
             {displayStatus !== "pending" && (
               <div className="mb-1.5">
-                <Badge tone={statusTone[displayStatus]}>{displayStatus}</Badge>
+                <Badge tone={statusTone[displayStatus]}>
+                  {displayStatus.charAt(0).toUpperCase() + displayStatus.slice(1)}
+                </Badge>
               </div>
             )}
             <h2 className="break-all font-display text-[28px] font-normal leading-tight text-fg sm:text-[30px]">
@@ -338,11 +342,11 @@ export function ApprovalCard({
         </ArgsBoundary>
 
         {actionable && lockedByHand && (
-          <div className="flex flex-wrap items-center gap-3 rounded-sm border border-deny/40 bg-deny/5 p-3.5">
-            <p className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium text-deny-ink">
+          <div className="flex flex-wrap items-center gap-3 rounded-sm border border-ask/45 bg-ask/10 p-3.5">
+            <p className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium text-ask-ink">
               <Lock className="h-4 w-4 shrink-0" aria-hidden /> Vault “{a.vault_slug}” was locked by hand. Unlock it to approve.
             </p>
-            <Button loading={busy === "unlock"} disabled={!!busy} onClick={unlock}>
+            <Button className="min-h-11 sm:min-h-0" loading={busy === "unlock"} disabled={!!busy} onClick={unlock}>
               Unlock Vault
             </Button>
           </div>
@@ -354,9 +358,9 @@ export function ApprovalCard({
               e.preventDefault();
               if (!cannotApprove) void decide("approve_once");
             }}
-            className="flex flex-col gap-2.5 rounded-sm border border-deny/40 bg-deny/5 p-3.5"
+            className="flex flex-col gap-2.5 rounded-sm border border-ask/45 bg-ask/10 p-3.5"
           >
-            <p className="flex items-center gap-2 text-sm font-medium text-deny-ink">
+            <p className="flex items-center gap-2 text-sm font-medium text-ask-ink">
               <Lock className="h-4 w-4 shrink-0" aria-hidden /> Vault “{a.vault_slug}” is locked
             </p>
             <Field label={passwordLabel}>

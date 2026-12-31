@@ -1,6 +1,6 @@
 # MAST Agent & Contributor Instructions
 
-MAST (MCP, Access & Secrets Trust) is a self-hosted capability broker, encrypted secret vault, and central MCP OAuth 2.1 gateway built in Rust (`crates/`) and TypeScript (`web/`).
+MAST (Managed Access, Secrets, and Trust) is a self-hosted capability broker, encrypted secret vault, and central MCP OAuth 2.1 gateway built in Rust (`crates/`) and TypeScript (`web/`).
 
 ## Authoritative Design Docs
 - [`GLOSSARY.md`](GLOSSARY.md) — Use these exact domain terms everywhere (`User`, `Agent`, `Vault`, `Service`, `Credential`, `Grant`, `Policy Rule`, `Approval Request`, `Lease`, `Bundle`, `Audit Event`, `Vault Lock Policy`, `Panic Lock`, `Recovery Kit`).

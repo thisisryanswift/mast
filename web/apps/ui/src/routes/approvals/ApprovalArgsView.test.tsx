@@ -389,7 +389,7 @@ describe("ApprovalArgsView", () => {
 
     it("believes a newer answer that somebody else decided", async () => {
       show(listed(), loading(exact({ to: "sam@example.com" }, { status: "denied", decided_at: 1 })));
-      expect(await screen.findByText("denied")).toBeInTheDocument();
+      expect(await screen.findByText("Denied")).toBeInTheDocument();
       expect(screen.getByText("sam@example.com")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: APPROVE })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
@@ -412,7 +412,7 @@ describe("ApprovalArgsView", () => {
       expect(screen.getByRole("button", { name: /^approve once$/i })).toBeEnabled();
       // An answer that was still under way when somebody decided does not undo that.
       rerender(card(listed({ status: "approved" }), api));
-      expect(screen.getByText("approved")).toBeInTheDocument();
+      expect(screen.getByText("Approved")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: APPROVE })).not.toBeInTheDocument();
       expect(api.getApproval).toHaveBeenCalledTimes(1);
     });

@@ -31,7 +31,7 @@ export function Tabs<K extends string>({
   };
 
   return (
-    <div role="tablist" className={cn("flex gap-5 border-b border-border-strong", className)}>
+    <div role="tablist" className={cn("flex gap-5 overflow-x-auto border-b border-border-strong", className)}>
       {items.map((t, i) => {
         const selected = t.key === value;
         return (
@@ -49,7 +49,7 @@ export function Tabs<K extends string>({
             onClick={() => onChange(t.key)}
             onKeyDown={(e) => onKey(e, i)}
             className={cn(
-              "inline-flex items-center gap-1.5 -mb-px border-b-2 px-0.5 py-2.5 text-[15px] transition-colors disabled:pointer-events-none disabled:opacity-50",
+              "inline-flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap -mb-px border-b-2 px-0.5 py-2.5 text-[15px] transition-colors disabled:pointer-events-none disabled:opacity-50 sm:min-h-0",
               selected ? "border-accent text-fg font-medium" : "border-transparent text-muted hover:text-fg",
             )}
           >

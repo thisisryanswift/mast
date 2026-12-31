@@ -935,6 +935,90 @@ async fn inbound_oauth_authorization_server_with_pkce() {
     h.assert_audit_valid().await;
 }
 
+#[tokio::test]
+async fn inbound_oauth_consent_handles_stale_step_up_deny_and_multiple_agents() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let redirect_uri = "http://127.0.0.1:9877/callback";
+    let registered = h
+        .post_oauth2(
+            "register",
+            json!({"client_name": "IDE Client", "redirect_uris": [redirect_uri]}),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let client_id = registered["client_id"].as_str().unwrap().to_owned();
+    let (_, challenge) = pkce_pair();
+    let path = authorize_path(&client_id, redirect_uri, &challenge);
+
+    // 1. Stale step-up on GET redirects to the SPA /step-up handoff before rendering consent.
+    h.set_step_up_age(3_600_000).await;
+    let stale = h.open(&path).await;
+    assert_eq!(stale.status, StatusCode::FOUND);
+    let step_up_loc = stale.headers[LOCATION].to_str().unwrap();
+    assert!(
+        step_up_loc.starts_with("/step-up?next=%2Foauth2%2Fauthorize%3F"),
+        "expected /step-up redirect, got {step_up_loc}"
+    );
+    h.set_step_up_age(0).await;
+
+    // 2. Single-Agent consent pre-checks the lone radio; multi-Agent consent requires explicit pick.
+    let (agent_one, _) = h.agent_with_token("agent-one").await;
+    let single_html = h
+        .open(&path)
+        .await
+        .expect_status(StatusCode::OK)
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(single_html.contains("checked"));
+
+    let (_agent_two, _) = h.agent_with_token("agent-two").await;
+    let multi_html = h
+        .open(&path)
+        .await
+        .expect_status(StatusCode::OK)
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !multi_html.contains(" checked>"),
+        "multi-Agent consent must not silently pre-select an Agent"
+    );
+
+    // 3. Explicit Cancel / Deny redirects cleanly with RFC 6749 error=access_denied, state, and iss.
+    let mut fields = consent_fields(&multi_html);
+    fields["decision"] = "deny".into();
+    let denied = h
+        .send(h.browser(Method::POST, "/oauth2/authorize").form(&fields))
+        .await;
+    assert_eq!(denied.status, StatusCode::SEE_OTHER);
+    let denied_loc = denied.headers[LOCATION].to_str().unwrap();
+    assert!(denied_loc.starts_with(redirect_uri));
+    assert_eq!(
+        query_param(denied_loc, "error").as_deref(),
+        Some("access_denied")
+    );
+    assert_eq!(query_param(denied_loc, "state").as_deref(), Some("xyz"));
+    assert_eq!(query_param(denied_loc, "iss"), Some(h.base.clone()));
+
+    // 4. Stale step-up on HTML form POST returns styled HTML recovery page (not raw JSON).
+    h.set_step_up_age(3_600_000).await;
+    let mut approve_fields = consent_fields(&multi_html);
+    approve_fields["agent_id"] = agent_one.into();
+    let stale_post = h
+        .send(
+            h.browser(Method::POST, "/oauth2/authorize")
+                .header("Accept", "text/html")
+                .form(&approve_fields),
+        )
+        .await;
+    assert_eq!(stale_post.status, StatusCode::FORBIDDEN);
+    let err_html = stale_post.body.as_str().unwrap();
+    assert!(err_html.contains("<!doctype html>"));
+    assert!(err_html.contains("/step-up?next=%2Foauth2%2Fauthorize%3F"));
+}
+
 // ---------------------------------------------------------------------------
 // 5b. Client ID Metadata Documents, in both directions
 // ---------------------------------------------------------------------------

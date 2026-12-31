@@ -320,10 +320,18 @@ function EditServicePanel({
             </div>
           </div>
           <div className="flex shrink-0 items-center justify-end gap-1.5 sm:mt-1">
-            <Button type="button" size="sm" variant="ghost" onClick={close}>
+            <Button type="button" size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={close}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" variant="primary" loading={save.pending}>
+            <Button
+              type="submit"
+              size="sm"
+              variant="primary"
+              className="min-h-11 sm:min-h-0"
+              loading={save.pending}
+              disabled={preview.stale}
+              title={preview.stale ? "Reload this Service before saving" : undefined}
+            >
               Save changes
             </Button>
           </div>
@@ -405,7 +413,7 @@ function EditServicePanel({
             aria-expanded={advancedOpen}
             aria-controls={advancedOpen ? advancedPanelId : undefined}
             onClick={() => setAdvancedOpen((open) => !open)}
-            className="flex w-full items-center gap-2 rounded-sm py-1 text-left text-xs font-medium text-muted transition-colors hover:text-fg"
+            className="flex min-h-11 w-full items-center gap-2 rounded-sm py-1 text-left text-xs font-medium text-muted transition-colors hover:text-fg sm:min-h-0"
           >
             {advancedOpen ? (
               <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden />
@@ -508,7 +516,7 @@ function EditServicePanel({
                             oauth_open: !s.oauth_open,
                           }))
                         }
-                        className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] font-medium text-fg hover:bg-surface/60"
+                        className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-[13px] font-medium text-fg hover:bg-surface/60 sm:min-h-0"
                       >
                         {f.oauth_open ? (
                           <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
@@ -700,7 +708,7 @@ function RotateCredential({
     <Dialog open onClose={onClose} title={kind === "ssh_ca" ? "Regenerate SSH CA" : "Rotate Credential"} description={`${service.display_name} · encrypted at rest; the old value is discarded.`}>
       <ActionForm
         action={rotate}
-        submit={<><RotateCcw className="h-4 w-4" /> {kind === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}</>}
+        submit={<><RotateCcw className="h-4 w-4" aria-hidden /> {kind === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}</>}
         variant={kind === "ssh_ca" ? "warning" : "primary"}
         disabled={kind === "ssh_ca" && !f.confirm_ssh}
         onCancel={onClose}

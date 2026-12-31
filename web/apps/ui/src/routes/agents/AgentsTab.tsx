@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { ArrowRight, ChevronLeft, ChevronRight, KeyRound, Pencil, Plus, Search, Trash2, XCircle } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { LoadError } from "@/components/Loaded";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { EmptyState } from "@/components/PageHeader";
 import { ShownOnceDialog } from "@/components/ShownOnceDialog";
 import { Alert } from "@/components/ui/alert";
@@ -30,9 +30,9 @@ function matchesAgent(a: AgentDto, query: string): boolean {
 }
 
 function tokenState(t: AgentTokenDto, now = Date.now()): { cls: string; label: string } {
-  if (t.revoked_at) return { cls: "text-deny-ink", label: "revoked" };
-  if (t.expires_at && t.expires_at < now) return { cls: "text-ask-ink", label: "expired" };
-  return { cls: "text-allow-ink", label: "active" };
+  if (t.revoked_at) return { cls: "text-deny-ink", label: "Revoked" };
+  if (t.expires_at && t.expires_at < now) return { cls: "text-ask-ink", label: "Expired" };
+  return { cls: "text-allow-ink", label: "Active" };
 }
 
 function activeTokenCount(a: AgentDto, now = Date.now()): number {
@@ -126,7 +126,7 @@ export function AgentsTab({
       {data.error && <LoadError error={data.error} onRetry={data.reload} />}
 
       {data.loading && !data.data ? (
-        <p className="text-sm text-muted">Loading Agents…</p>
+        <LoadingSkeleton what="Agents" rows={4} />
       ) : !data.data ? null : allAgents.length === 0 && !editing && !creating ? (
         <EmptyState plate="compass" title="No Agents yet">
           Register an Agent (e.g. a coding harness) and mint it a token.
@@ -152,7 +152,7 @@ export function AgentsTab({
                   placeholder="Search agents…"
                   value={query}
                   onChange={(e) => applySearch(e.target.value)}
-                  className="h-8 bg-surface pl-8 text-[13px]"
+                  className="h-11 bg-surface pl-8 text-[13px] sm:h-8"
                 />
               </div>
             </div>
@@ -191,7 +191,7 @@ export function AgentsTab({
                             if (editing && editing.id !== a.id) setEditing(null);
                           }}
                           className={cn(
-                            "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                            "flex min-h-11 w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors sm:min-h-0",
                             active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
                           )}
                         >
@@ -354,7 +354,7 @@ function AgentDetail({
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg sm:my-0 sm:min-h-0 lg:hidden"
       >
         <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Agents
       </button>
@@ -362,14 +362,16 @@ function AgentDetail({
       {/* Editorial header: display name + slug + status on left, aligned actions on right */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
-          <h2 className="font-display text-[30px] font-normal leading-tight text-fg">{a.display_name}</h2>
+          <h2 className="break-words [overflow-wrap:anywhere] font-display text-[30px] font-normal leading-tight text-fg">
+            {a.display_name}
+          </h2>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted">
             <code className="font-mono text-xs">{a.slug}</code>
             <span aria-hidden className="text-border-strong">
               ·
             </span>
             {disabled ? (
-              <Badge tone="deny">disabled</Badge>
+              <Badge tone="deny">Disabled</Badge>
             ) : (
               <span className="font-medium text-allow-ink">Active</span>
             )}
@@ -380,16 +382,16 @@ function AgentDetail({
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-1">
-          <Button size="sm" variant="ghost" aria-label={`Edit ${a.display_name}`} onClick={onEdit}>
+          <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" aria-label={`Edit ${a.display_name}`} onClick={onEdit}>
             <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden /> Edit
           </Button>
-          <Button size="sm" variant="ghost" onClick={onMint}>
+          <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={onMint}>
             <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden /> Mint token
           </Button>
           <Button
             size="icon"
             variant="ghost"
-            className="h-8 w-8 text-muted hover:text-deny-ink"
+            className="h-11 w-11 text-muted hover:text-deny-ink sm:h-8 sm:w-8"
             aria-label={`Delete ${a.display_name}`}
             onClick={onDelete}
           >
@@ -434,7 +436,7 @@ function AgentDetail({
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="shrink-0 text-deny-ink"
+                      className="min-h-11 shrink-0 text-deny-ink sm:min-h-0"
                       aria-label={`Revoke ${t.label}`}
                       onClick={() => onRevoke(t)}
                     >
@@ -454,7 +456,7 @@ function AgentDetail({
           <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.06em] text-muted">Grants</h3>
           <Link
             to={addGrantHref}
-            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-sm px-2.5 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg"
+            className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-sm px-2.5 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg sm:h-8 sm:min-h-0"
           >
             <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden /> Add Grant
           </Link>
@@ -490,7 +492,7 @@ function AgentDetail({
                           {g.rules.length} rule{g.rules.length === 1 ? "" : "s"}
                         </span>
                       ) : (
-                        <span className="text-xs font-medium text-deny-ink">{g.status}</span>
+                        <span className="text-xs font-medium capitalize text-deny-ink">{g.status}</span>
                       )}
                       {!!g.unreviewed_tool_count && (
                         <span className="text-xs font-medium text-ask-ink">
@@ -505,7 +507,7 @@ function AgentDetail({
                   </div>
                   <Link
                     to={editHref}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-sm px-2.5 text-[13px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg"
+                    className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-sm px-2.5 text-[13px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg sm:h-8 sm:min-h-0"
                   >
                     {inbound ? "View" : "Edit Grant"} <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
                   </Link>
@@ -601,18 +603,18 @@ function EditAgentPane({
               aria-label="Display name"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              className="w-full rounded-sm border border-transparent bg-transparent font-display text-[30px] font-normal leading-tight text-fg transition-colors hover:border-border focus:border-accent focus:bg-bg/40 focus:outline-none"
+              className="w-full rounded-sm border border-border-strong bg-bg px-2.5 py-0.5 font-display text-[30px] font-normal leading-tight text-fg focus:border-accent focus:outline-none"
             />
-            <p className="mt-1 text-xs text-muted">
+            <p className="mt-1.5 text-xs text-muted">
               <code className="font-mono">{agent.slug}</code> · slug cannot be changed after creation.
             </p>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <Button size="sm" variant="ghost" onClick={onClose} disabled={save.pending}>
+          <div className="flex shrink-0 items-center justify-end gap-1.5 sm:mt-1">
+            <Button type="button" size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={onClose} disabled={save.pending}>
               Cancel
             </Button>
-            <Button size="sm" variant="primary" type="submit" loading={save.pending}>
-              Save
+            <Button size="sm" variant="primary" className="min-h-11 sm:min-h-0" type="submit" loading={save.pending}>
+              Save changes
             </Button>
           </div>
         </div>
@@ -804,6 +806,7 @@ function MintTokenDialog({
     <ShownOnceDialog
       open={!!agent}
       onClose={close}
+      busy={mint.pending}
       title={`Mint token for ${agent?.display_name ?? ""}`}
       secret={
         plaintext === null
@@ -823,7 +826,7 @@ function MintTokenDialog({
             }
       }
     >
-      <ActionForm action={mint} submit={<><KeyRound className="h-4 w-4" /> Mint token</>}>
+      <ActionForm action={mint} submit={<><KeyRound className="h-4 w-4" aria-hidden /> Mint token</>} onCancel={close}>
         <Field label="Label">
           {(id) => (
             <Input id={id} placeholder="e.g. workstation" value={label} onChange={(e) => setLabel(e.target.value)} />

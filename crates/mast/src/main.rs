@@ -27,7 +27,11 @@ use mast_store::SqliteStore;
 use server_url::ServerUrl;
 
 #[derive(Parser)]
-#[command(name = "mast", version, about = "MAST — MCP, Access & Secrets Trust")]
+#[command(
+    name = "mast",
+    version,
+    about = "MAST — Managed Access, Secrets, and Trust"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

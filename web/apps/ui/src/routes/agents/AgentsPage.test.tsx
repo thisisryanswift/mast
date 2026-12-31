@@ -121,7 +121,7 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     await userEvent.selectOptions(within(form).getByLabelText("Status"), "disabled");
     expect(within(form).getByText(/immediately rejects this agent’s tokens/i)).toBeInTheDocument();
 
-    await userEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await userEvent.click(within(form).getByRole("button", { name: "Save changes" }));
     await waitFor(() =>
       expect(api.patchAgent).toHaveBeenCalledWith(
         "01AG1",
@@ -143,7 +143,7 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     });
     renderWithApi(<AgentsPage />, api, "/agents");
     await userEvent.click(await screen.findByRole("button", { name: "Edit Ops Assistant" }));
-    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
     expect(api.patchAgent).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Agent Ops Assistant")).toBeInTheDocument();
   });
@@ -167,7 +167,7 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     const revokeDlg = screen.getByRole("dialog", { name: "Revoke token “workstation”?" });
     await userEvent.click(within(revokeDlg).getByRole("button", { name: "Revoke token" }));
     expect(api.revokeToken).toHaveBeenCalledWith("01AG1", "01TOK1", expect.any(AbortSignal));
-    expect(await screen.findByText("revoked")).toBeInTheDocument();
+    expect(await screen.findByText("Revoked")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Delete Ops Assistant" }));
     expect(api.deleteAgent).not.toHaveBeenCalled();
@@ -211,7 +211,7 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     const grantDetail = await screen.findByLabelText("Grant ops-assistant to personal/github");
     expect(within(grantDetail).getByRole("heading", { name: /Ops Assistant → GitHub/ })).toBeInTheDocument();
     await userEvent.click(within(grantDetail).getByRole("button", { name: "Edit" }));
-    expect(await screen.findByRole("button", { name: /save policy/i })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /save grant/i })).toBeInTheDocument();
   });
 
   it("redirects legacy /agents?tab=policies links to /grants preserving query params", async () => {
@@ -309,7 +309,7 @@ describe("AgentsPage — 2-pane Identities workbench", () => {
     const nameInput = within(editPane).getByLabelText("Display name");
     await userEvent.clear(nameInput);
     await userEvent.type(nameInput, "Platform Worker");
-    await userEvent.click(within(editPane).getByRole("button", { name: "Save" }));
+    await userEvent.click(within(editPane).getByRole("button", { name: "Save changes" }));
 
     expect(await screen.findByLabelText("Agent Platform Worker")).toBeInTheDocument();
     expect(search).toHaveValue("");

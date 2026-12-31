@@ -58,15 +58,15 @@ export function AgentsPage() {
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <Button
-                size="sm"
                 variant="secondary"
-                title="Root CA PEM for agent hosts routing HTTPS through MAST's CONNECT proxy"
+                className="min-h-11 sm:min-h-0"
+                title="Root CA PEM for Agent hosts routing HTTPS through MAST's CONNECT proxy"
                 onClick={downloadCaCert}
                 loading={caBusy}
               >
-                <Download className="h-3.5 w-3.5 shrink-0" aria-hidden /> Download MITM CA Cert
+                <Download className="h-4 w-4 shrink-0" aria-hidden /> Download MITM CA Cert
               </Button>
-              <Button variant="primary" onClick={() => setCreatingAgent(true)}>
+              <Button variant="primary" className="min-h-11 sm:min-h-0" onClick={() => setCreatingAgent(true)}>
                 <Plus className="h-4 w-4 shrink-0" aria-hidden /> New Agent
               </Button>
             </div>
@@ -74,7 +74,12 @@ export function AgentsPage() {
         />
         {caError && (
           <Alert tone="warning" className="mb-4">
-            {caError}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>{caError}</span>
+              <Button size="sm" variant="ghost" onClick={() => setCaError(null)}>
+                Dismiss
+              </Button>
+            </div>
           </Alert>
         )}
       </div>

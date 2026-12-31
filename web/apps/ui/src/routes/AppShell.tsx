@@ -322,31 +322,31 @@ function ShellLayout() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Mobile top bar (desktop uses the sidebar) */}
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-2 bg-bg/95 px-4 backdrop-blur-xs sm:px-6 md:hidden">
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-1.5 border-b border-border/70 bg-bg/95 px-3 backdrop-blur-xs sm:gap-2 sm:px-6 md:hidden">
           <Link
             to="/approvals"
             aria-label="MAST home"
-            className="inline-flex min-h-11 items-center rounded-sm text-fg transition-opacity hover:opacity-85"
+            className="inline-flex min-h-11 shrink-0 items-center rounded-sm text-fg transition-opacity hover:opacity-85"
           >
             <Wordmark />
           </Link>
-          <div className="flex-1" />
+          <div className="min-w-1 flex-1" />
           <Button
             variant="danger"
             size="sm"
-            className="min-h-11 gap-1.5 px-3 text-xs"
+            className="min-h-11 shrink-0 gap-1.5 px-2.5 text-xs sm:px-3"
             aria-label="Panic Lock"
             title="Panic Lock"
             onClick={() => setPanicOpen(true)}
           >
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
-            <span>Panic Lock</span>
+            <span className="hidden min-[360px]:inline">Panic Lock</span>
           </Button>
           <NavLink
             to="/account"
             className={({ isActive }) =>
               cn(
-                "inline-flex h-11 min-w-11 items-center justify-center gap-1.5 rounded-sm px-2.5 text-xs font-medium transition-colors",
+                "inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-sm px-2 text-xs font-medium transition-colors sm:px-2.5",
                 isActive ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg",
               )
             }
@@ -356,7 +356,7 @@ function ShellLayout() {
             <UserRound className="h-4 w-4 shrink-0" aria-hidden />
             <span className="hidden sm:inline">Account</span>
           </NavLink>
-          <Button variant="ghost" size="icon" className="h-11 w-11" aria-label="Log out" title="Log out" onClick={logout}>
+          <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0" aria-label="Log out" title="Log out" onClick={logout}>
             <LogOut className="h-4 w-4 shrink-0" aria-hidden />
           </Button>
         </header>
@@ -378,17 +378,17 @@ function ShellLayout() {
             ref={moreSheetRef}
             id="mobile-more-menu"
             aria-label="More navigation"
-            className="fixed inset-x-3 bottom-[4.25rem] z-50 max-h-[70dvh] overflow-y-auto rounded-sm border border-border-strong bg-surface p-2 shadow-lg md:hidden"
+            className="fixed inset-x-3 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-50 max-h-[70dvh] overflow-y-auto rounded-sm border border-border-strong bg-surface p-2 shadow-lg md:hidden"
           >
             <div className="mb-1 flex items-center justify-between px-2 py-1">
-              <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-muted">More</span>
+              <span className="text-xs font-medium uppercase tracking-[0.08em] text-muted">More</span>
               <button
                 type="button"
                 aria-label="Close menu"
                 onClick={() => closeMore(true)}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
+                className="-mr-1 inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4 w-4" aria-hidden />
               </button>
             </div>
             <div className="flex flex-col gap-0.5">
@@ -423,6 +423,7 @@ function ShellLayout() {
           <NavLink
             key={to}
             to={to}
+            aria-label={to === "/approvals" && count > 0 ? `${label} (${count} pending)` : undefined}
             className={({ isActive }) => {
               const active = isActive || (to === "/approvals" && inApprovals);
               return cn(
@@ -434,7 +435,12 @@ function ShellLayout() {
             <Icon className="h-5 w-5" aria-hidden />
             {label}
             {to === "/approvals" && count > 0 && (
-              <span className="absolute right-[22%] top-1 rounded-sm bg-ask-fill px-1 font-mono text-[10px] font-medium text-on-ask-fill">{count}</span>
+              <span
+                aria-hidden
+                className="absolute right-[22%] top-1 rounded-sm bg-ask-fill px-1 font-mono text-[10px] font-medium text-on-ask-fill"
+              >
+                {count}
+              </span>
             )}
           </NavLink>
         ))}

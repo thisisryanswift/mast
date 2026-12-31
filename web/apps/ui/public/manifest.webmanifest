@@ -1,5 +1,5 @@
 {
-  "name": "MAST — MCP, Access & Secrets Trust",
+  "name": "MAST — Managed Access, Secrets, and Trust",
   "short_name": "MAST",
   "description": "Self-hosted capability broker, encrypted vault, and JIT approvals for AI agents.",
   "id": "/",

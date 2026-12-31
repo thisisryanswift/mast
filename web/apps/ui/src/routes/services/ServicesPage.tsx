@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ChevronLeft, ChevronRight, Plus, Search, Vault as VaultIcon } from "lucide-react";
-import { LoadError } from "@/components/Loaded";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { LockBadge, LockPolicyBadge, UnmatchedHostPolicyBadge } from "@/components/badges";
 import { Button } from "@/components/ui/button";
@@ -93,8 +93,8 @@ function UnresolvedVault({
 
 function AddServiceButton({ onClick }: { onClick: () => void }) {
   return (
-    <Button variant="primary" onClick={onClick}>
-      <Plus className="h-4 w-4" /> Add Service
+    <Button variant="primary" className="min-h-11 sm:min-h-0" onClick={onClick}>
+      <Plus className="h-4 w-4" aria-hidden /> Add Service
     </Button>
   );
 }
@@ -195,7 +195,7 @@ function ServiceWorkbench({
   } else if (nothingToShow) {
     body = null;
   } else if (loading) {
-    body = <p className="text-sm text-muted">Loading Services…</p>;
+    body = <LoadingSkeleton what="Services" rows={4} />;
   } else if (!showSplit) {
     body = (
       <EmptyState plate="mast" title={only ? `No Services in ${only}` : "No Services yet"}>
@@ -246,7 +246,7 @@ function ServiceWorkbench({
                 placeholder="Search services…"
                 value={query}
                 onChange={(e) => applyFilter(e.target.value, kindFilter)}
-                className="h-8 bg-surface pl-8 text-[13px]"
+                className="h-11 bg-surface pl-8 text-[13px] sm:h-8"
               />
             </div>
             <div className={cn("grid gap-1.5", showVaultSelect ? "grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]" : "grid-cols-1")}>
@@ -260,7 +260,7 @@ function ServiceWorkbench({
                     setMobileDetailOpen(false);
                     vaultPicker!.onSelect(e.target.value || null);
                   }}
-                  className="h-8 bg-surface pl-2.5 pr-7 text-xs"
+                  className="h-11 bg-surface pl-2.5 pr-7 text-xs sm:h-8"
                 >
                   <option value="">All Vaults ({vaultPicker!.data.services.length})</option>
                   {vaultPicker!.vaults.map((v) => (
@@ -275,7 +275,7 @@ function ServiceWorkbench({
                 aria-label="Filter by kind"
                 value={kindFilter}
                 onChange={(e) => applyFilter(query, e.target.value as ServiceKind | "")}
-                className="h-8 bg-surface pl-2.5 pr-7 text-xs"
+                className="h-11 bg-surface pl-2.5 pr-7 text-xs sm:h-8"
               >
                 <option value="">All kinds</option>
                 <option value="mcp_remote">Remote MCP</option>
@@ -317,7 +317,7 @@ function ServiceWorkbench({
                           if (dialog?.action === "edit" && dialog.service.id !== s.id) setDialog(null);
                         }}
                         className={cn(
-                          "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                          "flex min-h-11 w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors sm:min-h-0",
                           active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
                         )}
                       >
@@ -383,6 +383,7 @@ function ServiceWorkbench({
               service={selected}
               vault={selectedVault}
               vaultLabel={nameVaults ? vaultDisplayLabel(selectedVault, vaults) : undefined}
+              backLabel={nameVaults ? "All Services" : "Vault Services"}
               onChange={replace}
               onAction={canEditServices(selectedVault) ? (action) => setDialog({ action, service: selected }) : undefined}
               onBack={() => setMobileDetailOpen(false)}
@@ -427,7 +428,17 @@ function ServiceWorkbench({
       ))}
       {body}
 
-      <ConnectOAuthDialog service={about("connect")} onClose={closeDialog} onConnected={replace} onRefresh={refresh} />
+      <ConnectOAuthDialog
+        service={about("connect")}
+        vaultLocked={(() => {
+          const svc = about("connect");
+          const v = svc ? vaultOf(svc) : undefined;
+          return v ? !v.unlocked : false;
+        })()}
+        onClose={closeDialog}
+        onConnected={replace}
+        onRefresh={refresh}
+      />
       <RotateCredentialDialog service={about("rotate")} onClose={closeDialog} onRotated={replace} onRefresh={refresh} />
       <ConfirmDialog
         open={!!deleting}
@@ -555,11 +566,11 @@ export function ServicesPage() {
     <div className="lg:flex lg:h-[calc(100dvh-5rem)] lg:flex-col">
       <div className="shrink-0">
         <div className="mb-3 flex items-center gap-3 text-[13px] font-medium text-muted">
-          <Link to="/vaults" className="inline-flex items-center gap-1 hover:text-fg">
-            <ChevronLeft className="h-3.5 w-3.5" /> Vaults
+          <Link to="/vaults" className="inline-flex min-h-11 items-center gap-1 hover:text-fg sm:min-h-0">
+            <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> Vaults
           </Link>
           <span aria-hidden className="text-border-strong">·</span>
-          <Link to="/services" className="hover:text-fg">
+          <Link to="/services" className="inline-flex min-h-11 items-center hover:text-fg sm:min-h-0">
             All Services
           </Link>
         </div>

@@ -91,6 +91,15 @@ function initialSettings(grant: GrantDto | null): GrantSettings {
   };
 }
 
+function parseIntInRange(raw: string, min: number, max?: number): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < min) return null;
+  if (max !== undefined && n > max) return null;
+  return n;
+}
+
 const PILLS: { key: RuleFilter["show"]; label: string }[] = [
   { key: "all", label: "All" },
   { key: "uncovered", label: "Uncovered" },
@@ -155,6 +164,13 @@ export function PolicyEditor({
   const [savedRows] = useState<RuleRow[]>(() => buildRuleRows(service.discovered_tools, grant?.rules ?? []));
   const [rows, setRows] = useState(savedRows);
   const [settings, setSettings] = useState<GrantSettings>(() => initialSettings(grant));
+  const [limitInputs, setLimitInputs] = useState(() => {
+    const s = initialSettings(grant);
+    return {
+      max_pending_approvals: String(s.max_pending_approvals),
+      deny_cooldown_seconds: String(s.deny_cooldown_seconds),
+    };
+  });
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [custom, setCustom] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -183,10 +199,20 @@ export function PolicyEditor({
     [service.discovered_tools],
   );
 
+  const maxPendingParsed = parseIntInRange(limitInputs.max_pending_approvals, 1, 100);
+  const denyCooldownParsed = parseIntInRange(limitInputs.deny_cooldown_seconds, 0);
+  const maxPendingError = maxPendingParsed === null ? "Enter a whole number from 1 to 100." : null;
+  const denyCooldownError = denyCooldownParsed === null ? "Enter a whole number 0 or higher." : null;
+
   const ruleSignature = useMemo(() => rowsSignature(rows), [rows]);
   const savedSignature = useMemo(() => rowsSignature(savedRows), [savedRows]);
-  const signature = `${JSON.stringify(settings)} ${ruleSignature}`;
-  const dirty = signature !== `${JSON.stringify(initialSettings(base.grant))} ${savedSignature}`;
+  const signature = `${JSON.stringify(settings)} ${JSON.stringify(limitInputs)} ${ruleSignature}`;
+  const initialBase = initialSettings(base.grant);
+  const initialLimitInputs = {
+    max_pending_approvals: String(initialBase.max_pending_approvals),
+    deny_cooldown_seconds: String(initialBase.deny_cooldown_seconds),
+  };
+  const dirty = signature !== `${JSON.stringify(initialBase)} ${JSON.stringify(initialLimitInputs)} ${savedSignature}`;
   useEffect(() => onDraftChange?.({ dirty, signature }), [dirty, signature, onDraftChange]);
 
   // Evaluate the draft once it settles. A result that a newer edit overtook is dropped.
@@ -301,6 +327,11 @@ export function PolicyEditor({
 
   const save = async () => {
     setError(null);
+    if (maxPendingError || denyCooldownError) {
+      setLimitsOpen(true);
+      setError(maxPendingError ?? denyCooldownError);
+      return;
+    }
     // It would create a Grant that exists, or replace one the User has not seen.
     if (displaced) return onStale?.();
     setChecking(true);
@@ -357,6 +388,7 @@ export function PolicyEditor({
               <Button
                 size="sm"
                 variant="ghost"
+                className="min-h-11 sm:min-h-0"
                 aria-expanded={limitsOpen}
                 onClick={() => setLimitsOpen((v) => !v)}
               >
@@ -370,26 +402,46 @@ export function PolicyEditor({
             </div>
             {limitsOpen && (
               <div className="grid gap-3 rounded-sm border border-border/75 bg-bg/50 p-3 sm:grid-cols-2">
-                <Field label="Max pending approvals">
+                <Field
+                  label="Max pending approvals"
+                  hint={maxPendingError ? <span role="alert" className="text-deny-ink">{maxPendingError}</span> : undefined}
+                >
                   {(id) => (
                     <Input
                       id={id}
                       type="number"
                       min={1}
                       max={100}
-                      value={settings.max_pending_approvals}
-                      onChange={(e) => setSettings((s) => ({ ...s, max_pending_approvals: Number(e.target.value) }))}
+                      inputMode="numeric"
+                      aria-invalid={maxPendingError ? true : undefined}
+                      value={limitInputs.max_pending_approvals}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setLimitInputs((l) => ({ ...l, max_pending_approvals: raw }));
+                        const n = parseIntInRange(raw, 1, 100);
+                        if (n !== null) setSettings((s) => ({ ...s, max_pending_approvals: n }));
+                      }}
                     />
                   )}
                 </Field>
-                <Field label="Deny cooldown (seconds)">
+                <Field
+                  label="Deny cooldown (seconds)"
+                  hint={denyCooldownError ? <span role="alert" className="text-deny-ink">{denyCooldownError}</span> : undefined}
+                >
                   {(id) => (
                     <Input
                       id={id}
                       type="number"
                       min={0}
-                      value={settings.deny_cooldown_seconds}
-                      onChange={(e) => setSettings((s) => ({ ...s, deny_cooldown_seconds: Number(e.target.value) }))}
+                      inputMode="numeric"
+                      aria-invalid={denyCooldownError ? true : undefined}
+                      value={limitInputs.deny_cooldown_seconds}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setLimitInputs((l) => ({ ...l, deny_cooldown_seconds: raw }));
+                        const n = parseIntInRange(raw, 0);
+                        if (n !== null) setSettings((s) => ({ ...s, deny_cooldown_seconds: n }));
+                      }}
                     />
                   )}
                 </Field>
@@ -445,12 +497,16 @@ export function PolicyEditor({
                 onClick={() => {
                   setRows(undo.rows);
                   setSettings(undo.settings);
+                  setLimitInputs({
+                    max_pending_approvals: String(undo.settings.max_pending_approvals),
+                    deny_cooldown_seconds: String(undo.settings.deny_cooldown_seconds),
+                  });
                   setShownKeys(filterRows(undo.rows, info, access, filter));
                   setUndo(null);
                   setStaged(null);
                 }}
               >
-                <Undo2 className="h-3.5 w-3.5" /> Undo bulk change
+                <Undo2 className="h-3.5 w-3.5" aria-hidden /> Undo bulk change
               </Button>
             )}
             {isMcp && !readOnly && hasDiscoveredTools && (
@@ -499,14 +555,14 @@ export function PolicyEditor({
                 type="search"
                 aria-label="Search rules"
                 placeholder={hasDiscoveredTools ? "Search tools and rules" : "Filter rules…"}
-                className="h-8 min-w-[12rem] flex-1 text-[13px]"
+                className="h-11 min-w-[12rem] flex-1 text-[13px] sm:h-8"
                 value={filter.text}
                 onChange={(e) => changeFilter({ text: e.target.value })}
               />
               <div className="w-36 shrink-0">
                 <Select
                   aria-label="Filter by effect"
-                  className="h-8 text-[13px]"
+                  className="h-11 text-[13px] sm:h-8"
                   value={filter.effect}
                   onChange={(e) => changeFilter({ effect: e.target.value as RuleFilter["effect"] })}
                 >
@@ -623,13 +679,13 @@ export function PolicyEditor({
             >
               <Input
                 aria-label="Custom capability glob"
-                className="h-8 bg-surface font-mono text-[13px]"
+                className="h-11 bg-surface font-mono text-[13px] sm:h-8"
                 placeholder="Add rule pattern, e.g. repo.* or delete_*"
                 value={custom}
                 onChange={(e) => setCustom(e.target.value)}
               />
-              <Button size="sm" variant="secondary" type="submit" disabled={!custom.trim()}>
-                <Plus className="h-3.5 w-3.5" /> Add rule
+              <Button size="sm" variant="secondary" className="min-h-11 sm:min-h-0" type="submit" disabled={!custom.trim()}>
+                <Plus className="h-3.5 w-3.5" aria-hidden /> Add rule
               </Button>
             </form>
           )}
@@ -673,12 +729,12 @@ export function PolicyEditor({
         </div>
         <div className="flex items-center gap-2">
           {onCancel && (
-            <Button size="sm" variant="ghost" onClick={onCancel} disabled={saving || checking}>
+            <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={onCancel} disabled={saving || checking}>
               Cancel
             </Button>
           )}
-          <Button size="sm" variant="primary" onClick={save} loading={saving || checking}>
-            <Save className="h-3.5 w-3.5" /> {base.grant ? "Save policy" : "Create Grant"}
+          <Button size="sm" variant="primary" className="min-h-11 sm:min-h-0" onClick={save} loading={saving || checking}>
+            <Save className="h-3.5 w-3.5" aria-hidden /> {base.grant ? "Save Grant" : "Create Grant"}
           </Button>
         </div>
       </div>
@@ -702,7 +758,7 @@ export function PolicyEditor({
       <ConfirmDialog
         open={!!confirmSave}
         title="Permit more than now?"
-        confirmLabel={base.grant ? "Save policy" : "Create Grant"}
+        confirmLabel={base.grant ? "Save Grant" : "Create Grant"}
         onClose={() => setConfirmSave(null)}
         onConfirm={async () => {
           await onSave(confirmSave!.draft);

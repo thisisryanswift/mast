@@ -523,7 +523,7 @@ export function AuditPage() {
         id={filtersPanelId}
         className={cn(
           "mb-4 rounded-sm border border-border bg-surface p-4",
-          mobileFiltersOpen ? "block" : "hidden md:block",
+          showMobileDetail ? "hidden md:block" : mobileFiltersOpen ? "block" : "hidden md:block",
         )}
       >
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -767,7 +767,7 @@ export function AuditPage() {
         hasAnyFilter ? (
           <div
             role="status"
-            className="flex flex-col items-center gap-3 rounded-sm border border-dashed border-border bg-surface px-6 py-10 text-center text-sm text-muted"
+            className="flex flex-col items-center gap-3 rounded-sm border border-border bg-surface px-6 py-10 text-center text-sm text-muted"
           >
             <p>
               {quickQuery.trim() && events.length > 0

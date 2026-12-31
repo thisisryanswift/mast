@@ -56,7 +56,10 @@ describe("CliLoginPage", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Approve CLI login" }));
     expect(await screen.findByText("CLI login approved")).toBeInTheDocument();
-    expect(api.approveCliLogin).toHaveBeenCalledExactlyOnceWith({ login_id: ID, user_code: CODE, consent_token: TOKEN });
+    expect(api.approveCliLogin).toHaveBeenCalledExactlyOnceWith(
+      { login_id: ID, user_code: CODE, consent_token: TOKEN },
+      expect.any(AbortSignal),
+    );
     expect(screen.queryByRole("button", { name: /approve|deny/i })).not.toBeInTheDocument();
   });
 
@@ -65,7 +68,10 @@ describe("CliLoginPage", () => {
     open(api);
     await userEvent.click(await screen.findByRole("button", { name: "Deny" }));
     expect(await screen.findByText("CLI login denied")).toBeInTheDocument();
-    expect(api.denyCliLogin).toHaveBeenCalledExactlyOnceWith({ login_id: ID, user_code: CODE, consent_token: TOKEN });
+    expect(api.denyCliLogin).toHaveBeenCalledExactlyOnceWith(
+      { login_id: ID, user_code: CODE, consent_token: TOKEN },
+      expect.any(AbortSignal),
+    );
   });
 
   it("asks for a step-up and then approves", async () => {
@@ -99,7 +105,7 @@ describe("CliLoginPage", () => {
     );
     await userEvent.click(await screen.findByRole("button", { name: "Approve CLI login" }));
     const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
-    await userEvent.type(within(dialog).getByLabelText(/account password/i), "s3cret-pass");
+    await userEvent.type(await within(dialog).findByLabelText(/user password/i), "s3cret-pass");
     await userEvent.click(within(dialog).getByRole("button", { name: /^verify$/i }));
     expect(await screen.findByText("CLI login approved")).toBeInTheDocument();
   });
@@ -148,10 +154,10 @@ describe("CliLoginPage", () => {
     expect(await screen.findByLabelText("Signs in as")).toHaveTextContent("@admin");
     await userEvent.click(screen.getByRole("button", { name: "Approve CLI login" }));
     const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
-    await userEvent.type(within(dialog).getByLabelText(/account password/i), "s3cret-pass");
+    await userEvent.type(await within(dialog).findByLabelText(/user password/i), "s3cret-pass");
     await userEvent.click(within(dialog).getByRole("button", { name: /^verify$/i }));
 
-    expect(await screen.findByText("The signed-in account changed")).toBeInTheDocument();
+    expect(await screen.findByText("The signed-in User changed")).toBeInTheDocument();
     expect(screen.getByLabelText("Signs in as")).toHaveTextContent("@bob");
     expect(screen.queryByText("CLI login approved")).not.toBeInTheDocument();
     expect(approvals).toEqual(["consent-admin", "consent-admin"]);

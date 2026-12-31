@@ -131,6 +131,7 @@ export function PresetBar({
               key={p.key}
               size="sm"
               variant={selected === p.key ? "primary" : "secondary"}
+              className="min-h-11 sm:min-h-0"
               aria-pressed={selected === p.key}
               disabled={!usable}
               title={p.about}
@@ -206,7 +207,7 @@ export function PresetBar({
         )}
         {review && <PolicyChanges preview={review.preview} />}
         <p className="text-muted">
-          {!isHttp && "Your custom rules are kept. "}Nothing is saved until you save the policy.
+          {!isHttp && "Your custom rules are kept. "}Nothing is saved until you save the Grant.
         </p>
       </ConfirmDialog>
     </section>

@@ -35,7 +35,7 @@ function EffectToggle({
           disabled={!permits(e)}
           onClick={() => onToggle(e)}
           className={cn(
-            "border-l border-transparent px-2.5 py-1 text-xs font-medium text-muted first:border-l-0 hover:text-fg disabled:opacity-50",
+            "min-h-9 border-l border-transparent px-2.5 py-1 text-xs font-medium text-muted first:border-l-0 hover:text-fg disabled:opacity-50 sm:min-h-0",
             "[&:not(:first-child)]:border-l-border",
             effectStyles[e],
           )}
@@ -171,7 +171,7 @@ export const RuleRowItem = memo(function RuleRowItem({
             <div className="mt-0.5">
               <p
                 className={cn(
-                  "break-words text-[11px] leading-snug text-muted",
+                  "break-words text-xs leading-snug text-muted",
                   isLongDescription && !descExpanded && "line-clamp-3",
                 )}
               >
@@ -183,7 +183,7 @@ export const RuleRowItem = memo(function RuleRowItem({
                   aria-expanded={descExpanded}
                   aria-label={descExpanded ? `Show less for ${name}` : `Show more for ${name}`}
                   onClick={() => setDescExpanded((v) => !v)}
-                  className="mt-0.5 text-[11px] font-medium text-muted underline-offset-2 hover:text-fg hover:underline"
+                  className="mt-0.5 text-xs font-medium text-muted underline-offset-2 hover:text-fg hover:underline"
                 >
                   {descExpanded ? "Show less" : "Show more"}
                 </button>
@@ -196,25 +196,25 @@ export const RuleRowItem = memo(function RuleRowItem({
           <Button
             size="icon"
             variant="ghost"
-            className="h-7 w-7"
+            className="h-9 w-9 sm:h-7 sm:w-7"
             aria-label={`Constraints for ${name}`}
             aria-expanded={expanded}
             onClick={() => onExpand(r.key)}
           >
-            <Braces className={cn("h-3.5 w-3.5", r.constraintsText && "text-accent")} />
+            <Braces className={cn("h-3.5 w-3.5", r.constraintsText && "text-accent")} aria-hidden />
           </Button>
           {r.kind === "custom" ? (
             <Button
               size="icon"
               variant="ghost"
-              className="h-7 w-7"
+              className="h-9 w-9 sm:h-7 sm:w-7"
               aria-label={`Remove ${r.label}`}
               onClick={() => onRemove(r.key)}
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Trash2 className="h-3.5 w-3.5" aria-hidden />
             </Button>
           ) : reserveRemoveSlot ? (
-            <span className="h-7 w-7 shrink-0" aria-hidden data-remove-slot="" />
+            <span className="h-9 w-9 shrink-0 sm:h-7 sm:w-7" aria-hidden data-remove-slot="" />
           ) : null}
         </div>
       </div>

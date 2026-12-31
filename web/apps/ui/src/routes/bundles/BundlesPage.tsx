@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
 import { ActionForm } from "@/components/ActionForm";
-import { LoadError } from "@/components/Loaded";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { NameSlugFields } from "@/components/NameSlugFields";
 import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
@@ -11,7 +11,8 @@ import { AutoTextarea, Field, Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { useApi } from "@/app/ApiContext";
 import { cn } from "@/lib/cn";
-import { useAction, useResource } from "@/lib/hooks";
+import { useResource } from "@/lib/hooks";
+import { useDialogWrite } from "@/lib/useDialogWrite";
 import { groupByVault, listAllServices } from "@/lib/services";
 import type { BundleDto, BundleServiceInput, ServiceDto } from "@/lib/types";
 import { LEDGER_ROW_TOP, mcpEndpointUrl } from "@/routes/services/serviceMeta";
@@ -78,6 +79,7 @@ export function BundlesPage() {
           actions={
             <Button
               variant="primary"
+              className="min-h-11 sm:min-h-0"
               onClick={() => {
                 setCreating(true);
                 setEditing(null);
@@ -85,7 +87,7 @@ export function BundlesPage() {
               }}
               disabled={!data.data}
             >
-              <Plus className="h-4 w-4" /> New Bundle
+              <Plus className="h-4 w-4" aria-hidden /> New Bundle
             </Button>
           }
         />
@@ -93,10 +95,10 @@ export function BundlesPage() {
       </div>
 
       {data.loading && !data.data ? (
-        <p className="text-sm text-muted">Loading Bundles…</p>
+        <LoadingSkeleton what="Bundles" rows={4} />
       ) : !data.data ? null : bundles.length === 0 && !editing && !creating ? (
         <EmptyState plate="lantern" title="No Bundles yet">
-          Combine Services into one MCP endpoint for harnesses that prefer a single server.
+          Combine Services into one MCP endpoint for Agents that prefer a single server.
         </EmptyState>
       ) : (
         <div className="grid grid-cols-1 overflow-hidden rounded-sm border border-border bg-surface lg:min-h-0 lg:flex-1 lg:grid-cols-[276px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] xl:grid-cols-[296px_minmax(0,1fr)]">
@@ -126,7 +128,7 @@ export function BundlesPage() {
                             if (editing && editing.id !== b.id) setEditing(null);
                           }}
                           className={cn(
-                            "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors",
+                            "flex min-h-11 w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors sm:min-h-0",
                             active ? "bg-surface-2 text-fg" : "text-fg hover:bg-surface-2/55",
                           )}
                         >
@@ -166,6 +168,7 @@ export function BundlesPage() {
                   setMobileDetailOpen(true);
                   setEditing(null);
                 }}
+                onRefresh={data.reload}
               />
             ) : editing ? (
               <EditBundlePane
@@ -177,6 +180,7 @@ export function BundlesPage() {
                   upsert(saved);
                   setSelectedId(saved.id);
                 }}
+                onRefresh={data.reload}
               />
             ) : selected ? (
               <BundleDetail
@@ -197,14 +201,16 @@ export function BundlesPage() {
         title={`Delete ${deleting?.display_name ?? "Bundle"}?`}
         confirmLabel="Delete Bundle"
         onClose={() => setDeleting(null)}
-        onConfirm={async () => {
+        onConfirm={async (signal) => {
           if (!deleting) return;
           const id = deleting.id;
-          await api.deleteBundle(id);
+          await api.deleteBundle(id, signal);
           data.setData((d) => (d ? { ...d, bundles: d.bundles.filter((x) => x.id !== id) } : d));
           if (editing?.id === id) setEditing(null);
           setMobileDetailOpen(false);
         }}
+        onAborted={data.reload}
+        onUnavailable={data.reload}
       >
         <p className="text-muted">
           <code className="font-mono">{deleting?.mcp_endpoint_path}</code> stops serving immediately. Services and Grants are untouched.
@@ -235,7 +241,7 @@ function BundleDetail({
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+        className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg sm:my-0 sm:min-h-0 lg:hidden"
       >
         <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Bundles
       </button>
@@ -243,7 +249,9 @@ function BundleDetail({
       {/* Editorial header: matches Services & Vaults ([Edit] [Trash] only) */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
-          <h2 className="font-display text-[30px] font-normal leading-tight text-fg">{b.display_name}</h2>
+          <h2 className="break-words [overflow-wrap:anywhere] font-display text-[30px] font-normal leading-tight text-fg">
+            {b.display_name}
+          </h2>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted">
             <code className="font-mono text-xs">{b.slug}</code>
             <span aria-hidden className="text-border-strong">·</span>
@@ -257,17 +265,17 @@ function BundleDetail({
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-1">
-          <Button size="sm" variant="ghost" aria-label={`Edit ${b.display_name}`} onClick={onEdit}>
-            <Pencil className="h-3.5 w-3.5" /> Edit
+          <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" aria-label={`Edit ${b.display_name}`} onClick={onEdit}>
+            <Pencil className="h-3.5 w-3.5" aria-hidden /> Edit
           </Button>
           <Button
             size="icon"
             variant="ghost"
-            className="h-8 w-8 text-muted hover:text-deny-ink"
+            className="h-11 w-11 text-muted hover:text-deny-ink sm:h-8 sm:w-8"
             aria-label={`Delete ${b.display_name}`}
             onClick={onDelete}
           >
-            <Trash2 className="h-4 w-4" />
+            <Trash2 className="h-4 w-4" aria-hidden />
           </Button>
         </div>
       </div>
@@ -281,10 +289,10 @@ function BundleDetail({
               <code aria-label="Bundle endpoint" className="min-w-0 flex-1 truncate font-mono text-[13px] text-fg" title={url}>
                 {b.mcp_endpoint_path}
               </code>
-              <CopyButton value={url} label="Copy URL" variant="ghost" className="shrink-0" />
+              <CopyButton value={url} label="Copy URL" variant="secondary" className="min-h-11 shrink-0 sm:min-h-0" />
             </div>
             <p className="mt-0.5 text-xs text-muted">
-              Single MCP URL for clients. Per-Service Grants and Policy Rules still apply.
+              Single MCP URL for Agents. Per-Service Grants and Policy Rules still apply.
             </p>
           </dd>
         </div>
@@ -324,11 +332,13 @@ function EditBundlePane({
   services,
   onClose,
   onSaved,
+  onRefresh,
 }: {
   bundle: BundleDto;
   services: ServiceDto[];
   onClose: () => void;
   onSaved: (b: BundleDto) => void;
+  onRefresh: () => void;
 }) {
   const api = useApi();
   const nameId = useId();
@@ -341,21 +351,38 @@ function EditBundlePane({
     () => new Map(bundle.services.map((s) => [s.service_id, s.tool_prefix])),
   );
 
-  const save = useAction(async () => {
-    const sel = [...selected.entries()].map(([service_id, tool_prefix]) => ({ service_id, tool_prefix: tool_prefix.trim() }));
-    const invalid = validateBundleServices(sel);
-    if (invalid) throw new Error(invalid);
-    const r = await api.patchBundle(bundle.id, {
-      display_name: displayName.trim(),
-      description: description.trim(),
-      services: sel,
-    });
-    onSaved(r.bundle);
-    onClose();
-  });
+  const save = useDialogWrite(
+    async (signal) => {
+      const sel = [...selected.entries()].map(([service_id, tool_prefix]) => ({ service_id, tool_prefix: tool_prefix.trim() }));
+      const invalid = validateBundleServices(sel);
+      if (invalid) throw new Error(invalid);
+      const r = await api.patchBundle(
+        bundle.id,
+        {
+          display_name: displayName.trim(),
+          description: description.trim(),
+          services: sel,
+        },
+        signal,
+      );
+      return r.bundle;
+    },
+    {
+      onDone: (saved) => {
+        onSaved(saved);
+        onClose();
+      },
+      onAborted: onRefresh,
+      onRefreshVaults: onRefresh,
+    },
+  );
 
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  const close = () => {
+    save.cancel();
+    onClose();
+  };
+  const closeRef = useRef(close);
+  closeRef.current = close;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
@@ -406,10 +433,10 @@ function EditBundlePane({
             </div>
           </div>
           <div className="flex shrink-0 items-center justify-end gap-1.5 sm:mt-1">
-            <Button type="button" size="sm" variant="ghost" onClick={onClose}>
+            <Button type="button" size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={close}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" variant="primary" loading={save.pending}>
+            <Button type="submit" size="sm" variant="primary" className="min-h-11 sm:min-h-0" loading={save.pending}>
               Save changes
             </Button>
           </div>
@@ -461,32 +488,49 @@ function CreateBundlePane({
   services,
   onClose,
   onCreated,
+  onRefresh,
 }: {
   services: ServiceDto[];
   onClose: () => void;
   onCreated: (b: BundleDto) => void;
+  onRefresh: () => void;
 }) {
   const api = useApi();
   const sectionRef = useRef<HTMLElement>(null);
   const [f, setF] = useState({ display_name: "", slug: "", description: "" });
   const [selected, setSelected] = useState<Map<string, string>>(new Map());
-  const save = useAction(async () => {
-    const sel = [...selected.entries()].map(([service_id, tool_prefix]) => ({ service_id, tool_prefix: tool_prefix.trim() }));
-    const invalid = validateBundleServices(sel);
-    if (invalid) throw new Error(invalid);
-    const description = f.description.trim();
-    const r = await api.createBundle({
-      slug: f.slug,
-      display_name: f.display_name.trim(),
-      ...(description ? { description } : {}),
-      services: sel,
-    });
-    onCreated(r.bundle);
-    onClose();
-  });
+  const save = useDialogWrite(
+    async (signal) => {
+      const sel = [...selected.entries()].map(([service_id, tool_prefix]) => ({ service_id, tool_prefix: tool_prefix.trim() }));
+      const invalid = validateBundleServices(sel);
+      if (invalid) throw new Error(invalid);
+      const description = f.description.trim();
+      const r = await api.createBundle(
+        {
+          slug: f.slug,
+          display_name: f.display_name.trim(),
+          ...(description ? { description } : {}),
+          services: sel,
+        },
+        signal,
+      );
+      return r.bundle;
+    },
+    {
+      onDone: (created) => {
+        onCreated(created);
+        onClose();
+      },
+      onAborted: onRefresh,
+    },
+  );
 
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  const close = () => {
+    save.cancel();
+    onClose();
+  };
+  const closeRef = useRef(close);
+  closeRef.current = close;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return;
@@ -510,7 +554,7 @@ function CreateBundlePane({
     <section ref={sectionRef} aria-label="New Bundle" className="flex flex-col gap-5 p-5 sm:p-6">
       <button
         type="button"
-        onClick={onClose}
+        onClick={close}
         className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
       >
         <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Bundles
@@ -522,7 +566,7 @@ function CreateBundlePane({
       </div>
 
       <div className="border-t border-border/70 pt-5">
-        <ActionForm action={save} submit="Create Bundle" onCancel={onClose} className="grid sm:grid-cols-2">
+        <ActionForm action={save} submit="Create Bundle" onCancel={close} className="grid sm:grid-cols-2">
           <NameSlugFields
             value={f}
             onChange={(change) => setF((s) => ({ ...s, ...change }))}
@@ -575,14 +619,14 @@ function BundleServicePicker({
     <div className="flex flex-col gap-3">
       {groups.map(([vault, list]) => (
         <div key={vault} className="rounded-sm border border-border/80">
-          <p className="border-b border-border/70 bg-bg/40 px-3 py-1.5 font-mono text-[11px] text-muted">{vault}</p>
+          <p className="border-b border-border/70 bg-bg/40 px-3 py-1.5 font-mono text-xs text-muted">{vault}</p>
           <ul className="divide-y divide-border/60">
             {list.map((s) => {
               const prefix = selected.get(s.id);
               const on = prefix !== undefined;
               return (
                 <li key={s.id} className="flex flex-col gap-2 px-3 py-2 text-sm sm:flex-row sm:items-center">
-                  <label className="flex min-w-0 flex-1 items-center gap-2">
+                  <label className="flex min-h-11 min-w-0 flex-1 items-center gap-2 sm:min-h-0">
                     <input
                       type="checkbox"
                       checked={on}
@@ -590,17 +634,17 @@ function BundleServicePicker({
                       aria-label={`Include ${s.display_name}`}
                     />
                     <span className="truncate text-[13.5px] text-fg">{s.display_name}</span>
-                    <code className="truncate font-mono text-[11px] text-muted">{s.slug}</code>
+                    <code className="truncate font-mono text-xs text-muted">{s.slug}</code>
                   </label>
                   {on && (
                     <span className="flex shrink-0 items-center gap-1 pl-6 sm:pl-0">
                       <Input
                         aria-label={`Tool prefix for ${s.display_name}`}
-                        className="h-8 w-36 font-mono text-xs"
+                        className="h-11 w-36 font-mono text-xs sm:h-8"
                         value={prefix}
                         onChange={(e) => onChange((m) => new Map(m).set(s.id, e.target.value))}
                       />
-                      <code className="font-mono text-[11px] text-muted">__tool</code>
+                      <code className="font-mono text-xs text-muted">__tool</code>
                     </span>
                   )}
                 </li>

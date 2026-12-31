@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { Field } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { PqBadge } from "@/components/badges";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
@@ -14,11 +16,12 @@ import { ROLE_OPTIONS, canManageVault } from "@/lib/roles";
 import type { RotateVaultKeyResponse, VaultDto, VaultMemberDto, VaultMemberRole } from "@/lib/types";
 
 const roleTone: Record<VaultMemberRole, BadgeTone> = { owner: "accent", editor: "info", member: "neutral" };
+const roleLabel: Record<VaultMemberRole, string> = { owner: "Owner", editor: "Editor", member: "Member" };
 
 function RoleBadge({ role }: { role: VaultMemberRole }) {
   return (
     <Badge tone={roleTone[role]} aria-label={`Role ${role}`}>
-      {role}
+      {roleLabel[role]}
     </Badge>
   );
 }
@@ -63,6 +66,7 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
   const [busy, setBusy] = useState<string | null>(null);
   const [newUser, setNewUser] = useState("");
   const [newRole, setNewRole] = useState<VaultMemberRole>("member");
+  const [removing, setRemoving] = useState<VaultMemberDto | null>(null);
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [rotated, setRotated] = useState<RotateVaultKeyResponse | null>(null);
 
@@ -111,12 +115,12 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
       onChanged?.();
     });
 
-  const remove = (m: VaultMemberDto) =>
-    run(`remove:${m.user_id}`, async () => {
-      await api.removeVaultMember(vault.id, m.user_id);
-      members.setData((l) => l?.filter((x) => x.user_id !== m.user_id));
-      onChanged?.();
-    });
+  const remove = async (m: VaultMemberDto) => {
+    setError(null);
+    await api.removeVaultMember(vault.id, m.user_id);
+    members.setData((l) => l?.filter((x) => x.user_id !== m.user_id));
+    onChanged?.();
+  };
 
   const rotate = () =>
     run("rotate", async () => {
@@ -131,11 +135,18 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
   return (
     <div className="flex flex-col gap-5">
       {error && <Alert tone="danger">{error}</Alert>}
-      {members.error && <Alert tone="danger">{members.error}</Alert>}
+      {members.error && (
+        <LoadError
+          title="Could not load members"
+          error={members.error}
+          onRetry={members.reload}
+          reloading={members.reloading}
+        />
+      )}
 
       {members.loading && !members.data ? (
-        <p className="text-sm text-muted">Loading members…</p>
-      ) : (
+        <LoadingSkeleton what="members" rows={3} />
+      ) : members.error && !members.data ? null : (
         <ul aria-label="Vault members" className="divide-y divide-border overflow-hidden rounded-sm border border-border">
           {list.map((m) => {
             const soleOwner = m.role === "owner" && ownerCount <= 1;
@@ -149,7 +160,7 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
                   (m.has_pq_wrapper ? (
                     <PqBadge>PQ wrapped</PqBadge>
                   ) : (
-                    <Badge tone="ask" title="This member cannot unlock with their account password yet">
+                    <Badge tone="ask" title="This member cannot unlock with their User password yet">
                       No PQ wrapper
                     </Badge>
                   ))}
@@ -157,6 +168,7 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
                   <div className="w-28">
                     <Select
                       aria-label={`Role for ${m.username}`}
+                      className="h-11 sm:h-9"
                       value={m.role}
                       disabled={soleOwner || !!busy}
                       title={soleOwner ? "A Vault needs at least one owner" : undefined}
@@ -176,14 +188,13 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
                   <Button
                     size="icon"
                     variant="ghost"
-                    className="h-8 w-8 text-deny-ink"
+                    className="h-11 w-11 text-deny-ink sm:h-8 sm:w-8"
                     aria-label={`Remove ${m.username}`}
                     title={soleOwner ? "Cannot remove the sole owner" : undefined}
                     disabled={soleOwner || !!busy}
-                    loading={busy === `remove:${m.user_id}`}
-                    onClick={() => void remove(m)}
+                    onClick={() => setRemoving(m)}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden />
                   </Button>
                 )}
               </li>
@@ -193,12 +204,21 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
         </ul>
       )}
 
+      {isOwner && directory.error && (
+        <LoadError
+          title="Could not load Users"
+          error={directory.error}
+          onRetry={directory.reload}
+          reloading={directory.reloading}
+        />
+      )}
+
       {isOwner && (
         <form onSubmit={add} aria-label="Add member" className="flex flex-col gap-3 rounded-sm border border-border p-3 sm:flex-row sm:items-end">
           <div className="flex-1">
             <Field label="User to add">
               {(id) => (
-                <Select id={id} value={newUser} onChange={(e) => setNewUser(e.target.value)}>
+                <Select id={id} className="h-11 sm:h-9" value={newUser} onChange={(e) => setNewUser(e.target.value)}>
                   <option value="">Select a User…</option>
                   {candidates.map((u) => (
                     <option key={u.id} value={u.id}>
@@ -212,7 +232,7 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
           <div className="sm:w-32">
             <Field label="Role">
               {(id) => (
-                <Select id={id} value={newRole} onChange={(e) => setNewRole(e.target.value as VaultMemberRole)}>
+                <Select id={id} className="h-11 sm:h-9" value={newRole} onChange={(e) => setNewRole(e.target.value as VaultMemberRole)}>
                   {ROLE_OPTIONS.map((o) => (
                     <option key={o.value} value={o.value}>
                       {o.label}
@@ -225,11 +245,12 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
           <Button
             type="submit"
             variant="primary"
+            className="min-h-11 sm:min-h-0"
             disabled={!newUser || (ramLocked && !vault.unlocked) || (!!busy && busy !== "add")}
             title={ramLocked && !vault.unlocked ? "Unlock the Vault first" : undefined}
             loading={busy === "add"}
           >
-            <UserPlus className="h-4 w-4" /> Add
+            <UserPlus className="h-4 w-4" aria-hidden /> Add
           </Button>
         </form>
       )}
@@ -239,16 +260,23 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
 
       {isOwner && (
         <div className="flex flex-col gap-2 rounded-sm border border-border p-3">
-          <div className="flex items-center justify-between gap-2">
-            <div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
               <p className="text-sm font-medium">Rotate Vault Key</p>
               <p className="text-xs text-muted">
                 Fresh 256-bit key (KEK v{rotated?.kek_version ?? vault.kek_version} → next), re-wrapped for remaining members, all Credentials re-encrypted.
               </p>
             </div>
             {!confirmRotate && (
-              <Button variant="warning" size="sm" disabled={!vault.unlocked || !!busy} title={vault.unlocked ? undefined : "Unlock the Vault first"} onClick={() => setConfirmRotate(true)}>
-                <KeyRound className="h-3.5 w-3.5" /> Rotate Vault Key
+              <Button
+                variant="warning"
+                size="sm"
+                className="min-h-11 shrink-0 sm:min-h-0"
+                disabled={!vault.unlocked || !!busy}
+                title={vault.unlocked ? undefined : "Unlock the Vault first"}
+                onClick={() => setConfirmRotate(true)}
+              >
+                <KeyRound className="h-3.5 w-3.5" aria-hidden /> Rotate Vault Key
               </Button>
             )}
           </div>
@@ -257,11 +285,11 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
               <span className="block">
                 Removed members lose any cached copy of the old key. Existing Recovery Kits and legacy master-password wrappers stop working — export a fresh Recovery Kit after rotating. This cannot be undone.
               </span>
-              <span className="mt-2 flex gap-2">
-                <Button size="sm" variant="ghost" onClick={() => setConfirmRotate(false)}>
+              <span className="mt-2 flex flex-wrap gap-2">
+                <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={() => setConfirmRotate(false)}>
                   Cancel
                 </Button>
-                <Button size="sm" variant="danger" loading={busy === "rotate"} onClick={() => void rotate()}>
+                <Button size="sm" variant="danger" className="min-h-11 sm:min-h-0" loading={busy === "rotate"} onClick={() => void rotate()}>
                   Confirm rotate
                 </Button>
               </span>
@@ -274,6 +302,24 @@ function MembersBody({ vault, onChanged }: { vault: VaultDto; onChanged?: (v?: V
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!removing}
+        title={`Remove @${removing?.username ?? "member"} from ${vault.display_name}?`}
+        confirmLabel="Remove member"
+        onClose={() => setRemoving(null)}
+        onConfirm={async () => {
+          if (!removing) return;
+          await remove(removing);
+        }}
+      >
+        <p className="text-muted">
+          {removing?.display_name} (@{removing?.username}) will lose access to this Vault and its Services immediately.
+          {ramLocked
+            ? " Consider rotating the Vault Key afterward if they may have cached key material."
+            : ""}
+        </p>
+      </ConfirmDialog>
     </div>
   );
 }

@@ -91,7 +91,7 @@ describe("ApprovalCard (editorial warrant)", () => {
     await userEvent.type(screen.getByLabelText(/vault master password/i), "typed-but-unused");
     await userEvent.click(screen.getByRole("button", { name: /^deny$/i }));
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "deny" });
-    expect(await screen.findByText("Denied")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Denied");
   });
 
   it("Promote to Allow requires confirmation dialog before submitting promote_allow", async () => {
@@ -115,7 +115,7 @@ describe("ApprovalCard (editorial warrant)", () => {
 
   it("hides decision actions for expired or already-decided requests", () => {
     renderWithApi(<ApprovalCard approval={approval({ expires_at: Date.now() - 1000 })} />, decideStub());
-    expect(screen.getByText("expired")).toBeInTheDocument();
+    expect(screen.getByText("Expired")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve/i })).not.toBeInTheDocument();
   });
 
@@ -151,9 +151,9 @@ describe("ApprovalCard (editorial warrant)", () => {
     });
   });
 
-  it("Shared Vault: labels the unlock password as master or account password", () => {
+  it("Shared Vault: labels the unlock password as master or User password", () => {
     renderWithApi(<ApprovalCard approval={approval({ vault_locked: true })} sharedVault />, decideStub());
-    expect(screen.getByLabelText("Vault master password or your account password")).toBeInTheDocument();
+    expect(screen.getByLabelText("Vault master password or your User password")).toBeInTheDocument();
   });
 
   it("Vault locked by hand: has to be unlocked before approving, without a password", async () => {

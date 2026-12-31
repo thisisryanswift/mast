@@ -500,7 +500,7 @@ function Fold({
 }) {
   return (
     <div
-      className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-dashed px-2.5 py-1.5 font-sans text-[13px] font-normal ${
+      className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border px-2.5 py-1.5 font-sans text-[13px] font-normal ${
         hidden ? "border-ask/60 bg-ask/10 text-ask-ink" : "border-border text-muted"
       }`}
     >

@@ -1,18 +1,21 @@
 /**
- * The server sends signed-out Users from its OAuth consent page to `/login?next=<path>`.
- * Only that same-origin, server-rendered page is a valid target, so `next` can never
- * become an open redirect.
+ * Safe same-origin return paths for `/login?next=…`, `/step-up?next=…`, and OIDC SSO.
+ * Rejects protocol-relative (`//`) or unknown targets so `next` can never be an open redirect.
  */
 export function consentReturnPath(search: string): string | null {
   return validConsentPath(new URLSearchParams(search).get("next"));
 }
 
 const validConsentPath = (path: unknown): string | null =>
-  typeof path === "string" && path.startsWith("/oauth2/authorize?") ? path : null;
+  typeof path === "string" && path.startsWith("/oauth2/authorize?") && !path.startsWith("//") ? path : null;
 
-/** Pages that single sign-on may return to: the consent page, and approving a CLI login. */
-const validReturnPath = (path: unknown): string | null =>
-  typeof path === "string" && path.startsWith("/cli-login?") ? path : validConsentPath(path);
+/** Pages that single sign-on or step-up may return to: OAuth consent, CLI login, or an Approval deep link. */
+export const validReturnPath = (path: unknown): string | null => {
+  if (typeof path !== "string" || path.startsWith("//")) return null;
+  if (path.startsWith("/cli-login?")) return path;
+  if (path.startsWith("/approve/") && !path.includes("://")) return path;
+  return validConsentPath(path);
+};
 
 const PENDING_CONSENT = "mast:pending-consent";
 /** Matches the server's lifetime for a pending OIDC login. */
@@ -20,7 +23,7 @@ const PENDING_CONSENT_TTL_MS = 5 * 60_000;
 
 /**
  * Single sign-on leaves the page and always returns to `/vaults` (or `/login?oidc=…` on
- * failure), so the consent or CLI login page waits in this tab's session storage meanwhile.
+ * failure), so the originating consent, CLI login, or approval page waits in session storage.
  * Passing `null` forgets an earlier one.
  */
 export function rememberConsent(path: string | null): void {
@@ -32,7 +35,7 @@ export function rememberConsent(path: string | null): void {
   }
 }
 
-/** The consent or CLI login page a recent single sign-on started from, if any. */
+/** The consent, CLI login, or approval page a recent single sign-on started from, if any. */
 export function pendingConsent(): string | null {
   try {
     const saved = JSON.parse(sessionStorage.getItem(PENDING_CONSENT) ?? "null") as { path?: unknown; at?: unknown } | null;

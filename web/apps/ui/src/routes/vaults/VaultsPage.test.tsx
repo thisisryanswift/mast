@@ -81,11 +81,30 @@ describe("VaultsPage", () => {
 
     const dialog = await screen.findByRole("dialog", { name: /panic lock/i });
     expect(api.panicLock).not.toHaveBeenCalled();
-    await userEvent.click(within(dialog).getByRole("button", { name: /lock everything now/i }));
+    await userEvent.click(within(dialog).getByRole("button", { name: /engage panic lock/i }));
 
     expect(api.panicLock).toHaveBeenCalledTimes(1);
-    expect(await within(dialog).findByText(/1 Vault locked/)).toBeInTheDocument();
+    expect(await within(dialog).findByText(/1 RAM-locked Vault locked/)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByLabelText("Vault locked")).toBeInTheDocument());
+  });
+
+  it("Panic Lock clears its receipt on close and explains when 0 RAM-locked Vaults were open", async () => {
+    const api = stubApi({
+      panicLock: async () => ({ locked_vault_ids: [] }),
+    });
+    const { rerender } = renderWithApi(<PanicLockDialog open onClose={() => undefined} />, api);
+    const dialog = await screen.findByRole("dialog", { name: /panic lock/i });
+    expect(dialog).toHaveTextContent(/auto-unlock vaults are unaffected/i);
+    await userEvent.click(within(dialog).getByRole("button", { name: /engage panic lock/i }));
+    expect(await within(dialog).findByText(/no ram-locked vaults were unlocked/i)).toBeInTheDocument();
+
+    // Closing and reopening starts fresh rather than showing the stale receipt.
+    rerender(<PanicLockDialog open={false} onClose={() => undefined} />);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    rerender(<PanicLockDialog open onClose={() => undefined} />);
+    const reopened = await screen.findByRole("dialog", { name: /panic lock/i });
+    expect(within(reopened).getByRole("button", { name: /engage panic lock/i })).toBeInTheDocument();
+    expect(within(reopened).queryByText(/no ram-locked vaults were unlocked/i)).not.toBeInTheDocument();
   });
 
   it("edits display name and idle auto-lock inline via PATCH", async () => {

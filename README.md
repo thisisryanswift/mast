@@ -1,4 +1,4 @@
-# MAST — MCP, Access & Secrets Trust
+# MAST — Managed Access, Secrets, and Trust
 
 A self-hosted **1Password / Bitwarden for AI agents** and central **MCP OAuth 2.1 gateway**, built in **Rust** (single binary with encrypted SQLite vault, post-quantum-agile cryptography, fail-closed policy engine, Streamable HTTP & legacy SSE MCP gateway, and hybrid JIT approvals) and **TypeScript** (embedded React + Vite + Tailwind mobile-first PWA).
 

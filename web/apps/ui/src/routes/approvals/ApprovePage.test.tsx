@@ -25,8 +25,8 @@ function renderPage(path: string, api: ReturnType<typeof stubApi>) {
 
 describe("ApprovePage", () => {
   it.each([
-    [3, "Vault master password or your account password"],
-    [1, "Vault master password"],
+    [3, "Vault master password or your User password"],
+    [1, "User password (or Vault master password)"],
   ])("asks for the right password on a Vault with %i members", async (member_count, label) => {
     const api = stubApi({
       getApproval: async () => ({ approval: approval({ vault_locked: true }) }),
@@ -185,8 +185,9 @@ describe("History", () => {
     expect(await screen.findByText("Approved once")).toBeInTheDocument();
     expect(screen.getByText("Timed lease")).toBeInTheDocument();
     expect(screen.getByText("Promoted to Allow")).toBeInTheDocument();
-    expect(screen.getByText("denied")).toHaveClass("w-22", "justify-center");
-    expect(screen.getAllByText("consumed")[0]).toHaveClass("w-22", "justify-center");
+    const list = screen.getByRole("list");
+    expect(within(list).getByText("Denied")).toHaveClass("w-22", "justify-center");
+    expect(within(list).getAllByText("Consumed")[0]).toHaveClass("w-22", "justify-center");
   });
 });
 

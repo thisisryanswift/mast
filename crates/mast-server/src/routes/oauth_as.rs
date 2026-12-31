@@ -442,8 +442,106 @@ fn consent_page_headers(response: &mut Response, redirect_uri: &str) {
     no_store(headers);
 }
 
-/// `GET /oauth2/authorize`: consent page (or `302 /login?next=...` without a session). A
-/// request without a session never causes an outbound request.
+const CONSENT_STYLES: &str = r#"
+:root{color-scheme:light dark;--bg:#f3ede0;--surface:#faf6ec;--surface-2:#ebe3d2;--fg:#17191b;--muted:#554f44;--border:#c8bea8;--border-strong:#8b816e;--accent:#24425c;--accent-fg:#faf6ec;--ask:#9c6718;--ask-ink:#74490b;--deny:#a43434;--deny-ink:#912a2a}
+@media(prefers-color-scheme:dark){:root{--bg:#0d0f12;--surface:#1d2128;--surface-2:#282e38;--fg:#f7f8fa;--muted:#b4bcc8;--border:#303743;--border-strong:#4b5566;--accent:#f0ede6;--accent-fg:#111317;--ask:#d8a552;--ask-ink:#efc272;--deny:#e06262;--deny-ink:#f7a59f}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;background:var(--bg);color:var(--fg);font:15px/1.55 "IBM Plex Sans",system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;padding:1.5rem 1rem}
+main{width:100%;max-width:30rem}
+.plate{background:var(--surface);border:1px solid var(--border);border-radius:2px;box-shadow:0 0 0 3px var(--surface),0 0 0 4px var(--border-strong);padding:1.5rem}
+.eyebrow{margin:0 0 .35rem;font-size:.75rem;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+h1{margin:0;font:400 2rem/1.1 "Instrument Serif",Georgia,serif;letter-spacing:-.01em}
+.sub{margin:.5rem 0 1rem;font-size:.85rem;color:var(--muted)}
+p{margin:0 0 .85rem}
+code{font:500 .85em/1.4 "IBM Plex Mono",ui-monospace,monospace;overflow-wrap:anywhere;word-break:break-word}
+bdi{overflow-wrap:anywhere;word-break:break-word}
+.note{margin:0 0 1rem;padding:.7rem .85rem;border:1px solid color-mix(in srgb,var(--ask) 45%,transparent);background:color-mix(in srgb,var(--ask) 11%,transparent);color:var(--ask-ink);border-radius:2px;font-size:.85rem}
+.note.danger{border-color:color-mix(in srgb,var(--deny) 45%,transparent);background:color-mix(in srgb,var(--deny) 11%,transparent);color:var(--deny-ink)}
+fieldset{margin:1rem 0 1.25rem;padding:0;border:0}
+legend{padding:0;margin:0 0 .5rem;font-size:.75rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.agents{display:flex;flex-direction:column;gap:.45rem}
+.agent{display:flex;align-items:center;gap:.65rem;min-height:44px;padding:.55rem .75rem;border:1px solid var(--border);border-radius:2px;background:var(--bg);cursor:pointer}
+.agent:hover{border-color:var(--border-strong)}
+.agent:has(input:checked){border-color:var(--accent);background:var(--surface-2)}
+.agent input{margin:0;width:16px;height:16px;flex:none;accent-color:var(--accent)}
+.agent-meta{min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .5rem}
+.agent-slug{color:var(--muted);font-size:.8rem}
+.actions{display:flex;flex-wrap:wrap;gap:.6rem;margin-top:1.15rem}
+button,a.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:.55rem 1.05rem;border-radius:2px;font:500 .9rem/1 inherit;text-decoration:none;cursor:pointer}
+button.primary,a.btn.primary{flex:1 1 9rem;background:var(--accent);color:var(--accent-fg);border:1px solid var(--accent)}
+button.primary:disabled{opacity:.5;cursor:not-allowed}
+button.secondary,a.btn.secondary{flex:1 1 7rem;background:var(--surface-2);color:var(--fg);border:1px solid var(--border-strong)}
+a{color:var(--fg);text-underline-offset:.2em}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.foot{margin:1rem 0 0;text-align:center;font-size:.75rem;color:var(--muted)}
+"#;
+
+fn wants_json_response(headers: &HeaderMap) -> bool {
+    is_json(headers)
+        || headers
+            .get(ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("application/json"))
+}
+
+fn consent_error_html(
+    status: StatusCode,
+    title: &str,
+    message: &str,
+    action: Option<(&str, &str)>,
+) -> Response {
+    let action_html = match action {
+        Some((href, label)) => format!(
+            r#"<div class="actions"><a class="btn primary" href="{}">{}</a><a class="btn secondary" href="/agents">Back to MAST</a></div>"#,
+            html_escape(href),
+            html_escape(label),
+        ),
+        None => {
+            r#"<div class="actions"><a class="btn secondary" href="/agents">Back to MAST</a></div>"#
+                .to_owned()
+        }
+    };
+    let page = format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · MAST</title><style>{styles}</style></head><body><main><div class="plate"><p class="eyebrow">MAST OAuth 2.1</p><h1>{title}</h1><div class="note danger" style="margin-top:1rem">{message}</div>{action}</div><p class="foot">Managed Access, Secrets, and Trust · self-hosted capability broker</p></main></body></html>"#,
+        title = html_escape(title),
+        message = html_escape(message),
+        styles = CONSENT_STYLES,
+        action = action_html,
+    );
+    let mut response = (status, Html(page)).into_response();
+    consent_page_headers(&mut response, "");
+    response
+}
+
+fn authorize_query_from_params(request: &AuthorizeParams) -> String {
+    let mut q = url::form_urlencoded::Serializer::new(String::new());
+    q.append_pair("response_type", "code")
+        .append_pair("client_id", &request.client_id)
+        .append_pair("redirect_uri", &request.redirect_uri)
+        .append_pair("code_challenge", &request.code_challenge)
+        .append_pair("code_challenge_method", "S256");
+    if let Some(state) = request.state.as_deref().filter(|s| !s.is_empty()) {
+        q.append_pair("state", state);
+    }
+    if let Some(scope) = request.scope.as_deref().filter(|s| !s.is_empty()) {
+        q.append_pair("scope", scope);
+    }
+    format!("/oauth2/authorize?{}", q.finish())
+}
+
+fn redirect_with_next(route: &str, next: &str) -> Response {
+    let encoded: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+    let mut response = StatusCode::FOUND.into_response();
+    if let Ok(value) = HeaderValue::from_str(&format!("{route}?next={encoded}")) {
+        response.headers_mut().insert(LOCATION, value);
+    }
+    no_store(response.headers_mut());
+    response
+}
+
+/// `GET /oauth2/authorize`: consent page (or `302 /login?next=...` without a session,
+/// or `302 /step-up?next=...` when step-up has expired). A request without a valid stepped-up
+/// session never causes an outbound request.
 pub async fn authorize_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -467,22 +565,18 @@ pub async fn authorize_page(
             return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", description);
         }
     };
+    let next = uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/oauth2/authorize".into());
     let auth = match authenticate(&headers, &state).await {
         Ok(Some(auth)) => auth,
-        Ok(None) => {
-            let next = uri
-                .path_and_query()
-                .map(|pq| pq.as_str().to_owned())
-                .unwrap_or_else(|| "/oauth2/authorize".into());
-            let encoded: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
-            let mut response = StatusCode::FOUND.into_response();
-            if let Ok(value) = HeaderValue::from_str(&format!("/login?next={encoded}")) {
-                response.headers_mut().insert(LOCATION, value);
-            }
-            return response;
-        }
+        Ok(None) => return redirect_with_next("/login", &next),
         Err(error) => return error.into_response(),
     };
+    if crate::auth::require_step_up(&auth, state.step_up_window_ms).is_err() {
+        return redirect_with_next("/step-up", &next);
+    }
     let client = match request.current_client(&state, &auth).await {
         Ok(client) => client,
         Err(response) => return response,
@@ -507,22 +601,23 @@ pub async fn authorize_page(
             html_escape(value)
         )
     };
+    let single_agent = agents.len() == 1;
     let options = if agents.is_empty() {
-        "<p>You have no active Agents. Create an Agent in MAST first.</p>".to_owned()
+        r#"<p class="sub">You have no active Agents. <a href="/agents">Create an Agent in MAST</a> first, then retry this authorization.</p>"#.to_owned()
     } else {
-        agents
+        let items: String = agents
             .iter()
-            .enumerate()
-            .map(|(i, agent)| {
+            .map(|agent| {
                 format!(
-                    r#"<label><input type="radio" name="agent_id" value="{}"{}> {} <code>{}</code></label><br>"#,
+                    r#"<label class="agent"><input type="radio" name="agent_id" value="{}" required{}><span class="agent-meta"><strong>{}</strong><code class="agent-slug">{}</code></span></label>"#,
                     html_escape(agent.id.as_str()),
-                    if i == 0 { " checked" } else { "" },
+                    if single_agent { " checked" } else { "" },
                     html_escape(&agent.display_name),
                     html_escape(&agent.slug),
                 )
             })
-            .collect()
+            .collect();
+        format!(r#"<div class="agents">{items}</div>"#)
     };
     let redirect_url = Url::parse(&request.redirect_uri).ok();
     let redirect_host = redirect_url
@@ -533,13 +628,13 @@ pub async fn authorize_page(
     // The client chose its own name. Only the host of its ID has been verified.
     if let Some(url) = &request.client_url {
         notes += &format!(
-            "<p>Client identity: <strong><code>{}</code></strong> (<code>{}</code>). Approve only if you trust this site.</p>",
+            r#"<div class="note">Application identity: <strong><code>{}</code></strong> (<code>{}</code>). Approve only if you trust this site.</div>"#,
             html_escape(url.host()),
             html_escape(&client.client_id),
         );
     }
     if redirect_url.as_ref().is_some_and(is_loopback_host) {
-        notes += "<p><strong>Redirects to this computer.</strong> MAST cannot verify which local app receives the token. Approve only if you just started this from an app you trust.</p>";
+        notes += r#"<div class="note"><strong>Redirects to this computer.</strong> MAST cannot verify which local app receives the token. Approve only if you just started this from an app you trust.</div>"#;
     }
     let consent = Consent {
         session_hash: &auth.session.token_hash,
@@ -549,14 +644,18 @@ pub async fn authorize_page(
     };
     let page = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Authorize {client} · MAST</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#111}}.card{{border:1px solid #ddd;border-radius:.75rem;padding:1.5rem}}button{{padding:.5rem 1rem;border-radius:.5rem;border:1px solid #333;background:#111;color:#fff;cursor:pointer}}code{{font-size:.85em}}</style></head>
-<body><div class="card"><h1>Authorize client</h1>
+<style>{styles}</style></head>
+<body><main><div class="plate"><p class="eyebrow">MAST OAuth 2.1</p><h1>Authorize MCP application</h1>
+<p class="sub">Signed in as <code>@{username}</code></p>
 <p><strong><bdi>{client}</bdi></strong> wants to act as one of your Agents through MAST.</p>
-<p>It will receive a revocable Agent token (24 hours). The token can only reach Services the chosen Agent already has Grants for. You will be redirected to <code>{host}</code>.</p>
+<p class="sub">It will receive a revocable Agent token (24 hours) limited to Services the chosen Agent already has Grants for, then redirect to <code>{host}</code>.</p>
 {notes}
 <form method="post" action="/oauth2/authorize">{fields}
-<fieldset><legend>Act as Agent</legend>{options}</fieldset><p><button type="submit"{disabled}>Approve</button></p></form>
-<p><a href="/agents">Cancel</a></p></div></body></html>"#,
+<fieldset><legend>Act as Agent</legend>{options}</fieldset>
+<div class="actions"><button type="submit" name="decision" value="approve" class="primary"{disabled}>Approve</button><button type="submit" name="decision" value="deny" class="secondary" formnovalidate>Deny</button></div></form>
+</div><p class="foot">Managed Access, Secrets, and Trust · self-hosted capability broker</p></main></body></html>"#,
+        styles = CONSENT_STYLES,
+        username = html_escape(&auth.user.username),
         client = html_escape(&client.client_name),
         host = html_escape(redirect_host),
         fields = [
@@ -580,20 +679,33 @@ pub async fn authorize_page(
     response
 }
 
-/// `POST /oauth2/authorize`: human approval binding the client to an owned Agent.
+/// `POST /oauth2/authorize`: human approval (or denial) binding the client to an owned Agent.
 pub async fn authorize_decision(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(auth) = authenticate(&headers, &state).await.ok().flatten() else {
-        return ApiError::unauthorized("Authentication required").into_response();
+    let wants_json = wants_json_response(&headers);
+    let fail = |api_err: ApiError, title: &str, action: Option<(&str, &str)>| -> Response {
+        if wants_json {
+            api_err.into_response()
+        } else {
+            consent_error_html(api_err.status, title, &api_err.message, action)
+        }
     };
-    if let Err(error) = crate::auth::require_step_up(&auth, state.step_up_window_ms) {
-        return error.into_response();
-    }
+    let Some(auth) = authenticate(&headers, &state).await.ok().flatten() else {
+        return fail(
+            ApiError::unauthorized("Authentication required"),
+            "Sign in required",
+            Some(("/login", "Sign in to MAST")),
+        );
+    };
     let Some(params) = parse_body(&headers, &body) else {
-        return ApiError::validation("Invalid request body").into_response();
+        return fail(
+            ApiError::validation("Invalid request body"),
+            "Invalid request",
+            None,
+        );
     };
     // CSRF: JSON fetches carry `X-MAST-CSRF: 1`; HTML forms carry the consent token,
     // checked below. Either way, cross-origin / cross-site requests are refused.
@@ -615,11 +727,17 @@ pub async fn authorize_decision(
         origin_ok && site_ok && field(&params, "csrf_token").is_some()
     };
     if !csrf_ok {
-        return ApiError::forbidden("CSRF validation failed").into_response();
+        return fail(
+            ApiError::forbidden("CSRF validation failed"),
+            "Authorization blocked",
+            None,
+        );
     }
     let request = match AuthorizeParams::parse(&params) {
         Ok(request) => request,
-        Err(description) => return ApiError::validation(description).into_response(),
+        Err(description) => {
+            return fail(ApiError::validation(description), "Invalid request", None);
+        }
     };
     let registered = match request.client_url {
         // Neither fetched nor looked up: the form carries what the User saw, and the page
@@ -627,9 +745,21 @@ pub async fn authorize_decision(
         Some(_) => None,
         None => match request.stored_client(&state).await {
             Ok(Some(client)) if request.redirect_allowed(&client) => Some(client),
-            Ok(Some(_)) => return ApiError::validation(REDIRECT_MISMATCH).into_response(),
-            Ok(None) => return ApiError::validation("unknown client_id").into_response(),
-            Err(error) => return ApiError::from(error).into_response(),
+            Ok(Some(_)) => {
+                return fail(
+                    ApiError::validation(REDIRECT_MISMATCH),
+                    "Invalid redirect",
+                    None,
+                );
+            }
+            Ok(None) => {
+                return fail(
+                    ApiError::validation("unknown client_id"),
+                    "Unknown application",
+                    None,
+                );
+            }
+            Err(error) => return fail(ApiError::from(error), "Authorization error", None),
         },
     };
     let client_name = match &registered {
@@ -649,18 +779,65 @@ pub async fn authorize_decision(
     if !(consent.verify(state.host_key.as_bytes(), token, now_ms())
         || (has_csrf_header && registered.is_some()))
     {
-        return ApiError::forbidden(
-            "Consent has expired or does not match this request; restart the authorization",
-        )
-        .into_response();
+        let retry_href = authorize_query_from_params(&request);
+        return fail(
+            ApiError::forbidden(
+                "Consent has expired or does not match this request; restart the authorization",
+            ),
+            "Authorization expired",
+            Some((&retry_href, "Restart authorization")),
+        );
+    }
+    let decision = field(&params, "decision").unwrap_or("approve");
+    if decision == "deny" {
+        let Ok(mut redirect) = Url::parse(&request.redirect_uri) else {
+            return fail(ApiError::internal(), "Authorization error", None);
+        };
+        redirect
+            .query_pairs_mut()
+            .append_pair("error", "access_denied");
+        if let Some(state_param) = request.state.as_deref().filter(|s| !s.is_empty()) {
+            redirect.query_pairs_mut().append_pair("state", state_param);
+        }
+        redirect
+            .query_pairs_mut()
+            .append_pair("iss", &state.public_base_url);
+        let mut response = if wants_json {
+            Json(json!({ "redirect_to": redirect.as_str() })).into_response()
+        } else {
+            let mut response = StatusCode::SEE_OTHER.into_response();
+            if let Ok(value) = HeaderValue::from_str(redirect.as_str()) {
+                response.headers_mut().insert(LOCATION, value);
+            }
+            response
+        };
+        no_store(response.headers_mut());
+        return response;
+    }
+    if let Err(error) = crate::auth::require_step_up(&auth, state.step_up_window_ms) {
+        let next = authorize_query_from_params(&request);
+        let encoded: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+        let step_up_href = format!("/step-up?next={encoded}");
+        return fail(
+            error,
+            "Step-up verification required",
+            Some((&step_up_href, "Verify identity & continue")),
+        );
     }
     let agent_id = field(&params, "agent_id").unwrap_or_default();
     let agent = match state.store.get_agent_by_id(&AgentId::from(agent_id)).await {
         Ok(Some(agent)) if agent.owner_user_id == auth.user.id && agent.disabled_at.is_none() => {
             agent
         }
-        Ok(_) => return ApiError::not_found("Agent not found").into_response(),
-        Err(error) => return ApiError::from(error).into_response(),
+        Ok(_) => {
+            let retry_href = authorize_query_from_params(&request);
+            return fail(
+                ApiError::not_found("Select an active Agent to authorize"),
+                "Agent required",
+                Some((&retry_href, "Choose an Agent")),
+            );
+        }
+        Err(error) => return fail(ApiError::from(error), "Authorization error", None),
     };
     let mut raw = [0u8; 32];
     OsRng.fill_bytes(&mut raw);
@@ -692,7 +869,7 @@ pub async fn authorize_decision(
         ),
     };
     if let Err(error) = created {
-        return ApiError::from(error).into_response();
+        return fail(ApiError::from(error), "Authorization error", None);
     }
     if let Err(error) = state
         .audit(AuditRecord::InboundClientAuthorized {
@@ -701,10 +878,10 @@ pub async fn authorize_decision(
         })
         .await
     {
-        return ApiError::from(error).into_response();
+        return fail(ApiError::from(error), "Authorization error", None);
     }
     let Ok(mut redirect) = Url::parse(&request.redirect_uri) else {
-        return ApiError::internal().into_response();
+        return fail(ApiError::internal(), "Authorization error", None);
     };
     redirect
         .query_pairs_mut()
@@ -716,11 +893,6 @@ pub async fn authorize_decision(
     redirect
         .query_pairs_mut()
         .append_pair("iss", &state.public_base_url);
-    let wants_json = is_json(&headers)
-        || headers
-            .get(ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("application/json"));
     let mut response = if wants_json {
         Json(json!({ "redirect_to": redirect.as_str() })).into_response()
     } else {

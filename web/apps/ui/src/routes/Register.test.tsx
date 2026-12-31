@@ -17,13 +17,13 @@ describe("RegisterPage (invite registration)", () => {
     });
     renderWithAuth(<RegisterPage />, api, "/register?token=inv_abc123", "/register");
 
-    await screen.findByRole("heading", { name: "Create your account" });
+    await screen.findByRole("heading", { name: "Create your User" });
     expect(screen.queryByLabelText("Invite token")).not.toBeInTheDocument();
     await userEvent.type(screen.getByLabelText("Username"), "bob");
     await userEvent.type(screen.getByLabelText("Display name"), "Bob");
     await userEvent.type(screen.getByLabelText("Password"), "correct horse battery");
     await userEvent.type(screen.getByLabelText("Confirm password"), "correct horse battery");
-    await userEvent.click(screen.getByRole("button", { name: /create account/i }));
+    await userEvent.click(screen.getByRole("button", { name: /create user/i }));
 
     expect(api.register).toHaveBeenCalledWith({
       invite_token: "inv_abc123",
@@ -43,13 +43,13 @@ describe("RegisterPage (invite registration)", () => {
     await userEvent.type(screen.getByLabelText("Username"), "bob");
     await userEvent.type(screen.getByLabelText("Password"), "short");
     await userEvent.type(screen.getByLabelText("Confirm password"), "short");
-    await userEvent.click(screen.getByRole("button", { name: /create account/i }));
+    await userEvent.click(screen.getByRole("button", { name: /create user/i }));
 
     expect(await screen.findByText(/at least 12 characters/)).toBeInTheDocument();
     expect(api.register).not.toHaveBeenCalled();
   });
 
-  it("shows the server error for an invalid or used invite", async () => {
+  it("shows the server error for an invalid or used invite and reveals the invite token field", async () => {
     const { ApiError } = await import("@/lib/api");
     const api = stubApi({
       authStatus: async () => authStatus(),
@@ -61,7 +61,8 @@ describe("RegisterPage (invite registration)", () => {
     await userEvent.type(await screen.findByLabelText("Username"), "bob");
     await userEvent.type(screen.getByLabelText("Password"), "correct horse battery");
     await userEvent.type(screen.getByLabelText("Confirm password"), "correct horse battery");
-    await userEvent.click(screen.getByRole("button", { name: /create account/i }));
+    await userEvent.click(screen.getByRole("button", { name: /create user/i }));
     expect(await screen.findByText("Invite is invalid or already used")).toBeInTheDocument();
+    expect(screen.getByLabelText("Invite token")).toBeInTheDocument();
   });
 });

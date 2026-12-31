@@ -73,14 +73,17 @@ describe("BundlesPage", () => {
     await userEvent.type(prefix, "gh");
     await userEvent.click(within(pane).getByRole("button", { name: "Create Bundle" }));
 
-    expect(api.createBundle).toHaveBeenCalledWith({
-      slug: "work-stack",
-      display_name: "Work Stack",
-      services: [
-        { service_id: "01SVC", tool_prefix: "gh" },
-        { service_id: "01LIN", tool_prefix: "linear" },
-      ],
-    });
+    expect(api.createBundle).toHaveBeenCalledWith(
+      {
+        slug: "work-stack",
+        display_name: "Work Stack",
+        services: [
+          { service_id: "01SVC", tool_prefix: "gh" },
+          { service_id: "01LIN", tool_prefix: "linear" },
+        ],
+      },
+      expect.any(AbortSignal),
+    );
     expect(await screen.findByRole("generic", { name: "Bundle Work Stack" })).toBeInTheDocument();
   });
 
@@ -119,16 +122,20 @@ describe("BundlesPage", () => {
     await userEvent.type(within(editor).getByLabelText("Description"), "Updated note");
     await userEvent.click(within(editor).getByRole("button", { name: /save changes/i }));
 
-    expect(api.patchBundle).toHaveBeenCalledWith("01BUNDLE", {
-      display_name: "Renamed",
-      description: "Updated note",
-      services: [{ service_id: "01SVC", tool_prefix: "gh" }],
-    });
+    expect(api.patchBundle).toHaveBeenCalledWith(
+      "01BUNDLE",
+      {
+        display_name: "Renamed",
+        description: "Updated note",
+        services: [{ service_id: "01SVC", tool_prefix: "gh" }],
+      },
+      expect.any(AbortSignal),
+    );
 
     const renamed = await screen.findByRole("generic", { name: "Bundle Renamed" });
     await userEvent.click(within(renamed).getByRole("button", { name: "Delete Renamed" }));
     await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete Bundle" }));
-    expect(api.deleteBundle).toHaveBeenCalledWith("01BUNDLE");
+    expect(api.deleteBundle).toHaveBeenCalledWith("01BUNDLE", expect.any(AbortSignal));
     await waitFor(() => expect(screen.queryByRole("generic", { name: "Bundle Renamed" })).not.toBeInTheDocument());
   });
 

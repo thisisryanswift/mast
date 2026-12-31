@@ -53,7 +53,8 @@ describe("StepUpProvider", () => {
 
     await userEvent.click(screen.getByRole("button", { name: /panic/i }));
     const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
-    await userEvent.type(within(dialog).getByLabelText(/account password/i), "s3cret-pass");
+    await userEvent.type(await within(dialog).findByLabelText(/user password/i), "s3cret-pass");
+    expect(within(dialog).queryByRole("button", { name: /verify with passkey/i })).not.toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /^verify$/i }));
 
     expect(await screen.findByRole("button", { name: "panic 2" })).toBeInTheDocument();
@@ -102,7 +103,7 @@ describe("StepUpProvider", () => {
     await userEvent.click(screen.getByRole("button", { name: /panic/i }));
     const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
     const codeInput = await within(dialog).findByLabelText(/authenticator code/i);
-    expect(within(dialog).queryByLabelText(/account password/i)).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText(/user password/i)).not.toBeInTheDocument();
     await userEvent.type(codeInput, "123456");
     await userEvent.click(within(dialog).getByRole("button", { name: /^verify$/i }));
 

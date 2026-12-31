@@ -39,6 +39,7 @@ export function ServiceCard({
   service: s,
   vault,
   vaultLabel,
+  backLabel = "All Services",
   onChange,
   onAction,
   onBack,
@@ -47,6 +48,8 @@ export function ServiceCard({
   vault: VaultDto;
   /** Names the Vault in the header, with a link to it. */
   vaultLabel?: string;
+  /** Label for the narrow-screen back button. */
+  backLabel?: string;
   onChange: (s: ServiceDto) => void;
   /** Missing for a User who may only view the Service. */
   onAction?: (action: ServiceAction) => void;
@@ -84,9 +87,9 @@ export function ServiceCard({
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg lg:hidden"
+          className="-my-2 inline-flex min-h-11 w-fit items-center gap-1 text-xs font-medium text-muted hover:text-fg sm:my-0 sm:min-h-0 lg:hidden"
         >
-          <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> All Services
+          <ChevronLeft className="h-3.5 w-3.5" aria-hidden /> {backLabel}
         </button>
       )}
 
@@ -94,8 +97,10 @@ export function ServiceCard({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="font-display text-[30px] font-normal leading-tight text-fg">{s.display_name}</h2>
-            {!s.enabled && <Badge>disabled</Badge>}
+            <h2 className="break-words [overflow-wrap:anywhere] font-display text-[30px] font-normal leading-tight text-fg">
+              {s.display_name}
+            </h2>
+            {!s.enabled && <Badge tone="deny">Disabled</Badge>}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted">
             {vaultLabel && (
@@ -105,7 +110,7 @@ export function ServiceCard({
                   className="inline-flex items-center gap-1 text-muted hover:text-fg hover:underline"
                   title={`Open Vault ${vaultLabel}`}
                 >
-                  {!vault.unlocked && <Lock className="h-3 w-3 shrink-0" aria-label="Locked" />}
+                  {!vault.unlocked && <Lock className="h-3 w-3 shrink-0 text-ask-ink" aria-label="Locked" />}
                   {vaultLabel}
                 </Link>
                 <span aria-hidden className="text-border-strong">·</span>
@@ -118,21 +123,28 @@ export function ServiceCard({
         {onAction && (
           <div className="flex shrink-0 flex-wrap items-center gap-1">
             {needsOAuthConnect && (
-              <Button size="sm" variant="primary" onClick={() => onAction("connect")}>
-                <Plug className="h-3.5 w-3.5" /> Connect OAuth 2.1
+              <Button
+                size="sm"
+                variant="primary"
+                className="min-h-11 sm:min-h-0"
+                disabled={!vault.unlocked}
+                title={vault.unlocked ? undefined : "Unlock the Vault first to connect OAuth 2.1"}
+                onClick={() => onAction("connect")}
+              >
+                <Plug className="h-3.5 w-3.5" aria-hidden /> Connect OAuth 2.1
               </Button>
             )}
-            <Button size="sm" variant="ghost" aria-label={`Edit ${s.display_name}`} onClick={() => onAction("edit")}>
-              <Pencil className="h-3.5 w-3.5" /> Edit
+            <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" aria-label={`Edit ${s.display_name}`} onClick={() => onAction("edit")}>
+              <Pencil className="h-3.5 w-3.5" aria-hidden /> Edit
             </Button>
             <Button
               size="icon"
               variant="ghost"
-              className="h-8 w-8 text-muted hover:text-deny-ink"
+              className="h-11 w-11 text-muted hover:text-deny-ink sm:h-8 sm:w-8"
               aria-label={`Delete ${s.display_name}`}
               onClick={() => onAction("delete")}
             >
-              <Trash2 className="h-4 w-4" />
+              <Trash2 className="h-4 w-4" aria-hidden />
             </Button>
           </div>
         )}
@@ -162,8 +174,8 @@ export function ServiceCard({
             <dd className="min-w-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[13px] text-muted">Ed25519 OpenSSH Certificate Authority</span>
-                <Button size="sm" variant="ghost" onClick={() => setShowCa((v) => !v)} aria-expanded={showCa}>
-                  <Terminal className="h-3.5 w-3.5" /> {showCa ? "Hide" : "Show"} CA public key
+                <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={() => setShowCa((v) => !v)} aria-expanded={showCa}>
+                  <Terminal className="h-3.5 w-3.5" aria-hidden /> {showCa ? "Hide" : "Show"} CA public key
                 </Button>
               </div>
               {showCa && (
@@ -180,16 +192,24 @@ export function ServiceCard({
           <dd className="flex flex-wrap items-start justify-between gap-2">
             <CredentialSummary service={s} unlocked={vault.unlocked} />
             {onAction && (
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 {s.auth_mode === "oauth21" && s.has_credential && (
-                  <Button size="sm" variant="ghost" onClick={() => onAction("connect")}>
-                    <Plug className="h-3.5 w-3.5" /> Reconnect
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="min-h-11 sm:min-h-0"
+                    disabled={!vault.unlocked}
+                    title={vault.unlocked ? undefined : "Unlock the Vault first to reconnect OAuth 2.1"}
+                    onClick={() => onAction("connect")}
+                  >
+                    <Plug className="h-3.5 w-3.5" aria-hidden /> Reconnect
                   </Button>
                 )}
                 {rotation && (
                   <Button
                     size="sm"
                     variant="ghost"
+                    className="min-h-11 sm:min-h-0"
                     disabled={!vault.unlocked}
                     title={vault.unlocked ? undefined : "Unlock the Vault first to replace this Credential"}
                     onClick={() => {
@@ -197,7 +217,7 @@ export function ServiceCard({
                       onAction("rotate");
                     }}
                   >
-                    <RotateCcw className="h-3.5 w-3.5" /> {rotation === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden /> {rotation === "ssh_ca" ? "Regenerate CA" : "Rotate Credential"}
                   </Button>
                 )}
               </div>
@@ -225,6 +245,15 @@ export function ServiceCard({
           <div className={LEDGER_ROW}>
             <dt className="text-xs font-medium text-muted">Allowed hosts</dt>
             <dd className="min-w-0 break-all font-mono text-[13px] text-fg">{s.allowed_hosts!.join(", ")}</dd>
+          </div>
+        )}
+
+        {((s.allowed_cidrs?.length ?? 0) > 0 || s.allow_loopback) && (
+          <div className={LEDGER_ROW}>
+            <dt className="text-xs font-medium text-muted">Allowed egress</dt>
+            <dd className="min-w-0 break-all font-mono text-[13px] text-fg">
+              {[...(s.allowed_cidrs ?? []), ...(s.allow_loopback ? ["loopback"] : [])].join(", ")}
+            </dd>
           </div>
         )}
 
@@ -263,12 +292,12 @@ export function ServiceCard({
                 <span className="text-xs text-muted">· synced {relativeTime(s.tools_synced_at)}</span>
               </span>
               <div className="flex items-center gap-1">
-                <Button size="sm" variant="ghost" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+                <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
                   {open ? "Hide" : "Browse"}
                 </Button>
                 {onAction && (
-                  <Button size="sm" variant="ghost" onClick={sync} loading={syncing}>
-                    <RefreshCw className="h-3.5 w-3.5" /> Sync Tools
+                  <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={sync} loading={syncing}>
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden /> Sync Tools
                   </Button>
                 )}
               </div>

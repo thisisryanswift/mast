@@ -44,7 +44,7 @@ export function EmptyState({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center gap-2 rounded-sm border border-dashed border-border px-6 py-12 text-center">
+    <div className="flex flex-col items-center gap-2 rounded-sm border border-border bg-surface/50 px-6 py-12 text-center">
       {plate ? <DitherPlate variant={plate} className="mb-3" /> : <div className="text-muted">{icon}</div>}
       <p className="font-display text-3xl leading-tight">{title}</p>
       {children && <div className="max-w-md text-[15px] leading-relaxed text-muted">{children}</div>}

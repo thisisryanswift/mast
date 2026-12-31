@@ -286,7 +286,7 @@ function UsersAdmin({ myId }: { myId: string }) {
             type="button"
             onClick={() => setStatusMsg(null)}
             aria-label="Dismiss status message"
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-sm text-allow-ink/80 hover:bg-allow/15 hover:text-allow-ink"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-sm text-allow-ink/80 hover:bg-allow/15 hover:text-allow-ink sm:h-8 sm:w-8"
           >
             <X className="h-4 w-4" aria-hidden />
           </button>
@@ -336,7 +336,7 @@ function UsersAdmin({ myId }: { myId: string }) {
                       placeholder="Search users…"
                       value={query}
                       onChange={(e) => updateQuery(e.target.value)}
-                      className="h-9 bg-surface pl-8 text-[13px] sm:h-8"
+                      className="h-11 bg-surface pl-8 text-[13px] sm:h-8"
                     />
                   </div>
                   <div
@@ -357,7 +357,7 @@ function UsersAdmin({ myId }: { myId: string }) {
                         aria-pressed={filter === opt.id}
                         onClick={() => updateFilter(opt.id)}
                         className={cn(
-                          "min-h-9 px-1.5 py-1 font-medium transition-colors sm:min-h-7",
+                          "min-h-11 px-1.5 py-1 font-medium transition-colors sm:min-h-7",
                           filter === opt.id
                             ? "bg-accent text-accent-fg"
                             : "text-muted hover:bg-surface-2 hover:text-fg",
@@ -451,7 +451,13 @@ function UsersAdmin({ myId }: { myId: string }) {
                     user={editingUser}
                     isMe={editingUser.id === myId}
                     onDirtyChange={setEditDirty}
-                    onCancel={() => closeEdit(true)}
+                    onCancel={() => {
+                      if (editDirty) {
+                        setPendingNav(() => () => closeEdit(true));
+                      } else {
+                        closeEdit(true);
+                      }
+                    }}
                     onSaved={(saved) => {
                       replace(saved);
                       setPendingNav(null);

@@ -8,7 +8,7 @@ export function LockBadge({ unlocked }: { unlocked: boolean }) {
       <LockOpen className="h-3 w-3" aria-hidden /> Unlocked
     </Badge>
   ) : (
-    <Badge tone="deny" aria-label="Vault locked">
+    <Badge tone="ask" aria-label="Vault locked">
       <Lock className="h-3 w-3" aria-hidden /> Locked
     </Badge>
   );
@@ -31,13 +31,14 @@ export function UnmatchedHostPolicyBadge({ policy }: { policy: UnmatchedHostPoli
 }
 
 const effectIcon = { allow: ShieldCheck, ask: ShieldQuestion, deny: ShieldX } as const;
+const effectLabel: Record<PolicyEffect, string> = { allow: "Allow", ask: "Ask", deny: "Deny" };
 
 export function EffectChip({ effect }: { effect: PolicyEffect }) {
   const Icon = effectIcon[effect];
   return (
     <Badge tone={effect}>
       <Icon className="h-3 w-3" aria-hidden />
-      {effect}
+      {effectLabel[effect]}
     </Badge>
   );
 }

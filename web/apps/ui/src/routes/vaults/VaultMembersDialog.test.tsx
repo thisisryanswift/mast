@@ -87,6 +87,14 @@ describe("VaultMembersDialog", () => {
     expect(screen.getByLabelText("Role for admin")).toBeDisabled();
 
     await userEvent.click(screen.getByRole("button", { name: "Remove bob" }));
+    expect(api.removeVaultMember).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("dialog", { name: /remove @bob/i });
+    await userEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(api.removeVaultMember).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove bob" }));
+    const confirmAgain = screen.getByRole("dialog", { name: /remove @bob/i });
+    await userEvent.click(within(confirmAgain).getByRole("button", { name: "Remove member" }));
     expect(api.removeVaultMember).toHaveBeenCalledWith("v-team", "u-bob");
     await waitFor(() => expect(screen.queryByRole("listitem", { name: "Member bob" })).not.toBeInTheDocument());
   });

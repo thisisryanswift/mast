@@ -1,5 +1,5 @@
 import { CopyButton } from "@/components/CopyButton";
-import { Alert } from "@/components/ui/alert";
+import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { useApi } from "@/app/ApiContext";
 import { useResource } from "@/lib/hooks";
 
@@ -12,8 +12,17 @@ export function SshCaKeyPanel({ serviceId, initialKey }: { serviceId: string; in
   );
   const caFile = "/etc/ssh/mast_user_ca.pub";
 
-  if (key.error) return <Alert tone="danger">{key.error}</Alert>;
-  if (!key.data) return <p className="text-sm text-muted">Loading CA public key…</p>;
+  if (key.error) {
+    return (
+      <LoadError
+        title="Could not load CA public key"
+        error={key.error}
+        onRetry={key.reload}
+        reloading={key.reloading}
+      />
+    );
+  }
+  if (!key.data) return <LoadingSkeleton what="CA public key" rows={1} />;
 
   return (
     <div className="flex flex-col gap-3 text-sm">

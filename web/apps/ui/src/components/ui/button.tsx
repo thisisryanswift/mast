@@ -3,7 +3,7 @@ import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/cn";
 
 const variants = {
-  primary: "bg-accent text-accent-fg hover:bg-accent/90 active:bg-accent/80 font-medium",
+  primary: "border border-transparent bg-accent text-accent-fg hover:bg-accent/90 active:bg-accent/80 font-medium",
   secondary: "bg-surface-2 text-fg border border-border-strong hover:bg-surface-3 hover:border-fg/55 active:bg-surface-2",
   ghost: "text-muted hover:text-fg hover:bg-surface-2 active:bg-surface-3",
   danger: "bg-deny-fill text-on-deny-fill hover:bg-deny-fill/90 active:bg-deny-fill/80 font-medium",
@@ -40,7 +40,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         "disabled:pointer-events-none select-none",
         variants[variant],
         !loading && variant === "primary"
-          ? "disabled:border disabled:border-border disabled:bg-surface-3 disabled:text-muted"
+          ? "disabled:border-border-strong disabled:bg-surface-3 disabled:text-muted"
           : "disabled:opacity-50",
         sizes[size],
         className,

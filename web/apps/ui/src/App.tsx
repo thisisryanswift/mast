@@ -10,6 +10,7 @@ import { SetupPage } from "@/routes/Setup";
 import { LoginPage } from "@/routes/Login";
 import { RegisterPage } from "@/routes/Register";
 import { CliLoginPage } from "@/routes/CliLogin";
+import { StepUpPage } from "@/routes/StepUpPage";
 import { AppShell } from "@/routes/AppShell";
 import { VaultsPage } from "@/routes/vaults/VaultsPage";
 import { AllServicesPage, ServicesPage } from "@/routes/services/ServicesPage";
@@ -65,6 +66,7 @@ export function AppRoutes() {
       <Route path="/register" element={<RegisterPage />} />
       <Route element={<RequireAuth />}>
         <Route path="/cli-login" element={<CliLoginPage />} />
+        <Route path="/step-up" element={<StepUpPage />} />
         <Route element={<AppShell />}>
           <Route index element={<Navigate to="/approvals" replace />} />
           <Route path="/services" element={<AllServicesPage />} />

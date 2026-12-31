@@ -36,7 +36,7 @@ describe("ChannelsPanel", () => {
     renderWithApi(<ChannelsPanel />, api);
     await userEvent.click(await screen.findByRole("button", { name: "Test" }));
     const result = await screen.findByRole("status");
-    expect(result).toHaveTextContent("failed");
+    expect(result).toHaveTextContent("Failed");
     expect(within(result).getByText("HTTP 403")).toBeVisible();
   });
 
@@ -113,5 +113,23 @@ describe("ChannelsPanel", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Delete channel" }));
     expect(api.deleteChannel).toHaveBeenCalledWith("01CH");
     expect(await screen.findByText("No channels configured")).toBeInTheDocument();
+  });
+
+  it("clears entered secrets and config fields when switching channel kind", async () => {
+    const api = stubApi({ listChannels: async () => ({ channels: [] }), createChannel });
+    renderWithApi(<ChannelsPanel />, api);
+    const form = await openForm();
+    await userEvent.selectOptions(form.getByLabelText("Kind"), "matrix");
+    await userEvent.type(form.getByLabelText("Access token"), "syt_secret_matrix_token");
+    await userEvent.selectOptions(form.getByLabelText("Kind"), "slack");
+    await userEvent.type(form.getByLabelText("Incoming webhook URL"), "https://hooks.example.com/y");
+    await userEvent.click(form.getByRole("button", { name: "Add channel" }));
+    await screen.findByRole("listitem");
+    expect(api.createChannel).toHaveBeenCalledWith({
+      kind: "slack",
+      display_name: "slack",
+      config: { webhook_url: "https://hooks.example.com/y" },
+      enabled: true,
+    });
   });
 });
