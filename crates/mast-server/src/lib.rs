@@ -1,6 +1,7 @@
 //! MAST HTTP server: management API (`docs/api-contract.md`), WebAuthn/Passkeys,
 //! upstream OAuth callback, MCP gateway routes, and the embedded Web UI.
 
+pub mod audit_verify;
 pub mod auth;
 pub mod cimd;
 pub mod cli_login;

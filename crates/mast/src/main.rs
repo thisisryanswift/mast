@@ -352,7 +352,7 @@ enum AuditCommand {
         /// New, private archive file (never overwritten).
         #[arg(long)]
         out: PathBuf,
-        /// Archive through the last event older than this many days.
+        /// Archive the contiguous prefix older than this many days.
         #[arg(
             long,
             required_unless_present = "before_seq",
@@ -374,8 +374,14 @@ enum AuditCommand {
         expected_prev_hash: Option<String>,
         #[arg(long)]
         expected_start_seq: Option<i64>,
+        /// Trusted SHA-256 digest of the complete archive file.
+        #[arg(long, value_name = "HEX")]
+        expected_sha256: Option<String>,
+        /// Trusted final sequence number (inclusive).
+        #[arg(long)]
+        expected_end_seq: Option<i64>,
     },
-    /// Replay the SHA-512 audit hash chain; exits non-zero if it was tampered with.
+    /// Verify the live SHA-512 chain from genesis or the latest archive checkpoint.
     Verify {
         #[arg(
             long,
@@ -1049,8 +1055,16 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                     file,
                     expected_prev_hash,
                     expected_start_seq,
+                    expected_sha256,
+                    expected_end_seq,
                 },
-        } => offline::verify_archive(&file, expected_prev_hash.as_deref(), expected_start_seq),
+        } => offline::verify_archive(
+            &file,
+            expected_prev_hash.as_deref(),
+            expected_start_seq,
+            expected_sha256.as_deref(),
+            expected_end_seq,
+        ),
         Command::Audit {
             command: AuditCommand::Verify { db },
         } => match offline::audit_verify(&db).await {

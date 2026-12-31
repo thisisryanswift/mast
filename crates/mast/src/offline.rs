@@ -192,11 +192,20 @@ async fn audit_store(db: &Path) -> Result<SqliteStore, String> {
     open_store(db).await
 }
 
-pub fn verify_archive(file: &Path, prev: Option<&str>, start: Option<i64>) -> Result<(), String> {
+pub fn verify_archive(
+    file: &Path,
+    prev: Option<&str>,
+    start: Option<i64>,
+    sha256: Option<&str>,
+    end: Option<i64>,
+) -> Result<(), String> {
     let reader =
         BufReader::new(File::open(file).map_err(|e| format!("could not open archive: {e}"))?);
     let summary =
         mast_crypto::verify_audit_archive(reader, prev, start).map_err(|e| e.to_string())?;
+    summary
+        .check_completion(sha256, end)
+        .map_err(|e| e.to_string())?;
     let mut output = json!(summary);
     output["valid"] = json!(true);
     println!("{output}");
@@ -222,6 +231,17 @@ pub async fn audit_archive(
         _ => return Err("specify one archive cutoff".into()),
     };
     let store = audit_store(db).await?;
+    let result = archive_prefix(&store, out, cutoff, vacuum).await;
+    store.close().await;
+    result
+}
+
+async fn archive_prefix(
+    store: &dyn AuditRepo,
+    out: &Path,
+    cutoff: AuditCutoff,
+    vacuum: bool,
+) -> Result<(), String> {
     let checkpoint = store
         .latest_audit_checkpoint()
         .await
@@ -247,15 +267,34 @@ pub async fn audit_archive(
         println!("{}", json!({ "archived_count": 0 }));
         return Ok(());
     };
-    let file = create_private(out)?;
-    let summary = match write_archive(&store, archive, after, target, file, out).await {
-        Ok(summary) => summary,
-        Err(error) => {
-            std::fs::remove_file(out)
-                .map_err(|e| format!("{error}. Could not remove partial archive: {e}"))?;
-            return Err(error);
-        }
-    };
+    // A killed writer may leave a private partial file, never a prefix at the final path.
+    let mut partial = out.as_os_str().to_owned();
+    partial.push(format!(".partial.{}", std::process::id()));
+    let file = create_private(Path::new(&partial))?;
+    let published = write_archive(store, archive, after, target, file)
+        .await
+        .and_then(|summary| {
+            std::fs::hard_link(&partial, out).map_err(|e| {
+                format!(
+                    "could not publish {} without overwriting: {e}",
+                    out.display()
+                )
+            })?;
+            Ok(summary)
+        });
+    std::fs::remove_file(&partial).map_err(|e| format!("could not remove partial archive: {e}"))?;
+    let summary = published?;
+    // Persist the new directory entry as well as the file before deleting any rows.
+    #[cfg(unix)]
+    {
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("archive directory sync failed: {e}"))?;
+    }
 
     // From here on, keep the durable archive even in case of an ambiguous commit failure.
     let checkpoint = AuditCheckpoint {
@@ -287,7 +326,6 @@ async fn write_archive(
     mut cursor: i64,
     target: i64,
     file: File,
-    path: &Path,
 ) -> Result<AuditArchiveSummary, String> {
     let mut writer = BufWriter::new(file);
     while cursor < target {
@@ -313,25 +351,14 @@ async fn write_archive(
         .flush()
         .and_then(|_| writer.get_ref().sync_all())
         .map_err(|e| format!("archive sync failed: {e}"))?;
-    // Persist the new directory entry as well as the file before deleting any rows.
-    #[cfg(unix)]
-    {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|e| format!("archive directory sync failed: {e}"))?;
-    }
     archive.finish().map_err(|e| e.to_string())
 }
 
 pub async fn audit_verify(db: &Path) -> Result<bool, String> {
     let store = audit_store(db).await?;
-    let result = mast_server::routes::audit::verify_store_audit_chain(&store)
-        .await
-        .map_err(|e| e.to_string())?;
+    let result = mast_server::audit_verify::verify_store_audit_chain(&store).await;
+    store.close().await;
+    let result = result.map_err(|e| e.to_string())?;
     println!(
         "{}",
         serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?

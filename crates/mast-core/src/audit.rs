@@ -384,6 +384,13 @@ pub enum GrantEdit {
 /// `code` and the `Err` of an outcome are a [`MastError::api_code`](crate::MastError::api_code).
 #[derive(Clone, Copy)]
 pub enum AuditRecord<'a> {
+    AuditArchived {
+        from_seq: i64,
+        to_seq: i64,
+        archived_count: i64,
+        checkpoint_hash_hex: &'a str,
+        archive_sha256_hex: &'a str,
+    },
     // Users, sessions and login
     SetupCompleted {
         admin: &'a User,
@@ -888,6 +895,25 @@ impl AuditRecord<'_> {
 
     fn row(&self) -> Row<'_> {
         match *self {
+            Self::AuditArchived {
+                from_seq,
+                to_seq,
+                archived_count,
+                checkpoint_hash_hex,
+                archive_sha256_hex,
+            } => Row {
+                event_type: "audit.archived",
+                decision: Info,
+                reason: "Audit Events archived",
+                scope: Scope::unknown(ActorKind::System),
+                meta: json!({
+                    "from_seq": from_seq,
+                    "to_seq": to_seq,
+                    "archived_count": archived_count,
+                    "checkpoint_hash_hex": checkpoint_hash_hex,
+                    "archive_sha256_hex": archive_sha256_hex,
+                }),
+            },
             Self::SetupCompleted { admin, vault } => Row {
                 event_type: "auth.setup",
                 decision: Info,
@@ -2203,6 +2229,42 @@ fn rules_meta(rules: &[PolicyRule]) -> Value {
             })
         })
         .collect()
+}
+
+impl AuditCheckpoint {
+    /// Check the live archive marker independently of its position in the hash chain.
+    pub fn matches_archive_event(&self, event: &AuditEvent) -> bool {
+        if event.event_type != "audit.archived"
+            || event.actor_kind != ActorKind::System
+            || event.decision != Info
+            || event.occurred_at != self.archived_at
+            || !(1..=self.seq).contains(&self.archived_count)
+        {
+            return false;
+        }
+        let Ok(meta) = serde_json::from_str::<Value>(&event.sanitized_meta_json) else {
+            return false;
+        };
+        meta == json!({
+            "from_seq": self.seq - self.archived_count + 1,
+            "to_seq": self.seq,
+            "archived_count": self.archived_count,
+            "checkpoint_hash_hex": hex(&self.event_hash),
+            "archive_sha256_hex": hex(&self.archive_sha256),
+        })
+    }
+
+    /// Render the live Audit Event for a validated archive range.
+    pub fn archived_event(&self, from_seq: i64) -> NewAuditEvent {
+        AuditRecord::AuditArchived {
+            from_seq,
+            to_seq: self.seq,
+            archived_count: self.archived_count,
+            checkpoint_hash_hex: &hex(&self.event_hash),
+            archive_sha256_hex: &hex(&self.archive_sha256),
+        }
+        .at(self.archived_at)
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

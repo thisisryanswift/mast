@@ -23,6 +23,10 @@ const eventGroups = {
     "approval.requested", "approval.decided", "approval.cooldown_blocked",
     "approval.rate_limited", "approval.args_too_large", "approval.quick_decide_denied",
   ].join(","),
+  "Agents & Bundles": [
+    "agent.created", "agent.updated", "agent.deleted", "agent.token_created", "agent.token_revoked",
+    "bundle.created", "bundle.updated", "bundle.deleted",
+  ].join(","),
   "Grants & Policies": "grant.created,grant.updated,grant.rules_replaced,grant.deleted",
   "Vaults & Services": [
     "vault.created", "vault.updated", "vault.deleted", "vault.locked", "vault.unlocked", "vault.unlock_failed",
@@ -31,12 +35,16 @@ const eventGroups = {
     "service.deleted", "service.oauth_connected", "service.tools_synced", "credential.rotated",
   ].join(","),
   "Auth, Users & MFA": [
+    "auth.pq_key_created", "cli_login_approved", "cli_login_denied",
     "auth.setup", "auth.login", "auth.oidc_login", "auth.denied", "auth.step_up", "auth.step_up_failed",
     "auth.password_changed", "auth.password_change_failed", "auth.passkey_registered", "auth.passkey_deleted",
     "mfa.enrolled", "mfa.verified", "mfa.failed", "mfa.lockout", "mfa.disabled", "mfa.disabled_offline",
     "mfa.policy_updated", "mfa.recovery_code_used", "mfa.recovery_codes_regenerated", "mfa.reset_by_admin",
     "user.invite_created", "user.invite_deleted", "user.registered", "user.updated",
   ].join(","),
+  "Inbound OAuth": "oauth.inbound_client_registered,oauth.inbound_authorized,oauth.inbound_token_issued",
+  "Notifications": "notification.channel_created,notification.channel_deleted,notification.delivery_failed",
+  "Audit archives": "audit.archived",
   "MCP discovery": discovery,
 };
 
@@ -62,19 +70,32 @@ export function AuditPage() {
 
   // Directory access is optional. Unresolved actors keep their identifiers.
   const directory = useResource(() => api.directory(), []);
+  const ownAgents = useResource(() => api.listAgents(), []);
   const lookups = useResource(async () => {
-    const [{ agents }, { vaults }] = await Promise.all([api.listAgents(), api.listVaults()]);
-    const services = (await Promise.all(vaults.map((v) => api.listServices(v.id).then((r) => r.services)))).flat();
-    return { agents, services };
+    const { vaults } = await api.listVaults();
+    const results = await Promise.allSettled(vaults.map((v) => api.listServices(v.id)));
+    return {
+      services: results.flatMap((r) => r.status === "fulfilled" ? r.value.services : []),
+      incomplete: results.some((r) => r.status === "rejected"),
+    };
   }, []);
+
+  const agents = useMemo(() => {
+    const labels = new Map<string, string>();
+    ownAgents.data?.agents.forEach((a) => labels.set(a.id, a.slug));
+    directory.data?.agents.forEach((a) => {
+      if (!labels.has(a.id)) labels.set(a.id, `@${a.owner_username}/${a.slug}`);
+    });
+    return labels;
+  }, [ownAgents.data, directory.data]);
 
   const names = useMemo(() => {
     const m = new Map<string, string>();
     directory.data?.users.forEach((u) => m.set(`user:${u.id}`, `@${u.username}`));
-    lookups.data?.agents.forEach((a) => m.set(`agent:${a.id}`, a.slug));
+    agents.forEach((label, id) => m.set(`agent:${id}`, label));
     lookups.data?.services.forEach((s) => m.set(`service:${s.id}`, `${s.vault_slug}/${s.slug}`));
     return m;
-  }, [directory.data, lookups.data]);
+  }, [agents, directory.data, lookups.data]);
 
   const runVerify = async () => {
     setVerifying(true);
@@ -126,6 +147,13 @@ export function AuditPage() {
               head {truncateHash(verify.head_hash_hex, 16, 8)}
             </span>
           </span>
+          {verify.archive_sha256_hex && (
+            <span className="mt-1 flex flex-wrap items-baseline gap-x-2">
+              Archive SHA-256
+              <code className="select-all break-all font-mono text-xs">{verify.archive_sha256_hex}</code>
+              {verify.archived_at != null && <span>Archived {formatTime(verify.archived_at)}</span>}
+            </span>
+          )}
         </Alert>
       )}
       {error && <Alert tone="danger" className="mb-4">{error}</Alert>}
@@ -159,7 +187,7 @@ export function AuditPage() {
           {(id) => (
             <Select id={id} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
               <option value="">All agents</option>
-              {lookups.data?.agents.map((a) => <option key={a.id} value={a.id}>{a.slug}</option>)}
+              {Array.from(agents, ([id, label]) => <option key={id} value={id}>{label}</option>)}
             </Select>
           )}
         </Field>
@@ -179,6 +207,11 @@ export function AuditPage() {
           </span>
         </div>
       </div>
+
+      {(lookups.error || lookups.data?.incomplete) && (
+        <Alert className="mb-4">Some Services could not be loaded. The Service filter is incomplete.</Alert>
+      )}
+      {ownAgents.error && <Alert className="mb-4">The Agent filter may be incomplete.</Alert>}
 
       {/* Changing filters discards the old cursor and any pending older page. */}
       <AuditTable key={JSON.stringify(filters)} filters={filters} names={names} />

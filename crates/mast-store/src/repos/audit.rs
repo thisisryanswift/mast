@@ -6,7 +6,7 @@ use super::map_all;
 use crate::error::{corrupt, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{AuditCutoff, AuditListFilter, AuditRepo};
+use crate::traits::{AuditCutoff, AuditListFilter, AuditRepo, AuditSnapshot};
 
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 1000;
@@ -31,12 +31,18 @@ pub(super) async fn append_event(
             ));
         }
         Some((seq, hash, _)) => Some((seq, hash)),
-        None => sqlx::query_as(
-            "SELECT seq, event_hash FROM audit_checkpoints ORDER BY seq DESC LIMIT 1",
-        )
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(map_sqlx)?,
+        None => {
+            if sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM audit_checkpoints)")
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_sqlx)?
+            {
+                return Err(MastError::Storage(
+                    "corrupt audit chain: missing live Audit Events after checkpoint".into(),
+                ));
+            }
+            None
+        }
     };
     let (last_seq, prev_hash) = match last {
         Some((seq, _)) if seq <= 0 => {
@@ -97,8 +103,66 @@ pub(super) async fn append_event(
     })
 }
 
+async fn latest_checkpoint(conn: &mut SqliteConnection) -> MastResult<Option<AuditCheckpoint>> {
+    let row = sqlx::query_as(
+        "SELECT seq, event_hash, archived_count, archive_sha256, archived_at
+         FROM audit_checkpoints ORDER BY seq DESC LIMIT 1",
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(row.map(
+        |(seq, event_hash, archived_count, archive_sha256, archived_at)| AuditCheckpoint {
+            seq,
+            event_hash,
+            archived_count,
+            archive_sha256,
+            archived_at,
+        },
+    ))
+}
+
+struct ReadSnapshot {
+    tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    checkpoint: Option<AuditCheckpoint>,
+    next: Option<i64>,
+}
+
+#[async_trait]
+impl AuditSnapshot for ReadSnapshot {
+    fn checkpoint(&self) -> Option<&AuditCheckpoint> {
+        self.checkpoint.as_ref()
+    }
+
+    async fn next_page(&mut self, limit: u32) -> MastResult<Vec<AuditEvent>> {
+        let Some(next) = self.next else {
+            return Ok(Vec::new());
+        };
+        let events = map_all(
+            sqlx::query("SELECT * FROM audit_events WHERE seq >= ? ORDER BY seq LIMIT ?")
+                .bind(next)
+                .bind(limit.clamp(1, MAX_LIMIT))
+                .fetch_all(&mut *self.tx)
+                .await,
+            rows::audit_event,
+        )?;
+        self.next = events.last().and_then(|event| event.seq.checked_add(1));
+        Ok(events)
+    }
+}
+
 #[async_trait]
 impl AuditRepo for SqliteStore {
+    async fn audit_snapshot(&self) -> MastResult<Box<dyn AuditSnapshot>> {
+        let mut tx = self.pool().begin().await.map_err(map_sqlx)?;
+        let checkpoint = latest_checkpoint(&mut tx).await?;
+        Ok(Box::new(ReadSnapshot {
+            tx,
+            checkpoint,
+            next: Some(i64::MIN),
+        }))
+    }
+
     async fn append_audit_event(&self, event: NewAuditEvent) -> MastResult<AuditEvent> {
         let mut tx = self.begin_immediate().await?;
         let event = append_event(&mut tx, event).await?;
@@ -142,22 +206,7 @@ impl AuditRepo for SqliteStore {
     }
 
     async fn latest_audit_checkpoint(&self) -> MastResult<Option<AuditCheckpoint>> {
-        let row = sqlx::query_as(
-            "SELECT seq, event_hash, archived_count, archive_sha256, archived_at
-             FROM audit_checkpoints ORDER BY seq DESC LIMIT 1",
-        )
-        .fetch_optional(self.pool())
-        .await
-        .map_err(map_sqlx)?;
-        Ok(row.map(
-            |(seq, event_hash, archived_count, archive_sha256, archived_at)| AuditCheckpoint {
-                seq,
-                event_hash,
-                archived_count,
-                archive_sha256,
-                archived_at,
-            },
-        ))
+        latest_checkpoint(&mut *self.pool().acquire().await.map_err(map_sqlx)?).await
     }
 
     async fn min_audit_seq(&self) -> MastResult<Option<i64>> {
@@ -190,7 +239,13 @@ impl AuditRepo for SqliteStore {
         );
         match cutoff {
             AuditCutoff::BeforeSeq(seq) => query.push(" AND seq < ").push_bind(seq),
-            AuditCutoff::BeforeTime(time) => query.push(" AND occurred_at < ").push_bind(time),
+            // Timestamps may go backwards. Stop at the first recent row in sequence order.
+            AuditCutoff::BeforeTime(time) => query
+                .push(
+                    " AND seq < COALESCE((SELECT MIN(seq) FROM audit_events WHERE occurred_at >= ",
+                )
+                .push_bind(time)
+                .push("), (SELECT MAX(seq) FROM audit_events))"),
         };
         query
             .build_query_scalar()
@@ -212,11 +267,27 @@ impl AuditRepo for SqliteStore {
         {
             return Err(MastError::Validation("invalid audit checkpoint".into()));
         }
-        let previous: i64 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM audit_checkpoints")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
+        let previous = latest_checkpoint(&mut tx).await?;
+        // Never supersede a checkpoint that has lost its live evidence.
+        if let Some(prior) = &previous {
+            let marker = super::map_opt(
+                sqlx::query(
+                    "SELECT * FROM audit_events WHERE event_type = 'audit.archived'
+                     ORDER BY seq DESC LIMIT 1",
+                )
+                .fetch_optional(&mut *tx)
+                .await,
+                rows::audit_event,
+            )?;
+            if !marker
+                .is_some_and(|event| event.seq > prior.seq && prior.matches_archive_event(&event))
+            {
+                return Err(MastError::Storage(
+                    "missing or mismatched audit archive event".into(),
+                ));
+            }
+        }
+        let previous = previous.map_or(0, |cp| cp.seq);
         if previous < 0 || seq <= previous || seq - previous != checkpoint.archived_count {
             return Err(MastError::Conflict(
                 "audit checkpoint does not extend the previous archive".into(),
@@ -260,15 +331,25 @@ impl AuditRepo for SqliteStore {
                 "audit archive row count changed".into(),
             ));
         }
+        append_event(&mut tx, checkpoint.archived_event(previous + 1)).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(deleted)
     }
 
     async fn vacuum_after_archive(&self) -> MastResult<()> {
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
         sqlx::query("VACUUM")
-            .execute(self.pool())
+            .execute(&mut *conn)
             .await
             .map_err(map_sqlx)?;
+        // SQLite reports a blocked checkpoint as a result row, not a SQL error.
+        let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_sqlx)?;
+        if busy != 0 {
+            return Err(MastError::Storage("audit WAL checkpoint busy".into()));
+        }
         Ok(())
     }
 
@@ -285,6 +366,23 @@ impl AuditRepo for SqliteStore {
 #[cfg(feature = "test-support")]
 #[async_trait]
 impl crate::traits::AuditTestSupport for SqliteStore {
+    async fn alter_archive_digest(&self) -> MastResult<()> {
+        super::exec_done(
+            sqlx::query("UPDATE audit_checkpoints SET archive_sha256 = zeroblob(32)")
+                .execute(self.pool())
+                .await,
+        )
+    }
+
+    async fn truncate_audit_after(&self, seq: i64) -> MastResult<()> {
+        super::exec_done(
+            sqlx::query("DELETE FROM audit_events WHERE seq > ?")
+                .bind(seq)
+                .execute(self.pool())
+                .await,
+        )
+    }
+
     async fn alter_audit_reason(&self, seq: i64) -> MastResult<()> {
         sqlx::query("UPDATE audit_events SET reason = 'changed' WHERE seq = ?")
             .bind(seq)

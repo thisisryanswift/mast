@@ -14,11 +14,14 @@ describe("MastAdminClient", () => {
   it("sends audit filters and reads the verification checkpoint", async () => {
     const fetch = vi.fn<FetchLike>()
       .mockResolvedValueOnce(json(200, { events: [], next_before_seq: null }))
-      .mockResolvedValueOnce(json(200, { valid: true, checked_count: 2, checkpoint_seq: 10, checkpoint_hash_hex: "a".repeat(128) }));
+      .mockResolvedValueOnce(json(200, { valid: true, checked_count: 2, checkpoint_seq: 10, checkpoint_hash_hex: "a".repeat(128), archive_sha256_hex: "b".repeat(64), archived_at: 1234 }));
     const c = new MastAdminClient({ baseUrl: BASE, fetch });
     await c.listAudit({ event_type: "auth.setup,auth.login", exclude_event_types: "auth.login" });
     expect(fetch.mock.calls[0]![0]).toBe(`${BASE}/api/v1/audit?event_type=auth.setup%2Cauth.login&exclude_event_types=auth.login`);
-    expect((await c.verifyAudit()).checkpoint_seq).toBe(10);
+    const verified = await c.verifyAudit();
+    expect(verified.checkpoint_seq).toBe(10);
+    expect(verified.archive_sha256_hex).toBe("b".repeat(64));
+    expect(verified.archived_at).toBe(1234);
     expect(fetch.mock.calls[1]![0]).toBe(`${BASE}/api/v1/audit/verify`);
     expect(fetch.mock.calls[1]![1]!.method).toBe("POST");
   });

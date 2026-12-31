@@ -39,6 +39,18 @@ impl Fixture {
             .unwrap()
     }
 
+    fn assert_no_partial(&self) {
+        for file in fs::read_dir(&self.0).unwrap() {
+            assert!(
+                !file
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".partial.")
+            );
+        }
+    }
+
     fn success(&self, args: &[&str]) -> Value {
         let output = self.run(args);
         assert!(
@@ -70,6 +82,12 @@ async fn archive_round_trip_pins_segments_and_keeps_the_live_head() {
         "--vacuum",
     ];
     let first = f.success(&args);
+    f.assert_no_partial();
+    let wal = f.0.join("mast.db-wal");
+    assert!(
+        !wal.exists() || wal.metadata().unwrap().len() == 0,
+        "VACUUM left a nonempty WAL"
+    );
     assert_eq!(first["from_seq"], 1);
     assert_eq!(first["to_seq"], 1001);
     assert_eq!(first["archived_count"], 1001);
@@ -94,17 +112,20 @@ async fn archive_round_trip_pins_segments_and_keeps_the_live_head() {
     let live = f.success(&["verify", "--db", "mast.db"]);
     assert_eq!(live["checkpoint_seq"], 1001);
     assert_eq!(live["checkpoint_hash_hex"], first["checkpoint_hash_hex"]);
-    assert_eq!(live["checked_count"], 3);
+    assert_eq!(live["checked_count"], 4);
+    assert_eq!(live["archive_sha256_hex"], first["archive_sha256_hex"]);
+    assert!(live["archived_at"].is_i64());
 
     assert!(
         !f.run(&["archive", "--out", "first", "--before-seq", "1003"])
             .status
             .success()
     );
+    f.assert_no_partial();
     assert_eq!(fs::read_to_string(&path).unwrap(), data);
     let second = f.success(&["archive", "--out", "second", "--older-than-days", "1"]);
     assert_eq!(second["from_seq"], 1002);
-    assert_eq!(second["to_seq"], 1003);
+    assert_eq!(second["to_seq"], 1004);
     let pinned = f.success(&[
         "verify-archive",
         "second",
@@ -112,11 +133,17 @@ async fn archive_round_trip_pins_segments_and_keeps_the_live_head() {
         first["checkpoint_hash_hex"].as_str().unwrap(),
         "--expected-start-seq",
         "1002",
+        "--expected-sha256",
+        second["archive_sha256_hex"].as_str().unwrap(),
+        "--expected-end-seq",
+        "1004",
     ]);
     assert_eq!(pinned["archive_sha256_hex"], second["archive_sha256_hex"]);
     for (option, value) in [
         ("--expected-prev-hash", "00".repeat(64)),
         ("--expected-start-seq", "1".into()),
+        ("--expected-sha256", "00".repeat(32)),
+        ("--expected-end-seq", "1003".into()),
     ] {
         assert!(
             !f.run(&["verify-archive", "second", option, &value])
@@ -125,11 +152,14 @@ async fn archive_round_trip_pins_segments_and_keeps_the_live_head() {
         );
     }
     assert_eq!(
-        f.success(&["archive", "--out", "empty", "--before-seq", "2000"])["archived_count"],
+        f.success(&["archive", "--out", "empty", "--older-than-days", "1"])["archived_count"],
         0
     );
     assert!(!f.0.join("empty").exists());
-    assert_eq!(f.success(&["verify"])["checked_count"], 1);
+    let latest = f.success(&["verify"]);
+    assert_eq!(latest["valid"], true);
+    assert_eq!(latest["checked_count"], 2);
+    assert_eq!(latest["archive_sha256_hex"], second["archive_sha256_hex"]);
     for invalid in [
         String::new(),
         data.replace("fixture", "changed"),
@@ -154,10 +184,74 @@ async fn tampering_before_or_after_a_checkpoint_aborts_archival_without_pruning(
                 .success()
         );
         assert!(!f.0.join("bad").exists());
+        f.assert_no_partial();
         let verify = f.run(&["verify"]);
         assert_eq!(verify.status.code(), Some(2));
         let report: Value = serde_json::from_slice(&verify.stdout).unwrap();
         assert_eq!(report["first_invalid_seq"], 3);
         assert_eq!(report["checked_count"], 3 - archived);
     }
+}
+
+#[tokio::test]
+async fn a_whole_line_prefix_fails_either_completeness_check() {
+    let f = Fixture::new(3, None).await;
+    let summary = f.success(&["archive", "--out", "out", "--before-seq", "3"]);
+    let data = fs::read_to_string(f.0.join("out")).unwrap();
+    fs::write(
+        f.0.join("prefix"),
+        data.split_inclusive('\n').next().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(f.success(&["verify-archive", "prefix"])["to_seq"], 1);
+    for (option, value) in [
+        ("--expected-end-seq", "2"),
+        (
+            "--expected-sha256",
+            summary["archive_sha256_hex"].as_str().unwrap(),
+        ),
+    ] {
+        let result = f.run(&["verify-archive", "prefix", option, value]);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_write_never_publishes_a_prefix() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let f = Fixture::new(500, None).await;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mast"));
+    cmd.current_dir(&f.0).env_clear().args([
+        "audit",
+        "archive",
+        "--out",
+        "out",
+        "--before-seq",
+        "500",
+    ]);
+    // Interrupt the child on a large write, after SQLite has opened the database.
+    // SAFETY: the child changes only its own file size limit, before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 131072,
+                rlim_max: 131072,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let partial = f.0.join(format!("out.partial.{}", child.id()));
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGXFSZ));
+    assert!(partial.metadata().unwrap().len() > 0);
+    assert!(!f.0.join("out").exists());
+    let live = f.success(&["verify"]);
+    assert_eq!(live["checked_count"], 500);
+    assert!(live["checkpoint_seq"].is_null());
 }

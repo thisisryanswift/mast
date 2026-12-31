@@ -866,8 +866,17 @@ pub enum AuditCutoff {
     BeforeTime(i64),
 }
 
+/// The latest checkpoint and all live rows in a single read transaction.
+#[async_trait]
+pub trait AuditSnapshot: Send {
+    fn checkpoint(&self) -> Option<&AuditCheckpoint>;
+    /// Ascending from the first stored row, including any overlap with the checkpoint.
+    async fn next_page(&mut self, limit: u32) -> MastResult<Vec<AuditEvent>>;
+}
+
 #[async_trait]
 pub trait AuditRepo: Send + Sync {
+    async fn audit_snapshot(&self) -> MastResult<Box<dyn AuditSnapshot>>;
     /// Appends a hash-chained event inside `BEGIN IMMEDIATE`, assigning
     /// `seq = last_seq + 1` and `event_hash = compute_audit_event_hash(seq, prev_hash, event)`.
     async fn append_audit_event(&self, event: NewAuditEvent) -> MastResult<AuditEvent>;
@@ -1127,6 +1136,8 @@ pub trait MfaTestSupport: Send + Sync {
 #[cfg(feature = "test-support")]
 #[async_trait]
 pub trait AuditTestSupport: Send + Sync {
+    async fn alter_archive_digest(&self) -> MastResult<()>;
+    async fn truncate_audit_after(&self, seq: i64) -> MastResult<()>;
     async fn alter_audit_reason(&self, seq: i64) -> MastResult<()>;
     async fn move_audit_event(&self, from: i64, to: i64) -> MastResult<()>;
 }

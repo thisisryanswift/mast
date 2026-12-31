@@ -995,6 +995,8 @@ export type AuditVerifyResponse = {
   head_hash_hex: string | null;
   checkpoint_seq?: number | null;
   checkpoint_hash_hex?: string | null;
+  archive_sha256_hex?: string | null;
+  archived_at?: number | null;
 };
 
 // §9 OIDC SSO

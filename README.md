@@ -38,7 +38,7 @@ MAST_ADMIN_PASSWORD=... cargo run -p mast -- init --username admin --display-nam
 # Serve MAST (embedded UI + API + MCP gateway + optional CONNECT MITM proxy)
 cargo run -p mast -- serve --bind 127.0.0.1:8443 --public-url http://localhost:8443 --proxy-bind 127.0.0.1:8446 --ca-dir ./ca
 
-# Verify the entire SQLite SHA-512 audit hash chain offline
+# Verify the live SHA-512 chain from genesis or the latest archive checkpoint
 cargo run -p mast -- audit verify --db ./mast.db
 
 # Sign in once, then manage the running instance without repeating the password or 2FA code
@@ -49,6 +49,29 @@ cargo run -p mast -- vault list
 cargo run -p mast -- logout
 ```
 `mast login --username <name>` signs in on the terminal instead. The session is kept in `~/.local/state/mast/sessions.json`, readable only by you. Scripts can skip it and set `MAST_USERNAME` and `MAST_PASSWORD`, or pass a session in `MAST_SESSION_COOKIE` along with its server in `MAST_SESSION_URL`. Servers on other machines must be reached over `https://`.
+
+### Archiving Audit Events
+
+Stop MAST before archiving. Choose a new output file on a filesystem that supports hard links.
+The command verifies and saves the oldest contiguous prefix, keeps at least the live head, and records
+a checkpoint and a new `audit.archived` Audit Event in the same transaction as pruning.
+
+```sh
+mast audit archive --db ./mast.db --out audit.jsonl --older-than-days 90 --vacuum
+mast audit verify --db ./mast.db
+
+# Use archive_sha256_hex and to_seq from a trusted copy of the archive summary
+mast audit verify-archive audit.jsonl --expected-sha256 "$SHA256" --expected-end-seq "$END_SEQ"
+```
+
+Use `--before-seq N` instead of the age cutoff to archive through at most `N-1`.
+If no rows qualify, no file is created. Optional `--vacuum` reclaims space after commit.
+Protect the JSONL files and keep the summaries and live heads separately.
+
+`mast audit verify` checks the live chain against the latest `audit_checkpoints` row and its matching
+Audit Event. Verify each archived file separately. An unsigned checkpoint helps detect an altered
+boundary, but a writer who can rewrite both the database and the chain can recompute the hashes.
+Checking the saved SHA-256 also catches a file cut short at a complete line.
 
 ### Shared / Team Vaults
 Vaults can be shared with other Users as `owner`, `editor`, or `member` (ADR-0006). Every User gets a hybrid `ML-KEM-768 + X25519` keypair sealed under their account password, so a `ram_locked` Team Vault is wrapped once per member: each member unlocks (or **Unlock & Approve**s) with **their own password**, and no vault password is ever shared. Owners manage members under **Vault → Members**; after removing someone, `POST /api/v1/vaults/:id/rotate-key` re-encrypts every Credential under a fresh Vault Key and re-wraps it for the remaining members.

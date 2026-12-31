@@ -6,7 +6,7 @@
 **Vocabulary:** See [`GLOSSARY.md`](../GLOSSARY.md)\
 **Decision Records:** [`docs/adr/0001`–`0006`](./adr/)
 
-This began as the pre-implementation blueprint. For exact requests and responses, [`api-contract.md`](./api-contract.md) is authoritative; for the exact schema, `crates/mast-store/migrations/`. These design targets are **not implemented yet**: MAST-owned `Ed25519 + ML-DSA-65` signatures and signed audit checkpoints, JSONL audit export, a direct TLS listener, `systemd-creds` sealing, Passkey PRF unlock, `age1pq1`-compatible Recovery Kit encoding (kits use MAST's own `mast-pq1-` key format), the lock-only token, and the SSH agent / command execution broker.
+This began as the pre-implementation blueprint. For exact requests and responses, [`api-contract.md`](./api-contract.md) is authoritative; for the exact schema, `crates/mast-store/migrations/`. These design targets are **not implemented yet**: MAST-owned `Ed25519 + ML-DSA-65` signatures and signed audit checkpoints, continuous JSONL audit export, a direct TLS listener, `systemd-creds` sealing, Passkey PRF unlock, `age1pq1`-compatible Recovery Kit encoding (kits use MAST's own `mast-pq1-` key format), the lock-only token, and the SSH agent / command execution broker.
 
 ---
 
@@ -80,11 +80,11 @@ See [ADR 0002](./adr/0002-post-quantum-cryptography-and-vault-locking.md). MAST 
 | Vault Key (`VK`) | 256-bit random symmetric key per Vault | 128-bit (Grover) | Wrapped per configured unseal mechanism in `vault_key_wrappers` |
 | Password KDF | `Argon2id` (memory-hard, tuned params stored per wrapper) → 256-bit KEK | 128-bit (Grover) | Used for RAM-Locked Vaults and user password hashing |
 | Key Derivation | `HKDF-SHA-512` (domain-separated 256-bit subkeys) | 128–256-bit | Distinct info labels per purpose |
-| Audit Hash Chain | `SHA-512` over canonical JSON + `prev_hash` | 256-bit | Verifiable offline via `mast audit verify` |
+| Audit Hash Chain | `SHA-512` over canonical JSON + `prev_hash` | 256-bit | Live verification via `mast audit verify`, offline JSONL via `mast audit verify-archive` |
 | Agent Bearer Tokens | 256-bit CSPRNG opaque token (`mast_ag_<prefix>_<secret>`), stored as `SHA-512` digest | 256-bit (Shor-immune) | Constant-time lookup by prefix + digest verification |
 | Transport TLS | `rustls` + `aws-lc-rs` with `X25519MLKEM768` (FIPS 203 hybrid) | Hybrid PQ KEX | Mandatory default for outbound MCP/HTTP clients, optional direct TLS, and Slice 3 CONNECT MITM |
 | Offline Recovery Kit & Exports | Hybrid `ML-KEM-768 + X25519` (`mast-pq1-` keys; `age1pq1` compatibility is a design target) wrapping 256-bit Vault Keys | Hybrid PQ KEM (HNDL-safe) | Protects offline backups and recovery kits against future quantum decryption |
-| MAST-Owned Signatures | Versioned signing trait targeting hybrid `Ed25519 + ML-DSA-65` (FIPS 204) | Hybrid PQ Sig | Used for signed audit checkpoints and recovery manifests |
+| MAST-Owned Signatures | Versioned signing trait targeting hybrid `Ed25519 + ML-DSA-65` (FIPS 204) | Hybrid PQ Sig | Planned for signed audit checkpoints and recovery manifests |
 | WebAuthn / Passkeys | Opaque COSE `alg` + public key blob (`webauthn-rs`) | Agile (ecosystem-bound) | Never derives long-term vault encryption keys from classical signatures; ready for COSE `ML-DSA` |
 | OpenSSH CA (Slice 3) | Ephemeral 5–15 min certs behind crypto-agile CA trait | Short TTL defeats HNDL | OpenSSH 10+ uses `mlkem768x25519-sha256` KEX; cert lifetime minimizes real-time Shor exposure |
 
@@ -125,8 +125,17 @@ event_hash = SHA-512(
 ```
 
 - Genesis row uses 64 zero bytes (`0x00 * 64`) as `prev_hash`.
-- `mast audit verify` replays the entire chain (and optional signed checkpoints) to detect truncation, deletion, reordering, or modification.
-- Argument logging is configurable per Service (`redaction_mode`: `keys_only` | `truncated_scrubbed`), which only ever stores the safe summary described in §6. Optional JSONL streaming export writes verified events to a configured path or sink.
+- Argument logging is configurable per Service (`redaction_mode`: `keys_only` | `truncated_scrubbed`) and stores only the safe summary described in §6.
+
+#### Offline archival and verification
+
+`mast audit archive` verifies and writes a contiguous prefix as canonical JSONL. It always retains the live head. A time cutoff stops at the first recent Audit Event even if later timestamps go backwards. A sequence cutoff is exclusive. The writer syncs a private partial file, publishes it by hard link without overwriting, removes the partial name and syncs the directory on Unix. A crash can leave a partial file or a complete file without a committed checkpoint. Check the database before retrying.
+
+One `BEGIN IMMEDIATE` transaction checks the previous checkpoint's live archive event, the new range, the row count and the hashes at the boundary. It inserts the checkpoint, deletes the prefix and appends a System `audit.archived` Audit Event to the live head. Its metadata contains `from_seq`, `to_seq`, `archived_count`, `checkpoint_hash_hex` and `archive_sha256_hex`. Failure rolls back all three writes. Optional `--vacuum` runs after commit and truncates the WAL.
+
+`mast audit verify` and `POST /api/v1/audit/verify` read one snapshot in bounded pages. Verification starts at genesis or at the latest checkpoint's SHA-512 boundary. It checks every live link, including the matching archive event. A checkpoint with no live rows fails verification and blocks appends. Archived files must be checked separately. Use `mast audit verify-archive` with the trusted file digest and end sequence. For consecutive files, also pass the preceding boundary hash and next sequence.
+
+The checkpoint is unsigned. Changing only the checkpoint or deleting a prefix and inserting a checkpoint cannot preserve a valid live chain without a matching archive event. The hashes are unkeyed. A database writer can rewrite the chain, and a valid suffix can be removed without breaking earlier links. Keep trusted live heads, sequence numbers and archive summaries outside the database to detect such changes.
 
 ---
 
@@ -373,7 +382,7 @@ CREATE TABLE notification_channels (
     updated_at      INTEGER NOT NULL
 ) STRICT;
 
--- 6. Tamper-Resistant Append-Only Audit Log
+-- 6. Live Audit Events and archived boundaries
 CREATE TABLE audit_events (
     seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
     id                  TEXT NOT NULL UNIQUE,
@@ -391,6 +400,14 @@ CREATE TABLE audit_events (
     sanitized_meta_json TEXT NOT NULL DEFAULT '{}',
     prev_hash           BLOB NOT NULL,             -- 64 bytes (SHA-512)
     event_hash          BLOB NOT NULL UNIQUE       -- 64 bytes (SHA-512)
+) STRICT;
+
+CREATE TABLE audit_checkpoints (
+    seq             INTEGER PRIMARY KEY CHECK (seq > 0),
+    event_hash      BLOB NOT NULL CHECK (length(event_hash) = 64),
+    archived_count  INTEGER NOT NULL CHECK (archived_count > 0),
+    archive_sha256  BLOB NOT NULL CHECK (length(archive_sha256) = 32),
+    archived_at     INTEGER NOT NULL
 ) STRICT;
 ```
 
@@ -567,7 +584,9 @@ mast/
 - `mast serve` — Run the HTTP/MCP gateway + embedded Web UI (plus optional Slice 3 CONNECT proxy listener).
 - `mast init` — Bootstrap initial admin User, host sealed keyfile, and offline hybrid PQ Recovery Kit.
 - `mast login` / `mast logout` / `mast whoami` — Keep a User session for later commands in a `0600` file. `--browser` has it approved in the Web UI over a PKCE-bound handoff, for Passkeys, SSO and headless machines.
-- `mast audit verify` — Verify the entire SQLite `SHA-512` audit hash chain offline.
+- `mast audit verify` — Verify the live SHA-512 chain and report the latest archive checkpoint.
+- `mast audit archive --out FILE (--older-than-days D | --before-seq N) [--vacuum]` — Archive a verified prefix offline.
+- `mast audit verify-archive FILE [--expected-sha256 HEX] [--expected-end-seq N] [--expected-prev-hash HEX] [--expected-start-seq N]` — Check one file against trusted archive values.
 - `mast vault list | create | unlock | lock | panic-lock` — Manage and lock Vaults on a running MAST instance.
 - `mast service` / `mast agent` / `mast bundle` — Manage Services and OAuth 2.1 enrollments, Agents and their tokens, and curated MCP Bundles.
 - `mast grant set` — Create or replace a Grant, optionally from a Grant Preset (`--preset`, `--new-only` for uncovered MCP tools). `--dry-run` prints the effective decision per tool, the changes and a plan digest. A plan that allows calls, drops rules or restores a revoked Grant is confirmed on the terminal, or applied unattended with `--plan-digest <digest>`, which aborts if planning again gives anything else.

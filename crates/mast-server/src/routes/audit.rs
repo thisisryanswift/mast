@@ -3,11 +3,11 @@
 use axum::Json;
 use axum::extract::{Query, State};
 use mast_core::*;
-use mast_crypto::{AuditChainVerifier, AuditVerificationReport};
 use mast_store::{AuditListFilter, AuditRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::audit_verify::{StoreAuditVerification, verify_store_audit_chain};
 use crate::auth::AuthUser;
 use crate::dto::audit_dto;
 use crate::error::{ApiError, ApiResult};
@@ -80,54 +80,6 @@ pub async fn list(
         "events": events.iter().map(audit_dto).collect::<Vec<_>>(),
         "next_before_seq": next_before_seq,
     })))
-}
-
-#[derive(serde::Serialize)]
-pub struct StoreAuditVerification {
-    #[serde(flatten)]
-    pub report: AuditVerificationReport,
-    pub checkpoint_seq: Option<i64>,
-    pub checkpoint_hash_hex: Option<String>,
-}
-
-/// Both the management API and offline CLI verify just the live segment.
-pub async fn verify_store_audit_chain(store: &dyn AuditRepo) -> MastResult<StoreAuditVerification> {
-    let checkpoint = store.latest_audit_checkpoint().await?;
-    let checkpoint_seq = checkpoint.as_ref().map(|cp| cp.seq);
-    let checkpoint_hash_hex = checkpoint.as_ref().map(|cp| hex::encode(&cp.event_hash));
-    let mut cursor = checkpoint_seq.unwrap_or(0);
-    let mut verifier = match checkpoint {
-        Some(cp) => AuditChainVerifier::from_checkpoint(cp.seq, cp.event_hash)?,
-        None => AuditChainVerifier::from_genesis(),
-    };
-    let report = if let Some(seq) = store.min_audit_seq().await?.filter(|seq| *seq <= cursor) {
-        // A keyset scan alone would skip a reinserted archived row.
-        AuditVerificationReport {
-            valid: false,
-            checked_count: 1,
-            first_invalid_seq: Some(seq),
-            head_hash_hex: None,
-        }
-    } else {
-        'pages: loop {
-            let events = store.list_audit_events_after_seq(cursor, 1000).await?;
-            if events.is_empty() {
-                break;
-            }
-            for event in events {
-                if !verifier.push(&event) {
-                    break 'pages;
-                }
-                cursor = event.seq;
-            }
-        }
-        verifier.finish()
-    };
-    Ok(StoreAuditVerification {
-        report,
-        checkpoint_seq,
-        checkpoint_hash_hex,
-    })
 }
 
 pub async fn verify(

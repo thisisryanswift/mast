@@ -390,7 +390,7 @@ variants! {
     SetupCompleted UserPqKeyCreated LoggedIn OidcLoggedIn PasswordLoginDenied
     PasswordOnlyLoginDenied OidcLoginDenied AgentTokenDenied StepUpVerified StepUpFailed
     PasswordChanged PasswordChangeFailed PasskeyRegistered PasskeyDeleted CliLoginApproved
-    CliLoginDenied MfaEnrolled MfaDisabled MfaDisabledOffline UserMfaResetByAdmin MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
+    AuditArchived CliLoginDenied MfaEnrolled MfaDisabled MfaDisabledOffline UserMfaResetByAdmin MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
     RecoveryCodeUsed RecoveryCodesRegenerated InviteCreated InviteDeleted UserRegistered UserUpdated
     AgentCreated AgentUpdated AgentDeleted AgentTokenCreated AgentTokenRevoked VaultCreated VaultUpdated
     VaultDeleted VaultLocked VaultUnlocked VaultUnlockFailed VaultUnlockedForApproval
@@ -1320,6 +1320,30 @@ fn vaults(w: &World, seen: &mut BTreeSet<&'static str>) {
 }
 
 fn offline(w: &World, seen: &mut BTreeSet<&'static str>) {
+    check(
+        seen,
+        AuditRecord::AuditArchived {
+            from_seq: 4,
+            to_seq: 8,
+            archived_count: 5,
+            checkpoint_hash_hex: &"ab".repeat(64),
+            archive_sha256_hex: &"cd".repeat(32),
+        },
+        (
+            "audit.archived",
+            Info,
+            "Audit Events archived",
+            Scope {
+                actor: Some(("system", None)),
+                ..Scope::default()
+            },
+            json!({
+                "from_seq": 4, "to_seq": 8, "archived_count": 5,
+                "checkpoint_hash_hex": "ab".repeat(64),
+                "archive_sha256_hex": "cd".repeat(32),
+            }),
+        ),
+    );
     let cli = |owner| Scope {
         actor: Some(("system", Some("mast-cli"))),
         owner: Some(owner),

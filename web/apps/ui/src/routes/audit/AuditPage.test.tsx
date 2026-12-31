@@ -51,6 +51,24 @@ describe("Audit Log", () => {
     expect(api.listAudit).toHaveBeenLastCalledWith(expect.objectContaining({ event_type: undefined, exclude_event_types: undefined }));
   });
 
+  it("includes Agent, Bundle, authentication, notification and archival events in the filter", async () => {
+    const api = stubApi({ ...lookups, listAudit: async () => empty });
+    renderWithApi(<AuditPage />, api);
+    await screen.findByText(/No Audit Events/);
+    const filter = screen.getByLabelText<HTMLSelectElement>("Event");
+    const groups = Array.from(filter.options, (option) => option.value.split(","));
+    for (const group of groups) expect(group.length).toBeLessThanOrEqual(32);
+    expect(groups.flat()).toEqual(expect.arrayContaining([
+      "notification.channel_created", "notification.channel_deleted", "notification.delivery_failed",
+      "oauth.inbound_client_registered", "oauth.inbound_authorized", "oauth.inbound_token_issued",
+      "auth.pq_key_created", "cli_login_approved", "cli_login_denied", "audit.archived",
+    ]));
+    await userEvent.selectOptions(filter, screen.getByRole("option", { name: "Agents & Bundles" }));
+    expect(api.listAudit).toHaveBeenLastCalledWith(expect.objectContaining({
+      event_type: "agent.created,agent.updated,agent.deleted,agent.token_created,agent.token_revoked,bundle.created,bundle.updated,bundle.deleted",
+    }));
+  });
+
   it("resolves Users separately from Agents and expands sanitized details from the keyboard", async () => {
     const api = stubApi({
       ...lookups,
@@ -71,6 +89,36 @@ describe("Audit Log", () => {
     await userEvent.keyboard(" ");
     expect(button).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByLabelText("Sanitized metadata")).not.toBeInTheDocument();
+  });
+
+  it("resolves other Users' Agents and preserves available filters when one Vault fails", async () => {
+    const api = stubApi({
+      ...lookups,
+      listVaults: async () => ({ vaults: [vault(), vault({ id: "unavailable" })] }),
+      listServices: async (id: string) => {
+        if (id === "unavailable") throw new Error("Unavailable");
+        return lookups.listServices();
+      },
+      directory: async () => ({
+        users: [],
+        agents: [
+          { id: "01AG", slug: "build", display_name: "Build", owner_username: "operator" },
+          { id: "02AG", slug: "build", display_name: "Build", owner_username: "alice" },
+        ],
+      }),
+      listAudit: async () => ({
+        events: [{ ...entry, actor_kind: "agent", actor_id: "02AG" }],
+        next_before_seq: null,
+      }),
+    });
+    renderWithApi(<AuditPage />, api);
+    expect(await screen.findByText(/Some Services could not be loaded/)).toBeInTheDocument();
+    expect(screen.getByText("@alice/build", { selector: "span" })).toBeInTheDocument();
+    const agents = screen.getByLabelText<HTMLSelectElement>("Agent");
+    expect(Array.from(agents.options, (option) => option.text)).toEqual(["All agents", "build", "@alice/build"]);
+    await userEvent.selectOptions(agents, "@alice/build");
+    await userEvent.selectOptions(screen.getByLabelText("Service"), "personal/github");
+    expect(api.listAudit).toHaveBeenLastCalledWith(expect.objectContaining({ agent_id: "02AG", service_id: "01SVC" }));
   });
 
   it("keeps the ledger and other lookups usable when the directory is unavailable", async () => {
@@ -116,6 +164,7 @@ describe("Audit Log", () => {
       ...lookups, listAudit: async () => empty,
       verifyAudit: async () => ({
         valid, checked_count: 2, first_invalid_seq: valid ? null : 11517,
+        archive_sha256_hex: "c".repeat(64), archived_at: entry.occurred_at,
         checkpoint_seq: 11515, checkpoint_hash_hex: checkpoint, head_hash_hex: entry.event_hash_hex,
       }),
     });
@@ -125,6 +174,8 @@ describe("Audit Log", () => {
     expect(screen.getByText("Audit chain valid")).toBeInTheDocument();
     expect(screen.getByText(/since archive checkpoint #11,515/)).toBeInTheDocument();
     expect(screen.getByTitle(checkpoint)).toBeInTheDocument();
+    expect(screen.getByText(/Archive SHA-256/)).toBeInTheDocument();
+    expect(screen.getByText("c".repeat(64))).toBeInTheDocument();
     valid = false;
     await userEvent.click(button);
     expect(screen.getByRole("alert")).toHaveTextContent("11,517");

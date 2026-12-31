@@ -629,11 +629,36 @@ type NotificationChannelDto = {
   Each is a comma-separated list of 1–32 names matching `[a-z0-9._-]{1,128}`.
   Empty items or invalid lists return `422 validation_error`. All filters apply together, so exclusions win.
 - `POST /api/v1/audit/verify`
-  Response `200 OK`: `{ "valid": boolean, "checked_count": number, "first_invalid_seq": number | null, "head_hash_hex": string | null, "checkpoint_seq": number | null, "checkpoint_hash_hex": string | null }`
-  Verification starts after the latest archive checkpoint or at genesis when both checkpoint fields are null.
-  `checked_count` counts live Audit Events through the first failure. `head_hash_hex` is null if no live event verified.
-  Verify archived segments separately with `mast audit verify-archive`. Compare the reported SHA-256 and final sequence
-  with a trusted archive summary to detect replacement or the removal of a valid suffix.
+  Returns `200 OK` with the following fields even when verification detects a broken chain.
+
+```ts
+type AuditVerifyResponse = {
+  valid: boolean;
+  checked_count: number;
+  first_invalid_seq: number | null;
+  head_hash_hex: string | null;
+  checkpoint_seq: number | null;
+  checkpoint_hash_hex: string | null;
+  archive_sha256_hex: string | null;
+  archived_at: number | null; // Unix milliseconds
+};
+```
+
+Verification reads the instance-wide live segment in one SQLite snapshot, independent of list filters.
+Without a checkpoint the last four fields are null and verification starts at genesis.
+Otherwise the latest row in `audit_checkpoints` supplies the last archived sequence and its SHA-512 hash,
+the SHA-256 of the entire JSONL file and the time of archival. The first live sequence must follow that
+checkpoint. A matching System `audit.archived` Audit Event must be present in the verified live chain.
+
+`checked_count` includes the first broken link, if any. `head_hash_hex` is the last successfully checked
+live hash or null. A missing archive event or empty live segment after a checkpoint gives `valid: false`
+and `first_invalid_seq: checkpoint_seq + 1` unless a specific link failure was found first.
+
+The offline `mast audit archive` command writes the archive and records its checkpoint. Neither this
+endpoint nor `mast audit verify` reads that file. Use `mast audit verify-archive FILE --expected-sha256 HEX --expected-end-seq N`
+with the saved `archive_sha256_hex` and `to_seq` to check the exact file and detect a missing suffix.
+The checkpoint is unsigned. Its matching event detects a substituted checkpoint under an unchanged chain.
+Anyone able to rewrite both can recompute the hashes. Keep trusted archive summaries and live heads separately.
 
 ```ts
 type AuditEventDto = {

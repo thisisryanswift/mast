@@ -22,6 +22,22 @@ pub struct AuditArchiveSummary {
     pub archive_sha256: Vec<u8>,
 }
 
+impl AuditArchiveSummary {
+    /// A valid prefix can still be incomplete. Compare against trusted values saved at archival.
+    pub fn check_completion(&self, sha256: Option<&str>, end_seq: Option<i64>) -> MastResult<()> {
+        if sha256.is_some_and(|hash| !hex::encode(&self.archive_sha256).eq_ignore_ascii_case(hash))
+        {
+            return Err(MastError::Validation("archive SHA-256 mismatch".into()));
+        }
+        if end_seq.is_some_and(|seq| seq != self.to_seq) {
+            return Err(MastError::Validation(
+                "archive end sequence mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn as_hex<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&hex::encode(bytes))
 }
