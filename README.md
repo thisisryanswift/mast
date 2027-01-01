@@ -1,175 +1,406 @@
 # MAST — Managed Access, Secrets, and Trust
 
-A self-hosted **capability broker, encrypted secret vault, and central MCP OAuth 2.1 gateway** for AI agents — built as a single **Rust** binary (`crates/`) with an embedded **TypeScript** mobile-first PWA (`web/apps/ui`) and SQLite storage.
+[![CI](https://github.com/thisisryanswift/mast/actions/workflows/ci.yml/badge.svg)](https://github.com/thisisryanswift/mast/actions/workflows/ci.yml)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
 
-Agents never hold your long-lived API keys, OAuth refresh tokens, passwords, or SSH keys. MAST keeps Credentials encrypted at rest in lockable Vaults and brokers every MCP tool call, HTTP API request, short-lived OpenSSH certificate, and break-glass login through a fail-closed Policy Engine, just-in-time human approvals, and a `SHA-512` hash-chained Audit Log.
+**Let AI agents use your tools, APIs, and servers without handing them your keys.**
 
----
+An agent that can open a GitHub issue often holds a token that can do far more. That token sits in plaintext in a `.env` file or an MCP config, and every prompt injection, log line, and leaked transcript is a chance to lose it.
 
-## Screenshots
+MAST sits between your agents and everything they call. It keeps the real Credentials encrypted, gives each Agent a revocable token of its own, and decides call by call what goes through: **allow**, **ask me first**, or **deny**.
 
-| Services Workbench | Vaults & Lock Boundaries |
-| --- | --- |
-| ![Services workbench](docs/screenshots/services.png) | ![Vaults workbench](docs/screenshots/vaults.png) |
+You run it yourself: one Rust binary, one SQLite file, and an embedded web app that installs on your phone for approvals.
 
-| Agents & Revocable Tokens | SHA-512 Hash-Chained Audit Log |
-| --- | --- |
-| ![Agents workbench](docs/screenshots/agents.png) | ![Audit log workbench](docs/screenshots/audit.png) |
+[How it works](#how-it-works) · [Quickstart](#quickstart) · [Connect an Agent](#connect-your-first-agent) · [Reference](#endpoint--integration-reference) · [Threat model](#threat-model--security-boundaries) · [For AI agents & contributors](#for-ai-agents--contributors)
 
-<details>
-<summary>Inbound MCP OAuth 2.1 Agent consent screen</summary>
+![Services page: a Billing HTTP API Service with its MAST endpoint, a masked stored Credential, and its allowed hosts](docs/screenshots/services.png)
 
-![Inbound OAuth 2.1 consent](docs/screenshots/oauth-consent.png)
+## Why not a `.env` file or a secret manager?
 
-</details>
+A secret manager protects a key until the agent asks for it. After that, the agent has the key. MAST hands out the *capability* and keeps the key.
 
----
+| | `.env` / MCP config | Secret manager | MAST |
+| --- | --- | --- | --- |
+| Encrypted at rest | No | Yes | Yes |
+| Agent never sees the upstream key | No | No | Yes, except [opt-in checkout](#what-you-get) |
+| Limits *which calls* the agent can make | No | No | Yes, per tool, HTTP path, or SSH principal |
+| Asks you before a risky call | No | No | Yes, for MCP tools and login checkouts |
+| Cut off one agent without rotating upstream keys | No | Only if it has not read them yet | Yes |
 
-## Core Capabilities
+## How it works
 
-- **Capability brokering over raw secrets:** Broker remote MCP servers (`mcp_remote`), outbound HTTP APIs (`http_upstream` via reverse proxy or optional HTTPS CONNECT MITM proxy with RFC 3986 canonicalization and SSRF egress guards), short-lived Ed25519 OpenSSH user certificates (`ssh_target`), and strictly opt-in break-glass logins (`generic_secret`).
-- **Post-quantum-agile cryptography:** 256-bit `XChaCha20-Poly1305` envelope encryption with AAD binding and versioned `suite_id`, `Argon2id` KEKs, per-Vault lock policies (`auto_unlock` vs `ram_locked` + Panic Lock), hybrid `ML-KEM-768 + X25519` offline Recovery Kits and Shared Vault wrappers, `SHA-512` hash-chained Audit Events, opaque 256-bit Agent tokens, and `rustls` + `aws-lc-rs` (`X25519MLKEM768`).
-- **Central MCP OAuth 2.1 gateway & Inbound OAuth 2.1 AS:** Authenticate each remote MCP once (RFC 9728 / RFC 8414 / RFC 7591 DCR + PKCE + RFC 9207 `iss`, CIMD, static OAuth clients, singleflight refresh rotation), expose `/mcp/<vault>/<service>` and curated `/mcp/bundles/<slug>` endpoints with deterministic `allow` / `ask` / `deny` Policy Rules, and let OAuth-only MCP clients authenticate directly to MAST via `/.well-known/oauth-authorization-server`.
-- **Just-in-time (JIT) human approvals:** High-privilege calls pause briefly for instant 1-turn approval before falling back to a durable pending ticket, sending fire-and-forget alerts (`ntfy`, Matrix, Slack, HMAC-SHA-512 webhooks) to MAST's Passkey step-up PWA — with exact canonical argument inspection, hidden-character warnings, and one-step **Unlock & Approve** for RAM-locked Vaults.
-- **Multi-user, OIDC SSO, Shared Vaults & `@mast/sdk`:** Admin-issued single-use invites, Passkeys + TOTP 2FA, optional external OIDC SSO (`--oidc-config`), per-User PQ-wrapped Shared Vaults (no shared vault passwords), opt-in cross-user Grants, and a zero-dependency TypeScript SDK (`web/packages/sdk`).
+```mermaid
+flowchart LR
+    A["Agent<br/>(holds only a mast_ag_ token)"] -->|"MCP, HTTP, or SSH request"| G{"Grant +<br/>Policy Rules"}
+    G -->|"allow"| B["Broker<br/>(adds the real Credential)"]
+    G -->|"ask"| J["Approval Request<br/>(you approve on your phone)"]
+    G -->|"deny"| X["Refused"]
+    J -->|"approved"| B
+    J -->|"denied or expired"| X
+    V[("Encrypted Vault")] -.->|"Credential"| B
+    B --> U["Service<br/>(MCP server, API, SSH host)"]
+    B -.-> L[("SHA-512 Audit Log")]
+    X -.-> L
+```
 
----
+1. A **Vault** is an encrypted container with its own key and lock policy. It holds Services and their Credentials.
+2. A **Service** is one thing your agents can reach: a remote MCP server, an HTTP API, an SSH host group, or a stored login.
+3. An **Agent** is an identity for one AI client or worker. It authenticates with its own revocable token.
+4. A **Grant** connects an Agent to a Service. Its **Policy Rules** mark each capability `allow`, `ask`, or `deny`. Anything unmatched is denied by default.
+5. An `ask` rule creates an **Approval Request**. MAST holds the call open while you review the exact arguments. Approve in time and the Agent gets its result in the same turn.
+6. Every outcome, including refusals, becomes an **Audit Event** in a hash-chained log.
 
-## Self-Hosting in 5 Minutes
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/vaults.png" alt="Vaults page showing lock status, members, and Recovery Kit export"><br><sub><b>Vaults.</b> Each has its own lock policy, members, and offline Recovery Kit.</sub></td>
+    <td width="50%"><img src="docs/screenshots/agents.png" alt="Agents page showing an Agent, its tokens, and its Grants"><br><sub><b>Agents.</b> Mint and revoke tokens, and see what each Agent may reach.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/audit.png" alt="Audit Log page with filters, event details, and chain verification"><br><sub><b>Audit Log.</b> Filter events and verify the whole chain in one click.</sub></td>
+    <td width="50%"><img src="docs/screenshots/oauth-consent.png" alt="OAuth consent page where a User picks the Agent that an MCP client acts as"><br><sub><b>OAuth consent.</b> MCP clients can sign in to MAST and act as an Agent you pick.</sub></td>
+  </tr>
+</table>
 
-### Option A: Prebuilt Container Image (GHCR)
+## What you get
 
-Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry on every tagged release:
+- **MCP gateway.** Connect each remote MCP server to MAST once, with OAuth 2.1 or a static key. Your Agents then share that connection under their own rules, and denied tools never appear in their tool list.
+- **Bundles.** Combine selected Services behind one MCP URL. Tools appear as `<tool_prefix>__<tool>`.
+- **OAuth sign-in for MCP clients.** Clients that only speak OAuth can authenticate to MAST itself, so there is no token to paste.
+- **HTTP proxy.** Call APIs through a plain reverse proxy, or point unmodified SDKs and CLIs at the optional HTTPS `CONNECT` (MITM) proxy. Rules match on method and path. Private networks are blocked unless an Admin allows them.
+- **SSH certificates.** A built-in Ed25519 CA signs OpenSSH user certificates that last 1 to 15 minutes, so no long-lived SSH key is handed out.
+- **Generic logins.** Store usernames and passwords. An Agent can check one out in plaintext only if you opt that login in *and* its rules allow or you approve it.
+- **Just-in-time approvals.** Get alerts through `ntfy`, Matrix, Slack, or signed webhooks, then confirm with a Passkey, TOTP code, or password. Approve one call, a short window of matching calls (a **Lease**), or from now on.
+- **Vault locking.** `auto_unlock` Vaults open at boot for unattended Agents. `ram_locked` Vaults stay sealed until you unlock them, and **Panic Lock** wipes their keys from memory at once.
+- **Post-quantum encryption.** `XChaCha20-Poly1305` envelopes with 256-bit keys, hybrid `ML-KEM-768 + X25519` for Recovery Kits and sharing, and `X25519MLKEM768` offered on outbound TLS.
+- **Multiple Users.** Invites, Passkeys, TOTP, optional OIDC SSO, and Shared Vaults that each member unlocks with their own password ([ADR-0006](docs/adr/0006-shared-team-vaults.md)).
+- **Tamper-evident Audit Log.** A SHA-512 hash chain you can verify live or export for offline verification.
+
+> [!IMPORTANT]
+> Approvals cover MCP calls and login checkouts. HTTP proxy and SSH Services do not support them yet: an `ask` rule there is refused with `403`, so use `allow` or `deny`.
+
+## Quickstart
+
+### 1. Start MAST
+
+**Try it locally with Docker** (Podman takes the same arguments):
 
 ```sh
 docker run -d --name mast \
   -p 127.0.0.1:8443:8443 \
   -v mast-data:/data \
-  -e MAST_PUBLIC_URL=https://mast.example.com \
+  -e MAST_PUBLIC_URL=http://localhost:8443 \
   --read-only --tmpfs /tmp \
-  --security-opt no-new-privileges:true \
-  --cap-drop ALL \
+  --cap-drop ALL --security-opt no-new-privileges:true \
   ghcr.io/thisisryanswift/mast:v1.0.0
 ```
 
-Or use the included [`docker-compose.yml`](docker-compose.yml) (replace `build:` with `image: ghcr.io/thisisryanswift/mast:v1.0.0` or build locally with `docker compose up -d --build`).
+Open [http://localhost:8443](http://localhost:8443) and create the first Admin. MAST serves plain HTTP on port `8443`; HTTPS comes from your reverse proxy in step 2.
 
-### Option B: Prebuilt Binary (GitHub Releases)
+> [!WARNING]
+> Until the first Admin exists, anyone who can reach MAST can claim it. Finish setup before you expose it to a network.
 
-Download the tarball for your platform (`linux-x86_64`, `linux-aarch64`, or `darwin-arm64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/thisisryanswift/mast/releases), verify the checksum, and start MAST:
+<details>
+<summary><b>Docker Compose</b></summary>
+
+From a clone of this repository, build and start the included [`docker-compose.yml`](docker-compose.yml):
 
 ```sh
-sha256sum -c --ignore-missing SHA256SUMS.txt
-tar -xzf mast-v1.0.0-x86_64-unknown-linux-gnu.tar.gz
-./mast-v1.0.0-x86_64-unknown-linux-gnu/mast serve \
-  --bind 127.0.0.1:8443 \
-  --public-url https://mast.example.com \
-  --db ./mast.db \
-  --host-key ./mast-host.key
+docker compose up -d --build
 ```
 
-Open `MAST_PUBLIC_URL` in your browser to complete first-run admin setup.
+To run the published image instead, set `image: ghcr.io/thisisryanswift/mast:v1.0.0`, delete the `build:` block, and run `docker compose up -d`.
 
-### TLS Reverse Proxy (Required for Passkeys & Remote Access)
+</details>
 
-MAST binds to loopback (`127.0.0.1:8443`) by default and expects a TLS-terminating reverse proxy in front. Always set `MAST_PUBLIC_URL` to the exact `https://` origin you open in the browser (WebAuthn Passkeys require a DNS name and HTTPS; `http://localhost:8443` also works for local evaluation).
+<details>
+<summary><b>Prebuilt binary (Linux x86_64 / arm64, macOS arm64)</b></summary>
 
-**Caddy example:**
+Download from [GitHub Releases](https://github.com/thisisryanswift/mast/releases), check the hash, and run:
+
+```sh
+VERSION=v1.0.0
+TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+BASE=https://github.com/thisisryanswift/mast/releases/download/$VERSION
+
+curl -fLO "$BASE/mast-$VERSION-$TARGET.tar.gz"
+curl -fLO "$BASE/SHA256SUMS.txt"
+sha256sum -c --ignore-missing SHA256SUMS.txt   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+tar -xzf "mast-$VERSION-$TARGET.tar.gz"
+
+"./mast-$VERSION-$TARGET/mast" serve --public-url http://localhost:8443
+```
+
+This creates `mast.db` and `mast-host.key` in the current directory. The Linux builds need glibc; on musl systems such as Alpine, use the container.
+
+</details>
+
+<details>
+<summary><b>systemd or rootless Podman Quadlet</b></summary>
+
+- [`deploy/systemd/mast.service`](deploy/systemd/mast.service): hardened native unit
+- [`deploy/quadlet/mast.container`](deploy/quadlet/mast.container): rootless Podman Quadlet unit
+
+Install steps are in the comments at the top of each file.
+
+</details>
+
+### 2. Put it behind HTTPS
+
+To reach MAST from your phone or another machine, add a TLS reverse proxy. With Caddy, this is the whole config:
+
 ```caddyfile
 mast.example.com {
     reverse_proxy 127.0.0.1:8443
 }
 ```
 
-**Additional deployment templates:**
-- **Rootless Podman Quadlet:** [`deploy/quadlet/mast.container`](deploy/quadlet/mast.container)
-- **Native systemd unit:** [`deploy/systemd/mast.service`](deploy/systemd/mast.service)
-- **Persistent MITM Root CA:** When enabling `--proxy-bind`, the CONNECT proxy Root CA is persisted in `--ca-dir` (`MAST_CA_DIR`, default `<db dir>/ca`: `mast-proxy-ca.crt` + `0600` `mast-proxy-ca.key`), so clients trust it once. Back it up alongside your database, host key, and offline Recovery Kits.
+Then restart MAST with `MAST_PUBLIC_URL=https://mast.example.com`. It must match the address in your browser exactly, because:
 
----
+- **Passkeys** are bound to that domain. Browsers allow them only over HTTPS on a DNS name, or on `localhost`.
+- **OAuth callbacks** for upstream Services go to `<MAST_PUBLIC_URL>/oauth/callback`. Without HTTPS, use the **Paste redirect URL** option when you connect a Service.
 
-## Local Development & Live Demo
+Passkeys you register on `localhost` do not carry over to the new domain.
 
-Prerequisites: Rust toolchain (`cargo`), Node.js 22+, and `pnpm`.
+### 3. Back it up
 
-```sh
-# 1. Build the embedded TypeScript Web UI
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
+Everything lives in the `/data` volume, or next to your database file. Stop MAST before you copy it:
 
-# 2. Run the full automated end-to-end demo smoke test (OAuth 2.1 DCR, Vault locking,
-#    PQ Recovery Kit, MCP allow/deny/ask JIT + ntfy alerts, Panic Lock, audit verify)
-./scripts/demo.sh --smoke
+| Path in the container | What it is |
+| --- | --- |
+| `/data/mast.db` | All state, with Credentials encrypted |
+| `/data/mast-host.key` | Unseals `auto_unlock` Vaults at boot |
+| `/data/ca/` | Root CA for the `CONNECT` proxy, if you enabled it |
 
-# 3. Or launch the interactive live demo (MAST UI + mock OAuth 2.1 MCP + mock ntfy)
-./scripts/demo.sh
-```
+Export a **Recovery Kit** for each Vault and keep it and its secret key offline. A kit recovers a Vault's key, not its data, so you still need the database backup. Anyone who has both the database and the host key can open your `auto_unlock` Vaults, so protect those backups accordingly.
 
-In interactive mode, open [http://localhost:8443](http://localhost:8443) (`localhost` enables browser WebAuthn Passkeys without TLS).
+## Connect your first Agent
 
----
-
-## CLI Overview
+You can do all of this in the web app. To use the CLI instead, get the `mast` binary from the prebuilt download above; it is both server and client. This example adds an MCP server:
 
 ```sh
-# Bootstrap an admin user and default personal Vault non-interactively
-MAST_ADMIN_PASSWORD=... mast init --username admin --display-name "Admin" --password-env MAST_ADMIN_PASSWORD
-
-# Serve MAST (embedded UI + API + MCP gateway + optional CONNECT MITM proxy)
-mast serve --bind 127.0.0.1:8443 --public-url http://localhost:8443 --proxy-bind 127.0.0.1:8446 --ca-dir ./ca
-
-# Sign in via browser (Passkey, password, or OIDC SSO) and manage a running instance
 export MAST_URL=https://mast.example.com
-mast login --browser
-mast whoami
-mast vault list
-mast logout
+mast login                                  # approve in your browser
 
-# Verify the live SHA-512 audit chain from genesis or the latest archive checkpoint
-mast audit verify --db ./mast.db
+# Add an MCP server that uses a static API key
+export TICKETS_TOKEN=...                    # the real upstream key; only MAST stores it
+mast service add --vault personal --slug tickets --name "Tickets" \
+  --upstream-url https://mcp.example.com/mcp \
+  --auth-mode static_bearer --secret-env TICKETS_TOKEN
+mast service sync-tools --vault personal tickets
+
+# Create an Agent. Preview a safe set of rules, then apply it
+mast agent create --slug laptop --name "Laptop"
+mast grant set --agent laptop --vault personal --service tickets --preset read-ask --dry-run
+mast grant set --agent laptop --vault personal --service tickets --preset read-ask
+
+# Mint its token (shown once)
+mast agent mint-token laptop --label laptop --expires-days 90
 ```
 
-`mast login --username <name>` signs in on the terminal instead. Sessions are stored in `~/.local/state/mast/sessions.json` (`0600`). Automation scripts can set `MAST_USERNAME`/`MAST_PASSWORD` or `MAST_SESSION_COOKIE` + `MAST_SESSION_URL`; remote servers require `https://`.
+For an OAuth MCP server, leave out `--auth-mode` and `--secret-env`, run `mast service oauth-start --vault personal tickets`, and open the URL it prints. MAST syncs the tools once you approve. This needs the HTTPS setup from step 2.
 
-### Archiving Audit Events
+Then point your MCP client at MAST. Key names vary by client; this is the common shape:
 
-Stop MAST before archiving and write to a new file on a filesystem supporting hard links. Archiving verifies and exports the oldest contiguous prefix, retains at least the live head, and commits a checkpoint plus an `audit.archived` Audit Event atomically with pruning:
+```json
+{
+  "mcpServers": {
+    "tickets": {
+      "type": "http",
+      "url": "https://mast.example.com/mcp/personal/tickets",
+      "headers": { "Authorization": "Bearer mast_ag_..." }
+    }
+  }
+}
+```
+
+If your client supports OAuth, give it only the `url`. It registers with MAST, and you pick which Agent it acts as. Those tokens last 24 hours.
+
+## Endpoint & integration reference
+
+Paths are relative to `MAST_PUBLIC_URL`. `<vault>`, `<service>`, and `<slug>` are slugs; `:id` is a Service ID, which a User finds with `mast service list --vault <vault> --json`.
+
+### Agent endpoints
+
+All of these take `Authorization: Bearer mast_ag_...`.
+
+| Method and path | Purpose | Policy Rule capability |
+| --- | --- | --- |
+| `POST\|GET\|DELETE /mcp/<vault>/<service>` | MCP over Streamable HTTP | tool name, `prompt:<name>`, `resource:<uri>` |
+| `GET /mcp/<vault>/<service>/sse`, `POST /mcp/<vault>/<service>/messages` | MCP over legacy SSE | same as above |
+| `/mcp/u/<user>/<vault>/<service>` | Same, for a Service in a named User's Vault | same as above |
+| `POST /mcp/bundles/<slug>`, `POST /mcp/u/<user>/bundles/<slug>` | Bundle; tools are named `<tool_prefix>__<tool>` | tool name, without the prefix |
+| `ANY /proxy/<vault>/<service>/*path` | HTTP reverse proxy | `<METHOD> <path>`, such as `GET /v1/**` |
+| `ANY /proxy/u/<user>/<vault>/<service>/*path` | Same, for a named User's Vault | same as above |
+| `GET /api/v1/services/:id/ssh/ca-pubkey` | CA key to trust on SSH hosts (`TrustedUserCAKeys`) | active Grant only |
+| `POST /api/v1/services/:id/ssh/sign` | Short-lived SSH certificate. Body: `{"public_key", "principals", "ttl_seconds"?}`; TTL 60–900, default 300 | `ssh:sign` |
+| `POST /api/v1/services/:id/secret/checkout` | Plaintext login, if opted in. Body: `{"reason"}` | `secret:checkout` |
+
+In capability patterns, `*` stops at `/` and `**` does not. A matching `deny` beats `allow`, and `allow` beats `ask`.
+
+**`CONNECT` proxy.** Off by default. Enable it with `MAST_PROXY_BIND`; the usual port is `8446`. It matches requests to Services by their allowed hosts, and clients must trust the Root CA from `/api/v1/ca/cert`. It uses proxy Basic auth, with the Agent token as username and the Vault slug as password:
+
+```sh
+# On the MAST host. Sends Proxy-Authorization: Basic base64(<agent_token>:<vault_slug>)
+curl -fsS https://mast.example.com/api/v1/ca/cert -o mast-ca.pem
+curl --cacert mast-ca.pem --proxy http://127.0.0.1:8446 \
+  --proxy-user "$MAST_AGENT_TOKEN:personal" https://api.example.com/v1/items
+```
+
+The client-to-proxy connection is plain HTTP and carries the Agent token. Keep the listener on loopback or a private network.
+
+### Public endpoints
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/v1/health` | `{"status":"ok","version":"1.0.0","pq_tls_enabled":true}` |
+| `GET /api/v1/ca/cert` | `CONNECT` proxy Root CA in PEM format; `404` when the proxy is off |
+| `GET /.well-known/oauth-authorization-server` | OAuth metadata (RFC 8414) for MCP clients |
+| `GET /.well-known/oauth-protected-resource` | Protected resource metadata (RFC 9728) |
+| `POST /oauth2/register`, `GET /oauth2/authorize`, `POST /oauth2/token` | Client registration and PKCE (`S256`) authorization code flow |
+
+The management API under `/api/v1` uses the `mast_session` cookie, and every `POST`, `PUT`, `PATCH`, and `DELETE` there also needs the header `X-MAST-CSRF: 1`. See [`docs/api-contract.md`](docs/api-contract.md).
+
+### What an Agent should do with a refusal
+
+HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP tool call is a normal `200` result with `isError: true` and the reason in `structuredContent.mast_error`.
+
+| Response | Meaning | Next step |
+| --- | --- | --- |
+| `401 unauthorized` (`407` from the `CONNECT` proxy) | Agent token missing, expired, or revoked | Ask the User for a new token |
+| `404 not_found` | Wrong path, or no Grant for another User's Service | Check the slugs; ask the User for a Grant |
+| `403 forbidden`, `policy_denied` | No Grant, or the rules refuse this call | Do not retry; ask the User to change the Grant |
+| `pending_approval` (`202` from checkout) | Waiting for a User to decide | Send the User to `review_path`. Once approved, retry the **identical** call before `expires_at` |
+| `423 vault_locked`, `vault_locked` | The Vault is locked | Ask the User to unlock it |
+| `rate_limited` | Too many Approval Requests are pending | Wait for the User to decide those first |
+| `502 upstream_auth_failed` | The stored upstream Credential is missing or was rejected | Ask the User to reconnect the Service or rotate its Credential |
+
+`/proxy/...` passes upstream statuses through, so a `401` there can also come from the upstream API.
+
+## Configuration
+
+`mast serve` reads these. A flag overrides its environment variable.
+
+| Flag | Environment variable | Default |
+| --- | --- | --- |
+| `--bind` | `MAST_BIND` | `127.0.0.1:8443` |
+| `--public-url` | `MAST_PUBLIC_URL` | `http://<bind>`; the container image sets `http://localhost:8443` |
+| `--db` | `MAST_DB` | `./mast.db` |
+| `--host-key` | `MAST_HOST_KEY` | `./mast-host.key` |
+| `--jit-hold-secs` | `MAST_JIT_HOLD_SECS` | `60`; lower it if your MCP client times out sooner |
+| `--session-ttl-hours` | `MAST_SESSION_TTL_HOURS` | `168` (1–720) |
+| `--proxy-timeout-secs` | `MAST_PROXY_TIMEOUT_SECS` | `120` (5–3600) |
+| `--proxy-bind` | `MAST_PROXY_BIND` | off |
+| `--ca-dir` | `MAST_CA_DIR` | `<db dir>/ca` |
+| `--oidc-config` | `MAST_OIDC_CONFIG` | off; path to a JSON array of OIDC providers |
+| | `RUST_LOG` | `info,sqlx=warn` |
+
+**In the container,** the image's default command already sets `--bind 0.0.0.0:8443`, `--db /data/mast.db`, `--host-key /data/mast-host.key`, and `--ca-dir /data/ca`, so the matching variables have no effect. Set everything else through the environment. For example, to enable the `CONNECT` proxy, add `-e MAST_PROXY_BIND=0.0.0.0:8446 -p 127.0.0.1:8446:8446`.
+
+## CLI
+
+`mast <command> --help` documents every flag.
+
+| Command | What it does |
+| --- | --- |
+| `mast serve` | Run the server |
+| `mast init` | Create the first Admin, the `personal` Vault, and its Recovery Kit without the web app |
+| `mast login`, `logout`, `whoami` | Manage your CLI session |
+| `mast vault list`, `create`, `unlock`, `lock`, `panic-lock` | Manage Vaults |
+| `mast service list`, `add`, `delete`, `oauth-start`, `oauth-paste`, `sync-tools` | Manage Services |
+| `mast agent list`, `create`, `mint-token` | Manage Agents |
+| `mast grant list`, `set`, `revoke` | Manage Grants and Policy Rules |
+| `mast bundle list`, `create` | Manage Bundles |
+| `mast apply -f manifest.json` | Create or update Vaults, Services, Agents, Grants, and Bundles from a JSON file |
+| `mast audit verify`, `archive`, `verify-archive` | Check and archive the Audit Log |
+| `mast recovery export`, `restore` | Export or use a Recovery Kit |
+| `mast mfa disable <username>` | Turn off two-factor sign-in for a locked-out User |
+
+- **Remote commands** (`login` through `apply`) talk to `MAST_URL`, default `http://127.0.0.1:8443`. Any other host must use `https://`.
+- **Offline commands** (`init`, `audit`, `recovery`, `mfa`) open the database file directly with `--db`. In the container, run them as `docker exec mast mast audit verify`.
+
+**Scripting.** Add `--json` to any remote command. Set `MAST_USERNAME` and `MAST_PASSWORD` to sign in without a browser, plus `MAST_TOTP_CODE` if two-factor is on. You can also reuse a session with `MAST_SESSION_COOKIE` and `MAST_SESSION_URL`. Without a terminal, `mast grant set` refuses to allow calls or drop rules unless you pass `--plan-digest` with the digest from `--dry-run`.
+
+### Archive the Audit Log
+
+Stop MAST first. (With a stopped container, run the same commands through `docker run --rm -v mast-data:/data ghcr.io/thisisryanswift/mast:v1.0.0 audit ...`.) Archiving verifies the oldest events, writes them to a new file, and then removes them from the database:
 
 ```sh
 mast audit archive --db ./mast.db --out audit.jsonl --older-than-days 90 --vacuum
 mast audit verify --db ./mast.db
-
-# Verify an offline archive against a trusted copy of its SHA-256 and ending sequence
-mast audit verify-archive audit.jsonl --expected-sha256 "$SHA256" --expected-end-seq "$END_SEQ"
 ```
 
-Use `--before-seq N` instead of `--older-than-days` to archive through at most `N-1`.
+It prints `archive_sha256_hex` and `to_seq`. Store both somewhere else, and use them to check the file later:
 
-### Shared / Team Vaults
+```sh
+mast audit verify-archive audit.jsonl \
+  --expected-sha256 "$ARCHIVE_SHA256" --expected-end-seq "$TO_SEQ"
+```
 
-Vaults can be shared with other Users as `owner`, `editor`, or `member` ([ADR-0006](docs/adr/0006-shared-team-vaults.md)). Every User has a hybrid `ML-KEM-768 + X25519` keypair sealed under their own account password, so a `ram_locked` Team Vault wraps its Vault Key once per member: each member unlocks (or **Unlock & Approve**s) with **their own password**, and no vault password is ever shared. After removing a member, rotate the Vault Key (`POST /api/v1/vaults/:id/rotate-key`) to re-encrypt every Credential under a fresh Vault Key for the remaining members.
+To cut by position instead of age, use `--before-seq N`, which archives events below `N`.
 
----
+## Threat model & security boundaries
 
-## Threat Model & Security Boundaries
+**What MAST enforces**
 
-- **What MAST enforces:** Fail-closed authentication and authorization across every Agent and management route; encrypted-at-rest Credentials never exposed to Agents or audit logs; streaming proxy secret-echo scrubbing; SSRF egress blocking on private/loopback networks unless explicitly allowed by an Admin; exact canonical call-hash binding for JIT approvals; and tamper-evident `SHA-512` audit chains.
-- **What remains the operator's responsibility:** Host/root isolation on the machine running MAST (a compromised host can inspect unlocked RAM or `auto_unlock` host keys — use `ram_locked` Vaults + Panic Lock for high-value credentials), TLS termination in front of MAST, safeguarding persistent MITM CA keys (`ca/mast-proxy-ca.key`), and keeping opt-in `ntfy` quick-action topics strictly private over HTTPS.
+- Every request fails closed. A missing, revoked, or ungranted token is rejected, and the Agent's `Authorization` header is never forwarded upstream.
+- Upstream Credentials stay out of Agent responses, errors, and Audit Events. The HTTP proxy also scrubs them from responses that echo them back.
+- An approval is bound to a hash of the exact call. Change one argument and it needs a new approval.
+- Private, loopback, and link-local addresses are blocked as upstreams unless an Admin allows them.
 
-See [`SECURITY.md`](SECURITY.md) for vulnerability reporting and full cryptographic details.
+**What MAST cannot do for you**
 
----
+- **Protect a compromised host.** Root on the MAST machine can read unlocked keys from memory, and the host key from disk. Use `ram_locked` Vaults for your most sensitive Credentials.
+- **Judge a call you allowed.** A prompt-injected Agent can still misuse anything marked `allow`. Keep those rules narrow.
+- **Take back a checked-out login.** After a checkout, the Agent has the plaintext password.
+- **Protect a stolen Agent token.** It works within that Agent's Grants until it expires or you revoke it.
+- **Stop someone with database write access from rewriting the log.** The hash chain is not signed. Keep a copy of the latest hash and sequence number elsewhere.
 
-## Documentation
+**What you are responsible for**
 
-- **[`GLOSSARY.md`](GLOSSARY.md)** — Canonical domain vocabulary.
-- **[`docs/architecture.md`](docs/architecture.md)** — Architecture specification, post-quantum cryptographic posture, SQLite schema, and MCP/JIT protocols.
-- **[`docs/api-contract.md`](docs/api-contract.md)** — Authoritative HTTP JSON + WebAuthn API contract shared by `mast-server`, `web/apps/ui`, and `web/packages/sdk`.
-- **[`docs/adr/`](docs/adr/)** — Architecture Decision Records (`0001`–`0006`).
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history.
-- **[`SECURITY.md`](SECURITY.md)** — Security policy and vulnerability reporting.
-- **[`AGENTS.md`](AGENTS.md)** — Contributor & agent engineering standards.
+- Terminating TLS in front of MAST, and keeping the `CONNECT` proxy on a private network.
+- Guarding `mast-host.key` and `ca/mast-proxy-ca.key`. Clients that trust the CA trust anything signed with its key.
+- Keeping `ntfy` topics private if you turn on one-tap approvals. Anyone who can read the topic can approve.
+
+Found a vulnerability? Report it privately as described in [`SECURITY.md`](SECURITY.md), which also covers the cryptography in detail.
+
+## Develop and demo
+
+You need a stable Rust toolchain, Node.js 22+, and `pnpm`. The demo script also needs `curl` and `jq`.
+
+```sh
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build        # build this first: the UI is embedded in the binary
+cargo build -p mast
+
+./scripts/demo.sh           # MAST plus a mock MCP server and ntfy, on http://localhost:8443
+./scripts/demo.sh --smoke   # automated end-to-end test, then exit
+```
+
+CI runs these checks:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace --no-fail-fast && cargo test --workspace --doc
+pnpm --dir web typecheck && pnpm --dir web test
+```
+
+## For AI agents & contributors
+
+Read the document that matches your task before you start:
+
+| Task | Read |
+| --- | --- |
+| Change anything in this repository | [`AGENTS.md`](AGENTS.md): non-negotiable security and engineering rules |
+| Name something in code, UI, or docs | [`GLOSSARY.md`](GLOSSARY.md): the exact domain terms, and the words to avoid |
+| Call or change an HTTP endpoint | [`docs/api-contract.md`](docs/api-contract.md): authoritative routes, types, and error codes |
+| Understand the crypto, schema, or protocols | [`docs/architecture.md`](docs/architecture.md) |
+| Learn why a design was chosen | [`docs/adr/`](docs/adr/): decision records `0001`–`0006` |
+| Write a TypeScript client | [`web/packages/sdk`](web/packages/sdk/README.md): `@mast/sdk`, with no runtime dependencies. Build it from this repository |
+| See what changed | [`CHANGELOG.md`](CHANGELOG.md) |
+
+**If you are deploying or configuring MAST for a User,** leave these to them: creating the Admin password, approving `mast login`, completing upstream OAuth sign-in, and storing Recovery Kit secrets. Pass secrets through the environment variables that `--secret-env` and similar flags name, never as command arguments.
 
 ## License
 
-Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
+[AGPL-3.0-or-later](LICENSE)
