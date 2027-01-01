@@ -8,10 +8,11 @@ use mast_access::credential::CredentialGuard;
 use mast_core::*;
 use mast_mcp::{OAuth21ClientSecretPayload, enrollment_allowed_hosts, service_egress_policy};
 use mast_store::{CredentialInvalidation, ServiceEditSnapshot, ServicePatch, ServiceRepo};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
+use crate::routes::JsonObject;
 use crate::routes::services::oauth_client_fingerprint;
 use crate::service_config::{
     self, ProxyConfigBody, parse_upstream_url, reaches_loopback, require_egress_admin,
@@ -20,24 +21,73 @@ use crate::service_config::{
 use crate::state::AppState;
 use crate::static_oauth_client::{CheckedClient, OAuthClientBody};
 
-/// An edit as requested. Fields left out keep their value.
+/// An edit as requested: a JSON object of [`EditFields`].
 #[derive(Deserialize)]
-pub struct EditBody {
+#[serde(from = "JsonObject<EditFields>")]
+pub struct EditBody(EditFields);
+
+impl From<JsonObject<EditFields>> for EditBody {
+    fn from(JsonObject(fields): JsonObject<EditFields>) -> Self {
+        Self(fields)
+    }
+}
+
+/// Fields left out keep their value. None can be `null`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditFields {
+    #[serde(default, deserialize_with = "non_null")]
     display_name: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
     upstream_url: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
     mcp_transport: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
     audit_redaction_mode: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
     enabled: Option<bool>,
+    #[serde(default, deserialize_with = "non_null")]
     proxy_config: Option<ProxyConfigBody>,
+    #[serde(default, deserialize_with = "non_null")]
     oauth_client: Option<OAuthClientBody>,
     /// [`service_revision`] the edit was reviewed against.
+    #[serde(default, deserialize_with = "non_null")]
     expected_service_revision: Option<String>,
 }
 
+/// A field that was sent, where `null` is not the same as leaving it out.
+fn non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 impl EditBody {
-    /// Refuses what only a preview may contain.
+    /// Refuses what only a preview may contain, and a body without any field. One that only
+    /// names the revision changes nothing, unless the Service did.
     pub fn require_savable(&self) -> ApiResult<()> {
-        match &self.oauth_client {
+        let EditFields {
+            display_name,
+            upstream_url,
+            mcp_transport,
+            audit_redaction_mode,
+            enabled,
+            proxy_config,
+            oauth_client,
+            expected_service_revision,
+        } = &self.0;
+        if display_name.is_none()
+            && upstream_url.is_none()
+            && mcp_transport.is_none()
+            && audit_redaction_mode.is_none()
+            && enabled.is_none()
+            && proxy_config.is_none()
+            && oauth_client.is_none()
+            && expected_service_revision.is_none()
+        {
+            return Err(ApiError::validation("provide at least one field to update"));
+        }
+        match oauth_client {
             Some(client) => client.require_savable(),
             None => Ok(()),
         }
@@ -147,7 +197,7 @@ pub fn plan(
     state: &AppState,
     auth: &AuthUser,
     snapshot: ServiceEditSnapshot,
-    body: EditBody,
+    EditBody(body): EditBody,
 ) -> ApiResult<EditPlan> {
     let before = &snapshot.service;
     if body

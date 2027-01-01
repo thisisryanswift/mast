@@ -10,8 +10,8 @@ use mast_store::{AgentPatch, AgentRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::bundles::{validate_description, validate_display_name};
-use super::{ApiJson, owned_agent};
+use super::bundles::{require_description, validate_description, validate_display_name};
+use super::{ApiJson, JsonObject, double_option, owned_agent};
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{agent_dto, token_dto};
 use crate::error::{ApiError, ApiResult};
@@ -41,16 +41,13 @@ pub async fn create(
 ) -> ApiResult<Response> {
     let slug = body.slug.trim();
     validate_slug("agent slug", slug)?;
-    if body.display_name.trim().is_empty() {
-        return Err(ApiError::validation("display_name is required"));
-    }
     let now = now_ms();
     let agent = Agent {
         id: AgentId::new(),
         owner_user_id: auth.user.id.clone(),
         slug: slug.to_owned(),
-        display_name: body.display_name.trim().to_owned(),
-        description: body.description.trim().to_owned(),
+        display_name: validate_display_name(&body.display_name)?,
+        description: validate_description(Some(body.description))?,
         disabled_at: None,
         created_at: now,
         updated_at: now,
@@ -66,11 +63,16 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(json!({ "agent": dto }))).into_response())
 }
 
+/// An explicit `null` is refused for every field.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchBody {
-    display_name: Option<String>,
-    description: Option<String>,
-    disabled: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    disabled: Option<Option<bool>>,
 }
 
 /// `PATCH /api/v1/agents/{id}` (step-up). The slug is part of the Agent's identity and stays.
@@ -78,7 +80,7 @@ pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<PatchBody>,
+    ApiJson(JsonObject(body)): ApiJson<JsonObject<PatchBody>>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let agent = owned_agent(&state, &auth, &id).await?;
@@ -88,14 +90,15 @@ pub async fn patch(
     let patch = AgentPatch {
         display_name: body
             .display_name
-            .as_deref()
-            .map(validate_display_name)
+            .map(|name| validate_display_name(name.as_deref().unwrap_or_default()))
             .transpose()?,
-        description: body
-            .description
-            .map(|description| validate_description(Some(description)))
+        description: body.description.map(require_description).transpose()?,
+        disabled: body
+            .disabled
+            .map(|disabled| {
+                disabled.ok_or_else(|| ApiError::validation("disabled must be true or false"))
+            })
             .transpose()?,
-        disabled: body.disabled,
     };
     let agent = state
         .store
@@ -138,7 +141,7 @@ pub async fn mint_token(
     require_step_up(&auth, state.step_up_window_ms)?;
     let agent = owned_agent(&state, &auth, &id).await?;
     let label = body.label.trim();
-    if label.is_empty() || label.len() > 64 {
+    if label.is_empty() || label.chars().count() > 64 {
         return Err(ApiError::validation("label must be 1-64 characters"));
     }
     let now = now_ms();

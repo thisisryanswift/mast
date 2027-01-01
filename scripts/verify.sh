@@ -21,6 +21,7 @@ step() { printf '\n==> %s\n' "$*"; }
 
 step "Static hygiene, SQL boundary, and docs checks"
 ./scripts/check-sql-boundary.sh
+./scripts/check-test-redaction.sh
 ./scripts/check-oss-hygiene.sh
 ./scripts/check-docs.sh
 if command -v actionlint >/dev/null 2>&1; then actionlint .github/workflows/*.yml; fi

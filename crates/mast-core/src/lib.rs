@@ -41,6 +41,10 @@ pub use secret::{
     PQ_SECRET_KEY_PREFIX, SecretBytes, SecretString,
 };
 
+/// Fewest characters (not bytes) in a User's password or a Vault's master password. The Web UI
+/// has its own copy, which `contractParity.test.ts` compares with this one.
+pub const MIN_PASSWORD_CHARS: usize = 12;
+
 /// Current UTC timestamp in Unix milliseconds.
 ///
 /// # Panics

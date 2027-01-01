@@ -18,7 +18,7 @@ use crate::auth::{
 use crate::dto::{passkey_dto, user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::{self, AdminBootstrap, MIN_PASSWORD_CHARS};
+use crate::vault_keys::{self, AdminBootstrap};
 
 /// Ensures the User has a hybrid PQ keypair (ADR-0006), generating and sealing one
 /// with Argon2id on a blocking thread under the KDF semaphore if missing.

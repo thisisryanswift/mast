@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use super::ApiJson;
+use super::{ApiJson, JsonObject, double_option};
 use crate::auth::{AuthUser, require_step_up};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -335,38 +335,50 @@ async fn owned_channel(
         .ok_or_else(|| ApiError::not_found("Notification channel not found"))
 }
 
+/// An explicit `null` is refused for every field.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchBody {
-    display_name: Option<String>,
-    enabled: Option<bool>,
-    config: Option<Value>,
+    #[serde(default, deserialize_with = "double_option")]
+    display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    enabled: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "double_option")]
+    config: Option<Option<Value>>,
 }
 
 pub async fn update(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<PatchBody>,
+    ApiJson(JsonObject(body)): ApiJson<JsonObject<PatchBody>>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     if body.display_name.is_none() && body.enabled.is_none() && body.config.is_none() {
         return Err(ApiError::validation("At least one field must be provided"));
     }
-    if let Some(ref name) = body.display_name
-        && name.trim().is_empty()
-    {
-        return Err(ApiError::validation("display_name cannot be empty"));
-    }
+    let display_name = body
+        .display_name
+        .map(|name| {
+            name.map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| ApiError::validation("display_name cannot be empty"))
+        })
+        .transpose()?;
+    let enabled = body
+        .enabled
+        .map(|enabled| enabled.ok_or_else(|| ApiError::validation("enabled must be true or false")))
+        .transpose()?;
+    let config = body.config.map(Option::unwrap_or_default);
 
     let stored = owned_channel(&state, &auth, &id).await?;
     let mut channel = stored.clone();
     let existing = decrypt_channel_config(&state.host_key, &channel)?;
 
-    let (next_config, secret_updated, requires_admin) = match &body.config {
+    let (next_config, secret_updated, requires_admin) = match &config {
         Some(raw_patch) => {
             let patch = normalize_channel_config_patch(channel.kind, &existing, raw_patch)?;
-            if patch.is_empty() && body.display_name.is_none() && body.enabled.is_none() {
+            if patch.is_empty() && display_name.is_none() && enabled.is_none() {
                 return Err(ApiError::validation("At least one field must be provided"));
             }
             let (merged, secret_updated) = existing.merge_patch(&patch)?;
@@ -404,13 +416,13 @@ pub async fn update(
     };
 
     let allowed_cidrs = next_config.egress().networks()?;
-    if let Some(name) = body.display_name {
-        channel.display_name = name.trim().to_owned();
+    if let Some(name) = display_name {
+        channel.display_name = name;
     }
-    if let Some(enabled) = body.enabled {
+    if let Some(enabled) = enabled {
         channel.enabled = enabled;
     }
-    if body.config.is_some() {
+    if config.is_some() {
         channel.config_enc =
             encrypt_channel_config(&state.host_key, &channel.id, &auth.user.id, &next_config)?;
     }
