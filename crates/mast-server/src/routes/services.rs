@@ -684,13 +684,39 @@ pub async fn oauth_start(
     })))
 }
 
+/// Fetches and stores the tool catalog for `actor`, together with its Audit Event.
+async fn sync_tools(
+    state: &AppState,
+    service: &Service,
+    actor: &UserId,
+) -> MastResult<(Vec<DiscoveredTool>, CatalogChanges)> {
+    let before = discovered_tools(service);
+    let now = now_ms();
+    let mut changes = CatalogChanges::default();
+    let synced = |tools: &[DiscoveredTool]| {
+        changes = catalog_changes(&before, tools);
+        AuditRecord::ServiceToolsSynced {
+            actor,
+            service,
+            tool_count: tools.len(),
+            changes: &changes,
+        }
+        .at(now)
+    };
+    let tools = state
+        .gateway
+        .sync_service_tools_with_audit(service, actor, now, synced)
+        .await?;
+    Ok((tools, changes))
+}
+
 /// Best-effort catalog sync after enrollment; failures are logged, not surfaced.
-async fn sync_best_effort(state: &AppState, service_id: &ServiceId) -> usize {
+async fn sync_best_effort(state: &AppState, service_id: &ServiceId, actor: &UserId) -> usize {
     let Ok(Some(service)) = state.store.get_service_by_id(service_id).await else {
         return 0;
     };
-    match state.gateway.sync_service_tools(&service, now_ms()).await {
-        Ok(tools) => tools.len(),
+    match sync_tools(state, &service, actor).await {
+        Ok((tools, _)) => tools.len(),
         Err(error) => {
             tracing::warn!(service_id = %service.id, %error, "tool sync after OAuth failed");
             0
@@ -725,7 +751,7 @@ pub async fn oauth_paste_redirect(
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let (vault, service) = editable_service(&state, &auth, &id).await?;
-    let completed = state
+    state
         .oauth
         .complete_paste_redirect_for_service(
             &service.id,
@@ -735,17 +761,7 @@ pub async fn oauth_paste_redirect(
             now_ms(),
         )
         .await?;
-    let tools = sync_best_effort(&state, &service.id).await;
-    // Not atomic yet: `OAuthConnections` has stored the Credential, and this needs the tool count.
-    state
-        .audit(AuditRecord::ServiceOAuthConnected {
-            actor: &auth.user.id,
-            service: &service,
-            credential: &completed.credential_id,
-            tools_discovered: tools,
-            via: OAuthCallback::PasteRedirect,
-        })
-        .await?;
+    let tools = sync_best_effort(&state, &service.id, &auth.user.id).await;
     let service = state
         .store
         .get_service_by_id(&service.id)
@@ -824,25 +840,11 @@ pub async fn oauth_callback(
             return error_redirect(error.api_code());
         }
     };
-    let tools = sync_best_effort(&state, &completed.service.id).await;
+    sync_best_effort(&state, &completed.service.id, &completed.initiated_by).await;
     let vault = match owned_vault_by_id(&state, &completed.service.vault_id).await {
         Some(vault) => vault,
         None => return Redirect::to("/vaults?oauth=connected").into_response(),
     };
-    let actor = pending_info
-        .as_ref()
-        .map(|(initiator_id, _)| initiator_id)
-        .unwrap_or(&vault.owner_user_id);
-    // Not atomic yet, as in `oauth_paste_redirect`.
-    let _ = state
-        .audit(AuditRecord::ServiceOAuthConnected {
-            actor,
-            service: &completed.service,
-            credential: &completed.credential_id,
-            tools_discovered: tools,
-            via: OAuthCallback::Server,
-        })
-        .await;
     Redirect::to(&format!(
         "/vaults/{}/services?oauth=connected&service={}",
         vault.slug, completed.service.slug
@@ -861,18 +863,7 @@ pub async fn tools_sync(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let (vault, service) = editable_service(&state, &auth, &id).await?;
-    let before = discovered_tools(&service);
-    let tools = state.gateway.sync_service_tools(&service, now_ms()).await?;
-    let changes = catalog_changes(&before, &tools);
-    // Not atomic yet: `McpGateway` has stored the catalog.
-    state
-        .audit(AuditRecord::ServiceToolsSynced {
-            actor: &auth.user.id,
-            service: &service,
-            tool_count: tools.len(),
-            changes: &changes,
-        })
-        .await?;
+    let (tools, changes) = sync_tools(&state, &service, &auth.user.id).await?;
     let service = state
         .store
         .get_service_by_id(&service.id)

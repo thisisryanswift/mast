@@ -133,25 +133,25 @@ fn signed_in(state: &AppState, token: &SecretString, session: &UserSession) -> A
     })
 }
 
-/// Signs `user` in after something other than a login proved who they are: creating the
-/// account, or an identity provider. `method` is what the step-up counts as.
+/// Signs `user` in after creating the account. `method` is what the step-up counts as.
 pub async fn create_session(state: &AppState, user: &User, method: &str) -> ApiResult<SignedIn> {
     let (token, session) = new_session(state, user, method);
     state.store.create_session(&session).await?;
     signed_in(state, &token, &session)
 }
 
-/// [`create_session`], storing `audit_event` in the same transaction.
-pub async fn create_session_with_audit(
+/// Signs in a User whom an identity provider vouched for, storing `new_link`, if there is one, and
+/// `audit_event` in the same transaction.
+pub async fn create_oidc_session(
     state: &AppState,
     user: &User,
-    method: &str,
+    new_link: Option<&OidcIdentity>,
     audit_event: NewAuditEvent,
 ) -> ApiResult<SignedIn> {
-    let (token, session) = new_session(state, user, method);
+    let (token, session) = new_session(state, user, "oidc");
     state
         .store
-        .create_session_with_audit(&session, audit_event)
+        .create_oidc_session(&session, new_link, audit_event)
         .await?;
     signed_in(state, &token, &session)
 }

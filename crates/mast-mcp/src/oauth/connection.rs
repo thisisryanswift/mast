@@ -30,6 +30,7 @@ use crate::endpoint::{
     endpoint_url, loopback, require_secure_discovery, service_egress_policy, service_endpoint,
     upstream_auth,
 };
+use crate::gateway::cached_tools;
 use crate::scopes::{presentable_scopes, requested_scopes, split_scopes};
 use crate::upstream_auth::{Generation, UpstreamAuthHeader};
 
@@ -116,6 +117,8 @@ pub struct StartedOAuthFlow {
 #[derive(Debug)]
 pub struct CompletedOAuthFlow {
     pub service: Service,
+    /// Who started the enrollment.
+    pub initiated_by: UserId,
     pub credential_id: CredentialId,
 }
 
@@ -409,12 +412,25 @@ impl<S: Store + ?Sized> OAuthConnections<S> {
         })
     }
 
-    /// Finishes an enrollment. `state` works once, whatever comes of it.
+    /// Finishes an enrollment. `state` works once, whatever comes of it. The tokens are stored
+    /// together with the `service.oauth_connected` Audit Event.
     pub async fn complete_oauth_callback(
         &self,
         state: &str,
         code: &str,
         iss: Option<&str>,
+        now_ms: i64,
+    ) -> MastResult<CompletedOAuthFlow> {
+        self.complete(state, code, iss, OAuthCallback::Server, now_ms)
+            .await
+    }
+
+    async fn complete(
+        &self,
+        state: &str,
+        code: &str,
+        iss: Option<&str>,
+        via: OAuthCallback,
         now_ms: i64,
     ) -> MastResult<CompletedOAuthFlow> {
         if state.is_empty() || code.is_empty() {
@@ -531,20 +547,38 @@ impl<S: Store + ?Sized> OAuthConnections<S> {
             tokens,
             dynamic_client: pending.dynamic.then_some(pending.registration),
         };
+        // At once, because the code is used up: tokens that wait for a tool sync would be lost if
+        // the caller went away. So this counts the tools known by now, and a sync has an Audit
+        // Event of its own.
+        let tools_discovered = cached_tools(&service).map_or(0, |tools| tools.len());
+        let actor = &flow.initiated_by_user;
+        let connected = |credential: &Credential| {
+            AuditRecord::ServiceOAuthConnected {
+                actor,
+                service: &service,
+                credential: &credential.id,
+                tools_discovered,
+                via,
+            }
+            .at(now_ms)
+        };
         let credential = self
             .slots
-            .store(
+            .store_with_audit(
                 &guard,
                 &service,
                 CredentialKind::Oauth21Tokens,
                 &record,
                 expires,
                 now_ms,
+                actor,
+                &connected,
             )
             .await?;
         Ok(CompletedOAuthFlow {
-            service,
             credential_id: credential.id,
+            service,
+            initiated_by: flow.initiated_by_user,
         })
     }
 
@@ -577,7 +611,8 @@ impl<S: Store + ?Sized> OAuthConnections<S> {
             ));
         }
         let code = get("code").ok_or_else(|| MastError::Validation("Missing OAuth code".into()))?;
-        self.complete_oauth_callback(expected_state, code, get("iss"), now_ms)
+        let via = OAuthCallback::PasteRedirect;
+        self.complete(expected_state, code, get("iss"), via, now_ms)
             .await
     }
 

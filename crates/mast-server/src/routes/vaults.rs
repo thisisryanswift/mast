@@ -317,15 +317,9 @@ pub async fn recovery_kit(
         wrapped_vk: armored.as_bytes().to_vec(),
         created_at: now,
     };
-    let exported = AuditRecord::RecoveryKitExported {
-        actor: &auth.user.id,
-        vault: &vault.id,
-        generated_keypair: secret.is_some(),
-    }
-    .at(now);
     state
         .store
-        .add_vault_key_wrapper_with_audit(&wrapper, exported)
+        .store_recovery_kit(&wrapper, &auth.user.id, secret.is_some())
         .await?;
     let mut response = json!({
         "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str(),

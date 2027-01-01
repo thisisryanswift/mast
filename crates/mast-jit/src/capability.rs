@@ -266,7 +266,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 Err(denied) => return Ok(denied),
             };
             if self.claim(&leases, &current).await? {
-                return self.allow(payload).await;
+                return Ok(self.allowed(payload));
             }
             // Another call used it up, or it expired or was revoked.
             return match (self.allow_by_rule(payload).await?, call.credential_use) {
@@ -348,32 +348,36 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             .collect())
     }
 
-    /// Spends one of `leases`, which were found before the recheck that returned `checked`.
-    /// `false` if none is left, or if anything that was checked is different by now.
+    /// Spends one of `leases`, which were found before the recheck that returned `checked`, and
+    /// records the call as allowed in the same transaction. `false`, and nothing is recorded, if
+    /// none is left, or if anything that was checked is different by now.
     async fn claim(&mut self, leases: &[LeaseRef], checked: &Current) -> MastResult<bool> {
-        let claimed = self
-            .store
-            .claim_lease(LeaseClaim {
-                leases,
-                token_id: &checked.token_id,
-                grant: &checked.access.grant,
-                service: &checked.access.service,
-                rules: &checked.rules,
-                capability: self.call.capability,
-                call_hash: &self.call_hash,
-                now_ms: self.now(),
-            })
-            .await?;
+        self.rescrub().await?;
+        let now = self.now();
+        let on_lease = |lease: &EphemeralLease| CallRecord {
+            lease: Some(lease.id.clone()),
+            approval: Some(lease.approval_request_id.clone()),
+            ..self.record.clone()
+        };
+        let allowed = |lease: &EphemeralLease| {
+            let record = on_lease(lease);
+            self.decided(CallOutcome::Allowed, &record).at(now)
+        };
+        let claim = LeaseClaim {
+            leases,
+            token_id: &checked.token_id,
+            grant: &checked.access.grant,
+            service: &checked.access.service,
+            rules: &checked.rules,
+            capability: self.call.capability,
+            call_hash: &self.call_hash,
+            now_ms: now,
+        };
+        let claimed = self.store.claim_lease_with_audit(claim, &allowed).await?;
         let Some(lease) = claimed else {
             return Ok(false);
         };
-        self.record.lease = Some(lease.id);
-        self.record.approval = Some(lease.approval_request_id.clone());
-        if lease.remaining_uses == Some(0) {
-            self.store
-                .mark_approval_consumed(&lease.approval_request_id, self.now())
-                .await?;
-        }
+        self.record = on_lease(&lease);
         Ok(true)
     }
 
@@ -472,7 +476,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 approval_id: approval,
             };
             if self.claim(&[lease], &current).await? {
-                return self.allow(payload).await;
+                return Ok(self.allowed(payload));
             }
         }
         match self.allow_by_rule(payload).await? {
@@ -636,13 +640,19 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         };
     }
 
-    /// Records the authorization before the caller can act on it.
+    /// Records the authorization before the caller can act on it. Without a Lease: claiming one
+    /// records it too.
     async fn allow<T>(&mut self, payload: T) -> MastResult<CapabilityDecision<T>> {
         self.audit(CallOutcome::Allowed).await?;
-        Ok(CapabilityDecision::Allowed(AuthorizedCall {
+        Ok(self.allowed(payload))
+    }
+
+    /// Only for a call that is on record as allowed.
+    fn allowed<T>(&self, payload: T) -> CapabilityDecision<T> {
+        CapabilityDecision::Allowed(AuthorizedCall {
             payload,
             record: self.record.clone(),
-        }))
+        })
     }
 
     async fn lease_gone<T>(&mut self) -> MastResult<CapabilityDecision<T>> {
@@ -664,14 +674,17 @@ impl<S: Store + ?Sized> Decision<'_, S> {
 
     async fn audit(&mut self, outcome: CallOutcome) -> MastResult<()> {
         self.rescrub().await?;
-        self.append(AuditRecord::CapabilityDecided {
+        self.append(self.decided(outcome, &self.record)).await
+    }
+
+    fn decided<'r>(&'r self, outcome: CallOutcome, record: &'r CallRecord) -> AuditRecord<'r> {
+        AuditRecord::CapabilityDecided {
             kind: self.call.kind,
             target: self.call.target(),
             credential: self.credential_id.as_ref(),
             outcome,
-            record: &self.record,
-        })
-        .await
+            record,
+        }
     }
 
     /// What is kept follows the Service as it is now, not as it was before a hold.

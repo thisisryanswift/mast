@@ -3,6 +3,7 @@ use mast_core::*;
 use sqlx::SqliteConnection;
 
 use super::audit::append_event;
+use super::authority::require_owner;
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
@@ -203,6 +204,7 @@ impl VaultRepo for SqliteStore {
 
     async fn update_vault_with_audit(&self, v: &Vault, actor: &UserId) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        require_owner(&mut tx, actor, &v.id).await?;
         write_settings(&mut tx, v).await?;
         let event = AuditRecord::VaultUpdated { actor, vault: v }.at(v.updated_at);
         append_event(&mut tx, event).await?;
@@ -224,6 +226,7 @@ impl VaultRepo for SqliteStore {
         let Some(vault) = find_vault(&mut tx, id).await? else {
             return Ok(false);
         };
+        require_owner(&mut tx, actor, id).await?;
         remove_vault(&mut tx, id).await?;
         let event = AuditRecord::VaultDeleted {
             actor,
@@ -248,6 +251,25 @@ impl VaultRepo for SqliteStore {
         let mut tx = self.begin_immediate().await?;
         insert_key_wrapper(&mut tx, w).await?;
         append_event(&mut tx, audit_event).await?;
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn store_recovery_kit(
+        &self,
+        kit: &VaultKeyWrapper,
+        actor: &UserId,
+        generated_keypair: bool,
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        require_owner(&mut tx, actor, &kit.vault_id).await?;
+        insert_key_wrapper(&mut tx, kit).await?;
+        let event = AuditRecord::RecoveryKitExported {
+            actor,
+            vault: &kit.vault_id,
+            generated_keypair,
+        }
+        .at(kit.created_at);
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
@@ -277,6 +299,7 @@ impl VaultRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        require_owner(&mut tx, actor, vault_id).await?;
         let old_kek_version = new_kek_version - 1;
         let res = sqlx::query(
             "UPDATE vaults SET kek_version = ?, updated_at = ? \

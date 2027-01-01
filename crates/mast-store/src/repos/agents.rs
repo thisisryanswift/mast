@@ -3,6 +3,7 @@ use mast_core::*;
 use sqlx::SqliteConnection;
 
 use super::audit::append_event;
+use super::authority::require_enabled;
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
@@ -66,6 +67,17 @@ async fn find_agent(conn: &mut SqliteConnection, id: &AgentId) -> MastResult<Opt
     )
 }
 
+/// The Agent `id`, if it is the actor's own. Nobody else may learn that it exists.
+async fn own_agent(
+    conn: &mut SqliteConnection,
+    id: &AgentId,
+    actor: &UserId,
+) -> MastResult<Option<Agent>> {
+    require_enabled(conn, actor).await?;
+    let agent = find_agent(conn, id).await?;
+    Ok(agent.filter(|agent| &agent.owner_user_id == actor))
+}
+
 async fn remove_agent(conn: &mut SqliteConnection, id: &AgentId) -> MastResult<bool> {
     affected(
         sqlx::query("DELETE FROM agents WHERE id = ?")
@@ -121,6 +133,12 @@ impl AgentRepo for SqliteStore {
 
     async fn create_agent_with_audit(&self, a: &Agent, actor: &UserId) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, actor).await?;
+        if &a.owner_user_id != actor {
+            return Err(MastError::Forbidden(
+                "Users may only create Agents of their own".to_string(),
+            ));
+        }
         insert_agent(&mut tx, a).await?;
         let event = AuditRecord::AgentCreated { actor, agent: a }.at(a.created_at);
         append_event(&mut tx, event).await?;
@@ -174,7 +192,7 @@ impl AgentRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<Agent> {
         let mut tx = self.begin_immediate().await?;
-        let Some(mut agent) = find_agent(&mut tx, id).await? else {
+        let Some(mut agent) = own_agent(&mut tx, id, actor).await? else {
             return Err(MastError::NotFound("agent not found".to_string()));
         };
         let was_disabled = agent.disabled_at.is_some();
@@ -230,7 +248,7 @@ impl AgentRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
-        let Some(agent) = find_agent(&mut tx, id).await? else {
+        let Some(agent) = own_agent(&mut tx, id, actor).await? else {
             return Ok(false);
         };
         remove_agent(&mut tx, id).await?;
@@ -255,6 +273,9 @@ impl AgentRepo for SqliteStore {
         actor: &UserId,
     ) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        if own_agent(&mut tx, &t.agent_id, actor).await?.is_none() {
+            return Err(MastError::NotFound("agent not found".to_string()));
+        }
         insert_token(&mut tx, t).await?;
         let event = AuditRecord::AgentTokenCreated { actor, token: t }.at(t.created_at);
         append_event(&mut tx, event).await?;
@@ -341,16 +362,24 @@ impl AgentRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, actor).await?;
+        let token = map_opt(
+            sqlx::query(
+                "SELECT t.* FROM agent_tokens t JOIN agents a ON a.id = t.agent_id \
+                 WHERE t.id = ? AND a.owner_user_id = ?",
+            )
+            .bind(id.as_str())
+            .bind(actor.as_str())
+            .fetch_optional(&mut *tx)
+            .await,
+            rows::agent_token,
+        )?;
+        let Some(token) = token else {
+            return Ok(false);
+        };
         if !set_token_revoked(&mut tx, id, now_ms).await? {
             return Ok(false);
         }
-        let token = rows::agent_token(
-            &sqlx::query("SELECT * FROM agent_tokens WHERE id = ?")
-                .bind(id.as_str())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(map_sqlx)?,
-        )?;
         let event = AuditRecord::AgentTokenRevoked {
             actor,
             token: &token,

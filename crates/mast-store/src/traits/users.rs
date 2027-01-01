@@ -37,10 +37,12 @@ pub enum LoginProof<'a> {
     /// The password and a TOTP or recovery code.
     Code {
         password_hash: &'a str,
-        factor: MfaFactor,
         /// `UserTotp::secret_enc` as the code was verified. Every enrollment has its own, and
         /// recovery codes belong to one too.
         totp_secret_enc: &'a [u8],
+        /// The time step of a TOTP code, which the login uses up. `None` for a recovery code,
+        /// which was used up when it was verified.
+        totp_step: Option<i64>,
     },
     /// A Passkey, after the password if one was needed.
     Passkey {
@@ -49,12 +51,20 @@ pub enum LoginProof<'a> {
     },
 }
 
+/// Which kind of code was verified: only a TOTP code has a time step.
+pub fn verified_factor(totp_step: Option<i64>) -> MfaFactor {
+    match totp_step {
+        Some(_) => MfaFactor::Totp,
+        None => MfaFactor::RecoveryCode,
+    }
+}
+
 impl LoginProof<'_> {
     /// What the login counts as for step-up: its strongest factor.
     pub fn step_up_method(&self) -> &'static str {
         match self {
             Self::Password { .. } => "password",
-            Self::Code { factor, .. } => factor.as_str(),
+            Self::Code { totp_step, .. } => verified_factor(*totp_step).as_str(),
             Self::Passkey { .. } => "passkey",
         }
     }
@@ -166,10 +176,14 @@ pub trait UserRepo: Send + Sync {
     /// Inserts `session` unconditionally, for a User who was authenticated by something other
     /// than a [`LoginProof`]: accepting an invite or initial setup, or an identity provider.
     async fn create_session(&self, session: &UserSession) -> MastResult<()>;
-    /// [`Self::create_session`], with its Audit Event in the same transaction.
-    async fn create_session_with_audit(
+    /// Signs a User in whom an identity provider vouched for: stores `new_link`, if the identity
+    /// was not linked to them before, the session and its Audit Event in one `BEGIN IMMEDIATE`
+    /// transaction. `Forbidden` if the User is disabled, and `Conflict` if the identity was
+    /// linked to another User meanwhile.
+    async fn create_oidc_session(
         &self,
         session: &UserSession,
+        new_link: Option<&OidcIdentity>,
         audit_event: NewAuditEvent,
     ) -> MastResult<()>;
     /// Inserts `session` if `proof` still holds, checking everything the proof relied on in the
@@ -178,7 +192,9 @@ pub trait UserRepo: Send + Sync {
     /// - always, that the User exists and is enabled;
     /// - if the password was proved, that it is still the User's password;
     /// - for the password alone, that the User has neither TOTP nor `require_strong_auth`;
-    /// - for a code, that TOTP is still enabled with the secret the code was verified against;
+    /// - for a code, that TOTP is still enabled with the secret the code was verified against, and
+    ///   for a TOTP code that no code of its time step or a later one was used. Its step is
+    ///   stored as used, and failed attempts are forgotten;
     /// - for a Passkey, that the User still has it and that its serialized state is still
     ///   [`PasskeyUse::previous_json`]. Its new state is stored, with `session.created_at` as
     ///   its last use.
@@ -224,14 +240,17 @@ pub trait UserRepo: Send + Sync {
         step_up_at: i64,
         method: &str,
     ) -> MastResult<()>;
-    /// [`Self::update_session_step_up`], with its Audit Event in the same transaction.
-    async fn update_session_step_up_with_audit(
+    /// Uses up the time step of a verified TOTP code, steps `session` up with it, and appends
+    /// `auth.step_up`, all in one `BEGIN IMMEDIATE` transaction. Returns `false`, changing
+    /// nothing, if the session ended, TOTP is not enabled with `totp_secret_enc` anymore, or a
+    /// code of that step or a later one was used already.
+    async fn step_up_with_totp(
         &self,
-        id: &SessionId,
-        step_up_at: i64,
-        method: &str,
-        audit_event: NewAuditEvent,
-    ) -> MastResult<()>;
+        session: &UserSession,
+        totp_secret_enc: &[u8],
+        totp_step: i64,
+        now_ms: i64,
+    ) -> MastResult<bool>;
     /// Updates `users.require_strong_auth`. Enabling requires at least one Passkey or
     /// enabled TOTP and revokes all sessions other than `keep_session`. Appends
     /// `mfa.policy_updated` too, all inside `BEGIN IMMEDIATE`.

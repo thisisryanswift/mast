@@ -724,12 +724,6 @@ async fn approvals_decide_only_once_and_only_by_approver() {
         "second decision is rejected"
     );
 
-    assert!(s.mark_approval_consumed(&req.id, T0 + 3).await.unwrap());
-    assert!(!s.mark_approval_consumed(&req.id, T0 + 4).await.unwrap());
-    let got = s.get_approval_request(&req.id).await.unwrap().unwrap();
-    assert_eq!(got.status, ApprovalStatus::Consumed);
-    assert_eq!(got.consumed_at, Some(T0 + 3));
-
     assert_eq!(listed(&s, &f.user.id, None).await.len(), 2);
     let pending = listed(&s, &f.user.id, Some(ApprovalStatus::Pending)).await;
     assert_eq!(pending.len(), 1);

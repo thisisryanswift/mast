@@ -354,7 +354,18 @@ async fn an_oauth_client_gets_no_token_for_a_disabled_agent_or_the_agent_of_a_di
         ("second", false, true),
         ("third", false, false),
     ] {
-        // Bob consented just before.
+        // Bob consented just before, when he and his Agent were enabled.
+        h.patch(&user_path, json!({ "disabled": false }))
+            .await
+            .expect_status(StatusCode::OK);
+        let agent_id = AgentId::from(agent.as_str());
+        let owner = UserId::from(bob_id.as_str());
+        let disabled = |disabled| AgentPatch {
+            disabled: Some(disabled),
+            ..Default::default()
+        };
+        let enabled = store.update_agent(&agent_id, &owner, disabled(false), now_ms());
+        enabled.await.unwrap();
         let consent = InboundOAuthCode {
             code_hash: Sha256::digest(code).to_vec(),
             client_id: client.client_id.clone(),
@@ -367,13 +378,7 @@ async fn an_oauth_client_gets_no_token_for_a_disabled_agent_or_the_agent_of_a_di
             created_at: now_ms(),
         };
         store.create_inbound_oauth_code(&consent).await.unwrap();
-        let agent_id = AgentId::from(agent.as_str());
-        let agent_patch = AgentPatch {
-            disabled: Some(agent_disabled),
-            ..Default::default()
-        };
-        let owner = UserId::from(bob_id.as_str());
-        let updated = store.update_agent(&agent_id, &owner, agent_patch, now_ms());
+        let updated = store.update_agent(&agent_id, &owner, disabled(agent_disabled), now_ms());
         updated.await.unwrap();
         h.patch(&user_path, json!({ "disabled": user_disabled }))
             .await

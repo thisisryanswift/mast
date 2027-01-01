@@ -3,12 +3,13 @@ use mast_core::*;
 use sqlx::{Row, SqliteConnection};
 
 use super::audit::append_event;
-use super::users::require_user;
+use super::authority::require_enabled;
+use super::users::{live_session, require_user};
 use super::{affected, exec_done, map_opt};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::MfaRepo;
+use crate::traits::{MfaRepo, verified_factor};
 
 /// Progressive cooldown durations (ms) after consecutive failed TOTP/recovery attempts.
 fn lockout_duration_ms(failed_attempts: i64) -> Option<i64> {
@@ -67,6 +68,54 @@ async fn delete_recovery_codes(conn: &mut SqliteConnection, user_id: &UserId) ->
             .execute(conn)
             .await,
     )
+}
+
+/// Advances `last_used_step` to `step` and resets the lockout counters. Returns `false`, changing
+/// nothing, unless TOTP is enabled with `secret_enc` and no code of that step or a later one was
+/// used. `conn` must be inside the transaction of what the code was given for.
+pub(super) async fn claim_totp_step(
+    conn: &mut SqliteConnection,
+    user_id: &UserId,
+    secret_enc: &[u8],
+    step: i64,
+) -> MastResult<bool> {
+    affected(
+        sqlx::query(
+            "UPDATE user_totp \
+             SET last_used_step = ?, failed_attempts = 0, locked_until = NULL \
+             WHERE user_id = ? AND enabled = 1 AND secret_enc = ? \
+               AND (last_used_step IS NULL OR last_used_step < ?)",
+        )
+        .bind(step)
+        .bind(user_id.as_str())
+        .bind(secret_enc)
+        .bind(step)
+        .execute(conn)
+        .await,
+    )
+    .map(|n| n == 1)
+}
+
+/// Whether a verified code still is good for a change to the factor it belongs to. Uses up the
+/// time step of a TOTP code.
+async fn code_holds(
+    conn: &mut SqliteConnection,
+    user_id: &UserId,
+    secret_enc: &[u8],
+    totp_step: Option<i64>,
+) -> MastResult<bool> {
+    match totp_step {
+        Some(step) => claim_totp_step(conn, user_id, secret_enc, step).await,
+        None => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM user_totp \
+             WHERE user_id = ? AND enabled = 1 AND secret_enc = ?)",
+        )
+        .bind(user_id.as_str())
+        .bind(secret_enc)
+        .fetch_one(conn)
+        .await
+        .map_err(map_sqlx),
+    }
 }
 
 #[async_trait]
@@ -149,6 +198,11 @@ impl MfaRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, user_id).await?;
+        // Every other session ends below, and this one is stepped up.
+        if !live_session(&mut tx, keep_session, user_id, now_ms).await? {
+            return Ok(false);
+        }
         let updated = affected(
             sqlx::query(
                 "UPDATE user_totp \
@@ -199,31 +253,6 @@ impl MfaRepo for SqliteStore {
         Ok(true)
     }
 
-    async fn claim_totp_step(
-        &self,
-        user_id: &UserId,
-        expected_secret_enc: &[u8],
-        step: i64,
-    ) -> MastResult<bool> {
-        let mut tx = self.begin_immediate().await?;
-        let updated = affected(
-            sqlx::query(
-                "UPDATE user_totp \
-                 SET last_used_step = ?, failed_attempts = 0, locked_until = NULL \
-                 WHERE user_id = ? AND enabled = 1 AND secret_enc = ? \
-                   AND (last_used_step IS NULL OR last_used_step < ?)",
-            )
-            .bind(step)
-            .bind(user_id.as_str())
-            .bind(expected_secret_enc)
-            .bind(step)
-            .execute(&mut *tx)
-            .await,
-        )?;
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(updated == 1)
-    }
-
     async fn consume_recovery_code(
         &self,
         user_id: &UserId,
@@ -233,6 +262,7 @@ impl MfaRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, user_id).await?;
         let matching_totp: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM user_totp WHERE user_id = ? AND enabled = 1 AND secret_enc = ?",
         )
@@ -282,9 +312,11 @@ impl MfaRepo for SqliteStore {
         &self,
         user_id: &UserId,
         expected_secret_enc: &[u8],
+        refused: NewAuditEvent,
         now_ms: i64,
     ) -> MastResult<Option<(i64, Option<i64>)>> {
         let mut tx = self.begin_immediate().await?;
+        append_event(&mut tx, refused).await?;
         let current: Option<i64> = sqlx::query_scalar(
             "SELECT failed_attempts FROM user_totp \
              WHERE user_id = ? AND enabled = 1 AND secret_enc = ?",
@@ -295,6 +327,7 @@ impl MfaRepo for SqliteStore {
         .await
         .map_err(map_sqlx)?;
         let Some(prev) = current else {
+            tx.commit().await.map_err(map_sqlx)?;
             return Ok(None);
         };
         let next = prev.saturating_add(1);
@@ -334,26 +367,19 @@ impl MfaRepo for SqliteStore {
         user_id: &UserId,
         expected_secret_enc: &[u8],
         codes: &[UserMfaRecoveryCode],
-        verified_by: MfaFactor,
+        totp_step: Option<i64>,
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
-        let matching: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM user_totp WHERE user_id = ? AND enabled = 1 AND secret_enc = ?",
-        )
-        .bind(user_id.as_str())
-        .bind(expected_secret_enc)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        if matching.is_none() {
+        require_enabled(&mut tx, user_id).await?;
+        if !code_holds(&mut tx, user_id, expected_secret_enc, totp_step).await? {
             return Ok(false);
         }
         insert_recovery_codes(&mut tx, user_id, codes).await?;
         let event = AuditRecord::RecoveryCodesRegenerated {
             user: user_id,
             recovery_codes_issued: codes.len(),
-            verified_by,
+            verified_by: verified_factor(totp_step),
         }
         .at(now_ms);
         append_event(&mut tx, event).await?;
@@ -365,10 +391,11 @@ impl MfaRepo for SqliteStore {
         &self,
         user_id: &UserId,
         expected_secret_enc: &[u8],
-        verified_by: MfaFactor,
+        totp_step: Option<i64>,
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, user_id).await?;
         let require_strong: i64 =
             sqlx::query_scalar("SELECT require_strong_auth FROM users WHERE id = ?")
                 .bind(user_id.as_str())
@@ -390,22 +417,19 @@ impl MfaRepo for SqliteStore {
                 ));
             }
         }
-        let removed = affected(
-            sqlx::query(
-                "DELETE FROM user_totp WHERE user_id = ? AND enabled = 1 AND secret_enc = ?",
-            )
-            .bind(user_id.as_str())
-            .bind(expected_secret_enc)
-            .execute(&mut *tx)
-            .await,
-        )?;
-        if removed == 0 {
+        if !code_holds(&mut tx, user_id, expected_secret_enc, totp_step).await? {
             return Ok(false);
         }
+        exec_done(
+            sqlx::query("DELETE FROM user_totp WHERE user_id = ?")
+                .bind(user_id.as_str())
+                .execute(&mut *tx)
+                .await,
+        )?;
         delete_recovery_codes(&mut tx, user_id).await?;
         let event = AuditRecord::MfaDisabled {
             user: user_id,
-            verified_by,
+            verified_by: verified_factor(totp_step),
         }
         .at(now_ms);
         append_event(&mut tx, event).await?;

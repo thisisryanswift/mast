@@ -1,5 +1,6 @@
 //! Every audited write is stored together with its Audit Event, or not at all: each of them runs
-//! once while the audit log cannot be written, and once after that was repaired.
+//! once while the audit log cannot be written, and once after that was repaired. And none of them
+//! is made for a User who was disabled, demoted or removed since the caller checked.
 
 mod common;
 
@@ -57,6 +58,39 @@ impl World {
         assert!(!write().await.unwrap());
         assert!(self.db.rows().await == rows);
         assert_eq!(self.event_types().await, audited);
+    }
+
+    /// `write` has to be refused, changing nothing and leaving nothing in the audit log.
+    async fn refused<T>(&self, what: &str, write: impl Future<Output = MastResult<T>>) {
+        let (rows, audited) = (self.db.rows().await, self.event_types().await);
+        match write.await {
+            Err(MastError::Forbidden(_) | MastError::NotFound(_)) => {}
+            Err(other) => panic!("{what}: {other:?}"),
+            Ok(_) => panic!("{what}: not refused"),
+        }
+        assert!(self.db.rows().await == rows, "{what}: changed something");
+        assert_eq!(self.event_types().await, audited, "{what}");
+    }
+
+    async fn join(&self, user: &User, role: VaultMemberRole) {
+        let member = VaultMember {
+            vault_id: self.f.vault.id.clone(),
+            user_id: user.id.clone(),
+            role,
+            added_by_user_id: None,
+            created_at: T0,
+            updated_at: T0,
+        };
+        self.store.upsert_vault_member(&member).await.unwrap();
+    }
+
+    async fn disable(&self, user: &User) {
+        self.db
+            .sql(&format!(
+                "UPDATE users SET disabled_at = 1 WHERE id = '{}'",
+                user.id
+            ))
+            .await;
     }
 
     async fn last_meta(&self) -> serde_json::Value {
@@ -250,8 +284,14 @@ async fn vault_writes_are_atomic() {
     })
     .await;
     let kit = wrapper(&f.vault.id, None, 1);
+    w.atomic(&["vault.recovery_kit_exported"], async || {
+        s.store_recovery_kit(&kit, alice, true).await
+    })
+    .await;
+    // With `mast` on the server itself, which knows no User.
+    let offline = wrapper(&f.vault.id, None, 1);
     w.atomic(&["mcp.tool_call"], async || {
-        s.add_vault_key_wrapper_with_audit(&kit, audit_event("exported"))
+        s.add_vault_key_wrapper_with_audit(&offline, audit_event("exported"))
             .await
     })
     .await;
@@ -385,23 +425,8 @@ async fn service_and_grant_writes_are_atomic() {
 async fn bundle_writes_are_atomic() {
     let w = World::new().await;
     let (s, f) = (&w.store, &w.f);
-    let bundle = Bundle {
-        id: BundleId::new(),
-        owner_user_id: f.user.id.clone(),
-        slug: "daily".into(),
-        display_name: "Daily".into(),
-        description: String::new(),
-        created_at: T0,
-        updated_at: T0,
-    };
-    let services = [BundleService {
-        id: BundleServiceId::new(),
-        bundle_id: bundle.id.clone(),
-        service_id: f.service.id.clone(),
-        tool_prefix: "cf".into(),
-        position: 0,
-        created_at: T0,
-    }];
+    let bundle = bundle(&f.user);
+    let services = [bundled(&bundle, &f.service)];
     w.atomic(&["bundle.created"], async || {
         s.create_bundle_with_audit(&bundle, &services).await
     })
@@ -418,13 +443,19 @@ async fn bundle_writes_are_atomic() {
 #[tokio::test]
 async fn invite_writes_are_atomic() {
     let w = World::new().await;
-    let (s, alice) = (&w.store, &w.f.user.id);
+    let s = &w.store;
+    let admin = User {
+        role: UserRole::Admin,
+        ..user("root")
+    };
+    s.create_user(&admin).await.unwrap();
+    let root = &admin.id;
     let invite = |token: u8| UserInvite {
         id: UserInviteId::new(),
         email: Some("carol@example.com".into()),
         role: UserRole::Admin,
         token_hash: vec![token; 32],
-        created_by_user_id: alice.clone(),
+        created_by_user_id: root.clone(),
         accepted_by_user_id: None,
         expires_at: FAR_FUTURE,
         accepted_at: None,
@@ -435,7 +466,7 @@ async fn invite_writes_are_atomic() {
         s.create_invite(&withdrawn).await
     })
     .await;
-    let delete = async || s.delete_invite(&withdrawn.id, alice, T0).await;
+    let delete = async || s.delete_invite(&withdrawn.id, root, T0).await;
     assert!(w.atomic(&["user.invite_deleted"], delete).await);
     w.no_op(delete).await;
 
@@ -450,23 +481,52 @@ async fn invite_writes_are_atomic() {
     .await;
     // As stored: the role comes from the invite.
     assert_eq!(w.last_meta().await["role"], "admin");
+
+    let (stored, new) = (invite(3), invite(4));
+    s.create_invite(&stored).await.unwrap();
+    for (what, change) in [
+        ("demoted", "UPDATE users SET role = 'member'"),
+        (
+            "disabled",
+            "UPDATE users SET role = 'admin', disabled_at = 1",
+        ),
+    ] {
+        w.db.sql(change).await;
+        w.refused(what, s.create_invite(&new)).await;
+        w.refused(what, s.delete_invite(&stored.id, root, T0)).await;
+    }
 }
 
 #[tokio::test]
 async fn login_and_step_up_writes_are_atomic() {
     let w = World::new().await;
     let (s, alice) = (&w.store, &w.f.user);
+    // The first login of an identity links it, or leaves no link behind.
     let sso = session(alice, "oidc");
+    let link = |user: &User| OidcIdentity {
+        id: OidcIdentityId::new(),
+        user_id: user.id.clone(),
+        provider_id: "https://idp.example.com".into(),
+        subject: "sub-1".into(),
+        email: Some("alice@example.com".into()),
+        created_at: T0,
+    };
+    let first = link(alice);
     w.atomic(&["mcp.tool_call"], async || {
-        s.create_session_with_audit(&sso, audit_event("login"))
+        s.create_oidc_session(&sso, Some(&first), audit_event("login"))
             .await
     })
     .await;
-    w.atomic(&["mcp.tool_call"], async || {
-        s.update_session_step_up_with_audit(&sso.id, T0 + 1, "totp", audit_event("step-up"))
-            .await
-    })
-    .await;
+    let stored = s.get_oidc_identity(&first.provider_id, "sub-1").await;
+    assert_eq!(stored.unwrap().unwrap().user_id, alice.id);
+    // It belongs to alice now, whoever was resolved for it before that.
+    let (late, other) = (session(&w.bob, "oidc"), link(&w.bob));
+    let taken = s.create_oidc_session(&late, Some(&other), audit_event("login"));
+    assert!(matches!(taken.await, Err(MastError::Conflict(_))));
+    let foreign = s.create_oidc_session(&late, Some(&first), audit_event("login"));
+    assert!(matches!(foreign.await, Err(MastError::Validation(_))));
+    let sessionless = s.get_session_by_hash(&late.token_hash, T0).await;
+    assert!(sessionless.unwrap().is_none());
     let login = session(alice, "password");
     let proof = LoginProof::Password {
         hash: alice.password_hash.as_deref().unwrap(),
@@ -548,27 +608,74 @@ async fn factor_writes_are_atomic() {
     assert_eq!(w.last_meta().await["recovery_codes_remaining"], 2);
     w.no_op(spend).await;
 
-    // Only the failure that locks the factor is audited here.
-    let fail = async || s.record_mfa_failure(id, &secret, T0).await;
-    let audited = w.event_types().await.len();
+    // A TOTP code is used up by the login or step-up it is for, and only if that is stored.
+    let login = |step, token: u8| {
+        let proof = LoginProof::Code {
+            password_hash: alice.password_hash.as_deref().unwrap(),
+            totp_secret_enc: &secret,
+            totp_step: Some(step),
+        };
+        let session = UserSession {
+            token_hash: vec![token; 64],
+            ..session(alice, "totp")
+        };
+        (session, proof)
+    };
+    let used_step = async || {
+        let totp = s.get_user_totp(id).await.unwrap().unwrap();
+        totp.last_used_step
+    };
+    let (created, proof) = login(2, 1);
+    let log_in = async || {
+        let events = vec![audit_event("login")];
+        s.create_session_with_proof(&created, &proof, events).await
+    };
+    assert!(w.atomic(&["mcp.tool_call"], log_in).await);
+    assert_eq!(used_step().await, Some(2));
+    let (replay, proof) = login(2, 2);
+    w.no_op(async || {
+        let events = vec![audit_event("login")];
+        s.create_session_with_proof(&replay, &proof, events).await
+    })
+    .await;
+    let step_up = async || s.step_up_with_totp(&keep, &secret, 3, T0 + 1).await;
+    assert!(w.atomic(&["auth.step_up"], step_up).await);
+    assert_eq!(used_step().await, Some(3));
+    w.no_op(step_up).await;
+    w.no_op(async || s.step_up_with_totp(&keep, &secret, 4, FAR_FUTURE).await)
+        .await;
+
+    let fail = async || {
+        s.record_mfa_failure(id, &secret, audit_event("wrong code"), T0)
+            .await
+    };
     for failures in 1..=4 {
-        assert_eq!(fail().await.unwrap(), Some((failures, None)));
+        let failed = w.atomic(&["mcp.tool_call"], fail).await;
+        assert_eq!(failed, Some((failures, None)));
     }
-    assert_eq!(w.event_types().await.len(), audited);
-    let locked = w.atomic(&["mfa.lockout"], fail).await;
+    let locked = w.atomic(&["mcp.tool_call", "mfa.lockout"], fail).await;
     assert_eq!(locked, Some((5, Some(T0 + 30_000))));
+    // The refusal is on record even if the enrollment is gone.
+    let audited = w.event_types().await.len();
+    let gone = s.record_mfa_failure(id, &[9], audit_event("wrong code"), T0);
+    assert_eq!(gone.await.unwrap(), None);
+    assert_eq!(w.event_types().await.len(), audited + 1);
 
     let fresh = recovery_codes(alice, 10);
     let regenerate = async || {
-        s.replace_recovery_codes(id, &secret, &fresh, MfaFactor::Totp, T0)
+        s.replace_recovery_codes(id, &secret, &fresh, Some(4), T0)
             .await
     };
     assert!(
         w.atomic(&["mfa.recovery_codes_regenerated"], regenerate)
             .await
     );
-    let disable = async || s.disable_user_mfa(id, &secret, MfaFactor::Totp, T0).await;
+    assert_eq!(w.last_meta().await["verified_by"], "totp");
+    w.no_op(async || s.disable_user_mfa(id, &secret, Some(4), T0).await)
+        .await;
+    let disable = async || s.disable_user_mfa(id, &secret, None, T0).await;
     assert!(w.atomic(&["mfa.disabled"], disable).await);
+    assert_eq!(w.last_meta().await["verified_by"], "recovery_code");
     w.no_op(disable).await;
     w.no_op(regenerate).await;
 
@@ -580,4 +687,416 @@ async fn factor_writes_are_atomic() {
     let delete = async || s.delete_passkey(id, &key.id, T0).await;
     assert!(w.atomic(&["auth.passkey_deleted"], delete).await);
     w.no_op(delete).await;
+}
+
+#[tokio::test]
+async fn an_approval_request_and_the_use_of_its_lease_are_atomic() {
+    let w = World::new().await;
+    let (s, f) = (&w.store, &w.f);
+    let request = approval(&f.grant, &f.user.id, vec![1; 64]);
+    let url = f.service.upstream_url.as_deref();
+    w.atomic(&["mcp.tool_call"], async || {
+        s.create_approval_request_with_audit(&request, url, audit_event("requested"))
+            .await
+    })
+    .await;
+
+    let mut decision = approve(&request, &f.user.id, T0);
+    let ApprovalOutcome::Approved { lease, .. } = &mut decision.outcome else {
+        unreachable!();
+    };
+    lease.remaining_uses = Some(2);
+    lease.expires_at = FAR_FUTURE;
+    let leases = [lease_ref(lease)];
+    s.decide_approval_request(decision).await.unwrap().unwrap();
+    let token_id = new_token(s, &f.agent.id, None).await;
+    let claim = async || {
+        let claim = LeaseClaim {
+            leases: &leases,
+            token_id: &token_id,
+            grant: &f.grant,
+            service: &f.service,
+            rules: &[],
+            capability: &request.capability,
+            call_hash: &request.call_hash,
+            now_ms: T0,
+        };
+        let allowed = |lease: &EphemeralLease| audit_event(lease.id.as_str());
+        s.claim_lease_with_audit(claim, &allowed).await
+    };
+    let status = async || {
+        let stored = s.get_approval_request(&request.id).await.unwrap().unwrap();
+        (stored.status, stored.consumed_at.is_some())
+    };
+    // The event is about the Lease that was claimed. Only its last use consumes the request.
+    for (left, expected) in [
+        (1, (ApprovalStatus::Approved, false)),
+        (0, (ApprovalStatus::Consumed, true)),
+    ] {
+        let claimed = w.atomic(&["mcp.tool_call"], claim).await.unwrap();
+        assert_eq!(claimed.remaining_uses, Some(left));
+        let events = s.list_all_audit_events_ordered().await.unwrap();
+        assert_eq!(events.last().unwrap().reason, claimed.id.as_str());
+        assert_eq!(status().await, expected);
+    }
+    w.no_op(async || claim().await.map(|lease| lease.is_some()))
+        .await;
+}
+
+fn tokens(service: &Service, ciphertext: u8) -> Credential {
+    Credential {
+        id: CredentialId::new(),
+        vault_id: service.vault_id.clone(),
+        service_id: service.id.clone(),
+        credential_kind: CredentialKind::Oauth21Tokens,
+        suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+        key_version: 1,
+        wrapped_dek: vec![1; 72],
+        ciphertext: vec![ciphertext; 64],
+        expires_at: None,
+        created_at: T0,
+        updated_at: T0,
+    }
+}
+
+#[tokio::test]
+async fn a_connected_credential_and_a_synced_catalog_are_atomic() {
+    let w = World::new().await;
+    let (s, f, alice) = (&w.store, &w.f, &w.f.user.id);
+    let url = f.service.upstream_url.as_deref();
+    let connected = |stored: &Credential| audit_event(stored.id.as_str());
+    let first = tokens(&f.service, 1);
+    for ciphertext in [1, 2] {
+        let credential = tokens(&f.service, ciphertext);
+        let credential = if ciphertext == 1 { &first } else { &credential };
+        let stored = w
+            .atomic(&["mcp.tool_call"], async || {
+                s.upsert_credential_with_audit(credential, url, alice, &connected)
+                    .await
+            })
+            .await;
+        // A replaced Credential keeps its ID, and the event names that one.
+        assert_eq!(stored.id, first.id);
+        let events = s.list_all_audit_events_ordered().await.unwrap();
+        assert_eq!(events.last().unwrap().reason, first.id.as_str());
+    }
+
+    let sync = async || {
+        let event = audit_event("synced");
+        s.update_service_discovered_tools_with_audit(&f.service, Some("[]"), T0, alice, event)
+            .await
+    };
+    w.atomic(&["mcp.tool_call"], sync).await;
+    // Another sync finished since this one read the Service.
+    let audited = w.event_types().await.len();
+    assert!(matches!(sync().await, Err(MastError::Conflict(_))));
+    assert_eq!(w.event_types().await.len(), audited);
+}
+
+/// Everything only an `owner` may do.
+async fn owner_writes(w: &World, what: &str, actor: &UserId) {
+    let (s, vault) = (&w.store, &w.f.vault);
+    let what = |write: &str| format!("{what}: {write}");
+    w.refused(&what("settings"), s.update_vault_with_audit(vault, actor))
+        .await;
+    w.refused(
+        &what("deletion"),
+        s.delete_vault_with_audit(&vault.id, actor, T0),
+    )
+    .await;
+    let kit = wrapper(&vault.id, None, 1);
+    w.refused(&what("kit"), s.store_recovery_kit(&kit, actor, true))
+        .await;
+    let next = [wrapper(&vault.id, None, 2)];
+    w.refused(
+        &what("rotation"),
+        s.rotate_vault_key_atomic(&vault.id, 2, &next, &[], actor, T0),
+    )
+    .await;
+    let carol = user("carol");
+    s.create_user(&carol).await.ok();
+    let carol = s.get_user_by_username("carol").await.unwrap().unwrap().id;
+    let member = VaultMember {
+        vault_id: vault.id.clone(),
+        user_id: carol,
+        role: VaultMemberRole::Member,
+        added_by_user_id: None,
+        created_at: T0,
+        updated_at: T0,
+    };
+    w.refused(&what("addition"), s.add_vault_member(&member, None, actor))
+        .await;
+    let (bob, role) = (&w.bob.id, VaultMemberRole::Owner);
+    w.refused(
+        &what("role"),
+        s.change_vault_member_role(&vault.id, bob, role, actor, T0),
+    )
+    .await;
+    w.refused(
+        &what("removal"),
+        s.remove_vault_member_with_audit(&vault.id, bob, actor, T0),
+    )
+    .await;
+}
+
+/// Everything an `editor` may do, too.
+async fn editor_writes(w: &World, what: &str, actor: &UserId) {
+    let (s, f) = (&w.store, &w.f);
+    let what = |write: &str| format!("{what}: {write}");
+    w.refused(
+        &what("Service"),
+        s.delete_service_with_audit(&f.service.id, actor, T0),
+    )
+    .await;
+    w.refused(
+        &what("Grant"),
+        s.delete_grant_with_audit(&f.grant.id, actor, T0),
+    )
+    .await;
+    let vaults = [f.vault.id.clone()];
+    w.refused(
+        &what("Panic Lock"),
+        s.revoke_leases_for_panic_lock(&vaults, &vaults, actor, T0),
+    )
+    .await;
+    let url = f.service.upstream_url.as_deref();
+    let (credential, event) = (tokens(&f.service, 1), |_: &Credential| audit_event("x"));
+    w.refused(
+        &what("Credential"),
+        s.upsert_credential_with_audit(&credential, url, actor, &event),
+    )
+    .await;
+    let synced = audit_event("synced");
+    w.refused(
+        &what("catalog"),
+        s.update_service_discovered_tools_with_audit(&f.service, None, T0, actor, synced),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn vault_writes_check_the_actors_current_role() {
+    let w = World::new().await;
+    owner_writes(&w, "stranger", &w.bob.id).await;
+    editor_writes(&w, "stranger", &w.bob.id).await;
+    w.join(&w.bob, VaultMemberRole::Member).await;
+    owner_writes(&w, "member", &w.bob.id).await;
+    editor_writes(&w, "member", &w.bob.id).await;
+    w.join(&w.bob, VaultMemberRole::Editor).await;
+    owner_writes(&w, "editor", &w.bob.id).await;
+    let id = &w.f.user;
+    w.disable(id).await;
+    owner_writes(&w, "disabled owner", &id.id).await;
+    editor_writes(&w, "disabled owner", &id.id).await;
+    // What an editor may do still works for the one who is enabled.
+    let s = &w.store;
+    let deleted = s
+        .delete_grant_with_audit(&w.f.grant.id, &w.bob.id, T0)
+        .await;
+    assert!(deleted.unwrap());
+    let deleted = s.delete_service_with_audit(&w.f.service.id, &w.bob.id, T0);
+    assert!(deleted.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_member_deletes_only_grants_they_made_for_their_own_agents() {
+    let w = World::new().await;
+    let (s, bob) = (&w.store, &w.bob.id);
+    w.join(&w.bob, VaultMemberRole::Member).await;
+    let agent = agent(bob, "laptop");
+    s.create_agent(&agent).await.unwrap();
+    let by_owner = grant(&agent.id, &w.f.service.id, &w.f.user.id);
+    s.create_grant(&by_owner).await.unwrap();
+    let delete = s.delete_grant_with_audit(&by_owner.id, bob, T0);
+    w.refused("made by the owner", delete).await;
+    s.delete_grant(&by_owner.id).await.unwrap();
+    let own = grant(&agent.id, &w.f.service.id, bob);
+    s.create_grant(&own).await.unwrap();
+    let deleted = s.delete_grant_with_audit(&own.id, bob, T0).await;
+    assert!(deleted.unwrap());
+}
+
+fn bundle(owner: &User) -> Bundle {
+    Bundle {
+        id: BundleId::new(),
+        owner_user_id: owner.id.clone(),
+        slug: "daily".into(),
+        display_name: "Daily".into(),
+        description: String::new(),
+        created_at: T0,
+        updated_at: T0,
+    }
+}
+
+fn bundled(bundle: &Bundle, service: &Service) -> BundleService {
+    BundleService {
+        id: BundleServiceId::new(),
+        bundle_id: bundle.id.clone(),
+        service_id: service.id.clone(),
+        tool_prefix: "cf".into(),
+        position: 0,
+        created_at: T0,
+    }
+}
+
+#[tokio::test]
+async fn nobody_changes_what_another_user_owns() {
+    let w = World::new().await;
+    let (s, f, bob) = (&w.store, &w.f, &w.bob.id);
+    let agent = &f.agent;
+    let token_id = new_token(s, &agent.id, None).await;
+    let token = s.get_agent_token_by_id(&token_id).await.unwrap().unwrap();
+    let new_agent = common::agent(&f.user.id, "laptop");
+    let create = s.create_agent_with_audit(&new_agent, bob);
+    w.refused("Agent", create).await;
+    let patch = AgentPatch::default();
+    let update = s.update_agent(&agent.id, bob, patch, T0);
+    w.refused("Agent update", update).await;
+    let second = AgentToken {
+        id: AgentTokenId::new(),
+        token_prefix: "mast_second".into(),
+        token_hash: vec![9; 32],
+        ..token
+    };
+    let mint = s.create_agent_token_with_audit(&second, bob);
+    w.refused("token", mint).await;
+    w.no_op(async || s.revoke_agent_token_with_audit(&token_id, bob, T0).await)
+        .await;
+    w.no_op(async || s.delete_agent_with_audit(&agent.id, bob, T0).await)
+        .await;
+
+    // Nor puts Services of a Vault they are no member of into a Bundle.
+    let own = bundle(&w.bob);
+    let services = [bundled(&own, &f.service)];
+    let create = s.create_bundle_with_audit(&own, &services);
+    w.refused("Bundle", create).await;
+    s.create_bundle(&own, &[]).await.unwrap();
+    let update = s.update_bundle(&own, Some(&services));
+    w.refused("Bundle update", update).await;
+    let stolen = Bundle {
+        owner_user_id: f.user.id.clone(),
+        ..own
+    };
+    w.refused("Bundle of another", s.update_bundle(&stolen, None))
+        .await;
+
+    // Nor lets a client act as an Agent of someone else.
+    let registered = client(InboundOAuthClientKind::Dcr);
+    s.create_inbound_oauth_client(&registered).await.unwrap();
+    let consent = InboundOAuthCode {
+        user_id: bob.clone(),
+        ..code(f, &registered.client_id)
+    };
+    w.refused("consent", s.create_inbound_oauth_code(&consent))
+        .await;
+}
+
+#[tokio::test]
+async fn a_disabled_user_changes_nothing_of_their_own() {
+    let w = World::new().await;
+    let (s, f) = (&w.store, &w.f);
+    let (alice, id) = (&f.user, &f.user.id);
+    // Everything a write below could succeed with.
+    let token_id = new_token(s, &f.agent.id, None).await;
+    let token = s.get_agent_token_by_id(&token_id).await.unwrap().unwrap();
+    let own = bundle(alice);
+    s.create_bundle(&own, &[]).await.unwrap();
+    let registered = client(InboundOAuthClientKind::Dcr);
+    s.create_inbound_oauth_client(&registered).await.unwrap();
+    let key = passkey(alice);
+    s.create_passkey(&key).await.unwrap();
+    let keep = session(alice, "passkey");
+    s.create_session(&keep).await.unwrap();
+    let secret = vec![7; 40];
+    let pending = |secret: &[u8]| UserTotp {
+        user_id: id.clone(),
+        suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+        secret_enc: secret.to_vec(),
+        enabled: false,
+        last_used_step: None,
+        setup_session_id: Some(keep.id.clone()),
+        failed_attempts: 0,
+        locked_until: None,
+        created_at: T0,
+        enabled_at: None,
+    };
+    s.upsert_pending_totp(&pending(&secret)).await.unwrap();
+    let codes = recovery_codes(alice, 1);
+    let enable = async |session: &SessionId, now| {
+        s.enable_user_totp_and_replace_recovery_codes(id, &secret, 1, &codes, session, T0, now)
+            .await
+    };
+    // Enrollment is confirmed in a live session of the User, which it steps up.
+    w.no_op(async || enable(&SessionId::new(), T0).await).await;
+    w.no_op(async || enable(&keep.id, FAR_FUTURE).await).await;
+    w.disable(alice).await;
+    w.refused("enrollment", enable(&keep.id, T0)).await;
+    w.db.sql("UPDATE user_totp SET enabled = 1").await;
+
+    let new_agent = agent(id, "laptop");
+    w.refused("Agent", s.create_agent_with_audit(&new_agent, id))
+        .await;
+    let update = s.update_agent(&f.agent.id, id, AgentPatch::default(), T0);
+    w.refused("Agent update", update).await;
+    let delete = s.delete_agent_with_audit(&f.agent.id, id, T0);
+    w.refused("Agent deletion", delete).await;
+    let second = AgentToken {
+        id: AgentTokenId::new(),
+        token_prefix: "mast_second".into(),
+        token_hash: vec![9; 32],
+        ..token
+    };
+    w.refused("token", s.create_agent_token_with_audit(&second, id))
+        .await;
+    let revoke = s.revoke_agent_token_with_audit(&token_id, id, T0);
+    w.refused("revocation", revoke).await;
+
+    let another = Bundle {
+        slug: "other".into(),
+        ..bundle(alice)
+    };
+    w.refused("Bundle", s.create_bundle_with_audit(&another, &[]))
+        .await;
+    w.refused("Bundle update", s.update_bundle(&own, None))
+        .await;
+    w.refused("Bundle deletion", s.delete_bundle(&own.id, T0))
+        .await;
+    let consent = code(f, &registered.client_id);
+    w.refused("consent", s.create_inbound_oauth_code(&consent))
+        .await;
+    let consent = code(f, "https://editor.example.com/client.json");
+    w.refused(
+        "document consent",
+        s.create_inbound_oauth_document_code(&consent),
+    )
+    .await;
+
+    let second = UserPasskey {
+        credential_id: vec![2; 16],
+        ..passkey(alice)
+    };
+    w.refused("Passkey", s.create_passkey(&second)).await;
+    w.refused("Passkey deletion", s.delete_passkey(id, &key.id, T0))
+        .await;
+    let policy = s.set_user_require_strong_auth(id, true, None, T0);
+    w.refused("policy", policy).await;
+    let sso = session(alice, "oidc");
+    let login = s.create_oidc_session(&sso, None, audit_event("login"));
+    w.refused("SSO login", login).await;
+    let step_up = s.step_up_with_totp(&keep, &secret, 9, T0);
+    w.refused("step-up", step_up).await;
+    let spend = s.consume_recovery_code(
+        id,
+        &secret,
+        &codes[0].code_hash,
+        |_| RecoveryCodeUse::DisableMfa,
+        T0,
+    );
+    w.refused("recovery code", spend).await;
+    let replace = s.replace_recovery_codes(id, &secret, &codes, None, T0);
+    w.refused("new recovery codes", replace).await;
+    let disable = s.disable_user_mfa(id, &secret, None, T0);
+    w.refused("disabling TOTP", disable).await;
+    // Recovery on the server itself does not depend on that.
+    assert!(s.disable_user_mfa_offline(id, T0).await.unwrap());
 }

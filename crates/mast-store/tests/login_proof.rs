@@ -92,10 +92,10 @@ impl Login {
     }
 
     fn proof(&self) -> LoginProof<'_> {
-        let code = |factor| LoginProof::Code {
+        let code = |totp_step| LoginProof::Code {
             password_hash: PASSWORD_HASH,
-            factor,
             totp_secret_enc: TOTP_SECRET,
+            totp_step,
         };
         let passkey = |password_hash| LoginProof::Passkey {
             used: &self.passkey,
@@ -105,8 +105,9 @@ impl Login {
             Password => LoginProof::Password {
                 hash: PASSWORD_HASH,
             },
-            Totp => code(MfaFactor::Totp),
-            RecoveryCode => code(MfaFactor::RecoveryCode),
+            // Enrollment used up step 1.
+            Totp => code(Some(2)),
+            RecoveryCode => code(None),
             Passkey => passkey(None),
             PasswordAndPasskey => passkey(Some(PASSWORD_HASH)),
         }
@@ -148,13 +149,22 @@ fn pending_totp(user_id: &UserId, secret_enc: &[u8]) -> UserTotp {
 async fn enroll_totp(s: &SqliteStore, user_id: &UserId, secret_enc: &[u8]) {
     let pending = pending_totp(user_id, secret_enc);
     s.upsert_pending_totp(&pending).await.unwrap();
-    let no_session = SessionId::new();
+    let session = UserSession {
+        id: SessionId::new(),
+        user_id: user_id.clone(),
+        token_hash: SessionId::new().as_str().as_bytes().to_vec(),
+        step_up_at: None,
+        step_up_method: None,
+        expires_at: FAR_FUTURE,
+        created_at: T0,
+    };
+    s.create_session(&session).await.unwrap();
     let enabled = s.enable_user_totp_and_replace_recovery_codes(
         user_id,
         secret_enc,
         1,
         &[],
-        &no_session,
+        &session.id,
         T0,
         T0,
     );
@@ -303,7 +313,9 @@ async fn a_wrong_code_does_not_end_a_login_whose_code_was_verified() {
     let s = store().await;
     for (n, proved) in [(1, Totp), (2, RecoveryCode)] {
         let login = Login::new(&s, n, proved).await;
-        let failed = s.record_mfa_failure(&login.user.id, TOTP_SECRET, T0).await;
+        let failed = s
+            .record_mfa_failure(&login.user.id, TOTP_SECRET, audit_event("wrong code"), T0)
+            .await;
         assert_eq!(failed.unwrap(), Some((1, None)));
         assert!(login.attempt(&s).await, "{proved:?}");
     }

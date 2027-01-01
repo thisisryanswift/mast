@@ -20,8 +20,8 @@ use mast_server::cimd::CimdFetcher;
 use mast_server::demo::{DEMO_HTTP_TOKEN, DEMO_HTTP_TOKEN_ROTATED};
 use mast_server::state::OidcProviderConfig;
 use mast_store::{
-    AuditRepo, CredentialRepo, InboundOAuthRepo, NotificationRepo, ServiceRepo, UserChange,
-    UserTestSupport, VaultRepo,
+    AuditRepo, CredentialRepo, InboundOAuthRepo, NotificationRepo, OidcRepo, ServiceRepo,
+    UserChange, UserTestSupport, VaultRepo,
 };
 use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
 use reqwest::{Method, StatusCode};
@@ -1788,6 +1788,7 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
         allow_email_linking: true,
     };
     assert!(!format!("{provider:?}").contains("idp-client-secret"));
+    let issuer = provider.issuer.clone();
     let mut h = Harness::start_with(move |config| config.oidc_providers = vec![provider]).await;
     // The email address decides which identities may be linked below.
     let admin = json!({
@@ -1892,6 +1893,14 @@ async fn oidc_sso_links_verified_email_and_rejects_unknown_identities() {
     let unverified = sso("sub-admin", "admin@example.test", false).await;
     assert_eq!(unverified.headers()[LOCATION], "/login?oidc=unlinked");
     assert!(session_cookie(unverified.headers()).is_none());
+
+    // A first login that cannot be audited leaves neither a session nor the link.
+    let failed = sso("sub-admin", "admin@example.test", true);
+    let failed = h.without_audit(failed).await;
+    assert_eq!(failed.headers()[LOCATION], "/login?oidc=error");
+    assert!(session_cookie(failed.headers()).is_none());
+    let link = h.state.store.get_oidc_identity(&issuer, "sub-admin").await;
+    assert!(link.unwrap().is_none());
 
     // Verified email links the existing User and starts a session.
     let linked = sso("sub-admin", "ADMIN@example.test", true).await;

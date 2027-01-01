@@ -3,6 +3,7 @@ use mast_core::*;
 use sqlx::SqliteConnection;
 
 use super::audit::append_event;
+use super::authority::require_enabled;
 use super::{exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
@@ -50,16 +51,8 @@ async fn require_user(
     actor: &UserId,
     requires_admin: bool,
 ) -> MastResult<()> {
-    let role: Option<String> =
-        sqlx::query_scalar("SELECT role FROM users WHERE id = ? AND disabled_at IS NULL")
-            .bind(actor.as_str())
-            .fetch_optional(conn)
-            .await
-            .map_err(map_sqlx)?;
-    let Some(role) = role else {
-        return Err(MastError::Forbidden("Account is disabled".into()));
-    };
-    if requires_admin && UserRole::parse(&role) != Some(UserRole::Admin) {
+    let role = require_enabled(conn, actor).await?;
+    if requires_admin && role != UserRole::Admin {
         return Err(MastError::Forbidden(
             "Private or loopback egress overrides require an administrator".into(),
         ));

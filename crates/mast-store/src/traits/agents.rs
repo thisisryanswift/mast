@@ -16,7 +16,7 @@ pub trait AgentRepo: Send + Sync {
     /// Only the row, without an Audit Event. Users create Agents through
     /// [`Self::create_agent_with_audit`].
     async fn create_agent(&self, agent: &Agent) -> MastResult<()>;
-    /// Stores the Agent and appends `agent.created`.
+    /// Stores the Agent, which has to be the actor's own, and appends `agent.created`.
     async fn create_agent_with_audit(&self, agent: &Agent, actor: &UserId) -> MastResult<()>;
     async fn get_agent_by_id(&self, id: &AgentId) -> MastResult<Option<Agent>>;
     async fn get_agent_by_owner_slug(
@@ -28,7 +28,7 @@ pub trait AgentRepo: Send + Sync {
     async fn list_all_agents(&self) -> MastResult<Vec<Agent>>;
     /// Updates the Agent, appends `agent.updated`, and (when disabled status changes) expires
     /// its pending Approval Requests and revokes its Leases, all in one `BEGIN IMMEDIATE`
-    /// transaction. Nothing changes on error.
+    /// transaction. Nothing changes on error. `NotFound` if the actor has no such Agent.
     async fn update_agent(
         &self,
         id: &AgentId,
@@ -39,7 +39,8 @@ pub trait AgentRepo: Send + Sync {
     /// Only the row, without an Audit Event. Users delete Agents through
     /// [`Self::delete_agent_with_audit`].
     async fn delete_agent(&self, id: &AgentId) -> MastResult<bool>;
-    /// Deletes the Agent and appends `agent.deleted`. Audits nothing if there is no such Agent.
+    /// Deletes the Agent and appends `agent.deleted`. Returns `false`, and audits nothing, if the
+    /// actor has no such Agent.
     async fn delete_agent_with_audit(
         &self,
         id: &AgentId,
@@ -50,7 +51,8 @@ pub trait AgentRepo: Send + Sync {
     /// Only the row, without an Audit Event. Users create tokens through
     /// [`Self::create_agent_token_with_audit`].
     async fn create_agent_token(&self, token: &AgentToken) -> MastResult<()>;
-    /// Stores the token and appends `agent.token_created`.
+    /// Stores the token and appends `agent.token_created`. `NotFound` if the actor has no such
+    /// Agent.
     async fn create_agent_token_with_audit(
         &self,
         token: &AgentToken,
@@ -75,7 +77,8 @@ pub trait AgentRepo: Send + Sync {
     /// Appends no Audit Event: Users revoke tokens through
     /// [`Self::revoke_agent_token_with_audit`].
     async fn revoke_agent_token(&self, id: &AgentTokenId, now_ms: i64) -> MastResult<bool>;
-    /// [`Self::revoke_agent_token`], which also appends `agent.token_revoked` if it returns `true`.
+    /// [`Self::revoke_agent_token`] for the token of an Agent of the actor's own, which also
+    /// appends `agent.token_revoked` if it returns `true`.
     async fn revoke_agent_token_with_audit(
         &self,
         id: &AgentTokenId,

@@ -413,6 +413,7 @@ impl GrantRepo for SqliteStore {
             Err(MastError::NotFound(_)) => return Ok(false),
             found => found?,
         };
+        require_manager(&mut tx, actor, &grant).await?;
         let vault_id = vault_of(&mut tx, &grant.service_id).await?;
         remove_grant(&mut tx, id).await?;
         let event = AuditRecord::GrantDeleted {

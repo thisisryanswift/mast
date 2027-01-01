@@ -4,7 +4,10 @@ use sqlx::SqliteConnection;
 
 use super::agents::end_pending_access;
 use super::audit::append_event;
+use super::authority::require_enabled;
+use super::mfa::claim_totp_step;
 use super::shared_vaults::upsert_pq_key;
+use super::slices34::link_oidc_identity;
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
@@ -65,6 +68,25 @@ async fn insert_session(conn: &mut SqliteConnection, s: &UserSession) -> MastRes
     )
 }
 
+/// Whether the session is the User's and has not expired.
+pub(super) async fn live_session(
+    conn: &mut SqliteConnection,
+    id: &SessionId,
+    user_id: &UserId,
+    now_ms: i64,
+) -> MastResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_sessions \
+         WHERE id = ? AND user_id = ? AND expires_at > ?)",
+    )
+    .bind(id.as_str())
+    .bind(user_id.as_str())
+    .bind(now_ms)
+    .fetch_one(conn)
+    .await
+    .map_err(map_sqlx)
+}
+
 async fn set_step_up(
     conn: &mut SqliteConnection,
     id: &SessionId,
@@ -95,7 +117,7 @@ async fn enabled_totp(
 }
 
 /// Checks that `proof` is still enough to log the User of `s` in, and records the use of a
-/// Passkey. Returns whether it is. Only means something, and may only be committed, in the write
+/// Passkey or TOTP step. Returns whether it is. Only means something, and may only be committed, in the write
 /// transaction that inserts `s`.
 async fn apply_login_proof(
     conn: &mut SqliteConnection,
@@ -125,7 +147,14 @@ async fn apply_login_proof(
             Ok(!user.require_strong_auth && enabled_totp(conn, &user.id).await?.is_none())
         }
         LoginProof::Code {
-            totp_secret_enc, ..
+            totp_secret_enc,
+            totp_step: Some(step),
+            ..
+        } => claim_totp_step(conn, &user.id, totp_secret_enc, *step).await,
+        LoginProof::Code {
+            totp_secret_enc,
+            totp_step: None,
+            ..
         } => Ok(enabled_totp(conn, &user.id).await?.as_deref() == Some(*totp_secret_enc)),
         // The serialized Passkey includes its sign counter and backup state, so this refuses an
         // assertion that was verified against older ones.
@@ -425,6 +454,7 @@ impl UserRepo for SqliteStore {
 
     async fn create_passkey(&self, p: &UserPasskey) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, &p.user_id).await?;
         exec_done(
             sqlx::query(
                 "INSERT INTO user_passkeys (id, user_id, label, credential_id, cose_alg, \
@@ -493,6 +523,7 @@ impl UserRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, user_id).await?;
         let exists: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM user_passkeys WHERE id = ? AND user_id = ?")
                 .bind(id.as_str())
@@ -552,12 +583,22 @@ impl UserRepo for SqliteStore {
         insert_session(&mut conn, s).await
     }
 
-    async fn create_session_with_audit(
+    async fn create_oidc_session(
         &self,
         s: &UserSession,
+        new_link: Option<&OidcIdentity>,
         audit_event: NewAuditEvent,
     ) -> MastResult<()> {
+        if new_link.is_some_and(|link| link.user_id != s.user_id) {
+            return Err(MastError::Validation(
+                "identity does not belong to the user".to_string(),
+            ));
+        }
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, &s.user_id).await?;
+        if let Some(link) = new_link {
+            link_oidc_identity(&mut tx, link).await?;
+        }
         insert_session(&mut tx, s).await?;
         append_event(&mut tx, audit_event).await?;
         tx.commit().await.map_err(map_sqlx)
@@ -720,17 +761,26 @@ impl UserRepo for SqliteStore {
         set_step_up(&mut conn, id, step_up_at, method).await
     }
 
-    async fn update_session_step_up_with_audit(
+    async fn step_up_with_totp(
         &self,
-        id: &SessionId,
-        step_up_at: i64,
-        method: &str,
-        audit_event: NewAuditEvent,
-    ) -> MastResult<()> {
+        session: &UserSession,
+        totp_secret_enc: &[u8],
+        totp_step: i64,
+        now_ms: i64,
+    ) -> MastResult<bool> {
+        let user_id = &session.user_id;
         let mut tx = self.begin_immediate().await?;
-        set_step_up(&mut tx, id, step_up_at, method).await?;
-        append_event(&mut tx, audit_event).await?;
-        tx.commit().await.map_err(map_sqlx)
+        require_enabled(&mut tx, user_id).await?;
+        if !live_session(&mut tx, &session.id, user_id, now_ms).await?
+            || !claim_totp_step(&mut tx, user_id, totp_secret_enc, totp_step).await?
+        {
+            return Ok(false);
+        }
+        set_step_up(&mut tx, &session.id, now_ms, MfaFactor::Totp.as_str()).await?;
+        let event = AuditRecord::StepUpVerified { user: user_id }.at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
     }
 
     async fn set_user_require_strong_auth(
@@ -741,6 +791,7 @@ impl UserRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, user_id).await?;
         if require {
             let passkey_count: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM user_passkeys WHERE user_id = ?")

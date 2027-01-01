@@ -3,6 +3,8 @@
 use async_trait::async_trait;
 use mast_core::*;
 
+use super::EventFor;
+
 /// How an atomic Service update treats existing Credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialInvalidation {
@@ -135,11 +137,21 @@ pub trait ServiceRepo: Send + Sync {
         discovered_tools_json: Option<&str>,
         synced_at: i64,
     ) -> MastResult<()>;
+    /// [`Self::update_service_discovered_tools`] for a sync that `actor` asked for, with its
+    /// Audit Event in the same transaction. `Forbidden` if they may not edit the Service anymore.
+    async fn update_service_discovered_tools_with_audit(
+        &self,
+        synced: &Service,
+        discovered_tools_json: Option<&str>,
+        synced_at: i64,
+        actor: &UserId,
+        audit_event: NewAuditEvent,
+    ) -> MastResult<()>;
     /// Only the row, without an Audit Event. Users delete Services through
     /// [`Self::delete_service_with_audit`].
     async fn delete_service(&self, id: &ServiceId) -> MastResult<bool>;
     /// Deletes the Service and appends `service.deleted`. Audits nothing if there is no such
-    /// Service.
+    /// Service. `Forbidden` if the actor may not edit it.
     async fn delete_service_with_audit(
         &self,
         id: &ServiceId,
@@ -161,6 +173,16 @@ pub trait CredentialRepo: Send + Sync {
         &self,
         credential: &Credential,
         upstream_url: Option<&str>,
+    ) -> MastResult<Credential>;
+    /// [`Self::upsert_credential`] for one that `actor` obtained, with the Audit Event about the
+    /// Credential as stored in the same transaction. `Forbidden` if they may not edit the Service
+    /// anymore.
+    async fn upsert_credential_with_audit(
+        &self,
+        credential: &Credential,
+        upstream_url: Option<&str>,
+        actor: &UserId,
+        audit_event: &EventFor<'_, Credential>,
     ) -> MastResult<Credential>;
     /// The Credential for `service`. Fails with `Conflict` if the stored Service no longer
     /// has `service.upstream_url`, so a caller holding an outdated row can never send the

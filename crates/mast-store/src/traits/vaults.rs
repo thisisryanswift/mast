@@ -55,11 +55,21 @@ pub trait VaultRepo: Send + Sync {
 
     /// Only the row, without an Audit Event.
     async fn add_vault_key_wrapper(&self, wrapper: &VaultKeyWrapper) -> MastResult<()>;
-    /// [`Self::add_vault_key_wrapper`], with its Audit Event in the same transaction.
+    /// [`Self::add_vault_key_wrapper`], with its Audit Event in the same transaction. For
+    /// recovery with `mast` on the server itself: it checks nobody's authority.
     async fn add_vault_key_wrapper_with_audit(
         &self,
         wrapper: &VaultKeyWrapper,
         audit_event: NewAuditEvent,
+    ) -> MastResult<()>;
+    /// Stores the Recovery Kit that `actor` exports and appends `vault.recovery_kit_exported`, in
+    /// one `BEGIN IMMEDIATE` transaction. `Forbidden` if they are not an `owner` of the Vault.
+    /// `generated_keypair` says whether MAST made the keypair it is sealed for.
+    async fn store_recovery_kit(
+        &self,
+        kit: &VaultKeyWrapper,
+        actor: &UserId,
+        generated_keypair: bool,
     ) -> MastResult<()>;
     async fn list_vault_key_wrappers(&self, vault_id: &VaultId)
     -> MastResult<Vec<VaultKeyWrapper>>;

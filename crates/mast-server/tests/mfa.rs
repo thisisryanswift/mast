@@ -17,8 +17,8 @@ use mast_mcp::{OAuth21ClientSecretPayload, OAuth21TokenPayload};
 use mast_server::error::ApiError;
 use mast_server::mfa_login::{LoginAttempt, SecondFactor};
 use mast_store::{
-    AuditRepo, LoginProof, MfaFactor, MfaRepo, MfaTestSupport, OAuthFlowRepo, PasskeyUse,
-    ServiceRepo, UserRepo,
+    AuditRepo, LoginProof, MfaRepo, MfaTestSupport, OAuthFlowRepo, PasskeyUse, ServiceRepo,
+    UserRepo,
 };
 use reqwest::header::CACHE_CONTROL;
 use reqwest::{Method, StatusCode};
@@ -1843,13 +1843,14 @@ async fn complete_after(
         next_json: passkeys[0].passkey_json.clone(),
     };
     let totp = state.store.get_user_totp(user_id).await.unwrap().unwrap();
-    let code = |factor| SecondFactor::Code {
-        factor,
+    let code = |totp_step| SecondFactor::Code {
         totp_secret_enc: &totp.secret_enc,
+        totp_step,
     };
+    let next_step = totp.last_used_step.unwrap() + 1;
     let factors = [
-        ("totp", code(MfaFactor::Totp)),
-        ("recovery_code", code(MfaFactor::RecoveryCode)),
+        ("totp", code(Some(next_step))),
+        ("recovery_code", code(None)),
         ("passkey", SecondFactor::Passkey(&used)),
     ];
     let mut attempts = Vec::new();

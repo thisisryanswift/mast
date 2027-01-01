@@ -14,8 +14,8 @@ pub trait MfaRepo: Send + Sync {
     /// Atomically flips the exact pending TOTP setup (`enabled = 0 AND secret_enc = ? AND
     /// created_at >= min_created_at`) to enabled, records the confirming `step`, replaces
     /// recovery codes, revokes all other sessions, marks `keep_session` stepped up via
-    /// `totp`, and appends `mfa.enrolled` inside `BEGIN IMMEDIATE`. Returns `false` if the pending setup was missing,
-    /// expired, or replaced concurrently.
+    /// `totp`, and appends `mfa.enrolled` inside `BEGIN IMMEDIATE`. Returns `false` if the
+    /// pending setup was missing, expired, or replaced concurrently, or if `keep_session` ended.
     #[allow(clippy::too_many_arguments)]
     async fn enable_user_totp_and_replace_recovery_codes(
         &self,
@@ -26,14 +26,6 @@ pub trait MfaRepo: Send + Sync {
         keep_session: &SessionId,
         min_created_at: i64,
         now_ms: i64,
-    ) -> MastResult<bool>;
-    /// Atomically advances `last_used_step` to `step` and resets lockout counters only if
-    /// TOTP is enabled with `expected_secret_enc` and `last_used_step < step` (replay guard).
-    async fn claim_totp_step(
-        &self,
-        user_id: &UserId,
-        expected_secret_enc: &[u8],
-        step: i64,
     ) -> MastResult<bool>;
     /// Atomically consumes one unused recovery code matching `code_hash` for `user_id`
     /// while `user_totp` still has `enabled = 1 AND secret_enc = expected_secret_enc`,
@@ -47,38 +39,40 @@ pub trait MfaRepo: Send + Sync {
         spent_on: fn(i64) -> RecoveryCodeUse,
         now_ms: i64,
     ) -> MastResult<bool>;
-    /// Increments `failed_attempts` on the matching enabled `user_totp` row and sets
-    /// exponential `locked_until` backoff once the failure threshold is reached, which also
-    /// appends `mfa.lockout` in the same transaction.
+    /// Records a wrong code: appends `refused`, increments `failed_attempts` on the matching
+    /// enabled `user_totp` row and sets exponential `locked_until` backoff once the failure
+    /// threshold is reached, which also appends `mfa.lockout`, all in one `BEGIN IMMEDIATE`
+    /// transaction. `refused` is appended even if no row matches anymore.
     /// Returns `Some((failed_attempts, locked_until))` if the row matched.
     async fn record_mfa_failure(
         &self,
         user_id: &UserId,
         expected_secret_enc: &[u8],
+        refused: NewAuditEvent,
         now_ms: i64,
     ) -> MastResult<Option<(i64, Option<i64>)>>;
     async fn count_unused_recovery_codes(&self, user_id: &UserId) -> MastResult<i64>;
     /// Atomically replaces all recovery codes for a User whose enabled TOTP row still
     /// matches `expected_secret_enc`, and appends `mfa.recovery_codes_regenerated`.
-    /// `verified_by` is the factor the User proved for it. Returns `false`, changing nothing, if
-    /// TOTP was disabled or rotated.
+    /// `totp_step` is the time step of the TOTP code the User proved for it, which this uses up,
+    /// or `None` if they spent a recovery code. Returns `false`, changing nothing, if TOTP was
+    /// disabled or rotated, or that step used already.
     async fn replace_recovery_codes(
         &self,
         user_id: &UserId,
         expected_secret_enc: &[u8],
         codes: &[UserMfaRecoveryCode],
-        verified_by: MfaFactor,
+        totp_step: Option<i64>,
         now_ms: i64,
     ) -> MastResult<bool>;
     /// Atomically deletes the User's TOTP row and all recovery codes, and appends
-    /// `mfa.disabled`. `verified_by` is the factor the User proved for it. Returns `false`,
-    /// changing nothing, if the enabled row no longer matches `expected_secret_enc`. Fails with
-    /// `Conflict` if `require_strong_auth` is enabled and no Passkeys exist.
+    /// `mfa.disabled`. `totp_step` and the result are as in [`Self::replace_recovery_codes`].
+    /// Fails with `Conflict` if `require_strong_auth` is enabled and no Passkeys exist.
     async fn disable_user_mfa(
         &self,
         user_id: &UserId,
         expected_secret_enc: &[u8],
-        verified_by: MfaFactor,
+        totp_step: Option<i64>,
         now_ms: i64,
     ) -> MastResult<bool>;
     /// Offline break-glass recovery: deletes the User's TOTP row, enabled or not, and all

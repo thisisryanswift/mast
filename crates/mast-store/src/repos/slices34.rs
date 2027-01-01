@@ -3,6 +3,7 @@ use mast_core::*;
 use sqlx::SqliteConnection;
 
 use super::audit::append_event;
+use super::authority::{require_admin, require_enabled};
 use super::{affected, exec_done, map_all, map_opt};
 use crate::error::map_sqlx;
 use crate::rows;
@@ -13,6 +14,7 @@ use crate::traits::{BundleRepo, InboundOAuthRepo, InviteRepo, OidcRepo};
 impl InviteRepo for SqliteStore {
     async fn create_invite(&self, inv: &UserInvite) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        require_admin(&mut tx, &inv.created_by_user_id).await?;
         exec_done(
             sqlx::query(
                 "INSERT INTO user_invites (id, email, role, token_hash, created_by_user_id, \
@@ -63,6 +65,7 @@ impl InviteRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
+        require_admin(&mut tx, actor).await?;
         let removed = affected(
             sqlx::query("DELETE FROM user_invites WHERE id = ?")
                 .bind(id.as_str())
@@ -212,6 +215,30 @@ impl InviteRepo for SqliteStore {
     }
 }
 
+/// Checks that the Bundle's owner is enabled and still a member of the Vault of each Service.
+async fn require_bundle_owner(
+    conn: &mut SqliteConnection,
+    owner: &UserId,
+    services: &[BundleService],
+) -> MastResult<()> {
+    require_enabled(conn, owner).await?;
+    for s in services {
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM services s JOIN vault_members m \
+             ON m.vault_id = s.vault_id WHERE s.id = ? AND m.user_id = ?)",
+        )
+        .bind(s.service_id.as_str())
+        .bind(owner.as_str())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+        if !member {
+            return Err(MastError::NotFound("Service not found".to_string()));
+        }
+    }
+    Ok(())
+}
+
 /// `conn` must be inside a transaction.
 async fn insert_bundle(
     conn: &mut SqliteConnection,
@@ -270,6 +297,7 @@ impl BundleRepo for SqliteStore {
         services: &[BundleService],
     ) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        require_bundle_owner(&mut tx, &b.owner_user_id, services).await?;
         insert_bundle(&mut tx, b, services).await?;
         let event = AuditRecord::BundleCreated {
             bundle: b,
@@ -345,16 +373,18 @@ impl BundleRepo for SqliteStore {
             ));
         }
         let mut tx = self.begin_immediate().await?;
+        require_bundle_owner(&mut tx, &b.owner_user_id, services.unwrap_or_default()).await?;
         let n = affected(
             sqlx::query(
                 "UPDATE bundles SET slug = ?, display_name = ?, description = ?, updated_at = ? \
-                 WHERE id = ?",
+                 WHERE id = ? AND owner_user_id = ?",
             )
             .bind(&b.slug)
             .bind(&b.display_name)
             .bind(&b.description)
             .bind(b.updated_at)
             .bind(b.id.as_str())
+            .bind(b.owner_user_id.as_str())
             .execute(&mut *tx)
             .await,
         )?;
@@ -394,16 +424,23 @@ impl BundleRepo for SqliteStore {
 
     async fn delete_bundle(&self, id: &BundleId, now_ms: i64) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
-        let removed = map_opt(
-            sqlx::query("DELETE FROM bundles WHERE id = ? RETURNING *")
+        let stored = map_opt(
+            sqlx::query("SELECT * FROM bundles WHERE id = ?")
                 .bind(id.as_str())
                 .fetch_optional(&mut *tx)
                 .await,
             rows::bundle,
         )?;
-        let Some(bundle) = removed else {
+        let Some(bundle) = stored else {
             return Ok(false);
         };
+        require_enabled(&mut tx, &bundle.owner_user_id).await?;
+        exec_done(
+            sqlx::query("DELETE FROM bundles WHERE id = ?")
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await,
+        )?;
         let event = AuditRecord::BundleDeleted { bundle: &bundle }.at(now_ms);
         append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)?;
@@ -421,12 +458,28 @@ impl BundleRepo for SqliteStore {
     }
 }
 
-/// Stores the code and its Audit Event. `conn` must be inside a `BEGIN IMMEDIATE` transaction.
+/// Stores the code and its Audit Event, if the User is enabled and the Agent is an active one of
+/// theirs. `conn` must be inside a `BEGIN IMMEDIATE` transaction.
 async fn authorize_client(
     conn: &mut SqliteConnection,
     c: &InboundOAuthCode,
     client_kind: InboundOAuthClientKind,
 ) -> MastResult<()> {
+    require_enabled(conn, &c.user_id).await?;
+    let own_agent: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agents \
+         WHERE id = ? AND owner_user_id = ? AND disabled_at IS NULL)",
+    )
+    .bind(c.agent_id.as_str())
+    .bind(c.user_id.as_str())
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    if !own_agent {
+        return Err(MastError::NotFound(
+            "Select an active Agent to authorize".to_string(),
+        ));
+    }
     exec_done(
         sqlx::query(
             "INSERT INTO inbound_oauth_codes (code_hash, client_id, client_name, agent_id, \
@@ -604,26 +657,38 @@ impl InboundOAuthRepo for SqliteStore {
     }
 }
 
+/// Links the identity to its User, or refreshes the email of the link. `Conflict` if it belongs
+/// to another User by now.
+pub(super) async fn link_oidc_identity(
+    conn: &mut SqliteConnection,
+    ident: &OidcIdentity,
+) -> MastResult<()> {
+    let linked = affected(
+        sqlx::query(
+            "INSERT INTO oidc_identities (id, user_id, provider_id, subject, email, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(provider_id, subject) DO UPDATE SET email = excluded.email \
+             WHERE oidc_identities.user_id = excluded.user_id",
+        )
+        .bind(ident.id.as_str())
+        .bind(ident.user_id.as_str())
+        .bind(&ident.provider_id)
+        .bind(&ident.subject)
+        .bind(&ident.email)
+        .bind(ident.created_at)
+        .execute(conn)
+        .await,
+    )?;
+    if linked == 0 {
+        return Err(MastError::Conflict(
+            "identity is linked to another User".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl OidcRepo for SqliteStore {
-    async fn upsert_oidc_identity(&self, ident: &OidcIdentity) -> MastResult<()> {
-        exec_done(
-            sqlx::query(
-                "INSERT INTO oidc_identities (id, user_id, provider_id, subject, email, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT(provider_id, subject) DO UPDATE SET email = excluded.email",
-            )
-            .bind(ident.id.as_str())
-            .bind(ident.user_id.as_str())
-            .bind(&ident.provider_id)
-            .bind(&ident.subject)
-            .bind(&ident.email)
-            .bind(ident.created_at)
-            .execute(self.pool())
-            .await,
-        )
-    }
-
     async fn get_oidc_identity(
         &self,
         provider_id: &str,

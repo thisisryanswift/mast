@@ -13,6 +13,10 @@
 //!   transaction, or not at all. Most methods append the event themselves and say which. Where a
 //!   method stores only the row, a `*_with_audit` method does both, and request handlers use
 //!   that one. None of them is followed by [`AuditRepo::append_audit_event`].
+//! - Such a change also checks the User who makes it again, in the same transaction: that they
+//!   are enabled, and have the role or own what they change. Otherwise it fails with
+//!   `MastError::Forbidden`, changing nothing. Recovery with `mast` on the server itself, which
+//!   knows no User, is exempt.
 
 mod agents;
 mod approvals;
@@ -28,6 +32,10 @@ mod users;
 mod vaults;
 
 pub use mast_core::MfaFactor;
+use mast_core::NewAuditEvent;
+
+/// Makes the Audit Event about something that only the transaction itself finds out.
+pub type EventFor<'a, T> = dyn Fn(&T) -> NewAuditEvent + Sync + 'a;
 
 pub use agents::*;
 pub use approvals::*;

@@ -101,6 +101,7 @@ pub trait GrantRepo: Send + Sync {
     /// [`Self::delete_grant_with_audit`].
     async fn delete_grant(&self, id: &GrantId) -> MastResult<bool>;
     /// Deletes the Grant and appends `grant.deleted`. Audits nothing if there is no such Grant.
+    /// Checks the actor's authority like [`Self::write_grant_policy`].
     async fn delete_grant_with_audit(
         &self,
         id: &GrantId,

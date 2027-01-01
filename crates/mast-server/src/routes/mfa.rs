@@ -11,7 +11,7 @@ use mast_crypto::{
     TOTP_DIGITS, TOTP_PERIOD_SECS, TotpSecret, decrypt_blob, encrypt_blob, generate_recovery_codes,
     hash_recovery_code, totp_otpauth_uri, verify_totp_code,
 };
-use mast_store::{MfaFactor, MfaRepo, UserRepo};
+use mast_store::{MfaFactor, MfaRepo, UserRepo, verified_factor};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -40,16 +40,25 @@ fn no_store_json(body: Value) -> Response {
 }
 
 enum VerifyFactorError {
-    /// The message; whether it is a `401` or a `403` depends on who asked.
-    BadCode(&'static str),
+    /// Whether it is a `401` or a `403` depends on who asked. Nothing is recorded yet.
+    BadCode {
+        message: &'static str,
+        /// The `UserTotp::secret_enc` that a wrong code counts against as a failed attempt.
+        guessed: Option<Vec<u8>>,
+    },
     LockedOut(ApiError),
     Internal(ApiError),
 }
 
+/// A code that was verified. A recovery code is used up by then, but a TOTP code only by the
+/// write that it authorizes.
 struct VerifiedFactor {
-    factor: MfaFactor,
     secret_enc: Vec<u8>,
+    totp_step: Option<i64>,
 }
+
+const REPLAYED_CODE: &str =
+    "This authentication code has already been used; wait for the next code";
 
 fn build_recovery_rows(
     user_id: &UserId,
@@ -85,12 +94,13 @@ async fn verify_enabled_factor(
         .get_user_totp(user_id)
         .await
         .map_err(|e| VerifyFactorError::Internal(e.into()))?
+        .filter(|totp| totp.enabled)
     else {
-        return Err(VerifyFactorError::BadCode("Invalid authentication code"));
+        return Err(VerifyFactorError::BadCode {
+            message: "Invalid authentication code",
+            guessed: None,
+        });
     };
-    if !totp.enabled {
-        return Err(VerifyFactorError::BadCode("Invalid authentication code"));
-    }
     if let Some(until) = totp.locked_until
         && until > now
     {
@@ -108,20 +118,17 @@ async fn verify_enabled_factor(
     let secret = decrypt_blob(&state.host_key, &totp_aad(user_id), &totp.secret_enc)
         .map_err(|_| VerifyFactorError::Internal(ApiError::internal()))?;
     if let Some(step) = verify_totp_code(secret.expose_secret(), code, now, TOTP_SKEW_STEPS) {
-        if state
-            .store
-            .claim_totp_step(user_id, &totp.secret_enc, step)
-            .await
-            .map_err(|e| VerifyFactorError::Internal(e.into()))?
-        {
-            return Ok(VerifiedFactor {
-                factor: MfaFactor::Totp,
-                secret_enc: totp.secret_enc,
+        // Checked again by the write that uses the step up.
+        if totp.last_used_step.is_some_and(|used| used >= step) {
+            return Err(VerifyFactorError::BadCode {
+                message: REPLAYED_CODE,
+                guessed: None,
             });
         }
-        return Err(VerifyFactorError::BadCode(
-            "This authentication code has already been used; wait for the next code",
-        ));
+        return Ok(VerifiedFactor {
+            secret_enc: totp.secret_enc,
+            totp_step: Some(step),
+        });
     }
     if let Some(spent_on) = recovery
         && let Some(hash) = hash_recovery_code(user_id, code)
@@ -132,16 +139,14 @@ async fn verify_enabled_factor(
             .map_err(|e| VerifyFactorError::Internal(e.into()))?
     {
         return Ok(VerifiedFactor {
-            factor: MfaFactor::RecoveryCode,
             secret_enc: totp.secret_enc,
+            totp_step: None,
         });
     }
-    state
-        .store
-        .record_mfa_failure(user_id, &totp.secret_enc, now)
-        .await
-        .map_err(|e| VerifyFactorError::Internal(e.into()))?;
-    Err(VerifyFactorError::BadCode("Invalid authentication code"))
+    Err(VerifyFactorError::BadCode {
+        message: "Invalid authentication code",
+        guessed: Some(totp.secret_enc),
+    })
 }
 
 /// [`verify_enabled_factor`] for a signed-in User. A wrong code is a `403`, so that clients do
@@ -158,8 +163,16 @@ async fn require_factor(
     match verify_enabled_factor(state, user_id, code, recovery, now).await {
         Ok(verified) => Ok(verified),
         Err(VerifyFactorError::Internal(error) | VerifyFactorError::LockedOut(error)) => Err(error),
-        Err(VerifyFactorError::BadCode(message)) => {
-            state.audit(refused).await?;
+        Err(VerifyFactorError::BadCode { message, guessed }) => {
+            match guessed {
+                None => drop(state.audit(refused).await?),
+                Some(secret_enc) => {
+                    state
+                        .store
+                        .record_mfa_failure(user_id, &secret_enc, refused.at(now), now)
+                        .await?;
+                }
+            }
             Err(ApiError::forbidden(message))
         }
     }
@@ -208,20 +221,23 @@ pub async fn verify_login(
                 .await?;
             return Err(err);
         }
-        Err(VerifyFactorError::BadCode(message)) => {
+        Err(VerifyFactorError::BadCode { message, guessed }) => {
             let refusal = ApiError::unauthorized(message);
             let reason = "invalid MFA verification code";
-            return Err(attempt.refuse(reason, LoginFactor::Code, refusal).await);
+            return Err(attempt
+                .refuse_guess(reason, LoginFactor::Code, refusal, guessed.as_deref())
+                .await);
         }
     };
     let factor = SecondFactor::Code {
-        factor: verified.factor,
         totp_secret_enc: &verified.secret_enc,
+        totp_step: verified.totp_step,
     };
+    let code_kind = verified_factor(verified.totp_step);
     let remaining = state.store.count_unused_recovery_codes(&user_id).await?;
     let mut events = Vec::new();
     // Spending a recovery code was audited when it was marked as used.
-    if verified.factor == MfaFactor::Totp {
+    if code_kind == MfaFactor::Totp {
         let verified_by_totp = AuditRecord::MfaVerified {
             user: &user_id,
             by: MfaVerification::Totp {
@@ -232,7 +248,7 @@ pub async fn verify_login(
     }
     let logged_in = AuditRecord::LoggedIn {
         user: &user_id,
-        method: LoginMethod::PasswordAndCode(verified.factor),
+        method: LoginMethod::PasswordAndCode(code_kind),
     };
     events.push(logged_in.at(now_ms()));
     let (user, signed_in) = attempt.complete(factor, events).await?;
@@ -396,7 +412,7 @@ pub async fn totp_disable(
     .await?;
     let removed = state
         .store
-        .disable_user_mfa(&auth.user.id, &verified.secret_enc, verified.factor, now)
+        .disable_user_mfa(&auth.user.id, &verified.secret_enc, verified.totp_step, now)
         .await?;
     if !removed {
         return Err(ApiError::conflict(
@@ -441,7 +457,7 @@ pub async fn regenerate_recovery_codes(
             &auth.user.id,
             &verified.secret_enc,
             &rows,
-            verified.factor,
+            verified.totp_step,
             now,
         )
         .await?;
@@ -503,26 +519,21 @@ pub async fn step_up_totp(
     state
         .auth_limiter
         .check_and_record(&format!("stepup:{}", auth.user.id), now)?;
-    require_factor(
-        &state,
-        &auth,
-        &code,
-        None,
-        now,
-        AuditRecord::StepUpFailed {
-            user: &auth.user.id,
-            method: StepUpChallenge::Totp,
-        },
-    )
-    .await?;
-    let stepped_up = AuditRecord::StepUpVerified {
+    let refused = AuditRecord::StepUpFailed {
         user: &auth.user.id,
-    }
-    .at(now);
-    state
+        method: StepUpChallenge::Totp,
+    };
+    let verified = require_factor(&state, &auth, &code, None, now, refused).await?;
+    // Without recovery codes, only a TOTP code was accepted.
+    let step = verified.totp_step.ok_or_else(ApiError::internal)?;
+    let stepped_up = state
         .store
-        .update_session_step_up_with_audit(&auth.session.id, now, "totp", stepped_up)
+        .step_up_with_totp(&auth.session, &verified.secret_enc, step, now)
         .await?;
+    if !stepped_up {
+        state.audit(refused).await?;
+        return Err(ApiError::forbidden(REPLAYED_CODE));
+    }
     Ok(Json(
         json!({ "step_up_valid_until": now + state.step_up_window_ms }),
     ))

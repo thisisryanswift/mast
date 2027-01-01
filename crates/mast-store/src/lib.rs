@@ -20,13 +20,14 @@ pub use store::SqliteStore;
 pub use traits::{
     AdminUserPatch, AgentPatch, AgentRepo, ApprovalActionTokenRepo, ApprovalDecision,
     ApprovalDisplay, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
-    AuditListFilter, AuditRepo, BundleRepo, ChannelUpdate, CliSessionApproval, CliSessionOutcome,
-    CredentialInvalidation, CredentialRepo, CredentialRotation, GrantExpectation, GrantListFilter,
-    GrantRepo, GrantWrite, InboundOAuthRepo, InviteRepo, LoginProof, MAX_POLICY_BYTES, MfaFactor,
-    MfaRepo, NewChannel, NewGrant, NewService, NotificationRepo, OAuthFlowRepo, OidcRepo,
-    PasskeyUse, PasswordChange, PendingOverview, ReencryptedCredential, ReviewedCall,
-    RuleConstraints, RuleDraft, ServiceEditSnapshot, ServicePatch, ServiceRepo, Store,
-    UserPqKeyRepo, UserRepo, VaultMemberRepo, VaultRepo,
+    AuditCutoff, AuditListFilter, AuditRepo, AuditSnapshot, BundleRepo, ChannelUpdate,
+    CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
+    CredentialRotation, EventFor, GrantExpectation, GrantListFilter, GrantRepo, GrantWrite,
+    InboundOAuthRepo, InviteRepo, LoginProof, MAX_POLICY_BYTES, MfaFactor, MfaRepo, NewChannel,
+    NewGrant, NewService, NotificationRepo, OAuthFlowRepo, OidcRepo, PasskeyUse, PasswordChange,
+    PendingOverview, ReencryptedCredential, ReviewedCall, RuleConstraints, RuleDraft,
+    ServiceEditSnapshot, ServicePatch, ServiceRepo, Store, UserPqKeyRepo, UserRepo,
+    VaultMemberRepo, VaultRepo, verified_factor,
 };
 #[cfg(feature = "test-support")]
-pub use traits::{HeldWrite, MfaTestSupport, UserChange, UserTestSupport};
+pub use traits::{AuditTestSupport, HeldWrite, MfaTestSupport, UserChange, UserTestSupport};

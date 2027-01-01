@@ -3,6 +3,8 @@
 use async_trait::async_trait;
 use mast_core::*;
 
+use super::EventFor;
+
 /// The exact call an approval was given for, as stored when it was verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewedCall {
@@ -114,6 +116,13 @@ pub trait ApprovalRepo: Send + Sync {
         request: &ApprovalRequest,
         upstream_url: Option<&str>,
     ) -> MastResult<()>;
+    /// [`Self::create_approval_request`], with its Audit Event in the same transaction.
+    async fn create_approval_request_with_audit(
+        &self,
+        request: &ApprovalRequest,
+        upstream_url: Option<&str>,
+        audit_event: NewAuditEvent,
+    ) -> MastResult<()>;
     async fn get_approval_request(
         &self,
         id: &ApprovalRequestId,
@@ -172,9 +181,6 @@ pub trait ApprovalRepo: Send + Sync {
         &self,
         decision: ApprovalDecision,
     ) -> MastResult<Option<ApprovalRequest>>;
-    /// Transitions `approved` → `consumed`. Returns `false` if not currently `approved`.
-    async fn mark_approval_consumed(&self, id: &ApprovalRequestId, now_ms: i64)
-    -> MastResult<bool>;
     /// Erases the sealed exact arguments of every request, decided or not, with
     /// `expires_at <= now_ms`; returns how many had any.
     async fn purge_expired_full_args(&self, now_ms: i64) -> MastResult<u64>;
@@ -208,15 +214,26 @@ pub trait ApprovalRepo: Send + Sync {
     /// All of that is checked once the write lock is held, against the later of `now_ms` and the
     /// real clock.
     ///
+    /// The last use also turns the Approval Request of the Lease from `approved` to `consumed`.
+    ///
     /// Returns the Lease with its post-consumption `remaining_uses`, or `Ok(None)` without
-    /// having spent anything.
+    /// having spent anything. Appends no Audit Event: calls are authorized through
+    /// [`Self::claim_lease_with_audit`].
     async fn claim_lease(&self, claim: LeaseClaim<'_>) -> MastResult<Option<EphemeralLease>>;
+    /// [`Self::claim_lease`], with the Audit Event about the call that runs on the claimed Lease
+    /// in the same transaction.
+    async fn claim_lease_with_audit(
+        &self,
+        claim: LeaseClaim<'_>,
+        audit_event: &EventFor<'_, EphemeralLease>,
+    ) -> MastResult<Option<EphemeralLease>>;
     /// Revokes all unrevoked leases on `grant_id`.
     async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64>;
     /// The stored half of a Panic Lock: revokes all unrevoked leases on any Grant targeting a
     /// Service in `vaults` and appends `vault.panic_lock`, in one `BEGIN IMMEDIATE` transaction.
     /// `locked` are those of `vaults` whose Vault Key was in memory. The caller zeroizes the keys
-    /// first, so that they are gone even if this fails.
+    /// first, so that they are gone even if this fails: with `Forbidden`, and for all of `vaults`,
+    /// if the actor is not `owner` or `editor` of each.
     async fn revoke_leases_for_panic_lock(
         &self,
         vaults: &[VaultId],

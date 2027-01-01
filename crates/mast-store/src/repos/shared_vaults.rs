@@ -3,6 +3,7 @@ use mast_core::*;
 use sqlx::SqliteConnection;
 
 use super::audit::append_event;
+use super::authority::require_owner;
 use super::vaults::insert_key_wrapper;
 use super::{affected, exec_done, map_all, map_opt};
 use crate::error::map_sqlx;
@@ -130,6 +131,7 @@ impl VaultMemberRepo for SqliteStore {
             ));
         }
         let mut tx = self.begin_immediate().await?;
+        require_owner(&mut tx, actor, &m.vault_id).await?;
         if find_member(&mut tx, &m.vault_id, &m.user_id)
             .await?
             .is_some()
@@ -168,6 +170,7 @@ impl VaultMemberRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<VaultMember> {
         let mut tx = self.begin_immediate().await?;
+        require_owner(&mut tx, actor, vault_id).await?;
         let Some(before) = find_member(&mut tx, vault_id, user_id).await? else {
             return Err(MastError::NotFound("Vault member not found".to_string()));
         };
@@ -236,6 +239,7 @@ impl VaultMemberRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
+        require_owner(&mut tx, actor, vault_id).await?;
         if !remove_member(&mut tx, vault_id, user_id).await? {
             return Ok(false);
         }

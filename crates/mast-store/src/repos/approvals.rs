@@ -4,13 +4,14 @@ use sqlx::SqliteConnection;
 
 use super::action_tokens::invalidate_for_approval;
 use super::audit::append_event;
+use super::authority::{require_editor, require_enabled};
 use super::grants::{insert_policy_rule, rules_of};
 use super::{affected, exec_done, map_all, map_opt};
 use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
-    ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
+    ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary, EventFor,
     LeaseClaim, PendingOverview,
 };
 
@@ -108,6 +109,154 @@ async fn promote_rule(conn: &mut SqliteConnection, rule: &PolicyRule) -> MastRes
     Ok(())
 }
 
+/// `upstream_url` is the endpoint the call was made for.
+async fn insert_request(
+    conn: &mut SqliteConnection,
+    r: &ApprovalRequest,
+    upstream_url: Option<&str>,
+) -> MastResult<()> {
+    let inserted = affected(
+        sqlx::query(
+            "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, \
+                 approver_user_id, capability, call_hash, sanitized_args_json, full_args_enc, \
+                 status, decision_scope, decided_by_user_id, decided_at, consumed_at, \
+                 expires_at, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 WHERE EXISTS (SELECT 1 FROM services WHERE id = ? AND upstream_url IS ?)",
+        )
+        .bind(r.id.as_str())
+        .bind(r.grant_id.as_str())
+        .bind(r.agent_id.as_str())
+        .bind(r.service_id.as_str())
+        .bind(r.approver_user_id.as_str())
+        .bind(&r.capability)
+        .bind(&r.call_hash)
+        .bind(&r.sanitized_args_json)
+        .bind(r.full_args_enc.as_ref().map(SecretBytes::expose_secret))
+        .bind(r.status.as_str())
+        .bind(r.decision_scope.map(|s| s.as_str()))
+        .bind(r.decided_by_user_id.as_ref().map(|u| u.as_str()))
+        .bind(r.decided_at)
+        .bind(r.consumed_at)
+        .bind(r.expires_at)
+        .bind(r.created_at)
+        .bind(r.service_id.as_str())
+        .bind(upstream_url)
+        .execute(conn)
+        .await,
+    )?;
+    require_current_endpoint(inserted)
+}
+
+/// Spends one use of one of the claimed Leases, and with its last use the Approval Request it
+/// came from. `conn` must be inside a `BEGIN IMMEDIATE` transaction, which may only be committed
+/// if this returns a Lease.
+async fn take_lease(
+    conn: &mut SqliteConnection,
+    claim: LeaseClaim<'_>,
+) -> MastResult<Option<EphemeralLease>> {
+    let LeaseClaim {
+        leases,
+        token_id,
+        grant,
+        service,
+        rules,
+        capability,
+        call_hash,
+        now_ms,
+    } = claim;
+    let candidates: Vec<_> = leases
+        .iter()
+        .map(|lease| [lease.lease_id.as_str(), lease.approval_id.as_str()])
+        .collect();
+    let candidates = serde_json::json!(candidates).to_string();
+    // Waiting for the write lock can outlast the Lease, the token and the Grant.
+    let now_ms = mast_core::now_ms().max(now_ms);
+    let claimable = sqlx::query(
+        "SELECT l.* FROM ephemeral_leases l \
+             JOIN grants g ON g.id = l.grant_id \
+             JOIN agents a ON a.id = g.agent_id \
+             JOIN agent_tokens t ON t.agent_id = a.id \
+             JOIN services s ON s.id = g.service_id \
+             JOIN vault_members m ON m.vault_id = s.vault_id \
+                 AND m.user_id = g.granted_by_user_id \
+             JOIN users u ON u.id = m.user_id \
+             JOIN users o ON o.id = a.owner_user_id \
+             WHERE l.grant_id = ?1 AND l.capability = ?2 \
+             AND l.revoked_at IS NULL AND l.expires_at > ?3 \
+             AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
+             AND (l.call_hash IS NULL OR l.call_hash = ?4) \
+             AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?3) \
+             AND g.unknown_tool_action = ?7 \
+             AND a.disabled_at IS NULL \
+             AND t.id = ?5 AND t.revoked_at IS NULL \
+             AND (t.expires_at IS NULL OR t.expires_at > ?3) \
+             AND u.disabled_at IS NULL AND o.disabled_at IS NULL \
+             AND (m.role IN ('owner', 'editor') OR a.owner_user_id = m.user_id) \
+             AND s.enabled = 1 AND s.id = ?8 AND s.vault_id = ?9 AND s.service_kind = ?10 \
+             AND s.auth_mode = ?11 AND s.upstream_url IS ?12 AND s.config_json = ?13 \
+             AND EXISTS (SELECT 1 FROM json_each(?6) c \
+                 WHERE json_extract(c.value, '$[0]') = l.id \
+                 AND json_extract(c.value, '$[1]') = l.approval_request_id) \
+             ORDER BY (l.call_hash IS NULL), l.expires_at, l.id LIMIT 1",
+    )
+    .bind(grant.id.as_str())
+    .bind(lease_capability_key(grant.id.as_str(), capability))
+    .bind(now_ms)
+    .bind(call_hash)
+    .bind(token_id.as_str())
+    .bind(candidates)
+    .bind(grant.unknown_tool_action.as_str())
+    .bind(service.id.as_str())
+    .bind(service.vault_id.as_str())
+    .bind(service.service_kind.as_str())
+    .bind(service.auth_mode.as_str())
+    .bind(&service.upstream_url)
+    .bind(&service.config_json)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let Some(row) = claimable else {
+        return Ok(None);
+    };
+    // Appending a rule does not revoke the Leases, unlike replacing all of them.
+    let current = rules_of(conn, &grant.id).await?;
+    let same = |(a, b): (&PolicyRule, &PolicyRule)| a.id == b.id && a.content() == b.content();
+    if current.len() != rules.len() || !current.iter().zip(rules).all(same) {
+        return Ok(None);
+    }
+    let mut lease = rows::lease(&row)?;
+    lease.capability = capability.to_owned();
+    if let Some(uses) = lease.remaining_uses {
+        // Guarded decrement: even outside IMMEDIATE this cannot go below zero.
+        let n = affected(
+            sqlx::query(
+                "UPDATE ephemeral_leases SET remaining_uses = remaining_uses - 1 \
+                     WHERE id = ? AND remaining_uses > 0",
+            )
+            .bind(lease.id.as_str())
+            .execute(&mut *conn)
+            .await,
+        )?;
+        if n != 1 {
+            return Ok(None);
+        }
+        lease.remaining_uses = Some(uses - 1);
+    }
+    if lease.remaining_uses == Some(0) {
+        exec_done(
+            sqlx::query(
+                "UPDATE approval_requests SET status = 'consumed', consumed_at = ? \
+                     WHERE id = ? AND status = 'approved'",
+            )
+            .bind(now_ms)
+            .bind(lease.approval_request_id.as_str())
+            .execute(&mut *conn)
+            .await,
+        )?;
+    }
+    Ok(Some(lease))
+}
+
 #[async_trait]
 impl ApprovalRepo for SqliteStore {
     async fn create_approval_request(
@@ -115,36 +264,20 @@ impl ApprovalRepo for SqliteStore {
         r: &ApprovalRequest,
         upstream_url: Option<&str>,
     ) -> MastResult<()> {
-        let inserted = affected(
-            sqlx::query(
-                "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, \
-                 approver_user_id, capability, call_hash, sanitized_args_json, full_args_enc, \
-                 status, decision_scope, decided_by_user_id, decided_at, consumed_at, \
-                 expires_at, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
-                 WHERE EXISTS (SELECT 1 FROM services WHERE id = ? AND upstream_url IS ?)",
-            )
-            .bind(r.id.as_str())
-            .bind(r.grant_id.as_str())
-            .bind(r.agent_id.as_str())
-            .bind(r.service_id.as_str())
-            .bind(r.approver_user_id.as_str())
-            .bind(&r.capability)
-            .bind(&r.call_hash)
-            .bind(&r.sanitized_args_json)
-            .bind(r.full_args_enc.as_ref().map(SecretBytes::expose_secret))
-            .bind(r.status.as_str())
-            .bind(r.decision_scope.map(|s| s.as_str()))
-            .bind(r.decided_by_user_id.as_ref().map(|u| u.as_str()))
-            .bind(r.decided_at)
-            .bind(r.consumed_at)
-            .bind(r.expires_at)
-            .bind(r.created_at)
-            .bind(r.service_id.as_str())
-            .bind(upstream_url)
-            .execute(self.pool())
-            .await,
-        )?;
-        require_current_endpoint(inserted)
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        insert_request(&mut conn, r, upstream_url).await
+    }
+
+    async fn create_approval_request_with_audit(
+        &self,
+        r: &ApprovalRequest,
+        upstream_url: Option<&str>,
+        audit_event: NewAuditEvent,
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        insert_request(&mut tx, r, upstream_url).await?;
+        append_event(&mut tx, audit_event).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn get_approval_request(
@@ -377,24 +510,6 @@ impl ApprovalRepo for SqliteStore {
         Ok(Some(decided))
     }
 
-    async fn mark_approval_consumed(
-        &self,
-        id: &ApprovalRequestId,
-        now_ms: i64,
-    ) -> MastResult<bool> {
-        affected(
-            sqlx::query(
-                "UPDATE approval_requests SET status = 'consumed', consumed_at = ? \
-                 WHERE id = ? AND status = 'approved'",
-            )
-            .bind(now_ms)
-            .bind(id.as_str())
-            .execute(self.pool())
-            .await,
-        )
-        .map(|n| n > 0)
-    }
-
     async fn purge_expired_full_args(&self, now_ms: i64) -> MastResult<u64> {
         affected(
             sqlx::query(
@@ -443,95 +558,24 @@ impl ApprovalRepo for SqliteStore {
     }
 
     async fn claim_lease(&self, claim: LeaseClaim<'_>) -> MastResult<Option<EphemeralLease>> {
-        let LeaseClaim {
-            leases,
-            token_id,
-            grant,
-            service,
-            rules,
-            capability,
-            call_hash,
-            now_ms,
-        } = claim;
-        let candidates: Vec<_> = leases
-            .iter()
-            .map(|lease| [lease.lease_id.as_str(), lease.approval_id.as_str()])
-            .collect();
-        let candidates = serde_json::json!(candidates).to_string();
         let mut tx = self.begin_immediate().await?;
-        // Waiting for the write lock can outlast the Lease, the token and the Grant.
-        let now_ms = mast_core::now_ms().max(now_ms);
-        let claimable = sqlx::query(
-            "SELECT l.* FROM ephemeral_leases l \
-             JOIN grants g ON g.id = l.grant_id \
-             JOIN agents a ON a.id = g.agent_id \
-             JOIN agent_tokens t ON t.agent_id = a.id \
-             JOIN services s ON s.id = g.service_id \
-             JOIN vault_members m ON m.vault_id = s.vault_id \
-                 AND m.user_id = g.granted_by_user_id \
-             JOIN users u ON u.id = m.user_id \
-             JOIN users o ON o.id = a.owner_user_id \
-             WHERE l.grant_id = ?1 AND l.capability = ?2 \
-             AND l.revoked_at IS NULL AND l.expires_at > ?3 \
-             AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
-             AND (l.call_hash IS NULL OR l.call_hash = ?4) \
-             AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?3) \
-             AND g.unknown_tool_action = ?7 \
-             AND a.disabled_at IS NULL \
-             AND t.id = ?5 AND t.revoked_at IS NULL \
-             AND (t.expires_at IS NULL OR t.expires_at > ?3) \
-             AND u.disabled_at IS NULL AND o.disabled_at IS NULL \
-             AND (m.role IN ('owner', 'editor') OR a.owner_user_id = m.user_id) \
-             AND s.enabled = 1 AND s.id = ?8 AND s.vault_id = ?9 AND s.service_kind = ?10 \
-             AND s.auth_mode = ?11 AND s.upstream_url IS ?12 AND s.config_json = ?13 \
-             AND EXISTS (SELECT 1 FROM json_each(?6) c \
-                 WHERE json_extract(c.value, '$[0]') = l.id \
-                 AND json_extract(c.value, '$[1]') = l.approval_request_id) \
-             ORDER BY (l.call_hash IS NULL), l.expires_at, l.id LIMIT 1",
-        )
-        .bind(grant.id.as_str())
-        .bind(lease_capability_key(grant.id.as_str(), capability))
-        .bind(now_ms)
-        .bind(call_hash)
-        .bind(token_id.as_str())
-        .bind(candidates)
-        .bind(grant.unknown_tool_action.as_str())
-        .bind(service.id.as_str())
-        .bind(service.vault_id.as_str())
-        .bind(service.service_kind.as_str())
-        .bind(service.auth_mode.as_str())
-        .bind(&service.upstream_url)
-        .bind(&service.config_json)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let Some(row) = claimable else {
+        let Some(lease) = take_lease(&mut tx, claim).await? else {
             return Ok(None);
         };
-        // Appending a rule does not revoke the Leases, unlike replacing all of them.
-        let current = rules_of(&mut tx, &grant.id).await?;
-        let same = |(a, b): (&PolicyRule, &PolicyRule)| a.id == b.id && a.content() == b.content();
-        if current.len() != rules.len() || !current.iter().zip(rules).all(same) {
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(lease))
+    }
+
+    async fn claim_lease_with_audit(
+        &self,
+        claim: LeaseClaim<'_>,
+        audit_event: &EventFor<'_, EphemeralLease>,
+    ) -> MastResult<Option<EphemeralLease>> {
+        let mut tx = self.begin_immediate().await?;
+        let Some(lease) = take_lease(&mut tx, claim).await? else {
             return Ok(None);
-        }
-        let mut lease = rows::lease(&row)?;
-        lease.capability = capability.to_owned();
-        if let Some(uses) = lease.remaining_uses {
-            // Guarded decrement: even outside IMMEDIATE this cannot go below zero.
-            let n = affected(
-                sqlx::query(
-                    "UPDATE ephemeral_leases SET remaining_uses = remaining_uses - 1 \
-                     WHERE id = ? AND remaining_uses > 0",
-                )
-                .bind(lease.id.as_str())
-                .execute(&mut *tx)
-                .await,
-            )?;
-            if n != 1 {
-                return Ok(None);
-            }
-            lease.remaining_uses = Some(uses - 1);
-        }
+        };
+        append_event(&mut tx, audit_event(&lease)).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(Some(lease))
     }
@@ -557,7 +601,9 @@ impl ApprovalRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, actor).await?;
         for vault_id in vaults {
+            require_editor(&mut tx, actor, vault_id, false).await?;
             exec_done(
                 sqlx::query(
                     "UPDATE ephemeral_leases SET revoked_at = ? \
