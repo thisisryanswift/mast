@@ -31,7 +31,7 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
 
 - `GET /api/v1/auth/status` → `200 OK`
   `{ "initialized": boolean, "authenticated": boolean, "user": UserDto | null, "step_up_valid_until": number | null, "setup_token_required": boolean }`
-  `setup_token_required` is `true` only while `initialized` is `false` and the server was started with a setup token.
+  `setup_token_required` is `true` only while `initialized` is `false` and the server was started with a setup token. The server does not start with one that is empty or has whitespace around it, so a client may strip that from what a User pastes.
 
 - `POST /api/v1/auth/setup` (only when `initialized == false`)
   Body: `{ "username": string, "display_name": string, "email"?: string, "password": string, "setup_token"?: string }`

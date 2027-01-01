@@ -55,6 +55,7 @@ describe("SetupPage", () => {
     expect(token).toHaveFocus();
     // Tall enough to tap on a phone.
     expect(token).toHaveClass("min-h-11");
+    expect(token).toHaveAttribute("type", "password");
     await fillAccount();
     await submit();
     expect(screen.getByText("Enter the setup token this server was started with.")).toBeInTheDocument();
@@ -68,14 +69,20 @@ describe("SetupPage", () => {
     expect(api.setup).toHaveBeenCalledWith(expect.objectContaining({ username: "admin", setup_token: "setup-token" }));
   });
 
-  it("shows a refused setup token and keeps what was entered", async () => {
+  it("reports a refused setup token and keeps what was entered, with the token masked", async () => {
     const refusal = new ApiError(403, "forbidden", "A valid setup token is required");
     render(setupApi({ setup_token_required: true }, refusal));
     await userEvent.type(await screen.findByLabelText("Setup token"), "wrong");
     await fillAccount();
     await submit();
     expect(await screen.findByText("A valid setup token is required")).toBeInTheDocument();
-    expect(screen.getByLabelText("Setup token")).toHaveValue("wrong");
+    const token = screen.getByLabelText("Setup token");
+    expect(token).toHaveValue("wrong");
+    expect(token).toHaveAttribute("type", "password");
     expect(screen.getByLabelText("Username")).toHaveValue("admin");
+    // That button is about the account password only.
+    await userEvent.click(screen.getByRole("button", { name: "Show passwords" }));
+    expect(screen.getByLabelText("Password")).toHaveAttribute("type", "text");
+    expect(token).toHaveAttribute("type", "password");
   });
 });

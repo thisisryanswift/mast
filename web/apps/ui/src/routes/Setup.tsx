@@ -126,6 +126,8 @@ export function SetupPage() {
             {(id) => (
               <Input
                 id={id}
+                // Masked whatever "Show passwords" says.
+                type="password"
                 className="min-h-11 font-mono"
                 value={form.setup_token}
                 disabled={busy}

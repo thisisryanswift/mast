@@ -1006,11 +1006,12 @@ impl<S: Store + 'static> JitCoordinator<S> {
                         }
                     }
                 }
+                let egress_checked = config.revoke_stale_egress(&*store, &user_id).await;
                 // Whatever held this up, a request that expired is no news anymore.
                 if alert.expires_at <= mast_core::now_ms() {
                     return;
                 }
-                let sent = match config.revoke_stale_egress(&*store, &user_id).await {
+                let sent = match egress_checked {
                     Ok(()) => dispatcher.send(&config, &alert).await,
                     Err(error) => Err(error),
                 };

@@ -122,7 +122,8 @@ pub struct ServerConfig {
     /// Fetches the metadata documents of inbound OAuth clients. Only tests replace it.
     pub cimd: CimdFetcher,
     /// What `POST /api/v1/auth/setup` has to present to create the first User. `None` lets
-    /// anyone who reaches an uninitialized server do that.
+    /// anyone who reaches an uninitialized server do that. [`AppState::new`] refuses a blank one,
+    /// and one with whitespace around it, which the Web UI would strip.
     pub setup_token: Option<SecretString>,
 }
 
@@ -490,9 +491,15 @@ impl AppState {
                 "public_base_url must be http(s)".into(),
             ));
         }
-        let blank = |token: &SecretString| token.expose_secret().trim().is_empty();
-        if config.setup_token.as_ref().is_some_and(blank) {
-            return Err(MastError::Validation("setup_token is empty".into()));
+        if let Some(token) = &config.setup_token {
+            let token = token.expose_secret();
+            // JavaScript's `trim` also strips a byte order mark.
+            let stripped = |c: char| c.is_whitespace() || c == '\u{feff}';
+            if token.is_empty() || token.starts_with(stripped) || token.ends_with(stripped) {
+                return Err(MastError::Validation(
+                    "setup_token must not be empty or have whitespace around it".into(),
+                ));
+            }
         }
         let (webauthn, allowed_origins, browser_url) = build_webauthn(&public)?;
 

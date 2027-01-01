@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{Harness, PASSWORD, Reply};
-use mast_core::SecretString;
+use mast_core::{MastError, SecretString};
 use mast_crypto::Key256;
 use mast_server::{AppState, ServerConfig};
 use mast_store::{AuditRepo, SqliteStore, UserRepo};
@@ -96,16 +96,29 @@ async fn guessing_the_setup_token_is_rate_limited() {
 }
 
 #[tokio::test]
-async fn a_server_does_not_start_with_an_empty_setup_token_or_print_it() {
+async fn a_server_does_not_start_with_an_empty_or_padded_setup_token_or_print_it() {
     let store = Arc::new(SqliteStore::connect_in_memory().await.unwrap());
     let mut config = ServerConfig::new("http://127.0.0.1:8443");
-    for blank in ["", " \n"] {
-        config.setup_token = Some(SecretString::new(blank));
-        let state = AppState::new(store.clone(), Key256::generate(), config.clone());
-        assert!(state.is_err());
+    let mut start = |token: String| {
+        config.setup_token = Some(SecretString::new(token));
+        assert!(!format!("{config:?}").contains(TOKEN), "printed");
+        AppState::new(store.clone(), Key256::generate(), config.clone()).err()
+    };
+    // The Setup page strips what surrounds a pasted token, so nobody could enter these there.
+    for refused in [
+        String::new(),
+        " \n".into(),
+        format!("{TOKEN} "),
+        format!("{TOKEN}\n"),
+        format!("\t{TOKEN}"),
+        format!("\u{feff}{TOKEN}"),
+    ] {
+        let error = start(refused).expect("refused");
+        assert!(matches!(error, MastError::Validation(_)));
+        assert!(!format!("{error:?} {error}").contains(TOKEN), "printed");
     }
-    config.setup_token = Some(SecretString::new(TOKEN));
-    assert!(!format!("{config:?}").contains(TOKEN));
+    assert!(start(TOKEN.into()).is_none());
+    assert!(start(format!("two words {TOKEN}")).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
