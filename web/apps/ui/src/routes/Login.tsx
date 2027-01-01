@@ -374,6 +374,7 @@ export function LoginPage() {
           {(id) => (
             <Input
               id={id}
+              className="min-h-11 sm:min-h-0"
               value={username}
               disabled={!!busy}
               aria-invalid={invalidField === "username" || undefined}
@@ -394,7 +395,7 @@ export function LoginPage() {
               <Input
                 id={id}
                 type={revealPassword ? "text" : "password"}
-                className="pr-11"
+                className="min-h-11 pr-11 sm:min-h-0"
                 value={password}
                 disabled={!!busy}
                 aria-invalid={invalidField === "password" || undefined}
@@ -410,7 +411,7 @@ export function LoginPage() {
                 aria-label={revealPassword ? "Hide password" : "Show password"}
                 aria-pressed={revealPassword}
                 onClick={() => setRevealPassword((r) => !r)}
-                className="absolute right-1 inline-flex h-9 w-9 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
+                className="absolute right-0 inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg sm:right-1 sm:h-9 sm:w-9"
               >
                 {revealPassword ? <EyeOff className="h-4 w-4" aria-hidden /> : <Eye className="h-4 w-4" aria-hidden />}
               </button>

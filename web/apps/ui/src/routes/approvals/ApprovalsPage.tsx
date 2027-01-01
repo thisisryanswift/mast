@@ -445,7 +445,7 @@ function History() {
               aria-pressed={active}
               onClick={() => setStatusFilter(f.key)}
               className={cn(
-                "min-h-11 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0",
+                "min-h-11 min-w-11 rounded-sm px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 sm:min-w-0",
                 active ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2/60 hover:text-fg",
               )}
             >

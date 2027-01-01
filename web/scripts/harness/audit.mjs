@@ -16,17 +16,9 @@ const MAX_TABS = 400;
 /**
  * Controls under 44px on mobile that the UI still has to fix. They are reported as known and
  * do not fail the audit unless they shrink below `size`, their smaller side. Remove an entry
- * once its control is fixed; never add one for new UI.
+ * once its control is fixed; never add one for new UI. Each entry is `{ page, size, labels }`.
  */
-const KNOWN_SMALL_TARGETS = [
-  { page: "login", size: 40, labels: ["Username", "Password"] },
-  { page: "login", size: 36, labels: ["Show password"] },
-  ...["approvals", "approve"].flatMap((page) => [
-    { page, size: 40, labels: ["Approve Once", "Lease 15m", "Lease 1h", "Deny", "Promote to Allow…"] },
-    { page, size: 36, labels: ["Call hash (SHA-512)", "Raw JSON", "Copy"] },
-  ]),
-  { page: "approvals-tab-history", size: 35, labels: ["All"] },
-];
+const KNOWN_SMALL_TARGETS = [];
 
 /** Key pages, with text that only shows once their data has loaded. */
 const keyRoutes = (pendingApprovalId) => [
