@@ -22,7 +22,7 @@ use mast_policy::GrantPreset;
 use mast_server::state::{
     DEFAULT_PROXY_TIMEOUT_SECS, DEFAULT_SESSION_TTL_HOURS, OidcProviderConfig,
 };
-use mast_server::{AppState, ServerConfig};
+use mast_server::{AppState, ServerConfig, UiDir};
 use mast_store::SqliteStore;
 use server_url::ServerUrl;
 
@@ -255,6 +255,15 @@ enum Command {
         /// Optional JSON file with an array of OIDC SSO provider configs.
         #[arg(long, env = "MAST_OIDC_CONFIG", hide_env_values = true)]
         oidc_config: Option<PathBuf>,
+        /// Development only: serve the Web UI from this directory (e.g. `web/apps/ui/dist`)
+        /// instead of the embedded build. It must contain an `index.html`.
+        #[arg(
+            long,
+            value_name = "PATH",
+            env = "MAST_DEV_UI_DIR",
+            hide_env_values = true
+        )]
+        ui_dir: Option<PathBuf>,
     },
     /// Bootstrap the admin User, default `personal` Vault, host key, and a PQ Recovery Kit.
     Init {
@@ -787,6 +796,7 @@ struct ServeArgs {
     proxy_bind: Option<SocketAddr>,
     ca_dir: Option<PathBuf>,
     oidc_config: Option<PathBuf>,
+    ui_dir: Option<PathBuf>,
 }
 
 /// `--ca-dir`, defaulting to `<db parent>/ca` (or `./ca` for a bare db file name).
@@ -832,9 +842,11 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         proxy_bind,
         ca_dir,
         oidc_config,
+        ui_dir,
     } = args;
     // First, so that a signal during startup or right after any readiness output counts.
     let shutdown = shutdown_signal()?;
+    let ui_dir = ui_dir.as_deref().map(UiDir::open).transpose()?;
     mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
     let store = Arc::new(open_store(&storage.db).await?);
     let host_key =
@@ -902,6 +914,9 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let _sweeper = state.spawn_sweeper();
+    if let Some(dir) = &ui_dir {
+        tracing::warn!(ui_dir = %dir.root().display(), "serving the Web UI from disk instead of the embedded build (development only)");
+    }
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| format!("could not bind {bind}: {e}"))?;
@@ -909,7 +924,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     println!(
         "MAST listening on http://{bind} (public URL {public}); {unlocked} auto-unlock vault(s) unsealed"
     );
-    axum_serve(listener, state, shutdown).await
+    axum_serve(listener, state, ui_dir, shutdown).await
 }
 
 /// SIGINT, or SIGTERM from `podman stop` / systemd. The container runs `mast` as PID 1,
@@ -933,10 +948,11 @@ fn shutdown_signal() -> Result<impl Future<Output = ()>, String> {
 async fn axum_serve(
     listener: tokio::net::TcpListener,
     state: AppState,
+    ui_dir: Option<UiDir>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
     tokio::select! {
-        result = mast_server::serve(listener, state) => result.map_err(|e| e.to_string()),
+        result = mast_server::serve_with_ui_dir(listener, state, ui_dir) => result.map_err(|e| e.to_string()),
         _ = shutdown => {
             println!("shutting down; RAM-locked vault keys are discarded");
             Ok(())
@@ -1004,6 +1020,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             proxy_bind,
             ca_dir,
             oidc_config,
+            ui_dir,
         } => {
             serve(ServeArgs {
                 bind,
@@ -1015,6 +1032,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 proxy_bind,
                 ca_dir,
                 oidc_config,
+                ui_dir,
             })
             .await
         }

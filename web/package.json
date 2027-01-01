@@ -6,13 +6,16 @@
   "packageManager": "pnpm@12.21.0",
   "scripts": {
     "dev": "pnpm --filter @mast/ui dev",
-    "lint": "biome lint apps/ui/src packages/sdk/src",
+    "lint": "biome lint apps/ui/src packages/sdk/src scripts",
     "format:check": "biome format apps/ui/src packages/sdk/src",
     "build": "pnpm --filter @mast/sdk build && pnpm --filter @mast/ui build",
     "test": "pnpm --filter @mast/sdk test && pnpm --filter @mast/ui test",
-    "typecheck": "pnpm --filter @mast/sdk typecheck && pnpm --filter @mast/ui typecheck"
+    "typecheck": "pnpm --filter @mast/sdk typecheck && pnpm --filter @mast/ui typecheck",
+    "ui-audit": "node scripts/ui-harness.mjs --audit",
+    "screenshots": "node scripts/ui-harness.mjs --screenshots"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.12"
+    "@biomejs/biome": "^2.6.12",
+    "playwright-core": "^1.66.1"
   }
 }

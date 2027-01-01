@@ -21,6 +21,7 @@ use axum::Router;
 use axum::middleware;
 use axum::routing::{any, delete, get, patch, post, put};
 
+pub use spa::UiDir;
 pub use state::{AppState, ServerConfig};
 
 use routes::{
@@ -31,6 +32,12 @@ use routes::{
 
 /// Builds the complete Axum router for an [`AppState`].
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_ui_dir(state, None)
+}
+
+/// [`build_router`] with the Web UI read from `ui_dir` (development only) when given, instead
+/// of the embedded build.
+pub fn build_router_with_ui_dir(state: AppState, ui_dir: Option<UiDir>) -> Router {
     let cli_login = Router::new()
         .route("/auth/cli/start", post(cli_login_routes::start))
         .route("/auth/cli/inspect", post(cli_login_routes::inspect))
@@ -239,7 +246,7 @@ pub fn build_router(state: AppState) -> Router {
             get(oauth_as::authorize_page).post(oauth_as::authorize_decision),
         )
         .route("/oauth2/token", post(oauth_as::token))
-        .fallback(spa::fallback)
+        .fallback(move |method, uri| spa::fallback(ui_dir.clone(), method, uri))
         .layer(middleware::map_response(add_security_headers))
         .with_state(state)
 }
@@ -268,9 +275,19 @@ async fn add_security_headers(mut response: axum::response::Response) -> axum::r
 
 /// Serves the router until the listener fails. Long-lived MCP streams are never timed out.
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
+    serve_with_ui_dir(listener, state, None).await
+}
+
+/// [`serve`] with the Web UI of [`build_router_with_ui_dir`].
+pub async fn serve_with_ui_dir(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    ui_dir: Option<UiDir>,
+) -> std::io::Result<()> {
     axum::serve(
         listener,
-        build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        build_router_with_ui_dir(state, ui_dir)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
 }
