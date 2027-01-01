@@ -11,12 +11,18 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mast_broker::{MitmCa, MitmProxyServer};
-use mast_core::{InboundOAuthClient, InboundOAuthClientId, InboundOAuthClientKind, SecretString};
+use mast_core::{
+    InboundOAuthClient, InboundOAuthClientId, InboundOAuthClientKind, SecretString, ServiceId,
+    UserId, UserRole, service_revision,
+};
 use mast_egress::{EgressClientPool, EgressPolicy};
 use mast_server::cimd::CimdFetcher;
 use mast_server::demo::{DEMO_HTTP_TOKEN, DEMO_HTTP_TOKEN_ROTATED};
 use mast_server::state::OidcProviderConfig;
-use mast_store::{InboundOAuthRepo, ServiceRepo};
+use mast_store::{
+    AuditRepo, CredentialRepo, InboundOAuthRepo, NotificationRepo, ServiceRepo, UserChange,
+    UserTestSupport, VaultRepo,
+};
 use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -3296,7 +3302,9 @@ async fn notification_channel_patch_updates_config_preserves_secrets_and_enforce
         .expect_status(StatusCode::CREATED);
     let id = created["channel"]["id"].as_str().unwrap().to_owned();
     assert_eq!(created["channel"]["has_secret"], true);
-    assert_eq!(created["channel"]["config"]["topic"], "initial_topic");
+    // The topic is as good as a password, so it is write-only.
+    assert_eq!(created["channel"]["config"], json!({ "server_url": base }));
+    assert!(!created.to_string().contains("initial_topic"));
     assert!(!created["channel"].to_string().contains("tk_initial_secret"));
 
     // 2. PATCH display_name, enabled, topic, and allow_quick_actions preserves bearer token.
@@ -3318,7 +3326,7 @@ async fn notification_channel_patch_updates_config_preserves_secrets_and_enforce
     assert_eq!(patched["channel"]["enabled"], false);
     assert_eq!(patched["channel"]["allow_quick_actions"], true);
     assert_eq!(patched["channel"]["has_secret"], true);
-    assert_eq!(patched["channel"]["config"]["topic"], "updated_topic");
+    assert!(!patched.to_string().contains("updated_topic"));
     assert!(!patched["channel"].to_string().contains("tk_initial_secret"));
 
     // Test delivery proves the original secret was preserved intact.
@@ -3445,6 +3453,477 @@ async fn notification_channel_patch_updates_config_preserves_secrets_and_enforce
         .status,
         StatusCode::FORBIDDEN
     );
+}
+
+/// A receiver that answers every request with `200`, and the paths with queries it was sent.
+async fn recording_receiver() -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let app = axum::Router::new().fallback(move |uri: http::Uri| async move {
+        log.lock().unwrap().push(uri.to_string());
+        "ok"
+    });
+    (serve(app).await, seen)
+}
+
+const CHANNELS: &str = "/notifications/channels";
+
+#[tokio::test]
+async fn channel_targets_are_write_only_and_survive_other_edits_exactly() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let (base, seen) = recording_receiver().await;
+    let room = "/_matrix/client/v3/rooms/%21room%3Aexample.test/send/m.room.message";
+    for (kind, mut config, shown, target) in [
+        (
+            "webhook",
+            json!({ "url": format!("{base}/pa7h-token/?key=query-token") }),
+            json!({}),
+            "/pa7h-token/?key=query-token".to_owned(),
+        ),
+        (
+            "webhook",
+            json!({ "url": format!("{base}/pa7h-token/") }),
+            json!({}),
+            "/pa7h-token/".to_owned(),
+        ),
+        (
+            "matrix",
+            json!({ "webhook_url": format!("{base}/pa7h-token/?key=query-token") }),
+            json!({}),
+            "/pa7h-token/?key=query-token".to_owned(),
+        ),
+        (
+            "matrix",
+            json!({ "homeserver_url": base, "room_id": "!room:example.test" }),
+            json!({ "homeserver_url": base, "room_id": "!room:example.test" }),
+            room.to_owned(),
+        ),
+        (
+            "matrix",
+            json!({ "webhook_url": format!("{base}/pa7h-token{room}?key=query-token") }),
+            json!({ "room_id": "!room:example.test" }),
+            format!("/pa7h-token{room}?key=query-token"),
+        ),
+        (
+            "ntfy",
+            json!({ "server_url": format!("{base}/pa7h-token/"), "topic": "s3cret_topic" }),
+            json!({}),
+            "/pa7h-token/s3cret_topic".to_owned(),
+        ),
+    ] {
+        config["allow_loopback"] = json!(true);
+        let created = h
+            .post(
+                CHANNELS,
+                json!({ "kind": kind, "display_name": "Alerts", "config": config }),
+            )
+            .await
+            .expect_status(StatusCode::CREATED);
+        let path = format!("{CHANNELS}/{}", id_of(&created["channel"]));
+        // Saving back what is shown changes nothing, as little as leaving it out does.
+        let renamed = h
+            .patch(&path, json!({ "display_name": "Renamed", "config": shown }))
+            .await
+            .expect_status(StatusCode::OK);
+        let listed = h.get(CHANNELS).await.expect_status(StatusCode::OK);
+        for reply in [&created["channel"], &renamed["channel"]] {
+            assert_eq!(reply["config"], shown, "{target}");
+        }
+        for reply in [&created, &renamed, &listed] {
+            let text = reply.to_string();
+            for secret in ["pa7h-token", "query-token", "s3cret_topic"] {
+                assert!(!text.contains(secret), "{target}");
+            }
+        }
+        h.post(&format!("{path}/test"), json!({}))
+            .await
+            .expect_status(StatusCode::OK);
+        assert_eq!(seen.lock().unwrap().pop(), Some(target));
+    }
+    let audit = h.audit_text().await;
+    for secret in ["pa7h-token", "query-token", "s3cret_topic"] {
+        assert!(!audit.contains(secret));
+    }
+
+    // Another room keeps what the User cannot see of the URL.
+    let created = h
+        .post(
+            CHANNELS,
+            json!({ "kind": "matrix", "display_name": "Room", "config": {
+                "webhook_url": format!("{base}/pa7h-token{room}?key=query-token"),
+                "allow_loopback": true,
+            }}),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let path = format!("{CHANNELS}/{}", id_of(&created["channel"]));
+    let moved = h
+        .patch(
+            &path,
+            json!({ "config": { "room_id": "!next:example.test" } }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(
+        moved["channel"]["config"],
+        json!({ "room_id": "!next:example.test" })
+    );
+    h.post(&format!("{path}/test"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    let next = room.replace("%21room", "%21next");
+    assert_eq!(
+        seen.lock().unwrap().pop(),
+        Some(format!("/pa7h-token{next}?key=query-token"))
+    );
+}
+
+#[tokio::test]
+async fn a_demoted_owner_keeps_a_channel_with_private_egress_but_cannot_retarget_it() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let (base, seen) = recording_receiver().await;
+    let (carol, carol_id, _) = h.invite_user_with_role("carol", PASSWORD, "admin").await;
+    h.cookie = carol;
+    let created = h
+        .post(
+            CHANNELS,
+            json!({ "kind": "ntfy", "display_name": "LAN", "config": {
+                "server_url": base, "topic": "first_topic", "allow_loopback": true,
+            }}),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let path = format!("{CHANNELS}/{}", id_of(&created["channel"]));
+    let demotion = UserChange::Role(UserRole::Member);
+    h.state
+        .store
+        .hold_user_change(&UserId::from(carol_id.as_str()), demotion)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    let audited = h.state.store.list_all_audit_events_ordered().await.unwrap();
+
+    for config in [
+        json!({ "topic": "another_topic" }),
+        json!({ "server_url": format!("{base}/elsewhere") }),
+        json!({ "server_url": "http://127.0.0.1:1" }),
+        json!({ "server_url": base, "topic": "another_topic" }),
+        json!({ "allow_loopback": false }),
+        json!({ "allowed_cidrs": ["10.0.0.0/8"] }),
+    ] {
+        let refused = h
+            .patch(&path, json!({ "display_name": "Moved", "config": config }))
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{config}");
+        assert!(!refused.body.to_string().contains("first_topic"));
+    }
+    let after = h.state.store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(after.len(), audited.len());
+
+    // Neither the target nor the egress changes here, even if the form sends them again.
+    for body in [
+        json!({ "display_name": "Old LAN" }),
+        json!({ "enabled": false }),
+        json!({ "enabled": true, "config": {
+            "server_url": format!("{base}/"), "topic": "first_topic", "priority": 2,
+        }}),
+    ] {
+        h.patch(&path, body).await.expect_status(StatusCode::OK);
+    }
+    let tested = h.post(&format!("{path}/test"), json!({})).await;
+    assert_eq!(tested.body["delivered"], true);
+    assert_eq!(seen.lock().unwrap().as_slice(), ["/first_topic"]);
+    h.delete(&path).await.expect_status(StatusCode::NO_CONTENT);
+    h.delete(&path).await.expect_status(StatusCode::NOT_FOUND);
+    h.assert_audit_valid().await;
+}
+
+#[tokio::test]
+async fn a_rename_never_undoes_a_concurrent_token_rotation() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let created = h
+        .post(
+            CHANNELS,
+            json!({ "kind": "ntfy", "display_name": "0", "config": {
+                "server_url": "https://ntfy.example.test", "topic": "alerts",
+                "access_token": "token-0",
+            }}),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let id = mast_core::NotificationChannelId::from(id_of(&created["channel"]).as_str());
+    let path = format!("{CHANNELS}/{id}");
+    let (mut name, mut token) = ("0".to_owned(), "token-0".to_owned());
+    for round in 1..=20 {
+        let (next_name, next_token) = (round.to_string(), format!("token-{round}"));
+        let patch = |body: Value| spawn(h.api(Method::PATCH, &path).json(&body));
+        let renaming = patch(json!({ "display_name": next_name }));
+        let rotating = patch(json!({ "config": { "access_token": next_token } }));
+        let (renamed, rotated) = (renaming.await.unwrap(), rotating.await.unwrap());
+        for (reply, value, next) in [
+            (&renamed, &mut name, next_name),
+            (&rotated, &mut token, next_token),
+        ] {
+            match reply.status {
+                StatusCode::OK => *value = next,
+                StatusCode::CONFLICT => assert_eq!(reply.body["error"]["code"], "conflict"),
+                other => panic!("{other}"),
+            }
+        }
+        // What was reported as saved is saved, and nothing else.
+        let stored = h.state.store.get_notification_channel(&id).await.unwrap();
+        let stored = stored.unwrap();
+        assert_eq!(stored.display_name, name);
+        let config = mast_jit::decrypt_channel_config(&h.state.host_key, &stored).unwrap();
+        let mast_jit::ChannelConfig::Ntfy { bearer_token, .. } = &config else {
+            panic!("another kind of channel");
+        };
+        assert!(bearer_token.as_deref() == Some(token.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn a_service_and_its_first_credentials_are_created_together_or_not_at_all() {
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
+    let services = format!("/vaults/{vault}/services");
+    let client = json!({
+        "client_id": "client-alpha", "client_secret": "super-secret-value",
+        "authorize_url": "https://auth.example.test/authorize",
+        "token_url": "https://auth.example.test/token",
+    });
+    let service = |slug: &str, auth_mode: &str, credentials: Value| {
+        let mut body = json!({
+            "slug": slug, "display_name": slug, "service_kind": "http_upstream",
+            "upstream_url": "https://api.example.test/", "auth_mode": auth_mode,
+        });
+        let fields = body.as_object_mut().unwrap();
+        fields.extend(credentials.as_object().unwrap().clone());
+        body
+    };
+    let login = json!({ "username": "root", "password": "pa55word" });
+
+    let created = h
+        .create_service(
+            &vault,
+            service(
+                "oauth",
+                "oauth21",
+                json!({ "oauth_client": client, "generic_login": login }),
+            ),
+        )
+        .await;
+    // The revision a client gets first already covers the OAuth client.
+    let id = ServiceId::from(id_of(&created).as_str());
+    let stored = h.state.store.get_service_by_id(&id).await.unwrap().unwrap();
+    let config: Value = serde_json::from_str(&stored.config_json).unwrap();
+    assert!(config["oauth_client_fingerprint"].is_string());
+    assert!(!stored.config_json.contains("super-secret-value"));
+    assert_eq!(created["service_revision"], service_revision(&stored));
+    assert_eq!(stored.updated_at, stored.created_at);
+    let credentials = h.state.store.list_credentials_for_service(&id).await;
+    assert_eq!(credentials.unwrap().len(), 2);
+
+    let events = h.state.store.list_all_audit_events_ordered().await.unwrap();
+    for (body, status) in [
+        // The slug is taken.
+        (
+            service("oauth", "oauth21", json!({ "oauth_client": client })),
+            StatusCode::CONFLICT,
+        ),
+        // Valid, next to one that is not.
+        (
+            service(
+                "partial",
+                "static_bearer",
+                json!({ "static_secret": { "value": "valid" },
+                        "generic_login": { "username": "root", "password": "" } }),
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            service(
+                "partial",
+                "static_bearer",
+                json!({ "static_secret": { "value": "valid" }, "oauth_client": client }),
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        // Discovery is refused, because the loopback opt-in was withdrawn.
+        (
+            {
+                let mut body = service(
+                    "partial",
+                    "oauth21",
+                    json!({ "oauth_client": { "client_id": "x" }, "generic_login": login,
+                            "proxy_config": { "allow_loopback": false } }),
+                );
+                body["upstream_url"] = json!("http://127.0.0.1:9/");
+                body
+            },
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(h.post(&services, body).await.status, status);
+        let listed = h.get(&services).await.expect_status(StatusCode::OK);
+        assert_eq!(listed["services"].as_array().unwrap().len(), 1);
+        let after = h.state.store.list_all_audit_events_ordered().await.unwrap();
+        assert_eq!(after.len(), events.len());
+    }
+}
+
+#[tokio::test]
+async fn a_refused_rotation_leaves_every_credential_as_it_was() {
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
+    let created = h
+        .create_service(
+            &vault,
+            json!({
+                "slug": "api", "display_name": "API", "service_kind": "http_upstream",
+                "upstream_url": "https://api.example.test/", "auth_mode": "static_header",
+                "static_secret": { "header_name": "x-api-key", "value": "original-secret-value" },
+            }),
+        )
+        .await;
+    let id = ServiceId::from(id_of(&created).as_str());
+    let path = format!("/services/{id}/credential");
+    let state = h.state.clone();
+    let snapshot = async || {
+        let service = state.store.get_service_by_id(&id).await.unwrap().unwrap();
+        let credentials = state.store.list_credentials_for_service(&id).await.unwrap();
+        let credentials: Vec<_> = credentials
+            .into_iter()
+            .map(|c| (c.credential_kind, c.ciphertext, c.updated_at))
+            .collect();
+        let events = state.store.list_all_audit_events_ordered().await.unwrap();
+        (
+            service.config_json,
+            service.updated_at,
+            credentials,
+            events.len(),
+        )
+    };
+    let before = snapshot().await;
+    let secret = json!({ "header_name": "x-new-key", "value": "replacement" });
+    let login = json!({ "username": "root", "password": "pa55word" });
+    for (body, status) in [
+        (
+            json!({ "static_secret": secret,
+                    "generic_login": { "username": "root", "password": "" } }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "static_secret": secret,
+                    "generic_login": { "username": "x".repeat(1025), "password": "p" } }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "generic_login": login, "static_secret": { "value": "" } }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "generic_login": login,
+                    "static_secret": { "header_name": "not a header", "value": "v" } }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "static_secret": secret, "generate_ssh_ca": true }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "static_secret": secret, "generic_login": login,
+                    "expected_service_revision": "stale" }),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        assert_eq!(h.put(&path, body).await.status, status);
+        assert!(
+            snapshot().await == before,
+            "a refused rotation changed something"
+        );
+    }
+
+    let rotated = h
+        .put(
+            &path,
+            json!({ "static_secret": secret, "generic_login": login,
+                    "expected_service_revision": created["service_revision"] }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(rotated["service"]["static_header_name"], "x-new-key");
+    let after = snapshot().await;
+    assert_eq!(after.2.len(), 2);
+    assert_eq!(after.3, before.3 + 1);
+}
+
+#[tokio::test]
+async fn oauth_start_works_on_the_default_localhost_url() {
+    let public = "http://localhost:8443";
+    let mut h = Harness::start_with(|config| config.public_base_url = public.into()).await;
+    let (_, vault) = h.setup_admin().await;
+    let created = h
+        .create_service(
+            &vault,
+            json!({
+                "slug": "mcp", "display_name": "MCP", "service_kind": "mcp_remote",
+                "upstream_url": "https://mcp.example.test/mcp", "auth_mode": "oauth21",
+                "oauth_client": {
+                    "client_id": "client-alpha",
+                    "authorize_url": "https://auth.example.test/authorize",
+                    "token_url": "https://auth.example.test/token",
+                },
+            }),
+        )
+        .await;
+    let start = format!("/services/{}/oauth/start", id_of(&created));
+    let callback = "http://localhost:8443/oauth/callback";
+    for body in [
+        json!({ "callback_mode": "server_callback" }),
+        json!({ "callback_mode": "paste_redirect", "custom_redirect_uri": callback }),
+    ] {
+        let started = h.post(&start, body).await.expect_status(StatusCode::OK);
+        assert_eq!(started["redirect_uri"], callback);
+        let url = started["authorize_url"].as_str().unwrap();
+        assert_eq!(query_param(url, "redirect_uri").as_deref(), Some(callback));
+    }
+    let refused = h
+        .post(
+            &start,
+            json!({ "callback_mode": "paste_redirect",
+                    "custom_redirect_uri": "http://example.com/callback" }),
+        )
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused["error"]["code"], "validation_error");
+}
+
+#[tokio::test]
+async fn a_foreign_vault_without_a_known_owner_has_no_endpoint_path() {
+    let mut h = Harness::start().await;
+    let (alice, vault_id) = h.setup_admin().await;
+    let created = h
+        .create_service(
+            &vault_id,
+            mcp_service("dns", "https://mcp.example.test/mcp", json!({})),
+        )
+        .await;
+    let store = &h.state.store;
+    let id = ServiceId::from(id_of(&created).as_str());
+    let service = store.get_service_by_id(&id).await.unwrap().unwrap();
+    let vault = store.get_vault_by_id(&service.vault_id).await.unwrap();
+    let mut vault = vault.unwrap();
+    vault.owner_user_id = UserId::new();
+    // The unqualified path would lead to the viewer's own Vault of this name.
+    let refused = mast_server::dto::service_dto(&h.state, &alice, &vault, &service).await;
+    let status = refused.map_err(|error| error.status).unwrap_err();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]

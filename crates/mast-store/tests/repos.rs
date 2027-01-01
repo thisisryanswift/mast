@@ -1288,7 +1288,11 @@ async fn notification_channels_round_trip() {
             .unwrap()
             .is_empty()
     );
-    assert!(s.delete_notification_channel(&ch.id).await.unwrap());
+    assert!(
+        s.delete_notification_channel_with_audit(&ch.id, &alice.id, T0)
+            .await
+            .unwrap()
+    );
     assert!(s.get_notification_channel(&ch.id).await.unwrap().is_none());
 }
 

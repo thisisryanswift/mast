@@ -878,7 +878,13 @@ fn redirect_uri(options: &OAuthFlowOptions<'_>) -> MastResult<String> {
                     .custom_redirect_uri
                     .unwrap_or("http://127.0.0.1:0/callback"),
             )?;
-            if url.query().is_some() || (url.scheme() != "https" && !loopback(&url)) {
+            // The User's own browser resolves this name, and MAST never connects to it. So it is
+            // as good as a loopback address here, unlike in `require_secure_discovery`.
+            let localhost = matches!(
+                url.host(),
+                Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
+            );
+            if url.query().is_some() || (url.scheme() != "https" && !loopback(&url) && !localhost) {
                 return Err(MastError::Validation("Invalid paste redirect URI".into()));
             }
             url.into()
@@ -979,6 +985,43 @@ fn decode_secret<T: DeserializeOwned>(value: SecretBytes) -> MastResult<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_redirect_goes_to_https_or_to_the_users_own_machine() {
+        let redirect = |callback_mode, uri: &str| {
+            redirect_uri(&OAuthFlowOptions {
+                callback_mode,
+                public_base_url: uri,
+                custom_redirect_uri: Some(uri),
+                scopes: &[],
+                prefer_dcr: false,
+            })
+        };
+        for uri in [
+            "http://localhost:8443/oauth/callback",
+            "http://localhost/oauth/callback",
+            "http://127.0.0.1:8443/oauth/callback",
+            "http://[::1]:8443/oauth/callback",
+            "https://mast.example.com/oauth/callback",
+        ] {
+            let accepted = redirect(OAuthCallbackMode::PasteRedirect, uri);
+            assert_eq!(accepted.unwrap(), uri);
+        }
+        for uri in [
+            "http://example.com/callback",
+            "http://localhost.example.com/callback",
+            "http://notlocalhost/callback",
+            "http://localhost:8443/callback?next=x",
+        ] {
+            let refused = redirect(OAuthCallbackMode::PasteRedirect, uri);
+            assert!(matches!(refused, Err(MastError::Validation(_))), "{uri}");
+        }
+        // The server callback still needs HTTPS, and so does discovery.
+        let server = redirect(OAuthCallbackMode::ServerCallback, "http://localhost:8443");
+        assert!(matches!(server, Err(MastError::Validation(_))));
+        let localhost = Url::parse("http://localhost:8443/").unwrap();
+        assert!(require_secure_discovery(&localhost, &localhost).is_err());
+    }
 
     #[test]
     fn clients_stored_before_the_registration_kind_were_registered_dynamically() {

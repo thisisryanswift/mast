@@ -351,9 +351,49 @@ pub struct ServiceEditSnapshot {
     pub active_leases: i64,
 }
 
+/// Input for [`ServiceRepo::create_service_with_credentials`].
+#[derive(Clone, Debug)]
+pub struct NewService {
+    /// The authenticated User. Has to be enabled, and `owner` or `editor` of the Vault.
+    pub actor: UserId,
+    /// Only an Admin may create it: it has private or loopback egress.
+    pub requires_admin: bool,
+    /// Complete, including what `config_json` says about the Credentials.
+    pub service: Service,
+    /// Sealed for `service`, at most one of each kind.
+    pub credentials: Vec<Credential>,
+}
+
+/// Input for [`ServiceRepo::rotate_credentials`].
+#[derive(Clone, Debug)]
+pub struct CredentialRotation {
+    /// The authenticated User. Has to be enabled, and `owner` or `editor` of the Vault.
+    pub actor: UserId,
+    /// [`mast_core::service_revision`] of the Service the rotation was prepared for.
+    pub expected_service_revision: Option<String>,
+    /// The Service as it was when the request was checked and `credentials` were sealed.
+    pub service: Service,
+    /// Replaces the `config_json` of the Service. `None` leaves the row as it is.
+    pub config_json: Option<String>,
+    /// Sealed for `service`. Each fills or replaces the slot of its kind.
+    pub credentials: Vec<Credential>,
+    pub now_ms: i64,
+}
+
 #[async_trait]
 pub trait ServiceRepo: Send + Sync {
+    /// Only the row, without an Audit Event. Users create Services through
+    /// [`Self::create_service_with_credentials`].
     async fn create_service(&self, service: &Service) -> MastResult<()>;
+    /// Stores a Service, its first Credentials and the `service.created` Audit Event in one
+    /// `BEGIN IMMEDIATE` transaction. `Forbidden` if the actor lost the authority to do so, and
+    /// `Conflict` if the slug is taken or the Vault Key was rotated. Nothing is left on error.
+    async fn create_service_with_credentials(&self, new: NewService) -> MastResult<()>;
+    /// Replaces Credentials of a Service, and the settings that go with them, together with the
+    /// `credential.rotated` Audit Event in one `BEGIN IMMEDIATE` transaction. Returns the
+    /// Service as stored. `Forbidden` if the actor lost the authority to do so, and `Conflict`
+    /// if the Service is not the expected one anymore. Nothing changes on error.
+    async fn rotate_credentials(&self, rotation: CredentialRotation) -> MastResult<Service>;
     async fn get_service_by_id(&self, id: &ServiceId) -> MastResult<Option<Service>>;
     /// Same as [`Self::get_service_by_id`], omitting `discovered_tools_json` for hot paths
     /// (such as per-message SSE access checks) that do not inspect the cached tool catalog.
@@ -841,9 +881,40 @@ pub trait ApprovalActionTokenRepo: Send + Sync {
     async fn purge_expired_approval_action_tokens(&self, now_ms: i64) -> MastResult<u64>;
 }
 
+/// Input for [`NotificationRepo::create_notification_channel_with_audit`].
+#[derive(Clone, Debug)]
+pub struct NewChannel {
+    /// Belongs to the authenticated User, who has to be enabled.
+    pub channel: NotificationChannel,
+    /// Only an Admin may create it: it has private or loopback egress.
+    pub requires_admin: bool,
+    pub audit_event: NewAuditEvent,
+}
+
+/// Input for [`NotificationRepo::update_notification_channel_with_audit`].
+#[derive(Clone, Debug)]
+pub struct ChannelUpdate {
+    /// The authenticated User. Has to be enabled, and to own the channel.
+    pub actor: UserId,
+    /// Only an Admin may make this change: it sets private or loopback egress, or moves the
+    /// target of a channel that has it.
+    pub requires_admin: bool,
+    /// The channel as it was when the change was decided on.
+    pub expected: NotificationChannel,
+    /// Replaces the name, configuration, `enabled` and `updated_at` of `expected`.
+    pub channel: NotificationChannel,
+    pub audit_event: NewAuditEvent,
+}
+
+/// Every audited method runs in one `BEGIN IMMEDIATE` transaction, so a channel never changes
+/// without its Audit Event, and checks there again what the caller checked before.
 #[async_trait]
 pub trait NotificationRepo: Send + Sync {
+    /// Only the row, without an Audit Event. Users create channels through
+    /// [`Self::create_notification_channel_with_audit`].
     async fn create_notification_channel(&self, channel: &NotificationChannel) -> MastResult<()>;
+    /// `Forbidden` if the User may not create it anymore.
+    async fn create_notification_channel_with_audit(&self, new: NewChannel) -> MastResult<()>;
     async fn get_notification_channel(
         &self,
         id: &NotificationChannelId,
@@ -852,8 +923,17 @@ pub trait NotificationRepo: Send + Sync {
         &self,
         user_id: &UserId,
     ) -> MastResult<Vec<NotificationChannel>>;
-    async fn update_notification_channel(&self, channel: &NotificationChannel) -> MastResult<bool>;
-    async fn delete_notification_channel(&self, id: &NotificationChannelId) -> MastResult<bool>;
+    /// `NotFound` if the actor has no such channel, `Forbidden` if they may not make the change
+    /// anymore, and `Conflict` if the channel is not as `expected`, whenever it changed.
+    async fn update_notification_channel_with_audit(&self, update: ChannelUpdate)
+    -> MastResult<()>;
+    /// Returns `false`, and audits nothing, if the actor has no such channel.
+    async fn delete_notification_channel_with_audit(
+        &self,
+        id: &NotificationChannelId,
+        actor: &UserId,
+        now_ms: i64,
+    ) -> MastResult<bool>;
 }
 
 /// Query for [`AuditRepo::list_audit_events`]. Results are newest (highest `seq`) first.

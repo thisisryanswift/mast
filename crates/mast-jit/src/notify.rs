@@ -214,52 +214,60 @@ impl ChannelConfig {
         }
     }
 
-    /// Non-secret, UI-editable configuration fields. Never exposes tokens, HMAC secrets,
-    /// embedded URL userinfo, or Slack incoming webhook URLs.
+    /// Whether `next` would deliver somewhere else than this does. Two topics of one ntfy server
+    /// are two targets, and two spellings of one URL are not.
+    pub fn delivery_target_changed(&self, next: &Self) -> bool {
+        match (self.target(), next.target()) {
+            (Some(target), Some(next)) => target != next,
+            // A URL that cannot be read is never known to be the same.
+            _ => true,
+        }
+    }
+
+    fn target(&self) -> Option<(NotificationChannelKind, String, &str)> {
+        let url = String::from(parse_http_url(self.endpoint_url()).ok()?);
+        Some(match self {
+            // Delivery joins the two in the same way.
+            Self::Ntfy { topic, .. } => (self.kind(), url.trim_end_matches('/').into(), topic),
+            _ => (self.kind(), url, ""),
+        })
+    }
+
+    /// The part of the configuration that may be shown, for editing. Whatever can be a secret is
+    /// write-only: tokens and signing secrets, ntfy topics, and everything of a URL but its
+    /// origin. Nothing is shown of a Slack, webhook or custom Matrix URL.
     pub fn public_config(&self) -> serde_json::Value {
+        let mut out = serde_json::Map::new();
         match self {
             Self::Ntfy {
                 base_url,
-                topic,
                 priority,
                 tags,
                 ..
             } => {
-                let mut out = serde_json::Map::new();
-                out.insert("server_url".into(), strip_url_userinfo(base_url).into());
-                out.insert("topic".into(), topic.clone().into());
+                if let Some(origin) = public_origin(base_url, |path| path == "/") {
+                    out.insert("server_url".into(), origin.into());
+                }
                 if let Some(p) = priority {
                     out.insert("priority".into(), (*p).into());
                 }
                 if !tags.is_empty() {
-                    out.insert(
-                        "tags".into(),
-                        serde_json::Value::Array(
-                            tags.iter()
-                                .map(|t| serde_json::Value::String(t.clone()))
-                                .collect(),
-                        ),
-                    );
+                    out.insert("tags".into(), tags.clone().into());
                 }
-                serde_json::Value::Object(out)
             }
             Self::Matrix { webhook_url, .. } => {
-                if let Some((homeserver_url, room_id)) = parse_matrix_room_url(webhook_url) {
-                    json!({
-                        "homeserver_url": strip_url_userinfo(&homeserver_url),
-                        "room_id": room_id,
-                    })
-                } else {
-                    json!({
-                        "webhook_url": strip_url_userinfo(webhook_url),
-                    })
+                if let Some((_, room_id)) = parse_matrix_room_url(webhook_url) {
+                    // Of the whole URL, as parsing it drops what a homeserver URL should not have.
+                    let at_root = |path: &str| path.starts_with(MATRIX_ROOMS_PATH);
+                    if let Some(origin) = public_origin(webhook_url, at_root) {
+                        out.insert("homeserver_url".into(), origin.into());
+                    }
+                    out.insert("room_id".into(), room_id.into());
                 }
             }
-            Self::Slack { .. } => json!({}),
-            Self::Webhook { url, .. } => json!({
-                "url": strip_url_userinfo(url),
-            }),
+            Self::Slack { .. } | Self::Webhook { .. } => {}
         }
+        serde_json::Value::Object(out)
     }
 
     /// Applies a partial canonicalized config patch, preserving stored secrets unless explicitly
@@ -721,24 +729,38 @@ fn url_origin(raw: &str) -> MastResult<(String, String, Option<u16>)> {
     ))
 }
 
-fn strip_url_userinfo(raw: &str) -> String {
-    let Ok(mut url) = reqwest::Url::parse(raw) else {
-        return String::new();
-    };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.to_string().trim_end_matches('/').to_owned()
+/// The origin of a channel URL, if the URL has nothing else in it that could be a credential: no
+/// user information, query or fragment, no path that `expected_path` refuses, and no host that
+/// looks like a credential.
+fn public_origin(raw: &str, expected_path: impl Fn(&str) -> bool) -> Option<String> {
+    let url = parse_http_url(raw).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !expected_path(url.path())
+        // Otherwise the host cannot be checked as it was written.
+        || !raw.contains("://")
+    {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    // A preview has another text in place of a suspicious host.
+    let preview = ChannelTargetPreview::webhook(raw, false);
+    (preview.as_str() == format!("webhook {origin}/…")).then_some(origin)
 }
+
+/// Where the rooms are in the path of a Matrix client-server URL.
+pub const MATRIX_ROOMS_PATH: &str = "/_matrix/client/v3/rooms/";
 
 /// Parses a standard Matrix client-server send URL
 /// `{homeserver_url}/_matrix/client/v3/rooms/{encoded_room}/send/m.room.message`
 /// back into `(homeserver_url, room_id)`.
 pub fn parse_matrix_room_url(raw: &str) -> Option<(String, String)> {
-    const PREFIX: &str = "/_matrix/client/v3/rooms/";
     const SUFFIX: &str = "/send/m.room.message";
     let url = reqwest::Url::parse(raw).ok()?;
     let path = url.path();
-    let (base_path, rest) = path.split_once(PREFIX)?;
+    let (base_path, rest) = path.split_once(MATRIX_ROOMS_PATH)?;
     let encoded_room = rest.strip_suffix(SUFFIX)?;
     if encoded_room.is_empty() || encoded_room.contains('/') {
         return None;
@@ -1195,42 +1217,147 @@ mod tests {
         );
     }
 
-    #[test]
-    fn public_config_never_exposes_secrets_and_roundtrips_matrix_room() {
-        let ntfy = ChannelConfig::Ntfy {
-            base_url: "https://user:pass@ntfy.example.com".into(),
-            topic: "alerts".into(),
+    fn ntfy(base_url: &str) -> ChannelConfig {
+        ChannelConfig::Ntfy {
+            base_url: base_url.into(),
+            topic: "s3cret_topic".into(),
             bearer_token: Some("tk_secret".into()),
             priority: Some(5),
             tags: vec!["warning".into()],
-            allow_quick_actions: true,
+            allow_quick_actions: false,
             egress: ChannelEgress::default(),
-        };
-        assert!(ntfy.has_secret());
-        let pub_ntfy = ntfy.public_config();
-        assert_eq!(pub_ntfy["server_url"], "https://ntfy.example.com");
-        assert_eq!(pub_ntfy["topic"], "alerts");
-        assert_eq!(pub_ntfy["priority"], 5);
-        assert!(!pub_ntfy.to_string().contains("tk_secret"));
-        assert!(!pub_ntfy.to_string().contains("pass"));
+        }
+    }
 
-        let matrix = ChannelConfig::Matrix {
-            webhook_url: "https://matrix.example.org/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.message".into(),
+    fn matrix(webhook_url: &str) -> ChannelConfig {
+        ChannelConfig::Matrix {
+            webhook_url: webhook_url.into(),
             access_token: Some("syt_secret".into()),
             egress: ChannelEgress::default(),
-        };
-        assert!(matrix.has_secret());
-        let pub_matrix = matrix.public_config();
-        assert_eq!(pub_matrix["homeserver_url"], "https://matrix.example.org");
-        assert_eq!(pub_matrix["room_id"], "!room:example.org");
-        assert!(!pub_matrix.to_string().contains("syt_secret"));
+        }
+    }
 
+    fn webhook(url: &str) -> ChannelConfig {
+        ChannelConfig::Webhook {
+            url: url.into(),
+            signing_secret: Some("hmac_secret".into()),
+            egress: ChannelEgress::default(),
+        }
+    }
+
+    fn patched(config: &ChannelConfig, patch: serde_json::Value) -> ChannelConfig {
+        config.merge_patch(patch.as_object().unwrap()).unwrap().0
+    }
+
+    #[test]
+    fn public_config_shows_an_ntfy_server_only_as_a_clean_origin_and_never_the_topic() {
+        for (base_url, shown) in [
+            ("https://ntfy.example.com", "https://ntfy.example.com"),
+            ("https://ntfy.example.com/", "https://ntfy.example.com"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ] {
+            assert_eq!(
+                ntfy(base_url).public_config(),
+                json!({"server_url": shown, "priority": 5, "tags": ["warning"]}),
+            );
+        }
+        for base_url in [
+            "https://user:pass@ntfy.example.com",
+            "https://user@ntfy.example.com",
+            "https://ntfy.example.com/pa7h-token",
+            "https://ntfy.example.com/?auth=token",
+            "https://ntfy.example.com/#token",
+            "https://ghp_abcdefghijklmnop.example.com",
+            // Parsing makes the host lowercase, which hides what this is.
+            "https://AKIAABCDEFGHIJKLMNOP.example.com",
+            "https:AKIAABCDEFGHIJKLMNOP.example.com",
+        ] {
+            assert_eq!(
+                ntfy(base_url).public_config(),
+                json!({"priority": 5, "tags": ["warning"]}),
+                "{base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_config_shows_only_standard_matrix_room_urls() {
+        let path = "_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.message";
+        assert_eq!(
+            matrix(&format!("https://matrix.example.org/{path}")).public_config(),
+            json!({"homeserver_url": "https://matrix.example.org", "room_id": "!room:example.org"}),
+        );
+        for url in [
+            format!("https://user:pass@matrix.example.org/{path}"),
+            format!("https://matrix.example.org/pa7h-token/{path}"),
+            format!("https://matrix.example.org/{path}?access_token=token"),
+            format!("https://matrix.example.org/{path}#token"),
+            format!("https://AKIAABCDEFGHIJKLMNOP.example.org/{path}"),
+        ] {
+            let shown = matrix(&url).public_config();
+            assert_eq!(shown, json!({"room_id": "!room:example.org"}), "{url}");
+        }
+        for custom in [
+            "https://matrix.example.org/hook/pa7h-token/?key=query-token",
+            "https://matrix.example.org/",
+        ] {
+            assert_eq!(matrix(custom).public_config(), json!({}), "{custom}");
+        }
+    }
+
+    #[test]
+    fn public_config_shows_nothing_of_slack_and_webhook_urls() {
         let slack = ChannelConfig::Slack {
             webhook_url: "https://hooks.slack.com/services/T00/B00/SECRET".into(),
             egress: ChannelEgress::default(),
         };
         assert!(slack.has_secret());
         assert_eq!(slack.public_config(), json!({}));
+        for url in [
+            "https://hooks.example.com/pa7h-token/?key=query-token",
+            "https://hooks.example.com",
+        ] {
+            assert_eq!(webhook(url).public_config(), json!({}), "{url}");
+        }
+    }
+
+    #[test]
+    fn write_only_targets_survive_a_patch_unchanged_and_can_be_replaced() {
+        let hook = "https://hooks.example.com/pa7h-token/?key=query-token";
+        let slashed = "https://hooks.example.com/pa7h-token/";
+        for (config, key) in [
+            (webhook(hook), "url"),
+            (webhook(slashed), "url"),
+            (matrix(hook), "webhook_url"),
+            (matrix(slashed), "webhook_url"),
+        ] {
+            for patch in [json!({}), json!({"allow_loopback": true})] {
+                let kept = patched(&config, patch);
+                assert_eq!(kept.endpoint_url(), config.endpoint_url());
+                assert!(!config.delivery_target_changed(&kept));
+            }
+            let moved = "https://hooks.example.com/next/";
+            let moved_config = patched(&config, json!({ (key): moved }));
+            assert_eq!(moved_config.endpoint_url(), moved);
+            assert!(config.delivery_target_changed(&moved_config));
+        }
+
+        let config = ntfy("https://ntfy.example.com/pa7h-token/");
+        let kept = patched(&config, json!({"priority": 2}));
+        assert!(!config.delivery_target_changed(&kept));
+        let respelled = patched(
+            &config,
+            json!({"base_url": "HTTPS://ntfy.example.com:443/pa7h-token"}),
+        );
+        assert!(!config.delivery_target_changed(&respelled));
+        for patch in [
+            json!({"topic": "another_topic"}),
+            json!({"base_url": "https://ntfy.example.com"}),
+        ] {
+            let moved = patched(&config, patch.clone());
+            assert!(config.delivery_target_changed(&moved), "{patch}");
+            assert!(moved.has_secret());
+        }
     }
 
     #[test]
@@ -1250,7 +1377,7 @@ mod tests {
         assert!(!secret_updated);
         assert!(updated.has_secret());
         assert!(updated.allows_quick_actions());
-        assert_eq!(updated.public_config()["topic"], "new_topic");
+        assert!(matches!(&updated, ChannelConfig::Ntfy { topic, .. } if topic == "new_topic"));
 
         // Changing origin without replacing or clearing secret fails closed.
         let move_host = json!({ "base_url": "https://other.example.com" });

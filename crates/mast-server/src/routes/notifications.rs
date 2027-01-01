@@ -6,12 +6,13 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use mast_core::*;
 use mast_jit::{
-    ChannelConfig, ChannelEgress, decrypt_channel_config, encrypt_channel_config,
-    parse_matrix_room_url, test_channel,
+    ChannelConfig, ChannelEgress, MATRIX_ROOMS_PATH, decrypt_channel_config,
+    encrypt_channel_config, parse_matrix_room_url, test_channel,
 };
-use mast_store::NotificationRepo;
+use mast_store::{ChannelUpdate, NewChannel, NotificationRepo};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use super::ApiJson;
 use crate::auth::{AuthUser, require_step_up};
@@ -106,11 +107,7 @@ pub fn normalize_channel_config(kind: NotificationChannelKind, config: &Value) -
                 && let (Some(Value::String(home)), Some(Value::String(room))) =
                     (object.get("homeserver_url"), object.get("room_id"))
             {
-                let room: String = url::form_urlencoded::byte_serialize(room.as_bytes()).collect();
-                let url = format!(
-                    "{}/_matrix/client/v3/rooms/{room}/send/m.room.message",
-                    home.trim_end_matches('/')
-                );
+                let url = matrix_room_url(home, room);
                 object.insert("webhook_url".into(), url.into());
             }
             object.remove("homeserver_url");
@@ -125,6 +122,30 @@ pub fn normalize_channel_config(kind: NotificationChannelKind, config: &Value) -
         }
     }
     Ok(Value::Object(object))
+}
+
+/// The send URL of a Matrix room on the homeserver `home`.
+fn matrix_room_url(home: &str, room: &str) -> String {
+    format!("{}{}", home.trim_end_matches('/'), matrix_room_path(room))
+}
+
+fn matrix_room_path(room: &str) -> String {
+    let room: String = url::form_urlencoded::byte_serialize(room.as_bytes()).collect();
+    format!("{MATRIX_ROOMS_PATH}{room}/send/m.room.message")
+}
+
+/// The standard room URL `existing` for another room. Keeps the rest of it: the User cannot see
+/// whether it has user information or a query, so would not know that they are gone.
+fn replace_matrix_room(existing: &str, room: &str) -> Option<String> {
+    let (_, current) = parse_matrix_room_url(existing)?;
+    if current == room {
+        return Some(existing.to_owned());
+    }
+    let mut url = Url::parse(existing).ok()?;
+    let (base, _) = url.path().split_once(MATRIX_ROOMS_PATH)?;
+    let path = format!("{base}{}", matrix_room_path(room));
+    url.set_path(&path);
+    Some(url.into())
 }
 
 fn normalize_channel_config_patch(
@@ -168,57 +189,45 @@ fn normalize_channel_config_patch(
             }
         }
         NotificationChannelKind::Matrix => {
-            let has_home = object.contains_key("homeserver_url");
-            let has_room = object.contains_key("room_id");
-            if (has_home || has_room) && object.contains_key("webhook_url") {
+            if object.contains_key("webhook_url")
+                && (object.contains_key("homeserver_url") || object.contains_key("room_id"))
+            {
                 return Err(ApiError::validation(
                     "Specify either webhook_url or homeserver_url/room_id, not both",
                 ));
             }
-            if has_home || has_room {
-                let existing_parts = parse_matrix_room_url(existing.endpoint_url());
-                let home = match object.remove("homeserver_url") {
-                    Some(v) => v
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            ApiError::validation("homeserver_url must be a non-empty string")
-                        })?,
-                    None => existing_parts
-                        .as_ref()
-                        .map(|(h, _)| h.clone())
-                        .ok_or_else(|| {
-                            ApiError::validation(
-                                "homeserver_url is required when updating room_id on a custom Matrix URL",
-                            )
-                        })?,
+            let mut take = |key: &str| -> ApiResult<Option<String>> {
+                let Some(value) = object.remove(key) else {
+                    return Ok(None);
                 };
-                let room = match object.remove("room_id") {
-                    Some(v) => v
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            ApiError::validation("room_id must be a non-empty string")
-                        })?,
-                    None => existing_parts
-                        .as_ref()
-                        .map(|(_, r)| r.clone())
-                        .ok_or_else(|| {
-                            ApiError::validation(
-                                "room_id is required when updating homeserver_url on a custom Matrix URL",
-                            )
-                        })?,
-                };
-                let encoded_room: String =
-                    url::form_urlencoded::byte_serialize(room.as_bytes()).collect();
-                let url = format!(
-                    "{}/_matrix/client/v3/rooms/{encoded_room}/send/m.room.message",
-                    home.trim_end_matches('/')
-                );
+                let text = value.as_str().filter(|text| !text.is_empty());
+                let text = text.ok_or_else(|| {
+                    ApiError::validation(format!("{key} must be a non-empty string"))
+                })?;
+                Ok(Some(text.to_owned()))
+            };
+            let (home, room) = (take("homeserver_url")?, take("room_id")?);
+            let existing = existing.endpoint_url();
+            let url = match (home, room) {
+                (None, None) => None,
+                (Some(home), Some(room)) => Some(matrix_room_url(&home, &room)),
+                (Some(home), None) => {
+                    let (_, room) = parse_matrix_room_url(existing).ok_or_else(|| {
+                        ApiError::validation(
+                            "room_id is required when updating homeserver_url on a custom Matrix URL",
+                        )
+                    })?;
+                    Some(matrix_room_url(&home, &room))
+                }
+                (None, Some(room)) => {
+                    Some(replace_matrix_room(existing, &room).ok_or_else(|| {
+                        ApiError::validation(
+                            "homeserver_url is required when updating room_id on a custom Matrix URL",
+                        )
+                    })?)
+                }
+            };
+            if let Some(url) = url {
                 object.insert("webhook_url".into(), url.into());
             }
         }
@@ -264,7 +273,8 @@ pub async fn create(
     }
     let normalized = normalize_channel_config(kind, &body.config)?;
     let config = ChannelConfig::from_kind_and_json(kind, &normalized)?;
-    if auth.user.role != UserRole::Admin && config.egress() != &ChannelEgress::default() {
+    let requires_admin = config.egress() != &ChannelEgress::default();
+    if requires_admin && auth.user.role != UserRole::Admin {
         return Err(ApiError::forbidden(
             "Private or loopback egress overrides require an administrator",
         ));
@@ -289,14 +299,20 @@ pub async fn create(
         created_at: now,
         updated_at: now,
     };
-    state.store.create_notification_channel(&channel).await?;
+    let audit_event = AuditRecord::ChannelCreated {
+        channel: &channel,
+        target: &config.target_preview(),
+        allow_quick_actions: config.allows_quick_actions(),
+        allowed_cidrs: &allowed_cidrs,
+        allow_loopback: config.egress().allow_loopback,
+    }
+    .at(now);
     state
-        .audit(AuditRecord::ChannelCreated {
-            channel: &channel,
-            target: &config.target_preview(),
-            allow_quick_actions: config.allows_quick_actions(),
-            allowed_cidrs: &allowed_cidrs,
-            allow_loopback: config.egress().allow_loopback,
+        .store
+        .create_notification_channel_with_audit(NewChannel {
+            channel: channel.clone(),
+            requires_admin,
+            audit_event,
         })
         .await?;
     Ok((
@@ -343,27 +359,30 @@ pub async fn update(
         return Err(ApiError::validation("display_name cannot be empty"));
     }
 
-    let mut channel = owned_channel(&state, &auth, &id).await?;
+    let stored = owned_channel(&state, &auth, &id).await?;
+    let mut channel = stored.clone();
     let existing = decrypt_channel_config(&state.host_key, &channel)?;
 
-    let (next_config, secret_updated) = match &body.config {
+    let (next_config, secret_updated, requires_admin) = match &body.config {
         Some(raw_patch) => {
             let patch = normalize_channel_config_patch(channel.kind, &existing, raw_patch)?;
             if patch.is_empty() && body.display_name.is_none() && body.enabled.is_none() {
                 return Err(ApiError::validation("At least one field must be provided"));
             }
             let (merged, secret_updated) = existing.merge_patch(&patch)?;
+            let egress_changed = merged.egress() != existing.egress();
+            // An Admin opened private addresses for this target, not for any the owner picks.
+            let opened_target_changed = existing.egress() != &ChannelEgress::default()
+                && existing.delivery_target_changed(&merged);
             if auth.user.role != UserRole::Admin {
-                if merged.egress() != existing.egress() {
+                if egress_changed {
                     return Err(ApiError::forbidden(
                         "Private or loopback egress overrides require an administrator",
                     ));
                 }
-                if existing.egress() != &ChannelEgress::default()
-                    && merged.endpoint_url() != existing.endpoint_url()
-                {
+                if opened_target_changed {
                     return Err(ApiError::forbidden(
-                        "Changing the target URL of a channel with private or loopback egress overrides requires an administrator",
+                        "Changing the target of a channel with private or loopback egress overrides requires an administrator",
                     ));
                 }
             }
@@ -375,9 +394,13 @@ pub async fn update(
                     "Quick actions require MAST public_base_url to use HTTPS (or loopback for local testing)",
                 ));
             }
-            (merged, secret_updated)
+            (
+                merged,
+                secret_updated,
+                egress_changed || opened_target_changed,
+            )
         }
-        None => (existing, false),
+        None => (existing, false, false),
     };
 
     let allowed_cidrs = next_config.egress().networks()?;
@@ -393,17 +416,23 @@ pub async fn update(
     }
     channel.updated_at = now_ms();
 
-    if !state.store.update_notification_channel(&channel).await? {
-        return Err(ApiError::not_found("Notification channel not found"));
+    let audit_event = AuditRecord::ChannelUpdated {
+        channel: &channel,
+        target: &next_config.target_preview(),
+        allow_quick_actions: next_config.allows_quick_actions(),
+        allowed_cidrs: &allowed_cidrs,
+        allow_loopback: next_config.egress().allow_loopback,
+        secret_updated,
     }
+    .at(channel.updated_at);
     state
-        .audit(AuditRecord::ChannelUpdated {
-            channel: &channel,
-            target: &next_config.target_preview(),
-            allow_quick_actions: next_config.allows_quick_actions(),
-            allowed_cidrs: &allowed_cidrs,
-            allow_loopback: next_config.egress().allow_loopback,
-            secret_updated,
+        .store
+        .update_notification_channel_with_audit(ChannelUpdate {
+            actor: auth.user.id.clone(),
+            requires_admin,
+            expected: stored,
+            channel: channel.clone(),
+            audit_event,
         })
         .await?;
     Ok(Json(json!({ "channel": channel_dto(&state, &channel) })))
@@ -415,11 +444,14 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
-    let channel = owned_channel(&state, &auth, &id).await?;
-    state.store.delete_notification_channel(&channel.id).await?;
-    state
-        .audit(AuditRecord::ChannelDeleted { channel: &channel })
+    let id = NotificationChannelId::from(id.as_str());
+    let deleted = state
+        .store
+        .delete_notification_channel_with_audit(&id, &auth.user.id, now_ms())
         .await?;
+    if !deleted {
+        return Err(ApiError::not_found("Notification channel not found"));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

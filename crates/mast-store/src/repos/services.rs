@@ -2,14 +2,15 @@ use async_trait::async_trait;
 use mast_core::*;
 use sqlx::{Row, SqliteConnection};
 
+use super::audit::append_event;
 use super::grants::require_service_revision;
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::{corrupt, endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
-    CredentialInvalidation, CredentialRepo, OAuthFlowRepo, ServiceEditSnapshot, ServicePatch,
-    ServiceRepo,
+    CredentialInvalidation, CredentialRepo, CredentialRotation, NewService, OAuthFlowRepo,
+    ServiceEditSnapshot, ServicePatch, ServiceRepo,
 };
 
 /// Checks ADR 0006 under the write lock: `owner`/`editor` of the Vault edit its Services, and
@@ -45,34 +46,201 @@ async fn require_editor(
     Ok(())
 }
 
+async fn insert_service(conn: &mut SqliteConnection, s: &Service) -> MastResult<()> {
+    exec_done(
+        sqlx::query(
+            "INSERT INTO services (id, vault_id, slug, display_name, service_kind, \
+             upstream_url, mcp_transport, auth_mode, config_json, audit_redaction_mode, \
+             discovered_tools_json, tools_synced_at, enabled, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(s.id.as_str())
+        .bind(s.vault_id.as_str())
+        .bind(&s.slug)
+        .bind(&s.display_name)
+        .bind(s.service_kind.as_str())
+        .bind(&s.upstream_url)
+        .bind(s.mcp_transport.map(|t| t.as_str()))
+        .bind(s.auth_mode.as_str())
+        .bind(&s.config_json)
+        .bind(s.audit_redaction_mode.as_str())
+        .bind(&s.discovered_tools_json)
+        .bind(s.tools_synced_at)
+        .bind(i64::from(s.enabled))
+        .bind(s.created_at)
+        .bind(s.updated_at)
+        .execute(conn)
+        .await,
+    )
+}
+
+/// Fills or replaces a slot. A replaced Credential keeps its ID and creation time.
+async fn upsert_slot(conn: &mut SqliteConnection, c: &Credential) -> MastResult<Credential> {
+    let row = sqlx::query(
+        "INSERT INTO credentials (id, vault_id, service_id, credential_kind, suite_id, \
+         key_version, wrapped_dek, ciphertext, expires_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (service_id, credential_kind) DO UPDATE SET \
+         suite_id = excluded.suite_id, key_version = excluded.key_version, \
+         wrapped_dek = excluded.wrapped_dek, ciphertext = excluded.ciphertext, \
+         expires_at = excluded.expires_at, updated_at = excluded.updated_at \
+         RETURNING *",
+    )
+    .bind(c.id.as_str())
+    .bind(c.vault_id.as_str())
+    .bind(c.service_id.as_str())
+    .bind(c.credential_kind.as_str())
+    .bind(c.suite_id.as_str())
+    .bind(c.key_version)
+    .bind(&c.wrapped_dek)
+    .bind(&c.ciphertext)
+    .bind(c.expires_at)
+    .bind(c.created_at)
+    .bind(c.updated_at)
+    .fetch_one(conn)
+    .await
+    .map_err(map_sqlx)?;
+    rows::credential(&row)
+}
+
+/// Stores Credentials that were sealed for `service`, which has to exist. Refuses any that
+/// nobody could decrypt, because a rotation has replaced the Vault Key since.
+async fn store_sealed(
+    conn: &mut SqliteConnection,
+    service: &Service,
+    credentials: &[Credential],
+) -> MastResult<()> {
+    if credentials.is_empty() {
+        return Ok(());
+    }
+    let kek_version: i64 = sqlx::query_scalar("SELECT kek_version FROM vaults WHERE id = ?")
+        .bind(service.vault_id.as_str())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    for c in credentials {
+        if c.vault_id != service.vault_id || c.service_id != service.id {
+            return Err(MastError::Validation(
+                "credential does not belong to this service".to_string(),
+            ));
+        }
+        if c.key_version != kek_version {
+            return Err(vault_key_rotated());
+        }
+        upsert_slot(conn, c).await?;
+    }
+    Ok(())
+}
+
+fn vault_key_rotated() -> MastError {
+    MastError::Conflict("vault key was rotated concurrently; retry".to_string())
+}
+
 #[async_trait]
 impl ServiceRepo for SqliteStore {
     async fn create_service(&self, s: &Service) -> MastResult<()> {
-        exec_done(
-            sqlx::query(
-                "INSERT INTO services (id, vault_id, slug, display_name, service_kind, \
-                 upstream_url, mcp_transport, auth_mode, config_json, audit_redaction_mode, \
-                 discovered_tools_json, tools_synced_at, enabled, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(s.id.as_str())
-            .bind(s.vault_id.as_str())
-            .bind(&s.slug)
-            .bind(&s.display_name)
-            .bind(s.service_kind.as_str())
-            .bind(&s.upstream_url)
-            .bind(s.mcp_transport.map(|t| t.as_str()))
-            .bind(s.auth_mode.as_str())
-            .bind(&s.config_json)
-            .bind(s.audit_redaction_mode.as_str())
-            .bind(&s.discovered_tools_json)
-            .bind(s.tools_synced_at)
-            .bind(i64::from(s.enabled))
-            .bind(s.created_at)
-            .bind(s.updated_at)
-            .execute(self.pool())
-            .await,
-        )
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        insert_service(&mut conn, s).await
+    }
+
+    async fn create_service_with_credentials(&self, new: NewService) -> MastResult<()> {
+        let NewService {
+            actor,
+            requires_admin,
+            service,
+            credentials,
+        } = new;
+        // Every early return below drops, and so rolls back, the transaction.
+        let mut tx = self.begin_immediate().await?;
+        require_editor(&mut tx, &actor, service.vault_id.as_str(), requires_admin).await?;
+        insert_service(&mut tx, &service).await?;
+        store_sealed(&mut tx, &service, &credentials).await?;
+        let event = AuditRecord::ServiceCreated {
+            actor: &actor,
+            service: &service,
+            ssh_ca_generated: credentials
+                .iter()
+                .any(|c| c.credential_kind == CredentialKind::SshCaKey),
+        }
+        .at(service.created_at);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn rotate_credentials(&self, rotation: CredentialRotation) -> MastResult<Service> {
+        let CredentialRotation {
+            actor,
+            expected_service_revision,
+            service: read,
+            config_json,
+            credentials,
+            now_ms,
+        } = rotation;
+        let rotated = credentials
+            .iter()
+            .map(|c| match c.credential_kind {
+                CredentialKind::StaticSecret => Ok(RotatedCredential::StaticSecret),
+                CredentialKind::GenericLogin => Ok(RotatedCredential::GenericLogin),
+                CredentialKind::SshCaKey => Ok(RotatedCredential::SshCa),
+                CredentialKind::Oauth21Client | CredentialKind::Oauth21Tokens => Err(
+                    MastError::Validation("OAuth Credentials cannot be rotated".into()),
+                ),
+            })
+            .collect::<MastResult<Vec<_>>>()?;
+        if rotated.is_empty() {
+            return Err(MastError::Validation("no Credential to rotate".into()));
+        }
+        // Every early return below drops, and so rolls back, the transaction.
+        let mut tx = self.begin_immediate().await?;
+        let stored = map_opt(
+            sqlx::query("SELECT * FROM services WHERE id = ?")
+                .bind(read.id.as_str())
+                .fetch_optional(&mut *tx)
+                .await,
+            rows::service,
+        )?;
+        let Some(mut service) = stored else {
+            return Err(MastError::NotFound("service".into()));
+        };
+        require_editor(&mut tx, &actor, service.vault_id.as_str(), false).await?;
+        require_service_revision(&mut tx, &service.id, expected_service_revision.as_deref())
+            .await?;
+        // Never bind a Credential to a host it was not entered for.
+        if service.upstream_url != read.upstream_url {
+            return Err(endpoint_changed());
+        }
+        if service.service_kind != read.service_kind
+            || service.auth_mode != read.auth_mode
+            || service.config_json != read.config_json
+        {
+            return Err(MastError::Conflict(
+                "This Service changed while its Credential was being replaced; reload and retry"
+                    .to_string(),
+            ));
+        }
+        store_sealed(&mut tx, &service, &credentials).await?;
+        if let Some(config_json) = config_json {
+            service.config_json = config_json;
+            service.updated_at = now_ms;
+            require_one(
+                sqlx::query("UPDATE services SET config_json = ?, updated_at = ? WHERE id = ?")
+                    .bind(&service.config_json)
+                    .bind(service.updated_at)
+                    .bind(service.id.as_str())
+                    .execute(&mut *tx)
+                    .await,
+                "service",
+            )?;
+        }
+        let event = AuditRecord::CredentialRotated {
+            actor: &actor,
+            service: &service,
+            rotated: &rotated,
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(service)
     }
 
     async fn get_service_by_id(&self, id: &ServiceId) -> MastResult<Option<Service>> {
@@ -223,9 +391,7 @@ impl ServiceRepo for SqliteStore {
                 ));
             }
             if c.key_version != kek_version {
-                return Err(MastError::Conflict(
-                    "vault key was rotated concurrently; retry".to_string(),
-                ));
+                return Err(vault_key_rotated());
             }
         }
         let moved = prev_url != s.upstream_url;
@@ -260,30 +426,7 @@ impl ServiceRepo for SqliteStore {
             )?;
         }
         if let Some(c) = &replacement_credential {
-            exec_done(
-                sqlx::query(
-                    "INSERT INTO credentials (id, vault_id, service_id, credential_kind, suite_id, \
-                     key_version, wrapped_dek, ciphertext, expires_at, created_at, updated_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                     ON CONFLICT (service_id, credential_kind) DO UPDATE SET \
-                     suite_id = excluded.suite_id, key_version = excluded.key_version, \
-                     wrapped_dek = excluded.wrapped_dek, ciphertext = excluded.ciphertext, \
-                     expires_at = excluded.expires_at, updated_at = excluded.updated_at",
-                )
-                .bind(c.id.as_str())
-                .bind(c.vault_id.as_str())
-                .bind(c.service_id.as_str())
-                .bind(c.credential_kind.as_str())
-                .bind(c.suite_id.as_str())
-                .bind(c.key_version)
-                .bind(&c.wrapped_dek)
-                .bind(&c.ciphertext)
-                .bind(c.expires_at)
-                .bind(c.created_at)
-                .bind(c.updated_at)
-                .execute(&mut *tx)
-                .await,
-            )?;
+            upsert_slot(&mut tx, c).await?;
         }
         if clear_discovered_tools {
             require_one(
@@ -495,37 +638,11 @@ impl CredentialRepo for SqliteStore {
             // Sealed under a Vault Key that a rotation has since replaced: storing it
             // would leave a Credential nobody can decrypt.
             Some((_, kek_version, _)) if kek_version != c.key_version => {
-                return Err(MastError::Conflict(
-                    "vault key was rotated concurrently; retry".to_string(),
-                ));
+                return Err(vault_key_rotated());
             }
             Some(_) => {}
         }
-        let row = sqlx::query(
-            "INSERT INTO credentials (id, vault_id, service_id, credential_kind, suite_id, \
-             key_version, wrapped_dek, ciphertext, expires_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (service_id, credential_kind) DO UPDATE SET \
-             suite_id = excluded.suite_id, key_version = excluded.key_version, \
-             wrapped_dek = excluded.wrapped_dek, ciphertext = excluded.ciphertext, \
-             expires_at = excluded.expires_at, updated_at = excluded.updated_at \
-             RETURNING *",
-        )
-        .bind(c.id.as_str())
-        .bind(c.vault_id.as_str())
-        .bind(c.service_id.as_str())
-        .bind(c.credential_kind.as_str())
-        .bind(c.suite_id.as_str())
-        .bind(c.key_version)
-        .bind(&c.wrapped_dek)
-        .bind(&c.ciphertext)
-        .bind(c.expires_at)
-        .bind(c.created_at)
-        .bind(c.updated_at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let stored = rows::credential(&row)?;
+        let stored = upsert_slot(&mut tx, c).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(stored)
     }

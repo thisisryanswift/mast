@@ -25,6 +25,21 @@ pub struct SshCaSecretPayload {
     pub public_key_openssh: String,
 }
 
+impl SshCaSecretPayload {
+    /// A new Ed25519 CA key pair, which is not stored anywhere yet.
+    pub fn generate() -> MastResult<Self> {
+        let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
+            .map_err(ssh_crypto_error)?;
+        Ok(Self {
+            private_key_openssh: key
+                .to_openssh(LineEnding::LF)
+                .map_err(ssh_crypto_error)?
+                .to_string(),
+            public_key_openssh: key.public_key().to_openssh().map_err(ssh_crypto_error)?,
+        })
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct SshSignRequest {
     pub public_key: String,
@@ -63,21 +78,12 @@ impl<S: Store> SshCaBroker<S> {
         now_ms: i64,
     ) -> MastResult<String> {
         require_ssh_service(service)?;
-        let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
-            .map_err(ssh_crypto_error)?;
-        let public = key.public_key().to_openssh().map_err(ssh_crypto_error)?;
-        let payload = SshCaSecretPayload {
-            private_key_openssh: key
-                .to_openssh(LineEnding::LF)
-                .map_err(ssh_crypto_error)?
-                .to_string(),
-            public_key_openssh: public.clone(),
-        };
+        let payload = SshCaSecretPayload::generate()?;
         let kind = CredentialKind::SshCaKey;
         self.slots
             .store(guard, service, kind, &payload, None, now_ms)
             .await?;
-        Ok(public)
+        Ok(payload.public_key_openssh.clone())
     }
 
     pub async fn get_ca_public_key(&self, service: &Service) -> MastResult<String> {

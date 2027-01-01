@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
+use crate::routes::services::oauth_client_fingerprint;
 use crate::service_config::{
     self, ProxyConfigBody, parse_upstream_url, reaches_loopback, require_egress_admin,
     require_loopback_admin,
@@ -299,18 +300,7 @@ impl EditPlan {
         let replacement_credential = match self.oauth_client {
             Some(client) => {
                 let payload = client.resolve(state, &service).await?;
-                let fingerprint = oauth_client_identity_fingerprint(
-                    &payload.client_id,
-                    &payload.authorization_endpoint,
-                    &payload.token_endpoint,
-                    payload.issuer.as_deref(),
-                    &payload.scopes,
-                    payload.basic_auth,
-                    payload
-                        .client_secret
-                        .as_deref()
-                        .is_some_and(|s| !s.is_empty()),
-                );
+                let fingerprint = oauth_client_fingerprint(&payload);
                 service_config::set_oauth_client_fingerprint(&mut service, Some(fingerprint))?;
                 Some(state.credentials.seal(
                     guard,

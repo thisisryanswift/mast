@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mast_core::*;
 use mast_jit::{ExactCall, open_call};
-use mast_store::{ApprovalDisplay, CredentialRepo, ServiceRepo, Store, UserRepo, VaultMemberRepo};
+use mast_store::{ApprovalDisplay, CredentialRepo, ServiceRepo, Store, VaultMemberRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -186,6 +186,17 @@ fn active_credential_kind(service: &Service) -> Option<CredentialKind> {
     }
 }
 
+/// The name that qualifies a Vault's paths for other Users. Without it, a path would name the
+/// other User's own Vault of the same slug, so this fails instead.
+async fn vault_owner_username<S: Store + ?Sized>(store: &S, vault: &Vault) -> ApiResult<String> {
+    store
+        .get_user_by_id(&vault.owner_user_id)
+        .await?
+        .map(|owner| owner.username)
+        .filter(|username| !username.is_empty())
+        .ok_or_else(ApiError::internal)
+}
+
 pub async fn service_dto(
     state: &AppState,
     viewer: &UserId,
@@ -291,16 +302,8 @@ pub async fn service_dto(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let mcp_endpoint_path = if vault.owner_user_id != *viewer {
-        let owner_username = store
-            .get_user_by_id(&vault.owner_user_id)
-            .await?
-            .map(|u| u.username)
-            .unwrap_or_default();
-        if owner_username.is_empty() {
-            format!("/mcp/{}/{}", vault.slug, service.slug)
-        } else {
-            format!("/mcp/u/{owner_username}/{}/{}", vault.slug, service.slug)
-        }
+        let owner_username = vault_owner_username(store, vault).await?;
+        format!("/mcp/u/{owner_username}/{}/{}", vault.slug, service.slug)
     } else {
         format!("/mcp/{}/{}", vault.slug, service.slug)
     };
@@ -414,11 +417,7 @@ pub async fn grant_dto_with<S: Store + ?Sized>(
         None => None,
     };
     let owner_username = match &vault {
-        Some(vault) => store
-            .get_user_by_id(&vault.owner_user_id)
-            .await?
-            .map(|u| u.username)
-            .unwrap_or_default(),
+        Some(vault) => vault_owner_username(store, vault).await?,
         None => String::new(),
     };
     let membership = match &vault {

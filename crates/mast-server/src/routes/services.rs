@@ -7,10 +7,13 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use http::StatusCode;
 use mast_access::credential::CredentialGuard;
-use mast_broker::GenericLoginPayload;
+use mast_broker::{GenericLoginPayload, SshCaSecretPayload};
 use mast_core::*;
-use mast_mcp::{ClientMetadataDocument, OAuthCallbackMode, OAuthFlowOptions, StaticSecretPayload};
-use mast_store::{OAuthFlowRepo, ServiceRepo, UserRepo};
+use mast_mcp::{
+    ClientMetadataDocument, OAuth21ClientSecretPayload, OAuthCallbackMode, OAuthFlowOptions,
+    StaticSecretPayload, service_egress_policy,
+};
+use mast_store::{CredentialRotation, NewService, OAuthFlowRepo, ServiceRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -22,7 +25,7 @@ use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{discovered_tools, service_dto, tool_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::service_config::{
-    self, InjectionDefaults, ProxyConfigBody, is_loopback, parse_upstream_url,
+    self, InjectionDefaults, ProxyConfigBody, is_loopback, parse_upstream_url, reaches_loopback,
 };
 use crate::service_edit::{self, EditBody, EditImpact};
 use crate::state::AppState;
@@ -241,21 +244,6 @@ pub async fn create(
         }
         _ => {}
     }
-    if body.generic_login.is_some()
-        && !matches!(
-            service_kind,
-            ServiceKind::GenericSecret | ServiceKind::HttpUpstream
-        )
-    {
-        return Err(ApiError::validation(
-            "generic_login is only supported for generic_secret and http_upstream services",
-        ));
-    }
-    if body.generate_ssh_ca && service_kind != ServiceKind::SshTarget {
-        return Err(ApiError::validation(
-            "generate_ssh_ca is only supported for ssh_target services",
-        ));
-    }
     if body.proxy_config.is_some()
         && !matches!(
             service_kind,
@@ -270,16 +258,27 @@ pub async fn create(
         || body.oauth_client.is_some()
         || body.generic_login.is_some()
         || body.generate_ssh_ca;
-    if needs_credential && !state.is_vault_unlocked(&vault) {
-        return Err(ApiError::vault_locked(
-            "Unlock the vault before storing credentials",
-        ));
-    }
     let allow_break_glass = body
         .generic_login
         .as_ref()
         .and_then(|g| g.allow_break_glass_checkout)
         .unwrap_or(false);
+    let generic_login = body
+        .generic_login
+        .map(|login| login.into_payload(allow_break_glass))
+        .transpose()?;
+    let credentials = CheckedCredentials::check(
+        service_kind,
+        auth_mode,
+        body.static_secret,
+        generic_login,
+        body.generate_ssh_ca,
+    )?;
+    if needs_credential && !state.is_vault_unlocked(&vault) {
+        return Err(ApiError::vault_locked(
+            "Unlock the vault before storing credentials",
+        ));
+    }
     let config_json = service_config::initial(
         &auth,
         service_kind,
@@ -309,41 +308,42 @@ pub async fn create(
         created_at: now,
         updated_at: now,
     };
-    state.store.create_service(&service).await?;
-    let stored = store_initial_credentials(
-        &state,
-        &service,
-        InitialCredentials {
-            static_secret: body.static_secret,
-            oauth_client: body.oauth_client,
-            generic_login: body.generic_login,
-            generate_ssh_ca: body.generate_ssh_ca,
-            allow_break_glass,
-        },
-    )
-    .await;
-    let (ssh_ca_public_key, oauth_fingerprint) = match stored {
-        Ok(res) => res,
-        Err(error) => {
-            let _ = state.store.delete_service(&service.id).await;
-            return Err(error);
-        }
+    // Discovery can take long, so it is done before anything is locked or written.
+    let oauth_client = match body.oauth_client {
+        Some(client) => Some(
+            client
+                .check(&service, None)?
+                .resolve(&state, &service)
+                .await?,
+        ),
+        None => None,
     };
-    if let Some(fp) = oauth_fingerprint {
-        if let Err(error) = service_config::set_oauth_client_fingerprint(&mut service, Some(fp)) {
-            let _ = state.store.delete_service(&service.id).await;
-            return Err(error);
-        }
-        if let Err(error) = state.store.update_service(&service).await {
-            let _ = state.store.delete_service(&service.id).await;
-            return Err(error.into());
-        }
+    if let Some(client) = &oauth_client {
+        let fingerprint = oauth_client_fingerprint(client);
+        service_config::set_oauth_client_fingerprint(&mut service, Some(fingerprint))?;
     }
+    let guard = state.credentials.lock(&service.id).await;
+    let SealedCredentials {
+        mut credentials,
+        ssh_ca_public_key,
+    } = credentials.seal(&state, &guard, &service, now)?;
+    if let Some(client) = &oauth_client {
+        let kind = CredentialKind::Oauth21Client;
+        credentials.push(
+            state
+                .credentials
+                .seal(&guard, &service, kind, client, None, now)?,
+        );
+    }
+    let requires_admin = reaches_loopback(service.upstream_url.as_deref())
+        || service_egress_policy(&service).map_or(true, |policy| policy.has_overrides());
     state
-        .audit(AuditRecord::ServiceCreated {
-            actor: &auth.user.id,
-            service: &service,
-            ssh_ca_generated: ssh_ca_public_key.is_some(),
+        .store
+        .create_service_with_credentials(NewService {
+            actor: auth.user.id.clone(),
+            requires_admin,
+            service: service.clone(),
+            credentials,
         })
         .await?;
     let dto = service_dto(&state, &auth.user.id, &vault, &service).await?;
@@ -354,57 +354,101 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
-struct InitialCredentials {
-    static_secret: Option<StaticSecretBody>,
-    oauth_client: Option<OAuthClientBody>,
-    generic_login: Option<GenericLoginBody>,
+/// Credentials of one request that fit the Service they are for. Nothing is written until all of
+/// them are checked and sealed.
+struct CheckedCredentials {
+    static_secret: Option<CheckedStaticSecret>,
+    generic_login: Option<GenericLoginPayload>,
     generate_ssh_ca: bool,
-    allow_break_glass: bool,
 }
 
-/// Stores the initial Credentials; returns `(ssh_ca_public_key, oauth_client_fingerprint)`.
-async fn store_initial_credentials(
-    state: &AppState,
-    service: &Service,
-    creds: InitialCredentials,
-) -> ApiResult<(Option<String>, Option<String>)> {
-    let now = now_ms();
-    let guard = state.credentials.lock(&service.id).await;
-    if let Some(secret) = creds.static_secret {
-        store_static_secret(state, &guard, service, secret, now).await?;
-    }
-    if let Some(login) = creds.generic_login {
-        let payload = login.into_payload(creds.allow_break_glass)?;
-        state
-            .secret_broker
-            .store_generic_login(&guard, service, &payload, now)
-            .await?;
-    }
-    let oauth_fingerprint = if let Some(client) = creds.oauth_client {
-        Some(store_oauth_client(state, &guard, service, client, now).await?)
-    } else {
-        None
-    };
-    let ssh_ca = if creds.generate_ssh_ca {
-        Some(
-            state
-                .ssh_broker
-                .generate_and_store_ca(&guard, service, now)
-                .await?,
-        )
-    } else {
-        None
-    };
-    Ok((ssh_ca, oauth_fingerprint))
+/// The MCP gateway and the HTTP broker each have their own form of it.
+enum CheckedStaticSecret {
+    Mcp(StaticSecretPayload),
+    Http(mast_broker::StaticSecretPayload),
 }
 
-async fn store_static_secret(
-    state: &AppState,
-    guard: &CredentialGuard,
-    service: &Service,
+struct SealedCredentials {
+    credentials: Vec<Credential>,
+    /// Of the SSH CA, if one was generated.
+    ssh_ca_public_key: Option<String>,
+}
+
+impl CheckedCredentials {
+    fn check(
+        service_kind: ServiceKind,
+        auth_mode: AuthMode,
+        static_secret: Option<StaticSecretBody>,
+        generic_login: Option<GenericLoginPayload>,
+        generate_ssh_ca: bool,
+    ) -> ApiResult<Self> {
+        if generate_ssh_ca && service_kind != ServiceKind::SshTarget {
+            return Err(ApiError::validation(
+                "generate_ssh_ca is only supported for ssh_target services",
+            ));
+        }
+        if generic_login.is_some()
+            && !matches!(
+                service_kind,
+                ServiceKind::GenericSecret | ServiceKind::HttpUpstream
+            )
+        {
+            return Err(ApiError::validation(
+                "generic_login is only supported for generic_secret and http_upstream services",
+            ));
+        }
+        Ok(Self {
+            static_secret: static_secret
+                .map(|secret| check_static_secret(service_kind, auth_mode, secret))
+                .transpose()?,
+            generic_login,
+            generate_ssh_ca,
+        })
+    }
+
+    fn seal(
+        self,
+        state: &AppState,
+        guard: &CredentialGuard,
+        service: &Service,
+        now: i64,
+    ) -> ApiResult<SealedCredentials> {
+        let slots = &state.credentials;
+        let mut credentials = Vec::new();
+        if let Some(secret) = &self.static_secret {
+            let kind = CredentialKind::StaticSecret;
+            credentials.push(match secret {
+                CheckedStaticSecret::Mcp(payload) => {
+                    slots.seal(guard, service, kind, payload, None, now)?
+                }
+                CheckedStaticSecret::Http(payload) => {
+                    slots.seal(guard, service, kind, payload, None, now)?
+                }
+            });
+        }
+        if let Some(login) = &self.generic_login {
+            let kind = CredentialKind::GenericLogin;
+            credentials.push(slots.seal(guard, service, kind, login, None, now)?);
+        }
+        let mut ssh_ca_public_key = None;
+        if self.generate_ssh_ca {
+            let ca = SshCaSecretPayload::generate()?;
+            let kind = CredentialKind::SshCaKey;
+            credentials.push(slots.seal(guard, service, kind, &ca, None, now)?);
+            ssh_ca_public_key = Some(ca.public_key_openssh.clone());
+        }
+        Ok(SealedCredentials {
+            credentials,
+            ssh_ca_public_key,
+        })
+    }
+}
+
+fn check_static_secret(
+    service_kind: ServiceKind,
+    auth_mode: AuthMode,
     secret: StaticSecretBody,
-    now: i64,
-) -> ApiResult<()> {
+) -> ApiResult<CheckedStaticSecret> {
     if secret.value.is_empty() {
         return Err(ApiError::validation("static_secret.value is required"));
     }
@@ -412,9 +456,14 @@ async fn store_static_secret(
         .header_name
         .map(|h| h.trim().to_ascii_lowercase())
         .filter(|h| !h.is_empty());
+    if let Some(header) = &header_name
+        && http::HeaderName::from_bytes(header.as_bytes()).is_err()
+    {
+        return Err(ApiError::validation("static_secret.header_name is invalid"));
+    }
     let cookie_value = secret.cookie_value.filter(|c| !c.is_empty());
     if let Some(cookie) = &cookie_value {
-        if service.service_kind != ServiceKind::HttpUpstream {
+        if service_kind != ServiceKind::HttpUpstream {
             return Err(ApiError::validation(
                 "static_secret.cookie_value is only supported for http_upstream services",
             ));
@@ -425,87 +474,46 @@ async fn store_static_secret(
             ));
         }
     }
-    match (service.service_kind, service.auth_mode) {
+    match (service_kind, auth_mode) {
+        (ServiceKind::McpRemote, AuthMode::StaticHeader) if header_name.is_none() => Err(
+            ApiError::validation("static_secret.header_name is required for static_header"),
+        ),
         (ServiceKind::McpRemote, AuthMode::StaticBearer | AuthMode::StaticHeader) => {
-            if service.auth_mode == AuthMode::StaticHeader && header_name.is_none() {
-                return Err(ApiError::validation(
-                    "static_secret.header_name is required for static_header",
-                ));
-            }
-            state
-                .credentials
-                .store(
-                    guard,
-                    service,
-                    CredentialKind::StaticSecret,
-                    &StaticSecretPayload {
-                        header_name,
-                        value: secret.value,
-                    },
-                    None,
-                    now,
-                )
-                .await?;
+            Ok(CheckedStaticSecret::Mcp(StaticSecretPayload {
+                header_name,
+                value: secret.value,
+            }))
         }
         (
             ServiceKind::HttpUpstream,
             AuthMode::StaticBearer | AuthMode::StaticHeader | AuthMode::None,
-        ) => {
-            state
-                .http_broker
-                .store_static_secret(
-                    guard,
-                    service,
-                    &mast_broker::StaticSecretPayload {
-                        header_name,
-                        value: secret.value,
-                        cookie_value,
-                    },
-                    now,
-                )
-                .await?;
-        }
-        _ => {
-            return Err(ApiError::validation(
-                "static_secret is not supported for this service",
-            ));
-        }
+        ) => Ok(CheckedStaticSecret::Http(
+            mast_broker::StaticSecretPayload {
+                header_name,
+                value: secret.value,
+                cookie_value,
+            },
+        )),
+        _ => Err(ApiError::validation(
+            "static_secret is not supported for this service",
+        )),
     }
-    Ok(())
 }
 
-async fn store_oauth_client(
-    state: &AppState,
-    guard: &CredentialGuard,
-    service: &Service,
-    client: OAuthClientBody,
-    now: i64,
-) -> ApiResult<String> {
-    let payload = client.check(service, None)?.resolve(state, service).await?;
-    let fingerprint = oauth_client_identity_fingerprint(
-        &payload.client_id,
-        &payload.authorization_endpoint,
-        &payload.token_endpoint,
-        payload.issuer.as_deref(),
-        &payload.scopes,
-        payload.basic_auth,
-        payload
+/// What [`service_revision`] covers of a static OAuth client.
+pub(crate) fn oauth_client_fingerprint(client: &OAuth21ClientSecretPayload) -> String {
+    oauth_client_identity_fingerprint(
+        &client.client_id,
+        &client.authorization_endpoint,
+        &client.token_endpoint,
+        client.issuer.as_deref(),
+        &client.scopes,
+        client.basic_auth,
+        client
             .client_secret
             .as_deref()
             .is_some_and(|s| !s.is_empty()),
-    );
-    state
-        .credentials
-        .store(
-            guard,
-            service,
-            CredentialKind::Oauth21Client,
-            &payload,
-            None,
-            now,
-        )
-        .await?;
-    Ok(fingerprint)
+    )
 }
 
 pub async fn get(
@@ -932,7 +940,7 @@ pub async fn rotate_credential(
     require_step_up(&auth, state.step_up_window_ms)?;
     let (_, requested) = editable_service(&state, &auth, &id).await?;
     let guard = state.credentials.lock(&requested.id).await;
-    let (vault, mut service) = editable_service(&state, &auth, &id).await?;
+    let (vault, service) = editable_service(&state, &auth, &id).await?;
     if body
         .expected_service_revision
         .as_deref()
@@ -953,91 +961,62 @@ pub async fn rotate_credential(
             "one of static_secret, generic_login, or generate_ssh_ca is required",
         ));
     }
-    if body.generate_ssh_ca && service.service_kind != ServiceKind::SshTarget {
-        return Err(ApiError::validation(
-            "generate_ssh_ca is only supported for ssh_target services",
-        ));
-    }
-    if body.generic_login.is_some()
-        && !matches!(
-            service.service_kind,
-            ServiceKind::GenericSecret | ServiceKind::HttpUpstream
-        )
+    // Everything is checked before anything is sealed or written, so that a refused request
+    // never replaces half of the Credentials.
+    let stored_config = serde_json::from_str::<Value>(&service.config_json)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let mut config = stored_config.clone();
+    if service.service_kind == ServiceKind::HttpUpstream
+        && let Some(header) = body
+            .static_secret
+            .as_ref()
+            .and_then(|secret| secret.header_name.as_deref())
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
     {
-        return Err(ApiError::validation(
-            "generic_login is only supported for generic_secret and http_upstream services",
-        ));
+        config["inject_header"] = Value::String(header.to_ascii_lowercase());
     }
+    let generic_login = match body.generic_login {
+        Some(login) => {
+            // An omitted opt-in keeps the Service's current checkout setting.
+            if let Some(allow) = login.allow_break_glass_checkout {
+                config["allow_break_glass_checkout"] = Value::Bool(allow);
+            }
+            let allow = config["allow_break_glass_checkout"]
+                .as_bool()
+                .unwrap_or(false);
+            Some(login.into_payload(allow)?)
+        }
+        None => None,
+    };
+    let credentials = CheckedCredentials::check(
+        service.service_kind,
+        service.auth_mode,
+        body.static_secret,
+        generic_login,
+        body.generate_ssh_ca,
+    )?;
     if !state.is_vault_unlocked(&vault) {
         return Err(ApiError::vault_locked(
             "Unlock the vault before storing credentials",
         ));
     }
     let now = now_ms();
-    let mut rotated = Vec::new();
-    let mut config: Value =
-        serde_json::from_str(&service.config_json).unwrap_or_else(|_| json!({}));
-    if !config.is_object() {
-        config = json!({});
-    }
-    let mut config_changed = false;
-    if let Some(secret) = body.static_secret {
-        if service.service_kind == ServiceKind::HttpUpstream
-            && let Some(header) = secret
-                .header_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-        {
-            if http::HeaderName::from_bytes(header.as_bytes()).is_err() {
-                return Err(ApiError::validation("static_secret.header_name is invalid"));
-            }
-            config["inject_header"] = Value::String(header.to_ascii_lowercase());
-            config_changed = true;
-        }
-        store_static_secret(&state, &guard, &service, secret, now).await?;
-        rotated.push(RotatedCredential::StaticSecret);
-    }
-    if let Some(login) = body.generic_login {
-        // An omitted opt-in keeps the Service's current checkout setting.
-        let allow = match login.allow_break_glass_checkout {
-            Some(value) => {
-                config["allow_break_glass_checkout"] = Value::Bool(value);
-                config_changed = true;
-                value
-            }
-            None => config["allow_break_glass_checkout"]
-                .as_bool()
-                .unwrap_or(false),
-        };
-        let payload = login.into_payload(allow)?;
-        state
-            .secret_broker
-            .store_generic_login(&guard, &service, &payload, now)
-            .await?;
-        rotated.push(RotatedCredential::GenericLogin);
-    }
-    let ssh_ca_public_key = if body.generate_ssh_ca {
-        rotated.push(RotatedCredential::SshCa);
-        Some(
-            state
-                .ssh_broker
-                .generate_and_store_ca(&guard, &service, now)
-                .await?,
-        )
-    } else {
-        None
-    };
-    if config_changed {
-        service.config_json = config.to_string();
-        service.updated_at = now;
-        state.store.update_service(&service).await?;
-    }
-    state
-        .audit(AuditRecord::CredentialRotated {
-            actor: &auth.user.id,
-            service: &service,
-            rotated: &rotated,
+    let SealedCredentials {
+        credentials,
+        ssh_ca_public_key,
+    } = credentials.seal(&state, &guard, &service, now)?;
+    let service = state
+        .store
+        .rotate_credentials(CredentialRotation {
+            actor: auth.user.id.clone(),
+            expected_service_revision: body.expected_service_revision,
+            service,
+            config_json: (config != stored_config).then(|| config.to_string()),
+            credentials,
+            now_ms: now,
         })
         .await?;
     let mut out = json!({ "service": service_dto(&state, &auth.user.id, &vault, &service).await? });
