@@ -12,7 +12,7 @@ use mast_store::{BundleRepo, ServiceRepo, VaultRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiJson, member_service};
+use super::{ApiJson, JsonObject, double_option, member_service};
 use crate::auth::{AuthUser, require_step_up};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -141,6 +141,14 @@ pub(super) fn validate_description(description: Option<String>) -> ApiResult<Str
     Ok(description)
 }
 
+/// Of a `PATCH`, where `null` is no way to clear it: an empty one is.
+pub(super) fn require_description(description: Option<String>) -> ApiResult<String> {
+    if description.is_none() {
+        return Err(ApiError::validation("description must be a string"));
+    }
+    validate_description(description)
+}
+
 /// `GET /api/v1/bundles`.
 pub async fn list(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     let mut bundles = Vec::new();
@@ -196,11 +204,16 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(json!({ "bundle": dto }))).into_response())
 }
 
+/// An explicit `null` is refused for every field.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchBody {
-    display_name: Option<String>,
-    description: Option<String>,
-    services: Option<Vec<ServiceInput>>,
+    #[serde(default, deserialize_with = "double_option")]
+    display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    services: Option<Option<Vec<ServiceInput>>>,
 }
 
 /// `PATCH /api/v1/bundles/{id}` (step-up).
@@ -208,18 +221,25 @@ pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<PatchBody>,
+    ApiJson(JsonObject(body)): ApiJson<JsonObject<PatchBody>>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let mut bundle = owned_bundle(&state, &auth, &id).await?;
-    if let Some(name) = body.display_name {
-        bundle.display_name = validate_display_name(&name)?;
+    if body.display_name.is_none() && body.description.is_none() && body.services.is_none() {
+        return Err(ApiError::validation("provide at least one field to update"));
     }
-    if body.description.is_some() {
-        bundle.description = validate_description(body.description)?;
+    if let Some(name) = body.display_name {
+        bundle.display_name = validate_display_name(name.as_deref().unwrap_or_default())?;
+    }
+    if let Some(description) = body.description {
+        bundle.description = require_description(description)?;
     }
     let services = match body.services {
-        Some(inputs) => Some(build_services(&state, &auth, &bundle.id, inputs).await?),
+        Some(inputs) => {
+            // `null` lists as little as an empty list does.
+            let inputs = inputs.unwrap_or_default();
+            Some(build_services(&state, &auth, &bundle.id, inputs).await?)
+        }
         None => None,
     };
     bundle.updated_at = now_ms();

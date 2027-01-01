@@ -13,7 +13,6 @@ use mast_store::Store;
 pub const DEFAULT_VAULT_SLUG: &str = "personal";
 /// Version of a freshly generated per-User hybrid PQ keypair (`user_pq_keys.key_version`).
 pub const USER_PQ_KEY_VERSION: i64 = 1;
-pub(crate) const MIN_PASSWORD_CHARS: usize = 12;
 
 /// Lowercase URL-safe identifier: `[a-z0-9][a-z0-9-]{0,62}`.
 pub fn validate_slug(kind: &str, slug: &str) -> MastResult<()> {

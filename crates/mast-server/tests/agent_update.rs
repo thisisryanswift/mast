@@ -28,8 +28,7 @@ async fn an_agent_is_renamed_and_described_but_keeps_its_slug() {
     let id = h.create_agent("laptop").await;
     let path = format!("/agents/{id}");
 
-    let edit = json!({ "display_name": "  Work laptop ", "description": " Runs builds ",
-                       "slug": "stolen" });
+    let edit = json!({ "display_name": "  Work laptop ", "description": " Runs builds " });
     let edited = h.patch(&path, edit).await.expect_status(StatusCode::OK);
     let listed = h.get("/agents").await.expect_status(StatusCode::OK);
     assert_eq!(listed["agents"], json!([edited["agent"]]));
@@ -62,6 +61,7 @@ async fn an_update_needs_a_step_up_the_owner_and_valid_fields() {
     for invalid in [
         json!({}),
         json!({ "slug": "other" }),
+        json!({ "display_name": "Work laptop", "description": "Runs builds", "slug": "stolen" }),
         json!({ "display_name": "  " }),
         json!({ "display_name": "x".repeat(129) }),
         json!({ "display_name": "é".repeat(129) }),

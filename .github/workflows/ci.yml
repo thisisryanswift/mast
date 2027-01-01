@@ -37,6 +37,9 @@ jobs:
       - name: SQL boundary check
         run: ./scripts/check-sql-boundary.sh
 
+      - name: Test redaction check
+        run: ./scripts/check-test-redaction.sh
+
       - name: OSS hygiene check
         run: ./scripts/check-oss-hygiene.sh
 
