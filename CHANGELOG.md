@@ -4,6 +4,44 @@ All notable changes to MAST are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2027-01-01
+
+Hardening release: setup token, atomic audited writes, release provenance, and mobile approval fixes. No SQLite schema migrations.
+
+### Upgrade notes
+- **In-flight OAuth consent pages:** Inbound OAuth 2.1 consent tokens now use an HKDF-SHA512 subkey instead of the host key directly; reopen any consent page started on `v1.0.0` before upgrading.
+- **Strict `PATCH` bodies:** All eight `PATCH` endpoints now reject unknown fields, non-object bodies, and explicit `null` on non-nullable fields with `422 validation_error`.
+- **CLI logs & demo subcommand:** CLI `tracing` logs now go to `stderr` instead of `stdout`, and release binaries and container images no longer include `mast demo-upstream`.
+
+### Added
+- **Optional first-run setup token (`--require-setup-token`, `MAST_REQUIRE_SETUP_TOKEN`, `MAST_SETUP_TOKEN`):** Protects `POST /api/v1/auth/setup` with a one-time token (generated and printed to `stderr` when `MAST_SETUP_TOKEN` is unset), rate-limited to `429` after 20 attempts per minute shared across all clients, with a masked Setup UI field.
+- **Health checks (`mast health`):** Adds `mast health` (including `--json`, printing origin URLs without path prefixes) and wires `HEALTHCHECK` into `Containerfile`, `docker-compose.yml`, and `deploy/quadlet/mast.container`.
+- **HTTP proxy audit metadata:** `http.proxy_call` and `http.proxy_passthrough` Audit Events record `method` and scrubbed `path` (Credential values and URL authority/userinfo are redacted, and the path is withheld when a refused request could not be checked for Credentials).
+- **Release provenance & notices:** Release workflow pins all GitHub Actions by commit SHA and base images by multi-arch digest, generates `THIRD_PARTY_NOTICES.txt` via `cargo-about`, and signs SLSA build provenance attestations for release tarballs and container images.
+- **Dev UI harness:** Adds dev-only `mast serve --ui-dir` (failing at startup if `index.html` is unreadable) and a Playwright UI audit harness (`pnpm --dir web ui-audit`).
+
+### Changed
+- **Atomic writes with Audit Events & in-transaction authority checks:** State mutations across `mast-store`, `mast-server`, `mast-jit`, and `mast-mcp` commit together with their `SHA-512` Audit Events inside `BEGIN IMMEDIATE` transactions, rechecking current enabled User, Admin role, Vault Membership, Grant, Agent, Service, and verified OIDC email state under the write lock before committing.
+- **Inbound OAuth consent HMAC subkey separation:** Derives the inbound OAuth 2.1 consent HMAC key via HKDF-SHA512 instead of reusing the host key directly.
+- **Strict `PATCH` JSON validation:** All eight `PATCH` endpoints require a JSON object, reject unknown fields and explicit `null` on non-nullable fields with `422 validation_error` without modifying state or writing Audit Events, and count Agent and Service string lengths by Unicode scalar values.
+- **Approval Request deny without step-up:** `POST /api/v1/approvals/:id/decide` no longer requires a fresh step-up for `decision: "deny"`, while preserving session, CSRF, Vault Membership, and Audit Event checks and keeping step-up required for `approve_once`, `approve_lease`, and `promote_allow`.
+- **Mobile PWA Approvals & navigation:**
+  - Focused mobile `/approve/:id` detail sheet and single-row `Deny · More · Approve Once` decision bar (with an upward `More` menu for `Lease 15m`, `Lease 1h`, and `Promote to Allow…`) on both `/approve/:id` and the Inbox.
+  - Mobile header reduced to `MAST` and `Panic Lock`, with a grouped `More` sheet (`History`, `Notification Channels`, `Access`, `Credentials & Log`, `Account & Security`, and `Log out`), plus an explicit `Log out` control on `/account`.
+  - Clicking an Approval Request title in the Inbox opens `/approve/:id`; dialogs track `visualViewport` to stay visible above mobile soft keyboards.
+- **Release binary & container hardening:** Gates `demo-upstream` behind a default Cargo feature excluded from release builds (`--no-default-features`), switches the container `USER` directive from `mast:mast` to numeric `1000:1000`, enables `[profile.release]` thin LTO and stripping, and routes CLI `tracing` logs to `stderr`.
+
+### Fixed
+- **`CONNECT` proxy token last-used time:** Authenticating to the `CONNECT` proxy now updates the Agent token's `last_used_at`. Tokens used only through the proxy previously stayed at `null`.
+- **Disabled MCP Service status parity:** `/mcp` returns `403 service_disabled` when an Agent has an active Grant on a disabled Service while preserving `403 forbidden` / `404 not_found` anti-enumeration responses without an active Grant.
+- **Notification Channel egress recheck:** Private/loopback egress overrides on Notification Channels recheck at delivery time that the User who owns the channel still holds the Admin role.
+- **Recovery code atomicity:** Spending a recovery code for login, regeneration, or two-factor disable commits atomically with its target operation so a failed write cannot burn the User's last code.
+- **Web UI correctness & mobile accessibility:**
+  - `Approve Once` receipts now show the single-use confirmation instead of `"Approved with timed Lease"`.
+  - Failed or offline `Log out` now keeps the User on the current page with a focused, retryable inline error instead of silently navigating away.
+  - `Restore Grant` now keeps its dialog open for retry on transient errors (`5xx` / network failures).
+  - Mobile Inbox decision buttons no longer paint above the bottom navigation bar (`z-index`), `Tabs` no longer show vertical scrollbars, long locked-Vault slugs wrap without horizontal overflow, and Login and Approvals controls meet the `44px` touch-target minimum below `768px`.
+
 ## [1.0.0] - 2026-12-31
 
 First stable self-hosted release of **MAST — Managed Access, Secrets, and Trust**.

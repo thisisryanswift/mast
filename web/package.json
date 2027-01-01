@@ -2,7 +2,7 @@
   "name": "mast-web",
   "private": true,
   "license": "AGPL-3.0-or-later",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "packageManager": "pnpm@12.21.0",
   "scripts": {
     "dev": "pnpm --filter @mast/ui dev",

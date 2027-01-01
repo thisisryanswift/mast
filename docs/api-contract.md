@@ -27,7 +27,7 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
 ## 1. Health & Auth
 
 - `GET /api/v1/health` → `200 OK`
-  `{ "status": "ok", "version": "1.0.0", "pq_tls_enabled": true }`
+  `{ "status": "ok", "version": "1.0.1", "pq_tls_enabled": true }`
 
 - `GET /api/v1/auth/status` → `200 OK`
   `{ "initialized": boolean, "authenticated": boolean, "user": UserDto | null, "step_up_valid_until": number | null, "setup_token_required": boolean }`

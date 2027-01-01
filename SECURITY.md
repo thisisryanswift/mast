@@ -25,21 +25,22 @@ You can expect an initial acknowledgement within **72 hours** and a remediation 
 
 ## Cryptographic Posture
 
-MAST is built with post-quantum crypto-agility from day one (see [`docs/architecture.md`](docs/architecture.md)):
+MAST versions every encrypted envelope so its cryptography can be replaced (see [`docs/architecture.md`](docs/architecture.md)):
 - **At-rest Vault envelopes:** 256-bit `XChaCha20-Poly1305` with AAD bound to `(vault_id, service_id, credential_kind, suite_id, kek_version)` and versioned `suite_id` headers.
-- **Key derivation & wrapping:** `Argon2id` for user passwords and `ram_locked` Vault master passwords; hybrid `ML-KEM-768 + X25519` (`MlKem768X25519XChaCha20Poly1305V1`) for per-User keypairs (Shared Vaults) and offline Recovery Kits.
+- **Key derivation & wrapping:** `Argon2id` for User passwords and `ram_locked` Vault master passwords; hybrid `ML-KEM-768 + X25519` (`MlKem768X25519XChaCha20Poly1305V1`) for per-User keypairs (Shared Vaults) and offline Recovery Kits.
 - **Transport TLS:** `rustls` + `aws-lc-rs` with post-quantum hybrid key exchange (`X25519MLKEM768`).
 - **Agent tokens & audit chain:** 256-bit opaque revocable tokens stored hashed (`SHA-512` + constant-time comparison); monotonic `SHA-512` hash-chained Audit Events with `BEGIN IMMEDIATE` serialization and checkpointed offline JSONL archival.
 
 ## Threat Model & Boundaries
 
 ### In Scope
-- Isolating upstream Credentials from Agents during normal brokered operations (zero secret leakage in Agent responses, errors, audit logs, or UI DTOs; streaming proxy secret-echo scrubbing). The sole exception is the strictly opt-in break-glass `generic_secret` checkout capability ([`docs/api-contract.md`](docs/api-contract.md)), where an explicitly opted-in Credential (`allow_break_glass_checkout: true`) with an active Grant / JIT approval releases plaintext credentials to the Agent; revoking the Grant afterward prevents future checkouts but cannot recall a password that was already disclosed.
+- Isolating upstream Credentials from Agents during normal brokered operations (zero secret leakage in Agent responses, errors, Audit Events, or UI DTOs; streaming proxy secret-echo scrubbing). The sole exception is the strictly opt-in break-glass `generic_secret` checkout capability ([`docs/api-contract.md`](docs/api-contract.md)), where an explicitly opted-in Credential (`allow_break_glass_checkout: true`) with an active Grant / JIT approval releases the plaintext Credential to the Agent; revoking the Grant afterward prevents future checkouts but cannot recall a password that was already disclosed.
 - Enforcing fail-closed policy (`allow` / `ask` / `deny`), exact-call-hash JIT approvals, single-use Leases, SSRF egress guards, and RFC 3986 path canonicalization.
-- Cross-user and Vault-role isolation (`owner` / `editor` / `member`), step-up authentication, CSRF guards, and Vault lock boundaries (`ram_locked` + Panic Lock).
+- Cross-User and Vault-role isolation (`owner` / `editor` / `member`), step-up authentication, CSRF guards, and Vault lock boundaries (`ram_locked` + Panic Lock).
 
 ### Operator Responsibilities (Out of Scope)
-- **Host compromise:** Root/kernel compromise on the machine running MAST can read process memory (including unlocked Vault keys) or the `auto_unlock` host key (`mast-host.key`). Use `ram_locked` Vaults with Panic Lock for high-value secrets and restrict host access.
+- **First-run setup:** Until the first admin User exists, anyone who can reach MAST can claim it. Keep MAST on loopback until setup finishes, or start it with `--require-setup-token` (`MAST_REQUIRE_SETUP_TOKEN=true` or `MAST_SETUP_TOKEN`).
+- **Host compromise:** Root/kernel compromise on the machine running MAST can read process memory (including unlocked Vault Keys) or the `auto_unlock` host key (`mast-host.key`). Use `ram_locked` Vaults with Panic Lock for high-value secrets and restrict host access.
 - **TLS termination & network placement:** MAST binds to loopback by default and expects a TLS-terminating reverse proxy (Caddy, Traefik, nginx) or private tailnet ingress with `MAST_PUBLIC_URL=https://...` so Passkeys and `Secure` session cookies work properly.
 - **Upstream compromise & MITM CA trust:** If an upstream server is malicious, MAST only sends the Credential bound to that Service and enforces the Service's egress policy. Operators enabling the optional CONNECT MITM proxy (`--proxy-bind`) must safeguard `ca/mast-proxy-ca.key` (`0600`) and back it up with the database and offline Recovery Kits.
 - **Notification quick-action topics:** Opt-in `ntfy` one-tap `Approve Once` / `Deny` buttons grant decision authority to anyone who can read that ntfy topic. Only enable quick actions on HTTPS, access-controlled private topics.

@@ -80,13 +80,13 @@ docker run -d --name mast \
   -e MAST_PUBLIC_URL=http://localhost:8443 \
   --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges:true \
-  ghcr.io/thisisryanswift/mast:v1.0.0
+  ghcr.io/thisisryanswift/mast:v1.0.1
 ```
 
 Open [http://localhost:8443](http://localhost:8443) and create the first admin User. MAST serves plain HTTP on port `8443`; HTTPS comes from your reverse proxy in step 2.
 
 > [!WARNING]
-> Until the first admin User exists, anyone who can reach MAST can claim it. On `v1.0.0`, keep MAST bound to localhost until setup finishes. On `v1.0.1` or newer, you can also start with `--require-setup-token` (`MAST_REQUIRE_SETUP_TOKEN=true` or `MAST_SETUP_TOKEN`) so first-run setup requires a one-time token before exposing it to a network.
+> Until the first admin User exists, anyone who can reach MAST can claim it. Keep MAST bound to localhost until setup finishes, or start it with `--require-setup-token` (`MAST_REQUIRE_SETUP_TOKEN=true` or `MAST_SETUP_TOKEN`) so that first-run setup needs a one-time token. Versions before `v1.0.1` have no setup token.
 
 <details>
 <summary><b>Docker Compose</b></summary>
@@ -107,7 +107,7 @@ To run the published image instead, replace `image: localhost/mast:latest` with 
 Download from [GitHub Releases](https://github.com/thisisryanswift/mast/releases), check the hash, and run:
 
 ```sh
-VERSION=v1.0.0
+VERSION=v1.0.1
 TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 BASE=https://github.com/thisisryanswift/mast/releases/download/$VERSION
 
@@ -123,7 +123,7 @@ tar -xzf "mast-$VERSION-$TARGET.tar.gz"
 "./mast-$VERSION-$TARGET/mast" serve --public-url http://localhost:8443
 ```
 
-Releases after v1.0.0 also carry signed build provenance, which the [GitHub CLI](https://cli.github.com) can check, and list the licenses of bundled Rust crates in `THIRD_PARTY_NOTICES.txt`:
+Releases `v1.0.1` and later also carry signed build provenance, which the [GitHub CLI](https://cli.github.com) can check, and list the licenses of bundled Rust crates in `THIRD_PARTY_NOTICES.txt`:
 
 ```sh
 gh attestation verify "mast-$VERSION-$TARGET.tar.gz" --repo thisisryanswift/mast
@@ -281,9 +281,10 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 | `401 unauthorized` (`407` from the `CONNECT` proxy) | Agent token missing, expired, or revoked | Re-issue Agent token |
 | `404 not_found` | Wrong path, or no Grant for another User's Service | Verify slugs; requires a Grant |
 | `403 forbidden`, `policy_denied` | No Grant, or Policy Rules refuse this call | Terminal — do not retry until Grant changes |
+| `403 service_disabled` | The Service is disabled (`/mcp` or `CONNECT` proxy) | Do not retry until the Service is re-enabled |
 | `pending_approval` (`202` from checkout) | Waiting for a User decision | Surface `review_path` to User; retry the **identical** call before `expires_at` |
 | `423 vault_locked`, `vault_locked` | The Vault is locked | Wait for Vault unlock |
-| `rate_limited` | Too many Approval Requests are pending | Back off until pending approvals clear |
+| `rate_limited` | Too many Approval Requests are pending | Back off until pending Approval Requests clear |
 | `502 upstream_auth_failed` | Stored upstream Credential is missing or was rejected | Reconnect Service or rotate upstream Credential |
 
 `/proxy/...` passes upstream statuses through, so a `401` there can also come from the upstream API.
@@ -304,13 +305,13 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 | `--proxy-bind` | `MAST_PROXY_BIND` | off |
 | `--ca-dir` | `MAST_CA_DIR` | `<db dir>/ca` |
 | `--oidc-config` | `MAST_OIDC_CONFIG` | off; path to a JSON array of OIDC providers |
-| `--require-setup-token` | `MAST_REQUIRE_SETUP_TOKEN` | `false`; when enabled (`v1.0.1+`), first-run setup requires a one-time token (generated on stderr unless `MAST_SETUP_TOKEN` is set) |
-| | `MAST_SETUP_TOKEN` | unset; sets a specific first-run setup token (`v1.0.1+`, env-only, implies `--require-setup-token`) |
+| `--require-setup-token` | `MAST_REQUIRE_SETUP_TOKEN` | `false`; when enabled, first-run setup requires a one-time token (generated and printed to stderr while no Users exist, unless `MAST_SETUP_TOKEN` is set) |
+| | `MAST_SETUP_TOKEN` | unset; sets a specific first-run setup token (env-only, implies `--require-setup-token`) |
 | | `RUST_LOG` | `info,sqlx=warn` |
 
 **Container defaults:** The image's default command already sets `--bind 0.0.0.0:8443`, `--db /data/mast.db`, `--host-key /data/mast-host.key`, and `--ca-dir /data/ca`, so the matching variables have no effect. Set everything else through the environment. For example, to enable the `CONNECT` proxy, add `-e MAST_PROXY_BIND=0.0.0.0:8446 -p 127.0.0.1:8446:8446`.
 
-**Health check:** Images after v1.0.0, the Compose file, and the Quadlet unit run `mast health` every 30 seconds.
+**Health check:** Images `v1.0.1` and later, the Compose file, and the Quadlet unit run `mast health` every 30 seconds.
 
 ## CLI
 
@@ -332,14 +333,14 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 | `mast recovery export`, `restore` | Export or use a Recovery Kit |
 | `mast mfa disable <username>` | Turn off two-factor sign-in for a locked-out User |
 
-- **Remote commands** (`login` through `apply`) talk to `MAST_URL`, default `http://127.0.0.1:8443`. Any other host must use `https://`.
+- **Remote commands** (`login` through `apply`, plus `health`) talk to `MAST_URL`, default `http://127.0.0.1:8443`. Any other host must use `https://`.
 - **Offline commands** (`init`, `audit`, `recovery`, `mfa`) open the database file directly with `--db`. Read-only checks (`mast audit verify`) can run against a live container via `docker exec mast mast audit verify`; write commands (`init`, `audit archive`, `recovery restore`, `mfa disable`) require stopping MAST first.
 
 **Scripting.** Add `--json` to any remote command. Set `MAST_USERNAME` and `MAST_PASSWORD` to sign in without a browser, plus `MAST_TOTP_CODE` if two-factor is on. You can also reuse a session with `MAST_SESSION_COOKIE` and `MAST_SESSION_URL`. Without a terminal, `mast grant set` refuses to allow calls or drop rules unless you pass `--plan-digest` with the digest from `--dry-run`.
 
 ### Archive the Audit Log
 
-Stop MAST first. (With a stopped container, run the same commands through `docker run --rm -v mast-data:/data ghcr.io/thisisryanswift/mast:v1.0.0 audit ...`.) Archiving verifies the oldest events, writes them to a new file, and then removes them from the database:
+Stop MAST first. (With a stopped container, run the same commands through `docker run --rm -v mast-data:/data ghcr.io/thisisryanswift/mast:v1.0.1 audit ...`.) Archiving verifies the oldest events, writes them to a new file, and then removes them from the database:
 
 ```sh
 mast audit archive --db ./mast.db --out audit.jsonl --older-than-days 90 --vacuum
