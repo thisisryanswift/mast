@@ -535,6 +535,32 @@ describe("Grants — restoring", () => {
     );
   });
 
+  it("keeps the Restore dialog open on a transient error so the User can retry", async () => {
+    let fail = true;
+    const { api } = twoGrants({
+      grants: [revoked],
+      api: {
+        patchGrant: async () => {
+          if (fail) throw new ApiError(503, "internal_error", "temporary failure");
+          return { grant: { ...revoked, status: "active", revoked_at: null, grant_revision: "r2" } };
+        },
+      },
+    });
+    await openGrant("github");
+    await userEvent.click(screen.getByRole("button", { name: "Restore Grant" }));
+    const dialog = await screen.findByRole("dialog", { name: "Restore this Grant?" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Restore Grant" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("temporary failure");
+    expect(screen.getAllByText("temporary failure")).toHaveLength(1);
+
+    fail = false;
+    await userEvent.click(within(dialog).getByRole("button", { name: "Restore Grant" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(api.patchGrant).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("button", { name: /revoke grant/i })).toBeInTheDocument();
+    expect(screen.queryByText("temporary failure")).not.toBeInTheDocument();
+  });
+
   it("revokes without conditions after dialog confirmation", async () => {
     const { api } = twoGrants({ api: { patchGrant: async () => ({ grant: revoked }) } });
     await openGrant("github");

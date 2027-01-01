@@ -119,12 +119,16 @@ export function useGrantWrites({
     }
   };
 
-  /** Used by RestoreDialog; 409 surfaces the page's Discard & reload banner. */
+  /**
+   * Used by RestoreDialog; 409 surfaces the page's Discard & reload banner, since it takes a new
+   * review. Rejects on any other failure.
+   */
   const restore = async (id: string, request: PatchGrantRequest) => {
     try {
       const res = await api.patchGrant(id, request);
       applyPatched(res.grant);
     } catch (e) {
+      if (!(e instanceof ApiError && e.status === 409)) throw e;
       setNotice(failed(e));
     }
   };
