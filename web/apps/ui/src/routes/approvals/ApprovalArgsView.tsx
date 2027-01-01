@@ -128,17 +128,21 @@ function ExactArgs({ args }: { args: Extract<ArgsState, { status: "exact" }> }) 
   const initial = useMemo(() => planInitialView(node), [node]);
   return (
     <section aria-label="Exact arguments" className="flex min-w-0 flex-col gap-1.5 sm:gap-2.5">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 sm:gap-x-3">
         <h3 className="font-sans text-xs font-medium text-muted">Exact arguments</h3>
-        <span className="inline-flex items-center gap-1 text-xs text-muted">
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-allow-ink" aria-hidden /> Verified · bound to call hash
+        <span
+          className="inline-flex items-center gap-1 text-xs text-muted"
+          title="Verified · bound to call hash"
+        >
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-allow-ink" aria-hidden />
+          <span className="sr-only sm:not-sr-only">Verified · bound to call hash</span>
         </span>
-        <div className="ml-auto flex items-center gap-1">
-          <Button size="sm" variant="ghost" className="min-h-11 md:min-h-8" onClick={() => setRaw(!raw)}>
+        <div className="ml-auto flex items-center gap-0.5 sm:gap-1">
+          <Button size="sm" variant="ghost" className="min-h-11 px-2 md:min-h-8 sm:px-3" onClick={() => setRaw(!raw)}>
             {raw ? <List className="h-3.5 w-3.5 shrink-0" aria-hidden /> : <Braces className="h-3.5 w-3.5 shrink-0" aria-hidden />}
             {raw ? "Formatted" : "Raw JSON"}
           </Button>
-          <CopyButton value={json} label="Copy" variant="ghost" className="min-h-11 md:min-h-8" />
+          <CopyButton value={json} label="Copy" variant="ghost" className="min-h-11 px-2 md:min-h-8 sm:px-3" />
         </div>
       </div>
       {warnings.length > 0 && (
@@ -180,7 +184,7 @@ function RawJson({ text, label }: { text: string; label: string }) {
       </pre>
       {parts.rest !== null && (
         <Fold hidden flagged={parts.restFlagged} status={partStatus(text, parts.rest)}>
-          <Button size="sm" onClick={parts.showMore}>
+          <Button size="sm" className="min-h-11 md:min-h-8" onClick={parts.showMore}>
             Show more
           </Button>
         </Fold>
@@ -219,7 +223,7 @@ function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
   if (!open) {
     return (
       <Fold hidden flagged={hasAnomalies([node])} status={`${plural(count, noun)} not shown`}>
-        <Button size="sm" onClick={() => setOpen(true)}>
+        <Button size="sm" className="min-h-11 md:min-h-8" onClick={() => setOpen(true)}>
           Show
         </Button>
       </Fold>
@@ -370,7 +374,7 @@ function Entries({
           flagged={restFlagged(shown)}
           status={`Showing ${number(shown)} of ${plural(count, noun)} — more hidden`}
         >
-          <Button size="sm" onClick={() => setShown(shown + PAGE_SIZE)}>
+          <Button size="sm" className="min-h-11 md:min-h-8" onClick={() => setShown(shown + PAGE_SIZE)}>
             Show next {Math.min(rest, PAGE_SIZE)}
           </Button>
         </Fold>
@@ -441,7 +445,7 @@ export function StringValue({
               : `Showing ${shown.chars} of ${plural(chars, "char")} (${plural(lines, "line")}) — more hidden`
           }
         >
-          <Button size="sm" aria-expanded={false} onClick={() => setExpanded(true)}>
+          <Button size="sm" className="min-h-11 md:min-h-8" aria-expanded={false} onClick={() => setExpanded(true)}>
             {parts.rest === null ? "Show all" : "Show more"}
           </Button>
         </Fold>
@@ -461,11 +465,11 @@ export function StringValue({
         }
       >
         {parts.rest !== null && (
-          <Button size="sm" onClick={parts.showMore}>
+          <Button size="sm" className="min-h-11 md:min-h-8" onClick={parts.showMore}>
             Show more
           </Button>
         )}
-        <Button size="sm" aria-expanded onClick={() => setExpanded(false)}>
+        <Button size="sm" className="min-h-11 md:min-h-8" aria-expanded onClick={() => setExpanded(false)}>
           Collapse
         </Button>
       </Fold>
@@ -513,13 +517,15 @@ function Fold({
 }) {
   return (
     <div
-      className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border px-2.5 py-1.5 font-sans text-[13px] font-normal ${
+      className={`flex items-center justify-between gap-2 rounded-sm border px-2.5 py-1.5 font-sans text-xs font-normal sm:text-[13px] ${
         hidden ? "border-ask/60 bg-ask/10 text-ask-ink" : "border-border text-muted"
       }`}
     >
-      <span>{status}</span>
-      {hidden && flagged && <span className="font-semibold text-deny-ink">Contains hidden or misleading content</span>}
-      <span className="ml-auto flex gap-2">{children}</span>
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 leading-snug">
+        <span>{status}</span>
+        {hidden && flagged && <span className="font-semibold text-deny-ink">Contains hidden or misleading content</span>}
+      </div>
+      <span className="flex shrink-0 gap-1.5">{children}</span>
     </div>
   );
 }

@@ -226,21 +226,34 @@ export function ApprovalCard({
       aria-label={`Approval request ${plainLabel(a.capability)}`}
       className={cn(variant === "plate" ? "plate" : "flex min-w-0 flex-col bg-surface")}
     >
-      <div className="flex flex-col gap-3.5 p-4 sm:gap-5 sm:p-6">
+      <div className="flex flex-col gap-2.5 p-3.5 sm:gap-5 sm:p-6">
         {/* Editorial header — mirrors Vaults & Services */}
-        <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
-          <div className="min-w-0 flex-1">
-            {displayStatus !== "pending" && (
-              <div className="mb-1.5">
-                <Badge tone={statusTone[displayStatus]}>
-                  {displayStatus.charAt(0).toUpperCase() + displayStatus.slice(1)}
-                </Badge>
-              </div>
-            )}
-            <h2 className="break-all font-display text-[24px] font-normal leading-tight text-fg sm:text-[30px]">
+        <div className="flex flex-col gap-1">
+          {displayStatus !== "pending" && (
+            <div className="mb-0.5">
+              <Badge tone={statusTone[displayStatus]}>
+                {displayStatus.charAt(0).toUpperCase() + displayStatus.slice(1)}
+              </Badge>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+            <h2 className="min-w-0 break-all font-display text-[22px] font-normal leading-tight text-fg sm:text-[30px]">
               <StringValue key={a.capability} text={a.capability} unfolded singleLine />
             </h2>
-            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-expanded={hashOpen}
+              aria-label="Call hash (SHA-512)"
+              onClick={() => setHashOpen((open) => !open)}
+              className="min-h-11 w-fit shrink-0 gap-1 px-1.5 text-xs text-muted hover:text-fg sm:px-3 md:min-h-8"
+            >
+              <Hash className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span className="font-mono">{truncateHash(a.call_hash_hex, 8, 4)}</span>
+              <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 transition-transform", hashOpen && "rotate-180")} aria-hidden />
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] text-muted sm:text-[13px]">
               <span className="font-mono text-xs text-fg" title="Agent">
                 {a.agent_slug}
               </span>
@@ -283,7 +296,7 @@ export function ApprovalCard({
                       aria-label="Agent hold status"
                       title="The live hold ended. Approve before expiry so the Agent can retry with this decision."
                     >
-                      Waiting for retry · approve before expiry
+                      Waiting for retry<span className="sr-only sm:not-sr-only"> · approve before expiry</span>
                     </span>
                   )}
                   <span aria-hidden className="text-border-strong">
@@ -301,21 +314,7 @@ export function ApprovalCard({
                   </span>
                 </>
               )}
-            </div>
           </div>
-
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-expanded={hashOpen}
-            aria-label="Call hash (SHA-512)"
-            onClick={() => setHashOpen((open) => !open)}
-            className="min-h-11 w-fit shrink-0 gap-1.5 px-1.5 text-xs text-muted hover:text-fg sm:px-3 md:min-h-8"
-          >
-            <Hash className="h-3.5 w-3.5 shrink-0" aria-hidden />
-            <span className="font-mono">{truncateHash(a.call_hash_hex, 8, 4)}</span>
-            <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 transition-transform", hashOpen && "rotate-180")} aria-hidden />
-          </Button>
         </div>
 
         {hashOpen && (

@@ -28,23 +28,23 @@ export function ApprovePage() {
 
   return (
     <div>
-      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 sm:mb-3">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2 sm:mb-3">
         <Link
           to={backTo}
-          className="inline-flex min-h-11 items-center gap-1 py-2 text-sm text-muted hover:text-fg md:min-h-0 md:py-0 md:text-xs"
+          className="inline-flex min-h-11 items-center gap-1 py-1 text-sm text-muted hover:text-fg md:min-h-0 md:py-0 md:text-xs"
         >
           <ChevronLeft className="h-3.5 w-3.5 shrink-0" aria-hidden /> {fromTab === "history" ? "History" : "Approvals"}
         </Link>
         {nextPending && (
           <Link
             to={`/approve/${encodeURIComponent(nextPending.id)}`}
-            className="inline-flex min-h-11 items-center gap-1 py-2 text-sm font-medium text-accent underline-offset-4 hover:underline md:min-h-0 md:py-0 md:text-xs"
+            className="inline-flex min-h-11 items-center gap-1 py-1 text-sm font-medium text-accent underline-offset-4 hover:underline md:min-h-0 md:py-0 md:text-xs"
           >
             Next pending ({moreCount} more) <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
           </Link>
         )}
       </div>
-      <h1 className="mb-2.5 font-display text-[26px] font-normal leading-none text-fg sm:mb-4 sm:text-[32px]">Approval Request</h1>
+      <h1 className="mb-2 font-display text-[22px] font-normal leading-none text-fg sm:mb-4 sm:text-[32px]">Approval Request</h1>
       {/* Nothing of one request may stay on the page of another, least of all its buttons. */}
       <OneApproval key={id} id={id} onDecided={() => void approvals?.refresh()} />
     </div>
