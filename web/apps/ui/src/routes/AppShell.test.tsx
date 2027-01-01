@@ -137,7 +137,14 @@ describe("AppShell expanding sidebar", () => {
     await userEvent.click(homeLinks[0]!);
     expect(await screen.findByText("Approvals view")).toBeInTheDocument();
 
-    // Mobile bottom bar has 4 links + More button opening Bundles/Audit/Users
+    // Mobile top bar stays minimal (MAST home + Panic Lock only; Account & Log out live in More and /account)
+    const banner = screen.getByRole("banner");
+    expect(within(banner).getByRole("link", { name: "MAST home" })).toBeInTheDocument();
+    expect(within(banner).getByRole("button", { name: "Panic Lock" })).toBeInTheDocument();
+    expect(within(banner).queryByRole("link", { name: "Account & Security" })).not.toBeInTheDocument();
+    expect(within(banner).queryByRole("button", { name: "Log out" })).not.toBeInTheDocument();
+
+    // Mobile bottom bar has 4 links + More button opening Approvals sub-pages, Access, Credentials & Log, and Account/Log out
     const mobile = screen.getByRole("navigation", { name: "Mobile" });
     expect(within(mobile).getAllByRole("link").map((el) => el.textContent?.trim())).toEqual([
       "Approvals",
@@ -152,11 +159,15 @@ describe("AppShell expanding sidebar", () => {
     expect(moreBtn).toHaveAttribute("aria-expanded", "true");
     const moreNav = screen.getByRole("navigation", { name: "More navigation" });
     expect(within(moreNav).getAllByRole("link").map((el) => el.textContent?.trim())).toEqual([
+      "History",
+      "Notification Channels",
       "Grants",
+      "Users",
       "Bundles",
       "Audit",
-      "Users",
+      "Account & Security@admin",
     ]);
+    expect(within(moreNav).getByRole("button", { name: "Log out" })).toBeInTheDocument();
     // Focus moves into the mobile sheet on open, and Escape restores focus to the trigger
     expect(moreNav.contains(document.activeElement)).toBe(true);
     await userEvent.keyboard("{Escape}");
@@ -169,6 +180,13 @@ describe("AppShell expanding sidebar", () => {
     expect(await screen.findByText("Bundles view")).toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "More navigation" })).not.toBeInTheDocument();
     expect(within(mobile).getByRole("button", { name: /more \(current: bundles\)/i })).toBeInTheDocument();
+
+    // Navigating to History via More highlights More rather than double-highlighting Approvals
+    await userEvent.click(within(mobile).getByRole("button", { name: /more/i }));
+    await userEvent.click(within(screen.getByRole("navigation", { name: "More navigation" })).getByRole("link", { name: "History" }));
+    expect(await screen.findByText("Approvals view")).toBeInTheDocument();
+    expect(within(mobile).getByRole("button", { name: /more \(current: history\)/i })).toBeInTheDocument();
+    expect(within(mobile).getByRole("link", { name: "Approvals" }).className).not.toContain("before:bg-accent");
   });
 
   it("tells Vaults of the same name apart", async () => {

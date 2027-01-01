@@ -3,7 +3,6 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { authStatus, deferred, renderWithAuth, stubApi, user } from "@/test/utils";
 import { AppRoutes } from "@/App";
-import { AppShell } from "../AppShell";
 
 const CODES = [
   "AAAA-BBBB-CCCC",
@@ -194,10 +193,29 @@ describe("AccountPage Admiralty Ledger", () => {
     );
   });
 
-  it("navigates to /account from the shell link", async () => {
-    const api = baseAccountApi();
-    renderWithAuth(<AppShell />, api, "/", "/");
-    const link = await screen.findByRole("link", { name: "Account & Security" });
+  it("navigates to /account from the desktop sidebar and mobile More sheet, and logs out from Account", async () => {
+    let authed = true;
+    const api = baseAccountApi({
+      authStatus: async () => authStatus({ authenticated: authed, user: authed ? user() : null }),
+      logout: async () => {
+        authed = false;
+      },
+    });
+    renderWithAuth(<AppRoutes />, api, "/services", "/*");
+    const sidebar = await screen.findByRole("complementary");
+    expect(within(sidebar).getByRole("link", { name: "admin" })).toHaveAttribute("href", "/account");
+
+    const mobile = screen.getByRole("navigation", { name: "Mobile" });
+    await userEvent.click(within(mobile).getByRole("button", { name: "More" }));
+    const moreNav = screen.getByRole("navigation", { name: "More navigation" });
+    const link = within(moreNav).getByRole("link", { name: /account & security/i });
     expect(link).toHaveAttribute("href", "/account");
+    await userEvent.click(link);
+
+    expect(await screen.findByRole("heading", { name: "Account & Security" })).toBeInTheDocument();
+    const prefs = screen.getByRole("heading", { name: /preferences/i }).closest("section")!;
+    await userEvent.click(within(prefs).getByRole("button", { name: "Log out" }));
+    expect(api.logout).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole("heading", { name: /sign in/i })).toBeInTheDocument();
   });
 });

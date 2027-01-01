@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
+  Bell,
   Bot,
   Boxes,
   ChevronRight,
   Ellipsis,
+  History as HistoryIcon,
   Inbox,
   KeyRound,
   Lock,
@@ -29,6 +31,8 @@ import { PanicLockDialog } from "./vaults/PanicLock";
 
 type NavItem = { to: string; label: string; icon: typeof VaultIcon; adminOnly?: boolean };
 type NavGroup = { id: string; label?: string; items: NavItem[] };
+type MobileMoreItem = NavItem & { match: (pathname: string, tab: string | null) => boolean };
+type MobileMoreGroup = { id: string; label: string; items: MobileMoreItem[] };
 
 const NAV_GROUPS: NavGroup[] = [
   {
@@ -67,11 +71,41 @@ const MOBILE_PRIMARY: NavItem[] = [
   { to: "/agents", label: "Agents", icon: Bot },
 ];
 
-const MOBILE_MORE: NavItem[] = [
-  { to: "/grants", label: "Grants", icon: ShieldCheck },
-  { to: "/bundles", label: "Bundles", icon: Boxes },
-  { to: "/audit", label: "Audit", icon: ScrollText },
-  { to: "/users", label: "Users", icon: Users, adminOnly: true },
+const MOBILE_MORE_GROUPS: MobileMoreGroup[] = [
+  {
+    id: "approvals",
+    label: "Approvals",
+    items: [
+      {
+        to: "/approvals?tab=history",
+        label: "History",
+        icon: HistoryIcon,
+        match: (p, tab) => p === "/approvals" && tab === "history",
+      },
+      {
+        to: "/approvals?tab=channels",
+        label: "Notification Channels",
+        icon: Bell,
+        match: (p, tab) => p === "/approvals" && tab === "channels",
+      },
+    ],
+  },
+  {
+    id: "access",
+    label: "Access",
+    items: [
+      { to: "/grants", label: "Grants", icon: ShieldCheck, match: (p) => p === "/grants" || p.startsWith("/grants/") },
+      { to: "/users", label: "Users", icon: Users, adminOnly: true, match: (p) => p === "/users" || p.startsWith("/users/") },
+    ],
+  },
+  {
+    id: "credentials-log",
+    label: "Credentials & Log",
+    items: [
+      { to: "/bundles", label: "Bundles", icon: Boxes, match: (p) => p === "/bundles" || p.startsWith("/bundles/") },
+      { to: "/audit", label: "Audit", icon: ScrollText, match: (p) => p === "/audit" || p.startsWith("/audit/") },
+    ],
+  },
 ];
 
 export function AppShell() {
@@ -106,15 +140,25 @@ function ShellLayout() {
       ),
     [isAdmin],
   );
-  const mobileMoreItems = useMemo(() => MOBILE_MORE.filter((n) => !n.adminOnly || isAdmin), [isAdmin]);
-  const activeMoreItem = mobileMoreItems.find(
-    (item) => loc.pathname === item.to || loc.pathname.startsWith(`${item.to}/`),
+  const mobileMoreGroups = useMemo(
+    () =>
+      MOBILE_MORE_GROUPS.map((g) => ({ ...g, items: g.items.filter((n) => !n.adminOnly || isAdmin) })).filter(
+        (g) => g.items.length > 0,
+      ),
+    [isAdmin],
   );
-  const inMore = Boolean(activeMoreItem);
+  const tabParam = searchParams.get("tab");
+  const inAccount = loc.pathname === "/account" || loc.pathname.startsWith("/account/");
+  const activeMoreItem = mobileMoreGroups
+    .flatMap((g) => g.items)
+    .find((item) => item.match(loc.pathname, tabParam));
+  const activeMoreLabel = activeMoreItem?.label ?? (inAccount ? "Account & Security" : null);
+  const inMore = Boolean(activeMoreLabel);
 
   const inVaults = loc.pathname === "/vaults" || loc.pathname.startsWith("/vaults/");
   const isApproveDetail = loc.pathname.startsWith("/approve/");
   const inApprovals = loc.pathname === "/approvals" || isApproveDetail;
+  const inApprovalsInbox = loc.pathname === "/approvals" && tabParam !== "history" && tabParam !== "channels";
 
   const closeMore = (restoreFocus = false) => {
     setMoreOpen(false);
@@ -167,7 +211,6 @@ function ShellLayout() {
     const m = /^\/vaults\/([^/]+)\/services$/.exec(loc.pathname);
     return m ? decodeURIComponent(m[1]!) : null;
   }, [loc.pathname]);
-  const tabParam = searchParams.get("tab");
   const fromApprovalsTab = (loc.state as { fromTab?: string } | null)?.fromTab;
   const activeApprovalsTab =
     loc.pathname === "/approvals"
@@ -326,8 +369,8 @@ function ShellLayout() {
       </aside>
 
       <div className={cn("flex min-w-0 flex-1 flex-col", isApproveDetail && "min-h-0")}>
-        {/* Mobile top bar (desktop uses the sidebar) */}
-        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-1.5 border-b border-border/70 bg-bg/95 px-3 backdrop-blur-xs sm:gap-2 sm:px-6 md:hidden">
+        {/* Mobile top bar (desktop uses the sidebar; Account & Log out live in More and /account) */}
+        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-2 border-b border-border/70 bg-bg/95 px-3 backdrop-blur-xs sm:px-6 md:hidden">
           <Link
             to="/approvals"
             aria-label="MAST home"
@@ -339,30 +382,13 @@ function ShellLayout() {
           <Button
             variant="danger"
             size="sm"
-            className="min-h-11 shrink-0 gap-1.5 px-2.5 text-xs sm:px-3"
+            className="min-h-11 shrink-0 gap-1.5 px-3 text-xs"
             aria-label="Panic Lock"
             title="Panic Lock"
             onClick={() => setPanicOpen(true)}
           >
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
-            <span className="hidden min-[360px]:inline">Panic Lock</span>
-          </Button>
-          <NavLink
-            to="/account"
-            className={({ isActive }) =>
-              cn(
-                "inline-flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-sm px-2 text-xs font-medium transition-colors sm:px-2.5",
-                isActive ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg",
-              )
-            }
-            aria-label="Account & Security"
-            title="Account & Security (2FA, Passkeys, Password, Appearance)"
-          >
-            <UserRound className="h-4 w-4 shrink-0" aria-hidden />
-            <span className="hidden sm:inline">Account</span>
-          </NavLink>
-          <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0" aria-label="Log out" title="Log out" onClick={logout}>
-            <LogOut className="h-4 w-4 shrink-0" aria-hidden />
+            <span>Panic Lock</span>
           </Button>
         </header>
 
@@ -390,9 +416,9 @@ function ShellLayout() {
             ref={moreSheetRef}
             id="mobile-more-menu"
             aria-label="More navigation"
-            className="fixed inset-x-3 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-50 max-h-[70dvh] overflow-y-auto rounded-sm border border-border-strong bg-surface p-2 shadow-lg md:hidden"
+            className="fixed inset-x-3 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-50 max-h-[78dvh] overflow-y-auto rounded-sm border border-border-strong bg-surface p-2 shadow-lg md:hidden"
           >
-            <div className="mb-1 flex items-center justify-between px-2 py-1">
+            <div className="mb-1 flex items-center justify-between border-b border-border/60 px-2 pb-1">
               <span className="text-xs font-medium uppercase tracking-[0.08em] text-muted">More</span>
               <button
                 type="button"
@@ -403,24 +429,64 @@ function ShellLayout() {
                 <X className="h-4 w-4" aria-hidden />
               </button>
             </div>
-            <div className="flex flex-col gap-0.5">
-              {mobileMoreItems.map(({ to, label, icon: Icon }) => (
-                <NavLink
-                  key={to}
-                  to={to}
-                  onClick={() => closeMore(false)}
-                  className={({ isActive }) =>
-                    cn(
-                      "flex min-h-11 items-center gap-3 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
-                      isActive ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
-                    )
-                  }
-                >
-                  <Icon className="h-4 w-4 shrink-0" aria-hidden />
-                  <span className="flex-1">{label}</span>
-                  <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-                </NavLink>
+            <div className="flex flex-col gap-2">
+              {mobileMoreGroups.map((group) => (
+                <div key={group.id} className="flex flex-col gap-0.5">
+                  <div className="px-2.5 pt-1 text-[11px] font-medium uppercase tracking-[0.08em] text-muted/85">
+                    {group.label}
+                  </div>
+                  {group.items.map(({ to, label, icon: Icon, match }) => {
+                    const active = match(loc.pathname, tabParam);
+                    return (
+                      <Link
+                        key={to}
+                        to={to}
+                        aria-current={active ? "page" : undefined}
+                        onClick={() => closeMore(false)}
+                        className={cn(
+                          "flex min-h-11 items-center gap-3 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
+                          active ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
+                        )}
+                      >
+                        <Icon className="h-4 w-4 shrink-0" aria-hidden />
+                        <span className="flex-1">{label}</span>
+                        <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                      </Link>
+                    );
+                  })}
+                </div>
               ))}
+            </div>
+            <div className="mt-2 flex flex-col gap-0.5 border-t border-border/70 pt-2">
+              <Link
+                to="/account"
+                aria-current={inAccount ? "page" : undefined}
+                onClick={() => closeMore(false)}
+                className={cn(
+                  "flex min-h-11 items-center gap-3 rounded-sm px-2.5 py-2 text-[15px] font-medium transition-colors",
+                  inAccount ? "bg-surface-2 text-fg [&>svg]:text-accent" : "text-muted hover:bg-surface-2/60 hover:text-fg",
+                )}
+              >
+                <UserRound className="h-4 w-4 shrink-0" aria-hidden />
+                <span className="flex-1 truncate">Account &amp; Security</span>
+                {auth.status?.user?.username && (
+                  <span className="max-w-28 truncate font-mono text-xs font-normal text-muted">
+                    @{auth.status.user.username}
+                  </span>
+                )}
+                <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+              </Link>
+              <button
+                type="button"
+                onClick={() => {
+                  closeMore(false);
+                  void logout();
+                }}
+                className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-sm px-2.5 py-2 text-left text-[15px] font-medium text-deny-ink transition-colors hover:bg-deny/10"
+              >
+                <LogOut className="h-4 w-4 shrink-0" aria-hidden />
+                <span className="flex-1">Log out</span>
+              </button>
             </div>
           </nav>
         </>
@@ -438,10 +504,12 @@ function ShellLayout() {
               to={to}
               aria-label={to === "/approvals" && count > 0 ? `${label} (${count} pending)` : undefined}
               className={({ isActive }) => {
-                const active = isActive || (to === "/approvals" && inApprovals);
+                const active = to === "/approvals" ? inApprovalsInbox : isActive;
                 return cn(
                   "relative flex min-h-13 flex-col items-center justify-center gap-0.5 pt-1.5 text-[11px] font-medium transition-colors",
-                  active ? "text-fg [&>svg]:text-accent" : "text-muted",
+                  active
+                    ? "text-fg [&>svg]:text-accent before:absolute before:inset-x-3 before:top-0 before:h-0.5 before:rounded-b-xs before:bg-accent"
+                    : "text-muted",
                 );
               }}
             >
@@ -462,11 +530,13 @@ function ShellLayout() {
             type="button"
             aria-expanded={moreOpen}
             aria-controls="mobile-more-menu"
-            aria-label={activeMoreItem ? `More (current: ${activeMoreItem.label})` : undefined}
+            aria-label={activeMoreLabel ? `More (current: ${activeMoreLabel})` : undefined}
             onClick={() => (moreOpen ? closeMore(false) : setMoreOpen(true))}
             className={cn(
               "relative flex min-h-13 flex-col items-center justify-center gap-0.5 pt-1.5 text-[11px] font-medium transition-colors",
-              moreOpen || inMore ? "text-fg [&>svg]:text-accent" : "text-muted",
+              moreOpen || inMore
+                ? "text-fg [&>svg]:text-accent before:absolute before:inset-x-3 before:top-0 before:h-0.5 before:rounded-b-xs before:bg-accent"
+                : "text-muted",
             )}
           >
             <Ellipsis className="h-5 w-5" aria-hidden />

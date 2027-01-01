@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { LoadError, LoadingSkeleton } from "@/components/Loaded";
@@ -6,7 +6,6 @@ import { PageHeader, EmptyState } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { TabPanel, Tabs } from "@/components/ui/tabs";
 import { useApi } from "@/app/ApiContext";
 import { useApprovals, useOptionalApprovals } from "@/app/ApprovalsContext";
 import { plainLabel } from "@/lib/argsInspect";
@@ -46,14 +45,12 @@ function queueTabParts(a: ApprovalRequestDto, all: ApprovalRequestDto[]): { cap:
 }
 
 export function ApprovalsPage() {
-  const [params, setParams] = useSearchParams();
+  const [params] = useSearchParams();
   const approvals = useOptionalApprovals();
   const pendingCount = approvals?.pendingCount ?? 0;
   const streamStatus = approvals?.streamStatus ?? "live";
-  const tabIdBase = useId();
   const paramTab = params.get("tab");
   const tab: Tab = paramTab === "history" ? "history" : paramTab === "channels" ? "channels" : "pending";
-  const setTab = (t: Tab) => setParams(t === "pending" ? {} : { tab: t }, { replace: true });
 
   const headerStatus =
     tab !== "pending" || !approvals ? null : streamStatus === "polling" ? (
@@ -72,31 +69,24 @@ export function ApprovalsPage() {
       </div>
     ) : null;
 
+  const headerMeta =
+    tab === "history"
+      ? { title: "Approval History", description: "Past Approval Requests and decisions." }
+      : tab === "channels"
+        ? { title: "Notification Channels", description: "Push alerts when an Agent waits for approval." }
+        : { title: "Approvals", description: "Just-in-time decisions bound to the exact call hash." };
+
   return (
     <>
       <PageHeader
         plate="seal"
-        title="Approvals"
-        description="Just-in-time decisions bound to the exact call hash."
+        title={headerMeta.title}
+        description={headerMeta.description}
         actions={headerStatus}
       />
-      {/* Desktop uses the expanded Approvals sub-nav in the sidebar; mobile shows horizontal tabs. */}
-      <Tabs
-        idBase={tabIdBase}
-        className="mb-5 md:hidden"
-        items={[
-          { key: "pending", label: "Inbox", count: pendingCount > 0 ? pendingCount : undefined },
-          { key: "history", label: "History" },
-          { key: "channels", label: "Notification Channels" },
-        ]}
-        value={tab}
-        onChange={setTab}
-      />
-      <TabPanel idBase={tabIdBase} k={tab}>
-        {tab === "pending" && <PendingInbox />}
-        {tab === "history" && <History />}
-        {tab === "channels" && <ChannelsPanel />}
-      </TabPanel>
+      {tab === "pending" && <PendingInbox />}
+      {tab === "history" && <History />}
+      {tab === "channels" && <ChannelsPanel />}
     </>
   );
 }
