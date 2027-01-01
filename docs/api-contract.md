@@ -93,6 +93,7 @@ type PasskeyDto = {
 - `POST /api/v1/vaults` (step-up required)
   Body: `{ "slug": string, "display_name": string, "lock_policy": "auto_unlock" | "ram_locked", "auto_lock_seconds"?: number | null, "master_password"?: string }`
   Response `201 Created`: `{ "vault": VaultDto }`
+  (Vault slugs `u` and `bundles` are reserved for `/mcp/u/...` and `/mcp/bundles/...` routing and rejected with `422 validation_error`.)
 - `PATCH /api/v1/vaults/:id` (step-up required)
   Body: `{ "display_name"?: string, "auto_lock_seconds"?: number | null }` → `{ "vault": VaultDto }`
 - `DELETE /api/v1/vaults/:id` (step-up required) → `204 No Content`
@@ -160,7 +161,7 @@ type VaultDto = {
   - `upstream_url` is required for `mcp_remote` and `http_upstream` (HTTPS, or HTTP on a loopback host) and optional for `ssh_target` (`ssh://host[:port]`) and `generic_secret`.
   - Supported `auth_mode` per `service_kind`: `mcp_remote` → `oauth21` | `static_bearer` | `static_header` | `none`; `http_upstream` → `static_bearer` | `static_header` | `http_basic` | `oauth21` | `none`; `ssh_target` → `ssh_ca` | `none`; `generic_secret` → `http_basic` | `none`. `http_basic` requires `generic_login`.
   - `proxy_config` for `http_upstream` / `generic_secret` is persisted as the Service's HTTP broker config: `header_prefix` → `inject_prefix`, `allowed_cidrs` → `allow_cidrs`, `static_secret.header_name` (or `proxy_config.inject_header`) → `inject_header`, `generic_login.allow_break_glass_checkout` → `allow_break_glass_checkout`. `allow_loopback` defaults to `true` only when `upstream_url` is an explicit loopback host (`127.0.0.1`, `::1`, `localhost`), else `false`. Private CIDRs and loopback require an Admin (`403`). `allowed_hosts` defaults to the `upstream_url` host and is matched against CONNECT hosts on the MITM proxy.
-  - **`mcp_remote` egress:** MCP requests and every OAuth 2.1 request made for a Service (discovery, client registration, token exchange, refresh) reach public addresses only, checked against the addresses actually connected to. `mcp_remote` accepts `proxy_config` with `allowed_cidrs` / `allow_loopback` only (`422` for any other member), on create and `PATCH`, with the same Admin requirement and `allow_loopback` default. The settings also cover the authorization server, which gets no other exception. A blocked request fails with `403 forbidden`.
+  - **`mcp_remote` egress:** MCP requests and every OAuth 2.1 request made for a Service (discovery, client registration, token exchange, refresh) reach public addresses only, checked against the addresses actually connected to. `mcp_remote` accepts `proxy_config` with `allowed_cidrs` / `allow_loopback` only (`422` for any other member), on create and `PATCH`, with the same Admin requirement and `allow_loopback` default. The settings also cover the authorization server, which gets no other exception. A blocked request fails with `403` (`error.code = "egress_forbidden"`).
   - **Endpoints under egress exceptions:** while a Service of any kind has `allowed_cidrs` or `allow_loopback`, only an Admin may change its `upstream_url` or the `authorize_url`, `token_url` or `issuer` of its `oauth_client` (`403`, before any request is sent). An editor may still replace the client's ID, secret or scopes by repeating the saved endpoints; omitting them would run discovery and is refused.
   - An `allowed_cidrs` entry that covers an IPv4-in-IPv6 range (such as NAT64 `64:ff9b::/96`) does not allow private IPv4 addresses inside it; list those too. For local NAT64 (`64:ff9b:1::/48`), list the translator's own prefix, because its length (48, 56, 64 or 96) says where the IPv4 address is.
   - `generic_login` is accepted for `generic_secret` and `http_upstream`; `generate_ssh_ca: true` only for `ssh_target` (the Ed25519 CA private key never leaves the Vault; only `ssh_ca_public_key` is returned).
@@ -188,7 +189,7 @@ type VaultDto = {
   }
   ```
   - What `PATCH` would cost if it were sent now. Both use the same decision, so the preview needs the same Vault `owner` or `editor` role (`403` for a plain `member`, `404` for others) and the same Admin rights for private and loopback egress, and refuses the same bodies with the same error (`409`, `422`, and `423` for an `oauth_client` while the Vault is locked).
-  - Saves nothing, writes no Audit Event, contacts no upstream and needs no step-up. `PATCH` discovers `oauth_client` endpoints that were left out, so it can still fail with `403` or `502`, or with `422` if a preserved secret belongs to another `token_url`.
+  - Saves nothing, writes no Audit Event, contacts no upstream and needs no step-up. `PATCH` discovers `oauth_client` endpoints that were left out, so it can still fail with `403` (`error.code = "egress_forbidden"`) or `502`, or with `422` if a preserved secret belongs to another `token_url`.
   - Clients need not send a new client secret to a preview, and SHOULD NOT: `oauth_client.client_secret_withheld: true` says that the `PATCH` will have a `client_secret`. Creating or changing a Service with it, whatever its value, is refused with `422`, and so is a preview that sets it and also has a `client_secret`, even an empty one or `null`.
   - `hosts_widened` is about both ways out of a Service. An `allowed_hosts` entry counts unless the same entry, or the implied `upstream_url` host, was there before. So does a new `upstream_url` host, to which the reverse proxy sends whatever `allowed_hosts` says, unless it and the previous one were both listed. A wildcard that already covered a host does not count as listing it.
   - `oauth_flows_cleared` covers any change to the `allowed_hosts` list but its order, spelling in upper or lower case, and duplicates: an enrollment is bound to that list. Narrowing it, or spelling out the implied host, clears flows and nothing else.
@@ -399,7 +400,7 @@ type ServiceDto = {
   credential_updated_at: number | null;
   allowed_cidrs: string[]; // Admin-set egress exceptions
   allow_loopback: boolean;
-  /** `/mcp/<vault>/<service>` for the owner, or `/mcp/u/<owner>/<vault>/<service>` for shared Vaults. */
+  /** `/mcp/<vault>/<service>` when the caller owns the Vault, or `/mcp/u/<owner>/<vault>/<service>` for shared/foreign Vaults (`vault.owner_user_id != caller`). Vault slugs `u` and `bundles` are reserved. */
   mcp_endpoint_path: string;
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
@@ -556,11 +557,15 @@ type GrantDto = {
 - `POST /api/v1/notifications/channels` (step-up required)
   Body: `{ "kind": "ntfy" | "matrix" | "slack" | "webhook", "display_name": string, "config": Record<string, unknown>, "enabled"?: boolean }`
   Response `201 Created`: `{ "channel": NotificationChannelDto }`
-  `config` also accepts `allowed_cidrs?: string[]` (alias `allow_cidrs`) and `allow_loopback?: boolean` for every kind. Channels reach public addresses only unless these allow more, and only an Admin may set them (`403`). A private or loopback IP literal they do not allow is refused with `403`; a hostname is checked on each delivery and `/test`, against the addresses it resolves to.
+  `config` also accepts `allowed_cidrs?: string[]` (alias `allow_cidrs`) and `allow_loopback?: boolean` for every kind. Channels reach public addresses only unless these allow more, and only an Admin may set them (`403`). A private or loopback IP literal they do not allow is refused with `403` (`error.code = "egress_forbidden"`); a hostname is checked on each delivery and `/test`, against the addresses it resolves to.
 - `PATCH /api/v1/notifications/channels/:id` (step-up required)
   Body: `{ "display_name"?: string, "enabled"?: boolean, "config"?: Record<string, unknown> }` (at least one field required; unknown top-level or `config` fields rejected with `422`).
   Response `200 OK`: `{ "channel": NotificationChannelDto }`
-  Updates an owned Notification Channel in place without deleting or recreating it. Stored secrets (`access_token` / `bearer_token`, `hmac_secret` / `signing_secret`, or Slack `webhook_url`) are never returned in `NotificationChannelDto` and are preserved unless replaced with a non-empty value or explicitly removed with `config.clear_secret: true` (refused for Slack). Changing the target server origin while a stored secret exists requires re-entering or clearing the secret (`422`) so credentials are never forwarded to a different host. Only an Admin may change `allowed_cidrs`/`allow_loopback` or change the target URL of a channel that has non-default egress overrides (`403`). Records `notification.channel_updated`.
+  Updates an owned Notification Channel in place without deleting or recreating it (`409 conflict` on concurrent modification). `NotificationChannelDto.config` uses a write-only secret projection across `GET`, `POST`, and `PATCH`:
+  - `ntfy`: `config` returns only non-secret fields (`server_url` when a clean origin, optional `priority`, `tags`); `topic` and optional `access_token` / `bearer_token` are write-only and never returned.
+  - `matrix`: `config` returns `homeserver_url` (when a clean origin) and `room_id` for standard Matrix room URLs, and `{}` for custom Matrix webhook URLs (`access_token` and custom `webhook_url` are write-only).
+  - `slack` and `webhook`: `config` returns `{}` (URLs and `hmac_secret` / `signing_secret` are write-only; redacted origin is in `target_preview`).
+  Omitting any write-only field in `PATCH` preserves the stored encrypted value; optional auth/signing secrets can be replaced with a non-empty value or explicitly removed with `config.clear_secret: true` (refused for Slack). Changing the target server origin while a stored secret exists requires re-entering or clearing the secret (`422`) so credentials are never forwarded to a different host. Only an Admin may change `allowed_cidrs`/`allow_loopback` or change the target URL of a channel that has non-default egress overrides (`403`). Records `notification.channel_updated`.
 - `DELETE /api/v1/notifications/channels/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/notifications/channels/:id/test` → `{ "delivered": boolean, "detail": string }`
 
@@ -621,7 +626,7 @@ type NotificationChannelDto = {
   allowed_cidrs: string[]; // Admin-set egress exceptions
   allow_loopback: boolean;
   has_secret: boolean; // true when a token, HMAC secret, or Slack webhook URL is stored
-  config: Record<string, unknown>; // non-secret editable fields only (empty {} for Slack)
+  config: Record<string, unknown>; // non-secret projection only ({} for slack, webhook, and custom Matrix URLs; ntfy topic is write-only)
   created_at: number;
   updated_at: number;
 };
@@ -771,8 +776,9 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 
 - **Users & Invites:**
   - `GET /api/v1/users` (admin) → `{ "users": UserDto[] }`
-  - `PATCH /api/v1/users/:id` (admin + step-up)
+  - `PATCH /api/v1/users/:id` (authenticated + step-up for own profile; admin + step-up for other Users or `role`/`disabled`)
     Body: `{ "display_name"?: string, "email"?: string | null, "role"?: "admin" | "member", "disabled"?: boolean }` → `200 OK` `{ "user": UserDto }`
+    - Any authenticated User (with fresh step-up) may edit their own `display_name` and `email`. Editing another User requires Admin (`403 forbidden`), and `role` and `disabled` require Admin (`403 forbidden` for non-admins) and cannot be changed on one's own account (`409 conflict`).
     - Changes only the fields sent, at least one. No field, an unknown one, an explicit `null` for `display_name`/`role`/`disabled`, an invalid `display_name`/`email`/`role`, or a body that is no object is `422 validation_error` and changes nothing. Sending `"email": null` or `""` clears the stored email.
     - `"disabled": true` ends the User's sessions and refuses every login from then on. It also blocks the User's Agents: every Agent endpoint and the forward proxy refuse their tokens (`401`, or `407` from the forward proxy), and `POST /oauth2/token` issues them none (`invalid_grant`). No surface accepts a Grant the User made, whoever owns the Agent. The same transaction expires those Agents' pending Approval Requests, deletes the stored arguments and revokes their Leases. Disabling again keeps the first `disabled_at`.
     - `"disabled": false` lets the User sign in again, and makes the unrevoked, unexpired tokens and the Grants of their enabled Agents, and the Grants they made, work again. It restores no session, Approval Request or Lease.
@@ -882,7 +888,7 @@ type BundleDto = {
   - `GrantDto` adds:
     - `owner_username: string` (owner of the target Vault)
     - `direction: "outgoing" | "inbound" | "self"` (relative to the authenticated caller)
-    - `mcp_endpoint_path: string` (`/mcp/<vault>/<service>` for own Vault, `/mcp/u/<owner_username>/<vault>/<service>` for foreign Vault)
+    - `mcp_endpoint_path: string` (`/mcp/<vault>/<service>` when the Agent owner owns the Vault, `/mcp/u/<owner_username>/<vault>/<service>` for a shared/foreign Vault; `ServiceDto.mcp_endpoint_path` similarly emits `/mcp/u/<owner>/<vault>/<service>` whenever the viewing caller does not own the Vault, and Vault slugs `u` and `bundles` are reserved)
   - `direction` is `"self"` when the caller owns the Agent and is a member of the Vault, `"inbound"` when the caller owns the Agent without any membership on the Vault, otherwise `"outgoing"`. `mcp_endpoint_path` uses `/proxy/...` for `http_upstream` Services and is `""` for other non-MCP kinds. `GET /api/v1/grants` lists Grants on Vaults the caller owns or edits plus inbound Grants on the caller's own Agents.
   - `Bundle` slugs are unique per `(owner_user_id, slug)`; `/mcp/u/:username/bundles/:bundle` resolves explicitly and `/mcp/bundles/:bundle` resolves owned first, then uniquely granted foreign Bundle.
 
@@ -890,7 +896,7 @@ type BundleDto = {
   - `ProxyConfigInput` adds optional `path_prefix?: string` (empty, or `/`-rooted with an optional trailing `*`; at most 256 characters, no `..`; longest literal prefix wins when multiple Services share a host in the same Vault). Persisted in `service.config_json`.
   - `StaticSecretInput` adds optional `cookie_value?: string` (`http_upstream` only; a separate value injected under `proxy_config.cookie_name` alongside a header/placeholder secret). It is stored **inside the encrypted Credential**, never in `config_json`, and is never returned. Supplying it for other `service_kind`s → `422 validation_error`.
   - `http_upstream` Services support `auth_mode: "oauth21"` (auto-refreshing OAuth access tokens before header/placeholder injection).
-  - Proxy refusals include `X-MAST-Proxy-Error: true` and return `403` with `error.code = "service_disabled"` when a disabled Service matches.
+  - Proxy refusals include `X-MAST-Proxy-Error: true` and return `403` with `error.code = "service_disabled"` when a disabled Service matches, or `403` with `error.code = "egress_forbidden"` when blocked by the SSRF egress policy.
   - `SshSignResponse` adds `serial_str: string` alongside `serial: number` for safe JS precision above `2^53`.
 
 ```ts
@@ -1026,7 +1032,7 @@ type VaultMemberDto = {
   - Errors: `403 forbidden` (invalid/replayed code), `429 rate_limited`.
 - **DTO, CLI & offline recovery updates:**
   - `GET /api/v1/auth/me` includes `"mfa": { "totp_enabled": boolean, "recovery_codes_remaining": number, "require_strong_auth": boolean }`.
-  - `GET /api/v1/users`, `PATCH /api/v1/users/:id` and `POST /api/v1/users/:id/reset-mfa` (admin, §10) include `"mfa_enabled": boolean`, `"totp_enabled": boolean`, and `"require_strong_auth": boolean` on each User.
+  - `GET /api/v1/users`, admin `PATCH /api/v1/users/:id` and `POST /api/v1/users/:id/reset-mfa` (§10) include `"mfa_enabled": boolean`, `"totp_enabled": boolean`, and `"require_strong_auth": boolean` on each User.
   - `mast` CLI automatically handles `mfa_required: true` via `MAST_TOTP_CODE` (single command; configurable via `--totp-code-env`) or a no-echo `/dev/tty` prompt, and skips redundant password step-up after fresh login. Accounts whose only second factor is a Passkey use `mast login --browser` (see §15).
   - An admin can reset the second factors of another User with `POST /api/v1/users/:id/reset-mfa` (§10).
   - Offline break-glass recovery: `mast mfa disable --db <path> <username>` disables TOTP, removes recovery codes, clears `require_strong_auth`, and appends a tamper-evident `mfa.disabled_offline` audit event.

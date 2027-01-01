@@ -2,7 +2,7 @@
 
 **Status:** Accepted (Slices 1–4 implemented)\
 **Date:** 2026-12-19\
-**Working Name:** `mast` — **M**CP, **A**ccess & **S**ecrets **T**rust\
+**Working Name:** `mast` — **M**anaged **A**ccess, **S**ecrets, and **T**rust\
 **Vocabulary:** See [`GLOSSARY.md`](../GLOSSARY.md)\
 **Decision Records:** [`docs/adr/0001`–`0006`](./adr/)
 

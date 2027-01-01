@@ -23,6 +23,10 @@ Environment=RUST_LOG=info,sqlx=warn
 # Externally visible origin; put a TLS-terminating reverse proxy in front.
 #Environment=MAST_PUBLIC_URL=https://mast.example.com
 #Environment=MAST_PROXY_BIND=127.0.0.1:8446
+# With DynamicUser=yes, load a 0600 root-owned oidc.json via LoadCredential=oidc.json:/etc/mast/oidc.json
+# and Environment=MAST_OIDC_CONFIG=%d/oidc.json instead of reading /etc/mast directly:
+#LoadCredential=oidc.json:/etc/mast/oidc.json
+#Environment=MAST_OIDC_CONFIG=%d/oidc.json
 #Environment=MAST_OIDC_CONFIG=/etc/mast/oidc.json
 ExecStart=/usr/local/bin/mast serve \
     --bind 127.0.0.1:8443 \

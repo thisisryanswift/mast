@@ -14,7 +14,7 @@ First stable self-hosted release of **MAST — Managed Access, Secrets, and Trus
 - Single-binary Rust server (`mast`) with embedded TypeScript React PWA (`web/apps/ui`) and SQLite (`WAL` + `STRICT`) storage.
 - Versioned `suite_id` `XChaCha20-Poly1305` envelope encryption with AAD binding, `Argon2id` KEK derivation, and `ZeroizeOnDrop` memory handling.
 - Per-Vault lock policies (`auto_unlock` host-sealed vs `ram_locked` master-password/PQ-wrapped with idle auto-lock) plus one-click **Panic Lock**.
-- Hybrid post-quantum `ML-KEM-768 + X25519` offline Recovery Kits (`export` in Web UI/CLI and `mast vault recover` offline restore).
+- Hybrid post-quantum `ML-KEM-768 + X25519` offline Recovery Kits (`export` in Web UI, `mast recovery export`, and `mast recovery restore` offline restore).
 - Shared / Team Vaults with `owner` / `editor` / `member` roles, per-User PQ keypairs (no shared vault passwords), and atomic Vault Key rotation (`POST /api/v1/vaults/:id/rotate-key`).
 
 #### Capability Brokers & MCP Gateway

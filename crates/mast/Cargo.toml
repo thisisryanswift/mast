@@ -2,7 +2,14 @@
 name = "mast"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[features]
+# Statically link a vendored OpenSSL (used by webauthn-rs) for standalone release tarballs.
+vendored-openssl = ["dep:openssl"]
 
 [dependencies]
 clap.workspace = true
@@ -13,6 +20,7 @@ mast-mcp.workspace = true
 mast-policy.workspace = true
 mast-server.workspace = true
 mast-store.workspace = true
+openssl = { workspace = true, features = ["vendored"], optional = true }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

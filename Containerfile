@@ -2,7 +2,7 @@
 # MAST — multi-stage container build (Podman / Docker).
 #
 #   podman build -t mast -f Containerfile .
-#   podman run -d -p 8443:8443 -v mast-data:/data mast
+#   podman run -d -p 127.0.0.1:8443:8443 -v mast-data:/data mast
 #
 # Stage 1 builds the embedded Web UI, stage 2 compiles the single `mast` binary
 # (which embeds web/apps/ui/dist at compile time), stage 3 is a minimal runtime.
@@ -52,7 +52,7 @@ RUN --mount=type=cache,id=mast-cargo-registry,target=/usr/local/cargo/registry,s
 # --- 3. Runtime ------------------------------------------------------------------
 FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 mast \
     && useradd --uid 1000 --gid 1000 --home-dir /data --no-create-home --shell /usr/sbin/nologin mast \
@@ -64,7 +64,7 @@ USER mast:mast
 WORKDIR /data
 VOLUME /data
 # 8443: HTTP API + Web UI + MCP gateway. 8446: optional HTTPS CONNECT (MITM) proxy
-# (enable with `--proxy-bind 0.0.0.0:8446`).
+# (enable with `-e MAST_PROXY_BIND=0.0.0.0:8446`).
 EXPOSE 8443 8446
 ENV RUST_LOG=info,sqlx=warn \
     MAST_PUBLIC_URL=http://localhost:8443

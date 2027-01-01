@@ -1,7 +1,7 @@
 # MAST — generic self-hosted Compose file (Docker Compose or `podman compose`).
 #
 #   docker compose up -d --build
-#   open http://127.0.0.1:8443   (complete first-run setup in the Web UI)
+#   open http://localhost:8443   (complete first-run setup in the Web UI)
 #
 # All state (SQLite database, host-sealed key, persistent MITM Root CA) lives in
 # the `mast-data` volume. Back it up together with your offline Recovery Kits.

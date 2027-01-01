@@ -17,7 +17,10 @@ members = [
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.89"
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/thisisryanswift/mast"
+description = "Self-hosted capability broker, encrypted secret vault, and central MCP OAuth 2.1 gateway"
 
 [workspace.dependencies]
 mast-core = { path = "crates/mast-core" }
@@ -51,6 +54,7 @@ ipnet = "2.10"
 libc = "0.2"
 mime_guess = "2"
 ml-kem = "0.2"
+openssl = "0.10"
 rand = "0.8"
 rcgen = "0.13"
 regex = "1"

@@ -34,7 +34,7 @@ MAST is built with post-quantum crypto-agility from day one (see [`docs/architec
 ## Threat Model & Boundaries
 
 ### In Scope
-- Isolating upstream Credentials from Agents (zero secret leakage in Agent responses, errors, audit logs, or UI DTOs; streaming proxy secret-echo scrubbing).
+- Isolating upstream Credentials from Agents during normal brokered operations (zero secret leakage in Agent responses, errors, audit logs, or UI DTOs; streaming proxy secret-echo scrubbing). The sole exception is the strictly opt-in break-glass `generic_secret` checkout capability ([`docs/api-contract.md`](docs/api-contract.md)), where an explicitly opted-in Credential (`allow_break_glass_checkout: true`) with an active Grant / JIT approval releases plaintext credentials to the Agent; revoking the Grant afterward prevents future checkouts but cannot recall a password that was already disclosed.
 - Enforcing fail-closed policy (`allow` / `ask` / `deny`), exact-call-hash JIT approvals, single-use Leases, SSRF egress guards, and RFC 3986 path canonicalization.
 - Cross-user and Vault-role isolation (`owner` / `editor` / `member`), step-up authentication, CSRF guards, and Vault lock boundaries (`ram_locked` + Panic Lock).
 

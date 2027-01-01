@@ -18,7 +18,7 @@ env:
 jobs:
   web:
     name: Build embedded Web UI
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -54,7 +54,7 @@ jobs:
           path: web/apps/ui/dist
           if-no-files-found: error
 
-  binaries:
+  build-binary-linux:
     name: Build binary (${{ matrix.target }})
     needs: [web]
     timeout-minutes: 60
@@ -63,15 +63,13 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            linux_lld: true
+            os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            linux_lld: true
-          - target: aarch64-apple-darwin
-            os: macos-15
-            linux_lld: false
     runs-on: ${{ matrix.os }}
+    # Build inside Debian 12 (glibc 2.36) so release tarballs run on Debian 12+,
+    # Ubuntu 24.04+, etc. without pulling in Ubuntu 24.04's GLIBC_2.38 symbols.
+    container: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
 
@@ -81,8 +79,7 @@ jobs:
           path: web/apps/ui/dist
 
       - name: Install Linux build tools
-        if: matrix.linux_lld
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang lld pkg-config
+        run: apt-get update && apt-get install -y --no-install-recommends cmake clang lld pkg-config make perl
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -92,27 +89,35 @@ jobs:
 
       - name: Build mast release binary
         env:
-          RUSTFLAGS: ${{ matrix.linux_lld && '-C linker=clang -C link-arg=-fuse-ld=lld' || '' }}
-        run: cargo build --release --locked -p mast
+          RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
+        run: cargo build --release --locked --features vendored-openssl -p mast
 
-      - name: Package release archive and checksum
+      - name: Verify linkage, version, and package archive
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          ./target/release/mast --version
+          ldd target/release/mast
+          if ldd target/release/mast | grep -E 'libssl|libcrypto'; then
+            echo "::error::Unexpected dynamic OpenSSL linkage in Linux release binary" >&2
+            exit 1
+          fi
+          ACTUAL="$(./target/release/mast --version)"
+          echo "Binary version: ${ACTUAL}"
+          EXPECTED="${TAG#v}"
+          if [[ "${EXPECTED}" == *-* ]]; then
+            test "${ACTUAL}" = "mast ${EXPECTED}" || test "${ACTUAL}" = "mast ${EXPECTED%%-*}"
+          else
+            test "${ACTUAL}" = "mast ${EXPECTED}"
+          fi
           STAGE="mast-${TAG}-${TARGET}"
           mkdir -p "${STAGE}"
           cp target/release/mast LICENSE README.md SECURITY.md CHANGELOG.md "${STAGE}/"
           chmod 0755 "${STAGE}/mast"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
-          else
-            shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
-          fi
+          sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           mkdir -p release-assets
           mv "${STAGE}.tar.gz" "${STAGE}.tar.gz.sha256" release-assets/
 
@@ -122,17 +127,88 @@ jobs:
           path: release-assets/
           if-no-files-found: error
 
-  container:
-    name: Build & push multi-arch GHCR image
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      packages: write
+  build-binary-macos:
+    name: Build binary (aarch64-apple-darwin)
+    needs: [web]
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-ui-dist
+          path: web/apps/ui/dist
+
+      - name: Verify macOS build tools (perl, make)
+        run: perl -v >/dev/null && make --version >/dev/null
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-aarch64-apple-darwin
+
+      - name: Build mast release binary
+        run: cargo build --release --locked --features vendored-openssl -p mast
+
+      - name: Verify linkage, version, and package archive
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          otool -L target/release/mast
+          if otool -L target/release/mast | grep -E 'libssl|libcrypto'; then
+            echo "::error::Unexpected dynamic OpenSSL linkage in macOS release binary" >&2
+            exit 1
+          fi
+          ACTUAL="$(./target/release/mast --version)"
+          echo "Binary version: ${ACTUAL}"
+          EXPECTED="${TAG#v}"
+          if [[ "${EXPECTED}" == *-* ]]; then
+            test "${ACTUAL}" = "mast ${EXPECTED}" || test "${ACTUAL}" = "mast ${EXPECTED%%-*}"
+          else
+            test "${ACTUAL}" = "mast ${EXPECTED}"
+          fi
+          STAGE="mast-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}"
+          cp target/release/mast LICENSE README.md SECURITY.md CHANGELOG.md "${STAGE}/"
+          chmod 0755 "${STAGE}/mast"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          mkdir -p release-assets
+          mv "${STAGE}.tar.gz" "${STAGE}.tar.gz.sha256" release-assets/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-aarch64-apple-darwin
+          path: release-assets/
+          if-no-files-found: error
+
+  container-build:
+    name: Build GHCR image (${{ matrix.platform }})
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            os: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve lowercase GHCR image name
+        run: echo "IMAGE_NAME=$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -146,30 +222,107 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=auto
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern=v{{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=semver,pattern=latest
 
-      - name: Build and push multi-arch container image
+      - name: Build and push image by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Containerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=container-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=container-${{ matrix.arch }}
+
+      - name: Export image digest
+        run: |
+          mkdir -p digests
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: container-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  container-merge:
+    name: Publish multi-arch GHCR manifest
+    needs: [container-build, build-binary-linux, build-binary-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Resolve lowercase GHCR image name
+        run: echo "IMAGE_NAME=$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: container-digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+
+      - name: Create and push multi-arch manifest list
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(tr -d '[:space:]' < digests/amd64.txt)"
+          ARM64_DIGEST="$(tr -d '[:space:]' < digests/arm64.txt)"
+          [[ "${AMD64_DIGEST}" == sha256:* ]]
+          [[ "${ARM64_DIGEST}" == sha256:* ]]
+          mapfile -t TAGS < <(printf '%s\n' "${DOCKER_METADATA_OUTPUT_JSON}" | jq -r '.tags[]')
+          test "${#TAGS[@]}" -gt 0
+          TAG_ARGS=()
+          for tag in "${TAGS[@]}"; do
+            TAG_ARGS+=(-t "${tag}")
+          done
+          ANNOTATION_ARGS=()
+          while IFS= read -r kv; do
+            [[ -n "${kv}" ]] && ANNOTATION_ARGS+=(--annotation "index:${kv}")
+          done < <(printf '%s\n' "${DOCKER_METADATA_OUTPUT_JSON}" | jq -r '.labels | to_entries[] | select((.value | contains("\n")) | not) | "\(.key)=\(.value)"')
+          docker buildx imagetools create \
+            "${TAG_ARGS[@]}" \
+            "${ANNOTATION_ARGS[@]}" \
+            "${IMAGE_NAME}@${AMD64_DIGEST}" \
+            "${IMAGE_NAME}@${ARM64_DIGEST}"
+          docker buildx imagetools inspect "${TAGS[0]}"
 
   release:
     name: Publish GitHub Release
-    needs: [binaries, container]
-    runs-on: ubuntu-latest
+    needs: [build-binary-linux, build-binary-macos, container-merge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -183,6 +336,7 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
+          test "$(ls -1 mast-*.tar.gz | wc -l)" -eq 3
           LC_ALL=C sort -k2 *.sha256 > SHA256SUMS.txt
           rm -f *.sha256
           sha256sum -c SHA256SUMS.txt
@@ -190,6 +344,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: dist/*
           body: |
@@ -202,5 +357,9 @@ jobs:
             ### Verify binary checksums
 
             ```sh
-            sha256sum -c SHA256SUMS.txt
+            # Linux
+            sha256sum --ignore-missing -c SHA256SUMS.txt
+
+            # macOS
+            shasum -a 256 --ignore-missing -c SHA256SUMS.txt
             ```
