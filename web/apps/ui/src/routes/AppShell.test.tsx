@@ -281,9 +281,11 @@ describe("AppShell expanding sidebar", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/could not log out: service unavailable/i);
     expect(screen.getByText("All Services view")).toBeInTheDocument();
+    const retryBtn = within(alert).getByRole("button", { name: "Retry" });
+    expect(document.activeElement).toBe(retryBtn);
 
     fail = false;
-    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await userEvent.click(retryBtn);
     expect(await screen.findByText("Login view")).toBeInTheDocument();
   });
 });

@@ -23,8 +23,16 @@ export function useLogout() {
       await auth?.refresh();
       nav("/login", { replace: true });
     } catch (e) {
-      const next = auth ? await auth.refresh() : null;
-      if (next && !next.authenticated) {
+      // Probe authStatus directly so an offline failure keeps this page and its Retry button mounted.
+      let confirmedOut = false;
+      try {
+        const next = await api.authStatus();
+        confirmedOut = !next.authenticated;
+      } catch {
+        confirmedOut = false;
+      }
+      if (confirmedOut) {
+        await auth?.refresh();
         nav("/login", { replace: true });
         return;
       }

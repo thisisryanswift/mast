@@ -131,6 +131,7 @@ function ShellLayout() {
   const [moreOpen, setMoreOpen] = useState(false);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreSheetRef = useRef<HTMLElement | null>(null);
+  const logoutRetryRef = useRef<HTMLButtonElement | null>(null);
   const { vaults = [], markLocked } = useVaults();
   const isAdmin = auth.status?.user?.role === "admin";
   const navGroups = useMemo(
@@ -169,6 +170,12 @@ function ShellLayout() {
     setMoreOpen(false);
     clearLogoutError();
   }, [loc.pathname, loc.search, clearLogoutError]);
+
+  useEffect(() => {
+    if (!logoutError) return;
+    logoutRetryRef.current?.scrollIntoView?.({ block: "center" });
+    logoutRetryRef.current?.focus();
+  }, [logoutError]);
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -399,6 +406,7 @@ function ShellLayout() {
                 <span>{logoutError}</span>
                 <div className="flex shrink-0 items-center gap-1.5">
                   <Button
+                    ref={logoutRetryRef}
                     size="sm"
                     variant="ghost"
                     loading={loggingOut}

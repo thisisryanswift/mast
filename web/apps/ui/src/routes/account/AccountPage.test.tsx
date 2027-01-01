@@ -244,4 +244,28 @@ describe("AccountPage Admiralty Ledger", () => {
     await userEvent.click(logoutBtn);
     expect(await screen.findByRole("heading", { name: /sign in/i })).toBeInTheDocument();
   });
+
+  it("keeps /account and its Log out retry button mounted when MAST is completely unreachable", async () => {
+    let offline = false;
+    const api = baseAccountApi({
+      authStatus: async () => {
+        if (offline) throw new Error("Failed to fetch");
+        return authStatus({ authenticated: true, user: user() });
+      },
+      logout: async () => {
+        throw new Error("Failed to fetch");
+      },
+    });
+    renderWithAuth(<AppRoutes />, api, "/account", "/*");
+    expect(await screen.findByRole("heading", { name: "Account & Security" })).toBeInTheDocument();
+
+    offline = true;
+    const prefs = screen.getByRole("heading", { name: /preferences/i }).closest("section")!;
+    const logoutBtn = within(prefs).getByRole("button", { name: "Log out" });
+    await userEvent.click(logoutBtn);
+
+    expect(await within(prefs).findByRole("alert")).toHaveTextContent(/could not log out: failed to fetch/i);
+    expect(screen.getByRole("heading", { name: "Account & Security" })).toBeInTheDocument();
+    expect(logoutBtn).toBeEnabled();
+  });
 });

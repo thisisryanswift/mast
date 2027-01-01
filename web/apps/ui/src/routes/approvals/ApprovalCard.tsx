@@ -490,7 +490,10 @@ export function ApprovalCard({
         {actionable && lockedByHand && (
           <div className="flex flex-wrap items-center gap-3 rounded-sm border border-ask/45 bg-ask/10 p-3.5">
             <p className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium text-ask-ink">
-              <Lock className="h-4 w-4 shrink-0" aria-hidden /> Vault “{a.vault_slug}” was locked by hand. Unlock it to approve.
+              <Lock className="h-4 w-4 shrink-0" aria-hidden />
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                Vault “{a.vault_slug}” was locked by hand. Unlock it to approve.
+              </span>
             </p>
             <Button className="min-h-11 md:min-h-0" loading={busy === "unlock"} disabled={!!busy} onClick={unlock}>
               Unlock Vault
@@ -506,8 +509,9 @@ export function ApprovalCard({
             }}
             className="flex flex-col gap-2.5 rounded-sm border border-ask/45 bg-ask/10 p-3.5"
           >
-            <p className="flex items-center gap-2 text-sm font-medium text-ask-ink">
-              <Lock className="h-4 w-4 shrink-0" aria-hidden /> Vault “{a.vault_slug}” is locked
+            <p className="flex min-w-0 items-center gap-2 text-sm font-medium text-ask-ink">
+              <Lock className="h-4 w-4 shrink-0" aria-hidden />
+              <span className="min-w-0 [overflow-wrap:anywhere]">Vault “{a.vault_slug}” is locked</span>
             </p>
             <Field label={passwordLabel}>
               {(id) => (
@@ -540,7 +544,7 @@ export function ApprovalCard({
             {showManageLink && inRouter && (
               <Link
                 to={grantHref}
-                className="mt-1 inline-block text-xs font-medium underline underline-offset-4 hover:opacity-80"
+                className="mt-1 inline-flex min-h-11 items-center text-xs font-medium underline underline-offset-4 hover:opacity-80 md:min-h-6"
               >
                 Manage Grant / Revoke →
               </Link>

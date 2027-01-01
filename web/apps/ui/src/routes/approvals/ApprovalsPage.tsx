@@ -181,16 +181,19 @@ function PendingInbox() {
       )}
     >
       <span className="min-w-0 font-medium">{receipt.text}</span>
-      <span className="flex shrink-0 items-center gap-3 text-xs">
+      <span className="flex shrink-0 items-center gap-2 text-xs">
         {receipt.manageHref && (
-          <Link to={receipt.manageHref} className="font-medium underline underline-offset-4 hover:opacity-80">
+          <Link
+            to={receipt.manageHref}
+            className="inline-flex min-h-11 items-center px-1 font-medium underline underline-offset-4 hover:opacity-80 md:min-h-6"
+          >
             Manage Grant / Revoke
           </Link>
         )}
         <button
           type="button"
           onClick={() => setReceipt(null)}
-          className="font-medium underline underline-offset-4 hover:opacity-80"
+          className="inline-flex min-h-11 min-w-11 items-center justify-center px-1 font-medium underline underline-offset-4 hover:opacity-80 md:min-h-6 md:min-w-0"
         >
           Dismiss
         </button>
