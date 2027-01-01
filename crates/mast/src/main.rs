@@ -1018,37 +1018,39 @@ async fn demo_upstream(bind: SocketAddr, ntfy_bind: SocketAddr) -> Result<(), St
 }
 
 /// Probes the public health endpoint. No session, token or password is read or sent, and errors
-/// never repeat the response.
+/// never repeat the response. Output names only the origin: a path prefix may hold a proxy's
+/// token, and health output ends up in logs.
 async fn health(args: HealthArgs) -> Result<(), String> {
     let base = ServerUrl::parse(&args.url)?;
+    let origin = base.url().origin().ascii_serialization();
     let response = session::http_client(&base)?
         .get(format!("{base}/api/v1/health"))
         .timeout(Duration::from_secs(args.timeout_secs))
         .send()
         .await
         .map_err(|e| match e.is_timeout() {
-            true => format!("{base} did not answer within {}s", args.timeout_secs),
-            false => format!("could not reach {base}: {}", e.without_url()),
+            true => format!("{origin} did not answer within {}s", args.timeout_secs),
+            false => format!("could not reach {origin}: {}", e.without_url()),
         })?;
     let status = response.status();
     if status != reqwest::StatusCode::OK {
-        return Err(format!("{base} is unhealthy: HTTP {}", status.as_u16()));
+        return Err(format!("{origin} is unhealthy: HTTP {}", status.as_u16()));
     }
     let body: serde_json::Value = response.json().await.map_err(|e| match e.is_timeout() {
-        true => format!("{base} did not answer within {}s", args.timeout_secs),
-        false => format!("{base} did not return a MAST health response"),
+        true => format!("{origin} did not answer within {}s", args.timeout_secs),
+        false => format!("{origin} did not return a MAST health response"),
     })?;
     if body["status"] != "ok" {
-        return Err(format!("{base} is unhealthy: its status is not \"ok\""));
+        return Err(format!("{origin} is unhealthy: its status is not \"ok\""));
     }
     let version = body["version"].as_str();
     if args.json {
         return terminal::emit_json(
-            &serde_json::json!({ "status": "ok", "url": base.as_str(), "version": version }),
+            &serde_json::json!({ "status": "ok", "url": origin, "version": version }),
         );
     }
     let version = version.unwrap_or("unknown version");
-    println!("{base} is healthy ({})", terminal::printable(version));
+    println!("{origin} is healthy ({})", terminal::printable(version));
     Ok(())
 }
 

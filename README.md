@@ -97,7 +97,7 @@ From a clone of this repository, build and start the included [`docker-compose.y
 docker compose up -d --build
 ```
 
-To run the published image instead, replace `image: localhost/mast:latest` with `image: ghcr.io/thisisryanswift/mast:v1.0.0`, remove the `build:` block, and run `docker compose up -d`. Then open [http://localhost:8443](http://localhost:8443).
+To run the published image instead, replace `image: localhost/mast:latest` with `image: ghcr.io/thisisryanswift/mast:v1.0.1` or newer, remove the `build:` block, and run `docker compose up -d`. To pin `v1.0.0`, which has no `mast health` command, remove the `healthcheck:` block too; otherwise Compose reports the container as unhealthy. Then open [http://localhost:8443](http://localhost:8443).
 
 </details>
 
@@ -377,7 +377,7 @@ See [`SECURITY.md`](SECURITY.md) for vulnerability reporting and cryptographic d
 OneCLI, Infisical Agent Vault, and MAST all broker calls, so an agent can use a credential without receiving it. This comparison reflects their public docs as of January 2027.
 
 - **[OneCLI](https://github.com/onecli/onecli)** is an Apache-2.0 credential gateway for agents. It has ready-made connections for about 75 apps, setup guides for many agents and sandboxes, and Postgres support, and it can read keys from Bitwarden or 1Password. Each tool can be allowed, blocked, or held for approval, including HTTP API calls. Those permissions are set on a service and apply to every agent session that uses it. The self-hosted edition is for one person; teams use OneCLI Cloud.
-- **[Infisical](https://github.com/Infisical/infisical)** is a broader security platform with secrets management, certificates, and privileged access. Its core is MIT-licensed, and its enterprise code has a separate license. Its [Agent Vault](https://infisical.com/docs/documentation/platform/agent-vault/overview) brokers access to HTTP APIs, MCP servers, databases, and SSH servers, with limits on methods, paths, and tools. Hooks let your own server allow or refuse each call, and you can build an approval step on them. Self-hosting Agent Vault needs no license key.
+- **[Infisical](https://github.com/Infisical/infisical)** is a broader security platform with secrets management, certificates, and privileged access. Its core is MIT-licensed, and its enterprise code has a separate license. Its [Agent Vault](https://infisical.com/docs/documentation/platform/agent-vault/overview) brokers access to HTTP APIs, MCP servers, databases, and SSH servers, with limits on methods, paths, and tools. Hooks can check HTTP and MCP requests and each new database or SSH connection. You can use them to require approval. Self-hosting Agent Vault needs no license key.
 - **MAST** is a single self-hosted binary that stores its data in SQLite and supports multiple Users. Each Grant has its own Policy Rules, so two Agents can have different access to the same Service. Approval Requests for MCP calls and login checkouts are built in. Each Vault has its own Vault Key and Vault Lock Policy, and Recovery Kits use hybrid post-quantum encryption.
 
 Consider OneCLI for its app catalog or hosted service, and Infisical to manage agent access alongside secrets and infrastructure access. MAST has no hosted service, app catalog, or database brokering, and its HTTP proxy cannot hold a call for approval.

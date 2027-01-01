@@ -452,6 +452,6 @@ jobs:
             ### Verify build provenance
 
             ```sh
-            gh attestation verify mast-${{ github.ref_name }}-<target>.tar.gz --repo ${{ github.repository }}
+            gh attestation verify mast-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz --repo ${{ github.repository }}
             gh attestation verify oci://ghcr.io/${{ github.repository }}:${{ github.ref_name }} --repo ${{ github.repository }}
             ```

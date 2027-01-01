@@ -99,6 +99,52 @@ async fn anything_but_200_with_status_ok_is_unhealthy_and_never_echoed() {
 }
 
 #[tokio::test]
+async fn a_path_prefix_is_probed_but_never_printed() {
+    const BODY: &str = r#"{"status":"ok","version":"1.2.3"}"#;
+    let origin = serve(
+        Router::new()
+            .route("/good/leak-me/api/v1/health", get(|| async { BODY }))
+            .route(
+                "/garbled/leak-me/api/v1/health",
+                get(|| async { "not JSON" }),
+            )
+            .route(
+                "/down/leak-me/api/v1/health",
+                get(|| async { r#"{"status":"down"}"# }),
+            )
+            .route(
+                "/slow/leak-me/api/v1/health",
+                get(|| async { tokio::time::sleep(Duration::from_secs(60)).await }),
+            ),
+    )
+    .await;
+    for (base, expected) in [
+        (format!("{origin}/good/leak-me"), None),
+        (format!("{origin}/missing/leak-me"), Some("HTTP 404")),
+        (format!("{origin}/garbled/leak-me"), Some("did not return")),
+        (format!("{origin}/down/leak-me"), Some("status is not")),
+        (format!("{origin}/slow/leak-me"), Some("within 1s")),
+        ("http://127.0.0.1:1/leak-me".into(), Some("could not reach")),
+    ] {
+        for args in [
+            &["--timeout-secs", "1"][..],
+            &["--timeout-secs=1", "--json"],
+        ] {
+            let out = health(&base, args).await;
+            assert!(
+                !out.stdout.contains("leak-me") && !out.stderr.contains("leak-me"),
+                "the path prefix was printed"
+            );
+            assert_eq!(out.success, expected.is_none(), "{}", out.stderr);
+            match expected {
+                Some(expected) => assert!(out.stderr.contains(expected), "{}", out.stderr),
+                None => assert!(out.stdout.contains(&origin), "{}", out.stdout),
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn redirects_are_not_followed() {
     let healthy = serve_health(StatusCode::OK, r#"{"status":"ok"}"#).await;
     let location = format!("{healthy}/api/v1/health");
