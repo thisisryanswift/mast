@@ -113,7 +113,8 @@ function ShellLayout() {
   const inMore = Boolean(activeMoreItem);
 
   const inVaults = loc.pathname === "/vaults" || loc.pathname.startsWith("/vaults/");
-  const inApprovals = loc.pathname === "/approvals" || loc.pathname.startsWith("/approve/");
+  const isApproveDetail = loc.pathname.startsWith("/approve/");
+  const inApprovals = loc.pathname === "/approvals" || isApproveDetail;
 
   const closeMore = (restoreFocus = false) => {
     setMoreOpen(false);
@@ -189,7 +190,11 @@ function ShellLayout() {
   };
 
   return (
-    <div data-mast-shell className="flex min-h-dvh">
+    <div
+      data-mast-shell
+      data-focused-detail={isApproveDetail ? "true" : undefined}
+      className="flex min-h-dvh"
+    >
       {/* Desktop sidebar */}
       <aside className="sticky top-0 hidden h-dvh w-56 shrink-0 flex-col border-r border-border/70 bg-surface px-3 py-5 md:flex">
         <div className="pb-5">
@@ -320,9 +325,9 @@ function ShellLayout() {
         </div>
       </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className={cn("flex min-w-0 flex-1 flex-col", isApproveDetail && "min-h-0")}>
         {/* Mobile top bar (desktop uses the sidebar) */}
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-1.5 border-b border-border/70 bg-bg/95 px-3 backdrop-blur-xs sm:gap-2 sm:px-6 md:hidden">
+        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-1.5 border-b border-border/70 bg-bg/95 px-3 backdrop-blur-xs sm:gap-2 sm:px-6 md:hidden">
           <Link
             to="/approvals"
             aria-label="MAST home"
@@ -361,7 +366,14 @@ function ShellLayout() {
           </Button>
         </header>
 
-        <main className="mx-auto w-full max-w-5xl flex-1 px-4 pt-4 pb-[calc(4.75rem+env(safe-area-inset-bottom))] sm:px-8 md:pt-8 md:pb-12">
+        <main
+          className={cn(
+            "mx-auto w-full max-w-5xl flex-1 px-4 sm:px-8 md:pt-8 md:pb-12",
+            isApproveDetail
+              ? "flex min-h-0 flex-col pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+              : "pt-4 pb-[calc(4.75rem+env(safe-area-inset-bottom))]",
+          )}
+        >
           <Outlet />
         </main>
       </div>
@@ -414,55 +426,57 @@ function ShellLayout() {
         </>
       )}
 
-      {/* Mobile bottom nav (5 spacious slots) */}
-      <nav
-        aria-label="Mobile"
-        className="pb-safe fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-border bg-surface md:hidden"
-      >
-        {MOBILE_PRIMARY.map(({ to, label, icon: Icon }) => (
-          <NavLink
-            key={to}
-            to={to}
-            aria-label={to === "/approvals" && count > 0 ? `${label} (${count} pending)` : undefined}
-            className={({ isActive }) => {
-              const active = isActive || (to === "/approvals" && inApprovals);
-              return cn(
-                "relative flex min-h-13 flex-col items-center justify-center gap-0.5 pt-1.5 text-[11px] font-medium transition-colors",
-                active ? "text-fg [&>svg]:text-accent" : "text-muted",
-              );
-            }}
-          >
-            <Icon className="h-5 w-5" aria-hidden />
-            {label}
-            {to === "/approvals" && count > 0 && (
-              <span
-                aria-hidden
-                className="absolute right-[22%] top-1 rounded-sm bg-ask-fill px-1 font-mono text-[10px] font-medium text-on-ask-fill"
-              >
-                {count}
-              </span>
-            )}
-          </NavLink>
-        ))}
-        <button
-          ref={moreBtnRef}
-          type="button"
-          aria-expanded={moreOpen}
-          aria-controls="mobile-more-menu"
-          aria-label={activeMoreItem ? `More (current: ${activeMoreItem.label})` : undefined}
-          onClick={() => (moreOpen ? closeMore(false) : setMoreOpen(true))}
-          className={cn(
-            "relative flex min-h-13 flex-col items-center justify-center gap-0.5 pt-1.5 text-[11px] font-medium transition-colors",
-            moreOpen || inMore ? "text-fg [&>svg]:text-accent" : "text-muted",
-          )}
+      {/* Mobile bottom nav (5 spacious slots; hidden on focused /approve/:id detail screen) */}
+      {!isApproveDetail && (
+        <nav
+          aria-label="Mobile"
+          className="pb-safe fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-border bg-surface md:hidden"
         >
-          <Ellipsis className="h-5 w-5" aria-hidden />
-          More
-          {inMore && !moreOpen && (
-            <span aria-hidden className="absolute right-[30%] top-1.5 h-1.5 w-1.5 rounded-full bg-accent" />
-          )}
-        </button>
-      </nav>
+          {MOBILE_PRIMARY.map(({ to, label, icon: Icon }) => (
+            <NavLink
+              key={to}
+              to={to}
+              aria-label={to === "/approvals" && count > 0 ? `${label} (${count} pending)` : undefined}
+              className={({ isActive }) => {
+                const active = isActive || (to === "/approvals" && inApprovals);
+                return cn(
+                  "relative flex min-h-13 flex-col items-center justify-center gap-0.5 pt-1.5 text-[11px] font-medium transition-colors",
+                  active ? "text-fg [&>svg]:text-accent" : "text-muted",
+                );
+              }}
+            >
+              <Icon className="h-5 w-5" aria-hidden />
+              {label}
+              {to === "/approvals" && count > 0 && (
+                <span
+                  aria-hidden
+                  className="absolute right-[22%] top-1 rounded-sm bg-ask-fill px-1 font-mono text-[10px] font-medium text-on-ask-fill"
+                >
+                  {count}
+                </span>
+              )}
+            </NavLink>
+          ))}
+          <button
+            ref={moreBtnRef}
+            type="button"
+            aria-expanded={moreOpen}
+            aria-controls="mobile-more-menu"
+            aria-label={activeMoreItem ? `More (current: ${activeMoreItem.label})` : undefined}
+            onClick={() => (moreOpen ? closeMore(false) : setMoreOpen(true))}
+            className={cn(
+              "relative flex min-h-13 flex-col items-center justify-center gap-0.5 pt-1.5 text-[11px] font-medium transition-colors",
+              moreOpen || inMore ? "text-fg [&>svg]:text-accent" : "text-muted",
+            )}
+          >
+            <Ellipsis className="h-5 w-5" aria-hidden />
+            More
+            {inMore && !moreOpen && (
+              <span aria-hidden className="absolute right-[30%] top-1.5 h-1.5 w-1.5 rounded-full bg-accent" />
+            )}
+          </button>
+        </nav>
+      )}
 
       <PanicLockDialog open={panicOpen} onClose={() => setPanicOpen(false)} onLocked={markLocked} />
     </div>

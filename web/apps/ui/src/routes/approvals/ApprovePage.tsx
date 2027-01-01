@@ -27,24 +27,26 @@ export function ApprovePage() {
   const nextPending = otherPending[0] ?? null;
 
   return (
-    <div>
-      <div className="-mt-2 mb-0.5 flex flex-wrap items-center justify-between gap-2 md:mt-0 md:mb-3">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="mb-1.5 flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 md:mb-4 md:gap-y-3">
         <Link
           to={backTo}
-          className="inline-flex min-h-11 items-center gap-1 py-1 text-sm text-muted hover:text-fg md:min-h-0 md:py-0 md:text-xs"
+          className="inline-flex min-h-11 items-center gap-1 py-1 text-sm text-muted hover:text-fg md:order-1 md:min-h-0 md:py-0 md:text-xs"
         >
           <ChevronLeft className="h-3.5 w-3.5 shrink-0" aria-hidden /> {fromTab === "history" ? "History" : "Approvals"}
         </Link>
         {nextPending && (
           <Link
             to={`/approve/${encodeURIComponent(nextPending.id)}`}
-            className="inline-flex min-h-11 items-center gap-1 py-1 text-sm font-medium text-accent underline-offset-4 hover:underline md:min-h-0 md:py-0 md:text-xs"
+            className="inline-flex min-h-11 items-center gap-1 py-1 text-sm font-medium text-accent underline-offset-4 hover:underline md:order-2 md:min-h-0 md:py-0 md:text-xs"
           >
             Next pending ({moreCount} more) <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden />
           </Link>
         )}
+        <h1 className="font-display text-[20px] font-normal leading-none text-muted md:order-3 md:w-full md:text-[32px] md:text-fg">
+          Approval Request
+        </h1>
       </div>
-      <h1 className="mb-2 font-display text-[22px] font-normal leading-none text-fg sm:mb-4 sm:text-[32px]">Approval Request</h1>
       {/* Nothing of one request may stay on the page of another, least of all its buttons. */}
       <OneApproval key={id} id={id} onDecided={() => void approvals?.refresh()} />
     </div>
@@ -129,6 +131,7 @@ function OneApproval({ id, onDecided }: { id: string; onDecided?: () => void }) 
     <ApprovalCard
       approval={approval}
       sharedVault={shared.has(approval.vault_id)}
+      focusedSheet
       eager
       onDecided={onDecided}
       onExpired={() => setData((a) => a && withoutArgs(a))}

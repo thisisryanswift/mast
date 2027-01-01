@@ -106,7 +106,7 @@ describe("AppShell expanding sidebar", () => {
     expect(history).not.toHaveAttribute("aria-current");
   });
 
-  it("keeps Approvals active and expanded on /approve/:id", async () => {
+  it("keeps desktop Approvals active and expanded on /approve/:id while hiding the mobile bottom nav for focused review", async () => {
     renderApp("/approve/01APPROVAL");
     expect(await screen.findByText("Approval detail view")).toBeInTheDocument();
     const nav = screen.getByRole("navigation", { name: "Primary" });
@@ -115,8 +115,7 @@ describe("AppShell expanding sidebar", () => {
     expect(within(nav).getByRole("link", { name: "Inbox" })).toHaveAttribute("aria-current", "page");
     expect(within(nav).getByRole("link", { name: "History" })).toBeInTheDocument();
     expect(within(nav).getByRole("link", { name: "Notification Channels" })).toBeInTheDocument();
-    const mobile = screen.getByRole("navigation", { name: "Mobile" });
-    expect(within(mobile).getByRole("link", { name: "Approvals" }).className).toContain("text-fg");
+    expect(screen.queryByRole("navigation", { name: "Mobile" })).not.toBeInTheDocument();
   });
 
   it("orders Option A nav groups, makes MAST wordmarks link to /approvals, and toggles mobile More navigation", async () => {

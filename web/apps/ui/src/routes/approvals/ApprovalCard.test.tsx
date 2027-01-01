@@ -171,4 +171,52 @@ describe("ApprovalCard (editorial warrant)", () => {
     await userEvent.click(approve);
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "approve_once" });
   });
+
+  describe("mobile single-row decision bar (3B)", () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    function stubMobileViewport() {
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: query === "(max-width: 767px)",
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }));
+    }
+
+    it("renders Deny, More, and Approve Once in order, opens Leases and Promote from More, and closes on Escape", async () => {
+      stubMobileViewport();
+      const api = decideStub("approved", { lease_id: "01LEASE" });
+      renderWithApi(<ApprovalCard approval={approval()} />, api);
+
+      const deny = screen.getByRole("button", { name: /^deny$/i });
+      const more = screen.getByRole("button", { name: /^more$/i });
+      const approve = screen.getByRole("button", { name: /^approve once$/i });
+      expect(deny.compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(more.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.queryByRole("menuitem", { name: /lease 15m/i })).not.toBeInTheDocument();
+
+      await userEvent.click(more);
+      const menu = screen.getByRole("menu", { name: "More approval options" });
+      const lease15 = within(menu).getByRole("menuitem", { name: /lease 15m/i });
+      expect(document.activeElement).toBe(lease15);
+
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(more);
+
+      await userEvent.click(more);
+      await userEvent.click(screen.getByRole("menuitem", { name: /promote to allow/i }));
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+      const dialog = screen.getByRole("dialog", { name: "Promote to Allow?" });
+      await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+      await userEvent.click(more);
+      await userEvent.click(screen.getByRole("menuitem", { name: /lease 15m/i }));
+      expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", {
+        decision: "approve_lease",
+        lease_ttl_seconds: 900,
+      });
+    });
+  });
 });

@@ -132,13 +132,19 @@
     accent-color: var(--color-accent);
   }
   @media (max-width: 767px) {
-    html:has([data-mast-shell]) {
+    html:has([data-mast-shell]:not([data-focused-detail])) {
       scroll-padding-block-end: calc(5.25rem + env(safe-area-inset-bottom));
       scroll-padding-block-start: 4.5rem;
     }
-    [data-mast-shell] main :is(a, button, input, select, textarea, summary, [tabindex]) {
+    [data-mast-shell]:not([data-focused-detail]) main :is(a, button, input, select, textarea, summary, [tabindex]) {
       scroll-margin-bottom: calc(5.25rem + env(safe-area-inset-bottom));
       scroll-margin-top: 4.5rem;
+    }
+  }
+  @media (max-width: 767px) and (min-height: 600px) {
+    [data-mast-shell][data-focused-detail="true"] {
+      height: 100dvh;
+      overflow: hidden;
     }
   }
   @media (min-width: 768px) {

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router-dom";
-import { ArrowUpRight, Check, ChevronDown, Hash, Lock, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, ChevronUp, Hash, Lock, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input, Field } from "@/components/ui/input";
@@ -20,6 +20,25 @@ import { listedState, readArgs, reconcile, withoutArgs, type Loaded } from "./ex
 
 /** Shared by all cards, so that multiple mounts do not ask for everything at once. */
 const enqueueDetail = createRequestQueue(4);
+
+const MOBILE_QUERY = "(max-width: 767px)";
+
+function useIsMobile(): boolean {
+  const [mobile, setMobile] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(MOBILE_QUERY).matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia(MOBILE_QUERY);
+    const onChange = (e: MediaQueryListEvent) => setMobile(e.matches);
+    setMobile(mql.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+  return mobile;
+}
 
 export const LEASE_OPTIONS = [
   { label: "15m", seconds: 900 },
@@ -55,6 +74,7 @@ export function ApprovalCard({
   onExpired,
   sharedVault = false,
   variant = "plate",
+  focusedSheet = false,
   detailHref,
   suppressReceipt = false,
   eager = false,
@@ -67,6 +87,8 @@ export function ApprovalCard({
   sharedVault?: boolean;
   /** `"embedded"` omits the outer `.plate` frame when seated inside the Inbox single-focus shell. */
   variant?: "plate" | "embedded";
+  /** Full-height mobile sheet on `/approve/:id`: body scrolls internally while the decision bar stays docked. */
+  focusedSheet?: boolean;
   /** Optional link to the standalone `/approve/:id` page when rendered inside the Inbox. */
   detailHref?: string;
   /** Suppresses the inline decision receipt when the parent Inbox displays a dismissible banner. */
@@ -76,13 +98,20 @@ export function ApprovalCard({
 }) {
   const api = useApi();
   const inRouter = useInRouterContext();
+  const isMobile = useIsMobile();
   const now = useNow();
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{ response: DecideResponse; info: DecisionReceiptInfo } | null>(null);
   const [hashOpen, setHashOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [promoteOpen, setPromoteOpen] = useState(false);
+  const [hasMoreBelow, setHasMoreBelow] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuId = useId();
 
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -130,6 +159,7 @@ export function ApprovalCard({
   useEffect(() => {
     if (!expired) return;
     setLoaded(null);
+    setMoreOpen(false);
     setPromoteOpen(false);
     setResult((r) => r && { ...r, response: { ...r.response, approval: withoutArgs(r.response.approval) } });
     onExpired?.(approval.id);
@@ -144,6 +174,69 @@ export function ApprovalCard({
   /** Nobody can approve what they were not shown. */
   const reviewable = args.status === "exact" && !displayFailed;
   const cannotApprove = !!busy || !reviewable || lockedByHand;
+
+  const closeMore = useCallback((restoreFocus = false) => {
+    setMoreOpen(false);
+    if (restoreFocus) moreBtnRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!isMobile || !actionable || result || cannotApprove) setMoreOpen(false);
+  }, [isMobile, actionable, result, cannotApprove]);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const menu = moreMenuRef.current;
+    const items = menu ? Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])')) : [];
+    items[0]?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMore(true);
+        return;
+      }
+      if (e.key === "Tab") {
+        setMoreOpen(false);
+        return;
+      }
+      if (!items.length) return;
+      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        items[(idx + 1 + items.length) % items.length]?.focus();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        items[(idx - 1 + items.length) % items.length]?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [moreOpen, closeMore]);
+
+  useEffect(() => {
+    if (!focusedSheet) {
+      setHasMoreBelow(false);
+      return;
+    }
+    const el = bodyRef.current;
+    if (!el) return;
+    const check = () => {
+      setHasMoreBelow(el.scrollHeight - el.clientHeight - el.scrollTop > 4);
+    };
+    check();
+    el.addEventListener("scroll", check, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(check) : null;
+    ro?.observe(el);
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(check) : null;
+    mo?.observe(el, { childList: true, subtree: true, characterData: true });
+    window.addEventListener("resize", check);
+    return () => {
+      el.removeEventListener("scroll", check);
+      ro?.disconnect();
+      mo?.disconnect();
+      window.removeEventListener("resize", check);
+    };
+  }, [focusedSheet, a.id, args.status]);
   const remainingMs = a.expires_at - now;
   const holdMs = a.hold_until ? a.hold_until - now : 0;
   const passwordLabel = sharedVault
@@ -229,9 +322,18 @@ export function ApprovalCard({
     <article
       ref={card}
       aria-label={`Approval request ${plainLabel(a.capability)}`}
-      className={cn(variant === "plate" ? "plate" : "flex min-w-0 flex-col bg-surface")}
+      className={cn(
+        variant === "plate" ? "plate" : "flex min-w-0 flex-col bg-surface",
+        focusedSheet && "flex min-h-0 flex-1 flex-col md:flex-none",
+      )}
     >
-      <div className="flex flex-col gap-2.5 p-3.5 sm:gap-5 sm:p-6">
+      <div
+        ref={bodyRef}
+        className={cn(
+          "flex flex-col gap-2.5 p-3.5 sm:gap-5 sm:p-6",
+          focusedSheet && "min-h-0 flex-1 overflow-y-auto overscroll-y-contain md:flex-none md:overflow-visible",
+        )}
+      >
         {/* Editorial header — mirrors Vaults & Services */}
         <div className="flex flex-col gap-1">
           {displayStatus !== "pending" && (
@@ -429,63 +531,165 @@ export function ApprovalCard({
         )}
       </div>
 
-      {/* Decision bar: sticky on desktop (compact single row), natural flow on mobile so full args stay unobstructed */}
+      {/* Decision bar: compact 3-button row with upward More menu on mobile; flat 5-button row on desktop */}
       {actionable && !result && (
         <div
           className={cn(
-            "border-t border-border bg-surface/95 px-4 py-3 backdrop-blur-xs sm:px-6 sm:py-3.5",
+            "relative shrink-0 border-t border-border bg-surface/95 px-2.5 py-2.5 transition-[box-shadow,border-color] sm:px-6 sm:py-3.5 md:backdrop-blur-xs",
             variant === "embedded" && "md:sticky md:bottom-0 md:z-10",
+            focusedSheet && hasMoreBelow && "border-border-strong shadow-[0_-8px_16px_-10px_rgb(23_25_27/0.35)] md:border-border md:shadow-none",
+            moreOpen && "z-40",
           )}
         >
-          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
-            <Button
-              variant="success"
-              size="md"
-              className={cn("min-h-11 md:min-h-0", needsPassword ? "col-span-2 sm:col-span-1" : "col-span-1")}
-              loading={busy === "approve_once"}
-              disabled={cannotApprove}
-              onClick={() => decide("approve_once")}
-            >
-              <Check className="h-4 w-4 shrink-0" aria-hidden /> {approveVerb} Once
-            </Button>
-            <Button
-              variant="danger"
-              size="md"
-              className={cn(
-                "min-h-11 sm:order-5 sm:ml-auto md:min-h-0",
-                needsPassword ? "col-span-2 sm:col-span-1" : "col-span-1",
+          {isMobile ? (
+            <>
+              {moreOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40 bg-scrim/40"
+                    aria-hidden="true"
+                    onClick={() => closeMore(true)}
+                  />
+                  <div
+                    ref={moreMenuRef}
+                    id={moreMenuId}
+                    role="menu"
+                    aria-label="More approval options"
+                    className="absolute inset-x-2.5 bottom-[calc(100%+0.5rem)] z-50 flex flex-col gap-0.5 rounded-sm border border-border-strong bg-surface p-1.5 shadow-lg"
+                  >
+                    <div className="border-b border-border/60 px-2.5 pb-1.5 pt-1 text-[11px] font-medium uppercase tracking-[0.08em] text-muted">
+                      Broader approval scope
+                    </div>
+                    {LEASE_OPTIONS.map((o) => (
+                      <button
+                        key={o.seconds}
+                        type="button"
+                        role="menuitem"
+                        disabled={cannotApprove}
+                        onClick={() => {
+                          setMoreOpen(false);
+                          void decide("approve_lease", o.seconds);
+                        }}
+                        className="flex min-h-11 w-full flex-col items-start justify-center rounded-sm px-2.5 py-2 text-left transition-colors hover:bg-surface-2 focus-visible:bg-surface-2 disabled:opacity-50"
+                      >
+                        <span className="text-sm font-medium text-fg">Lease {o.label}</span>
+                        <span className="text-xs text-muted">
+                          Approve now and auto-approve this capability for {o.label === "15m" ? "15 minutes" : "1 hour"}
+                        </span>
+                      </button>
+                    ))}
+                    <div className="my-0.5 border-t border-border/60" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={cannotApprove}
+                      onClick={() => {
+                        setMoreOpen(false);
+                        openPromote();
+                      }}
+                      className="flex min-h-11 w-full flex-col items-start justify-center rounded-sm px-2.5 py-2 text-left transition-colors hover:bg-surface-2 focus-visible:bg-surface-2 disabled:opacity-50"
+                    >
+                      <span className="text-sm font-medium text-ask-ink">Promote to Allow…</span>
+                      <span className="text-xs text-muted">
+                        Permanently change the Policy Rule to allow (confirms first)
+                      </span>
+                    </button>
+                  </div>
+                </>
               )}
-              loading={busy === "deny"}
-              disabled={!!busy}
-              onClick={() => decide("deny")}
-            >
-              <X className="h-4 w-4 shrink-0" aria-hidden /> Deny
-            </Button>
-            {LEASE_OPTIONS.map((o) => (
+              <div className="relative z-50 flex items-center gap-1.5 sm:gap-2">
+                <Button
+                  variant="danger"
+                  size="md"
+                  className="min-h-11 min-w-0 flex-1 gap-1.5 px-2.5 text-[13px] sm:text-sm"
+                  loading={busy === "deny"}
+                  disabled={!!busy}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void decide("deny");
+                  }}
+                >
+                  <X className="h-4 w-4 shrink-0" aria-hidden /> Deny
+                </Button>
+                <Button
+                  ref={moreBtnRef}
+                  variant="secondary"
+                  size="md"
+                  className={cn(
+                    "min-h-11 shrink-0 gap-1 px-2.5 text-[13px] sm:text-sm",
+                    moreOpen && "border-accent bg-accent text-accent-fg hover:bg-accent/90 hover:text-accent-fg",
+                  )}
+                  aria-haspopup="menu"
+                  aria-expanded={moreOpen}
+                  aria-controls={moreOpen ? moreMenuId : undefined}
+                  loading={busy?.startsWith("approve_lease:") ?? false}
+                  disabled={cannotApprove}
+                  onClick={() => setMoreOpen((open) => !open)}
+                >
+                  More
+                  <ChevronUp className={cn("h-3.5 w-3.5 shrink-0 transition-transform", moreOpen && "rotate-180")} aria-hidden />
+                </Button>
+                <Button
+                  variant="success"
+                  size="md"
+                  className="min-h-11 min-w-fit flex-1 gap-1.5 px-2.5 text-[13px] sm:text-sm"
+                  loading={busy === "approve_once"}
+                  disabled={cannotApprove}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void decide("approve_once");
+                  }}
+                >
+                  <Check className="h-4 w-4 shrink-0" aria-hidden /> {needsPassword ? "Unlock & Approve" : "Approve Once"}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
               <Button
-                key={o.seconds}
-                variant="secondary"
+                variant="success"
                 size="md"
-                className="min-h-11 sm:order-2 md:min-h-0"
-                title={`Approve this call and auto-approve future calls to this capability for ${o.label}`}
-                loading={busy === `approve_lease:${o.seconds}`}
+                loading={busy === "approve_once"}
                 disabled={cannotApprove}
-                onClick={() => decide("approve_lease", o.seconds)}
+                onClick={() => decide("approve_once")}
               >
-                Lease {o.label}
+                <Check className="h-4 w-4 shrink-0" aria-hidden /> {approveVerb} Once
               </Button>
-            ))}
-            <Button
-              variant="ghost"
-              size="md"
-              className="col-span-2 min-h-11 text-muted hover:text-fg sm:order-4 sm:col-span-1 md:min-h-0"
-              loading={busy === "promote_allow"}
-              disabled={cannotApprove}
-              onClick={openPromote}
-            >
-              Promote to Allow…
-            </Button>
-          </div>
+              {LEASE_OPTIONS.map((o) => (
+                <Button
+                  key={o.seconds}
+                  variant="secondary"
+                  size="md"
+                  title={`Approve this call and auto-approve future calls to this capability for ${o.label}`}
+                  loading={busy === `approve_lease:${o.seconds}`}
+                  disabled={cannotApprove}
+                  onClick={() => decide("approve_lease", o.seconds)}
+                >
+                  Lease {o.label}
+                </Button>
+              ))}
+              <Button
+                variant="ghost"
+                size="md"
+                className="text-muted hover:text-fg"
+                loading={busy === "promote_allow"}
+                disabled={cannotApprove}
+                onClick={openPromote}
+              >
+                Promote to Allow…
+              </Button>
+              <Button
+                variant="danger"
+                size="md"
+                className="ml-auto"
+                loading={busy === "deny"}
+                disabled={!!busy}
+                onClick={() => decide("deny")}
+              >
+                <X className="h-4 w-4 shrink-0" aria-hidden /> Deny
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
