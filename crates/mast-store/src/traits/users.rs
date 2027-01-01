@@ -104,9 +104,9 @@ pub struct AdminUserPatch {
 #[async_trait]
 pub trait UserRepo: Send + Sync {
     async fn count_users(&self) -> MastResult<i64>;
-    /// Atomically creates the first admin User, default Vault, and VaultKeyWrapper inside
-    /// `BEGIN IMMEDIATE`. Fails with `MastError::Conflict` if any User already exists.
-    /// Appends no Audit Event.
+    /// Creates the first admin User, their default Vault and its key wrapper, and appends
+    /// `auth.setup`, all in one `BEGIN IMMEDIATE` transaction. Fails with `Conflict`, changing
+    /// nothing, if any User already exists.
     async fn bootstrap_initial_admin(
         &self,
         user: &User,
@@ -122,8 +122,9 @@ pub trait UserRepo: Send + Sync {
     /// revokes those Agents' Leases. All in one `BEGIN IMMEDIATE` transaction. Returns the User as
     /// stored, and whether they have TOTP enabled. Disabling again keeps the first `disabled_at`.
     ///
-    /// Fails with `NotFound`, or with `Conflict` if no enabled admin would be left, changing
-    /// nothing.
+    /// `actor` has to be an enabled Admin, or only enabled to change the `display_name` or
+    /// `email` of their own account. Changes nothing if it fails: with `Forbidden` if they are
+    /// not, with `NotFound`, or with `Conflict` if no enabled admin would be left.
     async fn admin_update_user(
         &self,
         id: &UserId,
@@ -134,7 +135,8 @@ pub trait UserRepo: Send + Sync {
     /// Deletes the User's TOTP secret, recovery codes and sessions, clears
     /// `require_strong_auth`, and appends `mfa.reset_by_admin`, all in one `BEGIN IMMEDIATE`
     /// transaction. Passkeys stay. Returns the User as stored, who has no TOTP then, and whether
-    /// there was a TOTP secret or policy to remove. Fails with `NotFound`, changing nothing.
+    /// there was a TOTP secret or policy to remove. Changes nothing if it fails: with
+    /// `Forbidden` if `actor` is not an enabled Admin, or with `NotFound`.
     async fn admin_reset_user_mfa(
         &self,
         id: &UserId,
@@ -272,8 +274,10 @@ pub trait UserRepo: Send + Sync {
 #[async_trait]
 pub trait UserPqKeyRepo: Send + Sync {
     async fn upsert_user_pq_key(&self, key: &UserPqKey) -> MastResult<()>;
-    /// Inserts a per-User PQ keypair only if the User has none yet (`INSERT OR IGNORE`),
-    /// so lazy login backfill can never overwrite a keypair created by a password change.
+    /// Stores the User's first PQ keypair and appends `auth.pq_key_created`, in one
+    /// `BEGIN IMMEDIATE` transaction. Returns `false`, changing nothing, if they have one
+    /// already, so that a lazy backfill never replaces the keypair of a concurrent password
+    /// change, or if they are disabled.
     async fn insert_user_pq_key_if_absent(&self, key: &UserPqKey) -> MastResult<bool>;
     async fn get_user_pq_key(&self, user_id: &UserId) -> MastResult<Option<UserPqKey>>;
 }

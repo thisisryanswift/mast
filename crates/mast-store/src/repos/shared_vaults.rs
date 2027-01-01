@@ -287,13 +287,15 @@ impl UserPqKeyRepo for SqliteStore {
     }
 
     async fn insert_user_pq_key_if_absent(&self, k: &UserPqKey) -> MastResult<bool> {
-        affected(
+        let mut tx = self.begin_immediate().await?;
+        let inserted = affected(
             sqlx::query(
-                "INSERT OR IGNORE INTO user_pq_keys (user_id, key_version, suite_id, public_key, \
+                "INSERT INTO user_pq_keys (user_id, key_version, suite_id, public_key, \
                  kdf_params_json, encrypted_secret_key, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 SELECT id, ?, ?, ?, ?, ?, ?, ? FROM users \
+                 WHERE id = ? AND disabled_at IS NULL \
+                 ON CONFLICT (user_id) DO NOTHING",
             )
-            .bind(k.user_id.as_str())
             .bind(k.key_version)
             .bind(k.suite_id.as_str())
             .bind(&k.public_key)
@@ -301,10 +303,17 @@ impl UserPqKeyRepo for SqliteStore {
             .bind(&k.encrypted_secret_key)
             .bind(k.created_at)
             .bind(k.updated_at)
-            .execute(self.pool())
+            .bind(k.user_id.as_str())
+            .execute(&mut *tx)
             .await,
-        )
-        .map(|n| n > 0)
+        )?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        let event = AuditRecord::UserPqKeyCreated { user: &k.user_id }.at(k.created_at);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
     }
 
     async fn get_user_pq_key(&self, user_id: &UserId) -> MastResult<Option<UserPqKey>> {

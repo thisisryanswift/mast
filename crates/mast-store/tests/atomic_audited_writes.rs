@@ -280,6 +280,20 @@ async fn agent_writes_are_atomic() {
 async fn vault_writes_are_atomic() {
     let w = World::new().await;
     let (s, f, alice) = (&w.store, &w.f, &w.f.user.id);
+    let team = vault(alice, "team");
+    let keys = [
+        wrapper(&team.id, None, 1),
+        wrapper(&team.id, Some(alice), 1),
+    ];
+    w.atomic(&["vault.created"], async || {
+        s.create_vault_with_audit(&team, &keys).await
+    })
+    .await;
+    assert_eq!(w.last_meta().await["member_pq_wrapped"], true);
+    assert_eq!(s.list_vault_key_wrappers(&team.id).await.unwrap().len(), 2);
+    let owner = s.get_vault_member(&team.id, alice).await.unwrap().unwrap();
+    assert_eq!(owner.role, VaultMemberRole::Owner);
+
     let renamed = Vault {
         display_name: "Renamed".into(),
         updated_at: T0 + 1,
@@ -311,6 +325,206 @@ async fn vault_writes_are_atomic() {
     let delete = async || s.delete_vault_with_audit(&f.vault.id, alice, T0).await;
     assert!(w.atomic(&["vault.deleted"], delete).await);
     w.no_op(delete).await;
+}
+
+/// A Vault without a wrapper of its current key could never be unlocked.
+#[tokio::test]
+async fn a_new_vault_needs_its_own_key_wrappers() {
+    let w = World::new().await;
+    let (s, alice) = (&w.store, &w.f.user.id);
+    let team = vault(alice, "team");
+    let (rows, good) = (w.db.rows().await, wrapper(&team.id, None, 1));
+    for keys in [
+        vec![],
+        vec![good.clone(), wrapper(&w.f.vault.id, None, 1)],
+        vec![good.clone(), wrapper(&team.id, None, 2)],
+    ] {
+        let refused = s.create_vault_with_audit(&team, &keys).await;
+        assert!(
+            matches!(refused, Err(MastError::Validation(_))),
+            "{refused:?}"
+        );
+    }
+    let taken = vault(alice, &w.f.vault.slug);
+    let keys = [wrapper(&taken.id, None, 1)];
+    let refused = s.create_vault_with_audit(&taken, &keys).await;
+    assert!(
+        matches!(refused, Err(MastError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert!(w.db.rows().await == rows);
+    assert!(w.event_types().await.is_empty());
+}
+
+#[tokio::test]
+async fn initial_setup_is_atomic_and_happens_once() {
+    let w = World::new().await;
+    let s = &w.store;
+    let admin = User {
+        role: UserRole::Admin,
+        ..user("root")
+    };
+    let home = vault(&admin.id, "personal");
+    let key = wrapper(&home.id, None, 1);
+    let setup = async || s.bootstrap_initial_admin(&admin, &home, &key).await;
+    let rows = w.db.rows().await;
+    let late = setup().await;
+    assert!(matches!(late, Err(MastError::Conflict(_))), "{late:?}");
+    assert!(w.db.rows().await == rows);
+    assert!(w.event_types().await.is_empty());
+
+    s.delete_vault(&w.f.vault.id).await.unwrap();
+    s.delete_agent(&w.f.agent.id).await.unwrap();
+    w.db.sql("DELETE FROM users").await;
+    w.atomic(&["auth.setup"], setup).await;
+    assert_eq!(w.last_meta().await["default_vault"], "personal");
+    assert_eq!(s.count_users().await.unwrap(), 1);
+    assert_eq!(s.list_vault_key_wrappers(&home.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_several_initial_setups_at_once_one_succeeds() {
+    let db = TempDb::new();
+    let s = SqliteStore::connect(&db.url()).await.unwrap();
+    let setups: Vec<_> = (0..8)
+        .map(|n| {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let admin = User {
+                    role: UserRole::Admin,
+                    ..user(&format!("root-{n}"))
+                };
+                let home = vault(&admin.id, "personal");
+                let key = wrapper(&home.id, None, 1);
+                s.bootstrap_initial_admin(&admin, &home, &key).await
+            })
+        })
+        .collect();
+    let mut won = 0;
+    for setup in setups {
+        match setup.await.unwrap() {
+            Ok(()) => won += 1,
+            Err(MastError::Conflict(_)) => {}
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(won, 1);
+    assert_eq!(s.count_users().await.unwrap(), 1);
+    let events = s.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(events.len(), 1);
+}
+
+#[tokio::test]
+async fn a_first_pq_keypair_is_atomic() {
+    let w = World::new().await;
+    let s = &w.store;
+    let key = |user: &User| UserPqKey {
+        user_id: user.id.clone(),
+        key_version: 1,
+        suite_id: CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
+        public_key: "pub".into(),
+        kdf_params_json: "{}".into(),
+        encrypted_secret_key: vec![1; 8],
+        created_at: T0,
+        updated_at: T0,
+    };
+    let alices = key(&w.f.user);
+    let insert = async || s.insert_user_pq_key_if_absent(&alices).await;
+    assert!(w.atomic(&["auth.pq_key_created"], insert).await);
+    // They have one now, which neither changes nor is audited again.
+    w.no_op(insert).await;
+    w.disable(&w.bob).await;
+    let bobs = key(&w.bob);
+    w.no_op(async || s.insert_user_pq_key_if_absent(&bobs).await)
+        .await;
+}
+
+#[tokio::test]
+async fn admin_changes_of_users_are_atomic_and_check_the_actors_current_role() {
+    let w = World::new().await;
+    let (s, alice, bob) = (&w.store, &w.f.user.id, &w.bob.id);
+    let admins = ["root", "other"].map(|name| User {
+        role: UserRole::Admin,
+        ..user(name)
+    });
+    for admin in &admins {
+        s.create_user(admin).await.unwrap();
+    }
+    let [root, other] = admins.each_ref().map(|admin| &admin.id);
+    let secret = UserTotp {
+        user_id: bob.clone(),
+        suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+        secret_enc: vec![7; 40],
+        enabled: false,
+        last_used_step: None,
+        setup_session_id: None,
+        failed_attempts: 0,
+        locked_until: None,
+        created_at: T0,
+        enabled_at: None,
+    };
+    s.upsert_pending_totp(&secret).await.unwrap();
+    let disabled = |disabled| AdminUserPatch {
+        disabled: Some(disabled),
+        ..Default::default()
+    };
+    let role = |role| AdminUserPatch {
+        role: Some(role),
+        ..Default::default()
+    };
+    let renamed = || AdminUserPatch {
+        display_name: Some("Renamed".into()),
+        ..Default::default()
+    };
+    // With a session, so that a failure has to bring that back, too.
+    s.create_session(&session(&w.bob, "password"))
+        .await
+        .unwrap();
+    w.atomic(&["user.updated"], async || {
+        s.admin_update_user(bob, root, disabled(true), T0 + 1).await
+    })
+    .await;
+    w.atomic(&["user.updated"], async || {
+        s.admin_update_user(bob, root, disabled(false), T0 + 2)
+            .await
+    })
+    .await;
+    s.create_session(&session(&w.bob, "password"))
+        .await
+        .unwrap();
+    let (_, changed) = w
+        .atomic(&["mfa.reset_by_admin"], async || {
+            s.admin_reset_user_mfa(bob, root, T0 + 3).await
+        })
+        .await;
+    assert!(changed);
+
+    let refused = async |what: &str, actor: &UserId| {
+        for patch in [disabled(true), role(UserRole::Admin), renamed()] {
+            let update = s.admin_update_user(bob, actor, patch, T0 + 4);
+            w.refused(what, update).await;
+        }
+        let reset = s.admin_reset_user_mfa(bob, actor, T0 + 4);
+        w.refused(what, reset).await;
+    };
+    refused("member", alice).await;
+    refused("unknown", &UserId::new()).await;
+    // Everyone edits their own profile, and nobody raises their own role.
+    let own = async |actor: &UserId, patch| s.admin_update_user(actor, actor, patch, T0 + 5).await;
+    w.atomic(&["user.updated"], async || own(alice, renamed()).await)
+        .await;
+    w.refused("own role", own(alice, role(UserRole::Admin)))
+        .await;
+    w.refused("own state", own(alice, disabled(false))).await;
+    // Neither does an admin who was demoted or disabled since the caller checked.
+    s.admin_update_user(root, other, role(UserRole::Member), T0 + 6)
+        .await
+        .unwrap();
+    refused("demoted", root).await;
+    w.db.sql("UPDATE users SET role = 'admin', disabled_at = 1 WHERE username = 'root'")
+        .await;
+    refused("disabled", root).await;
+    w.refused("disabled", own(root, renamed())).await;
 }
 
 #[tokio::test]
@@ -1080,6 +1294,10 @@ async fn a_disabled_user_changes_nothing_of_their_own() {
     w.refused("enrollment", enable(&keep.id, T0)).await;
     w.db.sql("UPDATE user_totp SET enabled = 1").await;
 
+    let team = vault(id, "team");
+    let keys = [wrapper(&team.id, None, 1)];
+    w.refused("Vault", s.create_vault_with_audit(&team, &keys))
+        .await;
     let new_agent = agent(id, "laptop");
     w.refused("Agent", s.create_agent_with_audit(&new_agent, id))
         .await;

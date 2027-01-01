@@ -4,10 +4,11 @@ use sqlx::SqliteConnection;
 
 use super::agents::end_pending_access;
 use super::audit::append_event;
-use super::authority::require_enabled;
+use super::authority::{require_admin, require_enabled};
 use super::mfa::{claim_totp_step, spend_code};
 use super::shared_vaults::upsert_pq_key;
 use super::slices34::link_oidc_identity;
+use super::vaults::{insert_initial_wrappers, insert_vault};
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
@@ -48,6 +49,26 @@ pub(super) async fn require_user(conn: &mut SqliteConnection, id: &UserId) -> Ma
         rows::user,
     )?
     .ok_or_else(|| MastError::NotFound("user not found".to_string()))
+}
+
+async fn insert_user(conn: &mut SqliteConnection, u: &User) -> MastResult<()> {
+    exec_done(
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, email, password_hash, role, \
+             disabled_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(u.id.as_str())
+        .bind(&u.username)
+        .bind(&u.display_name)
+        .bind(&u.email)
+        .bind(&u.password_hash)
+        .bind(u.role.as_str())
+        .bind(u.disabled_at)
+        .bind(u.created_at)
+        .bind(u.updated_at)
+        .execute(conn)
+        .await,
+    )
 }
 
 async fn insert_session(conn: &mut SqliteConnection, s: &UserSession) -> MastResult<()> {
@@ -208,94 +229,17 @@ impl UserRepo for SqliteStore {
                 "MAST is already initialized".to_string(),
             ));
         }
-        sqlx::query(
-            "INSERT INTO users (id, username, display_name, email, password_hash, role, \
-             disabled_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(u.id.as_str())
-        .bind(&u.username)
-        .bind(&u.display_name)
-        .bind(&u.email)
-        .bind(&u.password_hash)
-        .bind(u.role.as_str())
-        .bind(u.disabled_at)
-        .bind(u.created_at)
-        .bind(u.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        sqlx::query(
-            "INSERT INTO vaults (id, owner_user_id, slug, display_name, lock_policy, \
-             auto_lock_seconds, kek_version, unmatched_host_policy, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(v.id.as_str())
-        .bind(v.owner_user_id.as_str())
-        .bind(&v.slug)
-        .bind(&v.display_name)
-        .bind(v.lock_policy.as_str())
-        .bind(v.auto_lock_seconds)
-        .bind(v.kek_version)
-        .bind(v.unmatched_host_policy.as_str())
-        .bind(v.created_at)
-        .bind(v.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        sqlx::query(
-            "INSERT INTO vault_members (vault_id, user_id, role, added_by_user_id, \
-             created_at, updated_at) VALUES (?, ?, 'owner', ?, ?, ?)",
-        )
-        .bind(v.id.as_str())
-        .bind(u.id.as_str())
-        .bind(u.id.as_str())
-        .bind(v.created_at)
-        .bind(v.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        sqlx::query(
-            "INSERT INTO vault_key_wrappers (id, vault_id, user_id, wrapper_kind, suite_id, \
-             kek_version, kdf_params_json, wrapped_vk, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(w.id.as_str())
-        .bind(w.vault_id.as_str())
-        .bind(w.user_id.as_ref().map(|uid| uid.as_str()))
-        .bind(w.wrapper_kind.as_str())
-        .bind(w.suite_id.as_str())
-        .bind(w.kek_version)
-        .bind(&w.kdf_params_json)
-        .bind(&w.wrapped_vk)
-        .bind(w.created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
+        insert_user(&mut tx, u).await?;
+        insert_vault(&mut tx, v).await?;
+        insert_initial_wrappers(&mut tx, v, std::slice::from_ref(w)).await?;
+        let event = AuditRecord::SetupCompleted { admin: u, vault: v }.at(u.created_at);
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
     async fn create_user(&self, u: &User) -> MastResult<()> {
-        exec_done(
-            sqlx::query(
-                "INSERT INTO users (id, username, display_name, email, password_hash, role, \
-                 disabled_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(u.id.as_str())
-            .bind(&u.username)
-            .bind(&u.display_name)
-            .bind(&u.email)
-            .bind(&u.password_hash)
-            .bind(u.role.as_str())
-            .bind(u.disabled_at)
-            .bind(u.created_at)
-            .bind(u.updated_at)
-            .execute(self.pool())
-            .await,
-        )
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        insert_user(&mut conn, u).await
     }
 
     async fn get_user_by_id(&self, id: &UserId) -> MastResult<Option<User>> {
@@ -336,6 +280,12 @@ impl UserRepo for SqliteStore {
     ) -> MastResult<(User, bool)> {
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
+        // Everyone may edit their own profile, but only an Admin what a User may do.
+        if actor == id && patch.role.is_none() && patch.disabled.is_none() {
+            require_enabled(&mut tx, actor).await?;
+        } else {
+            require_admin(&mut tx, actor).await?;
+        }
         let before = require_user(&mut tx, id).await?;
         let mut user = before.clone();
         if let Some(display_name) = patch.display_name {
@@ -425,6 +375,7 @@ impl UserRepo for SqliteStore {
         now_ms: i64,
     ) -> MastResult<(User, bool)> {
         let mut tx = self.begin_immediate().await?;
+        require_admin(&mut tx, actor).await?;
         let mut user = require_user(&mut tx, id).await?;
         let removed_totp = affected(
             sqlx::query("DELETE FROM user_totp WHERE user_id = ?")

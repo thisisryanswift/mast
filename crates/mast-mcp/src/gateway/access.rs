@@ -1,7 +1,7 @@
 //! Who is calling, and which Service their Grant lets them use.
 
 use http::HeaderMap;
-use mast_access::agent::{VerifiedAgent, authorize_service, bearer_token, verify_token};
+use mast_access::agent::{VerifiedAgent, active_grant, bearer_token, verify_token};
 use mast_core::*;
 use mast_crypto::VaultKeyRing;
 use mast_store::Store;
@@ -41,16 +41,18 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .map_err(|_| unauthorized())
     }
 
-    /// The MCP Service `service_id` and the Agent's Grant to use it, from current rows.
+    /// The enabled MCP Service `service_id` and the Agent's Grant to use it, from current rows.
     pub(crate) async fn granted_service(
         &self,
         agent_id: &AgentId,
         service_id: &ServiceId,
         now_ms: i64,
     ) -> MastResult<Option<(Service, Grant)>> {
-        current_grant(&*self.store, agent_id, service_id, now_ms).await
+        let found = current_grant(&*self.store, agent_id, service_id, now_ms, true).await?;
+        Ok(found.filter(|(service, _)| service.enabled))
     }
 
+    /// Only an Agent with an active Grant learns that the Service is disabled.
     pub(super) async fn authorize(&self, req: &McpHttpRequest) -> MastResult<CallAccess> {
         let now_ms = req.now_ms;
         let VerifiedAgent { agent, token_id } =
@@ -60,15 +62,16 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .get_service_by_id(&req.service_id)
             .await?
             .ok_or_else(|| MastError::NotFound("Service".into()))?;
-        require_service(&service)?;
+        require_mcp(&service)?;
         let vault = self
             .store
             .get_vault_by_id(&service.vault_id)
             .await?
             .ok_or_else(|| MastError::NotFound("Vault".into()))?;
-        let grant = authorize_service(&*self.store, &agent, &vault, &service, now_ms)
+        let grant = active_grant(&*self.store, &agent, &vault, &service, now_ms)
             .await?
             .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
+        require_enabled(&service)?;
         Ok(CallAccess {
             token_id,
             agent,
@@ -105,10 +108,11 @@ impl CallAccess {
             })
             .ok_or_else(unauthorized)?;
         let (service, grant) =
-            current_grant_inner(store, &self.agent.id, &self.service.id, now_ms, false)
+            current_grant(store, &self.agent.id, &self.service.id, now_ms, false)
                 .await?
                 .filter(|(_, grant)| grant.id == self.grant.id)
                 .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
+        require_enabled(&service)?;
         require_unchanged(&service, &self.service)?;
         if !keyring.is_unlocked(&service.vault_id) {
             return Err(MastError::VaultLocked(service.vault_id.to_string()));
@@ -132,24 +136,30 @@ pub(super) fn require_unchanged(current: &Service, seen: &Service) -> MastResult
     Ok(())
 }
 
+/// Fails unless MAST may contact the Service as an MCP server. This tells that a Service is
+/// disabled, so it is for work on behalf of a User or MAST itself. For an Agent, check its Grant
+/// first, as [`McpGateway::authorize`] does.
 pub(crate) fn require_service(service: &Service) -> MastResult<()> {
-    if !service.enabled || service.service_kind != ServiceKind::McpRemote {
+    require_mcp(service)?;
+    require_enabled(service)
+}
+
+fn require_mcp(service: &Service) -> MastResult<()> {
+    if service.service_kind != ServiceKind::McpRemote {
         return Err(MastError::NotFound("MCP Service".into()));
     }
     Ok(())
 }
 
-/// See [`McpGateway::granted_service`].
-pub(super) async fn current_grant<S: Store + ?Sized>(
-    store: &S,
-    agent_id: &AgentId,
-    service_id: &ServiceId,
-    now_ms: i64,
-) -> MastResult<Option<(Service, Grant)>> {
-    current_grant_inner(store, agent_id, service_id, now_ms, true).await
+fn require_enabled(service: &Service) -> MastResult<()> {
+    if !service.enabled {
+        return Err(MastError::ServiceDisabled("Service is disabled".into()));
+    }
+    Ok(())
 }
 
-async fn current_grant_inner<S: Store + ?Sized>(
+/// The MCP Service and the Agent's active Grant on it, whether or not the Service is enabled.
+async fn current_grant<S: Store + ?Sized>(
     store: &S,
     agent_id: &AgentId,
     service_id: &ServiceId,
@@ -164,13 +174,13 @@ async fn current_grant_inner<S: Store + ?Sized>(
     } else {
         store.get_service_by_id_without_catalog(service_id).await?
     };
-    let Some(service) = service.filter(|service| require_service(service).is_ok()) else {
+    let Some(service) = service.filter(|service| require_mcp(service).is_ok()) else {
         return Ok(None);
     };
     let Some(vault) = store.get_vault_by_id(&service.vault_id).await? else {
         return Ok(None);
     };
-    Ok(authorize_service(store, &agent, &vault, &service, now_ms)
+    Ok(active_grant(store, &agent, &vault, &service, now_ms)
         .await?
         .map(|grant| (service, grant)))
 }

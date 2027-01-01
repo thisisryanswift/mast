@@ -3,7 +3,7 @@ use mast_core::*;
 use sqlx::SqliteConnection;
 
 use super::audit::append_event;
-use super::authority::require_owner;
+use super::authority::{require_enabled, require_owner};
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::map_sqlx;
 use crate::rows;
@@ -74,10 +74,9 @@ pub(super) async fn insert_key_wrapper(
     )
 }
 
-#[async_trait]
-impl VaultRepo for SqliteStore {
-    async fn create_vault(&self, v: &Vault) -> MastResult<()> {
-        let mut tx = self.begin_immediate().await?;
+/// The Vault and its owner's membership. `conn` must be inside a transaction.
+pub(super) async fn insert_vault(conn: &mut SqliteConnection, v: &Vault) -> MastResult<()> {
+    exec_done(
         sqlx::query(
             "INSERT INTO vaults (id, owner_user_id, slug, display_name, lock_policy, \
              auto_lock_seconds, kek_version, unmatched_host_policy, created_at, updated_at) \
@@ -93,10 +92,10 @@ impl VaultRepo for SqliteStore {
         .bind(v.unmatched_host_policy.as_str())
         .bind(v.created_at)
         .bind(v.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
+        .execute(&mut *conn)
+        .await,
+    )?;
+    exec_done(
         sqlx::query(
             "INSERT OR IGNORE INTO vault_members \
              (vault_id, user_id, role, added_by_user_id, created_at, updated_at) \
@@ -107,10 +106,56 @@ impl VaultRepo for SqliteStore {
         .bind(v.owner_user_id.as_str())
         .bind(v.created_at)
         .bind(v.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
+        .execute(conn)
+        .await,
+    )
+}
 
+/// The key wrappers a Vault starts with. Without any, nobody could ever unlock it.
+pub(super) async fn insert_initial_wrappers(
+    conn: &mut SqliteConnection,
+    v: &Vault,
+    wrappers: &[VaultKeyWrapper],
+) -> MastResult<()> {
+    let fits = |w: &VaultKeyWrapper| w.vault_id == v.id && w.kek_version == v.kek_version;
+    if wrappers.is_empty() || !wrappers.iter().all(fits) {
+        return Err(MastError::Validation(
+            "key wrappers do not belong to the new Vault".to_string(),
+        ));
+    }
+    for w in wrappers {
+        insert_key_wrapper(conn, w).await?;
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl VaultRepo for SqliteStore {
+    async fn create_vault(&self, v: &Vault) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        insert_vault(&mut tx, v).await?;
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn create_vault_with_audit(
+        &self,
+        v: &Vault,
+        wrappers: &[VaultKeyWrapper],
+    ) -> MastResult<()> {
+        // Every early return below drops, and so rolls back, the transaction.
+        let mut tx = self.begin_immediate().await?;
+        require_enabled(&mut tx, &v.owner_user_id).await?;
+        insert_vault(&mut tx, v).await?;
+        insert_initial_wrappers(&mut tx, v, wrappers).await?;
+        let event = AuditRecord::VaultCreated {
+            actor: &v.owner_user_id,
+            vault: v,
+            member_pq_wrapped: wrappers
+                .iter()
+                .any(|w| w.wrapper_kind == WrapperKind::UserPqWrapped),
+        }
+        .at(v.created_at);
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 

@@ -607,9 +607,9 @@ async fn the_last_enabled_admin_stays_one() {
         .await
         .expect_status(StatusCode::OK);
     let store = h.state.store.clone();
-    // Self-protection hides this from a single admin. The store has to hold against two at once.
+    // Self-protection hides this from the admin themselves. The store has to hold without it.
     for patch in [demote.clone(), disable.clone()] {
-        let refused = store.admin_update_user(&alice_id, &bob_id, patch, now_ms());
+        let refused = store.admin_update_user(&alice_id, &alice_id, patch, now_ms());
         let refused = refused.await.unwrap_err();
         assert!(
             matches!(&refused, MastError::Conflict(m)
@@ -637,7 +637,14 @@ async fn the_last_enabled_admin_stays_one() {
         store.admin_update_user(&alice_id, &bob_id, demote, now_ms()),
         store.admin_update_user(&bob_id, &alice_id, disable, now_ms()),
     );
-    assert_ne!(one.is_ok(), other.is_ok());
+    // Whoever comes second is no admin anymore.
+    let (won, lost) = if one.is_ok() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    assert!(won.is_ok());
+    assert!(matches!(lost, Err(MastError::Forbidden(_))), "{lost:?}");
     let users = store.list_users().await.unwrap();
     let admins = users
         .iter()

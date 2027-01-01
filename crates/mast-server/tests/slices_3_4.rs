@@ -3605,15 +3605,15 @@ async fn a_demoted_owner_keeps_a_channel_with_private_egress_but_cannot_retarget
         .await
         .expect_status(StatusCode::CREATED);
     let path = format!("{CHANNELS}/{}", id_of(&created["channel"]));
-    let demotion = UserChange::Role(UserRole::Member);
-    h.state
-        .store
-        .hold_user_change(&UserId::from(carol_id.as_str()), demotion)
-        .await
-        .unwrap()
-        .commit()
-        .await
-        .unwrap();
+    let (store, carol_id) = (h.state.store.clone(), UserId::from(carol_id.as_str()));
+    let set_role = async |role| {
+        let change = store.hold_user_change(&carol_id, UserChange::Role(role));
+        change.await.unwrap().commit().await.unwrap();
+    };
+    let tested = h.post(&format!("{path}/test"), json!({})).await;
+    assert_eq!(tested.body["delivered"], true);
+    assert_eq!(seen.lock().unwrap().pop().as_deref(), Some("/first_topic"));
+    set_role(UserRole::Member).await;
     let audited = h.state.store.list_all_audit_events_ordered().await.unwrap();
 
     for config in [
@@ -3643,6 +3643,15 @@ async fn a_demoted_owner_keeps_a_channel_with_private_egress_but_cannot_retarget
     ] {
         h.patch(&path, body).await.expect_status(StatusCode::OK);
     }
+    // Nor does the channel reach any more than another member's would.
+    let tested = h.post(&format!("{path}/test"), json!({})).await;
+    let tested = tested.expect_status(StatusCode::OK);
+    assert_eq!(tested["delivered"], false);
+    let detail = tested["detail"].as_str().unwrap();
+    assert!(detail.contains("egress policy"), "{detail}");
+    assert!(seen.lock().unwrap().is_empty());
+    // What the Admin had set is kept, so it works again for an Admin.
+    set_role(UserRole::Admin).await;
     let tested = h.post(&format!("{path}/test"), json!({})).await;
     assert_eq!(tested.body["delivered"], true);
     assert_eq!(seen.lock().unwrap().as_slice(), ["/first_topic"]);

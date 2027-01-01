@@ -1203,13 +1203,22 @@ async fn unmatched_connect_requires_vault_opt_in_and_validated_egress() {
         ..fixture.grant.clone()
     };
     fixture.store.create_grant(&grant).await.unwrap();
+    let editor_row = fixture.store.get_user_by_id(&editor).await.unwrap();
+    let admin = User {
+        id: UserId::new(),
+        username: "admin".into(),
+        role: UserRole::Admin,
+        ..editor_row.unwrap()
+    };
+    fixture.store.create_user(&admin).await.unwrap();
     for (disabled, status) in [(false, 200), (true, 403), (false, 200)] {
         let patch = AdminUserPatch {
             disabled: Some(disabled),
             ..Default::default()
         };
-        let owner = &fixture.vault.owner_user_id;
-        let updated = fixture.store.admin_update_user(&editor, owner, patch, NOW);
+        let updated = fixture
+            .store
+            .admin_update_user(&editor, &admin.id, patch, NOW);
         updated.await.unwrap();
         let reply = client.get(&target_url).headers(client_headers()).send();
         let reply = reply.await.unwrap();

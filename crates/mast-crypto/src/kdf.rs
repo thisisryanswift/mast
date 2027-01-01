@@ -6,9 +6,11 @@ use argon2::password_hash::{
     Error as PasswordHashError, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
+use hkdf::Hkdf;
 use mast_core::{CryptoSuiteId, MastResult, SecretString, VaultId};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
+use sha2::Sha512;
 use zeroize::Zeroizing;
 
 use crate::envelope::{Key256, crypto_error, decode_envelope, key_from_secret, open, seal};
@@ -76,6 +78,17 @@ pub fn derive_kek_from_password(
         )
         .map_err(|_| crypto_error("Argon2id key derivation failed"))?;
     Ok(Key256::from_bytes(*bytes))
+}
+
+/// Derives a key for one purpose, named by `info`, from a uniformly random `master_key` with
+/// HKDF-SHA512 (RFC 5869, no salt). Keys for different purposes are independent, and none tells
+/// anything about `master_key`. Never for a password: see [`derive_kek_from_password`].
+pub fn derive_subkey(master_key: &Key256, info: &[u8]) -> Key256 {
+    let mut bytes = Zeroizing::new([0; 32]);
+    Hkdf::<Sha512>::new(None, master_key.as_bytes())
+        .expand(info, &mut *bytes)
+        .expect("32 bytes are within the HKDF-SHA512 output limit");
+    Key256::from_bytes(*bytes)
 }
 
 pub fn wrap_vault_key_with_password(

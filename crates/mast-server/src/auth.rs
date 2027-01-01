@@ -158,16 +158,8 @@ pub async fn create_oidc_session(
 
 /// Signs `user` in with `proof`, or returns `None` if it no longer holds: the User was
 /// disabled, or what `proof` relied on changed since it was verified. The store checks that in
-/// the transaction that creates the session, so no concurrent change can race the login.
-pub async fn log_in(
-    state: &AppState,
-    user: &User,
-    proof: LoginProof<'_>,
-) -> ApiResult<Option<SignedIn>> {
-    log_in_with_audit(state, user, proof, Vec::new()).await
-}
-
-/// [`log_in`], storing `audit_events` in the transaction that creates the session.
+/// the transaction that creates the session, so no concurrent change can race the login, and
+/// stores `audit_events` in it too.
 pub async fn log_in_with_audit(
     state: &AppState,
     user: &User,

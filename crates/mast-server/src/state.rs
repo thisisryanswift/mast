@@ -121,6 +121,10 @@ pub struct ServerConfig {
     pub oidc_providers: Vec<OidcProviderConfig>,
     /// Fetches the metadata documents of inbound OAuth clients. Only tests replace it.
     pub cimd: CimdFetcher,
+    /// What `POST /api/v1/auth/setup` has to present to create the first User. `None` lets
+    /// anyone who reaches an uninitialized server do that. [`AppState::new`] refuses a blank one,
+    /// and one with whitespace around it, which the Web UI would strip.
+    pub setup_token: Option<SecretString>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -135,6 +139,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("proxy_timeout", &self.proxy_timeout)
             .field("mitm_ca", &self.mitm_ca.is_some())
             .field("oidc_providers", &self.oidc_providers)
+            .field("setup_token", &self.setup_token.is_some())
             .finish()
     }
 }
@@ -152,6 +157,7 @@ impl ServerConfig {
             mitm_ca: None,
             oidc_providers: Vec::new(),
             cimd: CimdFetcher::default(),
+            setup_token: None,
         }
     }
 }
@@ -450,6 +456,8 @@ pub struct AppInner {
     pub jit_step_up_window_ms: i64,
     pub session_ttl_ms: i64,
     pub cookie_secure: bool,
+    /// See [`ServerConfig::setup_token`]. Good for nothing once there is a User.
+    pub setup_token: Option<SecretString>,
 }
 
 #[derive(Clone)]
@@ -482,6 +490,16 @@ impl AppState {
             return Err(MastError::Validation(
                 "public_base_url must be http(s)".into(),
             ));
+        }
+        if let Some(token) = &config.setup_token {
+            let token = token.expose_secret();
+            // JavaScript's `trim` also strips a byte order mark.
+            let stripped = |c: char| c.is_whitespace() || c == '\u{feff}';
+            if token.is_empty() || token.starts_with(stripped) || token.ends_with(stripped) {
+                return Err(MastError::Validation(
+                    "setup_token must not be empty or have whitespace around it".into(),
+                ));
+            }
         }
         let (webauthn, allowed_origins, browser_url) = build_webauthn(&public)?;
 
@@ -572,6 +590,7 @@ impl AppState {
             step_up_window_ms: config.step_up_window_ms,
             jit_step_up_window_ms: config.jit_step_up_window_ms,
             session_ttl_ms: config.session_ttl_ms,
+            setup_token: config.setup_token,
         })))
     }
 

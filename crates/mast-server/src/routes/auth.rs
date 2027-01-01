@@ -9,11 +9,13 @@ use mast_crypto::verify_password;
 use mast_store::{LoginProof, MfaRepo, PasswordChange, UserPqKeyRepo, UserRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 
 use super::ApiJson;
 use crate::auth::{
-    AuthUser, authenticate, clear_cookie, create_session, hash_token, log_in, needs_strong_factor,
-    require_factor_step_up, session_token_from_headers, set_cookie_headers, totp_enabled,
+    AuthUser, authenticate, clear_cookie, create_session, hash_token, log_in_with_audit,
+    needs_strong_factor, require_factor_step_up, session_token_from_headers, set_cookie_headers,
+    totp_enabled,
 };
 use crate::dto::{passkey_dto, user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
@@ -21,7 +23,8 @@ use crate::state::AppState;
 use crate::vault_keys::{self, AdminBootstrap};
 
 /// Ensures the User has a hybrid PQ keypair (ADR-0006), generating and sealing one
-/// with Argon2id on a blocking thread under the KDF semaphore if missing.
+/// with Argon2id on a blocking thread under the KDF semaphore if missing. A new one is stored
+/// together with its `auth.pq_key_created` Audit Event.
 pub async fn ensure_user_pq_key_blocking(
     state: &AppState,
     user_id: &UserId,
@@ -63,6 +66,7 @@ pub async fn status(
     let auth = authenticate(&headers, &state).await?;
     Ok(Json(json!({
         "initialized": initialized,
+        "setup_token_required": !initialized && state.setup_token.is_some(),
         "authenticated": auth.is_some(),
         "user": auth.as_ref().map(|a| user_dto(&a.user)),
         "step_up_valid_until": auth.as_ref().and_then(|a| a.step_up_valid_until(state.step_up_window_ms)),
@@ -75,6 +79,29 @@ pub struct SetupBody {
     display_name: String,
     email: Option<String>,
     password: String,
+    setup_token: Option<String>,
+}
+
+/// Fails unless `presented` is the token this server was started with, if there is one. All
+/// clients share one quota: whoever guesses can change their address.
+async fn require_setup_token(state: &AppState, presented: Option<SecretString>) -> ApiResult<()> {
+    let Some(expected) = &state.setup_token else {
+        return Ok(());
+    };
+    if state.store.count_users().await? > 0 {
+        return Err(ApiError::conflict("MAST is already initialized"));
+    }
+    state
+        .auth_limiter
+        .check_and_record("setup_token", now_ms())?;
+    // Digests, so that the comparison does not depend on the length of the token either.
+    let digest = |token: &SecretString| hash_token(token.expose_secret());
+    let matches = presented.is_some_and(|token| digest(&token).ct_eq(&digest(expected)).into());
+    if !matches {
+        tracing::warn!("initial setup refused: missing or wrong setup token");
+        return Err(ApiError::forbidden("A valid setup token is required"));
+    }
+    Ok(())
 }
 
 pub async fn setup(
@@ -82,6 +109,7 @@ pub async fn setup(
     ApiJson(body): ApiJson<SetupBody>,
 ) -> ApiResult<Response> {
     let password = SecretString::new(body.password);
+    require_setup_token(&state, body.setup_token.map(SecretString::new)).await?;
     let username = body.username.trim().to_ascii_lowercase();
     let (user, vault) = vault_keys::bootstrap_admin(
         &*state.store,
@@ -160,11 +188,7 @@ pub async fn login(
     };
     let user = user.expect("checked above");
     // Lazy backfill for Users created before per-User PQ keypairs existed.
-    if ensure_user_pq_key_blocking(&state, &user.id, &password).await? {
-        state
-            .audit(AuditRecord::UserPqKeyCreated { user: &user.id })
-            .await?;
-    }
+    ensure_user_pq_key_blocking(&state, &user.id, &password).await?;
     let totp_enabled = totp_enabled(&state, &user.id).await?;
     let has_passkeys = super::passkeys::has_usable_passkey(&state, &user.id).await?;
     if totp_enabled || (user.require_strong_auth && has_passkeys) {
@@ -195,16 +219,15 @@ pub async fn login(
     let proof = LoginProof::Password {
         hash: &verified_hash,
     };
-    let Some(signed_in) = log_in(&state, &user, proof).await? else {
+    let logged_in = AuditRecord::LoggedIn {
+        user: &user.id,
+        method: LoginMethod::Password,
+    }
+    .at(now_ms());
+    let Some(signed_in) = log_in_with_audit(&state, &user, proof, vec![logged_in]).await? else {
         audit_login_failure(&state, &username).await?;
         return Err(ApiError::unauthorized("Invalid username or password"));
     };
-    state
-        .audit(AuditRecord::LoggedIn {
-            user: &user.id,
-            method: LoginMethod::Password,
-        })
-        .await?;
     Ok(signed_in.respond(&user, None))
 }
 
