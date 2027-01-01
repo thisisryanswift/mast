@@ -2767,6 +2767,8 @@ fn a_proxied_request_keeps_ordinary_paths_and_methods() {
         "/files/annual%20report.pdf",
         "/v1/items/%2E%2E/admin",
         "/items/01890a5d-ac96-774b-bcce-b302099a8057",
+        "//v1//items",
+        "/@scope/package",
     ] {
         assert_eq!(stored_path(path), path);
     }
@@ -2812,6 +2814,15 @@ fn a_proxied_request_redacts_segments_that_may_hold_credentials() {
         ("/v1/a%0Ahunter2/next", "/v1/[REDACTED]/next"),
         ("/v1/token=hunter2/next", "/v1/[REDACTED]/next"),
         ("//user:hunter2@example.com/next", "//[REDACTED]/next"),
+        // User information without a password, also once the slashes are normalized.
+        ("//alice@example.test/items", "//[REDACTED]/items"),
+        ("/alice@example.test/items", "/[REDACTED]/items"),
+        ("//alice%40example.test/items", "//[REDACTED]/items"),
+        ("//@alice@example.test:443/items", "//[REDACTED]/items"),
+        (
+            "/fetch/https://alice@example.test/x",
+            "/fetch/[REDACTED]//[REDACTED]/x",
+        ),
         (
             "/fetch/user%3Ahunter2%40example.com/x",
             "/fetch/[REDACTED]/x",

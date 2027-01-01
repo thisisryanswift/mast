@@ -177,6 +177,15 @@ impl HttpServiceConfig {
             .map(|_| prefix.len())
     }
 
+    /// Whether `service` has a Credential. All that are not for HTTP alone do.
+    fn uses_credential(&self, service: &Service) -> bool {
+        service.auth_mode != AuthMode::None
+            || service.service_kind != ServiceKind::HttpUpstream
+            || self.inject_header.is_some()
+            || self.cookie_name.is_some()
+            || self.placeholder.is_some()
+    }
+
     fn egress_policy(&self) -> MastResult<EgressPolicy> {
         EgressPolicy::parse(&self.allow_cidrs, self.allow_loopback)
     }
@@ -417,13 +426,7 @@ impl<S: Store> HttpBroker<S> {
         let mut secrets = Vec::new();
         let mut body = req.body;
         let mut query = req.query.take().map(Zeroizing::new);
-        let uses_injection = config.inject_header.is_some()
-            || config.cookie_name.is_some()
-            || config.placeholder.is_some();
-        if service.auth_mode != AuthMode::None
-            || uses_injection
-            || service.service_kind == ServiceKind::GenericSecret
-        {
+        if config.uses_credential(service) {
             let HttpCredential {
                 value,
                 default_header,
@@ -433,7 +436,9 @@ impl<S: Store> HttpBroker<S> {
             } = self
                 .load_credential(service, req.now_ms, credential_id)
                 .await?;
-            // An Agent that got hold of the Credential may have put it there itself.
+            // An Agent that got hold of the Credential may have put it in the path itself, which
+            // can be told only now.
+            *audited_request = scrubbed_request(&config, &req.method, &path);
             for secret in [
                 Some(&value),
                 additional_sensitive.as_ref(),
@@ -966,8 +971,8 @@ fn is_safe_path_secret(secret: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b))
 }
 
-/// What Audit Events say about a request for `service`, whether or not it is allowed. Until the
-/// Credential is loaded, only the placeholder is known to stand for one.
+/// What Audit Events say about a request for `service` unless its Credential gets loaded. If it
+/// has one, the path is withheld, as nobody can tell whether the Credential is in there.
 pub(crate) fn proxied_request(
     service: &Service,
     method: &Method,
@@ -976,10 +981,18 @@ pub(crate) fn proxied_request(
     let canonical = canonicalize_request_path(raw_path);
     let path = canonical.as_deref().unwrap_or(raw_path);
     let mut request = ProxiedRequest::new(method.as_str(), path);
-    match serde_json::from_str::<HttpServiceConfig>(&service.config_json) {
-        Ok(config) => request.redact(config.placeholder.as_deref().unwrap_or_default()),
-        Err(_) => request.withhold_path(),
+    if !serde_json::from_str::<HttpServiceConfig>(&service.config_json)
+        .is_ok_and(|config| !config.uses_credential(service))
+    {
+        request.withhold_path();
     }
+    request
+}
+
+/// The caller must also redact the Credential.
+fn scrubbed_request(config: &HttpServiceConfig, method: &Method, path: &str) -> ProxiedRequest {
+    let mut request = ProxiedRequest::new(method.as_str(), path);
+    request.redact(config.placeholder.as_deref().unwrap_or_default());
     request
 }
 

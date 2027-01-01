@@ -2396,24 +2396,38 @@ async fn connect_authentication_updates_when_the_token_was_last_used() {
     proxy.abort();
 }
 
-/// An HTTP Service with a placeholder whose upstream answers anything.
-async fn placeholder_fixture() -> (Fixture, tokio::task::JoinHandle<()>) {
+/// An HTTP Service, with a Credential and placeholder or without, whose upstream answers anything.
+async fn audited_fixture(
+    with_credential: bool,
+) -> (
+    Fixture,
+    Arc<HttpBroker<SqliteStore>>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let app = Router::new().fallback(any(|| async { "ok" }));
     let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let config = json!({
-        "allowed_hosts": ["api.example.test"],
-        "allow_loopback": true,
-        "inject_header": "X-Api-Key",
-        "placeholder": "TEST_PLACEHOLDER",
-    });
+    let mut config = json!({ "allowed_hosts": ["api.example.test"], "allow_loopback": true });
+    if with_credential {
+        config["inject_header"] = "X-Api-Key".into();
+        config["placeholder"] = "TEST_PLACEHOLDER".into();
+    }
     let kind = ServiceKind::HttpUpstream;
     let fixture = Fixture::new(kind, AuthMode::None, config, Some(url), false).await;
     fixture
-        .set_rule("GET /v1/**", PolicyEffect::Allow, json!({}))
+        .set_rule("GET /**", PolicyEffect::Allow, json!({}))
         .await;
-    (fixture, upstream)
+    let broker = if with_credential {
+        fixture.http_broker().await
+    } else {
+        Arc::new(HttpBroker::new(
+            fixture.store.clone(),
+            fixture.keys.clone(),
+            fixture.slots.clone(),
+        ))
+    };
+    (fixture, broker, upstream)
 }
 
 /// The decision and `meta` of every Audit Event, none of which may have a planted value in it.
@@ -2437,25 +2451,31 @@ async fn proxied_events(
 }
 
 const QUERY: &str = "api_key=query-secret&key=TEST_PLACEHOLDER&foo=bar";
-const PLANTED: [&str; 6] = [
+const PLANTED: [&str; 8] = [
     UPSTREAM_SECRET,
     "TEST_PLACEHOLDER",
     "query-secret",
     "foo=bar",
     "fragment-secret",
     "user-secret",
+    "alice",
+    "userinfo.test",
 ];
+const WITHHELD: &str = "/[REDACTED]";
 
-#[tokio::test]
-async fn reverse_proxy_audit_events_have_the_method_and_scrubbed_path() {
-    use AuditDecision::{Allow, Deny};
-    let (mut fixture, upstream) = placeholder_fixture().await;
-    let broker = fixture.http_broker().await;
-    let send = async |method, raw_path: &str| {
+/// Sends the requests through the reverse proxy and compares what is stored about them. The last
+/// one is for a disabled Service.
+async fn check_reverse_proxy_audit(
+    with_credential: bool,
+    cases: &[(Method, &str, AuditDecision, &str)],
+    disabled: (&str, &str),
+) {
+    let (mut fixture, broker, upstream) = audited_fixture(with_credential).await;
+    let send = async |method: &Method, raw_path: &str| {
         let request = BrokerHttpRequest {
             agent_id: fixture.agent.id.clone(),
             service_id: fixture.service.id.clone(),
-            method,
+            method: method.clone(),
             raw_path: raw_path.into(),
             query: Some(QUERY.into()),
             headers: client_headers(),
@@ -2464,84 +2484,16 @@ async fn reverse_proxy_audit_events_have_the_method_and_scrubbed_path() {
         };
         broker.broker_http_request(request).await.is_ok()
     };
-    let agent_token = generate_agent_token();
-    let agent_token = agent_token.plaintext.expose_secret();
-    let long = format!("/v1/{}", "a/".repeat(2_000));
-    let shown = format!("{}...[truncated]", &long[..512]);
-    let unusual = Method::from_bytes(b"user-secret").unwrap();
-    let with_token = format!("/v1/{agent_token}/items");
-    let with_secret = format!("/v1/{UPSTREAM_SECRET}/items");
-    let cases = [
-        (Method::GET, "//v1/./it%65ms", Allow, "GET", "/v1/items"),
-        (
-            Method::GET,
-            "/v1/botTEST_PLACEHOLDER/me",
-            Allow,
-            "GET",
-            "/v1/[REDACTED]/me",
-        ),
-        // The Agent knows the Credential.
-        (
-            Method::GET,
-            &with_secret,
-            Allow,
-            "GET",
-            "/v1/[REDACTED]/items",
-        ),
-        (
-            Method::GET,
-            &with_token,
-            Allow,
-            "GET",
-            "/v1/[REDACTED]/items",
-        ),
-        (Method::GET, &long, Allow, "GET", &shown),
-        (Method::POST, "/v1/items", Deny, "POST", "/v1/items"),
-        (
-            Method::POST,
-            "/v1/%54EST_PLACEHOLDER",
-            Deny,
-            "POST",
-            "/v1/[REDACTED]",
-        ),
-        (unusual, "/v1/items", Deny, "[other]", "/v1/items"),
-        // Not canonical, so refused before any Policy Rule.
-        (
-            Method::GET,
-            "/v1/%2e%2e/items",
-            Deny,
-            "GET",
-            "/v1/%2e%2e/items",
-        ),
-        (
-            Method::GET,
-            "/v1/x%3Fkey=user-secret/user-secret",
-            Deny,
-            "GET",
-            "/v1/[REDACTED]",
-        ),
-        (
-            Method::GET,
-            "/v1/items?k=query-secret#fragment-secret",
-            Deny,
-            "GET",
-            "/v1/items",
-        ),
-        (
-            Method::GET,
-            "/v1/user:user-secret@host/;x",
-            Deny,
-            "GET",
-            "/v1/[REDACTED]/[REDACTED]",
-        ),
-    ];
     let mut expected = Vec::new();
-    for (method, raw_path, decision, stored_method, stored_path) in cases {
-        assert_eq!(send(method, raw_path).await, decision == Allow);
-        expected.push((
-            decision,
-            json!({ "method": stored_method, "path": stored_path }),
-        ));
+    for (index, (method, raw_path, decision, stored)) in cases.iter().enumerate() {
+        let allowed = send(method, raw_path).await;
+        assert_eq!(allowed, *decision == AuditDecision::Allow, "case {index}");
+        let method = if method.as_str() == "user-secret" {
+            "[other]"
+        } else {
+            method.as_str()
+        };
+        expected.push((*decision, json!({ "method": method, "path": stored })));
     }
     fixture.service.enabled = false;
     fixture
@@ -2549,74 +2501,150 @@ async fn reverse_proxy_audit_events_have_the_method_and_scrubbed_path() {
         .update_service(&fixture.service)
         .await
         .unwrap();
-    assert!(!send(Method::GET, "/v1/TEST_PLACEHOLDER/items").await);
-    expected.push((
-        Deny,
-        json!({ "method": "GET", "path": "/v1/[REDACTED]/items" }),
-    ));
-
-    let planted = [&PLANTED[..], &[agent_token]].concat();
-    assert!(
-        proxied_events(&fixture, &planted).await == expected,
-        "unexpected Audit Events"
-    );
+    let (raw_path, stored) = disabled;
+    assert!(!send(&Method::GET, raw_path).await);
+    let meta = json!({ "method": "GET", "path": stored });
+    expected.push((AuditDecision::Deny, meta));
+    let events = proxied_events(&fixture, &PLANTED).await;
+    assert!(events == expected, "unexpected Audit Events");
     upstream.abort();
 }
 
 #[tokio::test]
-async fn connect_audit_events_have_the_method_and_scrubbed_path() {
+async fn reverse_proxy_audit_events_have_the_method_and_scrubbed_path() {
     use AuditDecision::{Allow, Deny};
-    let (mut fixture, upstream) = placeholder_fixture().await;
+    let agent_token = generate_agent_token();
+    let with_token = format!("/v1/{}/items", agent_token.plaintext.expose_secret());
+    let long = format!("/v1/{}", "a/".repeat(2_000));
+    let shown = format!("{}...[truncated]", &long[..512]);
+    let unusual = Method::from_bytes(b"user-secret").unwrap();
+    let (get, post) = (Method::GET, Method::POST);
+    let cases = [
+        (get.clone(), "//v1/./it%65ms", Allow, "/v1/items"),
+        (get.clone(), &with_token, Allow, "/v1/[REDACTED]/items"),
+        (get.clone(), &long, Allow, &shown),
+        (
+            get.clone(),
+            "//alice@userinfo.test/items",
+            Allow,
+            "/[REDACTED]/items",
+        ),
+        (post.clone(), "//v1//items", Deny, "/v1/items"),
+        (post.clone(), &with_token, Deny, "/v1/[REDACTED]/items"),
+        (
+            post.clone(),
+            "//alice@userinfo.test/items",
+            Deny,
+            "/[REDACTED]/items",
+        ),
+        (
+            post,
+            "//alice%40userinfo.test/items",
+            Deny,
+            "/[REDACTED]/items",
+        ),
+        (unusual, "/v1/items", Deny, "/v1/items"),
+        // Not canonical, so refused before any Policy Rule.
+        (get.clone(), "/v1/%2e%2e/items", Deny, "/v1/%2e%2e/items"),
+        (
+            get.clone(),
+            "//alice@userinfo.test/../items",
+            Deny,
+            "//[REDACTED]/../items",
+        ),
+        (
+            get.clone(),
+            "/v1/x%3Fkey=user-secret/user-secret",
+            Deny,
+            "/v1/[REDACTED]",
+        ),
+        (
+            get.clone(),
+            "/v1/items?k=query-secret#fragment-secret",
+            Deny,
+            "/v1/items",
+        ),
+        (
+            get,
+            "/v1/user:user-secret@host/;x",
+            Deny,
+            "/v1/[REDACTED]/[REDACTED]",
+        ),
+    ];
+    check_reverse_proxy_audit(false, &cases, ("/v1/items", "/v1/items")).await;
+}
+
+/// The Agent may know the Credential and put it in the path. That can be told only by comparing
+/// them, for which a refused request gives no reason to load the Credential.
+#[tokio::test]
+async fn reverse_proxy_audit_events_never_have_the_credential_in_the_path() {
+    use AuditDecision::{Allow, Deny};
+    let secret = format!("/v1/{UPSTREAM_SECRET}/items");
+    let refused_early = format!("/v1/../{UPSTREAM_SECRET}");
+    let (get, post) = (Method::GET, Method::POST);
+    let cases = [
+        (get.clone(), "/v1/items", Allow, "/v1/items"),
+        (
+            get.clone(),
+            "/v1/botTEST_PLACEHOLDER/me",
+            Allow,
+            "/v1/[REDACTED]/me",
+        ),
+        (get.clone(), &secret, Allow, "/v1/[REDACTED]/items"),
+        (post.clone(), &secret, Deny, WITHHELD),
+        (post.clone(), "/v1/%54EST_PLACEHOLDER", Deny, WITHHELD),
+        (post, "/v1/items", Deny, WITHHELD),
+        (get, &refused_early, Deny, WITHHELD),
+    ];
+    check_reverse_proxy_audit(true, &cases, (&secret, WITHHELD)).await;
+}
+
+/// Requests through the CONNECT proxy, in plain HTTP and in a tunnel, and what is stored.
+async fn check_connect_audit(
+    with_credential: bool,
+    cases: &[(Method, &str, u16, &str)],
+    disabled: (&str, &str),
+) {
+    let (mut fixture, broker, upstream) = audited_fixture(with_credential).await;
     fixture.vault.unmatched_host_policy = UnmatchedHostPolicy::Passthrough;
     fixture.store.update_vault(&fixture.vault).await.unwrap();
-    let broker = fixture.http_broker().await;
     let token = fixture.token().await;
     let (address, client, proxy) = serve_proxy(&fixture, broker, &token).await;
-    let send = async |method, url: String| {
+    let send = async |method: &Method, url: String| {
         let url = format!("{url}?{QUERY}#fragment-secret");
-        let reply = client.request(method, url).send().await.unwrap();
-        reply.status().as_u16()
+        let reply = client.request(method.clone(), url).send().await;
+        reply.expect("the proxy replies").status().as_u16()
     };
 
     let mut expected = Vec::new();
     for scheme in ["http", "https"] {
-        let base = format!("{scheme}://api.example.test/v1");
-        for (method, path, status, stored) in [
-            (Method::GET, "items", 200, "/v1/items"),
-            (
-                Method::GET,
-                "botTEST_PLACEHOLDER/me",
-                200,
-                "/v1/[REDACTED]/me",
-            ),
-            (Method::DELETE, "items", 403, "/v1/items"),
-            (
-                Method::DELETE,
-                "%54EST_PLACEHOLDER/me",
-                403,
-                "/v1/[REDACTED]/me",
-            ),
-        ] {
-            expected.push((
-                if status == 200 { Allow } else { Deny },
-                json!({ "method": method.as_str(), "path": stored }),
-            ));
-            assert_eq!(send(method, format!("{base}/{path}")).await, status);
+        for (index, (method, path, status, stored)) in cases.iter().enumerate() {
+            let url = format!("{scheme}://api.example.test{path}");
+            assert_eq!(send(method, url).await, *status, "{scheme} case {index}");
+            let decision = if *status == 200 {
+                AuditDecision::Allow
+            } else {
+                AuditDecision::Deny
+            };
+            let meta = json!({ "method": method.as_str(), "path": stored });
+            expected.push((decision, meta));
         }
     }
 
     // A host without a Service, first as a request that MAST can read, then as a tunnel.
     let unmatched = fixture.service.upstream_url.clone().unwrap();
-    let url = format!("{unmatched}/plain/token=user-secret/x");
-    assert_eq!(send(Method::PUT, url).await, 200);
-    expected.push((
-        Allow,
-        json!({ "method": "PUT", "path": "/plain/[REDACTED]/x" }),
-    ));
+    for (path, stored) in [
+        ("/plain/token=user-secret/x", "/plain/[REDACTED]/x"),
+        ("//alice@userinfo.test/x", "/[REDACTED]/x"),
+    ] {
+        assert_eq!(send(&Method::PUT, format!("{unmatched}{path}")).await, 200);
+        let meta = json!({ "method": "PUT", "path": stored });
+        expected.push((AuditDecision::Allow, meta));
+    }
     let target = unmatched.strip_prefix("http://").unwrap();
     let (_, headers) = connect_request(address, target, &token, &fixture.vault.slug).await;
     assert!(headers.starts_with("http/1.1 200 "));
-    expected.push((Allow, json!({ "method": "CONNECT" })));
+    expected.push((AuditDecision::Allow, json!({ "method": "CONNECT" })));
 
     fixture.service.enabled = false;
     fixture
@@ -2624,19 +2652,51 @@ async fn connect_audit_events_have_the_method_and_scrubbed_path() {
         .update_service(&fixture.service)
         .await
         .unwrap();
+    let (path, stored) = disabled;
     for scheme in ["http", "https"] {
-        let url = format!("{scheme}://api.example.test/v1/TEST_PLACEHOLDER/items");
-        assert_eq!(send(Method::PATCH, url).await, 403);
-        expected.push((
-            Deny,
-            json!({
-                "code": "service_disabled", "method": "PATCH", "path": "/v1/[REDACTED]/items",
-            }),
-        ));
+        let url = format!("{scheme}://api.example.test{path}");
+        assert_eq!(send(&Method::PATCH, url).await, 403);
+        let meta = json!({ "code": "service_disabled", "method": "PATCH", "path": stored });
+        expected.push((AuditDecision::Deny, meta));
     }
 
     let planted = [&PLANTED[..], &[token.plaintext.expose_secret()]].concat();
-    assert_eq!(proxied_events(&fixture, &planted).await, expected);
+    let events = proxied_events(&fixture, &planted).await;
+    assert!(events == expected, "unexpected Audit Events");
     proxy.abort();
     upstream.abort();
+}
+
+#[tokio::test]
+async fn connect_audit_events_have_the_method_and_scrubbed_path() {
+    let cases = [
+        (Method::GET, "/v1/items", 200, "/v1/items"),
+        (Method::GET, "//alice@userinfo.test/x", 200, "/[REDACTED]/x"),
+        (Method::DELETE, "/v1/items", 403, "/v1/items"),
+        (
+            Method::DELETE,
+            "//alice@userinfo.test/x",
+            403,
+            "/[REDACTED]/x",
+        ),
+    ];
+    check_connect_audit(false, &cases, ("/v1/items", "/v1/items")).await;
+}
+
+#[tokio::test]
+async fn connect_audit_events_never_have_the_credential_in_the_path() {
+    let secret = format!("/v1/{UPSTREAM_SECRET}/items");
+    let cases = [
+        (Method::GET, "/v1/items", 200, "/v1/items"),
+        (
+            Method::GET,
+            "/v1/botTEST_PLACEHOLDER/me",
+            200,
+            "/v1/[REDACTED]/me",
+        ),
+        (Method::GET, &secret, 200, "/v1/[REDACTED]/items"),
+        (Method::DELETE, &secret, 403, WITHHELD),
+        (Method::DELETE, "/v1/%54EST_PLACEHOLDER/me", 403, WITHHELD),
+    ];
+    check_connect_audit(true, &cases, (&secret, WITHHELD)).await;
 }

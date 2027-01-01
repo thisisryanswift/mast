@@ -268,9 +268,11 @@ fn percent_decoded(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-/// Whether a decoded path segment can be shown.
+/// Whether a decoded path segment can be shown. One with an at sign after something else can be
+/// the user information and host of `//user@host/path`, even if the slashes were normalized.
 fn is_plain_segment(segment: &str) -> bool {
     !segment.contains(|c: char| c.is_control() || matches!(c, '/' | '\\' | ';'))
+        && !segment.trim_start_matches('@').contains('@')
         && !has_credential(segment)
         && safe_text(segment) == segment
         && !has_opaque_token(segment)
