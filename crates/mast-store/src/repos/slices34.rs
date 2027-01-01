@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use mast_core::*;
+use sqlx::SqliteConnection;
 
+use super::audit::append_event;
 use super::{affected, exec_done, map_all, map_opt};
 use crate::error::map_sqlx;
 use crate::rows;
@@ -10,6 +12,7 @@ use crate::traits::{BundleRepo, InboundOAuthRepo, InviteRepo, OidcRepo};
 #[async_trait]
 impl InviteRepo for SqliteStore {
     async fn create_invite(&self, inv: &UserInvite) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
         exec_done(
             sqlx::query(
                 "INSERT INTO user_invites (id, email, role, token_hash, created_by_user_id, \
@@ -25,9 +28,12 @@ impl InviteRepo for SqliteStore {
             .bind(inv.expires_at)
             .bind(inv.accepted_at)
             .bind(inv.created_at)
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await,
-        )
+        )?;
+        let event = AuditRecord::InviteCreated { invite: inv }.at(inv.created_at);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn get_invite_by_token_hash(&self, token_hash: &[u8]) -> MastResult<Option<UserInvite>> {
@@ -50,14 +56,26 @@ impl InviteRepo for SqliteStore {
         )
     }
 
-    async fn delete_invite(&self, id: &UserInviteId) -> MastResult<bool> {
-        affected(
+    async fn delete_invite(
+        &self,
+        id: &UserInviteId,
+        actor: &UserId,
+        now_ms: i64,
+    ) -> MastResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let removed = affected(
             sqlx::query("DELETE FROM user_invites WHERE id = ?")
                 .bind(id.as_str())
-                .execute(self.pool())
+                .execute(&mut *tx)
                 .await,
-        )
-        .map(|n| n > 0)
+        )?;
+        if removed == 0 {
+            return Ok(false);
+        }
+        let event = AuditRecord::InviteDeleted { actor, invite: id }.at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
     }
 
     async fn accept_invite_and_create_user(
@@ -96,6 +114,11 @@ impl InviteRepo for SqliteStore {
         } else {
             u.email.clone()
         };
+        let user = User {
+            email: effective_email,
+            role: invite.role,
+            ..u.clone()
+        };
 
         sqlx::query(
             "INSERT INTO users (id, username, display_name, email, password_hash, role, \
@@ -104,9 +127,9 @@ impl InviteRepo for SqliteStore {
         .bind(u.id.as_str())
         .bind(&u.username)
         .bind(&u.display_name)
-        .bind(&effective_email)
+        .bind(&user.email)
         .bind(&u.password_hash)
-        .bind(invite.role.as_str())
+        .bind(user.role.as_str())
         .bind(u.disabled_at)
         .bind(u.created_at)
         .bind(u.updated_at)
@@ -175,6 +198,13 @@ impl InviteRepo for SqliteStore {
         .await
         .map_err(map_sqlx)?;
 
+        let event = AuditRecord::UserRegistered {
+            user: &user,
+            vault: &v.id,
+            invite: &invite.id,
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)?;
         invite.accepted_by_user_id = Some(u.id.clone());
         invite.accepted_at = Some(now_ms);
@@ -182,45 +212,71 @@ impl InviteRepo for SqliteStore {
     }
 }
 
+/// `conn` must be inside a transaction.
+async fn insert_bundle(
+    conn: &mut SqliteConnection,
+    b: &Bundle,
+    services: &[BundleService],
+) -> MastResult<()> {
+    if services.iter().any(|s| s.bundle_id != b.id) {
+        return Err(MastError::Validation(
+            "bundle service bundle_id does not match target bundle".to_string(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO bundles (id, owner_user_id, slug, display_name, description, \
+             created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(b.id.as_str())
+    .bind(b.owner_user_id.as_str())
+    .bind(&b.slug)
+    .bind(&b.display_name)
+    .bind(&b.description)
+    .bind(b.created_at)
+    .bind(b.updated_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+
+    for s in services {
+        sqlx::query(
+            "INSERT INTO bundle_services (id, bundle_id, service_id, tool_prefix, position, \
+                 created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(s.id.as_str())
+        .bind(s.bundle_id.as_str())
+        .bind(s.service_id.as_str())
+        .bind(&s.tool_prefix)
+        .bind(s.position)
+        .bind(s.created_at)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl BundleRepo for SqliteStore {
     async fn create_bundle(&self, b: &Bundle, services: &[BundleService]) -> MastResult<()> {
-        if services.iter().any(|s| s.bundle_id != b.id) {
-            return Err(MastError::Validation(
-                "bundle service bundle_id does not match target bundle".to_string(),
-            ));
-        }
         let mut tx = self.begin_immediate().await?;
-        sqlx::query(
-            "INSERT INTO bundles (id, owner_user_id, slug, display_name, description, \
-             created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(b.id.as_str())
-        .bind(b.owner_user_id.as_str())
-        .bind(&b.slug)
-        .bind(&b.display_name)
-        .bind(&b.description)
-        .bind(b.created_at)
-        .bind(b.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
+        insert_bundle(&mut tx, b, services).await?;
+        tx.commit().await.map_err(map_sqlx)
+    }
 
-        for s in services {
-            sqlx::query(
-                "INSERT INTO bundle_services (id, bundle_id, service_id, tool_prefix, position, \
-                 created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(s.id.as_str())
-            .bind(s.bundle_id.as_str())
-            .bind(s.service_id.as_str())
-            .bind(&s.tool_prefix)
-            .bind(s.position)
-            .bind(s.created_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
+    async fn create_bundle_with_audit(
+        &self,
+        b: &Bundle,
+        services: &[BundleService],
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        insert_bundle(&mut tx, b, services).await?;
+        let event = AuditRecord::BundleCreated {
+            bundle: b,
+            service_count: services.len(),
         }
+        .at(b.created_at);
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
@@ -327,17 +383,31 @@ impl BundleRepo for SqliteStore {
                 .map_err(map_sqlx)?;
             }
         }
+        let event = AuditRecord::BundleUpdated {
+            bundle: b,
+            services_replaced: services.is_some(),
+        }
+        .at(b.updated_at);
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
-    async fn delete_bundle(&self, id: &BundleId) -> MastResult<bool> {
-        affected(
-            sqlx::query("DELETE FROM bundles WHERE id = ?")
+    async fn delete_bundle(&self, id: &BundleId, now_ms: i64) -> MastResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let removed = map_opt(
+            sqlx::query("DELETE FROM bundles WHERE id = ? RETURNING *")
                 .bind(id.as_str())
-                .execute(self.pool())
+                .fetch_optional(&mut *tx)
                 .await,
-        )
-        .map(|n| n > 0)
+            rows::bundle,
+        )?;
+        let Some(bundle) = removed else {
+            return Ok(false);
+        };
+        let event = AuditRecord::BundleDeleted { bundle: &bundle }.at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
     }
 
     async fn list_bundle_services(&self, bundle_id: &BundleId) -> MastResult<Vec<BundleService>> {
@@ -351,28 +421,48 @@ impl BundleRepo for SqliteStore {
     }
 }
 
-fn insert_code(
+/// Stores the code and its Audit Event. `conn` must be inside a `BEGIN IMMEDIATE` transaction.
+async fn authorize_client(
+    conn: &mut SqliteConnection,
     c: &InboundOAuthCode,
-) -> sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'_>> {
-    sqlx::query(
-        "INSERT INTO inbound_oauth_codes (code_hash, client_id, client_name, agent_id, \
-         user_id, redirect_uri, code_challenge, expires_at, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&c.code_hash)
-    .bind(&c.client_id)
-    .bind(&c.client_name)
-    .bind(c.agent_id.as_str())
-    .bind(c.user_id.as_str())
-    .bind(&c.redirect_uri)
-    .bind(&c.code_challenge)
-    .bind(c.expires_at)
-    .bind(c.created_at)
+    client_kind: InboundOAuthClientKind,
+) -> MastResult<()> {
+    exec_done(
+        sqlx::query(
+            "INSERT INTO inbound_oauth_codes (code_hash, client_id, client_name, agent_id, \
+             user_id, redirect_uri, code_challenge, expires_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&c.code_hash)
+        .bind(&c.client_id)
+        .bind(&c.client_name)
+        .bind(c.agent_id.as_str())
+        .bind(c.user_id.as_str())
+        .bind(&c.redirect_uri)
+        .bind(&c.code_challenge)
+        .bind(c.expires_at)
+        .bind(c.created_at)
+        .execute(&mut *conn)
+        .await,
+    )?;
+    let event = AuditRecord::InboundClientAuthorized {
+        code: c,
+        client_kind,
+    }
+    .at(c.created_at);
+    append_event(conn, event).await?;
+    Ok(())
 }
 
 #[async_trait]
 impl InboundOAuthRepo for SqliteStore {
     async fn create_inbound_oauth_client(&self, c: &InboundOAuthClient) -> MastResult<()> {
+        if c.client_kind != InboundOAuthClientKind::Dcr {
+            return Err(MastError::Validation(
+                "only dynamically registered clients can be registered".into(),
+            ));
+        }
+        let mut tx = self.begin_immediate().await?;
         exec_done(
             sqlx::query(
                 "INSERT INTO inbound_oauth_clients (id, client_id, client_name, \
@@ -386,9 +476,12 @@ impl InboundOAuthRepo for SqliteStore {
             .bind(c.client_kind.as_str())
             .bind(c.cached_until)
             .bind(c.created_at)
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await,
-        )
+        )?;
+        let event = AuditRecord::InboundClientRegistered { client: c }.at(c.created_at);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn upsert_inbound_oauth_client(&self, c: &InboundOAuthClient) -> MastResult<()> {
@@ -452,7 +545,9 @@ impl InboundOAuthRepo for SqliteStore {
     }
 
     async fn create_inbound_oauth_code(&self, c: &InboundOAuthCode) -> MastResult<()> {
-        exec_done(insert_code(c).execute(self.pool()).await)
+        let mut tx = self.begin_immediate().await?;
+        authorize_client(&mut tx, c, InboundOAuthClientKind::Dcr).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn create_inbound_oauth_document_code(&self, c: &InboundOAuthCode) -> MastResult<()> {
@@ -468,7 +563,7 @@ impl InboundOAuthRepo for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        insert_code(c).execute(&mut *tx).await.map_err(map_sqlx)?;
+        authorize_client(&mut tx, c, InboundOAuthClientKind::Cimd).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 

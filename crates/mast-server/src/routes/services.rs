@@ -567,12 +567,9 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let (_, service) = editable_service(&state, &auth, &id).await?;
-    state.store.delete_service(&service.id).await?;
     state
-        .audit(AuditRecord::ServiceDeleted {
-            actor: &auth.user.id,
-            service: &service,
-        })
+        .store
+        .delete_service_with_audit(&service.id, &auth.user.id, now_ms())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -739,6 +736,7 @@ pub async fn oauth_paste_redirect(
         )
         .await?;
     let tools = sync_best_effort(&state, &service.id).await;
+    // Not atomic yet: `OAuthConnections` has stored the Credential, and this needs the tool count.
     state
         .audit(AuditRecord::ServiceOAuthConnected {
             actor: &auth.user.id,
@@ -835,6 +833,7 @@ pub async fn oauth_callback(
         .as_ref()
         .map(|(initiator_id, _)| initiator_id)
         .unwrap_or(&vault.owner_user_id);
+    // Not atomic yet, as in `oauth_paste_redirect`.
     let _ = state
         .audit(AuditRecord::ServiceOAuthConnected {
             actor,
@@ -865,6 +864,7 @@ pub async fn tools_sync(
     let before = discovered_tools(&service);
     let tools = state.gateway.sync_service_tools(&service, now_ms()).await?;
     let changes = catalog_changes(&before, &tools);
+    // Not atomic yet: `McpGateway` has stored the catalog.
     state
         .audit(AuditRecord::ServiceToolsSynced {
             actor: &auth.user.id,

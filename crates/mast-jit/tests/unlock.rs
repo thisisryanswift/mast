@@ -120,7 +120,7 @@ async fn unlock_and_approve_that_raced_a_key_rotation_decides_nothing() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!decision.is_finished(), "did not wait for the rotation");
     h.store
-        .rotate_vault_key_atomic(&h.vault.id, 2, &[], &[], now_ms())
+        .rotate_vault_key_atomic(&h.vault.id, 2, &[], &[], &h.user.id, now_ms())
         .await
         .unwrap();
     drop(rotation);
@@ -129,7 +129,10 @@ async fn unlock_and_approve_that_raced_a_key_rotation_decides_nothing() {
     assert!(matches!(error, MastError::Conflict(_)), "{error:?}");
     assert!(!h.keyring.is_unlocked(&h.vault.id));
     assert_eq!(status(&h, &id).await, ApprovalStatus::Pending);
-    assert_eq!(h.audit_types().await, ["approval.requested"]);
+    assert_eq!(
+        h.audit_types().await,
+        ["approval.requested", "vault.key_rotated"]
+    );
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use webauthn_rs::prelude::{
 };
 
 use super::ApiJson;
-use crate::auth::{AuthUser, log_in, require_factor_step_up};
+use crate::auth::{AuthUser, log_in_with_audit, require_factor_step_up};
 use crate::dto::passkey_dto;
 use crate::error::{ApiError, ApiResult};
 use crate::mfa_login::{LoginAttempt, SecondFactor, challenged_user};
@@ -179,9 +179,6 @@ pub async fn register_finish(
         created_at: now,
     };
     state.store.create_passkey(&row).await?;
-    state
-        .audit(AuditRecord::PasskeyRegistered { passkey: &row })
-        .await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "passkey": passkey_dto(&row) })),
@@ -196,15 +193,13 @@ pub async fn delete_passkey(
 ) -> ApiResult<StatusCode> {
     let id = PasskeyId::from(id);
     require_factor_step_up(&state, &auth).await?;
-    if !state.store.delete_passkey(&auth.user.id, &id).await? {
+    if !state
+        .store
+        .delete_passkey(&auth.user.id, &id, now_ms())
+        .await?
+    {
         return Err(ApiError::not_found("Passkey not found"));
     }
-    state
-        .audit(AuditRecord::PasskeyDeleted {
-            user: &auth.user.id,
-            passkey: &id,
-        })
-        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -353,15 +348,14 @@ pub async fn login_finish(
         used: &used,
         password_hash: None,
     };
-    let Some(signed_in) = log_in(&state, &user, proof).await? else {
+    let logged_in = AuditRecord::LoggedIn {
+        user: &user.id,
+        method: LoginMethod::Passkey,
+    }
+    .at(now_ms());
+    let Some(signed_in) = log_in_with_audit(&state, &user, proof, vec![logged_in]).await? else {
         return Err(ApiError::unauthorized("Passkey verification failed"));
     };
-    state
-        .audit(AuditRecord::LoggedIn {
-            user: &user.id,
-            method: LoginMethod::Passkey,
-        })
-        .await?;
     Ok(signed_in.respond(&user, None))
 }
 
@@ -521,19 +515,22 @@ pub async fn mfa_passkey_finish(
         return Err(attempt.refuse(reason, LoginFactor::Passkey, failed()).await);
     };
 
-    let (user, signed_in) = attempt.complete(SecondFactor::Passkey(&used)).await?;
-
-    state
-        .audit(AuditRecord::MfaVerified {
-            user: &user.id,
+    let now = now_ms();
+    let user_id = &attempt.user().id;
+    let events = vec![
+        AuditRecord::MfaVerified {
+            user: user_id,
             by: MfaVerification::Passkey,
-        })
-        .await?;
-    state
-        .audit(AuditRecord::LoggedIn {
-            user: &user.id,
+        }
+        .at(now),
+        AuditRecord::LoggedIn {
+            user: user_id,
             method: LoginMethod::PasswordAndPasskey,
-        })
+        }
+        .at(now),
+    ];
+    let (user, signed_in) = attempt
+        .complete(SecondFactor::Passkey(&used), events)
         .await?;
 
     Ok(signed_in.respond(&user, None))

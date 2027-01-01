@@ -55,12 +55,9 @@ pub async fn create(
         created_at: now,
         updated_at: now,
     };
-    state.store.create_agent(&agent).await?;
     state
-        .audit(AuditRecord::AgentCreated {
-            actor: &auth.user.id,
-            agent: &agent,
-        })
+        .store
+        .create_agent_with_audit(&agent, &auth.user.id)
         .await?;
     let dto = agent_dto(&*state.store, &agent).await?;
     Ok((StatusCode::CREATED, Json(json!({ "agent": dto }))).into_response())
@@ -113,12 +110,9 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let agent = owned_agent(&state, &auth, &id).await?;
-    state.store.delete_agent(&agent.id).await?;
     state
-        .audit(AuditRecord::AgentDeleted {
-            actor: &auth.user.id,
-            agent: &agent,
-        })
+        .store
+        .delete_agent_with_audit(&agent.id, &auth.user.id, now_ms())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -157,12 +151,9 @@ pub async fn mint_token(
         last_used_at: None,
         created_at: now,
     };
-    state.store.create_agent_token(&token).await?;
     state
-        .audit(AuditRecord::AgentTokenCreated {
-            actor: &auth.user.id,
-            token: &token,
-        })
+        .store
+        .create_agent_token_with_audit(&token, &auth.user.id)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -188,12 +179,9 @@ pub async fn revoke_token(
         .into_iter()
         .find(|t| t.id.as_str() == token_id)
         .ok_or_else(|| ApiError::not_found("Agent token not found"))?;
-    state.store.revoke_agent_token(&token.id, now_ms()).await?;
     state
-        .audit(AuditRecord::AgentTokenRevoked {
-            actor: &auth.user.id,
-            token: &token,
-        })
+        .store
+        .revoke_agent_token_with_audit(&token.id, &auth.user.id, now_ms())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::auth::create_session;
+use crate::auth::create_session_with_audit;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, OidcProviderConfig};
 
@@ -428,14 +428,12 @@ async fn complete(
         }
         Err(_) => return Err("error"),
     };
-    let signed_in = create_session(state, &user, "oidc")
-        .await
-        .map_err(|_| "error")?;
-    state
-        .audit(AuditRecord::OidcLoggedIn {
-            user: &user.id,
-            provider: &OidcProviderId::from_config(&provider.id),
-        })
+    let logged_in = AuditRecord::OidcLoggedIn {
+        user: &user.id,
+        provider: &OidcProviderId::from_config(&provider.id),
+    }
+    .at(now_ms());
+    let signed_in = create_session_with_audit(state, &user, "oidc", logged_in)
         .await
         .map_err(|_| "error")?;
     let mut response = redirect("/vaults");

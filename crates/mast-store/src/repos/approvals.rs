@@ -5,7 +5,7 @@ use sqlx::SqliteConnection;
 use super::action_tokens::invalidate_for_approval;
 use super::audit::append_event;
 use super::grants::{insert_policy_rule, rules_of};
-use super::{affected, map_all, map_opt};
+use super::{affected, exec_done, map_all, map_opt};
 use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
@@ -549,20 +549,32 @@ impl ApprovalRepo for SqliteStore {
         )
     }
 
-    async fn revoke_leases_for_vault(&self, vault_id: &VaultId, now_ms: i64) -> MastResult<u64> {
-        affected(
-            sqlx::query(
-                "UPDATE ephemeral_leases SET revoked_at = ? \
-                 WHERE revoked_at IS NULL AND grant_id IN ( \
-                     SELECT g.id FROM grants g \
-                     JOIN services s ON s.id = g.service_id \
-                     WHERE s.vault_id = ? \
-                 )",
-            )
-            .bind(now_ms)
-            .bind(vault_id.as_str())
-            .execute(self.pool())
-            .await,
-        )
+    async fn revoke_leases_for_panic_lock(
+        &self,
+        vaults: &[VaultId],
+        locked: &[VaultId],
+        actor: &UserId,
+        now_ms: i64,
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        for vault_id in vaults {
+            exec_done(
+                sqlx::query(
+                    "UPDATE ephemeral_leases SET revoked_at = ? \
+                     WHERE revoked_at IS NULL AND grant_id IN ( \
+                         SELECT g.id FROM grants g \
+                         JOIN services s ON s.id = g.service_id \
+                         WHERE s.vault_id = ? \
+                     )",
+                )
+                .bind(now_ms)
+                .bind(vault_id.as_str())
+                .execute(&mut *tx)
+                .await,
+            )?;
+        }
+        let event = AuditRecord::VaultPanicLocked { actor, locked }.at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 }

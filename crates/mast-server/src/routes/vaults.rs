@@ -94,6 +94,7 @@ pub async fn create(
         },
     )
     .await?;
+    // Not atomic yet: `vault_keys::create_vault` has stored the Vault and its key wrappers.
     state
         .audit(AuditRecord::VaultCreated {
             actor: &auth.user.id,
@@ -137,17 +138,16 @@ pub async fn patch(
             return Err(ApiError::validation("auto_lock_seconds must be positive"));
         }
         vault.auto_lock_seconds = auto_lock;
+    }
+    vault.updated_at = now_ms();
+    state
+        .store
+        .update_vault_with_audit(&vault, &auth.user.id)
+        .await?;
+    if let Some(auto_lock) = body.auto_lock_seconds {
         // Re-arm the in-memory idle timer with the new setting.
         state.keyring.set_auto_lock(&vault.id, auto_lock);
     }
-    vault.updated_at = now_ms();
-    state.store.update_vault(&vault).await?;
-    state
-        .audit(AuditRecord::VaultUpdated {
-            actor: &auth.user.id,
-            vault: &vault,
-        })
-        .await?;
     Ok(Json(
         json!({ "vault": vault_dto(&state, &vault, &auth.user.id).await? }),
     ))
@@ -161,12 +161,9 @@ pub async fn delete(
     require_step_up(&auth, state.step_up_window_ms)?;
     let vault = require_vault_owner(&state, &auth, &id).await?;
     state.keyring.lock(&vault.id);
-    state.store.delete_vault(&vault.id).await?;
     state
-        .audit(AuditRecord::VaultDeleted {
-            actor: &auth.user.id,
-            vault: &vault,
-        })
+        .store
+        .delete_vault_with_audit(&vault.id, &auth.user.id, now_ms())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -262,25 +259,24 @@ pub async fn unlock(
 pub async fn panic_lock(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     use mast_store::ApprovalRepo;
 
-    let now = now_ms();
-    let mut locked = Vec::new();
-    {
-        let _key_guard = state.vault_key_lock.lock().await;
-        for (vault, role) in state.store.list_vaults_for_member(&auth.user.id).await? {
-            // Panic Lock covers every RAM-Locked Vault the User may lock (`owner`/`editor`).
-            if vault.lock_policy == VaultLockPolicy::RamLocked && role.can_edit_services() {
-                let _ = state.store.revoke_leases_for_vault(&vault.id, now).await?;
-                if state.keyring.lock(&vault.id) {
-                    locked.push(vault.id);
-                }
-            }
-        }
-    }
-    state
-        .audit(AuditRecord::VaultPanicLocked {
-            actor: &auth.user.id,
-            locked: &locked,
+    let _key_guard = state.vault_key_lock.lock().await;
+    // Panic Lock covers every RAM-Locked Vault the User may lock (`owner`/`editor`).
+    let vaults: Vec<VaultId> = state
+        .store
+        .list_vaults_for_member(&auth.user.id)
+        .await?
+        .into_iter()
+        .filter(|(vault, role)| {
+            vault.lock_policy == VaultLockPolicy::RamLocked && role.can_edit_services()
         })
+        .map(|(vault, _)| vault.id)
+        .collect();
+    // The keys go first, so that they are gone whatever becomes of the write.
+    let mut locked = vaults.clone();
+    locked.retain(|vault_id| state.keyring.lock(vault_id));
+    state
+        .store
+        .revoke_leases_for_panic_lock(&vaults, &locked, &auth.user.id, now_ms())
         .await?;
     Ok(Json(json!({ "locked_vault_ids": locked })))
 }
@@ -310,26 +306,26 @@ pub async fn recovery_kit(
     let armored = seal_recovery_kit(&vault.id, kek_version, &vault_key, &recipient)
         .map_err(|_| ApiError::validation("Invalid recipient public key"))?;
     let now = now_ms();
+    let wrapper = VaultKeyWrapper {
+        id: VaultKeyWrapperId::new(),
+        vault_id: vault.id.clone(),
+        user_id: None,
+        wrapper_kind: WrapperKind::PqRecovery,
+        suite_id: CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
+        kek_version: vault.kek_version,
+        kdf_params_json: Some(json!({ "recipient_public_key": recipient }).to_string()),
+        wrapped_vk: armored.as_bytes().to_vec(),
+        created_at: now,
+    };
+    let exported = AuditRecord::RecoveryKitExported {
+        actor: &auth.user.id,
+        vault: &vault.id,
+        generated_keypair: secret.is_some(),
+    }
+    .at(now);
     state
         .store
-        .add_vault_key_wrapper(&VaultKeyWrapper {
-            id: VaultKeyWrapperId::new(),
-            vault_id: vault.id.clone(),
-            user_id: None,
-            wrapper_kind: WrapperKind::PqRecovery,
-            suite_id: CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1,
-            kek_version: vault.kek_version,
-            kdf_params_json: Some(json!({ "recipient_public_key": recipient }).to_string()),
-            wrapped_vk: armored.as_bytes().to_vec(),
-            created_at: now,
-        })
-        .await?;
-    state
-        .audit(AuditRecord::RecoveryKitExported {
-            actor: &auth.user.id,
-            vault: &vault.id,
-            generated_keypair: secret.is_some(),
-        })
+        .add_vault_key_wrapper_with_audit(&wrapper, exported)
         .await?;
     let mut response = json!({
         "suite_id": CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1.as_str(),
@@ -414,7 +410,7 @@ pub async fn add_member(
         ));
     }
     let now = now_ms();
-    let mut pq_wrapped = false;
+    let mut wrapper = None;
     if vault.lock_policy == VaultLockPolicy::RamLocked {
         let vault_key = state
             .keyring
@@ -429,14 +425,13 @@ pub async fn add_member(
                     "User has not initialized their post-quantum key yet (they must sign in with a password once)",
                 )
             })?;
-        let wrapper =
-            vault_keys::user_pq_wrapper(&vault, &target.id, &vault_key, &pq_key.public_key, now)?;
-        state
-            .store
-            .delete_vault_key_wrapper_for_user(&vault.id, &target.id)
-            .await?;
-        state.store.add_vault_key_wrapper(&wrapper).await?;
-        pq_wrapped = true;
+        wrapper = Some(vault_keys::user_pq_wrapper(
+            &vault,
+            &target.id,
+            &vault_key,
+            &pq_key.public_key,
+            now,
+        )?);
     }
     let member = VaultMember {
         vault_id: vault.id.clone(),
@@ -446,21 +441,9 @@ pub async fn add_member(
         created_at: now,
         updated_at: now,
     };
-    if let Err(error) = state.store.upsert_vault_member(&member).await {
-        if pq_wrapped {
-            let _ = state
-                .store
-                .delete_vault_key_wrapper_for_user(&vault.id, &target.id)
-                .await;
-        }
-        return Err(error.into());
-    }
     state
-        .audit(AuditRecord::VaultMemberAdded {
-            actor: &auth.user.id,
-            member: &member,
-            pq_wrapped,
-        })
+        .store
+        .add_vault_member(&member, wrapper.as_ref(), &auth.user.id)
         .await?;
     let dto = member_dto_for(&state, &vault, &target.id).await?;
     Ok((StatusCode::CREATED, Json(json!({ "member": dto }))).into_response())
@@ -481,25 +464,14 @@ pub async fn patch_member(
     require_step_up(&auth, state.step_up_window_ms)?;
     let vault = require_vault_owner(&state, &auth, &id).await?;
     let role = parse_role(&body.role)?;
-    let mut member = state
-        .store
-        .get_vault_member(&vault.id, &UserId::from(user_id.as_str()))
-        .await?
-        .ok_or_else(|| ApiError::not_found("Vault member not found"))?;
-    let previous = member.role;
-    member.role = role;
-    member.updated_at = now_ms();
+    let user_id = UserId::from(user_id.as_str());
     // The store refuses demoting the last owner with `409 conflict`.
-    state.store.upsert_vault_member(&member).await?;
     state
-        .audit(AuditRecord::VaultMemberUpdated {
-            actor: &auth.user.id,
-            member: &member,
-            previous,
-        })
+        .store
+        .change_vault_member_role(&vault.id, &user_id, role, &auth.user.id, now_ms())
         .await?;
     Ok(Json(
-        json!({ "member": member_dto_for(&state, &vault, &member.user_id).await? }),
+        json!({ "member": member_dto_for(&state, &vault, &user_id).await? }),
     ))
 }
 
@@ -515,16 +487,13 @@ pub async fn remove_member(
     let vault = require_vault_owner(&state, &auth, &id).await?;
     let user_id = UserId::from(user_id.as_str());
     // The store refuses removing the last owner with `409 conflict`.
-    if !state.store.remove_vault_member(&vault.id, &user_id).await? {
+    if !state
+        .store
+        .remove_vault_member_with_audit(&vault.id, &user_id, &auth.user.id, now_ms())
+        .await?
+    {
         return Err(ApiError::not_found("Vault member not found"));
     }
-    state
-        .audit(AuditRecord::VaultMemberRemoved {
-            actor: &auth.user.id,
-            vault: &vault.id,
-            member: &user_id,
-        })
-        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -614,7 +583,14 @@ pub async fn rotate_key(
     }
     state
         .store
-        .rotate_vault_key_atomic(&vault.id, new_kek_version, &wrappers, &reencrypted, now)
+        .rotate_vault_key_atomic(
+            &vault.id,
+            new_kek_version,
+            &wrappers,
+            &reencrypted,
+            &auth.user.id,
+            now,
+        )
         .await?;
     state.keyring.unlock(&rotated, new_vk);
     let vault = state
@@ -622,15 +598,6 @@ pub async fn rotate_key(
         .get_vault_by_id(&vault.id)
         .await?
         .ok_or_else(|| ApiError::not_found("Vault not found"))?;
-    state
-        .audit(AuditRecord::VaultKeyRotated {
-            actor: &auth.user.id,
-            vault: &vault.id,
-            kek_version: new_kek_version,
-            reencrypted_credentials: reencrypted.len(),
-            wrapper_count: wrappers.len(),
-        })
-        .await?;
     Ok(Json(json!({
         "vault": vault_dto(&state, &vault, &auth.user.id).await?,
         "kek_version": new_kek_version,

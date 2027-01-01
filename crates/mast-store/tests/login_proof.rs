@@ -113,7 +113,7 @@ impl Login {
     }
 
     async fn attempt(&self, s: &SqliteStore) -> bool {
-        s.create_session_with_proof(&self.session, &self.proof())
+        s.create_session_with_proof(&self.session, &self.proof(), vec![])
             .await
             .unwrap()
     }
@@ -239,13 +239,13 @@ async fn make(s: &SqliteStore, change: UserChange<'_>, login: &Login) {
             used.await.unwrap();
         }
         UserChange::PasskeysDeleted => {
-            assert!(s.delete_passkey(id, &login.passkey.id).await.unwrap());
+            assert!(s.delete_passkey(id, &login.passkey.id, T0).await.unwrap());
         }
         UserChange::Totp {
             secret_enc,
             enabled,
         } => {
-            s.disable_user_mfa(id, None, false).await.unwrap();
+            s.disable_user_mfa_offline(id, T0).await.unwrap();
             if enabled {
                 enroll_totp(s, id, secret_enc).await;
             } else {
@@ -254,7 +254,7 @@ async fn make(s: &SqliteStore, change: UserChange<'_>, login: &Login) {
             }
         }
         UserChange::TotpDeleted => {
-            s.disable_user_mfa(id, None, false).await.unwrap();
+            s.disable_user_mfa_offline(id, T0).await.unwrap();
         }
     }
 }
@@ -325,7 +325,9 @@ async fn only_one_login_can_change_a_passkey_from_the_same_state() {
             };
             tries.spawn(async move {
                 let proof = login.proof();
-                s.create_session_with_proof(&session, &proof).await.unwrap()
+                s.create_session_with_proof(&session, &proof, vec![])
+                    .await
+                    .unwrap()
             });
         }
         let created = tries.join_all().await;
@@ -360,13 +362,21 @@ async fn a_proof_is_only_good_for_the_user_and_step_up_it_is_about() {
     // Another User's Passkey.
     let mut session = alice.session.clone();
     let proof = mallory.proof();
-    assert!(!s.create_session_with_proof(&session, &proof).await.unwrap());
+    assert!(
+        !s.create_session_with_proof(&session, &proof, vec![])
+            .await
+            .unwrap()
+    );
     assert_eq!(mallory.passkey(&s).await, Some((PASSKEY.into(), None)));
 
     // A User who does not exist.
     session.user_id = UserId::new();
     let proof = alice.proof();
-    assert!(!s.create_session_with_proof(&session, &proof).await.unwrap());
+    assert!(
+        !s.create_session_with_proof(&session, &proof, vec![])
+            .await
+            .unwrap()
+    );
 
     // A session that claims a stronger step-up than was proved.
     let password = LoginProof::Password {
@@ -377,7 +387,9 @@ async fn a_proof_is_only_good_for_the_user_and_step_up_it_is_about() {
             step_up_method: claimed,
             ..alice.session.clone()
         };
-        let refused = s.create_session_with_proof(&session, &password).await;
+        let refused = s
+            .create_session_with_proof(&session, &password, vec![])
+            .await;
         assert!(matches!(refused, Err(MastError::Validation(_))));
     }
     assert!(!alice.session_exists(&s).await);

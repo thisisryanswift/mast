@@ -141,6 +141,21 @@ pub async fn create_session(state: &AppState, user: &User, method: &str) -> ApiR
     signed_in(state, &token, &session)
 }
 
+/// [`create_session`], storing `audit_event` in the same transaction.
+pub async fn create_session_with_audit(
+    state: &AppState,
+    user: &User,
+    method: &str,
+    audit_event: NewAuditEvent,
+) -> ApiResult<SignedIn> {
+    let (token, session) = new_session(state, user, method);
+    state
+        .store
+        .create_session_with_audit(&session, audit_event)
+        .await?;
+    signed_in(state, &token, &session)
+}
+
 /// Signs `user` in with `proof`, or returns `None` if it no longer holds: the User was
 /// disabled, or what `proof` relied on changed since it was verified. The store checks that in
 /// the transaction that creates the session, so no concurrent change can race the login.
@@ -149,10 +164,20 @@ pub async fn log_in(
     user: &User,
     proof: LoginProof<'_>,
 ) -> ApiResult<Option<SignedIn>> {
+    log_in_with_audit(state, user, proof, Vec::new()).await
+}
+
+/// [`log_in`], storing `audit_events` in the transaction that creates the session.
+pub async fn log_in_with_audit(
+    state: &AppState,
+    user: &User,
+    proof: LoginProof<'_>,
+    audit_events: Vec<NewAuditEvent>,
+) -> ApiResult<Option<SignedIn>> {
     let (token, session) = new_session(state, user, proof.step_up_method());
     if !state
         .store
-        .create_session_with_proof(&session, &proof)
+        .create_session_with_proof(&session, &proof, audit_events)
         .await?
     {
         return Ok(None);

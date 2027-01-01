@@ -318,13 +318,20 @@ impl EditPlan {
                 None
             }
         };
-        let oauth_client_updated = replacement_credential.is_some();
         let resets = self.effects.resets_binding();
         service.updated_at = now_ms();
         if resets {
             service.discovered_tools_json = None;
             service.tools_synced_at = None;
         }
+        let audit_event = AuditRecord::ServiceUpdated {
+            actor: &auth.user.id,
+            service: &service,
+            credentials_invalidated: resets,
+            proxy_config_updated: self.proxy_config_updated,
+            oauth_client_updated: replacement_credential.is_some(),
+        }
+        .at(service.updated_at);
         state
             .store
             .apply_service_patch(ServicePatch {
@@ -337,15 +344,7 @@ impl EditPlan {
                 expire_approvals_and_leases: self.effects.ends_approvals,
                 clear_discovered_tools: resets,
                 replacement_credential,
-            })
-            .await?;
-        state
-            .audit(AuditRecord::ServiceUpdated {
-                actor: &auth.user.id,
-                service: &service,
-                credentials_invalidated: resets,
-                proxy_config_updated: self.proxy_config_updated,
-                oauth_client_updated,
+                audit_event,
             })
             .await?;
         Ok(service)

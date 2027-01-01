@@ -132,6 +132,26 @@ async fn store_sealed(
     Ok(())
 }
 
+async fn find_service(conn: &mut SqliteConnection, id: &ServiceId) -> MastResult<Option<Service>> {
+    map_opt(
+        sqlx::query("SELECT * FROM services WHERE id = ?")
+            .bind(id.as_str())
+            .fetch_optional(conn)
+            .await,
+        rows::service,
+    )
+}
+
+async fn remove_service(conn: &mut SqliteConnection, id: &ServiceId) -> MastResult<bool> {
+    affected(
+        sqlx::query("DELETE FROM services WHERE id = ?")
+            .bind(id.as_str())
+            .execute(conn)
+            .await,
+    )
+    .map(|n| n > 0)
+}
+
 fn vault_key_rotated() -> MastError {
     MastError::Conflict("vault key was rotated concurrently; retry".to_string())
 }
@@ -192,14 +212,7 @@ impl ServiceRepo for SqliteStore {
         }
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
-        let stored = map_opt(
-            sqlx::query("SELECT * FROM services WHERE id = ?")
-                .bind(read.id.as_str())
-                .fetch_optional(&mut *tx)
-                .await,
-            rows::service,
-        )?;
-        let Some(mut service) = stored else {
+        let Some(mut service) = find_service(&mut tx, &read.id).await? else {
             return Err(MastError::NotFound("service".into()));
         };
         require_editor(&mut tx, &actor, service.vault_id.as_str(), false).await?;
@@ -369,6 +382,7 @@ impl ServiceRepo for SqliteStore {
             expire_approvals_and_leases,
             clear_discovered_tools,
             replacement_credential,
+            audit_event,
         } = patch;
         let mut tx = self.begin_immediate().await?;
         let existing_meta: Option<(String, i64, Option<String>)> = sqlx::query_as(
@@ -493,6 +507,7 @@ impl ServiceRepo for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         }
+        append_event(&mut tx, audit_event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
@@ -598,13 +613,29 @@ impl ServiceRepo for SqliteStore {
     }
 
     async fn delete_service(&self, id: &ServiceId) -> MastResult<bool> {
-        affected(
-            sqlx::query("DELETE FROM services WHERE id = ?")
-                .bind(id.as_str())
-                .execute(self.pool())
-                .await,
-        )
-        .map(|n| n > 0)
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        remove_service(&mut conn, id).await
+    }
+
+    async fn delete_service_with_audit(
+        &self,
+        id: &ServiceId,
+        actor: &UserId,
+        now_ms: i64,
+    ) -> MastResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let Some(service) = find_service(&mut tx, id).await? else {
+            return Ok(false);
+        };
+        remove_service(&mut tx, id).await?;
+        let event = AuditRecord::ServiceDeleted {
+            actor,
+            service: &service,
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
     }
 }
 

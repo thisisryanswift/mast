@@ -7,7 +7,7 @@
 use mast_core::*;
 use mast_store::{LoginProof, MfaFactor, PasskeyUse, UserRepo};
 
-use crate::auth::{SignedIn, log_in};
+use crate::auth::{SignedIn, log_in_with_audit};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, MfaChallengeBeginError, MfaChallengeLease};
 
@@ -96,8 +96,12 @@ impl LoginAttempt {
         }
     }
 
-    /// Uses the challenge up and signs the User in.
-    pub async fn complete(self, factor: SecondFactor<'_>) -> ApiResult<(User, SignedIn)> {
+    /// Uses the challenge up and signs the User in, storing `audit_events` with the session.
+    pub async fn complete(
+        self,
+        factor: SecondFactor<'_>,
+        audit_events: Vec<NewAuditEvent>,
+    ) -> ApiResult<(User, SignedIn)> {
         let Self { state, lease, user } = self;
         let password_hash = lease.expected_password_hash().to_owned();
         // Before the session exists, so that an expired challenge can neither issue one nor
@@ -130,7 +134,7 @@ impl LoginAttempt {
                 "Credentials or Passkey changed; please sign in again",
             ),
         };
-        let signed_in = log_in(&state, &user, proof)
+        let signed_in = log_in_with_audit(&state, &user, proof, audit_events)
             .await?
             .ok_or_else(|| ApiError::mfa_challenge_expired(changed))?;
         Ok((user, signed_in))

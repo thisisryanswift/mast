@@ -128,10 +128,11 @@ impl Setup {
     }
 
     async fn assert_refused(&self, approval: CliSessionApproval, expected: CliSessionOutcome) {
+        let audited = self.audit_count().await;
         let outcome = self.store.create_cli_session(approval).await.unwrap();
         assert_eq!(outcome, expected);
         assert!(self.child().await.is_none());
-        assert_eq!(self.audit_count().await, 0);
+        assert_eq!(self.audit_count().await, audited);
     }
 
     async fn enroll_totp(&self, session: &SessionId) {

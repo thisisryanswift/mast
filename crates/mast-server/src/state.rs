@@ -463,8 +463,10 @@ impl Deref for AppState {
 }
 
 impl AppState {
-    /// Appends an Audit Event for `record`, as of now. A record that has to be stored in the same
-    /// transaction as what it is about goes into the input of that write instead.
+    /// Appends an Audit Event for `record`, as of now. Only for what changes nothing in the store:
+    /// refusals, reads, and what happens in memory alone, such as unlocking a Vault. A write is
+    /// audited by the store method that makes it, in the same transaction, and never by calling
+    /// this next to it. See [`AuditRepo::append_audit_event`].
     pub async fn audit(&self, record: AuditRecord<'_>) -> MastResult<AuditEvent> {
         self.store.append_audit_event(record.at(now_ms())).await
     }

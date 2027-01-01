@@ -565,17 +565,7 @@ pub async fn mfa_disable(db: &Path, username: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("user '{normalized}' not found"))?;
     let changed = store
-        .disable_user_mfa(&user.id, None, false)
-        .await
-        .map_err(|e| e.to_string())?;
-    store
-        .append_audit_event(
-            AuditRecord::MfaDisabledOffline {
-                user: &user,
-                changed,
-            }
-            .at(now_ms()),
-        )
+        .disable_user_mfa_offline(&user.id, now_ms())
         .await
         .map_err(|e| e.to_string())?;
     if changed {

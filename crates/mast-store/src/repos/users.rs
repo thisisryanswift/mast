@@ -36,7 +36,7 @@ async fn delete_all_sessions(conn: &mut SqliteConnection, user_id: &UserId) -> M
     )
 }
 
-async fn require_user(conn: &mut SqliteConnection, id: &UserId) -> MastResult<User> {
+pub(super) async fn require_user(conn: &mut SqliteConnection, id: &UserId) -> MastResult<User> {
     map_opt(
         sqlx::query("SELECT * FROM users WHERE id = ?")
             .bind(id.as_str())
@@ -62,6 +62,23 @@ async fn insert_session(conn: &mut SqliteConnection, s: &UserSession) -> MastRes
         .bind(s.created_at)
         .execute(conn)
         .await,
+    )
+}
+
+async fn set_step_up(
+    conn: &mut SqliteConnection,
+    id: &SessionId,
+    step_up_at: i64,
+    method: &str,
+) -> MastResult<()> {
+    require_one(
+        sqlx::query("UPDATE user_sessions SET step_up_at = ?, step_up_method = ? WHERE id = ?")
+            .bind(step_up_at)
+            .bind(method)
+            .bind(id.as_str())
+            .execute(conn)
+            .await,
+        "session",
     )
 }
 
@@ -407,6 +424,7 @@ impl UserRepo for SqliteStore {
     }
 
     async fn create_passkey(&self, p: &UserPasskey) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
         exec_done(
             sqlx::query(
                 "INSERT INTO user_passkeys (id, user_id, label, credential_id, cose_alg, \
@@ -420,9 +438,12 @@ impl UserRepo for SqliteStore {
             .bind(&p.passkey_json)
             .bind(p.last_used_at)
             .bind(p.created_at)
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await,
-        )
+        )?;
+        let event = AuditRecord::PasskeyRegistered { passkey: p }.at(p.created_at);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn list_passkeys_for_user(&self, user_id: &UserId) -> MastResult<Vec<UserPasskey>> {
@@ -465,7 +486,12 @@ impl UserRepo for SqliteStore {
         )
     }
 
-    async fn delete_passkey(&self, user_id: &UserId, id: &PasskeyId) -> MastResult<bool> {
+    async fn delete_passkey(
+        &self,
+        user_id: &UserId,
+        id: &PasskeyId,
+        now_ms: i64,
+    ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
         let exists: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM user_passkeys WHERE id = ? AND user_id = ?")
@@ -504,15 +530,21 @@ impl UserRepo for SqliteStore {
                 ));
             }
         }
-        let removed = affected(
+        exec_done(
             sqlx::query("DELETE FROM user_passkeys WHERE id = ? AND user_id = ?")
                 .bind(id.as_str())
                 .bind(user_id.as_str())
                 .execute(&mut *tx)
                 .await,
         )?;
+        let event = AuditRecord::PasskeyDeleted {
+            user: user_id,
+            passkey: id,
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)?;
-        Ok(removed > 0)
+        Ok(true)
     }
 
     async fn create_session(&self, s: &UserSession) -> MastResult<()> {
@@ -520,10 +552,22 @@ impl UserRepo for SqliteStore {
         insert_session(&mut conn, s).await
     }
 
+    async fn create_session_with_audit(
+        &self,
+        s: &UserSession,
+        audit_event: NewAuditEvent,
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        insert_session(&mut tx, s).await?;
+        append_event(&mut tx, audit_event).await?;
+        tx.commit().await.map_err(map_sqlx)
+    }
+
     async fn create_session_with_proof(
         &self,
         s: &UserSession,
         proof: &LoginProof<'_>,
+        audit_events: Vec<NewAuditEvent>,
     ) -> MastResult<bool> {
         if s.step_up_method.as_deref() != Some(proof.step_up_method()) {
             return Err(MastError::Validation(
@@ -536,6 +580,9 @@ impl UserRepo for SqliteStore {
             return Ok(false);
         }
         insert_session(&mut tx, s).await?;
+        for event in audit_events {
+            append_event(&mut tx, event).await?;
+        }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(true)
     }
@@ -669,15 +716,21 @@ impl UserRepo for SqliteStore {
         step_up_at: i64,
         method: &str,
     ) -> MastResult<()> {
-        require_one(
-            sqlx::query("UPDATE user_sessions SET step_up_at = ?, step_up_method = ? WHERE id = ?")
-                .bind(step_up_at)
-                .bind(method)
-                .bind(id.as_str())
-                .execute(self.pool())
-                .await,
-            "session",
-        )
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        set_step_up(&mut conn, id, step_up_at, method).await
+    }
+
+    async fn update_session_step_up_with_audit(
+        &self,
+        id: &SessionId,
+        step_up_at: i64,
+        method: &str,
+        audit_event: NewAuditEvent,
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        set_step_up(&mut tx, id, step_up_at, method).await?;
+        append_event(&mut tx, audit_event).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn set_user_require_strong_auth(
@@ -721,6 +774,12 @@ impl UserRepo for SqliteStore {
         if require && let Some(keep) = keep_session {
             delete_other_sessions(&mut tx, user_id, keep).await?;
         }
+        let event = AuditRecord::MfaPolicyUpdated {
+            user: user_id,
+            require_strong_auth: require,
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 

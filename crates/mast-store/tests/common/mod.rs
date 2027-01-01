@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use mast_core::*;
 use mast_store::*;
+use sqlx::Connection;
+use sqlx::sqlite::SqliteConnection;
 
 pub const T0: i64 = 1_700_000_000_000;
 /// Later than both `T0` and the real clock, which decisions also check.
@@ -28,6 +30,60 @@ impl TempDb {
 
     pub fn url(&self) -> String {
         format!("sqlite://{}", self.path.display())
+    }
+
+    async fn connect(&self) -> SqliteConnection {
+        SqliteConnection::connect(&self.url()).await.unwrap()
+    }
+
+    /// Runs a statement behind the Store's back.
+    pub async fn sql(&self, statement: &str) {
+        let mut conn = self.connect().await;
+        sqlx::query(statement).execute(&mut conn).await.unwrap();
+    }
+
+    /// Makes every later insert into `table` fail, until [`Self::repair`].
+    pub async fn break_inserts(&self, table: &str) {
+        self.sql(&format!(
+            "CREATE TRIGGER fault BEFORE INSERT ON {table} \
+             BEGIN SELECT RAISE(ABORT, 'injected fault'); END"
+        ))
+        .await;
+    }
+
+    pub async fn repair(&self) {
+        self.sql("DROP TRIGGER fault").await;
+    }
+
+    /// Every row of every table but the audit log, to tell whether anything changed.
+    pub async fn rows(&self) -> Vec<String> {
+        let mut conn = self.connect().await;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             AND name <> 'audit_events' ORDER BY name",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let mut rows = Vec::new();
+        for table in tables {
+            let columns: Vec<String> =
+                sqlx::query_scalar("SELECT 'quote(\"' || name || '\")' FROM pragma_table_info(?)")
+                    .bind(&table)
+                    .fetch_all(&mut conn)
+                    .await
+                    .unwrap();
+            let select = format!(
+                "SELECT '{table}: ' || {} AS line FROM \"{table}\" ORDER BY line",
+                columns.join(" || ', ' || ")
+            );
+            let lines: Vec<String> = sqlx::query_scalar(&select)
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+            rows.extend(lines);
+        }
+        rows
     }
 }
 

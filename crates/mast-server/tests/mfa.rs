@@ -563,7 +563,7 @@ async fn require_strong_auth_policy_and_offline_mfa_disable_recovery() {
     let cleared = h
         .state
         .store
-        .disable_user_mfa(&user_id, None, false)
+        .disable_user_mfa_offline(&user_id, now_ms())
         .await
         .unwrap();
     assert!(cleared);
@@ -1257,6 +1257,7 @@ async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
                 },
                 password_hash: user.password_hash.as_deref(),
             },
+            vec![],
         )
         .await
         .unwrap();
@@ -1862,7 +1863,7 @@ async fn complete_after(
     change(h).await;
     let mut results = Vec::new();
     for (name, id, attempt, factor) in attempts {
-        results.push((name, attempt.complete(factor).await.map(|_| ())));
+        results.push((name, attempt.complete(factor, vec![]).await.map(|_| ())));
         assert!(state.peek_mfa_challenge(&id).is_none(), "{name} is used up");
     }
     results
@@ -1918,7 +1919,11 @@ async fn removing_totp_during_an_attempt_refuses_its_codes_but_not_a_passkey() {
     enroll_both_factors(&mut h, &passkey).await;
 
     let results = complete_after(&mut h, &user_id, async |h| {
-        let removed = h.state.store.disable_user_mfa(&user_id, None, false).await;
+        let removed = h
+            .state
+            .store
+            .disable_user_mfa_offline(&user_id, now_ms())
+            .await;
         assert!(removed.unwrap());
     })
     .await;
@@ -2064,7 +2069,12 @@ async fn a_passkey_deleted_since_the_prompt_started_does_not_finish_that_login()
     ];
     let store = h.state.store.clone();
     let rows = store.list_passkeys_for_user(&user_id).await.unwrap();
-    assert!(store.delete_passkey(&user_id, &rows[0].id).await.unwrap());
+    assert!(
+        store
+            .delete_passkey(&user_id, &rows[0].id, now_ms())
+            .await
+            .unwrap()
+    );
     for prompt in prompts {
         let case = prompt.finish;
         let credential = prompt.sign(&mut passkey);
