@@ -537,7 +537,7 @@ type GrantDto = {
 - `GET /api/v1/approvals` (optional `?status=pending|approved|denied|expired|consumed&view=full|summary&limit=200&before=<id>`) → `{ "approvals": ApprovalRequestDto[], "next_before": string | null, "total_pending": number, "earliest_pending_expires_at": number | null }`
   Newest first, at most `limit` (1 to 500, default 200) requests. `next_before` is the `before` of the next page. `view=summary` leaves out all exact arguments. `total_pending` counts every unexpired pending request the User may decide, whatever the list contains, and `earliest_pending_expires_at` (Unix ms) is when the first of them expires. No event announces an expiry, so ask again then.
 - `GET /api/v1/approvals/:id` → `{ "approval": ApprovalRequestDto }`
-- `POST /api/v1/approvals/:id/decide` (step-up required)
+- `POST /api/v1/approvals/:id/decide` (step-up required for `approve_once`, `approve_lease`, and `promote_allow`; `deny` requires session + CSRF + Vault approver RBAC only)
   Body:
   ```json
   {
@@ -954,7 +954,7 @@ type VaultMemberDto = {
   - Signs out every other session of the User and keeps the calling one. The password hash, keypair, sessions, and `auth.password_changed` Audit Event change in one transaction.
   - `422 validation_error`: empty `current_password`, or `new_password` shorter than 12 characters. `403 forbidden`: wrong `current_password` (also for Users without a password), or `step_up_required`. `409 conflict`: the password or keypair changed concurrently; nothing was changed. `429 rate_limited`: too many attempts.
 
-- **Browser session TTL:** `mast serve --session-ttl-hours <1..=720>` (`MAST_SESSION_TTL_HOURS`, default `168` = 7 days; other values refuse to start) sets the `mast_session` lifetime for new sessions. Step-up windows are unaffected: 5 minutes for management actions and 60 seconds for `POST /api/v1/approvals/:id/decide`.
+- **Browser session TTL:** `mast serve --session-ttl-hours <1..=720>` (`MAST_SESSION_TTL_HOURS`, default `168` = 7 days; other values refuse to start) sets the `mast_session` lifetime for new sessions. Step-up windows are unaffected: 5 minutes for management actions and 60 seconds for granting decisions (`approve_once`, `approve_lease`, `promote_allow`) on `POST /api/v1/approvals/:id/decide` (`deny` skips step-up).
 
 ---
 

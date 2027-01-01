@@ -284,12 +284,6 @@ pub async fn decide(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<DecideBody>,
 ) -> ApiResult<Private> {
-    require_step_up(&auth, state.jit_step_up_window_ms)?;
-    let (approval, display) = owned_approval(&state, &auth, &id).await?;
-    let password = body
-        .vault_master_password
-        .filter(|p| !p.is_empty())
-        .map(SecretString::new);
     let decision = match body.decision.as_str() {
         "approve_once" => DecisionAction::ApproveOnce,
         "approve_lease" => DecisionAction::ApproveLease {
@@ -303,6 +297,16 @@ pub async fn decide(
             ));
         }
     };
+    // Denying is the fail-closed safety brake (like Panic Lock), so it requires an
+    // authenticated session, CSRF, and approver RBAC without extra step-up friction.
+    if !matches!(decision, DecisionAction::Deny) {
+        require_step_up(&auth, state.jit_step_up_window_ms)?;
+    }
+    let (approval, display) = owned_approval(&state, &auth, &id).await?;
+    let password = body
+        .vault_master_password
+        .filter(|p| !p.is_empty())
+        .map(SecretString::new);
     // Delegate Unlock & Approve directly to JitCoordinator so the unwrapped Vault Key
     // stays private until the atomic approval decision commits (never published to the
     // global keyring on a failed or raced decision).

@@ -2876,3 +2876,63 @@ async fn an_oversized_resource_name_does_not_inflate_summaries() {
     );
     assert!(list.body.to_string().len() < 5 * 1_500);
 }
+
+#[tokio::test]
+async fn deny_skips_step_up_while_granting_decisions_still_require_it() {
+    use mast_store::AuditRepo;
+
+    let (mut h, target) = approvals_fixture().await;
+    let admin_cookie = h.cookie.clone();
+    let (carol_cookie, _, _) = h.invite_user("carol", "carol-long-password-1").await;
+    h.cookie = admin_cookie.clone();
+
+    let request = pending_request(&h, &target, json!({ "zone": "example.com" }), |_| {}).await;
+    let decide_path = format!("/approvals/{}/decide", request.id);
+
+    // Age step-up beyond the 60s JIT window while keeping the session valid.
+    h.set_step_up_age(90_000).await;
+    for body in [
+        json!({ "decision": "approve_once" }),
+        json!({ "decision": "approve_lease", "lease_ttl_seconds": 900 }),
+        json!({ "decision": "promote_allow" }),
+    ] {
+        let refused = h
+            .post(&decide_path, body.clone())
+            .await
+            .expect_status(StatusCode::FORBIDDEN);
+        assert_eq!(refused["error"]["code"], "step_up_required", "{body}");
+    }
+
+    // Missing CSRF header still fails closed on deny.
+    let no_csrf = h
+        .browser(Method::POST, &format!("/api/v1{decide_path}"))
+        .json(&json!({ "decision": "deny" }));
+    h.send(no_csrf).await.expect_status(StatusCode::FORBIDDEN);
+
+    // Non-approver User still gets 404 on deny.
+    h.cookie = carol_cookie;
+    h.post(&decide_path, json!({ "decision": "deny" }))
+        .await
+        .expect_status(StatusCode::NOT_FOUND);
+
+    // Unauthenticated caller still gets 401 on deny.
+    h.cookie = None;
+    h.post(&decide_path, json!({ "decision": "deny" }))
+        .await
+        .expect_status(StatusCode::UNAUTHORIZED);
+
+    // Approver with stale step-up can deny in one tap, and it is audited.
+    h.cookie = admin_cookie;
+    let denied = h
+        .post(&decide_path, json!({ "decision": "deny" }))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(denied["approval"]["status"], "denied");
+    assert!(denied.get("lease_id").is_none());
+    let events = h.state.store.list_all_audit_events_ordered().await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "approval.decided" && e.decision == AuditDecision::Deny)
+    );
+}
