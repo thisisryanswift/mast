@@ -16,7 +16,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, upgrade::Upgraded};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use mast_access::agent::grant_is_effective;
-use mast_core::*;
+use mast_core::{audit::ProxiedRequest, *};
 use mast_store::Store;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -41,7 +41,7 @@ use crate::{
     credentials::now_ms,
     http_proxy::{
         BrokerHttpRequest, BrokerHttpStreamResponse, HttpBroker, HttpServiceConfig, MAX_HTTP_BODY,
-        ProxyBody, prepare_passthrough_http,
+        ProxyBody, prepare_passthrough_http, proxied_request,
     },
     ssrf::{EgressPolicy, canonicalize_request_path, validate_outbound_url},
 };
@@ -429,7 +429,8 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             let url = url::Url::parse(&format!("https://{authority}/"))
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
             let addresses = validate_outbound_url(&url, &self.passthrough_egress).await?;
-            self.audit_passthrough(&agent, &vault).await?;
+            self.audit_passthrough(&agent, &vault, &ProxiedRequest::tunnel())
+                .await?;
             let upstream = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(addresses.as_slice()))
                 .await
                 .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
@@ -469,13 +470,19 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         Ok((agent, vault))
     }
 
-    async fn audit_passthrough(&self, agent: &Agent, vault: &Vault) -> MastResult<()> {
+    async fn audit_passthrough(
+        &self,
+        agent: &Agent,
+        vault: &Vault,
+        request: &ProxiedRequest,
+    ) -> MastResult<()> {
         self.broker
             .store
             .append_audit_event(
                 AuditRecord::HttpProxyPassedThrough {
                     agent: &agent.id,
                     vault,
+                    request,
                 }
                 .at(now_ms()),
             )
@@ -484,10 +491,18 @@ impl<S: Store + 'static> MitmProxyServer<S> {
     }
 
     async fn authenticate(&self, token: &str, now_ms: i64) -> MastResult<Agent> {
-        mast_access::agent::verify_token(&*self.broker.store, token, now_ms)
+        let store = &*self.broker.store;
+        let verified = mast_access::agent::verify_token(store, token, now_ms)
             .await?
-            .map(|verified| verified.agent)
-            .map_err(|_| MastError::Unauthorized("invalid proxy authentication".into()))
+            .map_err(|_| MastError::Unauthorized("invalid proxy authentication".into()))?;
+        // Only tells Users which tokens are in use, so traffic does not depend on it.
+        if let Err(error) = store
+            .touch_agent_token_last_used(&verified.token_id, now_ms)
+            .await
+        {
+            tracing::warn!(%error, "cannot update when an Agent token was last used");
+        }
+        Ok(verified.agent)
     }
 
     async fn match_service(
@@ -589,9 +604,9 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         {
             return Err(StatusCode::FORBIDDEN.into());
         }
-        let raw_path = req.uri().path().to_owned();
+        let (method, raw_path) = (req.method().clone(), req.uri().path().to_owned());
         let route = || async {
-            let access = self.route(login, host, &raw_path).await?;
+            let access = self.route(login, host, &method, &raw_path).await?;
             if &access.vault.id != vault_id {
                 return Err(StatusCode::FORBIDDEN.into());
             }
@@ -616,9 +631,9 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         let authority = req.uri().authority().ok_or(StatusCode::BAD_REQUEST)?;
         let host = normalized_host(authority).ok_or(StatusCode::BAD_REQUEST)?;
         let login = take_proxy_login(req.headers_mut())?;
-        let raw_path = req.uri().path().to_owned();
+        let (method, raw_path) = (req.method().clone(), req.uri().path().to_owned());
         let route = || async {
-            let access = self.route(&login, &host, &raw_path).await?;
+            let access = self.route(&login, &host, &method, &raw_path).await?;
             if access.service.is_none() {
                 self.check_passthrough(
                     &access.agent,
@@ -657,7 +672,8 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             self.broker.upstream_timeout(),
         )
         .await?;
-        self.audit_passthrough(&agent, &vault).await?;
+        let request = ProxiedRequest::new(method.as_str(), &path);
+        self.audit_passthrough(&agent, &vault, &request).await?;
         Ok(broker_reply(prepared.send_stream().await?))
     }
 
@@ -670,6 +686,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         &self,
         login: &str,
         host: &str,
+        method: &Method,
         raw_path: &str,
     ) -> Result<RequestAccess, ProxyFailure> {
         let now_ms = now_ms();
@@ -688,6 +705,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                 .append_audit_event(
                     AuditRecord::HttpProxyServiceDisabled {
                         target: access.target(),
+                        request: &proxied_request(service, method, raw_path),
                     }
                     .at(now_ms),
                 )

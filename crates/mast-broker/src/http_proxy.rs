@@ -6,7 +6,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
 use hyper::body::Frame;
 use mast_access::credential::{CredentialGuard, CredentialSlots};
-use mast_core::*;
+use mast_core::{audit::ProxiedRequest, *};
 use mast_crypto::{VaultKeyRing, install_pq_crypto_provider};
 use mast_store::Store;
 use rustls::pki_types::ServerName;
@@ -322,15 +322,17 @@ impl<S: Store> HttpBroker<S> {
             now_ms: req.now_ms,
         };
         let mut credential_id = None;
+        let mut request = proxied_request(&service, &req.method, &req.raw_path);
         let prepared = self
-            .prepare(&access, req, connect_host, &mut credential_id)
+            .prepare(&access, req, connect_host, &mut credential_id, &mut request)
             .await;
-        // Record the authorization before an upstream side effect. Path, query,
-        // headers, and body can all contain downstream Credential material.
+        // Record the authorization before an upstream side effect. Query, headers, and body can
+        // all contain downstream Credential material, so only the method and scrubbed path are.
         self.store
             .append_audit_event(
                 AuditRecord::HttpProxyCalled {
                     target: access.target(),
+                    request: &request,
                     credential: credential_id.as_ref(),
                     outcome: audited(&prepared).map(|_| ()),
                 }
@@ -346,6 +348,7 @@ impl<S: Store> HttpBroker<S> {
         mut req: BrokerHttpRequest,
         connect_host: Option<&str>,
         credential_id: &mut Option<CredentialId>,
+        audited_request: &mut ProxiedRequest,
     ) -> MastResult<PreparedRequest> {
         let service = access.service;
         let grant = access.grant(&*self.store, None).await?;
@@ -430,6 +433,14 @@ impl<S: Store> HttpBroker<S> {
             } = self
                 .load_credential(service, req.now_ms, credential_id)
                 .await?;
+            // An Agent that got hold of the Credential may have put it there itself.
+            for secret in [
+                Some(&value),
+                additional_sensitive.as_ref(),
+                cookie_value.as_ref(),
+            ] {
+                audited_request.redact(secret.map_or("", |secret| secret.as_str()));
+            }
             if let Some(secret) = additional_sensitive {
                 secrets.push(secret);
             }
@@ -953,6 +964,23 @@ fn is_safe_path_secret(secret: &str) -> bool {
         && secret
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b))
+}
+
+/// What Audit Events say about a request for `service`, whether or not it is allowed. Until the
+/// Credential is loaded, only the placeholder is known to stand for one.
+pub(crate) fn proxied_request(
+    service: &Service,
+    method: &Method,
+    raw_path: &str,
+) -> ProxiedRequest {
+    let canonical = canonicalize_request_path(raw_path);
+    let path = canonical.as_deref().unwrap_or(raw_path);
+    let mut request = ProxiedRequest::new(method.as_str(), path);
+    match serde_json::from_str::<HttpServiceConfig>(&service.config_json) {
+        Ok(config) => request.redact(config.placeholder.as_deref().unwrap_or_default()),
+        Err(_) => request.withhold_path(),
+    }
+    request
 }
 
 fn service_url(service: &Service) -> MastResult<Url> {

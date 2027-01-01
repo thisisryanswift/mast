@@ -2311,3 +2311,332 @@ async fn exact_host_match_beats_wildcard_host_in_mitm_routing() {
     proxy.abort();
     upstream.abort();
 }
+
+/// Serves the CONNECT proxy for `fixture`. Returns its address and a client that uses it.
+async fn serve_proxy(
+    fixture: &Fixture,
+    broker: Arc<HttpBroker<SqliteStore>>,
+    token: &GeneratedToken,
+) -> (
+    std::net::SocketAddr,
+    reqwest::Client,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    install_pq_crypto_provider().unwrap();
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let root = reqwest::Certificate::from_pem(ca.cert_pem().as_bytes()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = MitmProxyServer::new(broker, ca).with_passthrough_egress_policy(EgressPolicy {
+        allow_loopback: true,
+        ..Default::default()
+    });
+    let proxy = tokio::spawn(Arc::new(server).serve(listener));
+    let client = reqwest::Client::builder()
+        .add_root_certificate(root)
+        .proxy(
+            reqwest::Proxy::all(format!("http://{address}"))
+                .unwrap()
+                .basic_auth(token.plaintext.expose_secret(), &fixture.vault.slug),
+        )
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    (address, client, proxy)
+}
+
+#[tokio::test]
+async fn connect_authentication_updates_when_the_token_was_last_used() {
+    let fixture = http_fixture("http://localhost:9".into(), false).await;
+    let broker = fixture.http_broker().await;
+    let token = fixture.token().await;
+    let (address, _, proxy) = serve_proxy(&fixture, broker, &token).await;
+    let row = async || {
+        let id = &fixture.agent.id;
+        let mut rows = fixture.store.list_tokens_for_agent(id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.remove(0)
+    };
+    let connect = async |token: &GeneratedToken| {
+        let target = "api.example.test:443";
+        let (_, headers) = connect_request(address, target, token, &fixture.vault.slug).await;
+        headers.split(' ').nth(1).unwrap().to_owned()
+    };
+
+    // The right prefix finds the token, but that is not enough to have used it.
+    let mut secret = token.plaintext.expose_secret().to_owned();
+    let last = if secret.ends_with('A') { 'B' } else { 'A' };
+    secret.replace_range(secret.len() - 1.., &last.to_string());
+    let forged = GeneratedToken {
+        plaintext: SecretString::new(secret),
+        prefix: token.prefix.clone(),
+        hash: token.hash.clone(),
+    };
+    for refused in [&forged, &generate_agent_token()] {
+        assert_eq!(connect(refused).await, "407");
+        assert_eq!(row().await.last_used_at, None);
+    }
+
+    let before = now_ms();
+    assert_eq!(connect(&token).await, "200");
+    let used = row().await;
+    let used_at = used.last_used_at.expect("token was used");
+    assert!((before..=now_ms()).contains(&used_at));
+
+    assert!(
+        fixture
+            .store
+            .revoke_agent_token(&used.id, now_ms())
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(connect(&token).await, "407");
+    assert_eq!(row().await.last_used_at, Some(used_at));
+    proxy.abort();
+}
+
+/// An HTTP Service with a placeholder whose upstream answers anything.
+async fn placeholder_fixture() -> (Fixture, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let app = Router::new().fallback(any(|| async { "ok" }));
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = json!({
+        "allowed_hosts": ["api.example.test"],
+        "allow_loopback": true,
+        "inject_header": "X-Api-Key",
+        "placeholder": "TEST_PLACEHOLDER",
+    });
+    let kind = ServiceKind::HttpUpstream;
+    let fixture = Fixture::new(kind, AuthMode::None, config, Some(url), false).await;
+    fixture
+        .set_rule("GET /v1/**", PolicyEffect::Allow, json!({}))
+        .await;
+    (fixture, upstream)
+}
+
+/// The decision and `meta` of every Audit Event, none of which may have a planted value in it.
+async fn proxied_events(
+    fixture: &Fixture,
+    planted: &[&str],
+) -> Vec<(AuditDecision, serde_json::Value)> {
+    let audit = fixture.store.list_all_audit_events_ordered().await.unwrap();
+    assert!(verify_audit_chain(&audit).valid);
+    let stored = serde_json::to_string(&audit).unwrap();
+    for (index, planted) in planted.iter().enumerate() {
+        assert!(!stored.contains(planted), "planted value {index} is stored");
+    }
+    audit
+        .iter()
+        .map(|event| {
+            let meta = serde_json::from_str(&event.sanitized_meta_json).unwrap();
+            (event.decision, meta)
+        })
+        .collect()
+}
+
+const QUERY: &str = "api_key=query-secret&key=TEST_PLACEHOLDER&foo=bar";
+const PLANTED: [&str; 6] = [
+    UPSTREAM_SECRET,
+    "TEST_PLACEHOLDER",
+    "query-secret",
+    "foo=bar",
+    "fragment-secret",
+    "user-secret",
+];
+
+#[tokio::test]
+async fn reverse_proxy_audit_events_have_the_method_and_scrubbed_path() {
+    use AuditDecision::{Allow, Deny};
+    let (mut fixture, upstream) = placeholder_fixture().await;
+    let broker = fixture.http_broker().await;
+    let send = async |method, raw_path: &str| {
+        let request = BrokerHttpRequest {
+            agent_id: fixture.agent.id.clone(),
+            service_id: fixture.service.id.clone(),
+            method,
+            raw_path: raw_path.into(),
+            query: Some(QUERY.into()),
+            headers: client_headers(),
+            body: Bytes::new(),
+            now_ms: NOW,
+        };
+        broker.broker_http_request(request).await.is_ok()
+    };
+    let agent_token = generate_agent_token();
+    let agent_token = agent_token.plaintext.expose_secret();
+    let long = format!("/v1/{}", "a/".repeat(2_000));
+    let shown = format!("{}...[truncated]", &long[..512]);
+    let unusual = Method::from_bytes(b"user-secret").unwrap();
+    let with_token = format!("/v1/{agent_token}/items");
+    let with_secret = format!("/v1/{UPSTREAM_SECRET}/items");
+    let cases = [
+        (Method::GET, "//v1/./it%65ms", Allow, "GET", "/v1/items"),
+        (
+            Method::GET,
+            "/v1/botTEST_PLACEHOLDER/me",
+            Allow,
+            "GET",
+            "/v1/[REDACTED]/me",
+        ),
+        // The Agent knows the Credential.
+        (
+            Method::GET,
+            &with_secret,
+            Allow,
+            "GET",
+            "/v1/[REDACTED]/items",
+        ),
+        (
+            Method::GET,
+            &with_token,
+            Allow,
+            "GET",
+            "/v1/[REDACTED]/items",
+        ),
+        (Method::GET, &long, Allow, "GET", &shown),
+        (Method::POST, "/v1/items", Deny, "POST", "/v1/items"),
+        (
+            Method::POST,
+            "/v1/%54EST_PLACEHOLDER",
+            Deny,
+            "POST",
+            "/v1/[REDACTED]",
+        ),
+        (unusual, "/v1/items", Deny, "[other]", "/v1/items"),
+        // Not canonical, so refused before any Policy Rule.
+        (
+            Method::GET,
+            "/v1/%2e%2e/items",
+            Deny,
+            "GET",
+            "/v1/%2e%2e/items",
+        ),
+        (
+            Method::GET,
+            "/v1/x%3Fkey=user-secret/user-secret",
+            Deny,
+            "GET",
+            "/v1/[REDACTED]",
+        ),
+        (
+            Method::GET,
+            "/v1/items?k=query-secret#fragment-secret",
+            Deny,
+            "GET",
+            "/v1/items",
+        ),
+        (
+            Method::GET,
+            "/v1/user:user-secret@host/;x",
+            Deny,
+            "GET",
+            "/v1/[REDACTED]/[REDACTED]",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (method, raw_path, decision, stored_method, stored_path) in cases {
+        assert_eq!(send(method, raw_path).await, decision == Allow);
+        expected.push((
+            decision,
+            json!({ "method": stored_method, "path": stored_path }),
+        ));
+    }
+    fixture.service.enabled = false;
+    fixture
+        .store
+        .update_service(&fixture.service)
+        .await
+        .unwrap();
+    assert!(!send(Method::GET, "/v1/TEST_PLACEHOLDER/items").await);
+    expected.push((
+        Deny,
+        json!({ "method": "GET", "path": "/v1/[REDACTED]/items" }),
+    ));
+
+    let planted = [&PLANTED[..], &[agent_token]].concat();
+    assert!(
+        proxied_events(&fixture, &planted).await == expected,
+        "unexpected Audit Events"
+    );
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn connect_audit_events_have_the_method_and_scrubbed_path() {
+    use AuditDecision::{Allow, Deny};
+    let (mut fixture, upstream) = placeholder_fixture().await;
+    fixture.vault.unmatched_host_policy = UnmatchedHostPolicy::Passthrough;
+    fixture.store.update_vault(&fixture.vault).await.unwrap();
+    let broker = fixture.http_broker().await;
+    let token = fixture.token().await;
+    let (address, client, proxy) = serve_proxy(&fixture, broker, &token).await;
+    let send = async |method, url: String| {
+        let url = format!("{url}?{QUERY}#fragment-secret");
+        let reply = client.request(method, url).send().await.unwrap();
+        reply.status().as_u16()
+    };
+
+    let mut expected = Vec::new();
+    for scheme in ["http", "https"] {
+        let base = format!("{scheme}://api.example.test/v1");
+        for (method, path, status, stored) in [
+            (Method::GET, "items", 200, "/v1/items"),
+            (
+                Method::GET,
+                "botTEST_PLACEHOLDER/me",
+                200,
+                "/v1/[REDACTED]/me",
+            ),
+            (Method::DELETE, "items", 403, "/v1/items"),
+            (
+                Method::DELETE,
+                "%54EST_PLACEHOLDER/me",
+                403,
+                "/v1/[REDACTED]/me",
+            ),
+        ] {
+            expected.push((
+                if status == 200 { Allow } else { Deny },
+                json!({ "method": method.as_str(), "path": stored }),
+            ));
+            assert_eq!(send(method, format!("{base}/{path}")).await, status);
+        }
+    }
+
+    // A host without a Service, first as a request that MAST can read, then as a tunnel.
+    let unmatched = fixture.service.upstream_url.clone().unwrap();
+    let url = format!("{unmatched}/plain/token=user-secret/x");
+    assert_eq!(send(Method::PUT, url).await, 200);
+    expected.push((
+        Allow,
+        json!({ "method": "PUT", "path": "/plain/[REDACTED]/x" }),
+    ));
+    let target = unmatched.strip_prefix("http://").unwrap();
+    let (_, headers) = connect_request(address, target, &token, &fixture.vault.slug).await;
+    assert!(headers.starts_with("http/1.1 200 "));
+    expected.push((Allow, json!({ "method": "CONNECT" })));
+
+    fixture.service.enabled = false;
+    fixture
+        .store
+        .update_service(&fixture.service)
+        .await
+        .unwrap();
+    for scheme in ["http", "https"] {
+        let url = format!("{scheme}://api.example.test/v1/TEST_PLACEHOLDER/items");
+        assert_eq!(send(Method::PATCH, url).await, 403);
+        expected.push((
+            Deny,
+            json!({
+                "code": "service_disabled", "method": "PATCH", "path": "/v1/[REDACTED]/items",
+            }),
+        ));
+    }
+
+    let planted = [&PLANTED[..], &[token.plaintext.expose_secret()]].concat();
+    assert_eq!(proxied_events(&fixture, &planted).await, expected);
+    proxy.abort();
+    upstream.abort();
+}
