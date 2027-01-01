@@ -31,7 +31,8 @@ pub use domain::*;
 pub use error::{MastError, MastResult};
 pub use hashing::{
     AUDIT_GENESIS_PREV_HASH, AUDIT_HASH_LEN, compute_audit_event_hash, compute_call_hash,
-    grant_plan_digest, grant_revision, lease_capability_key, service_revision,
+    grant_plan_digest, grant_revision, lease_capability_key, oauth_client_identity_fingerprint,
+    service_revision,
 };
 pub use id::*;
 pub use scrubber::{OidcProviderId, Scrubbed};

@@ -239,7 +239,7 @@ impl<S: Store + ?Sized> OAuthConnections<S> {
             Ok(Err(MastError::Upstream(reason) | MastError::Validation(reason))) => {
                 (Vec::new(), Some(reason))
             }
-            Ok(Err(MastError::Forbidden(_))) => {
+            Ok(Err(MastError::Forbidden(_) | MastError::EgressForbidden(_))) => {
                 let reason = "OAuth discovery is blocked by the Service's egress policy";
                 (Vec::new(), Some(reason.into()))
             }
@@ -956,7 +956,10 @@ fn expiring(tokens: &OAuth21TokenPayload, now: i64) -> bool {
 }
 
 fn require_oauth(service: &Service) -> MastResult<()> {
-    if service.auth_mode != AuthMode::Oauth21 || !service.enabled {
+    if !service.enabled {
+        return Err(MastError::ServiceDisabled("Service is disabled".into()));
+    }
+    if service.auth_mode != AuthMode::Oauth21 {
         return Err(MastError::Forbidden("Service does not accept OAuth".into()));
     }
     Ok(())

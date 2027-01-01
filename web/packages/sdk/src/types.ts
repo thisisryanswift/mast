@@ -5,6 +5,8 @@
 export type ErrorCode =
   | "unauthorized"
   | "forbidden"
+  | "service_disabled"
+  | "egress_forbidden"
   | "step_up_required"
   | "vault_locked"
   | "not_found"
@@ -669,6 +671,8 @@ export type RotateCredentialRequest = {
   static_secret?: StaticSecretInput;
   generic_login?: GenericLoginInput;
   generate_ssh_ca?: boolean;
+  /** `409 conflict` unless this is still the Service's `service_revision`. */
+  expected_service_revision?: string;
 };
 export type RotateCredentialResponse = { service: ServiceDto; ssh_ca_public_key?: string };
 
@@ -949,13 +953,23 @@ export type NotificationChannelDto = Partial<EgressPolicy> & {
   enabled: boolean;
   /** ntfy only: notifications carry one-tap Approve Once / Deny buttons. */
   allow_quick_actions?: boolean;
+  /** Whether a token, HMAC signing secret, or Slack webhook URL is stored. Secrets are never returned. */
+  has_secret?: boolean;
+  /** Non-secret editable fields (never tokens, HMAC secrets, or Slack webhook URLs). */
+  config?: Record<string, unknown>;
   created_at: number;
+  updated_at?: number;
 };
 export type CreateChannelRequest = {
   kind: ChannelKind;
   display_name: string;
   config: Record<string, unknown>;
   enabled?: boolean;
+};
+export type PatchChannelRequest = {
+  display_name?: string;
+  enabled?: boolean;
+  config?: Record<string, unknown>;
 };
 export type ChannelTestResponse = { delivered: boolean; detail: string };
 

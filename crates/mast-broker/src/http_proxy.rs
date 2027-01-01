@@ -60,6 +60,9 @@ pub struct HttpServiceConfig {
     pub allow_loopback: bool,
     pub allow_break_glass_checkout: bool,
     pub allow_set_cookie: bool,
+    /// Server-managed non-secret digest of the static OAuth client so `service_revision` covers it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_client_fingerprint: Option<String>,
 }
 
 impl HttpServiceConfig {

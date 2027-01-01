@@ -166,7 +166,7 @@ pub fn embedded_ipv4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
 }
 
 fn blocked() -> MastError {
-    MastError::Forbidden("upstream address prohibited by egress policy".into())
+    MastError::EgressForbidden("upstream address prohibited by egress policy".into())
 }
 
 /// Applies the resolver's rule to a complete answer: no addresses, or any blocked one,

@@ -307,7 +307,7 @@ fn url_literals_are_checked_in_every_spelling() {
         assert!(
             matches!(
                 check_url_literal(&Url::parse(url).unwrap(), &EgressPolicy::default()),
-                Err(MastError::Forbidden(_))
+                Err(MastError::EgressForbidden(_))
             ),
             "{url}"
         );
@@ -328,7 +328,7 @@ async fn validation_resolves_names_and_refuses_ambiguous_urls() {
     let localhost = Url::parse("http://localhost:8000/").unwrap();
     assert!(matches!(
         validate_outbound_url(&localhost, &EgressPolicy::default()).await,
-        Err(MastError::Forbidden(_))
+        Err(MastError::EgressForbidden(_))
     ));
     let addresses = validate_outbound_url(&localhost, &policy(&[], true))
         .await

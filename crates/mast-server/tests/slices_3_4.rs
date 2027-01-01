@@ -3250,3 +3250,405 @@ async fn static_client_scopes_are_validated_on_save_and_never_shown_incomplete()
         }
     }
 }
+
+#[tokio::test]
+async fn notification_channel_patch_updates_config_preserves_secrets_and_enforces_guards() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let admin = h.cookie.clone();
+    let (bob, _, _) = invite_bob(&mut h).await;
+    h.cookie = admin.clone();
+
+    let seen_auth = Arc::new(tokio::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let seen_auth_srv = Arc::clone(&seen_auth);
+    let receiver = axum::Router::new().route(
+        "/{*path}",
+        axum::routing::post(move |headers: axum::http::HeaderMap| {
+            let seen = Arc::clone(&seen_auth_srv);
+            async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                seen.lock().await.push(auth);
+                StatusCode::OK
+            }
+        }),
+    );
+    let base = serve(receiver).await;
+
+    // 1. Create an ntfy channel with a bearer token and loopback egress override.
+    let created = h
+        .post(
+            "/notifications/channels",
+            json!({
+                "kind": "ntfy",
+                "display_name": "Phone",
+                "config": {
+                    "server_url": base,
+                    "topic": "initial_topic",
+                    "access_token": "tk_initial_secret",
+                    "allow_loopback": true
+                }
+            }),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let id = created["channel"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["channel"]["has_secret"], true);
+    assert_eq!(created["channel"]["config"]["topic"], "initial_topic");
+    assert!(!created["channel"].to_string().contains("tk_initial_secret"));
+
+    // 2. PATCH display_name, enabled, topic, and allow_quick_actions preserves bearer token.
+    let patched = h
+        .patch(
+            &format!("/notifications/channels/{id}"),
+            json!({
+                "display_name": "Work Phone",
+                "enabled": false,
+                "config": {
+                    "topic": "updated_topic",
+                    "allow_quick_actions": true
+                }
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(patched["channel"]["display_name"], "Work Phone");
+    assert_eq!(patched["channel"]["enabled"], false);
+    assert_eq!(patched["channel"]["allow_quick_actions"], true);
+    assert_eq!(patched["channel"]["has_secret"], true);
+    assert_eq!(patched["channel"]["config"]["topic"], "updated_topic");
+    assert!(!patched["channel"].to_string().contains("tk_initial_secret"));
+
+    // Test delivery proves the original secret was preserved intact.
+    let delivered = h
+        .post(&format!("/notifications/channels/{id}/test"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(delivered["delivered"], true);
+    assert_eq!(
+        seen_auth.lock().await.as_slice(),
+        &[Some("Bearer tk_initial_secret".to_owned())]
+    );
+
+    // 3. Changing origin without re-entering or clearing secret fails closed (422).
+    let moved_denied = h
+        .patch(
+            &format!("/notifications/channels/{id}"),
+            json!({
+                "config": {
+                    "server_url": "https://other-ntfy.example.com"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(moved_denied.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 4. Rotating secret updates the Authorization header sent to the receiver.
+    let rotated = h
+        .patch(
+            &format!("/notifications/channels/{id}"),
+            json!({
+                "enabled": true,
+                "config": {
+                    "access_token": "tk_rotated_secret"
+                }
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(rotated["channel"]["has_secret"], true);
+    let _ = h
+        .post(&format!("/notifications/channels/{id}/test"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(
+        seen_auth.lock().await.last().unwrap(),
+        &Some("Bearer tk_rotated_secret".to_owned())
+    );
+
+    // 5. Clearing optional secret removes Authorization header.
+    let cleared = h
+        .patch(
+            &format!("/notifications/channels/{id}"),
+            json!({
+                "config": { "clear_secret": true }
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(cleared["channel"]["has_secret"], false);
+    let _ = h
+        .post(&format!("/notifications/channels/{id}/test"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(seen_auth.lock().await.last().unwrap(), &None);
+
+    // 6. Audit log recorded notification.channel_updated without leaking secrets.
+    let audit = h
+        .get("/audit?event_type=notification.channel_updated&limit=5")
+        .await
+        .expect_status(StatusCode::OK);
+    let events = audit["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["sanitized_meta"]["secret_updated"], true);
+    assert!(!audit.to_string().contains("tk_initial_secret"));
+    assert!(!audit.to_string().contains("tk_rotated_secret"));
+
+    // 7. Empty PATCH and unknown fields are rejected (422); other Users get 404.
+    assert_eq!(
+        h.patch(&format!("/notifications/channels/{id}"), json!({}))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        h.patch(
+            &format!("/notifications/channels/{id}"),
+            json!({ "config": { "unknown_field": true } })
+        )
+        .await
+        .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Non-admin (Bob) cannot edit Admin's channel (404) and cannot add egress overrides to his own (403).
+    h.cookie = bob;
+    assert_eq!(
+        h.patch(
+            &format!("/notifications/channels/{id}"),
+            json!({ "display_name": "Hijacked" })
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+    let bob_ch = h
+        .post(
+            "/notifications/channels",
+            json!({
+                "kind": "webhook",
+                "display_name": "Bob Hook",
+                "config": { "url": "https://hooks.example.test/bob" }
+            }),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let bob_id = bob_ch["channel"]["id"].as_str().unwrap();
+    assert_eq!(
+        h.patch(
+            &format!("/notifications/channels/{bob_id}"),
+            json!({ "config": { "allow_loopback": true } })
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn server_hardening_followups_v1_behaviors() {
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let admin = h.cookie.clone();
+    let (bob_cookie, bob_id, _) = invite_bob(&mut h).await;
+    h.cookie = admin.clone();
+
+    // (2) Reserve Vault slug `bundles` alongside `u`.
+    for reserved in ["u", "bundles"] {
+        let resp = h
+            .post(
+                "/vaults",
+                json!({
+                    "slug": reserved,
+                    "display_name": "Reserved",
+                    "lock_policy": "auto_unlock"
+                }),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY, "{reserved}");
+    }
+
+    // Create a shared Vault and add Bob as an editor to verify (3) owner-qualified ServiceDto paths.
+    let shared_vault = h
+        .post(
+            "/vaults",
+            json!({
+                "slug": "team-ops",
+                "display_name": "Team Ops",
+                "lock_policy": "auto_unlock"
+            }),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let vault_id = shared_vault["vault"]["id"].as_str().unwrap().to_owned();
+    h.post(
+        &format!("/vaults/{vault_id}/members"),
+        json!({ "user_id": bob_id, "role": "editor" }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
+
+    // Create a static_bearer HTTP service to test (1) expected_service_revision on PUT /credential.
+    let created = h
+        .post(
+            &format!("/vaults/{vault_id}/services"),
+            json!({
+                "slug": "billing",
+                "display_name": "Billing",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://api.example.test/v1",
+                "auth_mode": "static_bearer",
+                "static_secret": { "value": "sk_initial_1234567890" }
+            }),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let svc_id = created["service"]["id"].as_str().unwrap().to_owned();
+    let rev1 = created["service"]["service_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Owner sees unqualified path; Bob (shared member) sees owner-qualified `/mcp/u/admin/...`.
+    assert_eq!(
+        created["service"]["mcp_endpoint_path"],
+        "/mcp/team-ops/billing"
+    );
+    h.cookie = bob_cookie.clone();
+    let bob_view = h
+        .get(&format!("/services/{svc_id}"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(
+        bob_view["service"]["mcp_endpoint_path"],
+        "/mcp/u/alice/team-ops/billing"
+    );
+    h.cookie = admin.clone();
+
+    // (1) Stale expected_service_revision on PUT /credential returns 409; matching returns 200.
+    let stale_rot = h
+        .put(
+            &format!("/services/{svc_id}/credential"),
+            json!({
+                "static_secret": { "value": "sk_should_not_store_123456" },
+                "expected_service_revision": "stale-revision"
+            }),
+        )
+        .await;
+    assert_eq!(stale_rot.status, StatusCode::CONFLICT);
+    assert_eq!(stale_rot.body["error"]["code"], "conflict");
+
+    let ok_rot = h
+        .put(
+            &format!("/services/{svc_id}/credential"),
+            json!({
+                "static_secret": { "value": "sk_rotated_9876543210" },
+                "expected_service_revision": rev1
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(ok_rot["service"]["credential_hint"], "••••3210");
+
+    // (4) Distinct non-role 403 error codes: `egress_forbidden` and `service_disabled`.
+    let blocked_ch = h
+        .post(
+            "/notifications/channels",
+            json!({
+                "kind": "webhook",
+                "display_name": "Blocked LAN",
+                "config": { "url": "http://10.0.0.99/hook" }
+            }),
+        )
+        .await;
+    assert_eq!(blocked_ch.status, StatusCode::FORBIDDEN);
+    assert_eq!(blocked_ch.body["error"]["code"], "egress_forbidden");
+
+    // (5) Static OAuth client non-secret identity is covered by service_revision (secret never in config_json).
+    let oauth_svc = h
+        .post(
+            &format!("/vaults/{vault_id}/services"),
+            json!({
+                "slug": "oauth-mcp",
+                "display_name": "OAuth MCP",
+                "service_kind": "mcp_remote",
+                "upstream_url": "https://mcp.example.test/mcp",
+                "auth_mode": "oauth21",
+                "oauth_client": {
+                    "client_id": "client-alpha",
+                    "client_secret": "super-secret-value-1",
+                    "authorize_url": "https://auth.example.test/authorize",
+                    "token_url": "https://auth.example.test/token",
+                    "scopes": ["read"]
+                }
+            }),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let oauth_id = oauth_svc["service"]["id"].as_str().unwrap().to_owned();
+    let rev_initial = oauth_svc["service"]["service_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Verify stored config_json never contains the client_secret.
+    let stored = h
+        .state
+        .store
+        .get_service_by_id(&mast_core::ServiceId::from(oauth_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.config_json.contains("super-secret-value-1"));
+    assert!(stored.config_json.contains("oauth_client_fingerprint"));
+
+    // Renaming display_name keeps service_revision stable.
+    let renamed = h
+        .patch(
+            &format!("/services/{oauth_id}"),
+            json!({ "display_name": "OAuth MCP Renamed" }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(renamed["service"]["service_revision"], rev_initial);
+
+    // Updating non-secret static OAuth client scopes changes service_revision.
+    let scope_updated = h
+        .patch(
+            &format!("/services/{oauth_id}"),
+            json!({
+                "oauth_client": {
+                    "client_id": "client-alpha",
+                    "preserve_client_secret": true,
+                    "authorize_url": "https://auth.example.test/authorize",
+                    "token_url": "https://auth.example.test/token",
+                    "scopes": ["read", "write"]
+                },
+                "expected_service_revision": rev_initial
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    let rev_after_scopes = scope_updated["service"]["service_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rev_after_scopes, rev_initial);
+
+    // Disabling the OAuth Service returns 403 `service_disabled` on OAuth start.
+    h.patch(
+        &format!("/services/{oauth_id}"),
+        json!({ "enabled": false }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+    let disabled_start = h
+        .post(
+            &format!("/services/{oauth_id}/oauth/start"),
+            json!({ "callback_mode": "paste_redirect" }),
+        )
+        .await;
+    assert_eq!(disabled_start.status, StatusCode::FORBIDDEN);
+    assert_eq!(disabled_start.body["error"]["code"], "service_disabled");
+}

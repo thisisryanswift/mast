@@ -196,9 +196,24 @@ export class MastAdminClient {
     return this.#put<T.GrantResponse>(`/grants/${enc(id)}/rules`, b);
   }
 
-  // Approvals
+  // Approvals & Notification Channels
   listApprovals(status?: T.ApprovalStatus, page: T.ApprovalListOptions = {}) {
     return this.#get<T.ApprovalListResponse>(`/approvals${queryString({ status, ...page })}`);
+  }
+  listChannels() {
+    return this.#get<{ channels: T.NotificationChannelDto[] }>("/notifications/channels");
+  }
+  createChannel(b: T.CreateChannelRequest) {
+    return this.#post<{ channel: T.NotificationChannelDto }>("/notifications/channels", b);
+  }
+  patchChannel(id: string, b: T.PatchChannelRequest) {
+    return this.#patch<{ channel: T.NotificationChannelDto }>(`/notifications/channels/${enc(id)}`, b);
+  }
+  deleteChannel(id: string) {
+    return this.#del(`/notifications/channels/${enc(id)}`);
+  }
+  testChannel(id: string) {
+    return this.#post<T.ChannelTestResponse>(`/notifications/channels/${enc(id)}/test`);
   }
 
   // Audit (§6)

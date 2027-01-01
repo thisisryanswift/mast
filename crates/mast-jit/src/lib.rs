@@ -23,5 +23,6 @@ pub use mast_core::DecisionVia;
 pub use notify::{
     ApprovalAlert, ChannelConfig, ChannelEgress, DeliveryResult, HttpNotificationDispatcher,
     NotificationDispatcher, QuickActionTokens, SIGNATURE_HEADER, decrypt_channel_config,
-    encrypt_channel_config, hmac_sha512, is_quick_action_safe_url, sign_webhook_body, test_channel,
+    encrypt_channel_config, hmac_sha512, is_quick_action_safe_url, parse_matrix_room_url,
+    sign_webhook_body, test_channel,
 };

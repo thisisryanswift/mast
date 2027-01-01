@@ -309,8 +309,14 @@ impl EgressClientPool {
 pub fn blocked_error(error: &reqwest::Error) -> Option<MastError> {
     let mut source = error.source();
     while let Some(cause) = source {
-        if let Some(MastError::Forbidden(reason)) = cause.downcast_ref::<MastError>() {
-            return Some(MastError::Forbidden(reason.clone()));
+        match cause.downcast_ref::<MastError>() {
+            Some(MastError::EgressForbidden(reason)) => {
+                return Some(MastError::EgressForbidden(reason.clone()));
+            }
+            Some(MastError::Forbidden(reason)) => {
+                return Some(MastError::Forbidden(reason.clone()));
+            }
+            _ => {}
         }
         source = cause.source();
     }

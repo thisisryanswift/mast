@@ -1108,7 +1108,7 @@ fn validate_request(input: &JitRequestInput, now_ms: i64) -> MastResult<()> {
         return Err(MastError::Forbidden("agent is disabled".into()));
     }
     if !service.enabled {
-        return Err(MastError::Forbidden("service is disabled".into()));
+        return Err(MastError::ServiceDisabled("Service is disabled".into()));
     }
     if input.capability.is_empty() {
         return Err(MastError::Validation("capability is required".into()));

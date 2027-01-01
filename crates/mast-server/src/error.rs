@@ -72,6 +72,14 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }
 
+    pub fn service_disabled(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "service_disabled", message)
+    }
+
+    pub fn egress_forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "egress_forbidden", message)
+    }
+
     pub fn step_up_required(window_ms: i64) -> Self {
         Self::new(
             StatusCode::FORBIDDEN,
@@ -115,6 +123,8 @@ impl From<MastError> for ApiError {
         match error {
             MastError::Unauthorized(m) => Self::unauthorized(m),
             MastError::Forbidden(m) => Self::forbidden(m),
+            MastError::ServiceDisabled(m) => Self::service_disabled(m),
+            MastError::EgressForbidden(m) => Self::egress_forbidden(m),
             MastError::StepUpRequired(m) => Self::new(StatusCode::FORBIDDEN, "step_up_required", m),
             MastError::VaultLocked(_) => Self::vault_locked("Vault is locked"),
             MastError::NotFound(m) if m.ends_with("not found") => Self::not_found(m),

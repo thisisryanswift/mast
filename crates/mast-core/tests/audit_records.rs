@@ -399,7 +399,7 @@ variants! {
     VaultMemberAdded VaultMemberUpdated VaultMemberRemoved ServiceCreated ServiceUpdated
     ServiceDeleted ServiceOAuthConnected ServiceToolsSynced CredentialRotated GrantCreated
     GrantEdited GrantDeleted BundleCreated BundleUpdated BundleDeleted ChannelCreated
-    ChannelDeleted ChannelDeliveryFailed InboundClientRegistered InboundClientAuthorized
+    ChannelUpdated ChannelDeleted ChannelDeliveryFailed InboundClientRegistered InboundClientAuthorized
     InboundTokenIssued ApprovalRequested ApprovalArgsTooLarge ApprovalCooldownBlocked
     ApprovalRateLimited ApprovalDecided QuickDecisionDenied CapabilityDecided CallTokenDenied
     CheckoutRefused McpToolsListed McpResourcesListed McpPromptsListed BundleToolsListed
@@ -1053,6 +1053,36 @@ fn management(w: &World, seen: &mut BTreeSet<&'static str>) {
                 "allow_quick_actions": true,
                 "allowed_cidrs": ["192.0.2.7/24", "2001:db8::/32"],
                 "allow_loopback": false,
+            }),
+        ),
+    );
+    check(
+        seen,
+        AuditRecord::ChannelUpdated {
+            channel: &w.channel,
+            target: &ChannelTargetPreview::ntfy(
+                &format!("https://user:{SECRET}@ntfy.example/{SECRET}"),
+                &format!("abc{SECRET}"),
+            ),
+            allow_quick_actions: false,
+            allowed_cidrs: &["192.0.2.7/24".parse().unwrap()],
+            allow_loopback: true,
+            secret_updated: true,
+        },
+        (
+            "notification.channel_updated",
+            Info,
+            "notification channel updated",
+            user(),
+            json!({
+                "channel_id": "channel-1",
+                "kind": "ntfy",
+                "enabled": true,
+                "target": "ntfy https://ntfy.example/abc…",
+                "allow_quick_actions": false,
+                "allowed_cidrs": ["192.0.2.7/24"],
+                "allow_loopback": true,
+                "secret_updated": true,
             }),
         ),
     );
@@ -2316,6 +2346,10 @@ fn a_delivery_failure_keeps_only_what_kind_of_error_it_was() {
         (MastError::Upstream(said()), "receiver could not be reached"),
         (
             MastError::Forbidden(said()),
+            "receiver address is blocked by the egress policy",
+        ),
+        (
+            MastError::EgressForbidden(said()),
             "receiver address is blocked by the egress policy",
         ),
         (MastError::Validation(said()), "channel config is invalid"),

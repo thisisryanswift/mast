@@ -188,7 +188,9 @@ impl UpstreamOAuthClient {
         let metadata: ResourceMetadata = match response {
             Ok(response) if response.status() == StatusCode::OK => read_metadata(response).await?,
             // Refused by policy, not missing: do not try the same host another way.
-            Err(error @ MastError::Forbidden(_)) => return Err(error),
+            Err(error @ (MastError::Forbidden(_) | MastError::EgressForbidden(_))) => {
+                return Err(error);
+            }
             _ => {
                 let response =
                     checked_send(self.discovery_get(policy, resource.clone()).await?).await?;

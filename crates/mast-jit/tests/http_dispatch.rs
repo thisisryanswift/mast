@@ -650,7 +650,7 @@ async fn private_targets_are_refused_unless_the_channel_opts_in() {
             assert!(
                 matches!(
                     dispatcher.send(&config, &alert).await,
-                    Err(MastError::Forbidden(_))
+                    Err(MastError::EgressForbidden(_))
                 ),
                 "{config:?}"
             );

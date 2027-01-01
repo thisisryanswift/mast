@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mast_core::*;
 use mast_jit::{ExactCall, open_call};
-use mast_store::{ApprovalDisplay, CredentialRepo, ServiceRepo, Store, VaultMemberRepo};
+use mast_store::{ApprovalDisplay, CredentialRepo, ServiceRepo, Store, UserRepo, VaultMemberRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -186,7 +186,12 @@ fn active_credential_kind(service: &Service) -> Option<CredentialKind> {
     }
 }
 
-pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> ApiResult<Value> {
+pub async fn service_dto(
+    state: &AppState,
+    viewer: &UserId,
+    vault: &Vault,
+    service: &Service,
+) -> ApiResult<Value> {
     let store = &*state.store;
     let credentials = store.list_credentials_for_service(&service.id).await?;
     let has_oauth_client = credentials
@@ -285,6 +290,20 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let mcp_endpoint_path = if vault.owner_user_id != *viewer {
+        let owner_username = store
+            .get_user_by_id(&vault.owner_user_id)
+            .await?
+            .map(|u| u.username)
+            .unwrap_or_default();
+        if owner_username.is_empty() {
+            format!("/mcp/{}/{}", vault.slug, service.slug)
+        } else {
+            format!("/mcp/u/{owner_username}/{}/{}", vault.slug, service.slug)
+        }
+    } else {
+        format!("/mcp/{}/{}", vault.slug, service.slug)
+    };
     let mut out = json!({
         "id": service.id,
         "vault_id": service.vault_id,
@@ -306,7 +325,7 @@ pub async fn service_dto(state: &AppState, vault: &Vault, service: &Service) -> 
         "path_prefix": path_prefix,
         "allowed_cidrs": allowed_cidrs,
         "allow_loopback": allow_loopback,
-        "mcp_endpoint_path": format!("/mcp/{}/{}", vault.slug, service.slug),
+        "mcp_endpoint_path": mcp_endpoint_path,
         "discovered_tools": discovered_tools(service).iter().map(tool_dto).collect::<Vec<_>>(),
         "tools_synced_at": service.tools_synced_at,
         "service_revision": service_revision(service),

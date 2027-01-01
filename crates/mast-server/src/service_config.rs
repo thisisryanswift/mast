@@ -69,6 +69,7 @@ pub fn initial(
             let config = McpEgressConfig {
                 allow_cidrs: Vec::new(),
                 allow_loopback: upstream_is_loopback(upstream_url),
+                oauth_client_fingerprint: None,
             }
             .merge(proxy)?;
             require_egress_admin(auth, config.has_overrides())?;
@@ -115,6 +116,28 @@ pub fn patched(
         config_json,
         requires_admin,
     })
+}
+
+/// Updates the non-secret static OAuth client identity fingerprint stored in `service.config_json`
+/// so [`service_revision`] covers static OAuth client changes without storing secret material.
+pub fn set_oauth_client_fingerprint(
+    service: &mut Service,
+    fingerprint: Option<String>,
+) -> ApiResult<()> {
+    service.config_json = match service.service_kind {
+        ServiceKind::McpRemote => {
+            let mut config = McpEgressConfig::from_service(service)?;
+            config.oauth_client_fingerprint = fingerprint;
+            to_json(&config)?
+        }
+        ServiceKind::HttpUpstream | ServiceKind::GenericSecret => {
+            let mut config = http_config(service);
+            config.oauth_client_fingerprint = fingerprint;
+            to_json(&config)?
+        }
+        ServiceKind::SshTarget => service.config_json.clone(),
+    };
+    Ok(())
 }
 
 fn to_json(config: &impl Serialize) -> ApiResult<String> {
@@ -178,6 +201,8 @@ struct McpEgressConfig {
     allow_cidrs: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     allow_loopback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oauth_client_fingerprint: Option<String>,
 }
 
 impl McpEgressConfig {
@@ -212,6 +237,7 @@ impl McpEgressConfig {
                 None => self.allow_cidrs,
             },
             allow_loopback: allow_loopback.unwrap_or(self.allow_loopback),
+            oauth_client_fingerprint: self.oauth_client_fingerprint,
         })
     }
 
@@ -251,6 +277,7 @@ fn new_http_config(
             .unwrap_or_else(|| upstream_is_loopback(upstream_url)),
         allow_break_glass_checkout: defaults.allow_break_glass_checkout,
         allow_set_cookie: proxy.allow_set_cookie.unwrap_or(false),
+        oauth_client_fingerprint: None,
     })
 }
 
@@ -302,6 +329,7 @@ fn merge_http_config(
         allow_loopback: patch.allow_loopback.unwrap_or(existing.allow_loopback),
         allow_break_glass_checkout: existing.allow_break_glass_checkout,
         allow_set_cookie: patch.allow_set_cookie.unwrap_or(existing.allow_set_cookie),
+        oauth_client_fingerprint: existing.oauth_client_fingerprint,
     })
 }
 

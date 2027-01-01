@@ -4,12 +4,12 @@ import type { ErrorCode } from "./types.js";
  * The codes of `MastSdkError`: the server's and those the SDK adds.
  *
  * The server may send others, which `MastSdkError.code` then has at run time: today
- * `upstream_auth_failed`, and the proxy's `service_disabled`. They are not listed because code that
- * handles every member, such as a `Record<MastErrorCode, string>`, would stop compiling. Give such
- * code a default, and compare with `MastSdkError.responseCode`, which is typed as any string.
+ * `upstream_auth_failed`, `service_disabled`, and `egress_forbidden`. They are not listed because
+ * code that handles every member, such as a `Record<MastErrorCode, string>`, would stop compiling.
+ * Give such code a default, and compare with `MastSdkError.responseCode`, which is typed as any string.
  */
 export type MastErrorCode =
-  | Exclude<ErrorCode, "upstream_auth_failed">
+  | Exclude<ErrorCode, "upstream_auth_failed" | "service_disabled" | "egress_forbidden">
   /** SDK-side: upstream answered a JSON-RPC `error` object. */
   | "mcp_error"
   /** SDK-side: the response could not be parsed as the expected shape. */
@@ -38,6 +38,8 @@ const FALLBACK_CODES: Record<number, ErrorCode> = {
 const SERVER_CODES: Record<ErrorCode, true> = {
   unauthorized: true,
   forbidden: true,
+  service_disabled: true,
+  egress_forbidden: true,
   step_up_required: true,
   vault_locked: true,
   not_found: true,

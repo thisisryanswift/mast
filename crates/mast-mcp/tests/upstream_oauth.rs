@@ -179,7 +179,7 @@ async fn an_exchange_sends_nothing_to_an_endpoint_that_is_not_allowed() {
             NOW,
         )
         .await;
-    assert!(matches!(blocked.err(), Some(MastError::Forbidden(_))));
+    assert!(matches!(blocked.err(), Some(MastError::EgressForbidden(_))));
     // Plain HTTP is only for a Service that itself is on loopback.
     let public = Url::parse("https://mcp.example.test/").unwrap();
     let insecure = client()
@@ -265,7 +265,10 @@ async fn every_discovery_request_uses_the_policy_of_that_moment() {
     let (base, seen, _server) = answering(StatusCode::NOT_FOUND, json!({})).await;
     let policy = Narrowing(AtomicUsize::new(0));
     let result = client().discover(&format!("{base}/mcp"), &policy).await;
-    assert!(matches!(result, Err(MastError::Forbidden(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(MastError::EgressForbidden(_))),
+        "{result:?}"
+    );
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
@@ -285,7 +288,7 @@ async fn a_private_authorization_server_is_not_implied_by_a_private_service() {
     let policy = EgressPolicy::parse(&["127.0.0.1/32"], false).unwrap();
     assert!(matches!(
         client().discover(&resource, &policy).await,
-        Err(MastError::Forbidden(_))
+        Err(MastError::EgressForbidden(_))
     ));
 }
 
@@ -317,7 +320,10 @@ async fn discovery_stops_at_the_first_egress_refusal() {
             &EgressPolicy::new(Vec::new(), true),
         )
         .await;
-    assert!(matches!(result, Err(MastError::Forbidden(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(MastError::EgressForbidden(_))),
+        "{result:?}"
+    );
     assert_eq!(resolver.0.load(Ordering::SeqCst), 1, "no second attempt");
     let connection = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
     assert!(connection.is_err());

@@ -299,6 +299,19 @@ impl EditPlan {
         let replacement_credential = match self.oauth_client {
             Some(client) => {
                 let payload = client.resolve(state, &service).await?;
+                let fingerprint = oauth_client_identity_fingerprint(
+                    &payload.client_id,
+                    &payload.authorization_endpoint,
+                    &payload.token_endpoint,
+                    payload.issuer.as_deref(),
+                    &payload.scopes,
+                    payload.basic_auth,
+                    payload
+                        .client_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty()),
+                );
+                service_config::set_oauth_client_fingerprint(&mut service, Some(fingerprint))?;
                 Some(state.credentials.seal(
                     guard,
                     &service,
@@ -308,7 +321,12 @@ impl EditPlan {
                     now_ms(),
                 )?)
             }
-            None => None,
+            None => {
+                if self.effects.invalidation == CredentialInvalidation::All {
+                    service_config::set_oauth_client_fingerprint(&mut service, None)?;
+                }
+                None
+            }
         };
         let oauth_client_updated = replacement_credential.is_some();
         let resets = self.effects.resets_binding();

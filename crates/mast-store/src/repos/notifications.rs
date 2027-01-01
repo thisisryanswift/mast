@@ -55,6 +55,25 @@ impl NotificationRepo for SqliteStore {
         )
     }
 
+    async fn update_notification_channel(&self, c: &NotificationChannel) -> MastResult<bool> {
+        affected(
+            sqlx::query(
+                "UPDATE notification_channels \
+                 SET display_name = ?, config_enc = ?, enabled = ?, updated_at = ? \
+                 WHERE id = ? AND user_id = ?",
+            )
+            .bind(&c.display_name)
+            .bind(&c.config_enc)
+            .bind(i64::from(c.enabled))
+            .bind(c.updated_at)
+            .bind(c.id.as_str())
+            .bind(c.user_id.as_str())
+            .execute(self.pool())
+            .await,
+        )
+        .map(|n| n > 0)
+    }
+
     async fn delete_notification_channel(&self, id: &NotificationChannelId) -> MastResult<bool> {
         affected(
             sqlx::query("DELETE FROM notification_channels WHERE id = ?")

@@ -74,7 +74,11 @@ describe("ServicesPage — management", () => {
     await userEvent.type(within(dialog).getByLabelText("New Bearer token"), "sk-new");
     await userEvent.click(within(dialog).getByRole("button", { name: /rotate credential/i }));
 
-    expect(api.rotateCredential).toHaveBeenCalledWith("http1", { static_secret: { value: "sk-new" } }, expect.any(AbortSignal));
+    expect(api.rotateCredential).toHaveBeenCalledWith(
+      "http1",
+      { static_secret: { value: "sk-new" }, expected_service_revision: "s1" },
+      expect.any(AbortSignal),
+    );
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
@@ -97,7 +101,11 @@ describe("ServicesPage — management", () => {
     expect(go).toBeDisabled();
     await userEvent.click(dialog.getByRole("checkbox"));
     await userEvent.click(go);
-    expect(api.rotateCredential).toHaveBeenCalledWith("ssh1", { generate_ssh_ca: true }, expect.any(AbortSignal));
+    expect(api.rotateCredential).toHaveBeenCalledWith(
+      "ssh1",
+      { generate_ssh_ca: true, expected_service_revision: "s1" },
+      expect.any(AbortSignal),
+    );
     const shown = within(await screen.findByRole("dialog", { name: "New SSH CA generated" }));
     expect(shown.getByLabelText("SSH CA public key")).toHaveTextContent("NEWKEY");
     await userEvent.click(shown.getByRole("button", { name: "Done" }));

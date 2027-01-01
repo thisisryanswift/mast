@@ -43,7 +43,12 @@ describe("MastSdkError.fromResponse", () => {
 });
 
 describe("readErrorResponse", () => {
-  it.each(["service_disabled", "constructor", "mcp_error"])("does not take %s for an ErrorCode", async (code) => {
+  it.each(["service_disabled", "egress_forbidden"])("recognizes %s as a first-class ErrorCode", async (code) => {
+    const res = new Response(JSON.stringify({ error: { code, message: "m" } }), { status: 403 });
+    expect(await readErrorResponse(res)).toMatchObject({ code, responseCode: code });
+  });
+
+  it.each(["unknown_custom_code", "constructor", "mcp_error"])("does not take %s for an ErrorCode", async (code) => {
     const res = new Response(JSON.stringify({ error: { code, message: "m" } }), { status: 409 });
     expect(await readErrorResponse(res)).toMatchObject({ code: "conflict", responseCode: code });
   });

@@ -194,6 +194,363 @@ impl ChannelConfig {
         )
     }
 
+    /// The delivery endpoint URL for this channel.
+    pub fn endpoint_url(&self) -> &str {
+        match self {
+            Self::Ntfy { base_url, .. } => base_url,
+            Self::Matrix { webhook_url, .. } | Self::Slack { webhook_url, .. } => webhook_url,
+            Self::Webhook { url, .. } => url,
+        }
+    }
+
+    /// Whether this channel currently stores secret material (bearer/access token, HMAC signing
+    /// secret, or a Slack incoming webhook URL).
+    pub fn has_secret(&self) -> bool {
+        match self {
+            Self::Ntfy { bearer_token, .. } => bearer_token.is_some(),
+            Self::Matrix { access_token, .. } => access_token.is_some(),
+            Self::Slack { .. } => true,
+            Self::Webhook { signing_secret, .. } => signing_secret.is_some(),
+        }
+    }
+
+    /// Non-secret, UI-editable configuration fields. Never exposes tokens, HMAC secrets,
+    /// embedded URL userinfo, or Slack incoming webhook URLs.
+    pub fn public_config(&self) -> serde_json::Value {
+        match self {
+            Self::Ntfy {
+                base_url,
+                topic,
+                priority,
+                tags,
+                ..
+            } => {
+                let mut out = serde_json::Map::new();
+                out.insert("server_url".into(), strip_url_userinfo(base_url).into());
+                out.insert("topic".into(), topic.clone().into());
+                if let Some(p) = priority {
+                    out.insert("priority".into(), (*p).into());
+                }
+                if !tags.is_empty() {
+                    out.insert(
+                        "tags".into(),
+                        serde_json::Value::Array(
+                            tags.iter()
+                                .map(|t| serde_json::Value::String(t.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
+                serde_json::Value::Object(out)
+            }
+            Self::Matrix { webhook_url, .. } => {
+                if let Some((homeserver_url, room_id)) = parse_matrix_room_url(webhook_url) {
+                    json!({
+                        "homeserver_url": strip_url_userinfo(&homeserver_url),
+                        "room_id": room_id,
+                    })
+                } else {
+                    json!({
+                        "webhook_url": strip_url_userinfo(webhook_url),
+                    })
+                }
+            }
+            Self::Slack { .. } => json!({}),
+            Self::Webhook { url, .. } => json!({
+                "url": strip_url_userinfo(url),
+            }),
+        }
+    }
+
+    /// Applies a partial canonicalized config patch, preserving stored secrets unless explicitly
+    /// replaced or cleared. Refuses changing the target origin while keeping an existing secret so
+    /// a stored credential is never forwarded to a different host.
+    ///
+    /// Returns `(updated_config, secret_updated)`.
+    pub fn merge_patch(
+        &self,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> MastResult<(Self, bool)> {
+        let mut next = self.clone();
+        let mut secret_updated = false;
+        let mut secret_supplied = false;
+        let mut clear_secret = false;
+
+        let take_non_empty_str = |key: &str, value: &serde_json::Value| -> MastResult<String> {
+            let s = value
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| MastError::Validation(format!("{key} must be a string")))?;
+            if s.is_empty() {
+                return Err(MastError::Validation(format!("{key} cannot be empty")));
+            }
+            Ok(s.to_owned())
+        };
+
+        let take_bool = |key: &str, value: &serde_json::Value| -> MastResult<bool> {
+            value
+                .as_bool()
+                .ok_or_else(|| MastError::Validation(format!("{key} must be a boolean")))
+        };
+
+        let update_egress = |egress: &mut ChannelEgress,
+                             key: &str,
+                             value: &serde_json::Value|
+         -> MastResult<bool> {
+            match key {
+                "allow_cidrs" => {
+                    let arr = value.as_array().ok_or_else(|| {
+                        MastError::Validation("allowed_cidrs must be an array of strings".into())
+                    })?;
+                    let mut cidrs = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                MastError::Validation(
+                                    "allowed_cidrs entries must be non-empty strings".into(),
+                                )
+                            })?;
+                        cidrs.push(s.to_owned());
+                    }
+                    egress.allow_cidrs = cidrs;
+                    Ok(true)
+                }
+                "allow_loopback" => {
+                    egress.allow_loopback = take_bool("allow_loopback", value)?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        };
+
+        if let Some(v) = patch.get("clear_secret") {
+            clear_secret = take_bool("clear_secret", v)?;
+        }
+
+        match &mut next {
+            Self::Ntfy {
+                base_url,
+                topic,
+                bearer_token,
+                priority,
+                tags,
+                allow_quick_actions,
+                egress,
+            } => {
+                for (k, v) in patch {
+                    if k == "clear_secret" || update_egress(egress, k, v)? {
+                        continue;
+                    }
+                    match k.as_str() {
+                        "base_url" => *base_url = take_non_empty_str("server_url", v)?,
+                        "topic" => *topic = take_non_empty_str("topic", v)?,
+                        "bearer_token" => {
+                            if let Some(s) = v.as_str().map(str::trim) {
+                                if !s.is_empty() {
+                                    *bearer_token = Some(s.to_owned());
+                                    secret_supplied = true;
+                                    secret_updated = true;
+                                }
+                            } else if !v.is_null() {
+                                return Err(MastError::Validation(
+                                    "access_token must be a string".into(),
+                                ));
+                            }
+                        }
+                        "priority" => {
+                            if v.is_null() || v.as_str() == Some("") {
+                                *priority = None;
+                            } else if let Some(n) = v.as_u64().and_then(|n| u8::try_from(n).ok()) {
+                                *priority = Some(n);
+                            } else {
+                                return Err(MastError::Validation(
+                                    "ntfy priority must be 1-5".into(),
+                                ));
+                            }
+                        }
+                        "tags" => {
+                            if v.is_null() {
+                                tags.clear();
+                            } else if let Some(arr) = v.as_array() {
+                                let mut parsed = Vec::with_capacity(arr.len());
+                                for item in arr {
+                                    let s = item.as_str().map(str::trim).ok_or_else(|| {
+                                        MastError::Validation("ntfy tags must be strings".into())
+                                    })?;
+                                    if !s.is_empty() {
+                                        parsed.push(s.to_owned());
+                                    }
+                                }
+                                *tags = parsed;
+                            } else {
+                                return Err(MastError::Validation(
+                                    "ntfy tags must be an array of strings".into(),
+                                ));
+                            }
+                        }
+                        "allow_quick_actions" => {
+                            *allow_quick_actions = take_bool("allow_quick_actions", v)?;
+                        }
+                        _ => {
+                            return Err(MastError::Validation(format!(
+                                "unknown ntfy channel config field: {k}"
+                            )));
+                        }
+                    }
+                }
+                if clear_secret {
+                    if secret_supplied {
+                        return Err(MastError::Validation(
+                            "cannot set access_token and clear_secret together".into(),
+                        ));
+                    }
+                    if bearer_token.take().is_some() {
+                        secret_updated = true;
+                    }
+                }
+            }
+            Self::Matrix {
+                webhook_url,
+                access_token,
+                egress,
+            } => {
+                for (k, v) in patch {
+                    if k == "clear_secret" || update_egress(egress, k, v)? {
+                        continue;
+                    }
+                    match k.as_str() {
+                        "webhook_url" => *webhook_url = take_non_empty_str("webhook_url", v)?,
+                        "access_token" => {
+                            if let Some(s) = v.as_str().map(str::trim) {
+                                if !s.is_empty() {
+                                    *access_token = Some(s.to_owned());
+                                    secret_supplied = true;
+                                    secret_updated = true;
+                                }
+                            } else if !v.is_null() {
+                                return Err(MastError::Validation(
+                                    "access_token must be a string".into(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(MastError::Validation(format!(
+                                "unknown matrix channel config field: {k}"
+                            )));
+                        }
+                    }
+                }
+                if clear_secret {
+                    if secret_supplied {
+                        return Err(MastError::Validation(
+                            "cannot set access_token and clear_secret together".into(),
+                        ));
+                    }
+                    if access_token.take().is_some() {
+                        secret_updated = true;
+                    }
+                }
+            }
+            Self::Slack {
+                webhook_url,
+                egress,
+            } => {
+                if clear_secret {
+                    return Err(MastError::Validation(
+                        "Slack incoming webhook URL is required and cannot be cleared".into(),
+                    ));
+                }
+                for (k, v) in patch {
+                    if k == "clear_secret" || update_egress(egress, k, v)? {
+                        continue;
+                    }
+                    match k.as_str() {
+                        "webhook_url" => {
+                            if let Some(s) = v.as_str().map(str::trim) {
+                                if !s.is_empty() {
+                                    *webhook_url = s.to_owned();
+                                    secret_supplied = true;
+                                    secret_updated = true;
+                                }
+                            } else if !v.is_null() {
+                                return Err(MastError::Validation(
+                                    "webhook_url must be a string".into(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(MastError::Validation(format!(
+                                "unknown slack channel config field: {k}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Self::Webhook {
+                url,
+                signing_secret,
+                egress,
+            } => {
+                for (k, v) in patch {
+                    if k == "clear_secret" || update_egress(egress, k, v)? {
+                        continue;
+                    }
+                    match k.as_str() {
+                        "url" => *url = take_non_empty_str("url", v)?,
+                        "signing_secret" => {
+                            if let Some(s) = v.as_str().map(str::trim) {
+                                if !s.is_empty() {
+                                    *signing_secret = Some(s.to_owned());
+                                    secret_supplied = true;
+                                    secret_updated = true;
+                                }
+                            } else if !v.is_null() {
+                                return Err(MastError::Validation(
+                                    "hmac_secret must be a string".into(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(MastError::Validation(format!(
+                                "unknown webhook channel config field: {k}"
+                            )));
+                        }
+                    }
+                }
+                if clear_secret {
+                    if secret_supplied {
+                        return Err(MastError::Validation(
+                            "cannot set hmac_secret and clear_secret together".into(),
+                        ));
+                    }
+                    if signing_secret.take().is_some() {
+                        secret_updated = true;
+                    }
+                }
+            }
+        }
+
+        next.validate()?;
+
+        // Never carry a stored secret across an origin change: re-enter or clear it explicitly.
+        if !matches!(self, Self::Slack { .. })
+            && self.has_secret()
+            && !secret_supplied
+            && !clear_secret
+            && url_origin(self.endpoint_url())? != url_origin(next.endpoint_url())?
+        {
+            return Err(MastError::Validation(
+                "Changing the channel server origin requires re-entering or clearing the stored secret"
+                    .into(),
+            ));
+        }
+
+        Ok((next, secret_updated))
+    }
+
     /// Parses the API shape `{ "kind": ..., "config": {...} }` into a validated config.
     pub fn from_kind_and_json(
         kind: NotificationChannelKind,
@@ -353,6 +710,78 @@ fn parse_http_url(raw: &str) -> MastResult<reqwest::Url> {
         ));
     }
     Ok(url)
+}
+
+fn url_origin(raw: &str) -> MastResult<(String, String, Option<u16>)> {
+    let url = parse_http_url(raw)?;
+    Ok((
+        url.scheme().to_owned(),
+        url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        url.port_or_known_default(),
+    ))
+}
+
+fn strip_url_userinfo(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return String::new();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.to_string().trim_end_matches('/').to_owned()
+}
+
+/// Parses a standard Matrix client-server send URL
+/// `{homeserver_url}/_matrix/client/v3/rooms/{encoded_room}/send/m.room.message`
+/// back into `(homeserver_url, room_id)`.
+pub fn parse_matrix_room_url(raw: &str) -> Option<(String, String)> {
+    const PREFIX: &str = "/_matrix/client/v3/rooms/";
+    const SUFFIX: &str = "/send/m.room.message";
+    let url = reqwest::Url::parse(raw).ok()?;
+    let path = url.path();
+    let (base_path, rest) = path.split_once(PREFIX)?;
+    let encoded_room = rest.strip_suffix(SUFFIX)?;
+    if encoded_room.is_empty() || encoded_room.contains('/') {
+        return None;
+    }
+    let room_id = percent_decode_utf8(encoded_room)?;
+    let base_path = base_path.to_owned();
+    let mut home = url;
+    let _ = home.set_username("");
+    let _ = home.set_password(None);
+    home.set_query(None);
+    home.set_fragment(None);
+    home.set_path(&base_path);
+    Some((home.to_string().trim_end_matches('/').to_owned(), room_id))
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn config_aad(channel_id: &NotificationChannelId, user_id: &UserId) -> Vec<u8> {
@@ -764,5 +1193,76 @@ mod tests {
             "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f352\
              6b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
         );
+    }
+
+    #[test]
+    fn public_config_never_exposes_secrets_and_roundtrips_matrix_room() {
+        let ntfy = ChannelConfig::Ntfy {
+            base_url: "https://user:pass@ntfy.example.com".into(),
+            topic: "alerts".into(),
+            bearer_token: Some("tk_secret".into()),
+            priority: Some(5),
+            tags: vec!["warning".into()],
+            allow_quick_actions: true,
+            egress: ChannelEgress::default(),
+        };
+        assert!(ntfy.has_secret());
+        let pub_ntfy = ntfy.public_config();
+        assert_eq!(pub_ntfy["server_url"], "https://ntfy.example.com");
+        assert_eq!(pub_ntfy["topic"], "alerts");
+        assert_eq!(pub_ntfy["priority"], 5);
+        assert!(!pub_ntfy.to_string().contains("tk_secret"));
+        assert!(!pub_ntfy.to_string().contains("pass"));
+
+        let matrix = ChannelConfig::Matrix {
+            webhook_url: "https://matrix.example.org/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.message".into(),
+            access_token: Some("syt_secret".into()),
+            egress: ChannelEgress::default(),
+        };
+        assert!(matrix.has_secret());
+        let pub_matrix = matrix.public_config();
+        assert_eq!(pub_matrix["homeserver_url"], "https://matrix.example.org");
+        assert_eq!(pub_matrix["room_id"], "!room:example.org");
+        assert!(!pub_matrix.to_string().contains("syt_secret"));
+
+        let slack = ChannelConfig::Slack {
+            webhook_url: "https://hooks.slack.com/services/T00/B00/SECRET".into(),
+            egress: ChannelEgress::default(),
+        };
+        assert!(slack.has_secret());
+        assert_eq!(slack.public_config(), json!({}));
+    }
+
+    #[test]
+    fn merge_patch_preserves_secret_and_refuses_origin_change_without_secret_action() {
+        let ntfy = ChannelConfig::Ntfy {
+            base_url: "https://ntfy.example.com".into(),
+            topic: "old".into(),
+            bearer_token: Some("tk_secret".into()),
+            priority: Some(4),
+            tags: vec![],
+            allow_quick_actions: false,
+            egress: ChannelEgress::default(),
+        };
+        // Changing topic on same origin preserves bearer_token.
+        let patch = json!({ "topic": "new_topic", "allow_quick_actions": true });
+        let (updated, secret_updated) = ntfy.merge_patch(patch.as_object().unwrap()).unwrap();
+        assert!(!secret_updated);
+        assert!(updated.has_secret());
+        assert!(updated.allows_quick_actions());
+        assert_eq!(updated.public_config()["topic"], "new_topic");
+
+        // Changing origin without replacing or clearing secret fails closed.
+        let move_host = json!({ "base_url": "https://other.example.com" });
+        let err = ntfy
+            .merge_patch(move_host.as_object().unwrap())
+            .unwrap_err();
+        assert!(matches!(err, MastError::Validation(_)));
+
+        // Changing origin while clearing secret succeeds.
+        let move_clear = json!({ "base_url": "https://other.example.com", "clear_secret": true });
+        let (cleared, secret_updated) = ntfy.merge_patch(move_clear.as_object().unwrap()).unwrap();
+        assert!(secret_updated);
+        assert!(!cleared.has_secret());
     }
 }

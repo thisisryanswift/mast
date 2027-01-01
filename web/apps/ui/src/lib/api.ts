@@ -280,9 +280,11 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     /** SSE stream URL for `pending_changed` events (consumed via `EventSource`). */
     approvalsStreamUrl: () => `${base}/approvals/stream`,
     listChannels: () => get<{ channels: T.NotificationChannelDto[] }>("/notifications/channels"),
-    createChannel: (b: T.CreateChannelRequest) =>
-      post<{ channel: T.NotificationChannelDto }>("/notifications/channels", b),
-    deleteChannel: (id: string) => del(`/notifications/channels/${enc(id)}`),
+    createChannel: (b: T.CreateChannelRequest, signal?: AbortSignal) =>
+      post<{ channel: T.NotificationChannelDto }>("/notifications/channels", b, signal),
+    patchChannel: (id: string, b: T.PatchChannelRequest, signal?: AbortSignal) =>
+      patch<{ channel: T.NotificationChannelDto }>(`/notifications/channels/${enc(id)}`, b, signal),
+    deleteChannel: (id: string, signal?: AbortSignal) => del(`/notifications/channels/${enc(id)}`, signal),
     testChannel: (id: string) => post<T.ChannelTestResponse>(`/notifications/channels/${enc(id)}/test`),
 
     // §10 Users, Invites & Bundles

@@ -109,6 +109,7 @@ describe("Audit Log", () => {
     expect(groups.flat()).toEqual(
       expect.arrayContaining([
         "notification.channel_created",
+        "notification.channel_updated",
         "notification.channel_deleted",
         "notification.delivery_failed",
         "oauth.inbound_client_registered",

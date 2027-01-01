@@ -166,7 +166,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/notifications/channels/{id}",
-            delete(notifications::delete),
+            patch(notifications::update).delete(notifications::delete),
         )
         .route(
             "/notifications/channels/{id}/test",

@@ -68,10 +68,11 @@ pub async fn create_vault<S: Store + ?Sized>(
     input: NewVault<'_>,
 ) -> MastResult<Vault> {
     validate_slug("vault slug", input.slug)?;
-    if input.slug == "u" {
-        return Err(MastError::Validation(
-            "vault slug 'u' is reserved for /mcp/u/{username}/... routes".into(),
-        ));
+    if matches!(input.slug, "u" | "bundles") {
+        return Err(MastError::Validation(format!(
+            "vault slug '{}' is reserved for /mcp/{}/... routes",
+            input.slug, input.slug
+        )));
     }
     if input.display_name.trim().is_empty() {
         return Err(MastError::Validation("display_name is required".into()));

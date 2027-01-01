@@ -953,9 +953,11 @@ impl From<MastError> for ProxyFailure {
 fn status_for_error(error: MastError) -> StatusCode {
     match error {
         MastError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-        MastError::Forbidden(_) | MastError::NotFound(_) | MastError::Conflict(_) => {
-            StatusCode::FORBIDDEN
-        }
+        MastError::Forbidden(_)
+        | MastError::ServiceDisabled(_)
+        | MastError::EgressForbidden(_)
+        | MastError::NotFound(_)
+        | MastError::Conflict(_) => StatusCode::FORBIDDEN,
         MastError::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
         MastError::VaultLocked(_) => StatusCode::LOCKED,
         MastError::Upstream(_) | MastError::UpstreamAuth(_) => StatusCode::BAD_GATEWAY,

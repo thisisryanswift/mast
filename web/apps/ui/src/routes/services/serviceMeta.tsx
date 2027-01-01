@@ -47,7 +47,10 @@ export function mcpEndpointUrl(path: string): string {
 }
 
 /** Agent-plane URL prefix for an `http_upstream` Service. */
-export function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug">): string {
+export function proxyPath(s: Pick<ServiceDto, "vault_slug" | "slug" | "mcp_endpoint_path">): string {
+  if (s.mcp_endpoint_path?.startsWith("/mcp/u/")) {
+    return `${s.mcp_endpoint_path.replace(/^\/mcp\//, "/proxy/")}/`;
+  }
   return `/proxy/${encodeURIComponent(s.vault_slug)}/${encodeURIComponent(s.slug)}/`;
 }
 

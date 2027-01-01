@@ -628,15 +628,17 @@ function rotationRequest(
   kind: NonNullable<RotationKind>,
   f: typeof blankRotation,
 ): RotateCredentialRequest {
+  const expected_service_revision = service.service_revision;
   switch (kind) {
     case "ssh_ca":
-      return { generate_ssh_ca: true };
+      return { generate_ssh_ca: true, expected_service_revision };
     case "static_secret":
       return {
         static_secret: {
           ...(service.auth_mode === "static_header" && f.header_name.trim() ? { header_name: f.header_name.trim() } : {}),
           value: f.value,
         },
+        expected_service_revision,
       };
     case "generic_login":
       return {
@@ -647,6 +649,7 @@ function rotationRequest(
           ...(f.notes.trim() ? { notes: f.notes.trim() } : {}),
           ...(service.service_kind === "generic_secret" ? { allow_break_glass_checkout: f.allow_break_glass_checkout } : {}),
         },
+        expected_service_revision,
       };
   }
 }

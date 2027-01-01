@@ -10,6 +10,12 @@ pub enum MastError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    #[error("service is disabled: {0}")]
+    ServiceDisabled(String),
+
+    #[error("egress forbidden: {0}")]
+    EgressForbidden(String),
+
     #[error("step-up authentication required: {0}")]
     StepUpRequired(String),
 
@@ -51,6 +57,8 @@ impl MastError {
         match self {
             Self::Unauthorized(_) => "unauthorized",
             Self::Forbidden(_) => "forbidden",
+            Self::ServiceDisabled(_) => "service_disabled",
+            Self::EgressForbidden(_) => "egress_forbidden",
             Self::StepUpRequired(_) => "step_up_required",
             Self::VaultLocked(_) => "vault_locked",
             Self::NotFound(_) => "not_found",

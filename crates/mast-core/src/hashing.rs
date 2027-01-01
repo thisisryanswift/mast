@@ -146,6 +146,33 @@ pub fn service_revision(service: &Service) -> String {
     )
 }
 
+/// Non-secret identity digest of a Service's static OAuth 2.1 client registration. Stored inside
+/// `service.config_json` so [`service_revision`] changes whenever the client identity, endpoints,
+/// scopes, auth method, or presence of a client secret changes — without ever recording secret
+/// material or requiring the Vault Key to compute `service_revision`.
+pub fn oauth_client_identity_fingerprint(
+    client_id: &str,
+    authorization_endpoint: &str,
+    token_endpoint: &str,
+    issuer: Option<&str>,
+    scopes: &[String],
+    basic_auth: bool,
+    has_client_secret: bool,
+) -> String {
+    revision(
+        b"mast-oauth-client-identity-v1\0",
+        &json!([
+            client_id,
+            authorization_endpoint,
+            token_endpoint,
+            issuer,
+            scopes,
+            basic_auth,
+            has_client_secret,
+        ]),
+    )
+}
+
 /// Identifies a reviewed `mast grant set` plan, so it can be applied only if planning again
 /// gives the same result.
 pub fn grant_plan_digest(plan: &Value) -> String {

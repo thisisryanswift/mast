@@ -1999,7 +1999,7 @@ async fn upstreams_on_private_addresses_need_an_explicit_egress_setting() {
             assert!(
                 matches!(
                     fixture.gateway.handle_streamable_http(request).await.err(),
-                    Some(MastError::Forbidden(_))
+                    Some(MastError::EgressForbidden(_))
                 ),
                 "{url} {config}"
             );
@@ -2012,7 +2012,7 @@ async fn upstreams_on_private_addresses_need_an_explicit_egress_setting() {
                     .handle_legacy_sse_connect(legacy)
                     .await
                     .err(),
-                Some(MastError::Forbidden(_))
+                Some(MastError::EgressForbidden(_))
             ),
             "{url} {config}"
         );
@@ -2021,7 +2021,7 @@ async fn upstreams_on_private_addresses_need_an_explicit_egress_setting() {
                 .gateway
                 .sync_service_tools(&fixture.service, now_ms())
                 .await,
-            Err(MastError::Forbidden(_))
+            Err(MastError::EgressForbidden(_))
         ));
     }
     // An unreadable setting never falls back to a usable policy.
@@ -2071,7 +2071,7 @@ async fn oauth_requests_follow_the_service_egress_policy() {
                     .client
                     .discover(&url, &EgressPolicy::default())
                     .await,
-                Err(MastError::Forbidden(_))
+                Err(MastError::EgressForbidden(_))
             ),
             "{url}"
         );
@@ -2100,7 +2100,10 @@ async fn oauth_requests_follow_the_service_egress_policy() {
                 },
             )
             .await;
-        assert!(matches!(started, Err(MastError::Forbidden(_))), "{kind:?}");
+        assert!(
+            matches!(started, Err(MastError::EgressForbidden(_))),
+            "{kind:?}"
+        );
     }
     fixture
         .seed_tokens(
@@ -2115,7 +2118,7 @@ async fn oauth_requests_follow_the_service_egress_policy() {
             .oauth
             .get_valid_access_token(&fixture.service, now_ms())
             .await,
-        Err(MastError::Forbidden(_))
+        Err(MastError::EgressForbidden(_))
     ));
     assert_eq!(fixture.mock.refreshes.load(Ordering::SeqCst), 0);
 }
@@ -2164,12 +2167,12 @@ async fn oauth_uses_the_saved_service_not_the_callers_snapshot() {
         (
             "narrowed",
             |service| service.config_json = "{}".into(),
-            |error| matches!(error, MastError::Forbidden(m) if m.contains("egress policy")),
+            |error| matches!(error, MastError::EgressForbidden(m) if m.contains("egress policy")),
         ),
         (
             "disabled",
             |service| service.enabled = false,
-            |error| matches!(error, MastError::Forbidden(m) if m.contains("does not accept")),
+            |error| matches!(error, MastError::ServiceDisabled(_)),
         ),
         (
             "moved",

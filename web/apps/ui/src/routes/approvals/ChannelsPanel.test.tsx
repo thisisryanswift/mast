@@ -2,7 +2,7 @@ import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { renderWithApi, stubApi } from "@/test/utils";
-import type { CreateChannelRequest, NotificationChannelDto } from "@/lib/types";
+import type { CreateChannelRequest, NotificationChannelDto, PatchChannelRequest } from "@/lib/types";
 import { ChannelsPanel } from "./ChannelsPanel";
 
 const channel = (over: Partial<NotificationChannelDto> = {}): NotificationChannelDto => ({
@@ -131,5 +131,85 @@ describe("ChannelsPanel", () => {
       config: { webhook_url: "https://hooks.example.com/y" },
       enabled: true,
     });
+  });
+
+  it("edits an existing channel in place, sending only changed fields and preserving stored secrets", async () => {
+    const existing = channel({
+      display_name: "Phone",
+      enabled: true,
+      allow_quick_actions: false,
+      has_secret: true,
+      config: { server_url: "https://ntfy.example.com", topic: "old-topic" },
+    });
+    const api = stubApi({
+      listChannels: async () => ({ channels: [existing] }),
+      patchChannel: async (_id: string, patch: PatchChannelRequest) => ({
+        channel: {
+          ...existing,
+          display_name: patch.display_name ?? existing.display_name,
+          enabled: patch.enabled ?? existing.enabled,
+          allow_quick_actions:
+            typeof patch.config?.allow_quick_actions === "boolean"
+              ? patch.config.allow_quick_actions
+              : existing.allow_quick_actions,
+          target_preview: "ntfy https://ntfy.example.com/new…",
+          config: { server_url: "https://ntfy.example.com", topic: "new-topic" },
+        },
+      }),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Phone" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Edit ntfy channel" }));
+    const nameInput = dialog.getByLabelText("Display name");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "Work Phone");
+    const topicInput = dialog.getByLabelText("Topic");
+    expect(topicInput).toHaveValue("old-topic");
+    await userEvent.clear(topicInput);
+    await userEvent.type(topicInput, "new-topic");
+    await userEvent.click(dialog.getByRole("checkbox", { name: OPT_IN }));
+    await userEvent.click(dialog.getByRole("checkbox", { name: "Channel enabled" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+
+    expect(api.patchChannel).toHaveBeenCalledWith(
+      "01CH",
+      {
+        display_name: "Work Phone",
+        enabled: false,
+        config: { topic: "new-topic", allow_quick_actions: true },
+      },
+      expect.any(AbortSignal),
+    );
+    const item = await screen.findByRole("listitem");
+    expect(item).toHaveTextContent("Work Phone");
+    expect(within(item).getByText("Disabled")).toBeVisible();
+    expect(within(item).getByText("Quick actions")).toBeVisible();
+  });
+
+  it("supports clearing an optional stored secret when editing", async () => {
+    const existing = channel({
+      kind: "webhook",
+      display_name: "Ops Hook",
+      target_preview: "webhook https://hooks.example.com/… (signed)",
+      has_secret: true,
+      config: { url: "https://hooks.example.com/mast" },
+    });
+    const api = stubApi({
+      listChannels: async () => ({ channels: [existing] }),
+      patchChannel: async () => ({
+        channel: { ...existing, has_secret: false, target_preview: "webhook https://hooks.example.com/…" },
+      }),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Ops Hook" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Edit Webhook channel" }));
+    await userEvent.click(dialog.getByRole("checkbox", { name: "Remove saved HMAC signing secret" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+
+    expect(api.patchChannel).toHaveBeenCalledWith(
+      "01CH",
+      { config: { clear_secret: true } },
+      expect.any(AbortSignal),
+    );
   });
 });

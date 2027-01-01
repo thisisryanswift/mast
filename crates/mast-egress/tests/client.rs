@@ -119,7 +119,7 @@ async fn blocked_names_never_receive_a_connection_and_say_why() {
         .unwrap_err();
     assert!(matches!(
         blocked_error(&error),
-        Some(MastError::Forbidden(_))
+        Some(MastError::EgressForbidden(_))
     ));
     assert_eq!(connections.load(Ordering::SeqCst), 0);
     assert_eq!(get(&client(&pool, &loopback()), &url).await.unwrap(), "ok");
@@ -148,7 +148,7 @@ async fn ip_literals_are_refused_before_sending() {
         let url = Url::parse(&format!("http://{host}:{port}/")).unwrap();
         let strict = client(&pool, &EgressPolicy::default());
         assert!(
-            matches!(strict.get(url), Err(MastError::Forbidden(_))),
+            matches!(strict.get(url), Err(MastError::EgressForbidden(_))),
             "{host}"
         );
     }

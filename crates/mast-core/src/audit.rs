@@ -318,7 +318,7 @@ impl NotificationFailure {
     pub fn from_error(error: &MastError) -> Self {
         match error {
             MastError::Validation(_) => Self::ChannelInvalid,
-            MastError::Forbidden(_) => Self::AddressBlocked,
+            MastError::Forbidden(_) | MastError::EgressForbidden(_) => Self::AddressBlocked,
             MastError::Upstream(_) => Self::Unreachable,
             _ => Self::Other,
         }
@@ -718,6 +718,14 @@ pub enum AuditRecord<'a> {
         allow_quick_actions: bool,
         allowed_cidrs: &'a [IpNet],
         allow_loopback: bool,
+    },
+    ChannelUpdated {
+        channel: &'a NotificationChannel,
+        target: &'a ChannelTargetPreview,
+        allow_quick_actions: bool,
+        allowed_cidrs: &'a [IpNet],
+        allow_loopback: bool,
+        secret_updated: bool,
     },
     ChannelDeleted {
         channel: &'a NotificationChannel,
@@ -1727,6 +1735,29 @@ impl AuditRecord<'_> {
                     "allow_quick_actions": allow_quick_actions,
                     "allowed_cidrs": allowed_cidrs.iter().map(IpNet::to_string).collect::<Vec<_>>(),
                     "allow_loopback": allow_loopback,
+                }),
+            },
+            Self::ChannelUpdated {
+                channel,
+                target,
+                allow_quick_actions,
+                allowed_cidrs,
+                allow_loopback,
+                secret_updated,
+            } => Row {
+                event_type: "notification.channel_updated",
+                decision: Info,
+                reason: "notification channel updated",
+                scope: Scope::user(&channel.user_id),
+                meta: json!({
+                    "channel_id": channel.id,
+                    "kind": channel.kind.as_str(),
+                    "enabled": channel.enabled,
+                    "target": target.as_str(),
+                    "allow_quick_actions": allow_quick_actions,
+                    "allowed_cidrs": allowed_cidrs.iter().map(IpNet::to_string).collect::<Vec<_>>(),
+                    "allow_loopback": allow_loopback,
+                    "secret_updated": secret_updated,
                 }),
             },
             Self::ChannelDeleted { channel } => Row {

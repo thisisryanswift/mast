@@ -37,7 +37,7 @@ pub async fn list(
     let (vault, _) = require_vault_member(&state, &auth, &vault_id).await?;
     let mut services = Vec::new();
     for service in state.store.list_services_for_vault(&vault.id).await? {
-        services.push(service_dto(&state, &vault, &service).await?);
+        services.push(service_dto(&state, &auth.user.id, &vault, &service).await?);
     }
     Ok(Json(json!({ "services": services })))
 }
@@ -292,7 +292,7 @@ pub async fn create(
     )?;
 
     let now = now_ms();
-    let service = Service {
+    let mut service = Service {
         id: ServiceId::new(),
         vault_id: vault.id.clone(),
         slug: slug.to_owned(),
@@ -322,13 +322,23 @@ pub async fn create(
         },
     )
     .await;
-    let ssh_ca_public_key = match stored {
-        Ok(key) => key,
+    let (ssh_ca_public_key, oauth_fingerprint) = match stored {
+        Ok(res) => res,
         Err(error) => {
             let _ = state.store.delete_service(&service.id).await;
             return Err(error);
         }
     };
+    if let Some(fp) = oauth_fingerprint {
+        if let Err(error) = service_config::set_oauth_client_fingerprint(&mut service, Some(fp)) {
+            let _ = state.store.delete_service(&service.id).await;
+            return Err(error);
+        }
+        if let Err(error) = state.store.update_service(&service).await {
+            let _ = state.store.delete_service(&service.id).await;
+            return Err(error.into());
+        }
+    }
     state
         .audit(AuditRecord::ServiceCreated {
             actor: &auth.user.id,
@@ -336,7 +346,7 @@ pub async fn create(
             ssh_ca_generated: ssh_ca_public_key.is_some(),
         })
         .await?;
-    let dto = service_dto(&state, &vault, &service).await?;
+    let dto = service_dto(&state, &auth.user.id, &vault, &service).await?;
     let mut out = json!({ "service": dto });
     if let Some(key) = ssh_ca_public_key {
         out["ssh_ca_public_key"] = Value::String(key);
@@ -352,12 +362,12 @@ struct InitialCredentials {
     allow_break_glass: bool,
 }
 
-/// Stores the initial Credentials; returns the generated SSH CA public key, if any.
+/// Stores the initial Credentials; returns `(ssh_ca_public_key, oauth_client_fingerprint)`.
 async fn store_initial_credentials(
     state: &AppState,
     service: &Service,
     creds: InitialCredentials,
-) -> ApiResult<Option<String>> {
+) -> ApiResult<(Option<String>, Option<String>)> {
     let now = now_ms();
     let guard = state.credentials.lock(&service.id).await;
     if let Some(secret) = creds.static_secret {
@@ -370,18 +380,22 @@ async fn store_initial_credentials(
             .store_generic_login(&guard, service, &payload, now)
             .await?;
     }
-    if let Some(client) = creds.oauth_client {
-        store_oauth_client(state, &guard, service, client, now).await?;
-    }
-    if creds.generate_ssh_ca {
-        return Ok(Some(
+    let oauth_fingerprint = if let Some(client) = creds.oauth_client {
+        Some(store_oauth_client(state, &guard, service, client, now).await?)
+    } else {
+        None
+    };
+    let ssh_ca = if creds.generate_ssh_ca {
+        Some(
             state
                 .ssh_broker
                 .generate_and_store_ca(&guard, service, now)
                 .await?,
-        ));
-    }
-    Ok(None)
+        )
+    } else {
+        None
+    };
+    Ok((ssh_ca, oauth_fingerprint))
 }
 
 async fn store_static_secret(
@@ -466,8 +480,20 @@ async fn store_oauth_client(
     service: &Service,
     client: OAuthClientBody,
     now: i64,
-) -> ApiResult<()> {
+) -> ApiResult<String> {
     let payload = client.check(service, None)?.resolve(state, service).await?;
+    let fingerprint = oauth_client_identity_fingerprint(
+        &payload.client_id,
+        &payload.authorization_endpoint,
+        &payload.token_endpoint,
+        payload.issuer.as_deref(),
+        &payload.scopes,
+        payload.basic_auth,
+        payload
+            .client_secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+    );
     state
         .credentials
         .store(
@@ -479,7 +505,7 @@ async fn store_oauth_client(
             now,
         )
         .await?;
-    Ok(())
+    Ok(fingerprint)
 }
 
 pub async fn get(
@@ -489,7 +515,7 @@ pub async fn get(
 ) -> ApiResult<Json<Value>> {
     let (vault, service) = member_service(&state, &auth, &id).await?;
     Ok(Json(
-        json!({ "service": service_dto(&state, &vault, &service).await? }),
+        json!({ "service": service_dto(&state, &auth.user.id, &vault, &service).await? }),
     ))
 }
 
@@ -509,7 +535,7 @@ pub async fn patch(
     let plan = service_edit::plan(&state, &auth, snapshot, body)?;
     let service = plan.save(&state, &auth, &guard).await?;
     Ok(Json(
-        json!({ "service": service_dto(&state, &vault, &service).await? }),
+        json!({ "service": service_dto(&state, &auth.user.id, &vault, &service).await? }),
     ))
 }
 
@@ -720,7 +746,7 @@ pub async fn oauth_paste_redirect(
         .await?
         .ok_or_else(|| ApiError::not_found("Service not found"))?;
     Ok(Json(json!({
-        "service": service_dto(&state, &vault, &service).await?,
+        "service": service_dto(&state, &auth.user.id, &vault, &service).await?,
         "oauth_connected": true,
         "tools_discovered": tools,
     })))
@@ -845,7 +871,7 @@ pub async fn tools_sync(
         .await?
         .ok_or_else(|| ApiError::not_found("Service not found"))?;
     Ok(Json(json!({
-        "service": service_dto(&state, &vault, &service).await?,
+        "service": service_dto(&state, &auth.user.id, &vault, &service).await?,
         "tools": tools.iter().map(tool_dto).collect::<Vec<_>>(),
         "changes": changes,
     })))
@@ -891,6 +917,8 @@ pub struct RotateBody {
     generic_login: Option<GenericLoginBody>,
     #[serde(default)]
     generate_ssh_ca: bool,
+    /// Optional [`service_revision`] guard: refuses with `409 conflict` if the Service changed.
+    expected_service_revision: Option<String>,
 }
 
 /// `PUT /api/v1/services/{id}/credential`: replaces the Service's stored Credential
@@ -905,6 +933,15 @@ pub async fn rotate_credential(
     let (_, requested) = editable_service(&state, &auth, &id).await?;
     let guard = state.credentials.lock(&requested.id).await;
     let (vault, mut service) = editable_service(&state, &auth, &id).await?;
+    if body
+        .expected_service_revision
+        .as_deref()
+        .is_some_and(|expected| expected != service_revision(&service))
+    {
+        return Err(ApiError::conflict(
+            "Service changed since this credential rotation was prepared; review it and retry",
+        ));
+    }
     if service.upstream_url != requested.upstream_url {
         // The caller entered this secret for the previous endpoint.
         return Err(ApiError::conflict(
@@ -1003,7 +1040,7 @@ pub async fn rotate_credential(
             rotated: &rotated,
         })
         .await?;
-    let mut out = json!({ "service": service_dto(&state, &vault, &service).await? });
+    let mut out = json!({ "service": service_dto(&state, &auth.user.id, &vault, &service).await? });
     if let Some(key) = ssh_ca_public_key {
         out["ssh_ca_public_key"] = Value::String(key);
     }

@@ -852,6 +852,7 @@ pub trait NotificationRepo: Send + Sync {
         &self,
         user_id: &UserId,
     ) -> MastResult<Vec<NotificationChannel>>;
+    async fn update_notification_channel(&self, channel: &NotificationChannel) -> MastResult<bool>;
     async fn delete_notification_channel(&self, id: &NotificationChannelId) -> MastResult<bool>;
 }
 
