@@ -341,4 +341,36 @@ describe("Single-focus Inbox (Option B)", () => {
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByText(/live refresh failed/i)).not.toBeInTheDocument());
   });
+
+  it("links the focused Inbox request title to its standalone /approve/:id page", async () => {
+    const item = approval({ id: "req/1", capability: "gmail_create_draft" });
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [] }),
+      listApprovals: async () => approvalList([item]),
+      getApproval: async () => ({ approval: item }),
+      approvalsStreamUrl: () => "/stream",
+    });
+    render(
+      <ApiProvider client={api}>
+        <MemoryRouter initialEntries={["/approvals"]}>
+          <ApprovalsProvider>
+            <Routes>
+              <Route path="/approvals" element={<ApprovalsPage />} />
+              <Route path="/approve/:id" element={<ApprovePage />} />
+            </Routes>
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+
+    const titleLink = await screen.findByRole("link", { name: "gmail_create_draft" });
+    expect(titleLink).toHaveAttribute("href", "/approve/req%2F1");
+    await userEvent.click(titleLink);
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Approval Request" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "gmail_create_draft" })).toBeInTheDocument();
+    // Standalone page should not wrap its own heading in another link.
+    expect(screen.queryByRole("link", { name: "gmail_create_draft" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Approvals" })).toHaveAttribute("href", "/approvals");
+  });
 });

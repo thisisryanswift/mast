@@ -28,7 +28,7 @@ export function ApprovePage() {
 
   return (
     <div>
-      <div className="mb-1 flex flex-wrap items-center justify-between gap-2 sm:mb-3">
+      <div className="-mt-2 mb-0.5 flex flex-wrap items-center justify-between gap-2 md:mt-0 md:mb-3">
         <Link
           to={backTo}
           className="inline-flex min-h-11 items-center gap-1 py-1 text-sm text-muted hover:text-fg md:min-h-0 md:py-0 md:text-xs"

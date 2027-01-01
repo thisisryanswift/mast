@@ -361,7 +361,7 @@ function ShellLayout() {
           </Button>
         </header>
 
-        <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 sm:px-8 md:py-8 md:pb-12">
+        <main className="mx-auto w-full max-w-5xl flex-1 px-4 pt-4 pb-[calc(4.75rem+env(safe-area-inset-bottom))] sm:px-8 md:pt-8 md:pb-12">
           <Outlet />
         </main>
       </div>

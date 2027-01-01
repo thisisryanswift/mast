@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router-dom";
-import { Check, ChevronDown, Hash, Lock, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, Hash, Lock, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input, Field } from "@/components/ui/input";
@@ -55,6 +55,7 @@ export function ApprovalCard({
   onExpired,
   sharedVault = false,
   variant = "plate",
+  detailHref,
   suppressReceipt = false,
   eager = false,
 }: {
@@ -66,6 +67,8 @@ export function ApprovalCard({
   sharedVault?: boolean;
   /** `"embedded"` omits the outer `.plate` frame when seated inside the Inbox single-focus shell. */
   variant?: "plate" | "embedded";
+  /** Optional link to the standalone `/approve/:id` page when rendered inside the Inbox. */
+  detailHref?: string;
   /** Suppresses the inline decision receipt when the parent Inbox displays a dismissible banner. */
   suppressReceipt?: boolean;
   /** Load exact arguments immediately without waiting for viewport intersection (single-focus Inbox). */
@@ -210,6 +213,8 @@ export function ApprovalCard({
 
   const approveVerb = needsPassword ? "Unlock & Approve" : "Approve";
   const displayStatus = expired && a.status === "pending" ? "expired" : a.status;
+  // Avoid nesting StringValue's fold controls inside a Link for unusually long or multi-line capability names.
+  const linkTitle = Boolean(detailHref && inRouter && a.capability.length <= 300 && !/[\r\n]/.test(a.capability));
   const grantHref = `/grants?agent_id=${encodeURIComponent(a.agent_id)}&service_id=${encodeURIComponent(a.service_id)}`;
   const showManageLink = Boolean(
     result &&
@@ -238,20 +243,48 @@ export function ApprovalCard({
           )}
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
             <h2 className="min-w-0 break-all font-display text-[22px] font-normal leading-tight text-fg sm:text-[30px]">
-              <StringValue key={a.capability} text={a.capability} unfolded singleLine />
+              {linkTitle && detailHref ? (
+                <Link
+                  to={detailHref}
+                  title="Open standalone Approval Request page"
+                  className="group inline-flex min-h-11 max-w-full items-center gap-1.5 rounded-sm text-fg decoration-border-strong underline-offset-4 hover:text-accent hover:underline md:min-h-0"
+                >
+                  <span className="min-w-0">
+                    <StringValue key={a.capability} text={a.capability} unfolded singleLine />
+                  </span>
+                  <ArrowUpRight
+                    className="h-4 w-4 shrink-0 text-muted transition-colors group-hover:text-accent sm:h-5 sm:w-5"
+                    aria-hidden
+                  />
+                </Link>
+              ) : (
+                <StringValue key={a.capability} text={a.capability} unfolded singleLine />
+              )}
             </h2>
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-expanded={hashOpen}
-              aria-label="Call hash (SHA-512)"
-              onClick={() => setHashOpen((open) => !open)}
-              className="min-h-11 w-fit shrink-0 gap-1 px-1.5 text-xs text-muted hover:text-fg sm:px-3 md:min-h-8"
-            >
-              <Hash className="h-3.5 w-3.5 shrink-0" aria-hidden />
-              <span className="font-mono">{truncateHash(a.call_hash_hex, 8, 4)}</span>
-              <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 transition-transform", hashOpen && "rotate-180")} aria-hidden />
-            </Button>
+            <div className="flex shrink-0 items-center gap-1">
+              {detailHref && inRouter && !linkTitle && (
+                <Link
+                  to={detailHref}
+                  aria-label="Open standalone Approval Request page"
+                  title="Open standalone Approval Request page"
+                  className="inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted transition-colors hover:bg-surface-2 hover:text-fg md:h-8 md:w-8"
+                >
+                  <ArrowUpRight className="h-4 w-4 shrink-0" aria-hidden />
+                </Link>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-expanded={hashOpen}
+                aria-label="Call hash (SHA-512)"
+                onClick={() => setHashOpen((open) => !open)}
+                className="min-h-11 w-fit shrink-0 gap-1 px-1.5 text-xs text-muted hover:text-fg sm:px-3 md:min-h-8"
+              >
+                <Hash className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                <span className="font-mono">{truncateHash(a.call_hash_hex, 8, 4)}</span>
+                <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 transition-transform", hashOpen && "rotate-180")} aria-hidden />
+              </Button>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] text-muted sm:text-[13px]">
               <span className="font-mono text-xs text-fg" title="Agent">

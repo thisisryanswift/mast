@@ -396,6 +396,7 @@ function PendingInbox() {
           approval={active}
           sharedVault={shared.has(active.vault_id)}
           variant="embedded"
+          detailHref={`/approve/${encodeURIComponent(active.id)}`}
           suppressReceipt
           eager
           onDecided={handleDecided}
