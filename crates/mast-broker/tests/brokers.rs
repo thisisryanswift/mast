@@ -2444,8 +2444,11 @@ async fn proxied_events(
     audit
         .iter()
         .map(|event| {
-            let meta = serde_json::from_str(&event.sanitized_meta_json).unwrap();
-            (event.decision, meta)
+            let meta = &event.sanitized_meta_json;
+            // Digits can be in IDs and hashes by chance, so look for the port only here.
+            let authority = meta.contains("example.test") || meta.contains("8443");
+            assert!(!authority, "an authority is stored");
+            (event.decision, serde_json::from_str(meta).unwrap())
         })
         .collect()
 }
@@ -2462,6 +2465,8 @@ const PLANTED: [&str; 8] = [
     "userinfo.test",
 ];
 const WITHHELD: &str = "/[REDACTED]";
+/// A path that reads like a URL without its scheme.
+const AUTHORITY: &str = "//example.test:8443/items";
 
 /// Sends the requests through the reverse proxy and compares what is stored about them. The last
 /// one is for a disabled Service.
@@ -2529,6 +2534,9 @@ async fn reverse_proxy_audit_events_have_the_method_and_scrubbed_path() {
             Allow,
             "/[REDACTED]/items",
         ),
+        (get.clone(), "//v1//items", Allow, "/v1/items"),
+        (get.clone(), AUTHORITY, Allow, "/[REDACTED]/items"),
+        (post.clone(), AUTHORITY, Deny, "/[REDACTED]/items"),
         (post.clone(), "//v1//items", Deny, "/v1/items"),
         (post.clone(), &with_token, Deny, "/v1/[REDACTED]/items"),
         (
@@ -2572,6 +2580,7 @@ async fn reverse_proxy_audit_events_have_the_method_and_scrubbed_path() {
         ),
     ];
     check_reverse_proxy_audit(false, &cases, ("/v1/items", "/v1/items")).await;
+    check_reverse_proxy_audit(false, &[], (AUTHORITY, "/[REDACTED]/items")).await;
 }
 
 /// The Agent may know the Credential and put it in the path. That can be told only by comparing
@@ -2583,6 +2592,9 @@ async fn reverse_proxy_audit_events_never_have_the_credential_in_the_path() {
     let refused_early = format!("/v1/../{UPSTREAM_SECRET}");
     let (get, post) = (Method::GET, Method::POST);
     let cases = [
+        (get.clone(), "//v1//items", Allow, "/v1/items"),
+        (get.clone(), AUTHORITY, Allow, "/[REDACTED]/items"),
+        (post.clone(), AUTHORITY, Deny, WITHHELD),
         (get.clone(), "/v1/items", Allow, "/v1/items"),
         (
             get.clone(),
@@ -2636,6 +2648,8 @@ async fn check_connect_audit(
     for (path, stored) in [
         ("/plain/token=user-secret/x", "/plain/[REDACTED]/x"),
         ("//alice@userinfo.test/x", "/[REDACTED]/x"),
+        (AUTHORITY, "/[REDACTED]/items"),
+        ("//v1//items", "/v1/items"),
     ] {
         assert_eq!(send(&Method::PUT, format!("{unmatched}{path}")).await, 200);
         let meta = json!({ "method": "PUT", "path": stored });
@@ -2670,6 +2684,9 @@ async fn check_connect_audit(
 #[tokio::test]
 async fn connect_audit_events_have_the_method_and_scrubbed_path() {
     let cases = [
+        (Method::GET, "//v1//items", 200, "/v1/items"),
+        (Method::GET, AUTHORITY, 200, "/[REDACTED]/items"),
+        (Method::DELETE, AUTHORITY, 403, "/[REDACTED]/items"),
         (Method::GET, "/v1/items", 200, "/v1/items"),
         (Method::GET, "//alice@userinfo.test/x", 200, "/[REDACTED]/x"),
         (Method::DELETE, "/v1/items", 403, "/v1/items"),
@@ -2681,12 +2698,16 @@ async fn connect_audit_events_have_the_method_and_scrubbed_path() {
         ),
     ];
     check_connect_audit(false, &cases, ("/v1/items", "/v1/items")).await;
+    check_connect_audit(false, &[], (AUTHORITY, "/[REDACTED]/items")).await;
 }
 
 #[tokio::test]
 async fn connect_audit_events_never_have_the_credential_in_the_path() {
     let secret = format!("/v1/{UPSTREAM_SECRET}/items");
     let cases = [
+        (Method::GET, "//v1//items", 200, "/v1/items"),
+        (Method::GET, AUTHORITY, 200, "/[REDACTED]/items"),
+        (Method::DELETE, AUTHORITY, 403, WITHHELD),
         (Method::GET, "/v1/items", 200, "/v1/items"),
         (
             Method::GET,

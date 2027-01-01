@@ -178,9 +178,26 @@ impl ProxiedRequest {
                 REDACTED
             });
         }
-        Self {
+        let mut request = Self {
             method: known_method(method),
             path: Some(segments.join("/")),
+        };
+        request.redact_authority(path);
+        request
+    }
+
+    /// Redacts the first name in the path if `raw_path`, the path before its slashes were
+    /// normalized, is a network-path reference such as `//example.com:8443/items`. Without a dot
+    /// or colon, the name is taken for that of an ordinary path with repeated slashes.
+    pub fn redact_authority(&mut self, raw_path: &str) {
+        let is_authority = raw_path.starts_with("//")
+            && first_name(raw_path).is_some_and(|(_, name)| name.contains(['.', ':']));
+        if let Some(path) = self.path.as_mut().filter(|_| is_authority)
+            && let Some((index, _)) = first_name(path)
+        {
+            let mut segments: Vec<_> = path.split('/').collect();
+            segments[index] = REDACTED;
+            *path = segments.join("/");
         }
     }
 
@@ -266,6 +283,15 @@ fn percent_decoded(text: &str) -> Option<String> {
         });
     }
     String::from_utf8(decoded).ok()
+}
+
+/// The first segment that is more than dots, decoded, and its index. Canonical paths do not have
+/// the ones before it.
+fn first_name(path: &str) -> Option<(usize, String)> {
+    path.split('/')
+        .map(|segment| percent_decoded(segment).unwrap_or_else(|| segment.to_owned()))
+        .enumerate()
+        .find(|(_, name)| !matches!(name.as_str(), "" | "." | ".."))
 }
 
 /// Whether a decoded path segment can be shown. One with an at sign after something else can be

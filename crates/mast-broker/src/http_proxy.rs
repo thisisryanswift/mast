@@ -446,6 +446,7 @@ impl<S: Store> HttpBroker<S> {
             ] {
                 audited_request.redact(secret.map_or("", |secret| secret.as_str()));
             }
+            audited_request.redact_authority(&req.raw_path);
             if let Some(secret) = additional_sensitive {
                 secrets.push(secret);
             }
@@ -981,6 +982,7 @@ pub(crate) fn proxied_request(
     let canonical = canonicalize_request_path(raw_path);
     let path = canonical.as_deref().unwrap_or(raw_path);
     let mut request = ProxiedRequest::new(method.as_str(), path);
+    request.redact_authority(raw_path);
     if !serde_json::from_str::<HttpServiceConfig>(&service.config_json)
         .is_ok_and(|config| !config.uses_credential(service))
     {
@@ -989,7 +991,8 @@ pub(crate) fn proxied_request(
     request
 }
 
-/// The caller must also redact the Credential.
+/// The caller must also redact the Credential, and then the authority, which is no longer
+/// recognizable in the canonical `path`.
 fn scrubbed_request(config: &HttpServiceConfig, method: &Method, path: &str) -> ProxiedRequest {
     let mut request = ProxiedRequest::new(method.as_str(), path);
     request.redact(config.placeholder.as_deref().unwrap_or_default());

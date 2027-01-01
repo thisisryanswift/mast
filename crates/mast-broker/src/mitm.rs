@@ -672,7 +672,8 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             self.broker.upstream_timeout(),
         )
         .await?;
-        let request = ProxiedRequest::new(method.as_str(), &path);
+        let mut request = ProxiedRequest::new(method.as_str(), &path);
+        request.redact_authority(&raw_path);
         self.audit_passthrough(&agent, &vault, &request).await?;
         Ok(broker_reply(prepared.send_stream().await?))
     }

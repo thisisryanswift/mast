@@ -2849,6 +2849,67 @@ fn a_proxied_request_redacts_segments_that_may_hold_credentials() {
 }
 
 #[test]
+fn a_proxied_request_redacts_the_authority_of_a_network_path() {
+    for (raw, canonical, stored) in [
+        (
+            "//example.test:8443/items",
+            "/example.test:8443/items",
+            "/[REDACTED]/items",
+        ),
+        (
+            "//example.test/items",
+            "/example.test/items",
+            "/[REDACTED]/items",
+        ),
+        (
+            "//example%2Etest%3A8443/items",
+            "/example.test%3A8443/items",
+            "/[REDACTED]/items",
+        ),
+        ("///example.test:8443", "/example.test:8443", "/[REDACTED]"),
+        (
+            "//./example.test:8443/items",
+            "/example.test:8443/items",
+            "/[REDACTED]/items",
+        ),
+        (
+            "//[::1]:8443/items",
+            "/[::1]:8443/items",
+            "/[REDACTED]/items",
+        ),
+        // Ordinary paths.
+        ("//v1//items", "/v1/items", "/v1/items"),
+        ("//v1/report.pdf", "/v1/report.pdf", "/v1/report.pdf"),
+        ("/v1/items", "/v1/items", "/v1/items"),
+        ("/report.pdf", "/report.pdf", "/report.pdf"),
+        ("/documents:batch", "/documents:batch", "/documents:batch"),
+        ("//", "/", "/"),
+    ] {
+        let mut request = ProxiedRequest::new("GET", canonical);
+        request.redact_authority(raw);
+        assert_eq!(proxied_meta(&request)["path"], stored);
+        // The same without normalizing it first.
+        if stored.contains("[REDACTED]") {
+            let meta = proxied_meta(&ProxiedRequest::new("GET", raw)).to_string();
+            assert!(!meta.contains("example") && !meta.contains("8443"));
+        } else {
+            assert_eq!(stored_path(raw), raw);
+        }
+    }
+    assert_eq!(
+        stored_path("//example.test:8443/items"),
+        "//[REDACTED]/items"
+    );
+    assert_eq!(
+        stored_path("//../example.test:8443/items"),
+        "//../[REDACTED]/items"
+    );
+    let mut tunnel = ProxiedRequest::tunnel();
+    tunnel.redact_authority("//example.test:8443/items");
+    assert_eq!(proxied_meta(&tunnel), json!({ "method": "CONNECT" }));
+}
+
+#[test]
 fn a_proxied_request_redacts_known_values_in_any_form() {
     for (path, value, stored) in [
         ("/botPLACEHOLDER/send", "PLACEHOLDER", "/[REDACTED]/send"),
