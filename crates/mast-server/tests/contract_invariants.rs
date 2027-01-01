@@ -41,6 +41,8 @@ struct Patch {
     valid: Value,
     /// Every field that has no meaning for `null`.
     non_nullable: &'static [&'static str],
+    /// An edit of nothing is refused. Of a Service it is not, as by `edit-preview`.
+    refuses_empty: bool,
     /// As many values as the endpoint has fields, in the order they are declared.
     positional: Value,
 }
@@ -66,6 +68,7 @@ async fn patch_endpoints(h: &mut Harness) -> Vec<Patch> {
             valid: valid.clone(),
             // `email: null` clears the email.
             non_nullable: &["display_name", "role", "disabled"],
+            refuses_empty: true,
             positional: json!(["Renamed", null, null, null]),
         },
         Patch {
@@ -73,6 +76,7 @@ async fn patch_endpoints(h: &mut Harness) -> Vec<Patch> {
             list: "/agents".into(),
             valid: valid.clone(),
             non_nullable: &["display_name", "description", "disabled"],
+            refuses_empty: true,
             positional: json!(["Renamed", null, null]),
         },
         Patch {
@@ -89,6 +93,7 @@ async fn patch_endpoints(h: &mut Harness) -> Vec<Patch> {
                 "oauth_client",
                 "expected_service_revision",
             ],
+            refuses_empty: false,
             positional: json!(["Renamed", null, null, null, null, null, null, null]),
         },
         Patch {
@@ -96,6 +101,7 @@ async fn patch_endpoints(h: &mut Harness) -> Vec<Patch> {
             list: "/bundles".into(),
             valid: valid.clone(),
             non_nullable: &["display_name", "description", "services"],
+            refuses_empty: true,
             positional: json!(["Renamed", null, null]),
         },
         Patch {
@@ -103,6 +109,7 @@ async fn patch_endpoints(h: &mut Harness) -> Vec<Patch> {
             list: "/notifications/channels".into(),
             valid,
             non_nullable: &["display_name", "enabled", "config"],
+            refuses_empty: true,
             positional: json!(["Renamed", null, null]),
         },
     ]
@@ -117,8 +124,7 @@ impl Patch {
             body
         };
         let mut cases = vec![
-            ("no field".to_owned(), json!({})),
-            ("an unknown field".into(), json!({ "bogus": 1 })),
+            ("an unknown field".to_owned(), json!({ "bogus": 1 })),
             (
                 "an unknown field and a valid one".into(),
                 with_valid("bogus", json!(1)),
@@ -128,6 +134,9 @@ impl Patch {
             ("null".into(), json!(null)),
             ("a string".into(), json!("display_name")),
         ];
+        if self.refuses_empty {
+            cases.push(("no field".into(), json!({})));
+        }
         for field in self.non_nullable {
             cases.push((format!("{field}: null"), json!({ *field: null })));
             if self.valid.get(field).is_none() {
@@ -160,6 +169,35 @@ async fn a_malformed_patch_is_refused_and_changes_nothing() {
             .expect_status(StatusCode::OK);
     }
     assert!(accepted.is_empty(), "accepted:\n{}", accepted.join("\n"));
+}
+
+#[tokio::test]
+async fn a_preview_and_a_patch_of_a_service_agree_on_what_is_malformed() {
+    let mut h = Harness::start().await;
+    let endpoints = patch_endpoints(&mut h).await;
+    let service = endpoints.iter().find(|e| e.path.starts_with("/services/"));
+    let service = service.expect("a Service to edit");
+    let preview = format!("{}/edit-preview", service.path);
+    let before = h.get(&service.path).await.expect_status(StatusCode::OK);
+
+    // Nothing to change, and so nothing to refuse.
+    let previewed = h.post(&preview, json!({})).await;
+    previewed.expect_status(StatusCode::OK);
+    let patched = h.patch(&service.path, json!({})).await;
+    let patched = patched.expect_status(StatusCode::OK);
+    assert!(patched == before, "the answer shows a change");
+
+    for (case, body) in service.malformed() {
+        for reply in [
+            h.post(&preview, body.clone()).await,
+            h.patch(&service.path, body).await,
+        ] {
+            assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{case}");
+            assert!(is_validation_error(&reply), "{case}");
+        }
+    }
+    let after = h.get(&service.path).await.expect_status(StatusCode::OK);
+    assert!(after == before, "the Service changed");
 }
 
 // ---- Secrets ----

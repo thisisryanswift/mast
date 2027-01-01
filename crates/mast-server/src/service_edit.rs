@@ -63,31 +63,9 @@ fn non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl EditBody {
-    /// Refuses what only a preview may contain, and a body without any field. One that only
-    /// names the revision changes nothing, unless the Service did.
+    /// Refuses what only a preview may contain.
     pub fn require_savable(&self) -> ApiResult<()> {
-        let EditFields {
-            display_name,
-            upstream_url,
-            mcp_transport,
-            audit_redaction_mode,
-            enabled,
-            proxy_config,
-            oauth_client,
-            expected_service_revision,
-        } = &self.0;
-        if display_name.is_none()
-            && upstream_url.is_none()
-            && mcp_transport.is_none()
-            && audit_redaction_mode.is_none()
-            && enabled.is_none()
-            && proxy_config.is_none()
-            && oauth_client.is_none()
-            && expected_service_revision.is_none()
-        {
-            return Err(ApiError::validation("provide at least one field to update"));
-        }
-        match oauth_client {
+        match &self.0.oauth_client {
             Some(client) => client.require_savable(),
             None => Ok(()),
         }
