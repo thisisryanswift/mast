@@ -87,8 +87,8 @@ async fn passkeys_round_trip_and_delete_is_owner_scoped() {
         Err(MastError::NotFound(_))
     ));
 
-    assert!(!s.delete_passkey(&bob.id, &pk.id).await.unwrap());
-    assert!(s.delete_passkey(&alice.id, &pk.id).await.unwrap());
+    assert!(!s.delete_passkey(&bob.id, &pk.id, T0).await.unwrap());
+    assert!(s.delete_passkey(&alice.id, &pk.id, T0).await.unwrap());
     assert!(
         s.list_passkeys_for_user(&alice.id)
             .await
@@ -723,12 +723,6 @@ async fn approvals_decide_only_once_and_only_by_approver() {
             .is_none(),
         "second decision is rejected"
     );
-
-    assert!(s.mark_approval_consumed(&req.id, T0 + 3).await.unwrap());
-    assert!(!s.mark_approval_consumed(&req.id, T0 + 4).await.unwrap());
-    let got = s.get_approval_request(&req.id).await.unwrap().unwrap();
-    assert_eq!(got.status, ApprovalStatus::Consumed);
-    assert_eq!(got.consumed_at, Some(T0 + 3));
 
     assert_eq!(listed(&s, &f.user.id, None).await.len(), 2);
     let pending = listed(&s, &f.user.id, Some(ApprovalStatus::Pending)).await;
@@ -1385,7 +1379,7 @@ async fn stale_vault_writes_never_roll_back_a_key_rotation() {
     let f = fixture(&s, "alice").await;
     // A settings PATCH that loaded the Vault before a concurrent key rotation.
     let mut stale = s.get_vault_by_id(&f.vault.id).await.unwrap().unwrap();
-    s.rotate_vault_key_atomic(&f.vault.id, 2, &[], &[], T0 + 1)
+    s.rotate_vault_key_atomic(&f.vault.id, 2, &[], &[], &f.user.id, T0 + 1)
         .await
         .unwrap();
     stale.display_name = "Renamed".into();
@@ -1403,7 +1397,7 @@ async fn stale_vault_writes_never_roll_back_a_key_rotation() {
 async fn credentials_sealed_under_a_superseded_vault_key_are_rejected() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
-    s.rotate_vault_key_atomic(&f.vault.id, 2, &[], &[], T0 + 1)
+    s.rotate_vault_key_atomic(&f.vault.id, 2, &[], &[], &f.user.id, T0 + 1)
         .await
         .unwrap();
     let mut credential = Credential {
@@ -1470,7 +1464,7 @@ async fn key_rotation_never_overwrites_a_concurrent_credential_refresh() {
         },
     };
     let result = s
-        .rotate_vault_key_atomic(&f.vault.id, 2, &[], &[reencrypted], T0 + 1)
+        .rotate_vault_key_atomic(&f.vault.id, 2, &[], &[reencrypted], &f.user.id, T0 + 1)
         .await;
     assert!(matches!(result, Err(MastError::Conflict(_))), "{result:?}");
     let stored = s

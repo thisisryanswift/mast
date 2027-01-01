@@ -326,7 +326,7 @@ async fn only_peeking_leaves_the_idle_timer_running() {
 async fn credentials_are_never_sealed_with_a_key_from_another_version() {
     let f = Fixture::new().await;
     f.store
-        .rotate_vault_key_atomic(&f.vault.id, 2, &[], &[], now_ms())
+        .rotate_vault_key_atomic(&f.vault.id, 2, &[], &[], &f.vault.owner_user_id, now_ms())
         .await
         .unwrap();
     let payload = json!({"value": "sealed"});

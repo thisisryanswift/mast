@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::auth::create_session;
+use crate::auth::create_oidc_session;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, OidcProviderConfig};
 
@@ -420,22 +420,20 @@ async fn complete(
         audit_denied(state, &provider.id, "OIDC code exchange failed").await;
         return Err("error");
     };
-    let user = match resolve_user(state, provider, &claims).await {
-        Ok(Some(user)) => user,
+    let (user, new_link) = match resolve_user(state, provider, &claims).await {
+        Ok(Some(resolved)) => resolved,
         Ok(None) => {
             audit_denied(state, &provider.id, "OIDC identity is not linked to a User").await;
             return Err("unlinked");
         }
         Err(_) => return Err("error"),
     };
-    let signed_in = create_session(state, &user, "oidc")
-        .await
-        .map_err(|_| "error")?;
-    state
-        .audit(AuditRecord::OidcLoggedIn {
-            user: &user.id,
-            provider: &OidcProviderId::from_config(&provider.id),
-        })
+    let logged_in = AuditRecord::OidcLoggedIn {
+        user: &user.id,
+        provider: &OidcProviderId::from_config(&provider.id),
+    }
+    .at(now_ms());
+    let signed_in = create_oidc_session(state, &user, new_link.as_ref(), logged_in)
         .await
         .map_err(|_| "error")?;
     let mut response = redirect("/vaults");
@@ -443,11 +441,13 @@ async fn complete(
     Ok(response)
 }
 
+/// The User an identity belongs to, and the link to store for it if its verified email is all that
+/// says so.
 async fn resolve_user(
     state: &AppState,
     provider: &OidcProviderConfig,
     claims: &OidcIdentityClaims,
-) -> MastResult<Option<User>> {
+) -> MastResult<Option<(User, Option<OidcIdentity>)>> {
     if let Some(identity) = state
         .store
         .get_oidc_identity(&provider.issuer, &claims.subject)
@@ -457,7 +457,8 @@ async fn resolve_user(
             .store
             .get_user_by_id(&identity.user_id)
             .await?
-            .filter(|u| u.disabled_at.is_none()));
+            .filter(|u| u.disabled_at.is_none())
+            .map(|user| (user, None)));
     }
     if !provider.allow_email_linking {
         return Ok(None);
@@ -473,16 +474,13 @@ async fn resolve_user(
     }) else {
         return Ok(None);
     };
-    state
-        .store
-        .upsert_oidc_identity(&OidcIdentity {
-            id: OidcIdentityId::new(),
-            user_id: user.id.clone(),
-            provider_id: provider.issuer.clone(),
-            subject: claims.subject.clone(),
-            email: Some(email.to_owned()),
-            created_at: now_ms(),
-        })
-        .await?;
-    Ok(Some(user))
+    let link = OidcIdentity {
+        id: OidcIdentityId::new(),
+        user_id: user.id.clone(),
+        provider_id: provider.issuer.clone(),
+        subject: claims.subject.clone(),
+        email: Some(email.to_owned()),
+        created_at: now_ms(),
+    };
+    Ok(Some((user, Some(link))))
 }

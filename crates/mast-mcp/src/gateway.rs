@@ -9,6 +9,8 @@ mod sessions;
 mod stream;
 mod transport;
 
+pub(crate) use catalog::cached_tools;
+
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};

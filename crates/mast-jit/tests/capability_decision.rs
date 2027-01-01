@@ -897,7 +897,12 @@ async fn a_lease_lost_before_its_claim_refuses_a_disclosure_and_asks_for_a_broke
                 .store
                 .get_approval_request(&lease.approval_request_id);
             let request = request.await.unwrap().unwrap();
-            assert_eq!(request.status, ApprovalStatus::Approved, "{context}");
+            // Only a call that gets the last use consumes the request, and it does so at once.
+            let expected = match lost {
+                Lost::UsedByAnotherCall => ApprovalStatus::Consumed,
+                Lost::Expired => ApprovalStatus::Approved,
+            };
+            assert_eq!(request.status, expected, "{context}");
         }
 
         // Without any Lease, both ask.

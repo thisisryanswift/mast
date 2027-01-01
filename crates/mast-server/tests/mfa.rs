@@ -17,8 +17,8 @@ use mast_mcp::{OAuth21ClientSecretPayload, OAuth21TokenPayload};
 use mast_server::error::ApiError;
 use mast_server::mfa_login::{LoginAttempt, SecondFactor};
 use mast_store::{
-    AuditRepo, LoginProof, MfaFactor, MfaRepo, MfaTestSupport, OAuthFlowRepo, PasskeyUse,
-    ServiceRepo, UserRepo,
+    AuditRepo, LoginProof, MfaRepo, MfaTestSupport, OAuthFlowRepo, PasskeyUse, ServiceRepo,
+    UserRepo, VerifiedCode,
 };
 use reqwest::header::CACHE_CONTROL;
 use reqwest::{Method, StatusCode};
@@ -563,7 +563,7 @@ async fn require_strong_auth_policy_and_offline_mfa_disable_recovery() {
     let cleared = h
         .state
         .store
-        .disable_user_mfa(&user_id, None, false)
+        .disable_user_mfa_offline(&user_id, now_ms())
         .await
         .unwrap();
     assert!(cleared);
@@ -1257,6 +1257,7 @@ async fn passkey_as_second_factor_after_password_login_and_binding_checks() {
                 },
                 password_hash: user.password_hash.as_deref(),
             },
+            vec![],
         )
         .await
         .unwrap();
@@ -1602,7 +1603,8 @@ async fn service_dto_reports_ram_only_static_token_hint_and_updated_at() {
 }
 
 /// Registers `passkey` for the signed-in User, enables TOTP and signs out.
-async fn enroll_both_factors(h: &mut Harness, passkey: &SoftEs256Passkey) {
+/// Returns the recovery codes.
+async fn enroll_both_factors(h: &mut Harness, passkey: &SoftEs256Passkey) -> Vec<String> {
     let start = h
         .req(
             Method::POST,
@@ -1633,6 +1635,9 @@ async fn enroll_both_factors(h: &mut Harness, passkey: &SoftEs256Passkey) {
         )
         .await;
     assert_eq!(confirmed.status, StatusCode::OK);
+    let codes = confirmed.body["recovery_codes"].as_array().unwrap();
+    let codes = codes.iter().map(|code| code.as_str().unwrap().to_owned());
+    codes.collect()
 }
 
 async fn password_login_challenge(h: &mut Harness) -> String {
@@ -1826,10 +1831,11 @@ async fn the_login_policy_does_not_change_while_the_totp_row_is_unreadable() {
 }
 
 /// Begins one attempt per kind of second factor, each on its own challenge, and has `change`
-/// happen before they complete. Returns what each ended with, by the factor it used.
+/// happen before they complete. `recovery_code` has to be unused. Returns what each ended with, by the factor it used.
 async fn complete_after(
     h: &mut Harness,
     user_id: &UserId,
+    recovery_code: &str,
     change: impl AsyncFnOnce(&mut Harness),
 ) -> Vec<(&'static str, Result<(), ApiError>)> {
     let state = h.state.clone();
@@ -1842,13 +1848,19 @@ async fn complete_after(
         next_json: passkeys[0].passkey_json.clone(),
     };
     let totp = state.store.get_user_totp(user_id).await.unwrap().unwrap();
-    let code = |factor| SecondFactor::Code {
-        factor,
+    let code = |code| SecondFactor::Code {
         totp_secret_enc: &totp.secret_enc,
+        code,
+    };
+    let totp_code = VerifiedCode::Totp {
+        step: totp.last_used_step.unwrap() + 1,
+    };
+    let recovery_code = VerifiedCode::RecoveryCode {
+        hash: mast_crypto::hash_recovery_code(user_id, recovery_code).unwrap(),
     };
     let factors = [
-        ("totp", code(MfaFactor::Totp)),
-        ("recovery_code", code(MfaFactor::RecoveryCode)),
+        ("totp", code(&totp_code)),
+        ("recovery_code", code(&recovery_code)),
         ("passkey", SecondFactor::Passkey(&used)),
     ];
     let mut attempts = Vec::new();
@@ -1862,7 +1874,7 @@ async fn complete_after(
     change(h).await;
     let mut results = Vec::new();
     for (name, id, attempt, factor) in attempts {
-        results.push((name, attempt.complete(factor).await.map(|_| ())));
+        results.push((name, attempt.complete(factor, vec![]).await.map(|_| ())));
         assert!(state.peek_mfa_challenge(&id).is_none(), "{name} is used up");
     }
     results
@@ -1885,14 +1897,14 @@ async fn a_password_change_during_an_attempt_refuses_every_verified_factor() {
     let mut h = Harness::start().await;
     let (user_id, _) = h.setup_admin().await;
     let passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
-    enroll_both_factors(&mut h, &passkey).await;
+    let codes = enroll_both_factors(&mut h, &passkey).await;
 
-    let unchanged = complete_after(&mut h, &user_id, async |_| {}).await;
+    let unchanged = complete_after(&mut h, &user_id, &codes[0], async |_| {}).await;
     for (name, result) in unchanged {
         assert!(result.is_ok(), "{name}: {result:?}");
     }
 
-    let refused = complete_after(&mut h, &user_id, async |h| {
+    let refused = complete_after(&mut h, &user_id, &codes[1], async |h| {
         let body = json!({ "current_password": PASSWORD, "new_password": NEW_PASSWORD });
         let changed = h
             .req(Method::POST, "/auth/change-password", Some(body))
@@ -1915,10 +1927,14 @@ async fn removing_totp_during_an_attempt_refuses_its_codes_but_not_a_passkey() {
     let mut h = Harness::start().await;
     let (user_id, _) = h.setup_admin().await;
     let passkey = SoftEs256Passkey::new("localhost", &h.base.replace("127.0.0.1", "localhost"));
-    enroll_both_factors(&mut h, &passkey).await;
+    let codes = enroll_both_factors(&mut h, &passkey).await;
 
-    let results = complete_after(&mut h, &user_id, async |h| {
-        let removed = h.state.store.disable_user_mfa(&user_id, None, false).await;
+    let results = complete_after(&mut h, &user_id, &codes[0], async |h| {
+        let removed = h
+            .state
+            .store
+            .disable_user_mfa_offline(&user_id, now_ms())
+            .await;
         assert!(removed.unwrap());
     })
     .await;
@@ -2064,7 +2080,12 @@ async fn a_passkey_deleted_since_the_prompt_started_does_not_finish_that_login()
     ];
     let store = h.state.store.clone();
     let rows = store.list_passkeys_for_user(&user_id).await.unwrap();
-    assert!(store.delete_passkey(&user_id, &rows[0].id).await.unwrap());
+    assert!(
+        store
+            .delete_passkey(&user_id, &rows[0].id, now_ms())
+            .await
+            .unwrap()
+    );
     for prompt in prompts {
         let case = prompt.finish;
         let credential = prompt.sign(&mut passkey);

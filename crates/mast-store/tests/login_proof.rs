@@ -16,6 +16,9 @@ const PASSWORD_HASH: &str = "$argon2id$v=19$placeholder";
 const PASSKEY: &str = "counter 1";
 const PASSKEY_USED: &str = "counter 2";
 const TOTP_SECRET: &[u8] = &[1];
+/// Enrollment uses up step 1.
+const TOTP_CODE: VerifiedCode = VerifiedCode::Totp { step: 2 };
+const RECOVERY_HASH: [u8; 32] = [3; 32];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Proved {
@@ -49,6 +52,7 @@ struct Login {
     user: User,
     session: UserSession,
     passkey: PasskeyUse,
+    recovery_code: VerifiedCode,
     proved: Proved,
 }
 
@@ -86,16 +90,19 @@ impl Login {
                 previous_json: PASSKEY.into(),
                 next_json: PASSKEY_USED.into(),
             },
+            recovery_code: VerifiedCode::RecoveryCode {
+                hash: RECOVERY_HASH.to_vec(),
+            },
             user,
             proved,
         }
     }
 
     fn proof(&self) -> LoginProof<'_> {
-        let code = |factor| LoginProof::Code {
+        let code = |code| LoginProof::Code {
             password_hash: PASSWORD_HASH,
-            factor,
             totp_secret_enc: TOTP_SECRET,
+            code,
         };
         let passkey = |password_hash| LoginProof::Passkey {
             used: &self.passkey,
@@ -105,15 +112,15 @@ impl Login {
             Password => LoginProof::Password {
                 hash: PASSWORD_HASH,
             },
-            Totp => code(MfaFactor::Totp),
-            RecoveryCode => code(MfaFactor::RecoveryCode),
+            Totp => code(&TOTP_CODE),
+            RecoveryCode => code(&self.recovery_code),
             Passkey => passkey(None),
             PasswordAndPasskey => passkey(Some(PASSWORD_HASH)),
         }
     }
 
     async fn attempt(&self, s: &SqliteStore) -> bool {
-        s.create_session_with_proof(&self.session, &self.proof())
+        s.create_session_with_proof(&self.session, &self.proof(), vec![])
             .await
             .unwrap()
     }
@@ -148,13 +155,29 @@ fn pending_totp(user_id: &UserId, secret_enc: &[u8]) -> UserTotp {
 async fn enroll_totp(s: &SqliteStore, user_id: &UserId, secret_enc: &[u8]) {
     let pending = pending_totp(user_id, secret_enc);
     s.upsert_pending_totp(&pending).await.unwrap();
-    let no_session = SessionId::new();
+    let session = UserSession {
+        id: SessionId::new(),
+        user_id: user_id.clone(),
+        token_hash: SessionId::new().as_str().as_bytes().to_vec(),
+        step_up_at: None,
+        step_up_method: None,
+        expires_at: FAR_FUTURE,
+        created_at: T0,
+    };
+    s.create_session(&session).await.unwrap();
+    let codes = [UserMfaRecoveryCode {
+        id: MfaRecoveryCodeId::new(),
+        user_id: user_id.clone(),
+        code_hash: RECOVERY_HASH.to_vec(),
+        used_at: None,
+        created_at: T0,
+    }];
     let enabled = s.enable_user_totp_and_replace_recovery_codes(
         user_id,
         secret_enc,
         1,
-        &[],
-        &no_session,
+        &codes,
+        &session.id,
         T0,
         T0,
     );
@@ -239,13 +262,13 @@ async fn make(s: &SqliteStore, change: UserChange<'_>, login: &Login) {
             used.await.unwrap();
         }
         UserChange::PasskeysDeleted => {
-            assert!(s.delete_passkey(id, &login.passkey.id).await.unwrap());
+            assert!(s.delete_passkey(id, &login.passkey.id, T0).await.unwrap());
         }
         UserChange::Totp {
             secret_enc,
             enabled,
         } => {
-            s.disable_user_mfa(id, None, false).await.unwrap();
+            s.disable_user_mfa_offline(id, T0).await.unwrap();
             if enabled {
                 enroll_totp(s, id, secret_enc).await;
             } else {
@@ -254,7 +277,7 @@ async fn make(s: &SqliteStore, change: UserChange<'_>, login: &Login) {
             }
         }
         UserChange::TotpDeleted => {
-            s.disable_user_mfa(id, None, false).await.unwrap();
+            s.disable_user_mfa_offline(id, T0).await.unwrap();
         }
     }
 }
@@ -303,7 +326,9 @@ async fn a_wrong_code_does_not_end_a_login_whose_code_was_verified() {
     let s = store().await;
     for (n, proved) in [(1, Totp), (2, RecoveryCode)] {
         let login = Login::new(&s, n, proved).await;
-        let failed = s.record_mfa_failure(&login.user.id, TOTP_SECRET, T0).await;
+        let failed = s
+            .record_mfa_failure(&login.user.id, TOTP_SECRET, audit_event("wrong code"), T0)
+            .await;
         assert_eq!(failed.unwrap(), Some((1, None)));
         assert!(login.attempt(&s).await, "{proved:?}");
     }
@@ -325,7 +350,9 @@ async fn only_one_login_can_change_a_passkey_from_the_same_state() {
             };
             tries.spawn(async move {
                 let proof = login.proof();
-                s.create_session_with_proof(&session, &proof).await.unwrap()
+                s.create_session_with_proof(&session, &proof, vec![])
+                    .await
+                    .unwrap()
             });
         }
         let created = tries.join_all().await;
@@ -360,13 +387,21 @@ async fn a_proof_is_only_good_for_the_user_and_step_up_it_is_about() {
     // Another User's Passkey.
     let mut session = alice.session.clone();
     let proof = mallory.proof();
-    assert!(!s.create_session_with_proof(&session, &proof).await.unwrap());
+    assert!(
+        !s.create_session_with_proof(&session, &proof, vec![])
+            .await
+            .unwrap()
+    );
     assert_eq!(mallory.passkey(&s).await, Some((PASSKEY.into(), None)));
 
     // A User who does not exist.
     session.user_id = UserId::new();
     let proof = alice.proof();
-    assert!(!s.create_session_with_proof(&session, &proof).await.unwrap());
+    assert!(
+        !s.create_session_with_proof(&session, &proof, vec![])
+            .await
+            .unwrap()
+    );
 
     // A session that claims a stronger step-up than was proved.
     let password = LoginProof::Password {
@@ -377,7 +412,9 @@ async fn a_proof_is_only_good_for_the_user_and_step_up_it_is_about() {
             step_up_method: claimed,
             ..alice.session.clone()
         };
-        let refused = s.create_session_with_proof(&session, &password).await;
+        let refused = s
+            .create_session_with_proof(&session, &password, vec![])
+            .await;
         assert!(matches!(refused, Err(MastError::Validation(_))));
     }
     assert!(!alice.session_exists(&s).await);

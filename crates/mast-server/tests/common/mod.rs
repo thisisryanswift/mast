@@ -18,7 +18,7 @@ use std::time::Duration;
 use mast_core::{UserId, UserSession, now_ms};
 use mast_crypto::Key256;
 use mast_server::{AppState, ServerConfig};
-use mast_store::{SqliteStore, UserRepo};
+use mast_store::{AuditRepo, AuditTestSupport, SqliteStore, UserRepo};
 use reqwest::header::{COOKIE, SET_COOKIE};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
@@ -329,6 +329,17 @@ impl Harness {
     }
 
     /// The latest Audit Events as text, to look for what must or must not be in there.
+    /// Runs `during` while no Audit Event can be appended, because the sequence is used up.
+    pub async fn without_audit<T>(&self, during: impl Future<Output = T>) -> T {
+        let store = &self.state.store;
+        let events = store.list_all_audit_events_ordered().await.unwrap();
+        let head = events.last().unwrap().seq;
+        store.move_audit_event(head, i64::MAX).await.unwrap();
+        let result = during.await;
+        store.move_audit_event(i64::MAX, head).await.unwrap();
+        result
+    }
+
     pub async fn audit_text(&mut self) -> String {
         let audit = self.get("/audit?limit=1000").await;
         audit.expect_status(StatusCode::OK).to_string()

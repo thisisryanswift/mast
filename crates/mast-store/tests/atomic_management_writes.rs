@@ -6,8 +6,6 @@ mod common;
 use common::*;
 use mast_core::*;
 use mast_store::*;
-use sqlx::Connection;
-use sqlx::sqlite::SqliteConnection;
 
 /// A file-backed Store, so that a second connection can make writes fail.
 struct World {
@@ -41,21 +39,15 @@ impl World {
     }
 
     async fn sql(&self, statement: &str) {
-        let mut conn = SqliteConnection::connect(&self.db.url()).await.unwrap();
-        sqlx::query(statement).execute(&mut conn).await.unwrap();
+        self.db.sql(statement).await;
     }
 
-    /// Makes every later insert into `table` fail.
     async fn break_inserts(&self, table: &str) {
-        self.sql(&format!(
-            "CREATE TRIGGER fault BEFORE INSERT ON {table} \
-             BEGIN SELECT RAISE(ABORT, 'injected fault'); END"
-        ))
-        .await;
+        self.db.break_inserts(table).await;
     }
 
     async fn repair(&self) {
-        self.sql("DROP TRIGGER fault").await;
+        self.db.repair().await;
     }
 
     async fn event_types(&self) -> Vec<String> {

@@ -11,7 +11,7 @@ use mast_crypto::{
     TOTP_DIGITS, TOTP_PERIOD_SECS, TotpSecret, decrypt_blob, encrypt_blob, generate_recovery_codes,
     hash_recovery_code, totp_otpauth_uri, verify_totp_code,
 };
-use mast_store::{MfaFactor, MfaRepo, UserRepo};
+use mast_store::{MfaFactor, MfaRepo, UserRepo, VerifiedCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -40,16 +40,24 @@ fn no_store_json(body: Value) -> Response {
 }
 
 enum VerifyFactorError {
-    /// The message; whether it is a `401` or a `403` depends on who asked.
-    BadCode(&'static str),
+    /// Whether it is a `401` or a `403` depends on who asked. Nothing is recorded yet.
+    BadCode {
+        message: &'static str,
+        /// The `UserTotp::secret_enc` that a wrong code counts against as a failed attempt.
+        guessed: Option<Vec<u8>>,
+    },
     LockedOut(ApiError),
     Internal(ApiError),
 }
 
+/// A code that was verified, which only the write that it authorizes uses up.
 struct VerifiedFactor {
-    factor: MfaFactor,
     secret_enc: Vec<u8>,
+    code: VerifiedCode,
 }
+
+const REPLAYED_CODE: &str =
+    "This authentication code has already been used; wait for the next code";
 
 fn build_recovery_rows(
     user_id: &UserId,
@@ -83,12 +91,13 @@ async fn verify_enabled_factor(
         .get_user_totp(user_id)
         .await
         .map_err(|e| VerifyFactorError::Internal(e.into()))?
+        .filter(|totp| totp.enabled)
     else {
-        return Err(VerifyFactorError::BadCode("Invalid authentication code"));
+        return Err(VerifyFactorError::BadCode {
+            message: "Invalid authentication code",
+            guessed: None,
+        });
     };
-    if !totp.enabled {
-        return Err(VerifyFactorError::BadCode("Invalid authentication code"));
-    }
     if let Some(until) = totp.locked_until
         && until > now
     {
@@ -106,49 +115,35 @@ async fn verify_enabled_factor(
     let secret = decrypt_blob(&state.host_key, &totp_aad(user_id), &totp.secret_enc)
         .map_err(|_| VerifyFactorError::Internal(ApiError::internal()))?;
     if let Some(step) = verify_totp_code(secret.expose_secret(), code, now, TOTP_SKEW_STEPS) {
-        if state
-            .store
-            .claim_totp_step(user_id, &totp.secret_enc, step)
-            .await
-            .map_err(|e| VerifyFactorError::Internal(e.into()))?
-        {
-            return Ok(VerifiedFactor {
-                factor: MfaFactor::Totp,
-                secret_enc: totp.secret_enc,
+        // Checked again by the write that uses the step up.
+        if totp.last_used_step.is_some_and(|used| used >= step) {
+            return Err(VerifyFactorError::BadCode {
+                message: REPLAYED_CODE,
+                guessed: None,
             });
         }
-        return Err(VerifyFactorError::BadCode(
-            "This authentication code has already been used; wait for the next code",
-        ));
+        return Ok(VerifiedFactor {
+            secret_enc: totp.secret_enc,
+            code: VerifiedCode::Totp { step },
+        });
     }
     if allow_recovery
         && let Some(hash) = hash_recovery_code(user_id, code)
         && state
             .store
-            .consume_recovery_code(user_id, &totp.secret_enc, &hash, now)
+            .has_unused_recovery_code(user_id, &hash)
             .await
             .map_err(|e| VerifyFactorError::Internal(e.into()))?
     {
         return Ok(VerifiedFactor {
-            factor: MfaFactor::RecoveryCode,
             secret_enc: totp.secret_enc,
+            code: VerifiedCode::RecoveryCode { hash },
         });
     }
-    if let Some((failed_attempts, Some(locked_until))) = state
-        .store
-        .record_mfa_failure(user_id, &totp.secret_enc, now)
-        .await
-        .map_err(|e| VerifyFactorError::Internal(e.into()))?
-    {
-        let _ = state
-            .audit(AuditRecord::MfaLockedOut {
-                user: user_id,
-                failed_attempts,
-                locked_until,
-            })
-            .await;
-    }
-    Err(VerifyFactorError::BadCode("Invalid authentication code"))
+    Err(VerifyFactorError::BadCode {
+        message: "Invalid authentication code",
+        guessed: Some(totp.secret_enc),
+    })
 }
 
 /// [`verify_enabled_factor`] for a signed-in User. A wrong code is a `403`, so that clients do
@@ -165,8 +160,16 @@ async fn require_factor(
     match verify_enabled_factor(state, user_id, code, allow_recovery, now).await {
         Ok(verified) => Ok(verified),
         Err(VerifyFactorError::Internal(error) | VerifyFactorError::LockedOut(error)) => Err(error),
-        Err(VerifyFactorError::BadCode(message)) => {
-            state.audit(refused).await?;
+        Err(VerifyFactorError::BadCode { message, guessed }) => {
+            match guessed {
+                None => drop(state.audit(refused).await?),
+                Some(secret_enc) => {
+                    state
+                        .store
+                        .record_mfa_failure(user_id, &secret_enc, refused.at(now), now)
+                        .await?;
+                }
+            }
             Err(ApiError::forbidden(message))
         }
     }
@@ -212,40 +215,40 @@ pub async fn verify_login(
                 .await?;
             return Err(err);
         }
-        Err(VerifyFactorError::BadCode(message)) => {
+        Err(VerifyFactorError::BadCode { message, guessed }) => {
             let refusal = ApiError::unauthorized(message);
             let reason = "invalid MFA verification code";
-            return Err(attempt.refuse(reason, LoginFactor::Code, refusal).await);
+            return Err(attempt
+                .refuse_guess(reason, LoginFactor::Code, refusal, guessed.as_deref())
+                .await);
         }
     };
     let factor = SecondFactor::Code {
-        factor: verified.factor,
         totp_secret_enc: &verified.secret_enc,
+        code: &verified.code,
     };
-    let (user, signed_in) = attempt.complete(factor).await?;
-
-    let remaining = state.store.count_unused_recovery_codes(&user.id).await?;
-    let factor_used = match verified.factor {
-        MfaFactor::Totp => AuditRecord::MfaVerified {
-            user: &user.id,
-            by: MfaVerification::Totp {
-                recovery_codes_remaining: remaining,
-            },
-        },
-        MfaFactor::RecoveryCode => AuditRecord::RecoveryCodeUsed {
-            user: &user.id,
-            spent_on: RecoveryCodeUse::Login {
-                recovery_codes_remaining: remaining,
-            },
-        },
+    let code_kind = verified.code.factor();
+    let mut remaining = state.store.count_unused_recovery_codes(&user_id).await?;
+    let mut events = Vec::new();
+    match code_kind {
+        MfaFactor::Totp => {
+            let verified_by_totp = AuditRecord::MfaVerified {
+                user: &user_id,
+                by: MfaVerification::Totp {
+                    recovery_codes_remaining: remaining,
+                },
+            };
+            events.push(verified_by_totp.at(now_ms()));
+        }
+        // The login uses it up, and audits that.
+        MfaFactor::RecoveryCode => remaining -= 1,
+    }
+    let logged_in = AuditRecord::LoggedIn {
+        user: &user_id,
+        method: LoginMethod::PasswordAndCode(code_kind),
     };
-    state.audit(factor_used).await?;
-    state
-        .audit(AuditRecord::LoggedIn {
-            user: &user.id,
-            method: LoginMethod::PasswordAndCode(verified.factor),
-        })
-        .await?;
+    events.push(logged_in.at(now_ms()));
+    let (user, signed_in) = attempt.complete(factor, events).await?;
 
     Ok(signed_in.respond(&user, Some(remaining)))
 }
@@ -355,12 +358,6 @@ pub async fn totp_confirm(
             "Authenticator setup changed or expired concurrently; start setup again",
         ));
     }
-    state
-        .audit(AuditRecord::MfaEnrolled {
-            user: &auth.user.id,
-            recovery_codes_issued: plaintext_codes.len(),
-        })
-        .await?;
     let exposed: Vec<&str> = plaintext_codes
         .iter()
         .map(SecretString::expose_secret)
@@ -412,27 +409,13 @@ pub async fn totp_disable(
     .await?;
     let removed = state
         .store
-        .disable_user_mfa(&auth.user.id, Some(&verified.secret_enc), true)
+        .disable_user_mfa(&auth.user.id, &verified.secret_enc, &verified.code, now)
         .await?;
     if !removed {
         return Err(ApiError::conflict(
             "Authenticator configuration changed concurrently; retry",
         ));
     }
-    if verified.factor == MfaFactor::RecoveryCode {
-        state
-            .audit(AuditRecord::RecoveryCodeUsed {
-                user: &auth.user.id,
-                spent_on: RecoveryCodeUse::DisableMfa,
-            })
-            .await?;
-    }
-    state
-        .audit(AuditRecord::MfaDisabled {
-            user: &auth.user.id,
-            verified_by: verified.factor,
-        })
-        .await?;
     Ok(Json(json!({ "totp_enabled": false })))
 }
 
@@ -467,28 +450,19 @@ pub async fn regenerate_recovery_codes(
     let (plaintext_codes, rows) = build_recovery_rows(&auth.user.id, now)?;
     let replaced = state
         .store
-        .replace_recovery_codes(&auth.user.id, &verified.secret_enc, &rows)
+        .replace_recovery_codes(
+            &auth.user.id,
+            &verified.secret_enc,
+            &rows,
+            &verified.code,
+            now,
+        )
         .await?;
     if !replaced {
         return Err(ApiError::conflict(
             "Authenticator configuration changed concurrently; retry",
         ));
     }
-    if verified.factor == MfaFactor::RecoveryCode {
-        state
-            .audit(AuditRecord::RecoveryCodeUsed {
-                user: &auth.user.id,
-                spent_on: RecoveryCodeUse::RegenerateCodes,
-            })
-            .await?;
-    }
-    state
-        .audit(AuditRecord::RecoveryCodesRegenerated {
-            user: &auth.user.id,
-            recovery_codes_issued: plaintext_codes.len(),
-            verified_by: verified.factor,
-        })
-        .await?;
     let exposed: Vec<&str> = plaintext_codes
         .iter()
         .map(SecretString::expose_secret)
@@ -526,12 +500,6 @@ pub async fn update_mfa_policy(
             now,
         )
         .await?;
-    state
-        .audit(AuditRecord::MfaPolicyUpdated {
-            user: &auth.user.id,
-            require_strong_auth: body.require_strong_auth,
-        })
-        .await?;
     Ok(Json(json!({
         "require_strong_auth": body.require_strong_auth,
     })))
@@ -548,27 +516,23 @@ pub async fn step_up_totp(
     state
         .auth_limiter
         .check_and_record(&format!("stepup:{}", auth.user.id), now)?;
-    require_factor(
-        &state,
-        &auth,
-        &code,
-        false,
-        now,
-        AuditRecord::StepUpFailed {
-            user: &auth.user.id,
-            method: StepUpChallenge::Totp,
-        },
-    )
-    .await?;
-    state
+    let refused = AuditRecord::StepUpFailed {
+        user: &auth.user.id,
+        method: StepUpChallenge::Totp,
+    };
+    let verified = require_factor(&state, &auth, &code, false, now, refused).await?;
+    // Without recovery codes, only a TOTP code was accepted.
+    let VerifiedCode::Totp { step } = verified.code else {
+        return Err(ApiError::internal());
+    };
+    let stepped_up = state
         .store
-        .update_session_step_up(&auth.session.id, now, "totp")
+        .step_up_with_totp(&auth.session, &verified.secret_enc, step, now)
         .await?;
-    state
-        .audit(AuditRecord::StepUpVerified {
-            user: &auth.user.id,
-        })
-        .await?;
+    if !stepped_up {
+        state.audit(refused).await?;
+        return Err(ApiError::forbidden(REPLAYED_CODE));
+    }
     Ok(Json(
         json!({ "step_up_valid_until": now + state.step_up_window_ms }),
     ))

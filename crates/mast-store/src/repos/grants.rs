@@ -282,6 +282,16 @@ async fn vault_of(conn: &mut SqliteConnection, service_id: &ServiceId) -> MastRe
         .map_err(map_sqlx)
 }
 
+async fn remove_grant(conn: &mut SqliteConnection, id: &GrantId) -> MastResult<bool> {
+    affected(
+        sqlx::query("DELETE FROM grants WHERE id = ?")
+            .bind(id.as_str())
+            .execute(conn)
+            .await,
+    )
+    .map(|n| n > 0)
+}
+
 #[async_trait]
 impl GrantRepo for SqliteStore {
     async fn create_grant(&self, g: &Grant) -> MastResult<()> {
@@ -388,13 +398,33 @@ impl GrantRepo for SqliteStore {
     }
 
     async fn delete_grant(&self, id: &GrantId) -> MastResult<bool> {
-        affected(
-            sqlx::query("DELETE FROM grants WHERE id = ?")
-                .bind(id.as_str())
-                .execute(self.pool())
-                .await,
-        )
-        .map(|n| n > 0)
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        remove_grant(&mut conn, id).await
+    }
+
+    async fn delete_grant_with_audit(
+        &self,
+        id: &GrantId,
+        actor: &UserId,
+        now_ms: i64,
+    ) -> MastResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let grant = match find_grant(&mut tx, id).await {
+            Err(MastError::NotFound(_)) => return Ok(false),
+            found => found?,
+        };
+        require_manager(&mut tx, actor, &grant).await?;
+        let vault_id = vault_of(&mut tx, &grant.service_id).await?;
+        remove_grant(&mut tx, id).await?;
+        let event = AuditRecord::GrantDeleted {
+            actor,
+            grant: &grant,
+            vault: Some(&vault_id),
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
     }
 
     async fn replace_policy_rules(

@@ -188,18 +188,12 @@ pub async fn create(
     let services = build_services(&state, &auth, &bundle.id, body.services).await?;
     state
         .store
-        .create_bundle(&bundle, &services)
+        .create_bundle_with_audit(&bundle, &services)
         .await
         .map_err(|error| match error {
             MastError::Conflict(_) => ApiError::conflict("A Bundle with this slug already exists"),
             other => other.into(),
         })?;
-    state
-        .audit(AuditRecord::BundleCreated {
-            bundle: &bundle,
-            service_count: services.len(),
-        })
-        .await?;
     let dto = bundle_dto(&state, &bundle).await?;
     Ok((StatusCode::CREATED, Json(json!({ "bundle": dto }))).into_response())
 }
@@ -247,12 +241,6 @@ pub async fn patch(
         .store
         .update_bundle(&bundle, services.as_deref())
         .await?;
-    state
-        .audit(AuditRecord::BundleUpdated {
-            bundle: &bundle,
-            services_replaced: services.is_some(),
-        })
-        .await?;
     Ok(Json(
         json!({ "bundle": bundle_dto(&state, &bundle).await? }),
     ))
@@ -266,9 +254,6 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let bundle = owned_bundle(&state, &auth, &id).await?;
-    state.store.delete_bundle(&bundle.id).await?;
-    state
-        .audit(AuditRecord::BundleDeleted { bundle: &bundle })
-        .await?;
+    state.store.delete_bundle(&bundle.id, now_ms()).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -141,6 +141,42 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         service: &Service,
         now_ms: i64,
     ) -> MastResult<Vec<DiscoveredTool>> {
+        let (tools, encoded) = self.fetch_tools(service, now_ms).await?;
+        self.store
+            .update_service_discovered_tools(service, Some(&encoded), now_ms)
+            .await?;
+        Ok(tools)
+    }
+
+    /// [`Self::sync_service_tools`] for a User, storing the catalog together with `audit_event`,
+    /// which is given the fetched tools.
+    pub async fn sync_service_tools_with_audit(
+        &self,
+        service: &Service,
+        actor: &UserId,
+        now_ms: i64,
+        audit_event: impl FnOnce(&[DiscoveredTool]) -> NewAuditEvent,
+    ) -> MastResult<Vec<DiscoveredTool>> {
+        let (tools, encoded) = self.fetch_tools(service, now_ms).await?;
+        let event = audit_event(&tools);
+        self.store
+            .update_service_discovered_tools_with_audit(
+                service,
+                Some(&encoded),
+                now_ms,
+                actor,
+                event,
+            )
+            .await?;
+        Ok(tools)
+    }
+
+    /// The tools the upstream has now, and how they are stored.
+    async fn fetch_tools(
+        &self,
+        service: &Service,
+        now_ms: i64,
+    ) -> MastResult<(Vec<DiscoveredTool>, String)> {
         require_service(service)?;
         let tools = tokio::time::timeout(RPC_TIMEOUT, async {
             match service.mcp_transport {
@@ -152,10 +188,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         .map_err(|_| sse::stream_error())??;
         let encoded = serde_json::to_string(&tools)
             .map_err(|_| MastError::Internal("Could not serialize tool catalog".into()))?;
-        self.store
-            .update_service_discovered_tools(service, Some(&encoded), now_ms)
-            .await?;
-        Ok(tools)
+        Ok((tools, encoded))
     }
 
     pub(super) async fn sync_http(
@@ -281,7 +314,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     }
 }
 
-fn cached_tools(service: &Service) -> MastResult<Vec<DiscoveredTool>> {
+pub(crate) fn cached_tools(service: &Service) -> MastResult<Vec<DiscoveredTool>> {
     service
         .discovered_tools_json
         .as_deref()

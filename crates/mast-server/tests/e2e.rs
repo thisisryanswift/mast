@@ -264,11 +264,23 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
     assert_eq!(dns["has_credential"], false);
     assert_eq!(dns["mcp_endpoint_path"], "/mcp/personal/dns");
     let dns_id = id_of(&dns);
+    // A connection that cannot be audited is not made, and not reported as made.
+    let start_path = format!("/services/{dns_id}/oauth/start");
+    let server_callback = json!({"callback_mode": "server_callback"});
+    let start = h.post(&start_path, server_callback.clone()).await;
+    let start = start.expect_status(StatusCode::OK);
+    let callback = h.authorize(start["authorize_url"].as_str().unwrap()).await;
+    let failed = h.without_audit(respond(h.client.get(&callback))).await;
+    let location = failed.headers()[LOCATION].to_str().unwrap();
+    assert!(
+        location.starts_with("/vaults/personal/services?oauth=error&"),
+        "the failure is not reported"
+    );
+    let service = h.get(&format!("/services/{dns_id}")).await;
+    assert_eq!(service.body["service"]["has_credential"], false);
+
     let start = h
-        .post(
-            &format!("/services/{dns_id}/oauth/start"),
-            json!({"callback_mode": "server_callback"}),
-        )
+        .post(&start_path, server_callback)
         .await
         .expect_status(StatusCode::OK);
     assert_eq!(start["callback_mode"], "server_callback");
@@ -298,6 +310,30 @@ async fn mcp_oauth_policy_jit_and_unlock_approve_end_to_end() {
         .await
         .expect_status(StatusCode::OK);
     assert_eq!(sync["tools"].as_array().unwrap().len(), 4);
+    let audit = h.get("/audit?limit=5").await;
+    let connected: Vec<_> = audit.body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .map(|event| {
+            let meta = &event["sanitized_meta"];
+            let tools = [&meta["tools_discovered"], &meta["tool_count"]];
+            (
+                event["event_type"].as_str().unwrap(),
+                tools.map(Value::as_i64),
+            )
+        })
+        .collect();
+    assert_eq!(
+        connected,
+        [
+            ("service.tools_synced", [None, Some(4)]),
+            ("service.tools_synced", [None, Some(4)]),
+            // Nothing was known of the tools before the first sync.
+            ("service.oauth_connected", [Some(0), None]),
+        ]
+    );
     assert!(
         !sync.to_string().contains("demo_at_"),
         "raw upstream token leaked"

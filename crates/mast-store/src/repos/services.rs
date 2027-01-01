@@ -3,48 +3,16 @@ use mast_core::*;
 use sqlx::{Row, SqliteConnection};
 
 use super::audit::append_event;
+use super::authority::require_editor;
 use super::grants::require_service_revision;
 use super::{affected, exec_done, map_all, map_opt, require_one};
 use crate::error::{corrupt, endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
-    CredentialInvalidation, CredentialRepo, CredentialRotation, NewService, OAuthFlowRepo,
-    ServiceEditSnapshot, ServicePatch, ServiceRepo,
+    CredentialInvalidation, CredentialRepo, CredentialRotation, EventFor, NewService,
+    OAuthFlowRepo, ServiceEditSnapshot, ServicePatch, ServiceRepo,
 };
-
-/// Checks ADR 0006 under the write lock: `owner`/`editor` of the Vault edit its Services, and
-/// only an Admin sets private or loopback egress. The caller's earlier check may predate a
-/// demotion.
-async fn require_editor(
-    conn: &mut SqliteConnection,
-    actor: &UserId,
-    vault_id: &str,
-    requires_admin: bool,
-) -> MastResult<()> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT vm.role, u.role FROM vault_members vm \
-         JOIN users u ON u.id = vm.user_id AND u.disabled_at IS NULL \
-         WHERE vm.vault_id = ? AND vm.user_id = ?",
-    )
-    .bind(vault_id)
-    .bind(actor.as_str())
-    .fetch_optional(conn)
-    .await
-    .map_err(map_sqlx)?;
-    let edits = |role: &str| VaultMemberRole::parse(role).is_some_and(|r| r.can_edit_services());
-    let Some((_, user_role)) = row.filter(|(vault_role, _)| edits(vault_role)) else {
-        return Err(MastError::Forbidden(
-            "Vault owner or editor role required".into(),
-        ));
-    };
-    if requires_admin && UserRole::parse(&user_role) != Some(UserRole::Admin) {
-        return Err(MastError::Forbidden(
-            "Private or loopback egress overrides require an administrator".into(),
-        ));
-    }
-    Ok(())
-}
 
 async fn insert_service(conn: &mut SqliteConnection, s: &Service) -> MastResult<()> {
     exec_done(
@@ -132,8 +100,106 @@ async fn store_sealed(
     Ok(())
 }
 
+async fn find_service(conn: &mut SqliteConnection, id: &ServiceId) -> MastResult<Option<Service>> {
+    map_opt(
+        sqlx::query("SELECT * FROM services WHERE id = ?")
+            .bind(id.as_str())
+            .fetch_optional(conn)
+            .await,
+        rows::service,
+    )
+}
+
+async fn remove_service(conn: &mut SqliteConnection, id: &ServiceId) -> MastResult<bool> {
+    affected(
+        sqlx::query("DELETE FROM services WHERE id = ?")
+            .bind(id.as_str())
+            .execute(conn)
+            .await,
+    )
+    .map(|n| n > 0)
+}
+
 fn vault_key_rotated() -> MastError {
     MastError::Conflict("vault key was rotated concurrently; retry".to_string())
+}
+
+/// Stores a catalog fetched from `synced`, if the Service still is as it was then.
+async fn write_catalog(
+    conn: &mut SqliteConnection,
+    synced: &Service,
+    discovered_tools_json: Option<&str>,
+    synced_at: i64,
+) -> MastResult<()> {
+    let updated = affected(
+        sqlx::query(
+            "UPDATE services SET discovered_tools_json = ?, tools_synced_at = ? \
+                 WHERE id = ? AND service_kind = ? AND upstream_url IS ? AND mcp_transport IS ? \
+                 AND auth_mode = ? AND config_json = ? AND enabled = ? AND updated_at = ? \
+                 AND tools_synced_at IS ? AND discovered_tools_json IS ?",
+        )
+        .bind(discovered_tools_json)
+        .bind(synced_at)
+        .bind(synced.id.as_str())
+        .bind(synced.service_kind.as_str())
+        .bind(&synced.upstream_url)
+        .bind(synced.mcp_transport.map(|t| t.as_str()))
+        .bind(synced.auth_mode.as_str())
+        .bind(&synced.config_json)
+        .bind(i64::from(synced.enabled))
+        // Replacing the OAuth client changes nothing else, but may change the account.
+        .bind(synced.updated_at)
+        .bind(synced.tools_synced_at)
+        .bind(&synced.discovered_tools_json)
+        .execute(&mut *conn)
+        .await,
+    )?;
+    if updated > 0 {
+        return Ok(());
+    }
+    if find_service(conn, &synced.id).await?.is_none() {
+        return Err(MastError::NotFound("service".to_string()));
+    }
+    Err(MastError::Conflict(
+        "This Service changed, or another sync finished, while its tools were syncing; sync \
+             again"
+            .to_string(),
+    ))
+}
+
+/// Fills or replaces a slot with a Credential obtained for `upstream_url`.
+async fn write_credential(
+    conn: &mut SqliteConnection,
+    c: &Credential,
+    upstream_url: Option<&str>,
+) -> MastResult<Credential> {
+    let service_vault: Option<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT v.id, v.kek_version, s.upstream_url FROM services s JOIN vaults v ON v.id = s.vault_id \
+             WHERE s.id = ?",
+        )
+        .bind(c.service_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    match service_vault {
+        None => return Err(MastError::Validation("service does not exist".to_string())),
+        Some((v, _, _)) if v != c.vault_id.as_str() => {
+            return Err(MastError::Validation(
+                "credential vault does not match service vault".to_string(),
+            ));
+        }
+        // Never bind a Credential to a host it was not obtained for.
+        Some((_, _, endpoint)) if endpoint.as_deref() != upstream_url => {
+            return Err(endpoint_changed());
+        }
+        // Sealed under a Vault Key that a rotation has since replaced: storing it
+        // would leave a Credential nobody can decrypt.
+        Some((_, kek_version, _)) if kek_version != c.key_version => {
+            return Err(vault_key_rotated());
+        }
+        Some(_) => {}
+    }
+    upsert_slot(conn, c).await
 }
 
 #[async_trait]
@@ -152,7 +218,7 @@ impl ServiceRepo for SqliteStore {
         } = new;
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
-        require_editor(&mut tx, &actor, service.vault_id.as_str(), requires_admin).await?;
+        require_editor(&mut tx, &actor, &service.vault_id, requires_admin).await?;
         insert_service(&mut tx, &service).await?;
         store_sealed(&mut tx, &service, &credentials).await?;
         let event = AuditRecord::ServiceCreated {
@@ -192,17 +258,10 @@ impl ServiceRepo for SqliteStore {
         }
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
-        let stored = map_opt(
-            sqlx::query("SELECT * FROM services WHERE id = ?")
-                .bind(read.id.as_str())
-                .fetch_optional(&mut *tx)
-                .await,
-            rows::service,
-        )?;
-        let Some(mut service) = stored else {
+        let Some(mut service) = find_service(&mut tx, &read.id).await? else {
             return Err(MastError::NotFound("service".into()));
         };
-        require_editor(&mut tx, &actor, service.vault_id.as_str(), false).await?;
+        require_editor(&mut tx, &actor, &service.vault_id, false).await?;
         require_service_revision(&mut tx, &service.id, expected_service_revision.as_deref())
             .await?;
         // Never bind a Credential to a host it was not entered for.
@@ -369,6 +428,7 @@ impl ServiceRepo for SqliteStore {
             expire_approvals_and_leases,
             clear_discovered_tools,
             replacement_credential,
+            audit_event,
         } = patch;
         let mut tx = self.begin_immediate().await?;
         let existing_meta: Option<(String, i64, Option<String>)> = sqlx::query_as(
@@ -382,7 +442,7 @@ impl ServiceRepo for SqliteStore {
         let Some((vault_id, kek_version, prev_url)) = existing_meta else {
             return Err(MastError::NotFound("service".into()));
         };
-        require_editor(&mut tx, &actor, &vault_id, requires_admin).await?;
+        require_editor(&mut tx, &actor, &vault_id.as_str().into(), requires_admin).await?;
         require_service_revision(&mut tx, &s.id, expected_service_revision.as_deref()).await?;
         if let Some(c) = &replacement_credential {
             if c.vault_id.as_str() != vault_id {
@@ -493,6 +553,7 @@ impl ServiceRepo for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         }
+        append_event(&mut tx, audit_event).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
@@ -561,50 +622,50 @@ impl ServiceRepo for SqliteStore {
         discovered_tools_json: Option<&str>,
         synced_at: i64,
     ) -> MastResult<()> {
-        let updated = affected(
-            sqlx::query(
-                "UPDATE services SET discovered_tools_json = ?, tools_synced_at = ? \
-                 WHERE id = ? AND service_kind = ? AND upstream_url IS ? AND mcp_transport IS ? \
-                 AND auth_mode = ? AND config_json = ? AND enabled = ? AND updated_at = ? \
-                 AND tools_synced_at IS ? AND discovered_tools_json IS ?",
-            )
-            .bind(discovered_tools_json)
-            .bind(synced_at)
-            .bind(synced.id.as_str())
-            .bind(synced.service_kind.as_str())
-            .bind(&synced.upstream_url)
-            .bind(synced.mcp_transport.map(|t| t.as_str()))
-            .bind(synced.auth_mode.as_str())
-            .bind(&synced.config_json)
-            .bind(i64::from(synced.enabled))
-            // Replacing the OAuth client changes nothing else, but may change the account.
-            .bind(synced.updated_at)
-            .bind(synced.tools_synced_at)
-            .bind(&synced.discovered_tools_json)
-            .execute(self.pool())
-            .await,
-        )?;
-        if updated > 0 {
-            return Ok(());
-        }
-        if self.get_service_by_id(&synced.id).await?.is_none() {
-            return Err(MastError::NotFound("service".to_string()));
-        }
-        Err(MastError::Conflict(
-            "This Service changed, or another sync finished, while its tools were syncing; sync \
-             again"
-                .to_string(),
-        ))
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        write_catalog(&mut conn, synced, discovered_tools_json, synced_at).await
+    }
+
+    async fn update_service_discovered_tools_with_audit(
+        &self,
+        synced: &Service,
+        discovered_tools_json: Option<&str>,
+        synced_at: i64,
+        actor: &UserId,
+        audit_event: NewAuditEvent,
+    ) -> MastResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        require_editor(&mut tx, actor, &synced.vault_id, false).await?;
+        write_catalog(&mut tx, synced, discovered_tools_json, synced_at).await?;
+        append_event(&mut tx, audit_event).await?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn delete_service(&self, id: &ServiceId) -> MastResult<bool> {
-        affected(
-            sqlx::query("DELETE FROM services WHERE id = ?")
-                .bind(id.as_str())
-                .execute(self.pool())
-                .await,
-        )
-        .map(|n| n > 0)
+        let mut conn = self.pool().acquire().await.map_err(map_sqlx)?;
+        remove_service(&mut conn, id).await
+    }
+
+    async fn delete_service_with_audit(
+        &self,
+        id: &ServiceId,
+        actor: &UserId,
+        now_ms: i64,
+    ) -> MastResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let Some(service) = find_service(&mut tx, id).await? else {
+            return Ok(false);
+        };
+        require_editor(&mut tx, actor, &service.vault_id, false).await?;
+        remove_service(&mut tx, id).await?;
+        let event = AuditRecord::ServiceDeleted {
+            actor,
+            service: &service,
+        }
+        .at(now_ms);
+        append_event(&mut tx, event).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(true)
     }
 }
 
@@ -616,33 +677,22 @@ impl CredentialRepo for SqliteStore {
         upstream_url: Option<&str>,
     ) -> MastResult<Credential> {
         let mut tx = self.begin_immediate().await?;
-        let service_vault: Option<(String, i64, Option<String>)> = sqlx::query_as(
-            "SELECT v.id, v.kek_version, s.upstream_url FROM services s JOIN vaults v ON v.id = s.vault_id \
-             WHERE s.id = ?",
-        )
-        .bind(c.service_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        match service_vault {
-            None => return Err(MastError::Validation("service does not exist".to_string())),
-            Some((v, _, _)) if v != c.vault_id.as_str() => {
-                return Err(MastError::Validation(
-                    "credential vault does not match service vault".to_string(),
-                ));
-            }
-            // Never bind a Credential to a host it was not obtained for.
-            Some((_, _, endpoint)) if endpoint.as_deref() != upstream_url => {
-                return Err(endpoint_changed());
-            }
-            // Sealed under a Vault Key that a rotation has since replaced: storing it
-            // would leave a Credential nobody can decrypt.
-            Some((_, kek_version, _)) if kek_version != c.key_version => {
-                return Err(vault_key_rotated());
-            }
-            Some(_) => {}
-        }
-        let stored = upsert_slot(&mut tx, c).await?;
+        let stored = write_credential(&mut tx, c, upstream_url).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(stored)
+    }
+
+    async fn upsert_credential_with_audit(
+        &self,
+        c: &Credential,
+        upstream_url: Option<&str>,
+        actor: &UserId,
+        audit_event: &EventFor<'_, Credential>,
+    ) -> MastResult<Credential> {
+        let mut tx = self.begin_immediate().await?;
+        require_editor(&mut tx, actor, &c.vault_id, false).await?;
+        let stored = write_credential(&mut tx, c, upstream_url).await?;
+        append_event(&mut tx, audit_event(&stored)).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(stored)
     }

@@ -86,28 +86,24 @@ async fn export_kit(
         }
         None => None,
     };
+    let wrapper = VaultKeyWrapper {
+        id: VaultKeyWrapperId::new(),
+        vault_id: vault.id.clone(),
+        user_id: None,
+        wrapper_kind: WrapperKind::PqRecovery,
+        suite_id: SUITE,
+        kek_version: vault.kek_version,
+        kdf_params_json: Some(json!({ "recipient_public_key": public_key }).to_string()),
+        wrapped_vk: kit.into_bytes(),
+        created_at: stamp,
+    };
+    let exported = AuditRecord::RecoveryKitExportedOffline {
+        vault,
+        generated_keypair: secret.is_some(),
+    }
+    .at(now_ms());
     store
-        .add_vault_key_wrapper(&VaultKeyWrapper {
-            id: VaultKeyWrapperId::new(),
-            vault_id: vault.id.clone(),
-            user_id: None,
-            wrapper_kind: WrapperKind::PqRecovery,
-            suite_id: SUITE,
-            kek_version: vault.kek_version,
-            kdf_params_json: Some(json!({ "recipient_public_key": public_key }).to_string()),
-            wrapped_vk: kit.into_bytes(),
-            created_at: stamp,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    store
-        .append_audit_event(
-            AuditRecord::RecoveryKitExportedOffline {
-                vault,
-                generated_keypair: secret.is_some(),
-            }
-            .at(now_ms()),
-        )
+        .add_vault_key_wrapper_with_audit(&wrapper, exported)
         .await
         .map_err(|e| e.to_string())?;
     Ok(KitFiles {
@@ -525,19 +521,14 @@ pub async fn recovery_restore(args: RestoreArgs) -> Result<(), String> {
             }
         }
     };
+    let recovered = AuditRecord::VaultRecovered {
+        vault: &vault,
+        wrapper_kind: wrapper.wrapper_kind,
+        verified_credentials,
+    }
+    .at(now_ms());
     store
-        .add_vault_key_wrapper(&wrapper)
-        .await
-        .map_err(|e| e.to_string())?;
-    store
-        .append_audit_event(
-            AuditRecord::VaultRecovered {
-                vault: &vault,
-                wrapper_kind: wrapper.wrapper_kind,
-                verified_credentials,
-            }
-            .at(now_ms()),
-        )
+        .add_vault_key_wrapper_with_audit(&wrapper, recovered)
         .await
         .map_err(|e| e.to_string())?;
     println!(
@@ -565,17 +556,7 @@ pub async fn mfa_disable(db: &Path, username: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("user '{normalized}' not found"))?;
     let changed = store
-        .disable_user_mfa(&user.id, None, false)
-        .await
-        .map_err(|e| e.to_string())?;
-    store
-        .append_audit_event(
-            AuditRecord::MfaDisabledOffline {
-                user: &user,
-                changed,
-            }
-            .at(now_ms()),
-        )
+        .disable_user_mfa_offline(&user.id, now_ms())
         .await
         .map_err(|e| e.to_string())?;
     if changed {

@@ -20,7 +20,7 @@ use http::header::{
 use http::{HeaderMap, HeaderValue, StatusCode};
 use mast_core::*;
 use mast_crypto::generate_agent_token;
-use mast_store::{AgentRepo, AuditRepo, InboundOAuthRepo};
+use mast_store::{AgentRepo, InboundOAuthRepo};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::Deserialize;
@@ -241,10 +241,6 @@ pub async fn register(State(state): State<AppState>, body: Bytes) -> Response {
     {
         return ApiError::internal().into_response();
     }
-    let _ = state
-        .store
-        .append_audit_event(AuditRecord::InboundClientRegistered { client: &client }.at(now))
-        .await;
     (
         StatusCode::CREATED,
         Json(json!({
@@ -855,29 +851,16 @@ pub async fn authorize_decision(
         expires_at: now + CODE_TTL_MS,
         created_at: now,
     };
-    let (client_kind, created) = match &registered {
-        Some(_) => (
-            InboundOAuthClientKind::Dcr,
-            state.store.create_inbound_oauth_code(&record).await,
-        ),
-        None => (
-            InboundOAuthClientKind::Cimd,
+    let created = match &registered {
+        Some(_) => state.store.create_inbound_oauth_code(&record).await,
+        None => {
             state
                 .store
                 .create_inbound_oauth_document_code(&record)
-                .await,
-        ),
+                .await
+        }
     };
     if let Err(error) = created {
-        return fail(ApiError::from(error), "Authorization error", None);
-    }
-    if let Err(error) = state
-        .audit(AuditRecord::InboundClientAuthorized {
-            code: &record,
-            client_kind,
-        })
-        .await
-    {
         return fail(ApiError::from(error), "Authorization error", None);
     }
     let Ok(mut redirect) = Url::parse(&request.redirect_uri) else {

@@ -3,7 +3,7 @@ mod common;
 use common::Harness;
 use mast_core::{AuditCheckpoint, AuditRecord};
 use mast_store::AuditRepo;
-use mast_store::traits::AuditTestSupport;
+use mast_store::AuditTestSupport;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 

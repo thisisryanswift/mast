@@ -5,9 +5,9 @@
 //! of wrong answers, no more than one login, and none once the account changed.
 
 use mast_core::*;
-use mast_store::{LoginProof, MfaFactor, PasskeyUse, UserRepo};
+use mast_store::{LoginProof, MfaRepo, PasskeyUse, UserRepo, VerifiedCode};
 
-use crate::auth::{SignedIn, log_in};
+use crate::auth::{SignedIn, log_in_with_audit};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, MfaChallengeBeginError, MfaChallengeLease};
 
@@ -16,10 +16,10 @@ const CREDENTIALS_CHANGED: &str = "Credentials changed; please sign in again";
 
 /// The factor that was verified.
 pub enum SecondFactor<'a> {
-    /// A code, and `UserTotp::secret_enc` as it was verified.
+    /// A code, as in [`LoginProof::Code`].
     Code {
-        factor: MfaFactor,
         totp_secret_enc: &'a [u8],
+        code: &'a VerifiedCode,
     },
     Passkey(&'a PasskeyUse),
 }
@@ -75,29 +75,54 @@ impl LoginAttempt {
         factor: LoginFactor,
         refusal: ApiError,
     ) -> ApiError {
+        self.refuse_guess(reason, factor, refusal, None).await
+    }
+
+    /// [`Self::refuse`], also counting a wrong code against the TOTP enrollment with the secret
+    /// `guessed`, if there is one, in the transaction that records the refusal.
+    pub async fn refuse_guess(
+        self,
+        reason: &'static str,
+        factor: LoginFactor,
+        refusal: ApiError,
+        guessed: Option<&[u8]>,
+    ) -> ApiError {
         let remaining = self.lease.fail();
-        let audited = self
-            .state
-            .audit(AuditRecord::MfaFailed {
-                user: &self.user.id,
-                failure: MfaFailure::LoginRefused {
-                    reason,
-                    attempts_remaining: remaining,
-                    factor,
-                },
-            })
-            .await;
+        let user_id = &self.user.id;
+        let refused = AuditRecord::MfaFailed {
+            user: user_id,
+            failure: MfaFailure::LoginRefused {
+                reason,
+                attempts_remaining: remaining,
+                factor,
+            },
+        };
+        let audited = match guessed {
+            None => self.state.audit(refused).await.map(|_| ()),
+            Some(secret_enc) => {
+                let now = now_ms();
+                let failed =
+                    self.state
+                        .store
+                        .record_mfa_failure(user_id, secret_enc, refused.at(now), now);
+                failed.await.map(|_| ())
+            }
+        };
         match audited {
             Err(error) => error.into(),
-            Ok(_) if remaining == 0 => ApiError::mfa_challenge_expired(
+            Ok(()) if remaining == 0 => ApiError::mfa_challenge_expired(
                 "Too many failed verification attempts; please sign in again",
             ),
-            Ok(_) => refusal,
+            Ok(()) => refusal,
         }
     }
 
-    /// Uses the challenge up and signs the User in.
-    pub async fn complete(self, factor: SecondFactor<'_>) -> ApiResult<(User, SignedIn)> {
+    /// Uses the challenge up and signs the User in, storing `audit_events` with the session.
+    pub async fn complete(
+        self,
+        factor: SecondFactor<'_>,
+        audit_events: Vec<NewAuditEvent>,
+    ) -> ApiResult<(User, SignedIn)> {
         let Self { state, lease, user } = self;
         let password_hash = lease.expected_password_hash().to_owned();
         // Before the session exists, so that an expired challenge can neither issue one nor
@@ -112,13 +137,13 @@ impl LoginAttempt {
         }
         let (proof, changed) = match factor {
             SecondFactor::Code {
-                factor,
                 totp_secret_enc,
+                code,
             } => (
                 LoginProof::Code {
                     password_hash: &password_hash,
-                    factor,
                     totp_secret_enc,
+                    code,
                 },
                 CREDENTIALS_CHANGED,
             ),
@@ -130,7 +155,7 @@ impl LoginAttempt {
                 "Credentials or Passkey changed; please sign in again",
             ),
         };
-        let signed_in = log_in(&state, &user, proof)
+        let signed_in = log_in_with_audit(&state, &user, proof, audit_events)
             .await?
             .ok_or_else(|| ApiError::mfa_challenge_expired(changed))?;
         Ok((user, signed_in))

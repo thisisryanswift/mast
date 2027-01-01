@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use mast_core::{
     Credential, CredentialId, CredentialKind, CryptoSuiteId, MastError, MastResult, SecretBytes,
-    Service, ServiceId,
+    Service, ServiceId, UserId,
 };
 use mast_crypto::{
     EnvelopeAad, SealedRecord, VaultKeyRing, VersionedVaultKey, decrypt_record, encrypt_record,
 };
-use mast_store::Store;
+use mast_store::{EventFor, Store};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -168,15 +168,53 @@ impl<S: Store + ?Sized> CredentialSlots<S> {
         now_ms: i64,
     ) -> MastResult<Credential> {
         self.require_locked(guard, &service.id)?;
+        self.write(service, kind, payload, expires_at, now_ms, None)
+            .await
+    }
+
+    /// [`Self::store`] for a Credential that `actor` obtained, in one transaction with the Audit
+    /// Event about it. Fails with `Forbidden` if they may not edit the Service anymore.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn store_with_audit<T: Serialize>(
+        &self,
+        guard: &CredentialGuard,
+        service: &Service,
+        kind: CredentialKind,
+        payload: &T,
+        expires_at: Option<i64>,
+        now_ms: i64,
+        actor: &UserId,
+        audit_event: &EventFor<'_, Credential>,
+    ) -> MastResult<Credential> {
+        self.require_locked(guard, &service.id)?;
+        let audited = Some((actor, audit_event));
+        self.write(service, kind, payload, expires_at, now_ms, audited)
+            .await
+    }
+
+    async fn write<T: Serialize>(
+        &self,
+        service: &Service,
+        kind: CredentialKind,
+        payload: &T,
+        expires_at: Option<i64>,
+        now_ms: i64,
+        audited: Option<(&UserId, &EventFor<'_, Credential>)>,
+    ) -> MastResult<Credential> {
         let plaintext = encode(payload)?;
+        let url = service.upstream_url.as_deref();
         let mut retries = ROTATION_RETRIES;
         loop {
             let key = self.keyring.get(&service.vault_id)?;
             let credential = seal_with(&key, service, kind, &plaintext, expires_at, now_ms)?;
-            let stored = self
-                .store
-                .upsert_credential(&credential, service.upstream_url.as_deref())
-                .await;
+            let stored = match audited {
+                None => self.store.upsert_credential(&credential, url).await,
+                Some((actor, event)) => {
+                    self.store
+                        .upsert_credential_with_audit(&credential, url, actor, event)
+                        .await
+                }
+            };
             match stored {
                 // The upstream may already have invalidated the previous refresh token, so
                 // wait out a rotation instead of dropping its replacement.

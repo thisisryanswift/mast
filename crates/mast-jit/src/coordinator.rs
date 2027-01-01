@@ -481,21 +481,17 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     expires_at: now_ms.saturating_add(ttl_ms),
                     created_at: now_ms,
                 };
+                // 5. Together with its Audit Event, before anyone hears of it.
+                let requested = AuditRecord::ApprovalRequested {
+                    target,
+                    approval: &approval,
+                }
+                .at(now_ms);
+                let url = service.upstream_url.as_deref();
                 self.store
-                    .create_approval_request(&approval, service.upstream_url.as_deref())
+                    .create_approval_request_with_audit(&approval, url, requested)
                     .await?;
                 drop(ticket_guard);
-
-                // 5. Audit.
-                self.store
-                    .append_audit_event(
-                        AuditRecord::ApprovalRequested {
-                            target,
-                            approval: &approval,
-                        }
-                        .at(now_ms),
-                    )
-                    .await?;
 
                 // Visible to live streams before any alert or event goes out.
                 let hold = register(&approval);

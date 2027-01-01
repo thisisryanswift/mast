@@ -270,9 +270,6 @@ pub async fn create_invite(
         created_at: now,
     };
     state.store.create_invite(&invite).await?;
-    state
-        .audit(AuditRecord::InviteCreated { invite: &invite })
-        .await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -292,15 +289,13 @@ pub async fn delete_invite(
     let id = UserInviteId::from(id);
     require_admin(&auth)?;
     require_step_up(&auth, state.step_up_window_ms)?;
-    if !state.store.delete_invite(&id).await? {
+    if !state
+        .store
+        .delete_invite(&id, &auth.user.id, now_ms())
+        .await?
+    {
         return Err(ApiError::not_found("Invite not found"));
     }
-    state
-        .audit(AuditRecord::InviteDeleted {
-            actor: &auth.user.id,
-            invite: &id,
-        })
-        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -431,7 +426,7 @@ pub async fn register(
         wrapped_vk: wrap_vault_key_with_host_key(&state.host_key, &vault.id, 1, &vault_key)?,
         created_at: now,
     };
-    let invite = state
+    state
         .store
         .accept_invite_and_create_user(&token_hash, &user, &vault, &wrapper, now)
         .await
@@ -447,13 +442,6 @@ pub async fn register(
     state.keyring.unlock(&vault, vault_key);
     crate::routes::auth::ensure_user_pq_key_blocking(&state, &user.id, &account_password).await?;
     let signed_in = create_session(&state, &user, "password").await?;
-    state
-        .audit(AuditRecord::UserRegistered {
-            user: &user,
-            vault: &vault.id,
-            invite: &invite.id,
-        })
-        .await?;
     let vault = vault_dto(&state, &vault, &user.id).await?;
     Ok((
         StatusCode::CREATED,

@@ -287,6 +287,7 @@ async fn an_edit_snapshot_never_mixes_two_states_of_a_service() {
             expire_approvals_and_leases: true,
             clear_discovered_tools: true,
             replacement_credential: None,
+            audit_event: audit_event("patched"),
         })
         .await
         .unwrap();

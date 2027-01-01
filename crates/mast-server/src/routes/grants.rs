@@ -10,7 +10,7 @@ use mast_core::*;
 use mast_policy::{MAX_CAPABILITY_BYTES, validate_constraints_json};
 use mast_store::{
     AgentRepo, GrantExpectation, GrantListFilter, GrantRepo, GrantWrite, NewGrant, RuleConstraints,
-    RuleDraft, ServiceRepo,
+    RuleDraft,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -403,18 +403,9 @@ pub async fn delete(
 ) -> ApiResult<StatusCode> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let (_, grant) = manageable_grant(&state, &auth, &id).await?;
-    let vault_id = state
-        .store
-        .get_service_by_id(&grant.service_id)
-        .await?
-        .map(|s| s.vault_id);
-    state.store.delete_grant(&grant.id).await?;
     state
-        .audit(AuditRecord::GrantDeleted {
-            actor: &auth.user.id,
-            grant: &grant,
-            vault: vault_id.as_ref(),
-        })
+        .store
+        .delete_grant_with_audit(&grant.id, &auth.user.id, now_ms())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
