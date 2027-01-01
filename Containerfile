@@ -8,7 +8,7 @@
 # (which embeds web/apps/ui/dist at compile time), stage 3 is a minimal runtime.
 
 # --- 1. Web UI -------------------------------------------------------------------
-FROM docker.io/library/node:22-bookworm-slim AS web
+FROM --platform=$BUILDPLATFORM docker.io/library/node:22-bookworm-slim AS web
 WORKDIR /src/web
 RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
@@ -26,6 +26,7 @@ RUN pnpm build
 
 # --- 2. Rust binary --------------------------------------------------------------
 FROM docker.io/library/rust:1-bookworm AS build
+ARG TARGETARCH
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake clang lld pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -35,7 +36,7 @@ COPY crates/ crates/
 COPY --from=web /src/web/apps/ui/dist web/apps/ui/dist
 RUN --mount=type=cache,id=mast-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=mast-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=mast-cargo-target,target=/src/target,sharing=locked \
+    --mount=type=cache,id=mast-cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
     set -eu; \
     RUST_HASH=$( { sha256sum Cargo.toml Cargo.lock; find crates -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum | cut -d' ' -f1 ); \
     if [ -f /src/target/.mast-crates.sha256 ] && [ "$(cat /src/target/.mast-crates.sha256)" = "$RUST_HASH" ]; then \

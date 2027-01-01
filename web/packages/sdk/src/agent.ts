@@ -46,7 +46,7 @@ export class MastAgentClient {
     this.baseUrl = normalizeBaseUrl(opts.baseUrl);
     this.#token = opts.token.trim();
     this.#fetch = resolveFetch(opts.fetch);
-    this.#clientInfo = opts.clientInfo ?? { name: "@mast/sdk", version: "0.1.0" };
+    this.#clientInfo = opts.clientInfo ?? { name: "@mast/sdk", version: "1.0.0" };
   }
 
   /** Redacted: never reveal the token through logging/inspection. */

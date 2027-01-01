@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  web:
+    name: Build embedded Web UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable corepack (pnpm from packageManager)
+        run: corepack enable
+
+      - name: Resolve pnpm store directory
+        id: pnpm-store
+        working-directory: web
+        run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.dir }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('web/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Build @mast/sdk and @mast/ui
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-ui-dist
+          path: web/apps/ui/dist
+          if-no-files-found: error
+
+  binaries:
+    name: Build binary (${{ matrix.target }})
+    needs: [web]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            linux_lld: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            linux_lld: true
+          - target: aarch64-apple-darwin
+            os: macos-15
+            linux_lld: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-ui-dist
+          path: web/apps/ui/dist
+
+      - name: Install Linux build tools
+        if: matrix.linux_lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang lld pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build mast release binary
+        env:
+          RUSTFLAGS: ${{ matrix.linux_lld && '-C linker=clang -C link-arg=-fuse-ld=lld' || '' }}
+        run: cargo build --release --locked -p mast
+
+      - name: Package release archive and checksum
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ./target/release/mast --version
+          STAGE="mast-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}"
+          cp target/release/mast LICENSE README.md SECURITY.md CHANGELOG.md "${STAGE}/"
+          chmod 0755 "${STAGE}/mast"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          else
+            shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          fi
+          mkdir -p release-assets
+          mv "${STAGE}.tar.gz" "${STAGE}.tar.gz.sha256" release-assets/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: release-assets/
+          if-no-files-found: error
+
+  container:
+    name: Build & push multi-arch GHCR image
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=semver,pattern=latest
+
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Publish GitHub Release
+    needs: [binaries, container]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+
+      - name: Combine SHA-256 checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          LC_ALL=C sort -k2 *.sha256 > SHA256SUMS.txt
+          rm -f *.sha256
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
+          body: |
+            ### Container image (multi-arch `linux/amd64` + `linux/arm64`)
+
+            ```sh
+            docker pull ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ```
+
+            ### Verify binary checksums
+
+            ```sh
+            sha256sum -c SHA256SUMS.txt
+            ```

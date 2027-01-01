@@ -12,7 +12,7 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
   ```json
   {
     "error": {
-      "code": "unauthorized | forbidden | step_up_required | vault_locked | not_found | conflict | validation_error | rate_limited | upstream_auth_failed | internal_error",
+      "code": "unauthorized | forbidden | service_disabled | egress_forbidden | step_up_required | vault_locked | not_found | conflict | validation_error | rate_limited | upstream_auth_failed | internal_error",
       "message": "Human-readable message (never contains secret values)",
       "details": {}
     }
@@ -27,7 +27,7 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
 ## 1. Health & Auth
 
 - `GET /api/v1/health` → `200 OK`
-  `{ "status": "ok", "version": "0.1.0", "pq_tls_enabled": true }`
+  `{ "status": "ok", "version": "1.0.0", "pq_tls_enabled": true }`
 
 - `GET /api/v1/auth/status` → `200 OK`
   `{ "initialized": boolean, "authenticated": boolean, "user": UserDto | null, "step_up_valid_until": number | null }`
@@ -399,11 +399,12 @@ type ServiceDto = {
   credential_updated_at: number | null;
   allowed_cidrs: string[]; // Admin-set egress exceptions
   allow_loopback: boolean;
-  mcp_endpoint_path: string; // e.g. /mcp/<vault>/<service>
+  /** `/mcp/<vault>/<service>` for the owner, or `/mcp/u/<owner>/<vault>/<service>` for shared Vaults. */
+  mcp_endpoint_path: string;
   discovered_tools: DiscoveredToolDto[];
   tools_synced_at: number | null;
-  /** Opaque. Changes with the endpoint, configuration, enabled state or tool catalog, but not
-      with a rename or a sync that found the same tools. */
+  /** Opaque. Changes with the endpoint, configuration, static OAuth client identity, enabled
+      state or tool catalog, but not with a rename or a sync that found the same tools. */
   service_revision: string;
   enabled: boolean;
   created_at: number;
@@ -556,6 +557,10 @@ type GrantDto = {
   Body: `{ "kind": "ntfy" | "matrix" | "slack" | "webhook", "display_name": string, "config": Record<string, unknown>, "enabled"?: boolean }`
   Response `201 Created`: `{ "channel": NotificationChannelDto }`
   `config` also accepts `allowed_cidrs?: string[]` (alias `allow_cidrs`) and `allow_loopback?: boolean` for every kind. Channels reach public addresses only unless these allow more, and only an Admin may set them (`403`). A private or loopback IP literal they do not allow is refused with `403`; a hostname is checked on each delivery and `/test`, against the addresses it resolves to.
+- `PATCH /api/v1/notifications/channels/:id` (step-up required)
+  Body: `{ "display_name"?: string, "enabled"?: boolean, "config"?: Record<string, unknown> }` (at least one field required; unknown top-level or `config` fields rejected with `422`).
+  Response `200 OK`: `{ "channel": NotificationChannelDto }`
+  Updates an owned Notification Channel in place without deleting or recreating it. Stored secrets (`access_token` / `bearer_token`, `hmac_secret` / `signing_secret`, or Slack `webhook_url`) are never returned in `NotificationChannelDto` and are preserved unless replaced with a non-empty value or explicitly removed with `config.clear_secret: true` (refused for Slack). Changing the target server origin while a stored secret exists requires re-entering or clearing the secret (`422`) so credentials are never forwarded to a different host. Only an Admin may change `allowed_cidrs`/`allow_loopback` or change the target URL of a channel that has non-default egress overrides (`403`). Records `notification.channel_updated`.
 - `DELETE /api/v1/notifications/channels/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/notifications/channels/:id/test` → `{ "delivered": boolean, "detail": string }`
 
@@ -615,7 +620,10 @@ type NotificationChannelDto = {
   allow_quick_actions: boolean; // ntfy only (§12); always false for other kinds
   allowed_cidrs: string[]; // Admin-set egress exceptions
   allow_loopback: boolean;
+  has_secret: boolean; // true when a token, HMAC secret, or Slack webhook URL is stored
+  config: Record<string, unknown>; // non-secret editable fields only (empty {} for Slack)
   created_at: number;
+  updated_at: number;
 };
 ```
 
@@ -705,12 +713,13 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   {
     "static_secret"?: { "header_name"?: string, "value": string },
     "generic_login"?: { "username": string, "password": string, "url"?: string, "notes"?: string, "custom_fields"?: Record<string, string>, "allow_break_glass_checkout"?: boolean },
-    "generate_ssh_ca"?: boolean
+    "generate_ssh_ca"?: boolean,
+    "expected_service_revision"?: string
   }
   ```
   Response `200 OK`: `{ "service": ServiceDto, "ssh_ca_public_key"?: string }`
 
-  Returns `409 conflict` without storing anything if the Service's `upstream_url` changes while the request is in progress.
+  Returns `409 conflict` without storing anything if `expected_service_revision` does not match the current `service_revision` or if the Service's `upstream_url` changes while the request is in progress.
 
 - `GET /api/v1/ca/cert` → `200 OK` (`application/x-pem-file`, MAST's local MITM Proxy Root CA certificate PEM when `--proxy-bind` is enabled, or `404` when MITM proxy is disabled).
 

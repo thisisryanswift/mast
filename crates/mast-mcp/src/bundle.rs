@@ -87,7 +87,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                 let server_name = format!("mast-bundle-{}", req.bundle.slug);
                 Ok(rpc.respond(json!({
                     "protocolVersion": "2025-03-26",
-                    "serverInfo": { "name": server_name, "version": "0.1.0" },
+                    "serverInfo": { "name": server_name, "version": env!("CARGO_PKG_VERSION") },
                     "capabilities": { "tools": {} },
                 })))
             }

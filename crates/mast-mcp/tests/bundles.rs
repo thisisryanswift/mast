@@ -78,7 +78,7 @@ async fn bundle_lists_filtered_tools_and_dispatches_with_per_service_credentials
     assert_eq!(
         json_body(initialized).await["result"],
         json!({
-            "protocolVersion":"2025-03-26", "serverInfo":{"name":"mast-bundle-work","version":"0.1.0"},
+            "protocolVersion":"2025-03-26", "serverInfo":{"name":"mast-bundle-work","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"tools":{}}
         })
     );

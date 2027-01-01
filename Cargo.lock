@@ -1541,7 +1541,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mast"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "clap",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "mast-access"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "http",
  "mast-core",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "mast-broker"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "mast-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "ipnet",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "mast-crypto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "mast-egress"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "http",
  "ipnet",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "mast-jit"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "mast-mcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "mast-policy"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glob-match",
  "mast-core",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "mast-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "mast-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "mast-core",
