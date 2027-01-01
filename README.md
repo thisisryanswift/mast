@@ -86,7 +86,7 @@ docker run -d --name mast \
 Open [http://localhost:8443](http://localhost:8443) and create the first admin User. MAST serves plain HTTP on port `8443`; HTTPS comes from your reverse proxy in step 2.
 
 > [!WARNING]
-> Until the first admin User exists, anyone who can reach MAST can claim it. Finish setup before you expose it to a network.
+> Until the first admin User exists, anyone who can reach MAST can claim it. Finish setup before exposing it to a network, or start with `--require-setup-token` (`MAST_REQUIRE_SETUP_TOKEN=true` or `MAST_SETUP_TOKEN`) so first-run setup requires a one-time token.
 
 <details>
 <summary><b>Docker Compose</b></summary>

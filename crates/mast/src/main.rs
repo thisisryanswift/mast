@@ -18,12 +18,13 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use mast_broker::{MitmCa, MitmProxyServer};
+use mast_core::SecretString;
 use mast_policy::GrantPreset;
 use mast_server::state::{
     DEFAULT_PROXY_TIMEOUT_SECS, DEFAULT_SESSION_TTL_HOURS, OidcProviderConfig,
 };
 use mast_server::{AppState, ServerConfig, UiDir};
-use mast_store::SqliteStore;
+use mast_store::{SqliteStore, UserRepo};
 use server_url::ServerUrl;
 
 #[derive(Parser)]
@@ -282,6 +283,11 @@ enum Command {
             hide_env_values = true
         )]
         ui_dir: Option<PathBuf>,
+        /// Require a one-time setup token for first-run admin setup. Uses `MAST_SETUP_TOKEN`
+        /// from the environment when set; otherwise generates a random token and prints it to
+        /// stderr on startup while no Users exist.
+        #[arg(long, env = "MAST_REQUIRE_SETUP_TOKEN", hide_env_values = true)]
+        require_setup_token: bool,
     },
     /// Check that a running MAST instance is healthy. Exits 0 if it is, and needs no login.
     Health(HealthArgs),
@@ -791,7 +797,10 @@ enum MfaCommand {
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,sqlx=warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init();
 }
 
 pub(crate) fn read_secret_env(name: &str) -> Result<mast_core::SecretString, String> {
@@ -818,6 +827,7 @@ struct ServeArgs {
     ca_dir: Option<PathBuf>,
     oidc_config: Option<PathBuf>,
     ui_dir: Option<PathBuf>,
+    require_setup_token: bool,
 }
 
 /// `--ca-dir`, defaulting to `<db parent>/ca` (or `./ca` for a bare db file name).
@@ -864,6 +874,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         ca_dir,
         oidc_config,
         ui_dir,
+        require_setup_token,
     } = args;
     // First, so that a signal during startup or right after any readiness output counts.
     let shutdown = shutdown_signal()?;
@@ -884,6 +895,30 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     if let Some(path) = &oidc_config {
         config.oidc_providers = load_oidc_config(path)?;
     }
+    let generated_setup_token = match std::env::var("MAST_SETUP_TOKEN") {
+        Ok(raw) => {
+            let trimmed = raw
+                .strip_suffix('\n')
+                .unwrap_or(&raw)
+                .strip_suffix('\r')
+                .unwrap_or_else(|| raw.strip_suffix('\n').unwrap_or(&raw));
+            config.setup_token = Some(SecretString::new(trimmed.to_owned()));
+            None
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("MAST_SETUP_TOKEN must be valid UTF-8".into());
+        }
+        Err(std::env::VarError::NotPresent) if require_setup_token => {
+            if store.count_users().await.map_err(|e| e.to_string())? == 0 {
+                let (token, _) = mast_crypto::generate_session_token();
+                config.setup_token = Some(token.clone());
+                Some(token)
+            } else {
+                None
+            }
+        }
+        Err(std::env::VarError::NotPresent) => None,
+    };
     let proxy_listener = match proxy_bind {
         Some(addr) => {
             if !addr.ip().is_loopback() {
@@ -941,6 +976,12 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| format!("could not bind {bind}: {e}"))?;
+    if let Some(token) = generated_setup_token {
+        eprintln!(
+            "MAST first-run setup token (one-time): {}",
+            token.expose_secret()
+        );
+    }
     tracing::info!(%bind, public_url = %public, auto_unlocked_vaults = unlocked, pq_tls = mast_crypto::pq_kex_groups_enabled(), "MAST listening");
     println!(
         "MAST listening on http://{bind} (public URL {public}); {unlocked} auto-unlock vault(s) unsealed"
@@ -1080,6 +1121,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             ca_dir,
             oidc_config,
             ui_dir,
+            require_setup_token,
         } => {
             serve(ServeArgs {
                 bind,
@@ -1092,6 +1134,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 ca_dir,
                 oidc_config,
                 ui_dir,
+                require_setup_token,
             })
             .await
         }

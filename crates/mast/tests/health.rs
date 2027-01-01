@@ -184,3 +184,24 @@ async fn credentials_in_the_url_are_refused_without_repeating_them() {
     assert!(!out.success);
     assert!(!out.stderr.contains("leak-me"));
 }
+
+#[tokio::test]
+async fn debug_logging_does_not_contaminate_health_json_stdout() {
+    let base = serve_health(StatusCode::OK, r#"{"status":"ok","version":"1.0.0"}"#).await;
+    let out = Command::new(env!("CARGO_BIN_EXE_mast"))
+        .args(["health", "--url", &base, "--json"])
+        .env("RUST_LOG", "debug")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap(),
+        json!({ "status": "ok", "url": base, "version": "1.0.0" })
+    );
+}

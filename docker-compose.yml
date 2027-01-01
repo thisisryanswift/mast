@@ -36,6 +36,9 @@ services:
       # MAST_JIT_HOLD_SECS: "60"
       # Optional OIDC SSO providers (JSON array); mount the file read-only.
       # MAST_OIDC_CONFIG: "/config/oidc.json"
+      # Optional first-run protection for network-exposed setup (prints a one-time token on
+      # startup while no Users exist, or reads a pre-shared token from MAST_SETUP_TOKEN).
+      # MAST_REQUIRE_SETUP_TOKEN: "true"
     # volumes for OIDC config:
     #   - ./oidc.json:/config/oidc.json:ro
     healthcheck:
