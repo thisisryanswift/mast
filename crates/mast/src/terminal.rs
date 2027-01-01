@@ -221,17 +221,19 @@ mod tests {
             // The newline printed after the answer.
             let n = master.read(&mut buffer).unwrap();
             seen.extend_from_slice(&buffer[..n]);
-            String::from_utf8(seen).unwrap()
+            // Return `master` so it stays open until the caller inspects `slave`'s termios.
+            (String::from_utf8(seen).unwrap(), master)
         });
         let answer = prompt_on(&slave, "Password: ");
-        // SAFETY: only writes to the `termios` value.
+        // SAFETY: only writes to the `termios` value while `master` is still alive.
         let echo = unsafe {
             let mut now: libc::termios = std::mem::zeroed();
             assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut now), 0);
             now.c_lflag & libc::ECHO != 0
         };
         assert!(echo, "echo was not restored");
-        (answer, user.join().unwrap())
+        let (seen, _master) = user.join().unwrap();
+        (answer, seen)
     }
 
     #[test]
