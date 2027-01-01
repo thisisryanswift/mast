@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use mast_core::*;
+use mast_core::{audit::ProxiedRequest, *};
 use serde_json::{Value, json};
 
 const NOW: i64 = 1_700_000_000_000;
@@ -2050,6 +2050,7 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
         ),
     );
     let proxied = || agent().capability("http:proxy");
+    let request = &ProxiedRequest::new("POST", &format!("/v1/items?api_key={SECRET}#{SECRET}"));
     for (outcome, decision, reason) in [
         (Ok(()), Allow, "allowed"),
         (Err("conflict"), Deny, "conflict"),
@@ -2058,6 +2059,7 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
             seen,
             AuditRecord::HttpProxyCalled {
                 target,
+                request,
                 credential,
                 outcome,
             },
@@ -2066,38 +2068,44 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
                 decision,
                 reason,
                 proxied().credential(),
-                json!({}),
+                json!({ "method": "POST", "path": "/v1/items" }),
             ),
         );
     }
     check(
         seen,
-        AuditRecord::HttpProxyServiceDisabled { target },
+        AuditRecord::HttpProxyServiceDisabled { target, request },
         (
             "http.proxy_call",
             Deny,
             "forbidden",
             proxied(),
-            json!({ "code": "service_disabled" }),
+            json!({ "code": "service_disabled", "method": "POST", "path": "/v1/items" }),
         ),
     );
-    check(
-        seen,
-        AuditRecord::HttpProxyPassedThrough {
-            agent: &w.agent.id,
-            vault: &w.vault,
-        },
-        (
-            "http.proxy_passthrough",
-            Allow,
-            "allowed",
-            Scope {
-                service: None,
-                ..proxied()
+    for (request, meta) in [
+        (request, json!({ "method": "POST", "path": "/v1/items" })),
+        (&ProxiedRequest::tunnel(), json!({ "method": "CONNECT" })),
+    ] {
+        check(
+            seen,
+            AuditRecord::HttpProxyPassedThrough {
+                agent: &w.agent.id,
+                vault: &w.vault,
+                request,
             },
-            json!({}),
-        ),
-    );
+            (
+                "http.proxy_passthrough",
+                Allow,
+                "allowed",
+                Scope {
+                    service: None,
+                    ..proxied()
+                },
+                meta,
+            ),
+        );
+    }
     let principals = ["deploy".to_owned()];
     for (outcome, decision, reason, meta) in [
         (
@@ -2729,5 +2737,222 @@ fn a_channel_host_that_looks_like_a_credential_is_not_recorded() {
             assert!(!shown.to_lowercase().contains("s3ntinel"), "{shown}");
         }
         assert_eq!(meta(&stored(record))["target"], recorded);
+    }
+}
+
+/// The `meta` of an allowed HTTP proxy call.
+fn proxied_meta(request: &ProxiedRequest) -> Value {
+    let w = world();
+    let event = AuditRecord::HttpProxyPassedThrough {
+        agent: &w.agent.id,
+        vault: &w.vault,
+        request,
+    }
+    .at(NOW);
+    serde_json::from_str(&event.sanitized_meta_json).unwrap()
+}
+
+fn stored_path(target: &str) -> String {
+    let meta = proxied_meta(&ProxiedRequest::new("GET", target));
+    meta["path"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_proxied_request_keeps_ordinary_paths_and_methods() {
+    for path in [
+        "/",
+        "/v1/conversations/42/messages",
+        "/repos/example/mast/pulls/7",
+        "/documents/123:batchUpdate",
+        "/files/annual%20report.pdf",
+        "/v1/items/%2E%2E/admin",
+        "/items/01890a5d-ac96-774b-bcce-b302099a8057",
+        "//v1//items",
+        "/@scope/package",
+    ] {
+        assert_eq!(stored_path(path), path);
+    }
+    for (method, stored) in [
+        ("GET", "GET"),
+        ("DELETE", "DELETE"),
+        ("TRACE", "TRACE"),
+        ("get", "[other]"),
+        ("mast_ag_private", "[other]"),
+    ] {
+        let meta = proxied_meta(&ProxiedRequest::new(method, "/"));
+        assert_eq!(meta, json!({ "method": stored, "path": "/" }));
+    }
+}
+
+#[test]
+fn a_proxied_request_drops_everything_around_the_path() {
+    for target in [
+        "/v1/items?api_key=hunter2&foo=bar",
+        "/v1/items#hunter2",
+        "/v1/items?next=/a#hunter2",
+        "https://hunter2:hunter2@api.example.com/v1/items?api_key=hunter2",
+        "http://hunter2@api.example.com/v1/items#hunter2",
+    ] {
+        assert_eq!(stored_path(target), "/v1/items");
+    }
+    assert_eq!(stored_path("https://hunter2@api.example.com"), "/");
+    assert_eq!(stored_path("https://hunter2@api.example.com?hunter2"), "/");
+}
+
+#[test]
+fn a_proxied_request_redacts_segments_that_may_hold_credentials() {
+    for (target, stored) in [
+        // Delimiters that were encoded, once or twice, and what follows them.
+        ("/v1/items%3Fapi_key=hunter2/hunter2", "/v1/[REDACTED]"),
+        ("/v1/items%23hunter2/hunter2", "/v1/[REDACTED]"),
+        ("/v1/items%253Fapi_key=hunter2/hunter2", "/v1/[REDACTED]"),
+        ("/v1/items%zzhunter2/hunter2", "/v1/[REDACTED]"),
+        ("/v1/%FFhunter2/hunter2", "/v1/[REDACTED]"),
+        ("/v1/items;sid=hunter2/next", "/v1/[REDACTED]/next"),
+        ("/v1/items%3Bsid=hunter2/next", "/v1/[REDACTED]/next"),
+        ("/v1/a%2Fhunter2/next", "/v1/[REDACTED]/next"),
+        ("/v1/a%0Ahunter2/next", "/v1/[REDACTED]/next"),
+        ("/v1/token=hunter2/next", "/v1/[REDACTED]/next"),
+        ("//user:hunter2@example.com/next", "//[REDACTED]/next"),
+        // User information without a password, also once the slashes are normalized.
+        ("//alice@example.test/items", "//[REDACTED]/items"),
+        ("/alice@example.test/items", "/[REDACTED]/items"),
+        ("//alice%40example.test/items", "//[REDACTED]/items"),
+        ("//@alice@example.test:443/items", "//[REDACTED]/items"),
+        (
+            "/fetch/https://alice@example.test/x",
+            "/fetch/[REDACTED]//[REDACTED]/x",
+        ),
+        (
+            "/fetch/user%3Ahunter2%40example.com/x",
+            "/fetch/[REDACTED]/x",
+        ),
+        ("/v1/mast_ag_hunter2/next", "/v1/[REDACTED]/next"),
+        ("/v1/mast%5Fag%5Fhunter2/next", "/v1/[REDACTED]/next"),
+        ("/v1/ghp_hunter2/next", "/v1/[REDACTED]/next"),
+        // Without a known prefix.
+        (
+            "/bot123456789:AAHdqTcvCH1vGWJxf_Seof-SAs0/sendMessage",
+            "/[REDACTED]/sendMessage",
+        ),
+        (
+            "/services/T0001/B0001/abcdEFGH1234ijklMNOP5678",
+            "/services/T0001/B0001/[REDACTED]",
+        ),
+        (
+            "/hooks/0123456789abcdef0123456789abcdef/run",
+            "/hooks/[REDACTED]/run",
+        ),
+    ] {
+        assert_eq!(stored_path(target), stored);
+    }
+}
+
+#[test]
+fn a_proxied_request_redacts_the_authority_of_a_network_path() {
+    for (raw, canonical, stored) in [
+        (
+            "//example.test:8443/items",
+            "/example.test:8443/items",
+            "/[REDACTED]/items",
+        ),
+        (
+            "//example.test/items",
+            "/example.test/items",
+            "/[REDACTED]/items",
+        ),
+        (
+            "//example%2Etest%3A8443/items",
+            "/example.test%3A8443/items",
+            "/[REDACTED]/items",
+        ),
+        ("///example.test:8443", "/example.test:8443", "/[REDACTED]"),
+        (
+            "//./example.test:8443/items",
+            "/example.test:8443/items",
+            "/[REDACTED]/items",
+        ),
+        (
+            "//[::1]:8443/items",
+            "/[::1]:8443/items",
+            "/[REDACTED]/items",
+        ),
+        // Ordinary paths.
+        ("//v1//items", "/v1/items", "/v1/items"),
+        ("//v1/report.pdf", "/v1/report.pdf", "/v1/report.pdf"),
+        ("/v1/items", "/v1/items", "/v1/items"),
+        ("/report.pdf", "/report.pdf", "/report.pdf"),
+        ("/documents:batch", "/documents:batch", "/documents:batch"),
+        ("//", "/", "/"),
+    ] {
+        let mut request = ProxiedRequest::new("GET", canonical);
+        request.redact_authority(raw);
+        assert_eq!(proxied_meta(&request)["path"], stored);
+        // The same without normalizing it first.
+        if stored.contains("[REDACTED]") {
+            let meta = proxied_meta(&ProxiedRequest::new("GET", raw)).to_string();
+            assert!(!meta.contains("example") && !meta.contains("8443"));
+        } else {
+            assert_eq!(stored_path(raw), raw);
+        }
+    }
+    assert_eq!(
+        stored_path("//example.test:8443/items"),
+        "//[REDACTED]/items"
+    );
+    assert_eq!(
+        stored_path("//../example.test:8443/items"),
+        "//../[REDACTED]/items"
+    );
+    let mut tunnel = ProxiedRequest::tunnel();
+    tunnel.redact_authority("//example.test:8443/items");
+    assert_eq!(proxied_meta(&tunnel), json!({ "method": "CONNECT" }));
+}
+
+#[test]
+fn a_proxied_request_redacts_known_values_in_any_form() {
+    for (path, value, stored) in [
+        ("/botPLACEHOLDER/send", "PLACEHOLDER", "/[REDACTED]/send"),
+        ("/bot%50LACEHOLDER/send", "PLACEHOLDER", "/[REDACTED]/send"),
+        ("/bot%7B%7Bkey%7D%7D/send", "{{key}}", "/[REDACTED]/send"),
+        ("/v1/a%20b/send", "a b", "/v1/[REDACTED]/send"),
+        // Over several segments, also if the canonical path lost a slash.
+        ("/v1/ab/cd/send", "ab/cd", "/[REDACTED]"),
+        ("/v1/ab/cd/send", "ab//cd", "/[REDACTED]"),
+        // Half of it looks like a token, so was redacted before.
+        (
+            "/v1/abcdEFGH1234ijklMNOP/tail/send",
+            "abcdEFGH1234ijklMNOP/tail",
+            "/[REDACTED]",
+        ),
+        ("/v1/items", "", "/v1/items"),
+        ("/v1/items", "elsewhere", "/v1/items"),
+        ("/v1/items", "else/where", "/v1/items"),
+    ] {
+        let mut request = ProxiedRequest::new("GET", path);
+        request.redact(value);
+        assert_eq!(proxied_meta(&request)["path"], stored);
+    }
+    let mut tunnel = ProxiedRequest::tunnel();
+    tunnel.redact("CONNECT");
+    assert_eq!(proxied_meta(&tunnel), json!({ "method": "CONNECT" }));
+}
+
+#[test]
+fn a_proxied_request_bounds_long_paths_after_redacting_them() {
+    let whole = format!("/{}", "a".repeat(511));
+    assert_eq!(stored_path(&whole), whole);
+    assert_eq!(
+        stored_path(&format!("{whole}bc")),
+        format!("{whole}...[truncated]")
+    );
+    // Cutting first would leave the start of the value.
+    let mut request = ProxiedRequest::new("GET", &format!("/{}/hunter2", "a".repeat(505)));
+    request.redact("hunter2");
+    let meta = proxied_meta(&request);
+    assert!(!meta["path"].as_str().unwrap().contains("hunt"));
+    // Cuts between characters, and redacting does not make it longer either.
+    for path in ["/é".repeat(20_000), "/;".repeat(20_000)] {
+        assert!(stored_path(&path).chars().count() < 600);
     }
 }

@@ -25,6 +25,9 @@
 //! record.arguments = args.value().clone();
 //! ```
 //!
+//! The same goes for a [`ProxiedRequest`], which has the method and path of an HTTP request but
+//! never its query, headers or body.
+//!
 //! What an Admin or a session says is typed as well. The target of a channel, for example, is a
 //! [`ChannelTargetPreview`], which cannot hold more than the origin of a URL, and a step-up method
 //! is one of a closed set:
@@ -80,7 +83,7 @@ use crate::domain::*;
 use crate::error::MastError;
 use crate::id::*;
 use crate::scrubber::{
-    OidcProviderId, Scrubbed, rescrub_capability, safe_capability, safe_client_id,
+    OidcProviderId, Scrubbed, has_credential, rescrub_capability, safe_capability, safe_client_id,
     safe_rule_capability, safe_text, scrub_ssh_request,
 };
 
@@ -134,6 +137,191 @@ pub struct CallTarget<'a> {
     pub vault: &'a Vault,
     /// In `vault`.
     pub service: &'a Service,
+}
+
+/// Stands in for a path segment that is not fit to be kept.
+const REDACTED: &str = "[REDACTED]";
+/// The longest path an Audit Event shows, without the marker for the rest.
+const MAX_PATH_CHARS: usize = 512;
+
+/// What an Agent asked the HTTP proxy for, reduced to what may be kept for good: a well-known
+/// method, and the path without the segments that hold or may hold Credential material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxiedRequest {
+    method: &'static str,
+    /// `None` if MAST did not see one.
+    path: Option<String>,
+}
+
+impl ProxiedRequest {
+    /// Keeps only the path of `target`, which may be a whole URL. Segments that are malformed or
+    /// look like a credential are redacted. Use [`Self::redact`] for values that are known.
+    pub fn new(method: &str, target: &str) -> Self {
+        let target = target.split(['?', '#']).next().unwrap_or_default();
+        let path = match target.split_once("://") {
+            Some((scheme, rest)) if !scheme.contains('/') => {
+                rest.find('/').map_or("/", |start| &rest[start..])
+            }
+            _ => target,
+        };
+        let mut segments = Vec::new();
+        for segment in path.split('/') {
+            let decoded = percent_decoded(segment).filter(|text| !text.contains(['?', '#', '%']));
+            let Some(decoded) = decoded else {
+                // The rest can belong to a query or a secret that this segment began.
+                segments.push(REDACTED);
+                break;
+            };
+            segments.push(if is_plain_segment(&decoded) {
+                segment
+            } else {
+                REDACTED
+            });
+        }
+        let mut request = Self {
+            method: known_method(method),
+            path: Some(segments.join("/")),
+        };
+        request.redact_authority(path);
+        request
+    }
+
+    /// Redacts the first name in the path if `raw_path`, the path before its slashes were
+    /// normalized, is a network-path reference such as `//example.com:8443/items`. Without a dot
+    /// or colon, the name is taken for that of an ordinary path with repeated slashes.
+    pub fn redact_authority(&mut self, raw_path: &str) {
+        let is_authority = raw_path.starts_with("//")
+            && first_name(raw_path).is_some_and(|(_, name)| name.contains(['.', ':']));
+        if let Some(path) = self.path.as_mut().filter(|_| is_authority)
+            && let Some((index, _)) = first_name(path)
+        {
+            let mut segments: Vec<_> = path.split('/').collect();
+            segments[index] = REDACTED;
+            *path = segments.join("/");
+        }
+    }
+
+    /// An opaque `CONNECT` tunnel, whose requests MAST cannot read.
+    pub fn tunnel() -> Self {
+        Self {
+            method: "CONNECT",
+            path: None,
+        }
+    }
+
+    /// Redacts the segments with `value` in them, percent-encoded or not. If `value` has slashes,
+    /// so that it can span segments, a part of it is enough to redact the whole path. For the
+    /// placeholder and the Credential of a Service.
+    pub fn redact(&mut self, value: &str) {
+        let Some(path) = self.path.as_mut().filter(|_| !value.is_empty()) else {
+            return;
+        };
+        let has = |text: &str, value: &str| {
+            text.contains(value) || percent_decoded(text).is_some_and(|text| text.contains(value))
+        };
+        // Another part can be redacted already, so look for each of them. Short ones are only
+        // found together, without slashes because canonical paths can have fewer than `value`.
+        let spans = value.contains('/')
+            && (has(&path.replace('/', ""), &value.replace('/', ""))
+                || value
+                    .split('/')
+                    .any(|part| part.len() >= 4 && has(path, part)));
+        if spans {
+            self.withhold_path();
+            return;
+        }
+        let segments = path.split('/');
+        let redacted: Vec<_> = segments
+            .map(|segment| {
+                if has(segment, value) {
+                    REDACTED
+                } else {
+                    segment
+                }
+            })
+            .collect();
+        *path = redacted.join("/");
+    }
+
+    /// For when it is not known what to redact.
+    pub fn withhold_path(&mut self) {
+        self.path = Some(format!("/{REDACTED}"));
+    }
+
+    fn metadata(&self) -> Value {
+        let mut metadata = json!({ "method": self.method });
+        if let Some(path) = &self.path {
+            // Everything secret is gone by now, so this cannot leave a part of it.
+            metadata["path"] = match path.char_indices().nth(MAX_PATH_CHARS) {
+                Some((end, _)) => format!("{}...[truncated]", &path[..end]).into(),
+                None => path.as_str().into(),
+            };
+        }
+        metadata
+    }
+}
+
+/// HTTP allows any word as a method, so an Agent could write anything there.
+fn known_method(method: &str) -> &'static str {
+    const KNOWN: [&str; 9] = [
+        "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "TRACE",
+    ];
+    let known = KNOWN.into_iter().find(|known| *known == method);
+    known.unwrap_or("[other]")
+}
+
+/// `None` if an escape is malformed or the result is not UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            u8::try_from((digit()? << 4) | digit()?).ok()?
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The first segment that is more than dots, decoded, and its index. Canonical paths do not have
+/// the ones before it.
+fn first_name(path: &str) -> Option<(usize, String)> {
+    path.split('/')
+        .map(|segment| percent_decoded(segment).unwrap_or_else(|| segment.to_owned()))
+        .enumerate()
+        .find(|(_, name)| !matches!(name.as_str(), "" | "." | ".."))
+}
+
+/// Whether a decoded path segment can be shown. One with an at sign after something else can be
+/// the user information and host of `//user@host/path`, even if the slashes were normalized.
+fn is_plain_segment(segment: &str) -> bool {
+    !segment.contains(|c: char| c.is_control() || matches!(c, '/' | '\\' | ';'))
+        && !segment.trim_start_matches('@').contains('@')
+        && !has_credential(segment)
+        && safe_text(segment) == segment
+        && !has_opaque_token(segment)
+}
+
+/// Whether part of `segment` is as long and mixed as no word is. That redacts some harmless IDs,
+/// too, but not UUIDs with hyphens, numbers or names.
+fn has_opaque_token(segment: &str) -> bool {
+    let has = |run: &str, kind: fn(&u8) -> bool| run.as_bytes().iter().any(kind);
+    let base64url = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mixed_case = segment.split(|c| !base64url(c)).any(|run| {
+        run.len() >= 20
+            && has(run, u8::is_ascii_digit)
+            && has(run, u8::is_ascii_lowercase)
+            && has(run, u8::is_ascii_uppercase)
+    });
+    // Such as in hexadecimal.
+    let unbroken = segment
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|run| {
+            run.len() >= 32 && has(run, u8::is_ascii_digit) && has(run, u8::is_ascii_alphabetic)
+        });
+    mixed_case || unbroken
 }
 
 /// The kinds of calls that Policy Rules, Leases and approvers decide about.
@@ -837,20 +1025,21 @@ pub enum AuditRecord<'a> {
         bundle: &'a Bundle,
         reason: &'static str,
     },
-    /// Without anything from the request: path, query, headers and body can all hold Credential
-    /// material.
     HttpProxyCalled {
         target: CallTarget<'a>,
+        request: &'a ProxiedRequest,
         credential: Option<&'a CredentialId>,
         outcome: Result<(), &'static str>,
     },
     HttpProxyServiceDisabled {
         target: CallTarget<'a>,
+        request: &'a ProxiedRequest,
     },
     /// To a host that no Service covers.
     HttpProxyPassedThrough {
         agent: &'a AgentId,
         vault: &'a Vault,
+        request: &'a ProxiedRequest,
     },
     SshCertSigned {
         target: CallTarget<'a>,
@@ -2040,6 +2229,7 @@ impl AuditRecord<'_> {
             },
             Self::HttpProxyCalled {
                 target,
+                request,
                 credential,
                 outcome,
             } => {
@@ -2051,17 +2241,25 @@ impl AuditRecord<'_> {
                     scope: Scope::call(target)
                         .credential(credential)
                         .capability(HTTP_PROXY),
-                    meta: json!({}),
+                    meta: request.metadata(),
                 }
             }
-            Self::HttpProxyServiceDisabled { target } => Row {
-                event_type: HTTP_PROXY_CALL,
-                decision: Deny,
-                reason: "forbidden",
-                scope: Scope::call(target).capability(HTTP_PROXY),
-                meta: json!({ "code": "service_disabled" }),
-            },
-            Self::HttpProxyPassedThrough { agent, vault } => {
+            Self::HttpProxyServiceDisabled { target, request } => {
+                let mut meta = request.metadata();
+                meta["code"] = "service_disabled".into();
+                Row {
+                    event_type: HTTP_PROXY_CALL,
+                    decision: Deny,
+                    reason: "forbidden",
+                    scope: Scope::call(target).capability(HTTP_PROXY),
+                    meta,
+                }
+            }
+            Self::HttpProxyPassedThrough {
+                agent,
+                vault,
+                request,
+            } => {
                 let (decision, reason) = brokered(Ok(()));
                 Row {
                     event_type: "http.proxy_passthrough",
@@ -2070,7 +2268,7 @@ impl AuditRecord<'_> {
                     scope: Scope::agent(agent, &vault.owner_user_id)
                         .vault(&vault.id)
                         .capability(HTTP_PROXY),
-                    meta: json!({}),
+                    meta: request.metadata(),
                 }
             }
             Self::SshCertSigned {
