@@ -36,7 +36,7 @@ enum Asset {
 }
 
 impl UiDir {
-    /// Fails unless `path` is a directory with an `index.html` that stays inside it.
+    /// Fails unless `path` is a directory with a readable `index.html` that stays inside it.
     pub fn open(path: &Path) -> Result<Self, String> {
         let root = path
             .canonicalize()
@@ -49,7 +49,11 @@ impl UiDir {
         }
         let dir = Self { root: root.into() };
         match dir.resolve("index.html") {
-            Ok(Some(_)) => Ok(dir),
+            // Otherwise an unreadable page would only show up as a 404 on every UI route.
+            Ok(Some(index)) => match std::fs::File::open(&index) {
+                Ok(_) => Ok(dir),
+                Err(e) => Err(format!("could not read {}: {e}", index.display())),
+            },
             _ => Err(format!(
                 "UI directory {} has no index.html; build it with `pnpm --dir web build`",
                 path.display()
@@ -347,6 +351,27 @@ mod tests {
         assert!(UiDir::open(&site.temp.join("outside.txt")).is_err());
         let error = UiDir::open(&site.ui().join("assets")).unwrap_err();
         assert!(error.contains("no index.html"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ui_dir_must_have_a_readable_index() {
+        use std::fs::{File, Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let site = Site::new();
+        let index = site.ui().join("index.html");
+        set_permissions(&index, Permissions::from_mode(0o000)).unwrap();
+        // Root and CAP_DAC_OVERRIDE read the file whatever its mode.
+        let mode_is_ignored = File::open(&index).is_ok();
+        let opened = UiDir::open(&site.ui());
+        set_permissions(&index, Permissions::from_mode(0o644)).unwrap();
+        if mode_is_ignored {
+            return;
+        }
+        let error = opened.unwrap_err();
+        assert!(error.contains("could not read"), "{error}");
+        assert!(UiDir::open(&site.ui()).is_ok());
     }
 
     #[tokio::test]
