@@ -41,7 +41,7 @@ function gone(over: Partial<ApprovalRequestDto> = {}) {
 }
 
 /** The rendered value of the top-level argument `key`. */
-function valueOf(key: string) {
+function argValueOf(key: string) {
   const term = screen.getAllByRole("term").find((t) => t.textContent?.startsWith(key));
   return within(term!.nextElementSibling as HTMLElement);
 }
@@ -51,10 +51,10 @@ describe("ApprovalArgsView", () => {
     show(exact({ to: "sam@example.com", urgent: true, nested: { retries: 3, none: null }, tags: [] }));
     expect(screen.getByRole("heading", { name: "Exact arguments" })).toBeInTheDocument();
     expect(screen.getByText("Verified · bound to call hash")).toBeInTheDocument();
-    expect(valueOf("to").getByText("sam@example.com")).toBeInTheDocument();
-    expect(valueOf("urgent").getByText("true")).toBeInTheDocument();
-    expect(valueOf("nested").getByText("3")).toBeInTheDocument();
-    expect(valueOf("tags").getByText("Empty list")).toBeInTheDocument();
+    expect(argValueOf("to").getByText("sam@example.com")).toBeInTheDocument();
+    expect(argValueOf("urgent").getByText("true")).toBeInTheDocument();
+    expect(argValueOf("nested").getByText("3")).toBeInTheDocument();
+    expect(argValueOf("tags").getByText("Empty list")).toBeInTheDocument();
     expect(screen.queryByText(/scrubbed summary/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /show all/i })).not.toBeInTheDocument();
@@ -67,12 +67,12 @@ describe("ApprovalArgsView", () => {
     show(exact({ body, to }));
 
     // Every recipient is listed from the start.
-    const recipients = valueOf("to");
+    const recipients = argValueOf("to");
     expect(recipients.getAllByRole("listitem")).toHaveLength(12);
     for (const address of to) expect(recipients.getByText(address)).toBeInTheDocument();
     expect(screen.getByText("· 12 items")).toBeInTheDocument();
 
-    const value = valueOf("body");
+    const value = argValueOf("body");
     expect(value.getByTestId("exact-text").textContent).toBe(body.split("\n").slice(0, 6).join("\n"));
     expect(value.getByText(`Showing 6 of 41 lines (${body.length.toLocaleString("en-US")} chars) — more hidden`)).toBeInTheDocument();
     expect(screen.queryByText(new RegExp(TAIL))).not.toBeInTheDocument();
@@ -86,8 +86,8 @@ describe("ApprovalArgsView", () => {
 
   it("folds a single long line by its length, never through a surrogate pair", () => {
     show(exact({ body: "🚀".repeat(400) }));
-    expect(valueOf("body").getByText("Showing 320 of 400 chars (1 line) — more hidden")).toBeInTheDocument();
-    expect(valueOf("body").getByTestId("exact-text").textContent).toBe("🚀".repeat(320));
+    expect(argValueOf("body").getByText("Showing 320 of 400 chars (1 line) — more hidden")).toBeInTheDocument();
+    expect(argValueOf("body").getByTestId("exact-text").textContent).toBe("🚀".repeat(320));
   });
 
   it("marks hidden characters, warns about them, and never folds them away", () => {
@@ -106,7 +106,7 @@ describe("ApprovalArgsView", () => {
       expect(within(alert).getByText(line)).toBeInTheDocument();
     }
 
-    const value = valueOf("body");
+    const value = argValueOf("body");
     const text = value.getByTestId("exact-text");
     expect(text).toHaveTextContent(TAIL);
     expect(value.queryByText(/more hidden/)).not.toBeInTheDocument();
@@ -121,7 +121,7 @@ describe("ApprovalArgsView", () => {
 
   it("keeps flagging a value that is folded again", async () => {
     show(exact({ body: `${LONG_BODY}\u202e` }));
-    const value = valueOf("body");
+    const value = argValueOf("body");
     await userEvent.click(value.getByRole("button", { name: "Collapse" }));
     expect(value.getByText("Contains hidden or misleading content")).toBeInTheDocument();
   });
@@ -131,14 +131,14 @@ describe("ApprovalArgsView", () => {
     const api = denyStub();
     show(exact({ body: "a\u200b".repeat(80_000), after: "still here" }), api);
     expect(screen.getByRole("alert")).toHaveTextContent("80000 zero-width characters");
-    const value = valueOf("body");
+    const value = argValueOf("body");
     const chips = () => value.getAllByText("[U+200B ZWSP]").length;
     expect(chips()).toBe(500);
     expect(value.getByText("Showing the first 1,000 of 160,000 characters — more hidden")).toBeInTheDocument();
     expect(value.getByText("Contains hidden or misleading content")).toBeInTheDocument();
     await userEvent.click(value.getByRole("button", { name: "Show more" }));
     expect(chips()).toBe(1_000);
-    expect(valueOf("after").getByText("still here")).toBeInTheDocument();
+    expect(argValueOf("after").getByText("still here")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Raw JSON" }));
     expect(screen.getAllByText("[U+200B ZWSP]").length).toBeLessThanOrEqual(500);
     await userEvent.click(screen.getByRole("button", { name: "Deny" }));
@@ -149,7 +149,7 @@ describe("ApprovalArgsView", () => {
     const to = Array.from({ length: 250 }, (_, i) => `user${i}@example.com`);
     to[220] += "\u202e";
     show(exact({ to }));
-    const list = valueOf("to");
+    const list = argValueOf("to");
     expect(list.getAllByRole("listitem")).toHaveLength(100);
     expect(list.getByText("Showing 100 of 250 items — more hidden")).toBeInTheDocument();
     expect(list.getByText("Contains hidden or misleading content")).toBeInTheDocument();
@@ -166,7 +166,7 @@ describe("ApprovalArgsView", () => {
     );
     const { container } = show(exact(wide));
     expect(container.querySelectorAll("*").length).toBeLessThan(20_000);
-    const last = valueOf("k99");
+    const last = argValueOf("k99");
     expect(last.getByText("100 items not shown")).toBeInTheDocument();
     await userEvent.click(last.getByRole("button", { name: "Show" }));
     expect(last.queryByText("100 items not shown")).not.toBeInTheDocument();
@@ -201,7 +201,7 @@ describe("ApprovalArgsView", () => {
     expect(alert).toHaveTextContent("Invisible characters in this call");
     expect(alert).toHaveTextContent("1 zero-width joiner (normal inside joined emoji)");
     expect(alert).not.toHaveTextContent("misleading");
-    expect(valueOf("body").getByText("[U+200D ZWJ]")).toBeInTheDocument();
+    expect(argValueOf("body").getByText("[U+200D ZWJ]")).toBeInTheDocument();
   });
 
   it("inspects the capability like the arguments", () => {
@@ -216,7 +216,7 @@ describe("ApprovalArgsView", () => {
     const user = userEvent.setup();
     const json = `{"body":${JSON.stringify(`${LONG_BODY}\u202e${TAIL}`)},"id":12345678901234567890}`;
     show(approval({ call_args: JSON.parse(json), call_args_canonical_json: json, full_args_available: true }));
-    expect(valueOf("id").getByText("12345678901234567890")).toBeInTheDocument();
+    expect(argValueOf("id").getByText("12345678901234567890")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Raw JSON" }));
     const raw = screen.getByLabelText("Exact arguments as JSON");

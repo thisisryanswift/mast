@@ -595,7 +595,7 @@ export function ServicesPage() {
         {oauthConnected && (
           <Alert tone="success" title="OAuth 2.1 connected" className="mb-4">
             Credential for <code className="font-mono">{oauthConnected}</code> stored encrypted.{" "}
-            <button className="underline" onClick={dismiss}>
+            <button type="button" className="underline" onClick={dismiss}>
               Dismiss
             </button>
           </Alert>
@@ -603,7 +603,7 @@ export function ServicesPage() {
         {oauthError && (
           <Alert tone="danger" title="OAuth 2.1 enrollment failed" className="mb-4">
             Upstream authorization did not complete (<code className="font-mono">{oauthError}</code>).{" "}
-            <button className="underline" onClick={dismiss}>
+            <button type="button" className="underline" onClick={dismiss}>
               Dismiss
             </button>
           </Alert>

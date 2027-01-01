@@ -10,6 +10,22 @@ import type { ApiClient } from "@/lib/api";
 import type { ApprovalRequestDto } from "@/lib/types";
 import { approvalList, approval, authStatus, stubApi, user } from "@/test/utils";
 
+/** What the Inbox is made from, without the cost of 200 cards. */
+function Probe() {
+  const { pending, pendingCount, hasMore, loadMore } = useApprovals();
+  return (
+    <>
+      <output aria-label="count">{pendingCount}</output>
+      <output aria-label="listed">{pending.map((a) => a.id).join(" ")}</output>
+      {hasMore && (
+        <button type="button" onClick={() => void loadMore()}>
+          more
+        </button>
+      )}
+    </>
+  );
+}
+
 /** Minimal controllable EventSource double. */
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -172,17 +188,6 @@ describe("ApprovalsProvider — live SSE approvals", () => {
         });
       },
     });
-  }
-  /** What the Inbox is made from, without the cost of 200 cards. */
-  function Probe() {
-    const { pending, pendingCount, hasMore, loadMore } = useApprovals();
-    return (
-      <>
-        <output aria-label="count">{pendingCount}</output>
-        <output aria-label="listed">{pending.map((a) => a.id).join(" ")}</output>
-        {hasMore && <button onClick={() => void loadMore()}>more</button>}
-      </>
-    );
   }
   const listed = () => screen.getByLabelText("listed").textContent!.split(" ");
 

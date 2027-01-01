@@ -6,8 +6,13 @@
   "packageManager": "pnpm@12.21.0",
   "scripts": {
     "dev": "pnpm --filter @mast/ui dev",
+    "lint": "biome lint apps/ui/src packages/sdk/src",
+    "format:check": "biome format apps/ui/src packages/sdk/src",
     "build": "pnpm --filter @mast/sdk build && pnpm --filter @mast/ui build",
     "test": "pnpm --filter @mast/sdk test && pnpm --filter @mast/ui test",
     "typecheck": "pnpm --filter @mast/sdk typecheck && pnpm --filter @mast/ui typecheck"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12"
   }
 }

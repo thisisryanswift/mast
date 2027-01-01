@@ -14,7 +14,7 @@ function PanicButton() {
   const api = useApi();
   const [msg, setMsg] = useState("");
   return (
-    <button onClick={async () => setMsg(String((await api.panicLock()).locked_vault_ids.length))}>panic {msg}</button>
+    <button type="button" onClick={async () => setMsg(String((await api.panicLock()).locked_vault_ids.length))}>panic {msg}</button>
   );
 }
 
@@ -145,7 +145,9 @@ describe("StepUpProvider", () => {
 
   it("closes the prompt and repeats nothing once every waiting request is aborted", async () => {
     const { writes, deletes } = await twoWaiting();
-    await act(async () => writes.forEach((w) => w.controller.abort()));
+    await act(async () => {
+      for (const w of writes) w.controller.abort();
+    });
     expect(await Promise.all(writes.map((w) => w.outcome))).toEqual(["AbortError", "AbortError"]);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(deletes()).toBe(2);

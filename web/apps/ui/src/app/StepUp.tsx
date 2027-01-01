@@ -29,7 +29,7 @@ export function StepUpProvider({ children, onStepUp }: { children: ReactNode; on
     setOpen(false);
     const w = waiters.current;
     waiters.current = [];
-    w.forEach((r) => r(ok));
+    for (const r of w) r(ok);
   }, []);
 
   // Never leave a step-up modal orphaned over /login after a mid-session 401 redirect.

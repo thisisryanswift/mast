@@ -541,7 +541,10 @@ describe("ServicesPage — management", () => {
   function deferredPreviews() {
     const pending: ((impact: ServiceEditPreviewResponse) => void)[] = [];
     const previewServiceEdit = () => new Promise<ServiceEditPreviewResponse>((resolve) => pending.push(resolve));
-    const answer = (impact = editImpact()) => act(async () => pending.forEach((resolve) => resolve(impact)));
+    const answer = (impact = editImpact()) =>
+      act(async () => {
+        for (const resolve of pending) resolve(impact);
+      });
     return { previewServiceEdit, pending, answer };
   }
 
@@ -1028,14 +1031,15 @@ describe("ServicesPage — locked Vaults", () => {
   });
 });
 
+function LocationSearchProbe() {
+  return <output aria-label="search">{useLocation().search}</output>;
+}
+
 describe("ServicesPage — which Vault", () => {
-  function Search() {
-    return <output aria-label="search">{useLocation().search}</output>;
-  }
   const renderAt = (route: string, vaults: VaultDto[]) =>
     renderWithApi(
       <Routes>
-        <Route path="/vaults/:slug/services" element={<><ServicesPage /><Search /></>} />
+        <Route path="/vaults/:slug/services" element={<><ServicesPage /><LocationSearchProbe /></>} />
       </Routes>,
       stubApi({ listVaults: async () => ({ vaults }), listServices: async () => ({ services: [] }) }),
       route,

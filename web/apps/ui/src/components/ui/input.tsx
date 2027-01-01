@@ -58,6 +58,7 @@ export const AutoTextarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttribut
 );
 
 export function Label({ className, ...props }: React.LabelHTMLAttributes<HTMLLabelElement>) {
+  // biome-ignore lint/a11y/noLabelWithoutControl: generic wrapper; callers supply htmlFor or nested control
   return <label className={cn("text-[13px] font-medium text-fg/85", className)} {...props} />;
 }
 

@@ -4,9 +4,12 @@ MAST (Managed Access, Secrets, and Trust) is a self-hosted capability broker, en
 
 ## Authoritative Design Docs
 - [`GLOSSARY.md`](GLOSSARY.md) — Use these exact domain terms everywhere (`User`, `Agent`, `Vault`, `Service`, `Credential`, `Grant`, `Policy Rule`, `Approval Request`, `Lease`, `Bundle`, `Audit Event`, `Vault Lock Policy`, `Panic Lock`, `Recovery Kit`).
-- [`docs/architecture.md`](docs/architecture.md) — System design, PQ crypto posture, SQLite schema, MCP & JIT protocols, and Slice 1–4 cutline.
+- [`docs/architecture.md`](docs/architecture.md) — System design, PQ crypto posture, SQLite schema, MCP & JIT protocols.
 - [`docs/api-contract.md`](docs/api-contract.md) — Authoritative HTTP JSON + WebAuthn API contract shared by `mast-server` and `web/apps/ui`.
 - [`docs/adr/`](docs/adr/) — Architecture Decision Records (`0001`–`0006`).
+- [`DESIGN.md`](DESIGN.md) — Read when building or polishing UI in `web/apps/ui` (Admiralty Ledger palette, layout geometry, a11y, dialog error discipline).
+- [`CODING_STANDARDS.md`](CODING_STANDARDS.md) — Read during code review (anti-sprawl blocking bar, server-vs-UI trust boundary, security/atomicity review checklist, SDK compatibility).
+- [`scripts/verify.sh`](scripts/verify.sh) — Run `./scripts/verify.sh` (or `--fast`) for the full web, Rust, and static guardrail verification matrix.
 
 ## Non-Negotiable Engineering & Security Rules
 1. **Fail-closed everywhere:** Missing, invalid, revoked, expired, or ungranted credentials MUST reject (`401`/`403`/`404`). Never pass through downstream `Authorization` headers to upstreams. Never fall back to a default user, vault, or allow policy.

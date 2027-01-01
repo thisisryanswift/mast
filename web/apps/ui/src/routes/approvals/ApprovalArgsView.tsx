@@ -584,6 +584,10 @@ const Tokens = memo(function Tokens({ tokens }: { tokens: TextToken[] }) {
             ↳ {plural(token.lines, "blank line")}
           </span>
         );
+      default: {
+        const exhaustive: never = token;
+        return exhaustive;
+      }
     }
   });
 });

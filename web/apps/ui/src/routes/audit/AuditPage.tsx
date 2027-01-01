@@ -150,7 +150,9 @@ export function AuditPage() {
 
   const userLabels = useMemo(() => {
     const labels = new Map<string, string>();
-    directory.data?.users.forEach((u) => labels.set(u.id, `@${u.username}`));
+    for (const u of directory.data?.users ?? []) {
+      labels.set(u.id, `@${u.username}`);
+    }
     adminUsers.data?.forEach((u) => {
       labels.set(u.id, u.disabled_at ? `@${u.username} (disabled)` : `@${u.username}`);
     });
@@ -170,13 +172,17 @@ export function AuditPage() {
 
   const vaultLabels = useMemo(() => {
     const labels = new Map<string, string>();
-    vaults.forEach((v) => labels.set(v.id, vaultDisplayLabel(v, vaults)));
+    for (const v of vaults) {
+      labels.set(v.id, vaultDisplayLabel(v, vaults));
+    }
     return labels;
   }, [vaults]);
 
   const serviceLabels = useMemo(() => {
     const labels = new Map<string, string>();
-    serviceLookups.data?.services.forEach((s) => labels.set(s.id, `${s.vault_slug}/${s.slug}`));
+    for (const s of serviceLookups.data?.services ?? []) {
+      labels.set(s.id, `${s.vault_slug}/${s.slug}`);
+    }
     return labels;
   }, [serviceLookups.data]);
 

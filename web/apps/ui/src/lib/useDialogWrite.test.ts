@@ -59,7 +59,10 @@ describe("useDialogWrite", () => {
 
   it("aborts when the dialog unmounts", async () => {
     let signal!: AbortSignal;
-    const { result, unmount } = setup((s) => untilAborted((signal = s)));
+    const { result, unmount } = setup((s) => {
+      signal = s;
+      return untilAborted(s);
+    });
     act(() => void result.current.run());
     unmount();
     expect(signal.aborted).toBe(true);

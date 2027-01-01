@@ -105,9 +105,9 @@ export function buildRuleRows(tools: DiscoveredToolDto[], rules: PolicyRuleDto[]
     } else if (saved.length === 1) {
       rows.push({ ...base, key: `tool:${t.name}`, ...savedFields(saved[0]!) });
     } else {
-      saved.forEach((r, i) =>
-        rows.push({ ...base, key: `rule:${r.id}`, ...savedFields(r), part: { index: i + 1, count: saved.length } }),
-      );
+      saved.forEach((r, i) => {
+        rows.push({ ...base, key: `rule:${r.id}`, ...savedFields(r), part: { index: i + 1, count: saved.length } });
+      });
     }
   }
   for (const r of rules) {
