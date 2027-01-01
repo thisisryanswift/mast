@@ -139,7 +139,7 @@ describe("ChannelsPanel", () => {
       enabled: true,
       allow_quick_actions: false,
       has_secret: true,
-      config: { server_url: "https://ntfy.example.com", topic: "old-topic" },
+      config: { server_url: "https://ntfy.example.com" },
     });
     const api = stubApi({
       listChannels: async () => ({ channels: [existing] }),
@@ -153,7 +153,7 @@ describe("ChannelsPanel", () => {
               ? patch.config.allow_quick_actions
               : existing.allow_quick_actions,
           target_preview: "ntfy https://ntfy.example.com/new…",
-          config: { server_url: "https://ntfy.example.com", topic: "new-topic" },
+          config: { server_url: "https://ntfy.example.com" },
         },
       }),
     });
@@ -164,8 +164,8 @@ describe("ChannelsPanel", () => {
     await userEvent.clear(nameInput);
     await userEvent.type(nameInput, "Work Phone");
     const topicInput = dialog.getByLabelText("Topic");
-    expect(topicInput).toHaveValue("old-topic");
-    await userEvent.clear(topicInput);
+    expect(topicInput).toHaveValue("");
+    expect(topicInput).toHaveAttribute("placeholder", "Leave blank to keep current");
     await userEvent.type(topicInput, "new-topic");
     await userEvent.click(dialog.getByRole("checkbox", { name: OPT_IN }));
     await userEvent.click(dialog.getByRole("checkbox", { name: "Channel enabled" }));
@@ -186,13 +186,75 @@ describe("ChannelsPanel", () => {
     expect(within(item).getByText("Quick actions")).toBeVisible();
   });
 
+  it("keeps a hidden ntfy server and topic when changing quick actions", async () => {
+    const existing = channel({ config: {} });
+    const api = stubApi({
+      listChannels: async () => ({ channels: [existing] }),
+      patchChannel: async () => ({ channel: { ...existing, allow_quick_actions: true } }),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Phone" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText(existing.target_preview)).toBeVisible();
+    expect(dialog.getByLabelText("Server URL")).toHaveAttribute("placeholder", "Leave blank to keep current");
+    await userEvent.click(dialog.getByRole("checkbox", { name: OPT_IN }));
+    await userEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+    expect(api.patchChannel).toHaveBeenCalledWith(
+      existing.id, { config: { allow_quick_actions: true } }, expect.any(AbortSignal),
+    );
+  });
+
+  it("removes a Matrix access token without replacing a hidden homeserver URL", async () => {
+    const existing = channel({
+      kind: "matrix",
+      target_preview: "matrix.example.org/…",
+      has_secret: true,
+      config: { room_id: "!room:example.org" },
+    });
+    const api = stubApi({
+      listChannels: async () => ({ channels: [existing] }),
+      patchChannel: async () => ({ channel: { ...existing, has_secret: false } }),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Phone" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByLabelText("Room ID")).toHaveValue("!room:example.org");
+    expect(dialog.getByLabelText("Homeserver URL")).toHaveAttribute("placeholder", "Leave blank to keep current");
+    await userEvent.click(dialog.getByRole("checkbox", { name: "Remove saved access token" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+    expect(api.patchChannel).toHaveBeenCalledWith(
+      existing.id, { config: { clear_secret: true } }, expect.any(AbortSignal),
+    );
+  });
+
+  it.each(["", "https://matrix.example.org/new"])("edits a custom Matrix channel with replacement URL '%s'", async (url) => {
+    const existing = channel({ kind: "matrix", target_preview: "matrix.example.org/…", config: {} });
+    const api = stubApi({
+      listChannels: async () => ({ channels: [existing] }),
+      patchChannel: async () => ({ channel: { ...existing, enabled: false } }),
+    });
+    renderWithApi(<ChannelsPanel />, api);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Phone" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const input = dialog.getByLabelText("Webhook URL");
+    expect(input).toHaveAttribute("placeholder", "Leave blank to keep current");
+    if (url) await userEvent.type(input, url);
+    await userEvent.click(dialog.getByRole("checkbox", { name: "Channel enabled" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+    expect(api.patchChannel).toHaveBeenCalledWith(
+      existing.id,
+      url ? { enabled: false, config: { webhook_url: url } } : { enabled: false },
+      expect.any(AbortSignal),
+    );
+  });
+
   it("supports clearing an optional stored secret when editing", async () => {
     const existing = channel({
       kind: "webhook",
       display_name: "Ops Hook",
       target_preview: "webhook https://hooks.example.com/… (signed)",
       has_secret: true,
-      config: { url: "https://hooks.example.com/mast" },
+      config: {},
     });
     const api = stubApi({
       listChannels: async () => ({ channels: [existing] }),

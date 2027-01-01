@@ -805,3 +805,15 @@ async fn embedded_spa_and_json_404s() {
         assert_eq!(reply.body["error"]["code"], "not_found", "{path}");
     }
 }
+
+#[tokio::test]
+async fn setup_requires_at_least_twelve_password_characters() {
+    let mut h = Harness::start().await;
+    let setup = |password: &str| json!({"username": "admin", "display_name": "Admin", "password": password});
+    h.post("/auth/setup", setup("abcdefghijé"))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+    h.post("/auth/setup", setup("abcdefghijék"))
+        .await
+        .expect_status(StatusCode::CREATED);
+}

@@ -72,13 +72,11 @@ function sameStringList(a: string[], b: string[]): boolean {
 function initialConfigStrings(c: NotificationChannelDto): Record<string, string> {
   const src = c.config ?? {};
   const out: Record<string, string> = {};
-  for (const field of CHANNEL_FIELDS[c.kind]) {
-    if (field.secret) continue;
-    const raw = src[field.key];
-    out[field.key] = typeof raw === "string" ? raw : "";
-  }
-  if (c.kind === "matrix" && typeof src.webhook_url === "string" && !out.homeserver_url && !out.room_id) {
-    out.webhook_url = src.webhook_url;
+  // Only public destinations can be prefilled. Omitted URLs may contain secrets.
+  if (c.kind === "ntfy" && typeof src.server_url === "string") out.server_url = src.server_url;
+  if (c.kind === "matrix") {
+    if (typeof src.homeserver_url === "string") out.homeserver_url = src.homeserver_url;
+    if (typeof src.room_id === "string") out.room_id = src.room_id;
   }
   return out;
 }
@@ -344,7 +342,7 @@ function AddChannelDialog({
                 <Input
                   id={id}
                   disabled={busy}
-                  placeholder="10.0.0.0/8, 192.168.1.0/24"
+                  placeholder="192.0.2.0/24, 198.51.100.0/24"
                   value={allowedCidrs}
                   onChange={(e) => setAllowedCidrs(e.target.value)}
                 />
@@ -400,6 +398,23 @@ function EditChannelDialog({
   const [allowedCidrs, setAllowedCidrs] = useState("");
   const [allowLoopback, setAllowLoopback] = useState(false);
 
+  const initial = channel ? initialConfigStrings(channel) : {};
+  const customMatrix =
+    channel?.kind === "matrix" &&
+    !channel.config?.homeserver_url &&
+    !channel.config?.room_id;
+
+  const fields: ConfigField[] = !channel
+    ? []
+    : customMatrix
+      ? [
+          { key: "webhook_url", label: "Webhook URL", type: "url", placeholder: "https://matrix.example.org/…" },
+          { key: "access_token", label: "Access token", type: "password", secret: true },
+        ]
+      : CHANNEL_FIELDS[channel.kind];
+
+  const canClearSecret = channel?.has_secret && channel.kind !== "slack";
+
   const buildPatch = (): PatchChannelRequest | null => {
     if (!channel) return null;
     const patch: PatchChannelRequest = {};
@@ -412,31 +427,12 @@ function EditChannelDialog({
     }
 
     const cfg: Record<string, unknown> = {};
-    const initial = initialConfigStrings(channel);
-    const customMatrix =
-      channel.kind === "matrix" &&
-      typeof channel.config?.webhook_url === "string" &&
-      !channel.config?.homeserver_url;
-
-    if (customMatrix) {
-      const nextUrl = (config.webhook_url ?? "").trim();
-      if (nextUrl !== (initial.webhook_url ?? "")) {
-        cfg.webhook_url = nextUrl;
-      }
-      const nextToken = (config.access_token ?? "").trim();
-      if (nextToken) cfg.access_token = nextToken;
-    } else {
-      for (const field of CHANNEL_FIELDS[channel.kind]) {
-        const nextVal = (config[field.key] ?? "").trim();
-        if (field.secret) {
-          if (nextVal) cfg[field.key] = nextVal;
-        } else if (nextVal !== (initial[field.key] ?? "")) {
-          cfg[field.key] = nextVal;
-        }
-      }
+    for (const field of fields) {
+      const next = (config[field.key] ?? "").trim();
+      if (next && next !== initial[field.key]) cfg[field.key] = next;
     }
 
-    if (clearSecret && (channel.kind === "ntfy" || channel.kind === "webhook")) {
+    if (clearSecret && canClearSecret) {
       cfg.clear_secret = true;
     }
     if (channel.kind === "ntfy" && quickActions !== Boolean(channel.allow_quick_actions)) {
@@ -502,22 +498,6 @@ function EditChannelDialog({
     void write.run();
   };
 
-  const customMatrix =
-    channel?.kind === "matrix" &&
-    typeof channel.config?.webhook_url === "string" &&
-    !channel.config?.homeserver_url;
-
-  const fields: ConfigField[] = !channel
-    ? []
-    : customMatrix
-      ? [
-          { key: "webhook_url", label: "Webhook URL", type: "url", placeholder: "https://matrix.example.org/…" },
-          { key: "access_token", label: "Access token", type: "password", secret: true },
-        ]
-      : CHANNEL_FIELDS[channel.kind];
-
-  const canClearSecret = Boolean(channel && channel.has_secret && (channel.kind === "ntfy" || channel.kind === "webhook"));
-
   return (
     <Dialog
       open={!!channel}
@@ -527,6 +507,7 @@ function EditChannelDialog({
     >
       {channel && (
         <form onSubmit={submit} className="flex flex-col gap-4">
+          <p className="text-sm break-all">Current target: <code>{channel.target_preview}</code></p>
           {write.error && <Alert tone="danger">{write.error}</Alert>}
           <Field label="Display name">
             {(id) => (
@@ -552,11 +533,9 @@ function EditChannelDialog({
           </div>
           {fields.map((f) => {
             const isSecret = Boolean(f.secret);
-            const hasStored = Boolean(channel.has_secret);
-            const placeholder = isSecret
-              ? hasStored
-                ? "•••••••• (leave blank to keep current)"
-                : f.placeholder ?? "Optional"
+            const replacement = !isSecret && initial[f.key] === undefined;
+            const placeholder = replacement || (isSecret && channel.has_secret)
+              ? "Leave blank to keep current"
               : f.placeholder;
             return (
               <Field
@@ -564,7 +543,7 @@ function EditChannelDialog({
                 label={isSecret ? `${f.label} (leave blank to keep)` : f.label}
                 hint={
                   isSecret && channel.kind === "slack"
-                    ? `Current target: ${channel.target_preview}. Paste a new webhook URL only to rotate it.`
+                    ? "Paste a new webhook URL only to rotate it."
                     : undefined
                 }
               >
@@ -573,7 +552,7 @@ function EditChannelDialog({
                     id={id}
                     type={f.type ?? "text"}
                     autoComplete="off"
-                    required={!isSecret && !f.optional}
+                    required={!isSecret && !replacement && !f.optional}
                     disabled={write.pending || (isSecret && clearSecret)}
                     placeholder={placeholder}
                     value={config[f.key] ?? ""}
@@ -599,13 +578,13 @@ function EditChannelDialog({
                   const next = e.target.checked;
                   setClearSecret(next);
                   if (next) {
-                    const secretKey = channel.kind === "ntfy" ? "access_token" : "hmac_secret";
+                    const secretKey = channel.kind === "webhook" ? "hmac_secret" : "access_token";
                     setConfig((c) => ({ ...c, [secretKey]: "" }));
                   }
                 }}
               />
               <label htmlFor={clearSecretId} className="text-sm">
-                Remove saved {channel.kind === "ntfy" ? "access token" : "HMAC signing secret"}
+                Remove saved {channel.kind === "webhook" ? "HMAC signing secret" : "access token"}
               </label>
             </div>
           )}
@@ -636,7 +615,7 @@ function EditChannelDialog({
                   <Input
                     id={id}
                     disabled={write.pending}
-                    placeholder="10.0.0.0/8, 192.168.1.0/24"
+                    placeholder="192.0.2.0/24, 198.51.100.0/24"
                     value={allowedCidrs}
                     onChange={(e) => setAllowedCidrs(e.target.value)}
                   />

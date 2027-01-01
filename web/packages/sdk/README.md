@@ -38,6 +38,18 @@ The token is sent only as `Authorization: Bearer`. Cookies are never sent, and t
 
 `MastAdminClient` wraps `/api/v1` (Vaults, Services, credential rotation, Agents, Grants, Users/Invites, Bundles). It sends `X-MAST-CSRF: 1` on every mutating request. In Node it keeps the `mast_session` cookie it receives from `login()`/`register()`.
 
+### Notification Channels
+
+Use `MastAdminClient` to manage the signed-in User's Notification Channels.
+
+- `listChannels()` returns `{ channels }`. Use each channel's `target_preview` to identify its destination.
+- `createChannel({ kind, display_name, config, enabled })` returns `{ channel }`. The `enabled` flag is optional.
+- `patchChannel(id, patch)` returns `{ channel }`. Send only changed fields. Omitting a field in `config` preserves its stored value.
+- `testChannel(id)` sends a test notification. Check `delivered` and `detail` in the result.
+- `deleteChannel(id)` removes the channel.
+
+Responses omit tokens, signing secrets, ntfy topics, webhook URLs, and server URLs that may contain secrets. Supply replacements only when rotating them. To remove an ntfy or Matrix access token or a webhook signing secret, pass `{ config: { clear_secret: true } }` to `patchChannel`.
+
 ## Types
 
 `src/types.ts` is the single TypeScript definition of the HTTP API in [`docs/api-contract.md`](../../../docs/api-contract.md). The Web UI re-exports it, so change a request or response type here only.
@@ -48,4 +60,4 @@ A client that handles sessions and step-up itself can reuse `managementRequest` 
 
 Non-2xx responses throw `MastSdkError` (`status`, `code`, `message`, `details`), parsed from the `{ error: { code, message, details } }` envelope.
 
-`code` is the server's code as sent. That can be one the `MastErrorCode` type does not list, such as `upstream_auth_failed` or the proxy's `service_disabled`, so keep a default when you handle codes exhaustively. `responseCode` is the same code typed as a `string`, for comparing with such codes. If a response has no valid envelope, `code` follows from the status and `responseCode` is absent.
+`code` is the server's code as sent. That can be one the `MastErrorCode` type does not list, such as `upstream_auth_failed`, `service_disabled` (proxy, JIT, or upstream OAuth start), or `egress_forbidden`, so keep a default when you handle codes exhaustively. `responseCode` is the same code typed as a `string`, for comparing with such codes. If a response has no valid envelope, `code` follows from the status and `responseCode` is absent.

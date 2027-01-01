@@ -29,6 +29,17 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     target: "es2022",
+    // Cache dependencies and shared UI components separately from route code.
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "vendor", test: /[\\/]node_modules[\\/]/ },
+            { name: "ui", test: /[\\/]src[\\/]components[\\/]ui[\\/]/ },
+          ],
+        },
+      },
+    },
     // The CSP has no `data:` for fonts, so font files must never be inlined.
     assetsInlineLimit: (file) => (/\.woff2?$/.test(file) ? false : undefined),
   },

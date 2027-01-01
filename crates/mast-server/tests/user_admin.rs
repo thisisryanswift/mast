@@ -710,3 +710,46 @@ async fn admin_can_edit_own_and_others_profile_without_bypassing_self_role_or_di
     assert_eq!(audit.len(), 3);
     assert_eq!(audit[0]["profile_changed"], true);
 }
+
+#[tokio::test]
+async fn a_member_can_edit_only_their_own_profile_with_fresh_step_up() {
+    let mut h = Harness::start().await;
+    let (alice_id, _) = h.setup_admin().await;
+    let (bob, bob_id, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let alice = std::mem::replace(&mut h.cookie, bob);
+    let own = format!("/users/{bob_id}");
+    let profile = json!({"display_name": "Bob Navigator", "email": "bob@example.test"});
+    let updated = h
+        .patch(&own, profile.clone())
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(updated["user"]["display_name"], profile["display_name"]);
+    assert_eq!(updated["user"]["email"], profile["email"]);
+    assert_eq!(updated["user"]["totp_enabled"], false);
+
+    for change in [json!({"role": "admin"}), json!({"disabled": true})] {
+        h.patch(&own, change)
+            .await
+            .expect_status(StatusCode::FORBIDDEN);
+    }
+    h.patch(
+        &format!("/users/{alice_id}"),
+        json!({"display_name": "Other"}),
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
+
+    h.set_step_up_age(24 * 60 * 60 * 1000).await;
+    let stale = h
+        .patch(&own, json!({"email": null}))
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
+    assert_eq!(stale["error"]["code"], "step_up_required");
+
+    h.cookie = alice;
+    assert_eq!(listed(&mut h, &bob_id).await, updated["user"]);
+    let audit = events(&mut h, "user.updated").await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["user_id"], bob_id);
+    assert_eq!(audit[0]["profile_changed"], true);
+}

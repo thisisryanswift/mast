@@ -18,10 +18,7 @@ use crate::auth::{
 use crate::dto::{passkey_dto, user_dto, vault_dto};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::vault_keys::{self, AdminBootstrap};
-
-/// Minimum length of a password set through `change-password`.
-const MIN_NEW_PASSWORD_CHARS: usize = 12;
+use crate::vault_keys::{self, AdminBootstrap, MIN_PASSWORD_CHARS};
 
 /// Ensures the User has a hybrid PQ keypair (ADR-0006), generating and sealing one
 /// with Argon2id on a blocking thread under the KDF semaphore if missing.
@@ -335,9 +332,9 @@ pub async fn change_password(
     if current.is_empty() {
         return Err(ApiError::validation("current_password is required"));
     }
-    if new.expose_secret().chars().count() < MIN_NEW_PASSWORD_CHARS {
+    if new.expose_secret().chars().count() < MIN_PASSWORD_CHARS {
         return Err(ApiError::validation(format!(
-            "new_password must be at least {MIN_NEW_PASSWORD_CHARS} characters"
+            "new_password must be at least {MIN_PASSWORD_CHARS} characters"
         )));
     }
     state

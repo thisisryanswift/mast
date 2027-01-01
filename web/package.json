@@ -1,6 +1,7 @@
 {
   "name": "mast-web",
   "private": true,
+  "license": "AGPL-3.0-or-later",
   "version": "1.0.0",
   "packageManager": "pnpm@12.21.0",
   "scripts": {

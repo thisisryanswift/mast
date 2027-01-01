@@ -104,16 +104,24 @@ fn normalize_display_name(raw: Option<String>) -> ApiResult<String> {
     Ok(name)
 }
 
-/// `PATCH /api/v1/users/{id}` (admin + step-up): profile (`display_name`, `email`), and for
-/// other Users their `role` and whether they can sign in.
+/// `PATCH /api/v1/users/{id}` requires step-up. Users can edit their own profile.
+/// Administrators can also edit other Users' profiles, roles, and sign-in status.
 pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
     ApiJson(JsonObject(body)): ApiJson<JsonObject<PatchBody>>,
 ) -> ApiResult<Json<Value>> {
-    require_admin(&auth)?;
+    let id = UserId::from(id);
     require_step_up(&auth, state.step_up_window_ms)?;
+    if id != auth.user.id {
+        require_admin(&auth)?;
+    } else if body.role.is_some() || body.disabled.is_some() {
+        require_admin(&auth)?;
+        return Err(ApiError::conflict(
+            "You cannot change the role of or disable your own account",
+        ));
+    }
     let display_name = body.display_name.map(normalize_display_name).transpose()?;
     let email = body.email.map(normalize_email).transpose()?;
     let role = body
@@ -138,12 +146,6 @@ pub async fn patch(
         && patch.disabled.is_none()
     {
         return Err(ApiError::validation("provide at least one field to update"));
-    }
-    let id = UserId::from(id);
-    if id == auth.user.id && (patch.role.is_some() || patch.disabled.is_some()) {
-        return Err(ApiError::conflict(
-            "You cannot change the role of or disable your own account",
-        ));
     }
     let (user, totp_enabled) = state
         .store

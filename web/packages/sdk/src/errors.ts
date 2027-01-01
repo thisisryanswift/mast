@@ -60,8 +60,9 @@ export type ErrorResponse = {
   /** The envelope's code if it is an `ErrorCode`, else the one that fits the status. */
   code: ErrorCode;
   /**
-   * The envelope's code as sent, which may be one that only the proxy uses, such as
-   * `service_disabled`. Absent if the response had no valid envelope.
+   * The envelope's code as sent, including `upstream_auth_failed`, `service_disabled`
+   * (proxy, JIT, or upstream OAuth start), and `egress_forbidden`.
+   * Absent if the response had no valid envelope.
    */
   responseCode?: string;
   message: string;
