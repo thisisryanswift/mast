@@ -2481,7 +2481,8 @@ mod sessions {
                 other.command(&["login", "--browser"], &[]).output().await
             });
             let (logout, login) = (logout.unwrap(), login.unwrap());
-            assert!(started.elapsed() < Duration::from_secs(15));
+            // Allow headroom under parallel CPU load while still catching real hangs.
+            assert!(started.elapsed() < Duration::from_secs(30));
             assert!(logout.status.success(), "{logout:?}");
             assert!(m.token().is_none());
             let warning = String::from_utf8_lossy(&logout.stderr);

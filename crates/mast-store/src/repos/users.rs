@@ -605,6 +605,22 @@ impl UserRepo for SqliteStore {
         let mut tx = self.begin_immediate().await?;
         require_enabled(&mut tx, &s.user_id).await?;
         if let Some(link) = new_link {
+            let current_email: Option<String> =
+                sqlx::query_scalar("SELECT email FROM users WHERE id = ? AND disabled_at IS NULL")
+                    .bind(s.user_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?
+                    .flatten();
+            let email_matches = match (current_email.as_deref(), link.email.as_deref()) {
+                (Some(stored), Some(verified)) => stored.eq_ignore_ascii_case(verified),
+                _ => false,
+            };
+            if !email_matches {
+                return Err(MastError::Conflict(
+                    "User email no longer matches verified OIDC address".to_string(),
+                ));
+            }
             link_oidc_identity(&mut tx, link).await?;
         }
         insert_session(&mut tx, s).await?;

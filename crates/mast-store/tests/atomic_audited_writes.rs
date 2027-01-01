@@ -507,17 +507,39 @@ async fn invite_writes_are_atomic() {
 async fn login_and_step_up_writes_are_atomic() {
     let w = World::new().await;
     let (s, alice) = (&w.store, &w.f.user);
-    // The first login of an identity links it, or leaves no link behind.
+    // First-time OIDC email linking requires the enabled User's current email to match.
     let sso = session(alice, "oidc");
-    let link = |user: &User| OidcIdentity {
+    let link = |user: &User, subject: &str, email: Option<&str>| OidcIdentity {
         id: OidcIdentityId::new(),
         user_id: user.id.clone(),
         provider_id: "https://idp.example.com".into(),
-        subject: "sub-1".into(),
-        email: Some("alice@example.com".into()),
+        subject: subject.into(),
+        email: email.map(str::to_owned),
         created_at: T0,
     };
-    let first = link(alice);
+    let unmatched = link(alice, "sub-no-email", Some("alice@example.com"));
+    assert!(matches!(
+        s.create_oidc_session(&sso, Some(&unmatched), audit_event("login"))
+            .await,
+        Err(MastError::Conflict(_))
+    ));
+    assert!(
+        s.get_oidc_identity(&unmatched.provider_id, "sub-no-email")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.get_session_by_hash(&sso.token_hash, T0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(w.event_types().await.is_empty());
+
+    w.db.sql("UPDATE users SET email = 'Alice@Example.com' WHERE id = (SELECT id FROM users ORDER BY rowid LIMIT 1)")
+        .await;
+    let first = link(alice, "sub-1", Some("alice@example.com"));
     w.atomic(&["mcp.tool_call"], async || {
         s.create_oidc_session(&sso, Some(&first), audit_event("login"))
             .await
@@ -525,8 +547,39 @@ async fn login_and_step_up_writes_are_atomic() {
     .await;
     let stored = s.get_oidc_identity(&first.provider_id, "sub-1").await;
     assert_eq!(stored.unwrap().unwrap().user_id, alice.id);
-    // It belongs to alice now, whoever was resolved for it before that.
-    let (late, other) = (session(&w.bob, "oidc"), link(&w.bob));
+
+    // Changing the email before linking another subject must refuse without persisting link or session.
+    w.db.sql("UPDATE users SET email = 'other@example.com' WHERE id = (SELECT id FROM users ORDER BY rowid LIMIT 1)")
+        .await;
+    let stale_sso = session(alice, "oidc");
+    let stale_link = link(alice, "sub-stale", Some("alice@example.com"));
+    let before_events = w.event_types().await;
+    assert!(matches!(
+        s.create_oidc_session(&stale_sso, Some(&stale_link), audit_event("login"))
+            .await,
+        Err(MastError::Conflict(_))
+    ));
+    assert!(
+        s.get_oidc_identity(&stale_link.provider_id, "sub-stale")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.get_session_by_hash(&stale_sso.token_hash, T0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(w.event_types().await, before_events);
+
+    // Subject already belongs to alice, even if bob now holds the matching email.
+    w.db.sql("UPDATE users SET email = 'alice@example.com' WHERE id != (SELECT id FROM users ORDER BY rowid LIMIT 1)")
+        .await;
+    let (late, other) = (
+        session(&w.bob, "oidc"),
+        link(&w.bob, "sub-1", Some("alice@example.com")),
+    );
     let taken = s.create_oidc_session(&late, Some(&other), audit_event("login"));
     assert!(matches!(taken.await, Err(MastError::Conflict(_))));
     let foreign = s.create_oidc_session(&late, Some(&first), audit_event("login"));
