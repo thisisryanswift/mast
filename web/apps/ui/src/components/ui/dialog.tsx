@@ -198,7 +198,7 @@ export function Dialog({
           aria-describedby={description ? descId : undefined}
           tabIndex={-1}
           className={cn(
-            "plate pointer-events-auto z-10 flex max-h-full w-full flex-col sm:max-h-[90dvh]",
+            "plate pointer-events-auto z-10 flex max-h-full w-full flex-col sm:max-h-[min(100%,90dvh)]",
             widths[size],
           )}
         >

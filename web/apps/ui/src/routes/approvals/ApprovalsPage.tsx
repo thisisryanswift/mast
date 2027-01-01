@@ -13,7 +13,7 @@ import { cn } from "@/lib/cn";
 import type { ApprovalRequestDto, ApprovalStatus, DecideResponse, DecisionScope } from "@/lib/types";
 import { useAction, useNow, useResource } from "@/lib/hooks";
 import { formatDuration, formatShortTime, formatTime, relativeTime } from "@/lib/format";
-import { ApprovalCard, describeDecision, type DecisionReceiptInfo } from "./ApprovalCard";
+import { ApprovalCard, describeDecision, hasOngoingScope, type DecisionReceiptInfo } from "./ApprovalCard";
 import { ChannelsPanel } from "./ChannelsPanel";
 import { InspectedPreview } from "./ApprovalArgsView";
 import { useSharedVaults } from "./useSharedVaults";
@@ -58,7 +58,7 @@ export function ApprovalsPage() {
         <span className="inline-flex items-center gap-1.5 text-ask-ink">
           <span className="h-2 w-2 rounded-full bg-ask" aria-hidden /> Reconnecting · polling
         </span>
-        <Button size="sm" variant="ghost" onClick={() => void approvals.refresh()}>
+        <Button size="sm" variant="ghost" className="min-h-11 md:min-h-0" onClick={() => void approvals.refresh()}>
           <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden /> Refresh
         </Button>
       </div>
@@ -205,7 +205,7 @@ function PendingInbox() {
         <Alert tone="danger">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>{error}</span>
-            <Button size="sm" variant="ghost" onClick={() => void refresh()}>
+            <Button size="sm" variant="ghost" className="min-h-11 md:min-h-0" onClick={() => void refresh()}>
               Retry
             </Button>
           </div>
@@ -251,18 +251,13 @@ function PendingInbox() {
 
     const summary = describeDecision(r, info);
     const unlockedNote = r.vault_unlocked ? " (Vault unlocked)" : "";
-    const hasOngoingScope =
-      Boolean(r.lease_id) ||
-      info.decision === "approve_lease" ||
-      info.decision === "promote_allow" ||
-      r.approval.decision_scope === "lease" ||
-      r.approval.decision_scope === "promote_allow";
+    const ongoing = hasOngoingScope(r, info);
 
     setReceipt({
       id: r.approval.id,
       text: `${summary} · ${plainLabel(r.approval.capability, 60)}${unlockedNote}`,
       tone: r.approval.status === "denied" ? "warning" : "success",
-      manageHref: hasOngoingScope
+      manageHref: ongoing
         ? `/grants?agent_id=${encodeURIComponent(r.approval.agent_id)}&service_id=${encodeURIComponent(r.approval.service_id)}`
         : undefined,
     });
@@ -281,7 +276,7 @@ function PendingInbox() {
         <Alert tone="warning" className="mb-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>Live refresh failed: {error}</span>
-            <Button size="sm" variant="ghost" onClick={() => void refresh()}>
+            <Button size="sm" variant="ghost" className="min-h-11 md:min-h-0" onClick={() => void refresh()}>
               Retry
             </Button>
           </div>
@@ -321,7 +316,7 @@ function PendingInbox() {
                       title={dotTitle}
                       onClick={() => setSelectedId(item.id)}
                       className={cn(
-                        "inline-flex max-w-[260px] items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-xs transition-colors",
+                        "inline-flex min-h-11 max-w-[260px] items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-xs transition-colors md:min-h-0",
                         selected
                           ? "bg-surface-2 font-medium text-fg"
                           : "text-muted hover:bg-surface-2/60 hover:text-fg",
@@ -343,7 +338,7 @@ function PendingInbox() {
               <Button
                 size="icon"
                 variant="ghost"
-                className="h-7 w-7 border border-border bg-surface text-fg"
+                className="h-11 w-11 border border-border bg-surface text-fg md:h-7 md:w-7"
                 aria-label="Previous request"
                 disabled={activeIndex <= 0}
                 onClick={() => {
@@ -356,7 +351,7 @@ function PendingInbox() {
               <Button
                 size="icon"
                 variant="ghost"
-                className="h-7 w-7 border border-border bg-surface text-fg"
+                className="h-11 w-11 border border-border bg-surface text-fg md:h-7 md:w-7"
                 aria-label="Next request"
                 disabled={activeIndex >= pending.length - 1}
                 onClick={() => {
@@ -375,7 +370,7 @@ function PendingInbox() {
             <span>
               Showing the newest {pending.length} of {pendingCount} pending requests.
             </span>
-            <Button size="sm" variant="ghost" loading={more.pending} onClick={() => more.run()}>
+            <Button size="sm" variant="ghost" className="min-h-11 md:min-h-0" loading={more.pending} onClick={() => more.run()}>
               Load more
             </Button>
           </div>

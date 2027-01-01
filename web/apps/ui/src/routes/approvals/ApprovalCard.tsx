@@ -52,11 +52,20 @@ export type DecisionReceiptInfo = {
 
 const statusTone = { pending: "ask", approved: "allow", consumed: "allow", denied: "deny", expired: "neutral" } as const;
 
+export function hasOngoingScope(r: DecideResponse, info?: DecisionReceiptInfo): boolean {
+  const scope = r.approval.decision_scope;
+  if (scope === "lease" || scope === "promote_allow") return true;
+  if (scope === "once") return false;
+  return info?.decision === "approve_lease" || info?.decision === "promote_allow";
+}
+
 export function describeDecision(r: DecideResponse, info?: DecisionReceiptInfo): string {
   if (r.approval.status === "denied" || info?.decision === "deny") return "Denied";
   const scope = r.approval.decision_scope;
-  if (info?.decision === "promote_allow" || scope === "promote_allow") return "Approved and promoted to Allow";
-  if (info?.decision === "approve_lease" || scope === "lease" || r.lease_id) {
+  if (scope === "promote_allow" || (!scope && info?.decision === "promote_allow")) {
+    return "Approved and promoted to Allow";
+  }
+  if (scope === "lease" || (!scope && info?.decision === "approve_lease")) {
     const opt = LEASE_OPTIONS.find((o) => o.seconds === info?.leaseTtlSeconds);
     return opt ? `Approved with ${opt.label} Lease` : "Approved with timed Lease";
   }
@@ -109,6 +118,8 @@ export function ApprovalCard({
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [hasMoreBelow, setHasMoreBelow] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const errorRef = useRef<HTMLDivElement | null>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuId = useId();
@@ -250,10 +261,18 @@ export function ApprovalCard({
           ? "Enter the Vault master password or your User password to unlock and approve."
           : "Enter your User password (or the Vault master password) to unlock and approve.",
       );
+      passwordInputRef.current?.scrollIntoView?.({ block: "nearest" });
+      passwordInputRef.current?.focus();
       return false;
     }
     return true;
   };
+
+  useEffect(() => {
+    if (error && focusedSheet) {
+      errorRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [error, focusedSheet]);
 
   const decide = async (decision: Decision, lease_ttl_seconds?: number, throwOnError = false) => {
     const key = lease_ttl_seconds ? `${decision}:${lease_ttl_seconds}` : decision;
@@ -309,14 +328,7 @@ export function ApprovalCard({
   // Avoid nesting StringValue's fold controls inside a Link for unusually long or multi-line capability names.
   const linkTitle = Boolean(detailHref && inRouter && a.capability.length <= 300 && !/[\r\n]/.test(a.capability));
   const grantHref = `/grants?agent_id=${encodeURIComponent(a.agent_id)}&service_id=${encodeURIComponent(a.service_id)}`;
-  const showManageLink = Boolean(
-    result &&
-      (result.response.lease_id ||
-        result.info.decision === "approve_lease" ||
-        result.info.decision === "promote_allow" ||
-        result.response.approval.decision_scope === "lease" ||
-        result.response.approval.decision_scope === "promote_allow"),
-  );
+  const showManageLink = Boolean(result && hasOngoingScope(result.response, result.info));
 
   return (
     <article
@@ -389,13 +401,13 @@ export function ApprovalCard({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] text-muted sm:text-[13px]">
-              <span className="font-mono text-xs text-fg" title="Agent">
+              <span className="break-all font-mono text-xs text-fg" title="Agent">
                 {a.agent_slug}
               </span>
               <span aria-hidden className="text-border-strong">
                 →
               </span>
-              <span className="font-mono text-xs text-fg" title="Service">
+              <span className="break-all font-mono text-xs text-fg" title="Service">
                 {a.vault_slug}/{a.service_slug}
               </span>
               <span aria-hidden className="text-border-strong">
@@ -500,9 +512,11 @@ export function ApprovalCard({
             <Field label={passwordLabel}>
               {(id) => (
                 <Input
+                  ref={passwordInputRef}
                   id={id}
                   type="password"
                   autoComplete="current-password"
+                  className="min-h-11 md:min-h-0"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                 />
@@ -511,7 +525,11 @@ export function ApprovalCard({
           </form>
         )}
 
-        {error && <Alert tone="danger">{error}</Alert>}
+        {error && (
+          <div ref={errorRef}>
+            <Alert tone="danger">{error}</Alert>
+          </div>
+        )}
 
         {result && !suppressReceipt && (
           <Alert
@@ -597,7 +615,7 @@ export function ApprovalCard({
                   </div>
                 </>
               )}
-              <div className="relative z-50 flex items-center gap-1.5 sm:gap-2">
+              <div className={cn("relative flex items-center gap-1.5 sm:gap-2", moreOpen && "z-50")}>
                 <Button
                   variant="danger"
                   size="md"

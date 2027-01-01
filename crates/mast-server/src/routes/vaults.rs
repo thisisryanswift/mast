@@ -18,7 +18,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    ApiJson, double_option, require_vault_editor, require_vault_member, require_vault_owner,
+    ApiJson, JsonObject, double_option, non_null, require_vault_editor, require_vault_member,
+    require_vault_owner,
 };
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{vault_dto, vault_member_dto};
@@ -99,10 +100,13 @@ pub async fn create(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchBody {
+    #[serde(default, deserialize_with = "non_null")]
     display_name: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     auto_lock_seconds: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "non_null")]
     unmatched_host_policy: Option<String>,
 }
 
@@ -110,9 +114,15 @@ pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<PatchBody>,
+    ApiJson(JsonObject(body)): ApiJson<JsonObject<PatchBody>>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
+    if body.display_name.is_none()
+        && body.auto_lock_seconds.is_none()
+        && body.unmatched_host_policy.is_none()
+    {
+        return Err(ApiError::validation("provide at least one field to update"));
+    }
     // A rotation republishes the settings it read together with the new Vault Key.
     let _key_guard = state.vault_key_lock.lock().await;
     let mut vault = require_vault_owner(&state, &auth, &id).await?;
@@ -436,6 +446,7 @@ pub async fn add_member(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchMemberBody {
     role: String,
 }
@@ -445,7 +456,7 @@ pub async fn patch_member(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((id, user_id)): Path<(String, String)>,
-    ApiJson(body): ApiJson<PatchMemberBody>,
+    ApiJson(JsonObject(body)): ApiJson<JsonObject<PatchMemberBody>>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let vault = require_vault_owner(&state, &auth, &id).await?;

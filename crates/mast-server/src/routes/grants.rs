@@ -16,7 +16,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use super::{ApiJson, can_manage_grant_for, manageable_grant, service_with_role};
+use super::{
+    ApiJson, JsonObject, can_manage_grant_for, manageable_grant, non_null, service_with_role,
+};
 use crate::auth::{AuthUser, require_step_up};
 use crate::dto::{ToolNames, grant_dto, grant_dto_with};
 use crate::error::{ApiError, ApiResult};
@@ -248,13 +250,20 @@ pub async fn create(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchBody {
+    #[serde(default, deserialize_with = "non_null")]
     unknown_tool_action: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
     max_pending_approvals: Option<i64>,
+    #[serde(default, deserialize_with = "non_null")]
     deny_cooldown_seconds: Option<i64>,
     /// `false` restores the Grant and requires both expected revisions.
+    #[serde(default, deserialize_with = "non_null")]
     revoked: Option<bool>,
+    #[serde(default, deserialize_with = "non_null")]
     expected_grant_revision: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
     expected_service_revision: Option<String>,
 }
 
@@ -263,7 +272,7 @@ pub async fn patch(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<PatchBody>,
+    ApiJson(JsonObject(body)): ApiJson<JsonObject<PatchBody>>,
 ) -> ApiResult<Json<Value>> {
     require_step_up(&auth, state.step_up_window_ms)?;
     let (_, grant) = manageable_grant(&state, &auth, &id).await?;

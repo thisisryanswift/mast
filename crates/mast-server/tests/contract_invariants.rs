@@ -50,8 +50,21 @@ struct Patch {
 async fn patch_endpoints(h: &mut Harness) -> Vec<Patch> {
     let (_, vault) = h.setup_admin().await;
     let (_, bob, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    h.post(
+        &format!("/vaults/{vault}/members"),
+        json!({ "user_id": bob, "role": "member" }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
     let agent = h.create_agent("laptop").await;
     let service = id_of(&h.create_service(&vault, mcp_service("dns")).await);
+    let grant = h
+        .post(
+            "/grants",
+            json!({ "agent_id": agent, "service_id": service }),
+        )
+        .await;
+    let grant = id_of(&grant.expect_status(StatusCode::CREATED)["grant"]);
     let bundle = json!({ "slug": "tools", "display_name": "Tools",
                          "services": [{ "service_id": service, "tool_prefix": "dns" }] });
     let bundle = h.post("/bundles", bundle).await;
@@ -62,6 +75,38 @@ async fn patch_endpoints(h: &mut Harness) -> Vec<Patch> {
     let channel = id_of(&channel.expect_status(StatusCode::CREATED)["channel"]);
     let valid = json!({ "display_name": "Renamed" });
     vec![
+        Patch {
+            path: format!("/vaults/{vault}"),
+            list: "/vaults".into(),
+            valid: valid.clone(),
+            // `auto_lock_seconds: null` disables the idle timer.
+            non_nullable: &["display_name", "unmatched_host_policy"],
+            refuses_empty: true,
+            positional: json!(["Renamed", null, null]),
+        },
+        Patch {
+            path: format!("/vaults/{vault}/members/{bob}"),
+            list: format!("/vaults/{vault}/members"),
+            valid: json!({ "role": "editor" }),
+            non_nullable: &["role"],
+            refuses_empty: true,
+            positional: json!(["editor"]),
+        },
+        Patch {
+            path: format!("/grants/{grant}"),
+            list: "/grants".into(),
+            valid: json!({ "max_pending_approvals": 5 }),
+            non_nullable: &[
+                "unknown_tool_action",
+                "max_pending_approvals",
+                "deny_cooldown_seconds",
+                "revoked",
+                "expected_grant_revision",
+                "expected_service_revision",
+            ],
+            refuses_empty: false,
+            positional: json!(["deny", 5, 300, false, null, null]),
+        },
         Patch {
             path: format!("/users/{bob}"),
             list: "/users".into(),
@@ -157,9 +202,11 @@ async fn a_malformed_patch_is_refused_and_changes_nothing() {
     for endpoint in patch_endpoints(&mut h).await {
         for (case, body) in endpoint.malformed() {
             let before = h.get(&endpoint.list).await.expect_status(StatusCode::OK);
+            let audit_before = h.get("/audit").await.expect_status(StatusCode::OK);
             let reply = h.patch(&endpoint.path, body).await;
             let after = h.get(&endpoint.list).await.expect_status(StatusCode::OK);
-            if !is_validation_error(&reply) || before != after {
+            let audit_after = h.get("/audit").await.expect_status(StatusCode::OK);
+            if !is_validation_error(&reply) || before != after || audit_before != audit_after {
                 accepted.push(format!("{}: {case}: {}", endpoint.list, reply.status));
             }
         }
@@ -169,6 +216,24 @@ async fn a_malformed_patch_is_refused_and_changes_nothing() {
             .expect_status(StatusCode::OK);
     }
     assert!(accepted.is_empty(), "accepted:\n{}", accepted.join("\n"));
+
+    // Nullable `auto_lock_seconds` on Vault PATCH remains explicit-null clearable.
+    let vaults = h.get("/vaults").await.expect_status(StatusCode::OK);
+    let vault_id = id_of(&vaults["vaults"][0]);
+    h.patch(
+        &format!("/vaults/{vault_id}"),
+        json!({ "auto_lock_seconds": 300 }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+    let cleared = h
+        .patch(
+            &format!("/vaults/{vault_id}"),
+            json!({ "auto_lock_seconds": null }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert!(cleared["vault"]["auto_lock_seconds"].is_null());
 }
 
 #[tokio::test]

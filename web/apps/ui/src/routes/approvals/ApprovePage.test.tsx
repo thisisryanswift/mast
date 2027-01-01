@@ -312,6 +312,44 @@ describe("Single-focus Inbox (Option B)", () => {
     expect(screen.queryByText("Approved with 15m Lease · edit_item")).not.toBeInTheDocument();
   });
 
+  it("reports Approved once without a Manage Grant link in Inbox even when the server returns a single-use lease_id", async () => {
+    let pending: ApprovalRequestDto[] = [approval({ id: "a1", capability: "edit_item", service_id: "01SVC" })];
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [] }),
+      listApprovals: async () => approvalList(pending),
+      approvalsStreamUrl: () => "/stream",
+      decideApproval: async (id: string) => {
+        pending = [];
+        return {
+          approval: approval({
+            id,
+            capability: "edit_item",
+            service_id: "01SVC",
+            status: "approved",
+            decision_scope: "once",
+          }),
+          lease_id: "01SINGLEUSE",
+        };
+      },
+    });
+    render(
+      <ApiProvider client={api}>
+        <MemoryRouter initialEntries={["/approvals"]}>
+          <ApprovalsProvider>
+            <ApprovalsPage />
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+
+    expect(await screen.findByRole("heading", { level: 2, name: "edit_item" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^approve once$/i }));
+
+    expect(await screen.findByText("Approved once · edit_item")).toBeInTheDocument();
+    expect(screen.queryByText(/timed lease/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Manage Grant / Revoke" })).not.toBeInTheDocument();
+  });
+
   it("shows a non-blocking warning banner when live refresh errors while pending items are displayed", async () => {
     let shouldFail = false;
     const api = stubApi({

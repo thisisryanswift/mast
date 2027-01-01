@@ -88,6 +88,9 @@ else
   fi
 fi
 info "binary: $MAST"
+if ! "$MAST" demo-upstream --help >/dev/null 2>&1; then
+  fail "binary $MAST was built without demo-upstream support (rebuild with default Cargo features)"
+fi
 
 # --- Start servers ------------------------------------------------------------
 bold "Starting servers in $WORK"

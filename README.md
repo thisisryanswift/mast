@@ -86,7 +86,7 @@ docker run -d --name mast \
 Open [http://localhost:8443](http://localhost:8443) and create the first admin User. MAST serves plain HTTP on port `8443`; HTTPS comes from your reverse proxy in step 2.
 
 > [!WARNING]
-> Until the first admin User exists, anyone who can reach MAST can claim it. Finish setup before exposing it to a network, or start with `--require-setup-token` (`MAST_REQUIRE_SETUP_TOKEN=true` or `MAST_SETUP_TOKEN`) so first-run setup requires a one-time token.
+> Until the first admin User exists, anyone who can reach MAST can claim it. On `v1.0.0`, keep MAST bound to localhost until setup finishes. On `v1.0.1` or newer, you can also start with `--require-setup-token` (`MAST_REQUIRE_SETUP_TOKEN=true` or `MAST_SETUP_TOKEN`) so first-run setup requires a one-time token before exposing it to a network.
 
 <details>
 <summary><b>Docker Compose</b></summary>
@@ -304,6 +304,8 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 | `--proxy-bind` | `MAST_PROXY_BIND` | off |
 | `--ca-dir` | `MAST_CA_DIR` | `<db dir>/ca` |
 | `--oidc-config` | `MAST_OIDC_CONFIG` | off; path to a JSON array of OIDC providers |
+| `--require-setup-token` | `MAST_REQUIRE_SETUP_TOKEN` | `false`; when enabled (`v1.0.1+`), first-run setup requires a one-time token (generated on stderr unless `MAST_SETUP_TOKEN` is set) |
+| | `MAST_SETUP_TOKEN` | unset; sets a specific first-run setup token (`v1.0.1+`, env-only, implies `--require-setup-token`) |
 | | `RUST_LOG` | `info,sqlx=warn` |
 
 **Container defaults:** The image's default command already sets `--bind 0.0.0.0:8443`, `--db /data/mast.db`, `--host-key /data/mast-host.key`, and `--ca-dir /data/ca`, so the matching variables have no effect. Set everything else through the environment. For example, to enable the `CONNECT` proxy, add `-e MAST_PROXY_BIND=0.0.0.0:8446 -p 127.0.0.1:8446:8446`.

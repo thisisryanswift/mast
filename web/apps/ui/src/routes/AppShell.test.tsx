@@ -257,4 +257,33 @@ describe("AppShell expanding sidebar", () => {
     expect(api.logout).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("Login view")).toBeInTheDocument();
   });
+
+  it("surfaces an inline retryable error and stays on the current page when Log out fails while the session remains live", async () => {
+    let authed = true;
+    let fail = true;
+    const api = stubApi({
+      authStatus: async () => authStatus({ authenticated: authed, user: authed ? user() : null }),
+      listApprovals: async () => approvalList([]),
+      approvalsStreamUrl: () => "/api/v1/approvals/stream",
+      listVaults: async () => ({ vaults: [] }),
+      logout: async () => {
+        if (fail) throw new Error("Service unavailable");
+        authed = false;
+      },
+    });
+    renderApp("/services", api);
+    expect(await screen.findByText("All Services view")).toBeInTheDocument();
+
+    const mobile = screen.getByRole("navigation", { name: "Mobile" });
+    await userEvent.click(within(mobile).getByRole("button", { name: "More" }));
+    await userEvent.click(within(screen.getByRole("navigation", { name: "More navigation" })).getByRole("button", { name: "Log out" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/could not log out: service unavailable/i);
+    expect(screen.getByText("All Services view")).toBeInTheDocument();
+
+    fail = false;
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Login view")).toBeInTheDocument();
+  });
 });

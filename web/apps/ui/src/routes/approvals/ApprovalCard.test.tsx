@@ -20,6 +20,7 @@ function decideStub(status: "approved" | "denied" = "approved", extra: object = 
                 ? "promote_allow"
                 : null,
       }),
+      lease_id: b.decision === "approve_once" ? "01SINGLEUSE" : undefined,
       ...extra,
     }),
   });
@@ -45,12 +46,14 @@ describe("ApprovalCard (editorial warrant)", () => {
     expect(screen.getByRole("button", { name: "Copy hash" })).toBeInTheDocument();
   });
 
-  it("submits Approve Once without a password for an unlocked Vault", async () => {
+  it("submits Approve Once without a password for an unlocked Vault, reporting Approved once even when a single-use lease_id is returned", async () => {
     const api = decideStub();
     renderWithApi(<ApprovalCard approval={approval()} />, api);
     await userEvent.click(screen.getByRole("button", { name: /^approve once$/i }));
     expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "approve_once" });
     expect(await screen.findByText("Approved once")).toBeInTheDocument();
+    expect(screen.queryByText(/timed lease/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /manage grant \/ revoke/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve once/i })).not.toBeInTheDocument();
   });
 
@@ -194,9 +197,12 @@ describe("ApprovalCard (editorial warrant)", () => {
       const approve = screen.getByRole("button", { name: /^approve once$/i });
       expect(deny.compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(more.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      // Button row must not carry z-50 when More is closed, or it paints over the z-30 mobile bottom nav.
+      expect(deny.parentElement!.className).not.toContain("z-50");
       expect(screen.queryByRole("menuitem", { name: /lease 15m/i })).not.toBeInTheDocument();
 
       await userEvent.click(more);
+      expect(deny.parentElement!.className).toContain("z-50");
       const menu = screen.getByRole("menu", { name: "More approval options" });
       const lease15 = within(menu).getByRole("menuitem", { name: /lease 15m/i });
       expect(document.activeElement).toBe(lease15);

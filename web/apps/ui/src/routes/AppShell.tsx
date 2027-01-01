@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useSearchParams } from "react-router-dom";
 import {
   Bell,
   Bot,
@@ -20,9 +20,10 @@ import {
   X,
 } from "lucide-react";
 import { Wordmark } from "@/components/Logo";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { useApi } from "@/app/ApiContext";
 import { useAuth } from "@/app/AuthContext";
+import { useLogout } from "@/app/useLogout";
 import { ApprovalsProvider, useApprovals } from "@/app/ApprovalsContext";
 import { RecoveryCodesProvider } from "@/app/RecoveryCodesContext";
 import { cn } from "@/lib/cn";
@@ -121,12 +122,11 @@ export function AppShell() {
 }
 
 function ShellLayout() {
-  const api = useApi();
   const auth = useAuth();
-  const nav = useNavigate();
   const loc = useLocation();
   const [searchParams] = useSearchParams();
   const { pendingCount: count } = useApprovals();
+  const { logout, pending: loggingOut, error: logoutError, clearError: clearLogoutError } = useLogout();
   const [panicOpen, setPanicOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -167,7 +167,8 @@ function ShellLayout() {
 
   useEffect(() => {
     setMoreOpen(false);
-  }, [loc.pathname, loc.search]);
+    clearLogoutError();
+  }, [loc.pathname, loc.search, clearLogoutError]);
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -222,15 +223,6 @@ function ShellLayout() {
       : fromApprovalsTab === "history"
         ? "history"
         : "pending";
-
-  const logout = async () => {
-    try {
-      await api.logout();
-    } finally {
-      await auth.refresh();
-      nav("/login", { replace: true });
-    }
-  };
 
   return (
     <div
@@ -359,11 +351,12 @@ function ShellLayout() {
           </NavLink>
           <button
             type="button"
-            className="flex w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-left text-[15px] font-medium text-muted transition-colors hover:bg-surface-2/60 hover:text-fg"
-            onClick={logout}
+            disabled={loggingOut}
+            className="flex w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-left text-[15px] font-medium text-muted transition-colors hover:bg-surface-2/60 hover:text-fg disabled:opacity-50"
+            onClick={() => void logout()}
           >
             <LogOut className="h-4 w-4 shrink-0" aria-hidden />
-            <span className="flex-1 truncate">Log out</span>
+            <span className="flex-1 truncate">{loggingOut ? "Logging out…" : "Log out"}</span>
           </button>
         </div>
       </aside>
@@ -400,6 +393,27 @@ function ShellLayout() {
               : "pt-4 pb-[calc(4.75rem+env(safe-area-inset-bottom))]",
           )}
         >
+          {logoutError && (
+            <Alert tone="danger" className="mb-4 shrink-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>{logoutError}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={loggingOut}
+                    className="min-h-11 md:min-h-0"
+                    onClick={() => void logout()}
+                  >
+                    Retry
+                  </Button>
+                  <Button size="sm" variant="ghost" className="min-h-11 md:min-h-0" onClick={clearLogoutError}>
+                    Dismiss
+                  </Button>
+                </div>
+              </div>
+            </Alert>
+          )}
           <Outlet />
         </main>
       </div>
@@ -478,14 +492,15 @@ function ShellLayout() {
               </Link>
               <button
                 type="button"
+                disabled={loggingOut}
                 onClick={() => {
                   closeMore(false);
                   void logout();
                 }}
-                className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-sm px-2.5 py-2 text-left text-[15px] font-medium text-deny-ink transition-colors hover:bg-deny/10"
+                className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-sm px-2.5 py-2 text-left text-[15px] font-medium text-deny-ink transition-colors hover:bg-deny/10 disabled:opacity-50"
               >
                 <LogOut className="h-4 w-4 shrink-0" aria-hidden />
-                <span className="flex-1">Log out</span>
+                <span className="flex-1">{loggingOut ? "Logging out…" : "Log out"}</span>
               </button>
             </div>
           </nav>

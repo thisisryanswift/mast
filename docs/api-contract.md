@@ -99,7 +99,8 @@ type PasskeyDto = {
   Response `201 Created`: `{ "vault": VaultDto }`
   (Vault slugs `u` and `bundles` are reserved for `/mcp/u/...` and `/mcp/bundles/...` routing and rejected with `422 validation_error`.)
 - `PATCH /api/v1/vaults/:id` (step-up required)
-  Body: `{ "display_name"?: string, "auto_lock_seconds"?: number | null }` → `{ "vault": VaultDto }`
+  Body: `{ "display_name"?: string, "auto_lock_seconds"?: number | null, "unmatched_host_policy"?: "deny" | "passthrough" }` → `{ "vault": VaultDto }`
+  - JSON object with at least one field; unknown fields, non-object bodies, and explicit `null` on `display_name` or `unmatched_host_policy` are refused with `422 validation_error` (`auto_lock_seconds: null` clears the idle timer).
 - `DELETE /api/v1/vaults/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/vaults/:id/lock` → `{ "vault": VaultDto }`
 - `POST /api/v1/vaults/:id/unlock`
@@ -425,7 +426,7 @@ type ServiceDto = {
   Body: `{ "slug": string, "display_name": string, "description"?: string }` → `201 Created` `{ "agent": AgentDto }`
 - `PATCH /api/v1/agents/:id` (step-up required)
   Body: `{ "display_name"?: string, "description"?: string, "disabled"?: boolean }` → `{ "agent": AgentDto }`
-  - Changes only the fields sent, at least one (`422`). `display_name` has 1-128 characters and `description` at most 1024; an empty one clears it. The `slug` cannot be changed.
+  - JSON object changing only the fields sent, at least one (`422`); unknown fields, non-object bodies, and explicit `null` values are refused with `422 validation_error`. `display_name` has 1-128 characters and `description` at most 1024; an empty one clears it. The `slug` cannot be changed.
   - `"disabled": true` refuses the Agent's tokens from then on (`401`), and in the same transaction expires its pending Approval Requests, deletes their stored arguments and revokes its Leases. Disabling it again keeps the first `disabled_at`.
   - `"disabled": false` makes its unrevoked, unexpired tokens and its Grants work again, but restores no Approval Request or Lease.
   - Another User's Agent is `404`. Writes an `agent.updated` Audit Event.
@@ -441,7 +442,7 @@ type ServiceDto = {
   Response `201 Created`: `{ "grant": GrantDto }`
 - `PATCH /api/v1/grants/:id` (step-up required)
   Body: `{ "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "revoked"?: boolean, "expected_grant_revision"?: string, "expected_service_revision"?: string }` → `{ "grant": GrantDto }`
-  - Changes only the fields sent. `"revoked": false` restores the Grant and requires both expected revisions (`422` without them): the saved rules come back exactly as reviewed, on the endpoint and tools they were reviewed for. `"revoked": true` needs none and always works.
+  - JSON object changing only the fields sent; unknown fields, non-object bodies, and explicit `null` values are refused with `422 validation_error`. `"revoked": false` restores the Grant and requires both expected revisions (`422` without them): the saved rules come back exactly as reviewed, on the endpoint and tools they were reviewed for. `"revoked": true` needs none and always works.
 - `PUT /api/v1/grants/:id/rules` (step-up required)
   Body: `{ "rules": PolicyRuleInput[], "unknown_tool_action"?: "deny" | "ask", "max_pending_approvals"?: number, "deny_cooldown_seconds"?: number, "expected_grant_revision"?: string, "expected_service_revision"?: string, "expected_rule_ids"?: string[], "require_active"?: boolean, "restore"?: boolean }` → `{ "grant": GrantDto }`
   - Replaces the complete rule set and any supplied settings in one transaction. Omitted settings keep their value.
@@ -809,7 +810,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   - `POST /api/v1/bundles` (step-up)
     Body: `{ "slug": string, "display_name": string, "description"?: string, "services": [{ "service_id": string, "tool_prefix": string }] }`
     Response `201 Created`: `{ "bundle": BundleDto }`
-  - `PATCH /api/v1/bundles/:id` (step-up) → `{ "bundle": BundleDto }`
+  - `PATCH /api/v1/bundles/:id` (step-up) → `{ "bundle": BundleDto }` (JSON object with at least one field; unknown fields, non-object bodies, empty `{}` and explicit `null` values are refused with `422 validation_error`)
   - `DELETE /api/v1/bundles/:id` (step-up) → `204 No Content`
   - **Agent Plane:** `POST /mcp/bundles/:bundle` and `POST /mcp/u/:username/bundles/:bundle` (Streamable HTTP JSON-RPC; aggregates filtered `tools/list` as `<tool_prefix>__<tool>` across bundled Services the Agent has active Grants for, and dispatches `tools/call` to the matching Service with full policy, JIT approval, and audit enforcement).
 
@@ -861,7 +862,7 @@ type BundleDto = {
   - `POST /api/v1/vaults/:id/members` (`owner` + step-up; Vault must be unlocked if `ram_locked` so `VK` can be PQ-wrapped to the new member's `ML-KEM-768 + X25519` public key!)
     Body: `{ "user_id": string, "role": "owner" | "editor" | "member" }`
     Response `201 Created`: `{ "member": VaultMemberDto }`
-  - `PATCH /api/v1/vaults/:id/members/:user_id` (`owner` + step-up; refuses demoting the last `owner` with `409 conflict`)
+  - `PATCH /api/v1/vaults/:id/members/:user_id` (`owner` + step-up; refuses demoting the last `owner` with `409 conflict`; JSON object only — unknown fields and non-object bodies are refused with `422 validation_error`)
     Body: `{ "role": "owner" | "editor" | "member" }`
     Response `200 OK`: `{ "member": VaultMemberDto }`
   - `DELETE /api/v1/vaults/:id/members/:user_id` (`owner` + step-up; removes membership + user's `user_pq_wrapped` key wrapper; refuses removing the last `owner` with `409 conflict`) → `204 No Content`

@@ -8,12 +8,12 @@ use mast_access::credential::CredentialGuard;
 use mast_core::*;
 use mast_mcp::{OAuth21ClientSecretPayload, enrollment_allowed_hosts, service_egress_policy};
 use mast_store::{CredentialInvalidation, ServiceEditSnapshot, ServicePatch, ServiceRepo};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
-use crate::routes::JsonObject;
 use crate::routes::services::oauth_client_fingerprint;
+use crate::routes::{JsonObject, non_null};
 use crate::service_config::{
     self, ProxyConfigBody, parse_upstream_url, reaches_loopback, require_egress_admin,
     require_loopback_admin,
@@ -53,13 +53,6 @@ struct EditFields {
     /// [`service_revision`] the edit was reviewed against.
     #[serde(default, deserialize_with = "non_null")]
     expected_service_revision: Option<String>,
-}
-
-/// A field that was sent, where `null` is not the same as leaving it out.
-fn non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
 }
 
 impl EditBody {

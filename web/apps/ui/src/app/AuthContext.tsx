@@ -6,7 +6,7 @@ type AuthState = {
   status: AuthStatusDto | null;
   loading: boolean;
   error: string | null;
-  refresh: () => Promise<void>;
+  refresh: () => Promise<AuthStatusDto | null>;
   setStepUpValidUntil: (ms: number) => void;
   /** True after a mid-session `401` bounced the User back to /login. */
   sessionExpired: boolean;
@@ -21,16 +21,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<AuthStatusDto | null> => {
     try {
       const next = await api.authStatus();
       setStatus(next);
       if (next.authenticated) setSessionExpired(false);
       setError(null);
+      return next;
     } catch (e) {
       // Fail closed: unknown auth state is treated as unauthenticated.
       setStatus(null);
       setError(e instanceof Error ? e.message : "Unable to reach MAST");
+      return null;
     } finally {
       setLoading(false);
     }

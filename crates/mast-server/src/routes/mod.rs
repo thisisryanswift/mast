@@ -94,6 +94,15 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// Deserializes an optional field where an explicit `null` is invalid instead of omitted.
+pub fn non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// A `T` that is written as a JSON object. Derived structs also accept an array of their fields
 /// in order, which this refuses.
 pub struct JsonObject<T>(pub T);

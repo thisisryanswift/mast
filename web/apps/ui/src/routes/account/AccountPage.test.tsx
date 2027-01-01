@@ -218,4 +218,30 @@ describe("AccountPage Admiralty Ledger", () => {
     expect(api.logout).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole("heading", { name: /sign in/i })).toBeInTheDocument();
   });
+
+  it("shows an inline error and clears pending state when Log out fails on /account", async () => {
+    let authed = true;
+    let fail = true;
+    const api = baseAccountApi({
+      authStatus: async () => authStatus({ authenticated: authed, user: authed ? user() : null }),
+      logout: async () => {
+        if (fail) throw new Error("Service unavailable");
+        authed = false;
+      },
+    });
+    renderWithAuth(<AppRoutes />, api, "/account", "/*");
+    expect(await screen.findByRole("heading", { name: "Account & Security" })).toBeInTheDocument();
+
+    const prefs = screen.getByRole("heading", { name: /preferences/i }).closest("section")!;
+    const logoutBtn = within(prefs).getByRole("button", { name: "Log out" });
+    await userEvent.click(logoutBtn);
+
+    expect(await within(prefs).findByRole("alert")).toHaveTextContent(/could not log out: service unavailable/i);
+    expect(logoutBtn).toBeEnabled();
+    expect(logoutBtn).not.toHaveAttribute("aria-busy");
+
+    fail = false;
+    await userEvent.click(logoutBtn);
+    expect(await screen.findByRole("heading", { name: /sign in/i })).toBeInTheDocument();
+  });
 });

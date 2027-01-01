@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
 import { LogOut, X } from "lucide-react";
 import { LoadError, LoadingSkeleton } from "@/components/Loaded";
 import { PageHeader } from "@/components/PageHeader";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { useApi } from "@/app/ApiContext";
 import { useOptionalAuth } from "@/app/AuthContext";
+import { useLogout } from "@/app/useLogout";
 import { useResource } from "@/lib/hooks";
 import { LEDGER_ROW_TOP } from "../services/serviceMeta";
 import { PasskeysRow } from "./PasskeysRow";
@@ -22,19 +23,8 @@ import { TwoFactorRow } from "./TwoFactorRow";
 export function AccountPage() {
   const api = useApi();
   const auth = useOptionalAuth();
-  const nav = useNavigate();
   const me = useResource(() => api.me(), []);
-  const [loggingOut, setLoggingOut] = useState(false);
-
-  const logout = async () => {
-    setLoggingOut(true);
-    try {
-      await api.logout();
-    } finally {
-      await auth?.refresh();
-      nav("/login", { replace: true });
-    }
-  };
+  const { logout, pending: loggingOut, error: logoutError } = useLogout();
 
   const profileHeadingId = useId();
   const credentialsHeadingId = useId();
@@ -217,17 +207,20 @@ export function AccountPage() {
               </div>
               <div className={LEDGER_ROW_TOP}>
                 <dt className="text-xs font-medium text-muted sm:pt-0.5">Session</dt>
-                <dd className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-                  <p className="text-xs text-muted">Sign out of MAST on this browser.</p>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    loading={loggingOut}
-                    onClick={logout}
-                    className="min-h-11 text-deny-ink md:min-h-0"
-                  >
-                    <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden /> Log out
-                  </Button>
+                <dd className="flex min-w-0 flex-col gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+                    <p className="text-xs text-muted">Sign out of MAST on this browser.</p>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={loggingOut}
+                      onClick={() => void logout()}
+                      className="min-h-11 text-deny-ink md:min-h-0"
+                    >
+                      <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden /> Log out
+                    </Button>
+                  </div>
+                  {logoutError && <Alert tone="danger">{logoutError}</Alert>}
                 </dd>
               </div>
             </dl>
