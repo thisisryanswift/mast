@@ -190,11 +190,14 @@ export function StepUpPage() {
                   {(id) => (
                     <Input
                       id={id}
+                      type="text"
+                      name="totp"
                       inputMode="numeric"
+                      pattern="[0-9]*"
                       autoComplete="one-time-code"
                       placeholder="123456"
                       maxLength={12}
-                      className="font-mono tracking-widest"
+                      className="min-h-11 font-mono tracking-widest md:min-h-0"
                       value={totpCode}
                       disabled={!!busy}
                       aria-invalid={Boolean(error) || undefined}
@@ -214,8 +217,9 @@ export function StepUpPage() {
                       <Input
                         id={id}
                         type={revealPassword ? "text" : "password"}
+                        name="password"
                         autoComplete="current-password"
-                        className="pr-11"
+                        className="min-h-11 pr-12 md:min-h-0 md:pr-11"
                         value={password}
                         disabled={!!busy}
                         aria-invalid={Boolean(error) || undefined}
@@ -231,7 +235,7 @@ export function StepUpPage() {
                         aria-label={revealPassword ? "Hide password" : "Show password"}
                         aria-pressed={revealPassword}
                         onClick={() => setRevealPassword((r) => !r)}
-                        className="absolute right-1 inline-flex h-9 w-9 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg"
+                        className="absolute right-0 inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg md:right-1 md:h-9 md:w-9"
                       >
                         {revealPassword ? <EyeOff className="h-4 w-4" aria-hidden /> : <Eye className="h-4 w-4" aria-hidden />}
                       </button>
@@ -256,7 +260,7 @@ export function StepUpPage() {
           <div className="pt-1 text-center">
             <Link
               to="/approvals"
-              className="inline-flex min-h-11 items-center text-xs text-muted underline-offset-4 hover:text-fg hover:underline sm:min-h-0"
+              className="inline-flex min-h-11 items-center text-xs text-muted underline-offset-4 hover:text-fg hover:underline md:min-h-0"
             >
               Cancel and return to MAST
             </Link>

@@ -226,9 +226,9 @@ export function ApprovalCard({
       aria-label={`Approval request ${plainLabel(a.capability)}`}
       className={cn(variant === "plate" ? "plate" : "flex min-w-0 flex-col bg-surface")}
     >
-      <div className="flex flex-col gap-5 p-5 sm:p-6">
+      <div className="flex flex-col gap-3.5 p-4 sm:gap-5 sm:p-6">
         {/* Editorial header — mirrors Vaults & Services */}
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+        <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
           <div className="min-w-0 flex-1">
             {displayStatus !== "pending" && (
               <div className="mb-1.5">
@@ -237,7 +237,7 @@ export function ApprovalCard({
                 </Badge>
               </div>
             )}
-            <h2 className="break-all font-display text-[28px] font-normal leading-tight text-fg sm:text-[30px]">
+            <h2 className="break-all font-display text-[24px] font-normal leading-tight text-fg sm:text-[30px]">
               <StringValue key={a.capability} text={a.capability} unfolded singleLine />
             </h2>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
@@ -346,7 +346,7 @@ export function ApprovalCard({
             <p className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium text-ask-ink">
               <Lock className="h-4 w-4 shrink-0" aria-hidden /> Vault “{a.vault_slug}” was locked by hand. Unlock it to approve.
             </p>
-            <Button className="min-h-11 sm:min-h-0" loading={busy === "unlock"} disabled={!!busy} onClick={unlock}>
+            <Button className="min-h-11 md:min-h-0" loading={busy === "unlock"} disabled={!!busy} onClick={unlock}>
               Unlock Vault
             </Button>
           </div>
@@ -401,7 +401,7 @@ export function ApprovalCard({
       {actionable && !result && (
         <div
           className={cn(
-            "border-t border-border bg-surface/95 px-5 py-3.5 backdrop-blur-xs sm:px-6",
+            "border-t border-border bg-surface/95 px-4 py-3 backdrop-blur-xs sm:px-6 sm:py-3.5",
             variant === "embedded" && "md:sticky md:bottom-0 md:z-10",
           )}
         >
@@ -409,19 +409,32 @@ export function ApprovalCard({
             <Button
               variant="success"
               size="md"
-              className="col-span-2 min-h-11 sm:col-span-1 md:min-h-0"
+              className={cn("min-h-11 md:min-h-0", needsPassword ? "col-span-2 sm:col-span-1" : "col-span-1")}
               loading={busy === "approve_once"}
               disabled={cannotApprove}
               onClick={() => decide("approve_once")}
             >
               <Check className="h-4 w-4 shrink-0" aria-hidden /> {approveVerb} Once
             </Button>
+            <Button
+              variant="danger"
+              size="md"
+              className={cn(
+                "min-h-11 sm:order-5 sm:ml-auto md:min-h-0",
+                needsPassword ? "col-span-2 sm:col-span-1" : "col-span-1",
+              )}
+              loading={busy === "deny"}
+              disabled={!!busy}
+              onClick={() => decide("deny")}
+            >
+              <X className="h-4 w-4 shrink-0" aria-hidden /> Deny
+            </Button>
             {LEASE_OPTIONS.map((o) => (
               <Button
                 key={o.seconds}
                 variant="secondary"
                 size="md"
-                className="min-h-11 md:min-h-0"
+                className="min-h-11 sm:order-2 md:min-h-0"
                 title={`Approve this call and auto-approve future calls to this capability for ${o.label}`}
                 loading={busy === `approve_lease:${o.seconds}`}
                 disabled={cannotApprove}
@@ -430,16 +443,6 @@ export function ApprovalCard({
                 Lease {o.label}
               </Button>
             ))}
-            <Button
-              variant="danger"
-              size="md"
-              className="col-span-2 min-h-11 sm:order-5 sm:ml-auto sm:col-span-1 md:min-h-0"
-              loading={busy === "deny"}
-              disabled={!!busy}
-              onClick={() => decide("deny")}
-            >
-              <X className="h-4 w-4 shrink-0" aria-hidden /> Deny
-            </Button>
             <Button
               variant="ghost"
               size="md"

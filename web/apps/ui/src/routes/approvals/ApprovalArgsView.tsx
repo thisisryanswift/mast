@@ -127,7 +127,7 @@ function ExactArgs({ args }: { args: Extract<ArgsState, { status: "exact" }> }) 
   const [raw, setRaw] = useState(false);
   const initial = useMemo(() => planInitialView(node), [node]);
   return (
-    <section aria-label="Exact arguments" className="flex min-w-0 flex-col gap-2.5">
+    <section aria-label="Exact arguments" className="flex min-w-0 flex-col gap-1.5 sm:gap-2.5">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h3 className="font-sans text-xs font-medium text-muted">Exact arguments</h3>
         <span className="inline-flex items-center gap-1 text-xs text-muted">
@@ -197,6 +197,15 @@ function isUuidNode(node: JsonNode): boolean {
   return node.type === "string" && UUID_RE.test(node.value);
 }
 
+/** Only non-empty nested objects (or arrays holding nested structures) earn a vertical guide rule. */
+function needsTreeRule(node: JsonNode): boolean {
+  if (node.type === "object") return node.entries.length > 0;
+  if (node.type === "array") {
+    return node.items.some((item) => item.type === "object" || item.type === "array");
+  }
+  return false;
+}
+
 function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
   const initiallyOpen = useContext(InitialView).has(node);
   const [open, setOpen] = useState(initiallyOpen);
@@ -255,6 +264,7 @@ function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
             {ordered.slice(0, to).map(([key, value], i) => {
               const intent = isIntentEntry([key, value]);
               const complex = value.type === "object" || value.type === "array";
+              const treeRule = needsTreeRule(value);
               const inlineRow = !intent && !complex && key.length <= 40;
               const uuid = !intent && isUuidNode(value);
               return (
@@ -262,8 +272,8 @@ function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
                   key={i}
                   className={
                     inlineRow
-                      ? "min-w-0 py-2.5 sm:grid sm:grid-cols-[164px_minmax(0,1fr)] sm:items-baseline sm:gap-4"
-                      : "min-w-0 py-3"
+                      ? "flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 py-1.5 sm:grid sm:grid-cols-[164px_minmax(0,1fr)] sm:items-baseline sm:gap-4 sm:py-2.5"
+                      : "min-w-0 py-2 sm:py-3"
                   }
                 >
                   <dt className={`font-mono text-xs font-medium text-muted ${EXACT_TEXT}`}>
@@ -275,12 +285,14 @@ function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
                   <dd
                     className={
                       intent
-                        ? "mt-1 min-w-0 text-[15px] leading-relaxed text-fg"
-                        : complex
-                          ? "mt-1.5 min-w-0 border-l border-border pl-3"
-                          : uuid
-                            ? "mt-0.5 min-w-0 font-mono text-xs text-muted sm:mt-0"
-                            : "mt-0.5 min-w-0 sm:mt-0"
+                        ? "mt-0.5 min-w-0 text-[15px] leading-relaxed text-fg sm:mt-1"
+                        : treeRule
+                          ? "mt-1 min-w-0 border-l border-border/75 pl-3 sm:mt-1.5"
+                          : complex
+                            ? "mt-0.5 min-w-0"
+                            : uuid
+                              ? "min-w-0 font-mono text-xs text-muted"
+                              : "min-w-0"
                     }
                   >
                     <NodeView node={value} depth={depth + 1} />
@@ -301,9 +313,10 @@ function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
       restFlagged={(from) => hasAnomalies([{ type: "object", entries: node.entries.slice(from) }])}
     >
       {(to) => (
-        <dl className="flex flex-col gap-2.5">
+        <dl className="flex flex-col gap-1.5 sm:gap-2.5">
           {node.entries.slice(0, to).map(([key, value], i) => {
             const uuid = isUuidNode(value);
+            const treeRule = needsTreeRule(value) && depth < MAX_INDENT;
             return (
               <div key={i} className="min-w-0">
                 <dt className={`font-mono text-xs font-medium text-muted ${EXACT_TEXT}`}>
@@ -318,9 +331,9 @@ function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
                       ? uuid
                         ? "min-w-0 font-mono text-xs text-muted"
                         : "min-w-0"
-                      : depth < MAX_INDENT
-                        ? "mt-1 min-w-0 border-l border-border pl-3"
-                        : "mt-1 min-w-0"
+                      : treeRule
+                        ? "mt-1 min-w-0 border-l border-border/75 pl-3"
+                        : "mt-0.5 min-w-0"
                   }
                 >
                   <NodeView node={value} depth={depth + 1} />

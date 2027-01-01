@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "@/lib/cn";
@@ -33,6 +33,50 @@ function getFocusableDescendants(root: HTMLElement): HTMLElement[] {
 /** Tracks open Dialog instances so Escape and Tab focus trapping only target the topmost modal. */
 const openDialogStack: symbol[] = [];
 
+/**
+ * Tracks the visible viewport so dialogs stay above mobile soft keyboards — including
+ * after alt-tabbing away to an authenticator/password manager and returning on Android/iOS.
+ */
+function useVisualViewport(open: boolean): { top: number; height: number } | null {
+  const [box, setBox] = useState<{ top: number; height: number } | null>(null);
+  useEffect(() => {
+    if (!open || typeof window === "undefined") {
+      setBox(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    if (!vv) {
+      setBox(null);
+      return;
+    }
+    let frame = 0;
+    const sync = () => {
+      const top = Math.max(0, Math.round(vv.offsetTop));
+      const height = Math.round(vv.height);
+      if (height <= 0) return;
+      setBox((prev) => (prev && prev.top === top && prev.height === height ? prev : { top, height }));
+    };
+    const onReturn = () => {
+      sync();
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(sync);
+    };
+    sync();
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      cancelAnimationFrame(frame);
+      vv.removeEventListener("resize", sync);
+      vv.removeEventListener("scroll", sync);
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
+  }, [open]);
+  return box;
+}
+
 /** Accessible modal: role=dialog, aria-modal, labelled, topmost-only Escape & Tab trap, focus restored. */
 export function Dialog({
   open,
@@ -58,6 +102,7 @@ export function Dialog({
   dismissibleRef.current = dismissible;
   const restoreFallbackRef = useRef(restoreFocusRef);
   restoreFallbackRef.current = restoreFocusRef;
+  const viewport = useVisualViewport(open);
 
   useEffect(() => {
     if (!open) return;
@@ -123,54 +168,68 @@ export function Dialog({
   if (!open) return null;
 
   return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center"
-      style={{ paddingLeft: "calc(1rem + var(--mast-sidebar-w, 0px))" }}
-    >
+    <>
       <div
-        className="absolute inset-0 bg-scrim"
+        className="fixed inset-0 z-50 bg-scrim"
         aria-hidden
         onClick={() => dismissible && closeOnBackdrop && onClose()}
       />
       <div
-        ref={panel}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={description ? descId : undefined}
-        tabIndex={-1}
-        className={cn(
-          "plate z-10 flex max-h-[90dvh] w-full flex-col",
-          widths[size],
-        )}
+        className="pointer-events-none fixed inset-x-0 z-50 flex items-center justify-center p-3 sm:p-4"
+        style={
+          viewport
+            ? {
+                top: `${viewport.top}px`,
+                height: `${viewport.height}px`,
+                paddingLeft: "calc(0.75rem + var(--mast-sidebar-w, 0px))",
+              }
+            : {
+                top: 0,
+                bottom: 0,
+                paddingLeft: "calc(0.75rem + var(--mast-sidebar-w, 0px))",
+              }
+        }
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-4">
-          <div className="flex flex-col gap-1">
-            <h2 id={titleId} className="text-xl font-semibold leading-snug text-fg">
-              {title}
-            </h2>
-            {description && (
-              <p id={descId} className="text-sm text-muted">
-                {description}
-              </p>
+        <div
+          ref={panel}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+          aria-describedby={description ? descId : undefined}
+          tabIndex={-1}
+          className={cn(
+            "plate pointer-events-auto z-10 flex max-h-full w-full flex-col sm:max-h-[90dvh]",
+            widths[size],
+          )}
+        >
+          <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-4">
+            <div className="flex flex-col gap-1">
+              <h2 id={titleId} className="text-xl font-semibold leading-snug text-fg">
+                {title}
+              </h2>
+              {description && (
+                <p id={descId} className="text-sm text-muted">
+                  {description}
+                </p>
+              )}
+            </div>
+            {dismissible && (
+              <button
+                type="button"
+                data-dialog-close
+                onClick={onClose}
+                className="-mr-2 -mt-2 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg md:mr-0 md:mt-0 md:h-8 md:w-8"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
             )}
           </div>
-          {dismissible && (
-            <button
-              type="button"
-              data-dialog-close
-              onClick={onClose}
-              className="-mr-2 -mt-2 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg sm:mr-0 sm:mt-0 sm:h-8 sm:w-8"
-              aria-label="Close"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
+          <div className="overflow-y-auto px-5 py-4">{children}</div>
+          {footer && <div className="flex flex-wrap justify-end gap-2 border-t border-border px-5 py-3">{footer}</div>}
         </div>
-        <div className="overflow-y-auto px-5 py-4">{children}</div>
-        {footer && <div className="flex flex-wrap justify-end gap-2 border-t border-border px-5 py-3">{footer}</div>}
       </div>
-    </div>,
+    </>,
     document.body,
   );
 }

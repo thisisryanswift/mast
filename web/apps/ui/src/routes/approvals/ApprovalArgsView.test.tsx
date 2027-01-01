@@ -516,4 +516,26 @@ describe("ApprovalArgsView", () => {
     const raw = screen.getByLabelText("Exact arguments as JSON").textContent ?? "";
     expect(raw.indexOf('"conversation_id"')).toBeLessThan(raw.indexOf('"rationale"'));
   });
+
+  it("draws a left guide rule only for non-empty nested objects, not empty or scalar lists", () => {
+    const canonical = JSON.stringify({
+      draft_id: "r5304979970086636990",
+      target: {
+        attachments: [],
+        from: ["alice@example.com"],
+        headers: { priority: "normal" },
+        to: ["bob@example.com"],
+      },
+    });
+    show(approval({ call_args: JSON.parse(canonical), call_args_canonical_json: canonical, full_args_available: true }));
+    const ddOf = (label: RegExp) => {
+      const term = screen.getAllByRole("term").find((t) => label.test(t.textContent ?? ""));
+      return term?.nextElementSibling as HTMLElement;
+    };
+    expect(ddOf(/^target$/).className).toContain("border-l");
+    expect(ddOf(/^headers$/).className).toContain("border-l");
+    expect(ddOf(/^attachments$/).className).not.toContain("border-l");
+    expect(ddOf(/^from/).className).not.toContain("border-l");
+    expect(ddOf(/^to/).className).not.toContain("border-l");
+  });
 });

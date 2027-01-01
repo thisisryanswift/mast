@@ -103,6 +103,11 @@ describe("StepUpProvider", () => {
     await userEvent.click(screen.getByRole("button", { name: /panic/i }));
     const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
     const codeInput = await within(dialog).findByLabelText(/authenticator code/i);
+    expect(codeInput).toHaveAttribute("type", "text");
+    expect(codeInput).toHaveAttribute("name", "totp");
+    expect(codeInput).toHaveAttribute("autocomplete", "one-time-code");
+    expect(codeInput).toHaveAttribute("inputmode", "numeric");
+    expect(codeInput).toHaveAttribute("pattern", "[0-9]*");
     expect(within(dialog).queryByLabelText(/user password/i)).not.toBeInTheDocument();
     await userEvent.type(codeInput, "123456");
     await userEvent.click(within(dialog).getByRole("button", { name: /^verify$/i }));
@@ -151,5 +156,66 @@ describe("StepUpProvider", () => {
     expect(await Promise.all(writes.map((w) => w.outcome))).toEqual(["AbortError", "AbortError"]);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(deletes()).toBe(2);
+  });
+
+  it("tracks visualViewport resize and visibility return so dialogs stay above mobile keyboards", async () => {
+    const listeners = new Map<string, Set<EventListener>>();
+    const mockVv = {
+      height: 812,
+      offsetTop: 0,
+      addEventListener: (type: string, fn: EventListener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    const orig = Object.getOwnPropertyDescriptor(window, "visualViewport");
+    Object.defineProperty(window, "visualViewport", { value: mockVv, configurable: true });
+    try {
+      const fetch = vi.fn(async (url: string) =>
+        url === "/api/v1/vaults/panic-lock"
+          ? json(403, { error: { code: "step_up_required", message: "Step-up required" } })
+          : json(200, {
+              user: { id: "u1", username: "alice", display_name: "Alice", email: null, role: "admin", created_at: 1 },
+              passkeys: [],
+              mfa: { totp_enabled: true, recovery_codes_remaining: 5, require_strong_auth: false },
+              step_up_valid_until: null,
+            }),
+      );
+      const client = createApiClient({ fetch: fetch as unknown as typeof globalThis.fetch });
+      render(
+        <ApiProvider client={client}>
+          <StepUpProvider>
+            <PanicButton />
+          </StepUpProvider>
+        </ApiProvider>,
+      );
+      await userEvent.click(screen.getByRole("button", { name: /panic/i }));
+      const dialog = await screen.findByRole("dialog", { name: /confirm it’s you/i });
+      const overlay = dialog.parentElement as HTMLElement;
+      expect(overlay.style.height).toBe("812px");
+
+      // Simulate soft keyboard opening + alt-tabbing away and returning with a panned visualViewport.
+      await act(async () => {
+        mockVv.height = 420;
+        mockVv.offsetTop = 24;
+        for (const fn of listeners.get("resize") ?? []) fn(new Event("resize"));
+      });
+      expect(overlay.style.height).toBe("420px");
+      expect(overlay.style.top).toBe("24px");
+
+      await act(async () => {
+        mockVv.height = 400;
+        mockVv.offsetTop = 0;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(overlay.style.height).toBe("400px");
+      expect(overlay.style.top).toBe("0px");
+    } finally {
+      if (orig) Object.defineProperty(window, "visualViewport", orig);
+      else Reflect.deleteProperty(window, "visualViewport");
+    }
   });
 });
