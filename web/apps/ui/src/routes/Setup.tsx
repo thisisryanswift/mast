@@ -11,13 +11,20 @@ import { AuthLayout } from "./AuthLayout";
 
 const MIN_PASSWORD = 12;
 const USERNAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-type SetupField = "username" | "display_name" | "email" | "password" | "confirm";
+type SetupField = "setup_token" | "username" | "display_name" | "email" | "password" | "confirm";
 
 export function SetupPage() {
   const api = useApi();
   const auth = useAuth();
   const nav = useNavigate();
-  const [form, setForm] = useState({ username: "", display_name: "", email: "", password: "", confirm: "" });
+  const [form, setForm] = useState({
+    setup_token: "",
+    username: "",
+    display_name: "",
+    email: "",
+    password: "",
+    confirm: "",
+  });
   const [reveal, setReveal] = useState(false);
   const [invalidField, setInvalidField] = useState<SetupField | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -50,6 +57,8 @@ export function SetupPage() {
   if (auth.status.authenticated) return <Navigate to="/approvals" replace />;
   if (auth.status.initialized) return <Navigate to="/login" replace />;
 
+  const tokenRequired = auth.status.setup_token_required === true;
+
   const set = (k: SetupField) => (e: ChangeEvent<HTMLInputElement>) => {
     setForm((f) => ({ ...f, [k]: e.target.value }));
     if (error) setError(null);
@@ -64,6 +73,11 @@ export function SetupPage() {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
+    const setupToken = form.setup_token.trim();
+    if (tokenRequired && !setupToken) {
+      setInvalidField("setup_token");
+      return setError("Enter the setup token this server was started with.");
+    }
     const normalizedUsername = form.username.trim().toLowerCase();
     if (!USERNAME_RE.test(normalizedUsername)) {
       setInvalidField("username");
@@ -86,8 +100,9 @@ export function SetupPage() {
         display_name: form.display_name.trim() || normalizedUsername,
         email: form.email.trim() || undefined,
         password: form.password,
+        ...(tokenRequired && { setup_token: setupToken }),
       });
-      setForm((f) => ({ ...f, password: "", confirm: "" }));
+      setForm((f) => ({ ...f, setup_token: "", password: "", confirm: "" }));
       await auth.refresh();
       nav("/approvals", { replace: true });
     } catch (err) {
@@ -106,6 +121,25 @@ export function SetupPage() {
     >
       <form onSubmit={submit} noValidate className="flex flex-col gap-4">
         {error && <Alert tone="danger">{error}</Alert>}
+        {tokenRequired && (
+          <Field label="Setup token" hint="Proves that you run this server. Find it in the server's startup log or configuration.">
+            {(id) => (
+              <Input
+                id={id}
+                className="min-h-11 font-mono"
+                value={form.setup_token}
+                disabled={busy}
+                aria-invalid={invalidField === "setup_token" || undefined}
+                onChange={set("setup_token")}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                autoFocus
+                required
+              />
+            )}
+          </Field>
+        )}
         <Field label="Username" hint="Lowercase letters, digits, and dashes; starts with a letter or digit.">
           {(id) => (
             <Input
@@ -115,7 +149,7 @@ export function SetupPage() {
               aria-invalid={invalidField === "username" || undefined}
               onChange={set("username")}
               autoComplete="username"
-              autoFocus
+              autoFocus={!tokenRequired}
               required
             />
           )}

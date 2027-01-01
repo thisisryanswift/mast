@@ -13,13 +13,12 @@
 //!   transaction, or not at all. Most methods append the event themselves and say which. Where a
 //!   method stores only the row, a `*_with_audit` method does both, and request handlers use
 //!   that one. None of them is followed by [`AuditRepo::append_audit_event`].
-//! - Audited writes to invites, Vaults and their members, Services, Grants, Agents, Bundles,
-//!   Notification Channels, Passkeys, second factors and sessions also check again, in the same
-//!   transaction, that the User who makes them is enabled, and has the role or owns what they
-//!   change. Otherwise they are refused, changing nothing. This does not cover
-//!   [`UserRepo::admin_update_user`] and [`UserRepo::admin_reset_user_mfa`], whose callers check
-//!   the actor, nor accepting an invite, recording a wrong code, or recovery with `mast` on the
-//!   server itself, which knows no User.
+//! - Audited writes to Users, invites, Vaults and their members, Services, Grants, Agents,
+//!   Bundles, Notification Channels, Passkeys, second factors and sessions also check again, in
+//!   the same transaction, that the User who makes them is enabled, and has the role or owns what
+//!   they change. Otherwise they are refused, changing nothing. This does not cover initial setup,
+//!   accepting an invite, recording a wrong code, or recovery with `mast` on the server itself,
+//!   which knows no User.
 
 mod agents;
 mod approvals;

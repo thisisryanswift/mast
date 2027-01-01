@@ -94,14 +94,6 @@ pub async fn create(
         },
     )
     .await?;
-    // Not atomic yet: `vault_keys::create_vault` has stored the Vault and its key wrappers.
-    state
-        .audit(AuditRecord::VaultCreated {
-            actor: &auth.user.id,
-            vault: &vault,
-            member_pq_wrapped: pq_key.is_some(),
-        })
-        .await?;
     let dto = vault_dto(&state, &vault, &auth.user.id).await?;
     Ok((StatusCode::CREATED, Json(json!({ "vault": dto }))).into_response())
 }

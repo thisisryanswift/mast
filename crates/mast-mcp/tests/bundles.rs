@@ -249,6 +249,33 @@ async fn bundle_hides_ungranted_services_and_refuses_their_prefix_like_an_unknow
     );
 }
 
+/// A Bundle is a curated list, so what cannot be used is left out of it.
+#[tokio::test]
+async fn bundle_leaves_out_a_disabled_service() {
+    let fixture = Fixture::new().await;
+    grant_for(&fixture.store, &fixture.alice, &fixture.agent, &fixture.dns).await;
+    grant_for(
+        &fixture.store,
+        &fixture.bob,
+        &fixture.agent,
+        &fixture.billing,
+    )
+    .await;
+    let disabled = Service {
+        enabled: false,
+        ..fixture.billing.clone()
+    };
+    fixture.store.update_service(&disabled).await.unwrap();
+    let response = json_body(fixture.send(rpc("tools/list", json!({}))).await.unwrap()).await;
+    assert_eq!(tool_names(&response), ["dns__read", "dns__review"]);
+    let response = json_body(fixture.send(call("billing__read")).await.unwrap()).await;
+    assert_refusal(&response, "bundle_tool_not_found");
+    // Asked for by name, it is refused as disabled.
+    let direct = fixture.direct_billing(rpc("tools/list", json!({}))).await;
+    assert!(matches!(direct, Err(MastError::ServiceDisabled(_))));
+    assert!(fixture.upstream_calls.lock().await.is_empty());
+}
+
 #[tokio::test]
 async fn cross_user_grant_authorizes_bobs_service_and_routes_ask_to_bobs_vault() {
     let fixture = Fixture::new().await;

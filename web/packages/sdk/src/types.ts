@@ -90,6 +90,8 @@ export type AuthStatusDto = {
   authenticated: boolean;
   user: UserDto | null;
   step_up_valid_until: number | null;
+  /** Whether `setup` needs the server's `setup_token`. Older servers leave it out. */
+  setup_token_required?: boolean;
 };
 
 export type SetupRequest = {
@@ -97,6 +99,8 @@ export type SetupRequest = {
   display_name: string;
   email?: string;
   password: string;
+  /** Required while `AuthStatusDto.setup_token_required` is `true`. */
+  setup_token?: string;
 };
 export type SetupResponse = { user: UserDto; default_vault: VaultDto };
 export type LoginRequest = { username: string; password: string };

@@ -19,7 +19,7 @@ use http::header::{
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
 use mast_core::*;
-use mast_crypto::generate_agent_token;
+use mast_crypto::{Key256, derive_subkey, generate_agent_token};
 use mast_store::{AgentRepo, InboundOAuthRepo};
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -378,6 +378,9 @@ impl AuthorizeParams {
     }
 }
 
+/// Names the subkey of the host key that signs consents.
+const CONSENT_KEY_INFO: &[u8] = b"mast.v1.oauth-as.consent-hmac";
+
 const REDIRECT_MISMATCH: &str = "redirect_uri does not match a registered URI";
 
 /// Everything the consent page showed that the User's approval stands for, signed into the
@@ -390,7 +393,7 @@ struct Consent<'a> {
 }
 
 impl Consent<'_> {
-    fn sign(&self, key: &[u8]) -> String {
+    fn message(&self) -> Vec<u8> {
         let mut message = b"mast-oauth-consent-v3\0".to_vec();
         for part in [
             self.session_hash,
@@ -403,11 +406,17 @@ impl Consent<'_> {
             message.extend((part.len() as u64).to_be_bytes());
             message.extend(part);
         }
-        URL_SAFE_NO_PAD.encode(mast_jit::hmac_sha512(key, &message))
+        message
     }
 
-    fn verify(&self, key: &[u8], token: &str, now: i64) -> bool {
-        constant_time_eq(token.as_bytes(), self.sign(key).as_bytes()) && self.expires_at > now
+    /// Signs with a subkey: the host key itself seals Vault Keys and other secrets.
+    fn sign(&self, host_key: &Key256) -> String {
+        let key = derive_subkey(host_key, CONSENT_KEY_INFO);
+        URL_SAFE_NO_PAD.encode(mast_jit::hmac_sha512(key.as_bytes(), &self.message()))
+    }
+
+    fn verify(&self, host_key: &Key256, token: &str, now: i64) -> bool {
+        constant_time_eq(token.as_bytes(), self.sign(host_key).as_bytes()) && self.expires_at > now
     }
 }
 
@@ -664,7 +673,7 @@ pub async fn authorize_page(
             hidden("scope", request.scope.as_deref().unwrap_or("")),
             hidden("client_name", &client.client_name),
             hidden("consent_expires_at", &consent.expires_at.to_string()),
-            hidden("csrf_token", &consent.sign(state.host_key.as_bytes())),
+            hidden("csrf_token", &consent.sign(&state.host_key)),
         ]
         .concat(),
         options = options,
@@ -772,7 +781,7 @@ pub async fn authorize_decision(
     };
     let token = field(&params, "csrf_token").unwrap_or_default();
     // A registered client cannot change, so its JSON callers need no consent token.
-    if !(consent.verify(state.host_key.as_bytes(), token, now_ms())
+    if !(consent.verify(&state.host_key, token, now_ms())
         || (has_csrf_header && registered.is_some()))
     {
         let retry_href = authorize_query_from_params(&request);
@@ -1034,12 +1043,19 @@ mod tests {
             request,
             expires_at,
         };
-        let token = consent(&shown, "App", b"session", 100).sign(b"key");
+        let (key, other_key) = (Key256::from_bytes([1; 32]), Key256::from_bytes([2; 32]));
+        let token = consent(&shown, "App", b"session", 100).sign(&key);
         let valid = consent(&shown, "App", b"session", 100);
-        assert!(valid.verify(b"key", &token, 99));
-        assert!(!valid.verify(b"key", &token, 100), "expired");
-        assert!(!valid.verify(b"other key", &token, 99));
-        assert!(!valid.verify(b"key", "", 99));
+        assert!(valid.verify(&key, &token, 99));
+        assert!(!valid.verify(&key, &token, 100), "expired");
+        assert!(!valid.verify(&other_key, &token, 99));
+        assert!(!valid.verify(&key, "", 99));
+        // What is signed is authenticated by the consent subkey, and not by the host key.
+        let signed = URL_SAFE_NO_PAD.decode(&token).unwrap();
+        let message = valid.message();
+        let subkey = derive_subkey(&key, b"mast.v1.oauth-as.consent-hmac");
+        assert_eq!(signed, mast_jit::hmac_sha512(subkey.as_bytes(), &message));
+        assert_ne!(signed, mast_jit::hmac_sha512(key.as_bytes(), &message));
         for other in [
             consent(
                 &request("https://b.test/client.json", uri, &a),
@@ -1058,7 +1074,7 @@ mod tests {
             consent(&shown, "App", b"sessiom", 100),
             consent(&shown, "App", b"session", 101),
         ] {
-            assert!(!other.verify(b"key", &token, 99));
+            assert!(!other.verify(&key, &token, 99));
         }
     }
 

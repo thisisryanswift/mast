@@ -13,8 +13,20 @@ pub struct ReencryptedCredential {
 
 #[async_trait]
 pub trait VaultRepo: Send + Sync {
-    /// The Vault and its owner's membership, without an Audit Event.
+    /// The Vault and its owner's membership, without key wrappers or an Audit Event. Users
+    /// create Vaults through [`Self::create_vault_with_audit`].
     async fn create_vault(&self, vault: &Vault) -> MastResult<()>;
+    /// Stores a Vault that `vault.owner_user_id` creates, their membership and its first key
+    /// wrappers, and appends `vault.created`, all in one `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Changes nothing if it fails: with `Forbidden` if the User is disabled, `Conflict` if they
+    /// have a Vault with that slug, or `Validation` if there is no wrapper or one is not for the
+    /// Vault and its `kek_version`.
+    async fn create_vault_with_audit(
+        &self,
+        vault: &Vault,
+        wrappers: &[VaultKeyWrapper],
+    ) -> MastResult<()>;
     async fn get_vault_by_id(&self, id: &VaultId) -> MastResult<Option<Vault>>;
     async fn get_vault_by_owner_slug(
         &self,

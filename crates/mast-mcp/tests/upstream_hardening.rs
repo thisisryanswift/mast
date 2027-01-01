@@ -646,8 +646,7 @@ async fn the_retry_after_a_refresh_needs_unchanged_access() {
                 "token" | "grant" if sync => error.is_none(),
                 "token" => matches!(error, Some(MastError::Unauthorized(_))),
                 "grant" => matches!(error, Some(MastError::Forbidden(_))),
-                "disabled" if sync => matches!(error, Some(MastError::NotFound(_))),
-                "disabled" => matches!(error, Some(MastError::Forbidden(_))),
+                "disabled" => matches!(error, Some(MastError::ServiceDisabled(_))),
                 "credential deleted" => matches!(error, Some(MastError::UpstreamAuth(_))),
                 _ => matches!(error, Some(MastError::Conflict(_))),
             };
@@ -949,6 +948,7 @@ async fn an_open_stream_ends_when_access_does() {
                     "token" | "agent" => matches!(result, Err(MastError::Unauthorized(_))),
                     "vault" => matches!(result, Err(MastError::VaultLocked(_))),
                     "url" | "egress" => matches!(result, Err(MastError::Conflict(_))),
+                    "disabled" => matches!(result, Err(MastError::ServiceDisabled(_))),
                     _ => matches!(result, Err(MastError::Forbidden(_))),
                 },
                 "{change}, legacy {legacy}: {result:?}"

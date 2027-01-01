@@ -58,8 +58,8 @@ pub struct NewVault<'a> {
 }
 
 /// Creates a Vault with a fresh 256-bit Vault Key, wraps it per lock policy
-/// (`auto_unlock` → host-sealed, `ram_locked` → Argon2id master password), and
-/// unlocks it into the keyring.
+/// (`auto_unlock` → host-sealed, `ram_locked` → Argon2id master password), stores
+/// both together with their Audit Event, and then unlocks it into the keyring.
 pub async fn create_vault<S: Store + ?Sized>(
     store: &S,
     host_key: &Key256,
@@ -147,13 +147,7 @@ pub async fn create_vault<S: Store + ?Sized>(
             }
         }
     }
-    store.create_vault(&vault).await?;
-    for wrapper in &wrappers {
-        if let Err(error) = store.add_vault_key_wrapper(wrapper).await {
-            let _ = store.delete_vault(&vault.id).await;
-            return Err(error);
-        }
-    }
+    store.create_vault_with_audit(&vault, &wrappers).await?;
     keyring.unlock(&vault, vault_key);
     Ok(vault)
 }
@@ -286,8 +280,7 @@ pub async fn ensure_user_pq_key<S: Store + ?Sized>(
         return Ok(false);
     }
     let key = new_user_pq_key(user_id, account_password, now_ms)?;
-    store.upsert_user_pq_key(&key).await?;
-    Ok(true)
+    store.insert_user_pq_key_if_absent(&key).await
 }
 
 /// Unwraps the Vault Key with the master password. Wrong passwords yield `Unauthorized`.
@@ -317,8 +310,9 @@ pub struct AdminBootstrap<'a> {
     pub password: &'a SecretString,
 }
 
-/// First-run setup: admin User + default `personal` auto-unlock Vault + audit trail.
-/// Fails with `Conflict` once any User exists.
+/// First-run setup: admin User + default `personal` auto-unlock Vault + Audit Event, all
+/// stored together. Fails with `Conflict` once any User exists, which the store checks again
+/// under its write lock, so of several concurrent setups only one succeeds.
 pub async fn bootstrap_admin<S: Store + ?Sized>(
     store: &S,
     host_key: &Key256,
@@ -379,14 +373,5 @@ pub async fn bootstrap_admin<S: Store + ?Sized>(
         .bootstrap_initial_admin(&user, &vault, &wrapper)
         .await?;
     keyring.unlock(&vault, vault_key);
-    store
-        .append_audit_event(
-            AuditRecord::SetupCompleted {
-                admin: &user,
-                vault: &vault,
-            }
-            .at(now_ms()),
-        )
-        .await?;
     Ok((user, vault))
 }

@@ -943,7 +943,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             }
         };
         for channel in channels.into_iter().filter(|c| c.enabled) {
-            let config = match decrypt_channel_config(&self.config.channel_enc_key, &channel) {
+            let mut config = match decrypt_channel_config(&self.config.channel_enc_key, &channel) {
                 Ok(config) => config,
                 Err(error) => {
                     tracing::warn!(channel_id = %channel.id, %error, "undecryptable notification channel");
@@ -1010,8 +1010,12 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 if alert.expires_at <= mast_core::now_ms() {
                     return;
                 }
+                let sent = match config.revoke_stale_egress(&*store, &user_id).await {
+                    Ok(()) => dispatcher.send(&config, &alert).await,
+                    Err(error) => Err(error),
+                };
                 // Neither the log nor the Audit Event quotes the dispatcher.
-                let failure = match dispatcher.send(&config, &alert).await {
+                let failure = match sent {
                     Ok(result) if result.delivered => None,
                     Ok(result) => Some(
                         result

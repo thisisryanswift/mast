@@ -38,7 +38,9 @@ impl Verdict {
         match result {
             Ok((status, _)) => Self::from_status(status),
             Err(MastError::Unauthorized(_)) => Self::Unauthenticated,
-            Err(MastError::Forbidden(_) | MastError::NotFound(_)) => Self::Unauthorized,
+            Err(
+                MastError::Forbidden(_) | MastError::ServiceDisabled(_) | MastError::NotFound(_),
+            ) => Self::Unauthorized,
             Err(error) => panic!("unexpected error {error:?}"),
         }
     }
@@ -459,6 +461,37 @@ async fn every_surface_refuses_an_ineffective_grant() {
     .await;
 }
 
+/// Who has no Grant is not told more than that, and a foreign Service does not exist for them.
+#[tokio::test]
+async fn the_mcp_route_reports_a_disabled_service_only_to_a_granted_agent() {
+    let upstream = upstream().await;
+    for (granted, enabled, status, code) in [
+        (true, false, 403, "service_disabled"),
+        (false, false, 404, "not_found"),
+        (false, true, 404, "not_found"),
+    ] {
+        let mut rows = Rows::new(&upstream);
+        rows.services[0].enabled = enabled;
+        if !granted {
+            rows.grants[0].revoked_at = Some(now_ms() - 1);
+        }
+        let surfaces = Surfaces::serve(&rows).await;
+        for path in ["/mcp/team/mcp", "/mcp/u/bob/team/mcp"] {
+            let reply = reqwest::Client::new()
+                .post(format!("{}{path}", surfaces.base))
+                .bearer_auth(&rows.presented)
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+                .send()
+                .await
+                .unwrap();
+            let context = format!("{path}, granted {granted}, enabled {enabled}");
+            assert_eq!(reply.status(), status, "{context}");
+            let body: serde_json::Value = reply.json().await.unwrap();
+            assert_eq!(body["error"]["code"], code, "{context}");
+        }
+    }
+}
+
 /// The Agent's owner stays enabled and the granter stays an editor throughout.
 #[tokio::test]
 async fn every_surface_refuses_a_grant_while_its_granter_is_disabled() {
@@ -466,6 +499,11 @@ async fn every_surface_refuses_a_grant_while_its_granter_is_disabled() {
     rows.carol_role = Some(VaultMemberRole::Editor);
     rows.granted_by(&rows.carol.id.clone());
     let surfaces = Surfaces::serve(&rows).await;
+    let admin = User {
+        role: UserRole::Admin,
+        ..user("root", now_ms())
+    };
+    surfaces.state.store.create_user(&admin).await.unwrap();
     for (disabled, expected) in [
         (false, Verdict::Allowed),
         (true, Verdict::Unauthorized),
@@ -476,7 +514,7 @@ async fn every_surface_refuses_a_grant_while_its_granter_is_disabled() {
             ..Default::default()
         };
         let store = &surfaces.state.store;
-        let updated = store.admin_update_user(&rows.carol.id, &rows.bob.id, patch, now_ms());
+        let updated = store.admin_update_user(&rows.carol.id, &admin.id, patch, now_ms());
         updated.await.unwrap();
         for (surface, verdict) in surfaces.verdicts(&rows).await {
             assert_eq!(

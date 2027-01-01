@@ -19,6 +19,8 @@ pub struct RecordingDispatcher {
     pub sent: Mutex<Vec<(NotificationChannelKind, ApprovalAlert)>>,
     /// ntfy topic of every recorded alert, identifying the receiving channel.
     pub topics: Mutex<Vec<String>>,
+    /// What each recorded alert was allowed to connect to besides public addresses.
+    pub egress: Mutex<Vec<ChannelEgress>>,
 }
 
 impl RecordingDispatcher {
@@ -48,6 +50,7 @@ impl NotificationDispatcher for RecordingDispatcher {
         if let ChannelConfig::Ntfy { topic, .. } = config {
             self.topics.lock().unwrap().push(topic.clone());
         }
+        self.egress.lock().unwrap().push(config.egress().clone());
         self.sent
             .lock()
             .unwrap()
@@ -290,12 +293,19 @@ impl Harness {
     }
 
     pub async fn add_channel(&self, config: ChannelConfig) -> NotificationChannel {
+        self.add_channel_for(&self.user.id, config).await
+    }
+
+    pub async fn add_channel_for(
+        &self,
+        user_id: &UserId,
+        config: ChannelConfig,
+    ) -> NotificationChannel {
         let id = NotificationChannelId::new();
         let channel = NotificationChannel {
-            config_enc: encrypt_channel_config(&self.channel_key, &id, &self.user.id, &config)
-                .unwrap(),
+            config_enc: encrypt_channel_config(&self.channel_key, &id, user_id, &config).unwrap(),
             id,
-            user_id: self.user.id.clone(),
+            user_id: user_id.clone(),
             kind: config.kind(),
             display_name: "phone".into(),
             enabled: true,

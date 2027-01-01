@@ -473,7 +473,10 @@ pub async fn test(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let channel = owned_channel(&state, &auth, &id).await?;
-    let config = decrypt_channel_config(&state.host_key, &channel)?;
+    let mut config = decrypt_channel_config(&state.host_key, &channel)?;
+    config
+        .revoke_stale_egress(&*state.store, &channel.user_id)
+        .await?;
     let result = test_channel(&*state.dispatcher, &config, &state.public_base_url).await;
     Ok(Json(
         json!({ "delivered": result.delivered, "detail": result.detail }),

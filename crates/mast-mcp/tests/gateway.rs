@@ -2158,6 +2158,95 @@ async fn a_held_call_is_refused_if_egress_was_narrowed_meanwhile() {
     assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn only_an_agent_with_an_active_grant_learns_that_a_service_is_disabled() {
+    let fixture = Fixture::new().await;
+    let (_, stranger) = create_agent(&fixture.store, &fixture.user, "stranger").await;
+    let mut lapsed = Vec::new();
+    for (slug, revoked_at, expires_at) in [
+        ("revoked", Some(now_ms() - 1), None),
+        ("expired", None, Some(now_ms() - 1)),
+    ] {
+        let (agent, token) = create_agent(&fixture.store, &fixture.user, slug).await;
+        let grant = grant_for(&fixture.store, &fixture.user, &agent, &fixture.service).await;
+        let ended = Grant {
+            revoked_at,
+            expires_at,
+            ..grant
+        };
+        fixture.store.update_grant(&ended).await.unwrap();
+        lapsed.push(token);
+    }
+    let gateway = &fixture.gateway;
+    // Every way into the gateway, with the message of its refusal.
+    let refusals = async |token: &SecretString| {
+        let request = |method, body| fixture.request_for(method, body, &fixture.service, token);
+        let list = || rpc(1, "tools/list", json!({}));
+        [
+            gateway
+                .handle_streamable_http(request(Method::POST, list()))
+                .await,
+            gateway
+                .handle_streamable_http(request(Method::POST, tool_call("read")))
+                .await,
+            gateway
+                .handle_streamable_http(request(Method::GET, Value::Null))
+                .await,
+            gateway
+                .handle_legacy_sse_connect(request(Method::GET, Value::Null))
+                .await,
+            gateway
+                .handle_legacy_sse_message(request(Method::POST, list()), "unknown")
+                .await,
+        ]
+        .map(|result| result.err().expect("refused"))
+    };
+    let save = async |enabled, service_kind| {
+        let service = Service {
+            enabled,
+            service_kind,
+            ..fixture.service.clone()
+        };
+        fixture.store.update_service(&service).await.unwrap();
+        service
+    };
+
+    // Without a Grant, a disabled Service is refused exactly like an enabled one.
+    for enabled in [true, false] {
+        save(enabled, ServiceKind::McpRemote).await;
+        for token in lapsed.iter().chain([&stranger]) {
+            for error in refusals(token).await {
+                assert!(
+                    matches!(&error, MastError::Forbidden(m) if m == "No active Grant"),
+                    "enabled {enabled}: {error:?}"
+                );
+            }
+        }
+    }
+    for error in refusals(&fixture.token).await {
+        assert!(
+            matches!(&error, MastError::ServiceDisabled(m) if m == "Service is disabled"),
+            "{error:?}"
+        );
+    }
+    let disabled = save(false, ServiceKind::McpRemote).await;
+    let synced = gateway.sync_service_tools(&disabled, now_ms()).await;
+    assert!(matches!(synced, Err(MastError::ServiceDisabled(_))));
+
+    // What is no MCP Service does not exist here, disabled or not.
+    for enabled in [true, false] {
+        let other = save(enabled, ServiceKind::HttpUpstream).await;
+        for token in [&fixture.token, &stranger] {
+            for error in refusals(token).await {
+                assert!(matches!(error, MastError::NotFound(_)), "{error:?}");
+            }
+        }
+        let synced = gateway.sync_service_tools(&other, now_ms()).await;
+        assert!(matches!(synced, Err(MastError::NotFound(_))));
+    }
+    assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
+}
+
 /// The caller read the Service before an Admin changed it.
 #[tokio::test]
 async fn oauth_uses_the_saved_service_not_the_callers_snapshot() {

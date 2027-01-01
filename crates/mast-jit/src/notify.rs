@@ -12,12 +12,13 @@ use async_trait::async_trait;
 use ipnet::IpNet;
 use mast_core::{
     ChannelTargetPreview, MastError, MastResult, NotificationChannel, NotificationChannelId,
-    NotificationChannelKind, SecretString, UserId,
+    NotificationChannelKind, SecretString, UserId, UserRole,
 };
 use mast_crypto::Key256;
 use mast_egress::{
     EgressClientPool, EgressPolicy, EgressTimeouts, GuardedRequest, check_url_literal,
 };
+use mast_store::UserRepo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha512};
@@ -86,7 +87,8 @@ pub struct DeliveryResult {
 }
 
 /// Exceptions to the public-addresses-only egress rule for one channel, for example a
-/// self-hosted ntfy server on a LAN. Only an Admin may set any; the API enforces that.
+/// self-hosted ntfy server on a LAN. Only an Admin may set any; the API enforces that. They
+/// hold only as long as the channel's owner is one, see [`ChannelConfig::revoke_stale_egress`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelEgress {
@@ -164,6 +166,33 @@ impl ChannelConfig {
     }
 
     pub fn egress(&self) -> &ChannelEgress {
+        match self {
+            Self::Ntfy { egress, .. }
+            | Self::Matrix { egress, .. }
+            | Self::Slack { egress, .. }
+            | Self::Webhook { egress, .. } => egress,
+        }
+    }
+
+    /// Drops the egress exceptions unless `owner`, whose channel this is, is an enabled Admin
+    /// now. Whoever was demoted or disabled can then still deliver to public addresses, but
+    /// private ones are refused. Call this right before each delivery.
+    pub async fn revoke_stale_egress<S: UserRepo + ?Sized>(
+        &mut self,
+        store: &S,
+        owner: &UserId,
+    ) -> MastResult<()> {
+        if self.egress() == &ChannelEgress::default() {
+            return Ok(());
+        }
+        let owner = store.get_user_by_id(owner).await?;
+        if !owner.is_some_and(|u| u.role == UserRole::Admin && u.disabled_at.is_none()) {
+            *self.egress_mut() = ChannelEgress::default();
+        }
+        Ok(())
+    }
+
+    fn egress_mut(&mut self) -> &mut ChannelEgress {
         match self {
             Self::Ntfy { egress, .. }
             | Self::Matrix { egress, .. }

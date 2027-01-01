@@ -393,8 +393,12 @@ async fn an_issuance_that_races_a_disable_comes_before_it_or_stores_nothing() {
             disabled: Some(true),
             ..Default::default()
         };
-        let admin = UserId::new();
-        s.admin_update_user(&f.user.id, &admin, patch, T0)
+        let admin = User {
+            role: UserRole::Admin,
+            ..user("root")
+        };
+        s.create_user(&admin).await.unwrap();
+        s.admin_update_user(&f.user.id, &admin.id, patch, T0)
             .await
             .unwrap();
         let mut issued = 0;

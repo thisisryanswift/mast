@@ -11,7 +11,7 @@ use axum::routing::post;
 use common::*;
 use mast_core::*;
 use mast_jit::*;
-use mast_store::{ApprovalActionTokenRepo, ApprovalRepo, AuditRepo};
+use mast_store::{AdminUserPatch, ApprovalActionTokenRepo, ApprovalRepo, AuditRepo, UserRepo};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -675,6 +675,105 @@ async fn private_targets_are_refused_unless_the_channel_opts_in() {
         got.iter()
             .all(|c| header(c, "User-Agent").starts_with("mast/"))
     );
+}
+
+/// An editor with an Admin's egress exceptions on their channel, and what became of them since.
+const OWNERS: [(&str, Option<UserRole>, bool); 3] = [
+    ("still an Admin", None, false),
+    ("demoted", Some(UserRole::Member), false),
+    ("disabled", None, true),
+];
+
+async fn channel_owner(
+    h: &Harness,
+    config: ChannelConfig,
+    role: Option<UserRole>,
+    disabled: bool,
+) -> UserId {
+    let carol = h.add_member("carol", VaultMemberRole::Editor).await.id;
+    let update = async |role, disabled| {
+        let patch = AdminUserPatch {
+            role,
+            disabled,
+            ..Default::default()
+        };
+        let updated = h
+            .store
+            .admin_update_user(&carol, &h.user.id, patch, now_ms());
+        updated.await.unwrap();
+    };
+    update(Some(UserRole::Admin), None).await;
+    h.add_channel_for(&carol, config).await;
+    update(role, disabled.then_some(true)).await;
+    carol
+}
+
+#[tokio::test]
+async fn egress_exceptions_end_when_the_channel_owner_is_no_enabled_admin() {
+    for (name, role, disabled) in OWNERS {
+        for egress in [
+            loopback(),
+            ChannelEgress {
+                allow_cidrs: vec!["127.0.0.0/8".into()],
+                allow_loopback: false,
+            },
+        ] {
+            let (base, inbox) = mock_receiver().await;
+            let dispatcher = Arc::new(HttpNotificationDispatcher::new().unwrap());
+            let h = harness_with(Options::default(), Some(dispatcher)).await;
+            let config = ChannelConfig::Webhook {
+                url: format!("{base}/hook"),
+                signing_secret: None,
+                egress,
+            };
+            let carol = channel_owner(&h, config, role, disabled).await;
+            h.pending_ticket("delete_dns", json!({})).await;
+            if role.is_none() && !disabled {
+                wait_for(&inbox, 1).await;
+                continue;
+            }
+            // The refusal is on record, so the delivery is over.
+            let mut failed = None;
+            for _ in 0..400 {
+                let events = h.store.list_all_audit_events_ordered().await.unwrap();
+                failed = events
+                    .into_iter()
+                    .find(|e| e.event_type == "notification.delivery_failed");
+                if failed.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let failed = failed.expect("the refused delivery is audited");
+            assert_eq!(failed.owner_user_id, Some(carol), "{name}");
+            let told = format!("{} {}", failed.reason, failed.sanitized_meta_json);
+            assert!(told.contains("blocked by the egress policy"), "{told}");
+            assert!(inbox.lock().unwrap().is_empty(), "{name}");
+        }
+    }
+}
+
+/// The channel itself goes on: only what an Admin had opened is closed.
+#[tokio::test]
+async fn a_former_admins_channel_still_delivers_to_public_addresses() {
+    for (name, role, disabled) in OWNERS {
+        let h = harness(Options::default()).await;
+        let config = ChannelConfig::Webhook {
+            url: "https://hooks.example.test/mast".into(),
+            signing_secret: None,
+            egress: loopback(),
+        };
+        channel_owner(&h, config, role, disabled).await;
+        h.pending_ticket("delete_dns", json!({})).await;
+        h.dispatcher.wait_for(1).await;
+        let admin = role.is_none() && !disabled;
+        let expected = if admin {
+            loopback()
+        } else {
+            ChannelEgress::default()
+        };
+        assert_eq!(*h.dispatcher.egress.lock().unwrap(), [expected], "{name}");
+    }
 }
 
 #[test]

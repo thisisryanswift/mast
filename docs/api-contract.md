@@ -30,11 +30,15 @@ Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-ser
   `{ "status": "ok", "version": "1.0.0", "pq_tls_enabled": true }`
 
 - `GET /api/v1/auth/status` → `200 OK`
-  `{ "initialized": boolean, "authenticated": boolean, "user": UserDto | null, "step_up_valid_until": number | null }`
+  `{ "initialized": boolean, "authenticated": boolean, "user": UserDto | null, "step_up_valid_until": number | null, "setup_token_required": boolean }`
+  `setup_token_required` is `true` only while `initialized` is `false` and the server was started with a setup token.
 
 - `POST /api/v1/auth/setup` (only when `initialized == false`)
-  Body: `{ "username": string, "display_name": string, "email"?: string, "password": string }`
+  Body: `{ "username": string, "display_name": string, "email"?: string, "password": string, "setup_token"?: string }`
   Response `201 Created`: `{ "user": UserDto, "default_vault": VaultDto }` (sets `mast_session` cookie with fresh step-up)
+  - Creates the first admin User, their default Vault and its key wrapper, and writes an `auth.setup` Audit Event, all in one transaction. Of several requests at once, one succeeds.
+  - While `setup_token_required` is `true`, `setup_token` has to be the server's setup token: `403 forbidden` if it is missing or wrong, and `429 rate_limited` after 20 attempts per minute from all clients together, right ones included. Otherwise it is ignored.
+  - `409 conflict`: MAST is already initialized. A setup token is then good for nothing.
 
 - `POST /api/v1/auth/login`
   Body: `{ "username": string, "password": string }`
@@ -230,7 +234,7 @@ type VaultDto = {
 - `GET /oauth/callback?code=...&state=...&iss=...` → Completes PKCE exchange, stores encrypted OAuth tokens, redirects browser to `/vaults/:vaultSlug/services?oauth=connected&service=:serviceSlug` (or `/vaults/:vaultSlug/services?oauth=error&reason=:code` / `/vaults?oauth=error&reason=:code` on failure).
 - `POST /api/v1/services/:id/tools/sync` → `{ "service": ServiceDto, "tools": DiscoveredToolDto[], "changes": ToolCatalogChanges }`
   - `changes` compares the new catalog with the cached one and is recorded in the `service.tools_synced` Audit Event. A Policy Rule for a changed tool still applies.
-  - `409 conflict` if, while the tools were being fetched, the Service's configuration changed (they may be another endpoint's) or another sync finished (they may be older). The cached catalog is left alone; sync again.
+  - `409 conflict` if, while the tools were being fetched, the Service's configuration changed (they may be another endpoint's) or another sync finished (they may be older). The cached catalog is left alone; sync again. `403` with `error.code = "service_disabled"` for a disabled Service.
   - `502 upstream_auth_failed` if the Service has no usable Credential or the upstream refuses it.
   - `502` if a tool name repeats on any page, or the catalog exceeds 2000 tools or 16 MiB. The cached catalog is then kept.
 - `GET /api/v1/services/:id/presets` (optional `?preset=...&grant_id=...`) → `ServicePresetsResponse`
@@ -558,6 +562,7 @@ type GrantDto = {
   Body: `{ "kind": "ntfy" | "matrix" | "slack" | "webhook", "display_name": string, "config": Record<string, unknown>, "enabled"?: boolean }`
   Response `201 Created`: `{ "channel": NotificationChannelDto }`
   `config` also accepts `allowed_cidrs?: string[]` (alias `allow_cidrs`) and `allow_loopback?: boolean` for every kind. Channels reach public addresses only unless these allow more, and only an Admin may set them (`403`). A private or loopback IP literal they do not allow is refused with `403` (`error.code = "egress_forbidden"`); a hostname is checked on each delivery and `/test`, against the addresses it resolves to.
+  These exceptions hold only while the channel's owner is an enabled Admin, which MAST checks again before each delivery and `/test`. After a demotion the channel stays as it is and still delivers to public addresses, but private and loopback ones are refused (`delivered: false` from `/test`, a `notification.delivery_failed` Audit Event for an alert).
 - `PATCH /api/v1/notifications/channels/:id` (step-up required)
   Body: `{ "display_name"?: string, "enabled"?: boolean, "config"?: Record<string, unknown> }` (at least one field required; unknown top-level or `config` fields rejected with `422`).
   Response `200 OK`: `{ "channel": NotificationChannelDto }`
@@ -701,6 +706,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - `GET /mcp/:vault/:service/sse` & `POST /mcp/:vault/:service/messages` (legacy SSE)
 - `POST | GET | DELETE /mcp/u/:username/:vault/:service`, with `GET .../sse` and `POST .../messages` (explicit multi-user disambiguation)
 - **Capabilities:** a tool's capability is its name, a prompt's is `prompt:<name>` and a resource's is `resource:<uri>`. Tools whose own name starts with `prompt:` or `resource:` are left out of `tools/list` and refused by `tools/call`, so a rule for a prompt or resource can never authorize a tool.
+- **Disabled Services:** an Agent with an active Grant on a disabled MCP Service gets `403` with `error.code = "service_disabled"`, and an open event stream ends. Without an active Grant, the answer is the same as for an enabled Service: `403 forbidden` in a Vault of the Agent's owner, `404` in any other. A Service that is no `mcp_remote` is `404`. Bundles leave disabled Services out of `tools/list` and refuse their tools like unknown ones. A call that was waiting for approval when its Service was disabled is refused with `403 forbidden`.
 - **Upstream responses:** `2xx` bodies are passed on. For anything else the upstream's body is discarded, because error pages can repeat the injected Credential:
   - `401`, `403` and `407` (after one refresh and retry for OAuth) → `502 upstream_auth_failed`; `3xx` → `502 internal_error`. Redirects are never followed.
   - Other `4xx` and `5xx` keep their status with a generic JSON error, including `404` for a lost session and `405` for an unsupported `GET` or `DELETE`. A `Retry-After` in seconds is kept on `429` and `503`.
@@ -766,7 +772,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
     - Without a session, `GET` checks only the syntax of the request (`400`), then redirects to `/login`. It never looks up the client or sends an outbound request.
     - The document is fetched from public addresses only: no redirects, `200` only, at most 5 KiB, 10 seconds, and 20 fetches per User and minute (`429`). It must repeat the exact `client_id`, have a `client_name` of 1-128 characters, list 1-10 valid `redirect_uris`, and have no secret. If present, `token_endpoint_auth_method` and every entry of `token_endpoint_auth_methods_supported` must be `none`, `grant_types` must include `authorization_code`, and `response_types` must include `code`. Anything else is `400 invalid_client`. Valid documents are reused for their `max-age` less `Age`, at most 60 minutes (5 minutes without a `max-age`; never with `no-store`, `no-cache`, `private` or an invalid `max-age`); failures are never cached. A document that may not be reused is not cached: approving it keeps only a temporary client row with its `client_id` until the authorization code is used or expires (the authorization code and `oauth.inbound_authorized` Audit Event also retain the approved `client_name`). Expired documents are deleted once no code refers to them.
     - `redirect_uri` must match exactly, except that `http://127.0.0.1` and `http://[::1]` match on any port (RFC 8252 §7.3). `localhost` does not.
-    - The consent page shows the host of a metadata document `client_id`. Its `csrf_token` signs the session, `client_id`, `client_name`, `redirect_uri`, `code_challenge` and `consent_expires_at` (one hour), all of which the form carries. `POST` relies on them alone for a metadata document client, never fetches the document again, and returns `403` if they differ or have expired. JSON callers with `X-MAST-CSRF: 1` may omit the token for registered clients only.
+    - The consent page shows the host of a metadata document `client_id`. Its `csrf_token` signs the session, `client_id`, `client_name`, `redirect_uri`, `code_challenge` and `consent_expires_at` (one hour), all of which the form carries, with a key derived from the host key for this purpose alone (HKDF-SHA512). `POST` relies on them alone for a metadata document client, never fetches the document again, and returns `403` if they differ or have expired. JSON callers with `X-MAST-CSRF: 1` may omit the token for registered clients only.
     - The redirect carries `code`, `state` and `iss` (MAST's issuer, RFC 9207).
   - `POST /oauth2/token` (`grant_type=authorization_code`) → verifies PKCE `code_verifier`, mints a real revocable opaque 256-bit `mast_ag_...` token stored hashed in `agent_tokens` and labelled with the client name the User approved, and returns `{ "access_token", "token_type": "Bearer", "expires_in": 86400 }`. Clients are public: a request with an `Authorization` header (`401`), `client_secret`, `client_assertion` or `client_assertion_type` (`400`) fails with `invalid_client` and does not use up the code.
 
@@ -863,7 +869,7 @@ type BundleDto = {
     Response `200 OK`: `{ "vault": VaultDto, "kek_version": number, "reencrypted_credentials": number }`
   - `POST /api/v1/vaults/:id/unlock`: `409 conflict` if the Vault Key was rotated while the unlock was in progress (retry); any member of a `ram_locked` Vault unlocks it using **their own account password** (unwrapping their `user_pq_wrapped` wrapper via `user_pq_keys`) OR (for legacy personal vaults) the vault master password.
     The password travels in the existing `master_password` field. The same rules, including the `409`, apply to `vault_master_password` on `POST /api/v1/approvals/:id/decide` (Unlock & Approve), which then leaves the request undecided. A member with their own wrapper cannot use the master password unless they are the Vault's `owner_user_id`.
-  - Every User receives a hybrid PQ keypair on `auth/setup`, `auth/register`, `mast init`, or (lazily) their next password `auth/login`. A `ram_locked` Vault created by a User with a PQ key gets a `user_pq_wrapped` wrapper for them, so `master_password` becomes optional on `POST /api/v1/vaults`.
+  - Every User receives a hybrid PQ keypair on `auth/setup`, `auth/register`, `mast init`, or (lazily) their next password `auth/login`, which writes an `auth.pq_key_created` Audit Event in the same transaction. A `ram_locked` Vault created by a User with a PQ key gets a `user_pq_wrapped` wrapper for them, so `master_password` becomes optional on `POST /api/v1/vaults`.
   - `POST /api/v1/vaults/:id/members` → `404` unknown/disabled user, `409 conflict` if already a member (use `PATCH`), `423 vault_locked` if a `ram_locked` Vault is locked, `422 validation_error` if the target has no PQ key yet.
   - `rotate-key` returns `409 conflict` and changes nothing if a Credential changed while it ran (for example an OAuth token refresh); retry it.
   - `rotate-key` on a `ram_locked` Vault re-wraps for every current member with a PQ key (`422` if none); legacy master-password wrappers and Recovery Kits are bound to the old `kek_version` and stop working — export a new Recovery Kit afterwards.

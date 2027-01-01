@@ -63,3 +63,33 @@ fn host_key_is_persistent_and_rejects_wrong_length() {
     assert!(load_or_create_host_key(&path).is_err());
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn subkeys_follow_rfc_5869_and_are_separated_by_purpose() {
+    let master = Key256::from_bytes(std::array::from_fn(|n| n as u8));
+    let derive = |info: &[u8]| hex::encode(derive_subkey(&master, info).as_bytes());
+    // Computed with another implementation: HMAC-SHA512 with a zero salt, then one block.
+    for (info, expected) in [
+        (
+            &b"mast.v1.oauth-as.consent-hmac"[..],
+            "10282b844c89ffaf0c30793683c49a028c2049d018efeded34fc52c041d12283",
+        ),
+        (
+            b"",
+            "f5def084b086c3aea7c1ea1693f66dc54d414765f65467e0ff0bf1e7fed491c9",
+        ),
+    ] {
+        assert_eq!(derive(info), expected);
+    }
+    let other = Key256::from_bytes([7; 32]);
+    let keys = [
+        derive(b"mast.v1.a"),
+        derive(b"mast.v1.b"),
+        derive(b"mast.v1.a\0"),
+        hex::encode(derive_subkey(&other, b"mast.v1.a").as_bytes()),
+        hex::encode(master.as_bytes()),
+    ];
+    for (n, key) in keys.iter().enumerate() {
+        assert!(!keys[..n].contains(key), "{n}");
+    }
+}
