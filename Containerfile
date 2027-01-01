@@ -6,9 +6,11 @@
 #
 # Stage 1 builds the embedded Web UI, stage 2 compiles the single `mast` binary
 # (which embeds web/apps/ui/dist at compile time), stage 3 is a minimal runtime.
+#
+# Base image digests name multi-arch manifest lists, so every platform builds from them.
 
 # --- 1. Web UI -------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM docker.io/library/node:22-bookworm-slim AS web
+FROM --platform=$BUILDPLATFORM docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS web
 WORKDIR /src/web
 RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
@@ -25,7 +27,7 @@ COPY web/apps/ui/index.html web/apps/ui/tsconfig.json web/apps/ui/vite.config.ts
 RUN pnpm build
 
 # --- 2. Rust binary --------------------------------------------------------------
-FROM docker.io/library/rust:1-bookworm AS build
+FROM docker.io/library/rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS build
 ARG TARGETARCH
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update \
@@ -46,12 +48,12 @@ RUN --mount=type=cache,id=mast-cargo-registry,target=/usr/local/cargo/registry,s
         rm -f /src/target/.mast-crates.sha256; \
         cargo clean --release --workspace; \
     fi; \
-    RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld" cargo build --release --locked -p mast; \
+    RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld" cargo build --release --locked --no-default-features -p mast; \
     printf '%s\n' "$RUST_HASH" > /src/target/.mast-crates.sha256; \
     install -m 0755 target/release/mast /usr/local/bin/mast
 
 # --- 3. Runtime ------------------------------------------------------------------
-FROM docker.io/library/debian:bookworm-slim
+FROM docker.io/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \
@@ -69,5 +71,8 @@ VOLUME /data
 EXPOSE 8443 8446
 ENV RUST_LOG=info,sqlx=warn \
     MAST_PUBLIC_URL=http://localhost:8443
+# `podman build` needs `--format docker` to keep this. The Compose file and the Quadlet unit
+# set their own health check.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["mast", "health"]
 ENTRYPOINT ["mast"]
 CMD ["serve", "--bind", "0.0.0.0:8443", "--db", "/data/mast.db", "--host-key", "/data/mast-host.key", "--ca-dir", "/data/ca"]

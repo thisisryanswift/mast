@@ -9,6 +9,9 @@ repository.workspace = true
 description.workspace = true
 
 [features]
+default = ["demo-upstream"]
+# The `mast demo-upstream` command. Release builds leave it out with `--no-default-features`.
+demo-upstream = ["mast-server/demo-upstream"]
 # Statically link a vendored OpenSSL (used by webauthn-rs) for standalone release tarballs.
 vendored-openssl = ["dep:openssl"]
 
@@ -19,7 +22,8 @@ mast-core.workspace = true
 mast-crypto.workspace = true
 mast-mcp.workspace = true
 mast-policy.workspace = true
-mast-server.workspace = true
+# Not `workspace = true`, which would always enable the default `demo-upstream` feature.
+mast-server = { path = "../mast-server", default-features = false }
 mast-store.workspace = true
 openssl = { workspace = true, features = ["vendored"], optional = true }
 reqwest.workspace = true
@@ -35,6 +39,8 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# With default features: `tests/cli_remote.rs` runs against the demo upstream.
+mast-server.workspace = true
 axum.workspace = true
 futures.workspace = true
 http.workspace = true

@@ -20,6 +20,8 @@ pub use upstream::{DEMO_HTTP_TOKEN, DEMO_HTTP_TOKEN_ROTATED, DemoUpstream, Execu
 
 use tokio::net::TcpListener;
 
+pub(crate) use crate::html_escape;
+
 /// Both demo servers, running in background tasks until dropped.
 pub struct DemoServers {
     pub upstream: DemoUpstream,
@@ -42,12 +44,4 @@ impl Drop for TaskGuard {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-pub(crate) fn html_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }

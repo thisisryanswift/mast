@@ -21,9 +21,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -35,7 +35,7 @@ jobs:
         working-directory: web
         run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.dir }}
           key: ${{ runner.os }}-pnpm-${{ hashFiles('web/pnpm-lock.yaml') }}
@@ -48,15 +48,39 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-ui-dist
           path: web/apps/ui/dist
           if-no-files-found: error
 
+  third-party-notices:
+    name: Generate third-party notices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Generate THIRD_PARTY_NOTICES.txt
+        run: |
+          cargo about generate --manifest-path crates/mast/Cargo.toml --locked --fail \
+            --no-default-features --features vendored-openssl \
+            about.hbs -o THIRD_PARTY_NOTICES.txt
+          test -s THIRD_PARTY_NOTICES.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-notices
+          path: THIRD_PARTY_NOTICES.txt
+          if-no-files-found: error
+
   build-binary-linux:
     name: Build binary (${{ matrix.target }})
-    needs: [web]
+    needs: [web, third-party-notices]
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -69,28 +93,33 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Build inside Debian 12 (glibc 2.36) so release tarballs run on Debian 12+,
     # Ubuntu 24.04+, etc. without pulling in Ubuntu 24.04's GLIBC_2.38 symbols.
-    container: rust:1-bookworm
+    # Dependabot does not update this digest; keep it equal to the one in Containerfile.
+    container: rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-ui-dist
           path: web/apps/ui/dist
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
+
       - name: Install Linux build tools
         run: apt-get update && apt-get install -y --no-install-recommends binutils cmake clang lld pkg-config make perl
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
 
       - name: Build mast release binary
         env:
           RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
-        run: cargo build --release --locked --features vendored-openssl -p mast
+        run: cargo build --release --locked --no-default-features --features vendored-openssl -p mast
 
       - name: Verify linkage, glibc ceiling, version, and package archive
         shell: bash
@@ -108,6 +137,10 @@ jobs:
             echo "::error::Linux release binary requires glibc > 2.36 (breaks Debian 12)" >&2
             exit 1
           fi
+          if ./target/release/mast --help | grep 'demo-upstream'; then
+            echo "::error::demo-upstream must not be part of release builds" >&2
+            exit 1
+          fi
           ACTUAL="$(./target/release/mast --version)"
           echo "Binary version: ${ACTUAL}"
           EXPECTED="${TAG#v}"
@@ -118,14 +151,14 @@ jobs:
           fi
           STAGE="mast-${TAG}-${TARGET}"
           mkdir -p "${STAGE}"
-          cp target/release/mast LICENSE README.md SECURITY.md CHANGELOG.md "${STAGE}/"
+          cp target/release/mast LICENSE THIRD_PARTY_NOTICES.txt README.md SECURITY.md CHANGELOG.md "${STAGE}/"
           chmod 0755 "${STAGE}/mast"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           mkdir -p release-assets
           mv "${STAGE}.tar.gz" "${STAGE}.tar.gz.sha256" release-assets/
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
           path: release-assets/
@@ -133,28 +166,32 @@ jobs:
 
   build-binary-macos:
     name: Build binary (aarch64-apple-darwin)
-    needs: [web]
+    needs: [web, third-party-notices]
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-ui-dist
           path: web/apps/ui/dist
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
+
       - name: Verify macOS build tools (perl, make)
         run: perl -v >/dev/null && make --version >/dev/null
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-aarch64-apple-darwin
 
       - name: Build mast release binary
-        run: cargo build --release --locked --features vendored-openssl -p mast
+        run: cargo build --release --locked --no-default-features --features vendored-openssl -p mast
 
       - name: Verify linkage, version, and package archive
         shell: bash
@@ -168,6 +205,10 @@ jobs:
             echo "::error::Unexpected dynamic OpenSSL linkage in macOS release binary" >&2
             exit 1
           fi
+          if ./target/release/mast --help | grep 'demo-upstream'; then
+            echo "::error::demo-upstream must not be part of release builds" >&2
+            exit 1
+          fi
           ACTUAL="$(./target/release/mast --version)"
           echo "Binary version: ${ACTUAL}"
           EXPECTED="${TAG#v}"
@@ -178,14 +219,14 @@ jobs:
           fi
           STAGE="mast-${TAG}-${TARGET}"
           mkdir -p "${STAGE}"
-          cp target/release/mast LICENSE README.md SECURITY.md CHANGELOG.md "${STAGE}/"
+          cp target/release/mast LICENSE THIRD_PARTY_NOTICES.txt README.md SECURITY.md CHANGELOG.md "${STAGE}/"
           chmod 0755 "${STAGE}/mast"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           mkdir -p release-assets
           mv "${STAGE}.tar.gz" "${STAGE}.tar.gz.sha256" release-assets/
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-aarch64-apple-darwin
           path: release-assets/
@@ -209,14 +250,14 @@ jobs:
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Resolve lowercase GHCR image name
         run: echo "IMAGE_NAME=$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -224,7 +265,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE_NAME }}
           flavor: |
@@ -237,7 +278,7 @@ jobs:
 
       - name: Build and push image by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Containerfile
@@ -252,7 +293,7 @@ jobs:
           mkdir -p digests
           printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.arch }}.txt"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: container-digest-${{ matrix.arch }}
           path: digests/${{ matrix.arch }}.txt
@@ -267,19 +308,22 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.manifest.outputs.image }}
+      digest: ${{ steps.manifest.outputs.digest }}
     steps:
       - name: Resolve lowercase GHCR image name
         run: echo "IMAGE_NAME=$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: container-digest-*
           path: digests
           merge-multiple: true
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -287,7 +331,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE_NAME }}
           flavor: |
@@ -299,6 +343,7 @@ jobs:
             type=semver,pattern={{major}}
 
       - name: Create and push multi-arch manifest list
+        id: manifest
         run: |
           set -euo pipefail
           AMD64_DIGEST="$(tr -d '[:space:]' < digests/amd64.txt)"
@@ -321,16 +366,50 @@ jobs:
             "${IMAGE_NAME}@${AMD64_DIGEST}" \
             "${IMAGE_NAME}@${ARM64_DIGEST}"
           docker buildx imagetools inspect "${TAGS[0]}"
+          DIGEST="$(docker buildx imagetools inspect "${TAGS[0]}" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            printf 'image=%s\n' "${IMAGE_NAME}"
+            printf 'digest=%s\n' "${DIGEST}"
+          } >> "$GITHUB_OUTPUT"
+
+  attest:
+    name: Attest build provenance
+    needs: [build-binary-linux, build-binary-macos, container-merge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The only job that may sign attestations. It runs no repository code.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+
+      - name: Attest release tarballs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/mast-*.tar.gz
+
+      - name: Attest multi-arch container image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ needs.container-merge.outputs.image }}
+          subject-digest: ${{ needs.container-merge.outputs.digest }}
 
   release:
     name: Publish GitHub Release
-    needs: [build-binary-linux, build-binary-macos, container-merge]
+    needs: [build-binary-linux, build-binary-macos, container-merge, attest]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: binary-*
           path: dist
@@ -348,7 +427,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
@@ -368,4 +447,11 @@ jobs:
 
             # macOS
             shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+            ```
+
+            ### Verify build provenance
+
+            ```sh
+            gh attestation verify mast-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz --repo ${{ github.repository }}
+            gh attestation verify oci://ghcr.io/${{ github.repository }}:${{ github.ref_name }} --repo ${{ github.repository }}
             ```

@@ -7,8 +7,11 @@ license.workspace = true
 build = "build.rs"
 
 [features]
+default = ["demo-upstream"]
+# The mock upstream and ntfy receiver behind `mast demo-upstream`. Release builds leave it out.
+demo-upstream = []
 # Metadata document fetchers with another egress policy. Enable it in [dev-dependencies] only.
-test-support = ["mast-egress/test-support"]
+test-support = ["demo-upstream", "mast-egress/test-support"]
 
 [dependencies]
 async-trait.workspace = true
