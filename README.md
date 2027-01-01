@@ -1,3 +1,5 @@
+![MAST — three-masted tall ship under a moonlit sky](docs/screenshots/banner.png)
+
 # MAST — Managed Access, Secrets, and Trust
 
 [![CI](https://github.com/thisisryanswift/mast/actions/workflows/ci.yml/badge.svg)](https://github.com/thisisryanswift/mast/actions/workflows/ci.yml)
