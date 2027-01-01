@@ -34,6 +34,11 @@ Environment=MAST_PUBLIC_URL=http://localhost:8443
 #Environment=MAST_PROXY_TIMEOUT_SECS=120
 #Environment=MAST_OIDC_CONFIG=/config/oidc.json
 #Volume=%h/.config/mast/oidc.json:/config/oidc.json:ro,Z
+HealthCmd=mast health
+HealthInterval=30s
+HealthTimeout=5s
+HealthStartPeriod=15s
+HealthRetries=3
 ReadOnly=true
 Tmpfs=/tmp
 NoNewPrivileges=true

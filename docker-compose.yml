@@ -38,6 +38,12 @@ services:
       # MAST_OIDC_CONFIG: "/config/oidc.json"
     # volumes for OIDC config:
     #   - ./oidc.json:/config/oidc.json:ro
+    healthcheck:
+      test: ["CMD", "mast", "health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     read_only: true
     tmpfs:
       - /tmp

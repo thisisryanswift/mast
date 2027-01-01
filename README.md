@@ -11,7 +11,7 @@ Agents that only need to open a GitHub issue often carry broad API tokens in pla
 
 MAST sits between your agents and what they call. It keeps credentials encrypted in SQLite, gives each agent a revocable token, and brokers individual calls under `allow`, `ask`, or `deny` rules — so you can require approval for risky calls and cut off one agent without rotating upstream keys. It ships as a single self-hosted Rust binary with an embedded web app you can install on your phone for approvals.
 
-[How it works](#how-it-works) · [Quickstart](#quickstart) · [Connect an Agent](#connect-your-first-agent) · [Reference](#endpoint--integration-reference) · [Threat model](#threat-model--security-boundaries) · [Docs & contributing](#documentation--contributing)
+[How it works](#how-it-works) · [Quickstart](#quickstart) · [Connect an Agent](#connect-your-first-agent) · [Reference](#endpoint--integration-reference) · [Threat model](#threat-model--security-boundaries) · [Comparison](#how-mast-compares) · [Docs & contributing](#documentation--contributing)
 
 ![Services page: a Billing HTTP API Service with its MAST endpoint, a masked stored Credential, and its allowed hosts](docs/screenshots/services.png)
 
@@ -54,6 +54,7 @@ flowchart LR
 - **MCP gateway.** Connect each remote MCP server to MAST once, with OAuth 2.1 or a static key. Your Agents then share that connection under their own rules, and denied tools never appear in their tool list.
 - **Bundles.** Combine selected Services behind one MCP URL. Tools appear as `<tool_prefix>__<tool>`.
 - **OAuth sign-in for MCP clients.** Clients that only speak OAuth can authenticate to MAST itself, so there is no token to paste.
+- **Client ID Metadata Documents (CIMD) in both directions.** MAST can identify itself to an MCP server's authorization server with its own metadata document, and MCP clients can sign in to MAST with theirs. Dynamic Client Registration (DCR) works in both directions too. See [OAuth client identity](#oauth-client-identity).
 - **HTTP proxy.** Call APIs through a plain reverse proxy, or point unmodified SDKs and CLIs at the optional HTTPS `CONNECT` (MITM) proxy. Rules match on method and path. Private networks are blocked unless an admin User allows them.
 - **SSH certificates.** A built-in Ed25519 CA signs short-lived OpenSSH user certificates (1–15 minutes).
 - **Generic logins.** Store usernames and passwords. Plaintext checkout is off per login by default and still requires an `allow` rule or an explicit approval.
@@ -122,7 +123,13 @@ tar -xzf "mast-$VERSION-$TARGET.tar.gz"
 "./mast-$VERSION-$TARGET/mast" serve --public-url http://localhost:8443
 ```
 
-This creates `mast.db` and `mast-host.key` in the current directory. The Linux builds bundle OpenSSL and require glibc (Debian 12, Ubuntu 22.04+, RHEL 9+); on musl systems such as Alpine, use the container.
+Releases after v1.0.0 also carry signed build provenance, which the [GitHub CLI](https://cli.github.com) can check, and list the licenses of bundled Rust crates in `THIRD_PARTY_NOTICES.txt`:
+
+```sh
+gh attestation verify "mast-$VERSION-$TARGET.tar.gz" --repo thisisryanswift/mast
+```
+
+Starting MAST creates `mast.db` and `mast-host.key` in the current directory. The Linux builds bundle OpenSSL and require glibc (Debian 12, Ubuntu 22.04+, RHEL 9+); on musl systems such as Alpine, use the container.
 
 </details>
 
@@ -205,7 +212,7 @@ Then point your MCP client at MAST. Config keys vary slightly by client; a typic
 }
 ```
 
-If your client supports OAuth, give it only the `url`. It registers with MAST, and you pick which Agent it acts as. Those tokens last 24 hours.
+If your client supports OAuth, give it only the `url`. It registers with MAST or presents its metadata document URL, and you pick which Agent it acts as. Those tokens last 24 hours.
 
 ## Endpoint & integration reference
 
@@ -246,11 +253,24 @@ The client-to-proxy connection is plain HTTP and carries the Agent token. Keep t
 | --- | --- |
 | `GET /api/v1/health` | Example: `{"status":"ok","version":"<version>","pq_tls_enabled":true}` |
 | `GET /api/v1/ca/cert` | `CONNECT` proxy Root CA in PEM format; `404` when the proxy is off |
+| `GET /oauth/client-metadata.json` | MAST's own Client ID Metadata Document; `404` unless `MAST_PUBLIC_URL` is HTTPS and not loopback |
 | `GET /.well-known/oauth-authorization-server` | OAuth metadata (RFC 8414) for MCP clients |
 | `GET /.well-known/oauth-protected-resource` | Protected resource metadata (RFC 9728) |
 | `POST /oauth2/register`, `GET /oauth2/authorize`, `POST /oauth2/token` | Client registration and PKCE (`S256`) authorization code flow |
 
 The management API under `/api/v1` uses the `mast_session` cookie, and every `POST`, `PUT`, `PATCH`, and `DELETE` there also needs the header `X-MAST-CSRF: 1`. See [`docs/api-contract.md`](docs/api-contract.md).
+
+### OAuth client identity
+
+**MAST as the client.** When you connect an OAuth MCP server, MAST uses the first of these that applies:
+
+1. The static OAuth client you configured on the Service.
+2. Its own CIMD, with `<MAST_PUBLIC_URL>/oauth/client-metadata.json` as the `client_id`. This needs an HTTPS `MAST_PUBLIC_URL` that is not loopback and that the authorization server can reach. The server must advertise support for CIMD, public clients (`none`), and the `iss` response parameter. MAST skips CIMD for the **Paste redirect URL** option.
+3. DCR (RFC 7591).
+
+MAST cannot detect that an authorization server is unable to reach it, for example when MAST is only on a private network. In that case, use **Paste redirect URL**, or send `"prefer_dcr": true` to `POST /api/v1/services/:id/oauth/start` ([API contract](docs/api-contract.md)). A CIMD `client_id` contains MAST's public URL, so changing `MAST_PUBLIC_URL` means connecting those Services again.
+
+**MAST as the authorization server.** An MCP client can register at `/oauth2/register` or use the `https://` URL of its own CIMD as its `client_id`. MAST fetches that document only for a signed-in User, never from a private address, and shows its host on the consent page.
 
 ### Agent error responses
 
@@ -288,6 +308,8 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 
 **Container defaults:** The image's default command already sets `--bind 0.0.0.0:8443`, `--db /data/mast.db`, `--host-key /data/mast-host.key`, and `--ca-dir /data/ca`, so the matching variables have no effect. Set everything else through the environment. For example, to enable the `CONNECT` proxy, add `-e MAST_PROXY_BIND=0.0.0.0:8446 -p 127.0.0.1:8446:8446`.
 
+**Health check:** Images after v1.0.0, the Compose file, and the Quadlet unit run `mast health` every 30 seconds.
+
 ## CLI
 
 `mast <command> --help` documents every flag.
@@ -295,6 +317,7 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 | Command | What it does |
 | --- | --- |
 | `mast serve` | Run the server |
+| `mast health` | Exit `0` if the server at `MAST_URL` is healthy; needs no login |
 | `mast init` | Create the first admin User, the `personal` Vault, and its Recovery Kit without the web app |
 | `mast login`, `logout`, `whoami` | Manage your CLI session |
 | `mast vault list`, `create`, `unlock`, `lock`, `panic-lock` | Manage Vaults |
@@ -348,6 +371,16 @@ To cut by position instead of age, use `--before-seq N`, which archives events b
 - **Network, CA key, and notification hygiene:** Terminate TLS in front of MAST, keep the `CONNECT` proxy on loopback or a private network, protect `mast-host.key` and `ca/mast-proxy-ca.key` (clients trusting the CA trust anything signed by it), and keep `ntfy` topics private when one-tap approvals are enabled.
 
 See [`SECURITY.md`](SECURITY.md) for vulnerability reporting and cryptographic details.
+
+## How MAST compares
+
+OneCLI, Infisical Agent Vault, and MAST all broker calls, so an agent can use a credential without receiving it. This comparison reflects their public docs as of January 2027.
+
+- **[OneCLI](https://github.com/onecli/onecli)** is an Apache-2.0 credential gateway for agents. It has ready-made connections for about 75 apps, setup guides for many agents and sandboxes, and Postgres support, and it can read keys from Bitwarden or 1Password. Each tool can be allowed, blocked, or held for approval, including HTTP API calls. Those permissions are set on a service and apply to every agent session that uses it. The self-hosted edition is for one person; teams use OneCLI Cloud.
+- **[Infisical](https://github.com/Infisical/infisical)** is a broader security platform with secrets management, certificates, and privileged access. Its core is MIT-licensed, and its enterprise code has a separate license. Its [Agent Vault](https://infisical.com/docs/documentation/platform/agent-vault/overview) brokers access to HTTP APIs, MCP servers, databases, and SSH servers, with limits on methods, paths, and tools. Hooks let your own server allow or refuse each call, and you can build an approval step on them. Self-hosting Agent Vault needs no license key.
+- **MAST** is a single self-hosted binary that stores its data in SQLite and supports multiple Users. Each Grant has its own Policy Rules, so two Agents can have different access to the same Service. Approval Requests for MCP calls and login checkouts are built in. Each Vault has its own Vault Key and Vault Lock Policy, and Recovery Kits use hybrid post-quantum encryption.
+
+Consider OneCLI for its app catalog or hosted service, and Infisical to manage agent access alongside secrets and infrastructure access. MAST has no hosted service, app catalog, or database brokering, and its HTTP proxy cannot hold a call for approval.
 
 ## Develop and demo
 

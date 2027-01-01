@@ -5,7 +5,13 @@ pub mod audit_verify;
 pub mod auth;
 pub mod cimd;
 pub mod cli_login;
+#[cfg(any(feature = "demo-upstream", feature = "test-support", test))]
 pub mod demo;
+/// Release builds have no demo servers, only the escaping that `routes` imports from here.
+#[cfg(not(any(feature = "demo-upstream", feature = "test-support", test)))]
+pub(crate) mod demo {
+    pub(crate) use crate::html_escape;
+}
 pub mod dto;
 pub mod error;
 pub mod mfa_login;
@@ -271,6 +277,15 @@ async fn add_security_headers(mut response: axum::response::Response) -> axum::r
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     response
+}
+
+/// Escapes text for HTML element content and quoted attribute values.
+pub(crate) fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 /// Serves the router until the listener fails. Long-lived MCP streams are never timed out.

@@ -166,6 +166,24 @@ struct WhoamiArgs {
     session: SessionArgs,
 }
 
+#[derive(Args)]
+struct HealthArgs {
+    /// Base URL of the running MAST instance.
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8443",
+        env = "MAST_URL",
+        hide_env_values = true
+    )]
+    url: String,
+    /// Seconds to wait for the whole response (1 to 300).
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=300))]
+    timeout_secs: u64,
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
 impl LoginArgs {
     fn config(&self) -> Result<session::RemoteConfig, String> {
         Ok(session::RemoteConfig {
@@ -265,6 +283,8 @@ enum Command {
         )]
         ui_dir: Option<PathBuf>,
     },
+    /// Check that a running MAST instance is healthy. Exits 0 if it is, and needs no login.
+    Health(HealthArgs),
     /// Bootstrap the admin User, default `personal` Vault, host key, and a PQ Recovery Kit.
     Init {
         #[arg(long)]
@@ -343,6 +363,7 @@ enum Command {
         command: MfaCommand,
     },
     /// Run the live-demo OAuth 2.1 MCP upstream and ntfy receiver.
+    #[cfg(feature = "demo-upstream")]
     DemoUpstream {
         #[arg(long, default_value = "127.0.0.1:18444")]
         bind: SocketAddr,
@@ -960,6 +981,7 @@ async fn axum_serve(
     }
 }
 
+#[cfg(feature = "demo-upstream")]
 async fn demo_upstream(bind: SocketAddr, ntfy_bind: SocketAddr) -> Result<(), String> {
     mast_crypto::install_pq_crypto_provider().map_err(|e| e.to_string())?;
     let upstream = tokio::net::TcpListener::bind(bind)
@@ -992,6 +1014,41 @@ async fn demo_upstream(bind: SocketAddr, ntfy_bind: SocketAddr) -> Result<(), St
         servers.ntfy.base_url
     );
     let _ = tokio::signal::ctrl_c().await;
+    Ok(())
+}
+
+/// Probes the public health endpoint. No session, token or password is read or sent, and errors
+/// never repeat the response.
+async fn health(args: HealthArgs) -> Result<(), String> {
+    let base = ServerUrl::parse(&args.url)?;
+    let response = session::http_client(&base)?
+        .get(format!("{base}/api/v1/health"))
+        .timeout(Duration::from_secs(args.timeout_secs))
+        .send()
+        .await
+        .map_err(|e| match e.is_timeout() {
+            true => format!("{base} did not answer within {}s", args.timeout_secs),
+            false => format!("could not reach {base}: {}", e.without_url()),
+        })?;
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        return Err(format!("{base} is unhealthy: HTTP {}", status.as_u16()));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|e| match e.is_timeout() {
+        true => format!("{base} did not answer within {}s", args.timeout_secs),
+        false => format!("{base} did not return a MAST health response"),
+    })?;
+    if body["status"] != "ok" {
+        return Err(format!("{base} is unhealthy: its status is not \"ok\""));
+    }
+    let version = body["version"].as_str();
+    if args.json {
+        return terminal::emit_json(
+            &serde_json::json!({ "status": "ok", "url": base.as_str(), "version": version }),
+        );
+    }
+    let version = version.unwrap_or("unknown version");
+    println!("{base} is healthy ({})", terminal::printable(version));
     Ok(())
 }
 
@@ -1036,6 +1093,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             })
             .await
         }
+        Command::Health(args) => health(args).await,
         Command::Init {
             username,
             display_name,
@@ -1364,6 +1422,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
         Command::Mfa {
             command: MfaCommand::Disable { username, db },
         } => offline::mfa_disable(&db, &username).await,
+        #[cfg(feature = "demo-upstream")]
         Command::DemoUpstream { bind, ntfy_bind } => demo_upstream(bind, ntfy_bind).await,
     };
     result.map(|()| ExitCode::SUCCESS)
