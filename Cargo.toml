@@ -81,3 +81,26 @@ webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"]
 webpki-roots = "1"
 x25519-dalek = { version = "3", features = ["getrandom", "static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+# Keep production Argon2id / crypto parameters in tests without paying debug-build KDF overhead.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.ml-kem]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+
+[profile.release]
+strip = true
+lto = "thin"

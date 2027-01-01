@@ -21,9 +21,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -35,7 +35,7 @@ jobs:
         working-directory: web
         run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ steps.pnpm-store.outputs.dir }}
           key: ${{ runner.os }}-pnpm-${{ hashFiles('web/pnpm-lock.yaml') }}
@@ -48,7 +48,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-ui-dist
           path: web/apps/ui/dist
@@ -71,15 +71,15 @@ jobs:
     # Ubuntu 24.04+, etc. without pulling in Ubuntu 24.04's GLIBC_2.38 symbols.
     container: rust:1-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: web-ui-dist
           path: web/apps/ui/dist
 
       - name: Install Linux build tools
-        run: apt-get update && apt-get install -y --no-install-recommends cmake clang lld pkg-config make perl
+        run: apt-get update && apt-get install -y --no-install-recommends binutils cmake clang lld pkg-config make perl
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -92,7 +92,7 @@ jobs:
           RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
         run: cargo build --release --locked --features vendored-openssl -p mast
 
-      - name: Verify linkage, version, and package archive
+      - name: Verify linkage, glibc ceiling, version, and package archive
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
@@ -102,6 +102,10 @@ jobs:
           ldd target/release/mast
           if ldd target/release/mast | grep -E 'libssl|libcrypto'; then
             echo "::error::Unexpected dynamic OpenSSL linkage in Linux release binary" >&2
+            exit 1
+          fi
+          if objdump -T target/release/mast | grep -E 'GLIBC_2\.(3[7-9]|[4-9][0-9])'; then
+            echo "::error::Linux release binary requires glibc > 2.36 (breaks Debian 12)" >&2
             exit 1
           fi
           ACTUAL="$(./target/release/mast --version)"
@@ -121,7 +125,7 @@ jobs:
           mkdir -p release-assets
           mv "${STAGE}.tar.gz" "${STAGE}.tar.gz.sha256" release-assets/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binary-${{ matrix.target }}
           path: release-assets/
@@ -133,9 +137,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: web-ui-dist
           path: web/apps/ui/dist
@@ -181,7 +185,7 @@ jobs:
           mkdir -p release-assets
           mv "${STAGE}.tar.gz" "${STAGE}.tar.gz.sha256" release-assets/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binary-aarch64-apple-darwin
           path: release-assets/
@@ -205,14 +209,14 @@ jobs:
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve lowercase GHCR image name
         run: echo "IMAGE_NAME=$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -220,7 +224,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE_NAME }}
           flavor: |
@@ -233,7 +237,7 @@ jobs:
 
       - name: Build and push image by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Containerfile
@@ -248,7 +252,7 @@ jobs:
           mkdir -p digests
           printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.arch }}.txt"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: container-digest-${{ matrix.arch }}
           path: digests/${{ matrix.arch }}.txt
@@ -267,15 +271,15 @@ jobs:
       - name: Resolve lowercase GHCR image name
         run: echo "IMAGE_NAME=$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: container-digest-*
           path: digests
           merge-multiple: true
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -283,7 +287,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE_NAME }}
           flavor: |
@@ -326,7 +330,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: binary-*
           path: dist
@@ -336,13 +340,15 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          test "$(ls -1 mast-*.tar.gz | wc -l)" -eq 3
-          LC_ALL=C sort -k2 *.sha256 > SHA256SUMS.txt
-          rm -f *.sha256
+          shopt -s nullglob
+          archives=(./mast-*.tar.gz)
+          test "${#archives[@]}" -eq 3
+          LC_ALL=C sort -k2 ./*.sha256 > SHA256SUMS.txt
+          rm -f -- ./*.sha256
           sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

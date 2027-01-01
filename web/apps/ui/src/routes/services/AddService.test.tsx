@@ -24,7 +24,7 @@ describe("buildCreateServiceRequest", () => {
         header_prefix: "Token ",
         cookie_name: "",
         placeholder: "{{MAST_SECRET}}",
-        allowed_cidrs: "10.0.5.0/24, fd00::/64",
+        allowed_cidrs: "192.0.2.0/24, 2001:db8::/64",
       }),
     ).toEqual({
       slug: "thing",
@@ -34,7 +34,7 @@ describe("buildCreateServiceRequest", () => {
       upstream_url: "https://api.example.com",
       auth_mode: "static_header",
       static_secret: { header_name: "X-Api-Key", value: "s3cret" },
-      proxy_config: { header_prefix: "Token", placeholder: "{{MAST_SECRET}}", allowed_cidrs: ["10.0.5.0/24", "fd00::/64"] },
+      proxy_config: { header_prefix: "Token", placeholder: "{{MAST_SECRET}}", allowed_cidrs: ["192.0.2.0/24", "2001:db8::/64"] },
     });
   });
 

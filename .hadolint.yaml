@@ -1,0 +1,3 @@
+ignored:
+  # Debian Bookworm security updates rotate package versions continuously.
+  - DL3008

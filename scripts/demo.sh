@@ -43,7 +43,7 @@ MAST_URL="http://127.0.0.1:${PORT}"
 UPSTREAM_URL="http://127.0.0.1:${UPSTREAM_PORT}"
 NTFY_URL="http://127.0.0.1:${NTFY_PORT}"
 WORK="${MAST_DEMO_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/mast-demo.XXXXXX")}"
-mkdir -p -m 700 "$WORK"
+mkdir -p "$WORK"
 chmod 700 "$WORK"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -75,12 +75,17 @@ if [ "$REBUILD_WEB" = 1 ] || [ ! -d "$ROOT/web/apps/ui/dist/assets" ]; then
 else
   info "web UI already built (web/apps/ui/dist)"
 fi
-if [ "$PROFILE" = release ]; then
-  cargo build --release -p mast --manifest-path "$ROOT/Cargo.toml"
-  MAST="$ROOT/target/release/mast"
+if [ -n "${MAST_BIN:-}" ] && [ -x "$MAST_BIN" ]; then
+  MAST="$MAST_BIN"
 else
-  cargo build -p mast --manifest-path "$ROOT/Cargo.toml"
-  MAST="$ROOT/target/debug/mast"
+  TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+  if [ "$PROFILE" = release ]; then
+    cargo build --release --locked -p mast --manifest-path "$ROOT/Cargo.toml"
+    MAST="$TARGET_DIR/release/mast"
+  else
+    cargo build --locked -p mast --manifest-path "$ROOT/Cargo.toml"
+    MAST="$TARGET_DIR/debug/mast"
+  fi
 fi
 info "binary: $MAST"
 
@@ -386,7 +391,7 @@ agent_req POST "/api/v1/services/$BASTION_ID/ssh/sign" "$TOKEN" "$(jq -cn --arg 
 [ "$(jq -r .ca_public_key "$WORK/agent.json")" = "$CA_KEY" ] || fail "certificate signed by an unexpected CA"
 if command -v ssh-keygen >/dev/null; then
   jq -r .certificate "$WORK/agent.json" >"$WORK/agent-cert.pub"
-  ssh-keygen -L -f "$WORK/agent-cert.pub" | grep -q "deploy" || fail "ssh-keygen could not parse the certificate"
+  grep -q "deploy" < <(ssh-keygen -L -f "$WORK/agent-cert.pub") || fail "ssh-keygen could not parse the certificate"
 fi
 agent_req POST "/api/v1/services/$BASTION_ID/ssh/sign" "$TOKEN" "$(jq -cn --arg k "$AGENT_SSH_PUBKEY" '{public_key:$k,principals:["root"]}')"
 [ "$AGENT_STATUS" = 403 ] || fail "ssh sign for principal root should be denied (got $AGENT_STATUS)"

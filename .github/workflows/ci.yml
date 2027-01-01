@@ -14,16 +14,55 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings -C linker=clang -C link-arg=-fuse-ld=lld
 
 jobs:
-  ci:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  static-checks:
+    name: Static checks, lint & supply chain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: actionlint,hadolint,shellcheck,cargo-deny
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: SQL boundary check
+        run: ./scripts/check-sql-boundary.sh
+
+      - name: OSS hygiene check
+        run: ./scripts/check-oss-hygiene.sh
+
+      - name: Docs & manifest check (static)
+        run: ./scripts/check-docs.sh
+
+      - name: actionlint (workflows)
+        run: actionlint .github/workflows/*.yml
+
+      - name: hadolint (Containerfile)
+        run: hadolint Containerfile
+
+      - name: shellcheck (scripts)
+        run: shellcheck scripts/*.sh
+
+      - name: cargo deny
+        run: cargo deny check
+
+  web:
+    name: Web — typecheck, test, build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -35,27 +74,50 @@ jobs:
         working-directory: web
         run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ steps.pnpm-store.outputs.dir }}
           key: ${{ runner.os }}-pnpm-${{ hashFiles('web/pnpm-lock.yaml') }}
           restore-keys: |
             ${{ runner.os }}-pnpm-
 
-      - name: Web — install, typecheck, test, build
+      - name: Web — install, lint, typecheck, test, build
         working-directory: web
         run: |
           pnpm install --frozen-lockfile
+          pnpm lint
           pnpm typecheck
           pnpm test
           pnpm build
 
-      - name: Install clang and lld for faster Rust linking
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-web-ui-dist
+          path: web/apps/ui/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  rust:
+    name: Rust — clippy, nextest, doctests, demo smoke
+    needs: [web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings -C linker=clang -C link-arg=-fuse-ld=lld
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ci-web-ui-dist
+          path: web/apps/ui/dist
+
+      - name: Install clang, lld, make, and perl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld make perl
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - uses: taiki-e/install-action@nextest
 
@@ -63,16 +125,56 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Verify release vendored-openssl feature compiles
+        run: cargo check --locked --features vendored-openssl -p mast
+
       - name: cargo test (nextest + doctests)
         run: |
-          cargo nextest run --workspace --locked --no-fail-fast
+          cargo nextest run --workspace --locked --profile ci
           cargo test --workspace --locked --doc
 
+      - name: Build mast binary & verify docs CLI commands
+        run: |
+          cargo build --locked -p mast
+          MAST_BIN=target/debug/mast ./scripts/check-docs.sh
+
       - name: Demo smoke test
+        env:
+          MAST_BIN: target/debug/mast
         run: ./scripts/demo.sh --smoke
+
+  compose-smoke:
+    name: Container & Compose first-run smoke
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and verify docker-compose first-run setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker compose logs --tail=80 || true; docker compose down -v || true' EXIT
+          ORIGIN="$(grep -m1 'MAST_PUBLIC_URL:' docker-compose.yml | sed -E 's/.*"(https?:\/\/[^"]+)".*/\1/')"
+          test -n "${ORIGIN}"
+          DOC_URL="$(grep -m1 -oE 'https?://(localhost|127\.0\.0\.1):8443' docker-compose.yml)"
+          test "${DOC_URL}" = "${ORIGIN}"
+          docker compose up -d --build
+          for _ in $(seq 1 60); do
+            if curl -fsS "${ORIGIN}/api/v1/health" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS "${ORIGIN}/api/v1/health"
+          STATUS="$(curl -sS -o /tmp/setup.json -w '%{http_code}' \
+            -X POST "${ORIGIN}/api/v1/auth/setup" \
+            -H "Origin: ${ORIGIN}" \
+            -H "Content-Type: application/json" \
+            -H "X-MAST-CSRF: 1" \
+            -d '{"username":"smoke","display_name":"Smoke","email":"smoke@example.test","password":"smoke-test-password-1234"}')"
+          test "${STATUS}" = "201"

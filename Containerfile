@@ -27,6 +27,7 @@ RUN pnpm build
 # --- 2. Rust binary --------------------------------------------------------------
 FROM docker.io/library/rust:1-bookworm AS build
 ARG TARGETARCH
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake clang lld pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -60,7 +61,7 @@ RUN apt-get update \
     && chown mast:mast /data \
     && chmod 0700 /data
 COPY --from=build /usr/local/bin/mast /usr/local/bin/mast
-USER mast:mast
+USER 1000:1000
 WORKDIR /data
 VOLUME /data
 # 8443: HTTP API + Web UI + MCP gateway. 8446: optional HTTPS CONNECT (MITM) proxy

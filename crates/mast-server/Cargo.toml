@@ -2,6 +2,7 @@
 name = "mast-server"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 build = "build.rs"
 
