@@ -134,11 +134,11 @@ function ExactArgs({ args }: { args: Extract<ArgsState, { status: "exact" }> }) 
           <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-allow-ink" aria-hidden /> Verified · bound to call hash
         </span>
         <div className="ml-auto flex items-center gap-1">
-          <Button size="sm" variant="ghost" className="min-h-11 sm:min-h-8" onClick={() => setRaw(!raw)}>
+          <Button size="sm" variant="ghost" className="min-h-11 md:min-h-8" onClick={() => setRaw(!raw)}>
             {raw ? <List className="h-3.5 w-3.5 shrink-0" aria-hidden /> : <Braces className="h-3.5 w-3.5 shrink-0" aria-hidden />}
             {raw ? "Formatted" : "Raw JSON"}
           </Button>
-          <CopyButton value={json} label="Copy" variant="ghost" className="min-h-11 sm:min-h-8" />
+          <CopyButton value={json} label="Copy" variant="ghost" className="min-h-11 md:min-h-8" />
         </div>
       </div>
       {warnings.length > 0 && (

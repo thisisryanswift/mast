@@ -310,7 +310,7 @@ export function ApprovalCard({
             aria-expanded={hashOpen}
             aria-label="Call hash (SHA-512)"
             onClick={() => setHashOpen((open) => !open)}
-            className="min-h-11 w-fit shrink-0 gap-1.5 px-1.5 text-xs text-muted hover:text-fg sm:min-h-8 sm:px-3"
+            className="min-h-11 w-fit shrink-0 gap-1.5 px-1.5 text-xs text-muted hover:text-fg sm:px-3 md:min-h-8"
           >
             <Hash className="h-3.5 w-3.5 shrink-0" aria-hidden />
             <span className="font-mono">{truncateHash(a.call_hash_hex, 8, 4)}</span>
@@ -409,7 +409,7 @@ export function ApprovalCard({
             <Button
               variant="success"
               size="md"
-              className="col-span-2 min-h-11 sm:col-span-1 sm:min-h-0"
+              className="col-span-2 min-h-11 sm:col-span-1 md:min-h-0"
               loading={busy === "approve_once"}
               disabled={cannotApprove}
               onClick={() => decide("approve_once")}
@@ -421,7 +421,7 @@ export function ApprovalCard({
                 key={o.seconds}
                 variant="secondary"
                 size="md"
-                className="min-h-11 sm:min-h-0"
+                className="min-h-11 md:min-h-0"
                 title={`Approve this call and auto-approve future calls to this capability for ${o.label}`}
                 loading={busy === `approve_lease:${o.seconds}`}
                 disabled={cannotApprove}
@@ -433,7 +433,7 @@ export function ApprovalCard({
             <Button
               variant="danger"
               size="md"
-              className="col-span-2 min-h-11 sm:order-5 sm:ml-auto sm:col-span-1 sm:min-h-0"
+              className="col-span-2 min-h-11 sm:order-5 sm:ml-auto sm:col-span-1 md:min-h-0"
               loading={busy === "deny"}
               disabled={!!busy}
               onClick={() => decide("deny")}
@@ -443,7 +443,7 @@ export function ApprovalCard({
             <Button
               variant="ghost"
               size="md"
-              className="col-span-2 min-h-11 text-muted hover:text-fg sm:order-4 sm:col-span-1 sm:min-h-0"
+              className="col-span-2 min-h-11 text-muted hover:text-fg sm:order-4 sm:col-span-1 md:min-h-0"
               loading={busy === "promote_allow"}
               disabled={cannotApprove}
               onClick={openPromote}
