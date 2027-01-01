@@ -120,7 +120,7 @@ tar -xzf "mast-$VERSION-$TARGET.tar.gz"
 "./mast-$VERSION-$TARGET/mast" serve --public-url http://localhost:8443
 ```
 
-This creates `mast.db` and `mast-host.key` in the current directory. The Linux builds need glibc; on musl systems such as Alpine, use the container.
+This creates `mast.db` and `mast-host.key` in the current directory. The Linux builds bundle OpenSSL and require glibc (Debian 12, Ubuntu 22.04+, RHEL 9+); on musl systems such as Alpine, use the container.
 
 </details>
 
@@ -349,7 +349,7 @@ See [`SECURITY.md`](SECURITY.md) for vulnerability reporting and cryptographic d
 
 ## Develop and demo
 
-Building from source requires Rust 1.85+ (edition 2024), Node.js 22+, and `pnpm`. The demo script also requires `curl` and `jq`.
+Building from source requires Rust 1.89+ (edition 2024), Node.js 22+, and `pnpm`. The demo script also requires `curl` and `jq`.
 
 ```sh
 pnpm --dir web install --frozen-lockfile
@@ -364,8 +364,8 @@ CI runs these checks:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run --workspace --no-fail-fast && cargo test --workspace --doc
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo nextest run --workspace --locked --no-fail-fast && cargo test --workspace --locked --doc
 pnpm --dir web typecheck && pnpm --dir web test
 ```
 

@@ -1,4 +1,4 @@
-# MAST HTTP API Contract (Slices 1–4)
+# MAST HTTP API Contract
 
 Authoritative REST + WebAuthn + MCP + Broker contract shared by `crates/mast-server`, `web/apps/ui`, and `web/packages/sdk`.
 
@@ -139,7 +139,7 @@ type VaultDto = {
     "audit_redaction_mode": "truncated_scrubbed",
     "static_secret"?: { "header_name"?: string, "value": string },
     "oauth_client"?: { "client_id": string, "client_secret"?: string, "scopes"?: string[], "authorize_url"?: string, "token_url"?: string },
-    // Slice 3 (§8):
+    // HTTP proxy, generic login, and SSH CA (§8):
     "proxy_config"?: {
       "header_prefix"?: string,      // alias: "inject_prefix"
       "inject_header"?: string,
@@ -157,7 +157,7 @@ type VaultDto = {
   ```
   Response `201 Created`: `{ "service": ServiceDto, "ssh_ca_public_key"?: string }`
 
-  Slice 3 rules:
+  Service configuration rules:
   - `upstream_url` is required for `mcp_remote` and `http_upstream` (HTTPS, or HTTP on a loopback host) and optional for `ssh_target` (`ssh://host[:port]`) and `generic_secret`.
   - Supported `auth_mode` per `service_kind`: `mcp_remote` → `oauth21` | `static_bearer` | `static_header` | `none`; `http_upstream` → `static_bearer` | `static_header` | `http_basic` | `oauth21` | `none`; `ssh_target` → `ssh_ca` | `none`; `generic_secret` → `http_basic` | `none`. `http_basic` requires `generic_login`.
   - `proxy_config` for `http_upstream` / `generic_secret` is persisted as the Service's HTTP broker config: `header_prefix` → `inject_prefix`, `allowed_cidrs` → `allow_cidrs`, `static_secret.header_name` (or `proxy_config.inject_header`) → `inject_header`, `generic_login.allow_break_glass_checkout` → `allow_break_glass_checkout`. `allow_loopback` defaults to `true` only when `upstream_url` is an explicit loopback host (`127.0.0.1`, `::1`, `localhost`), else `false`. Private CIDRs and loopback require an Admin (`403`). `allowed_hosts` defaults to the `upstream_url` host and is matched against CONNECT hosts on the MITM proxy.
@@ -528,7 +528,7 @@ type GrantDto = {
 
 ---
 
-## 5. JIT Approvals & Notification Channels (Slice 2)
+## 5. JIT Approvals & Notification Channels
 
 - `GET /api/v1/approvals` (optional `?status=pending|approved|denied|expired|consumed&view=full|summary&limit=200&before=<id>`) → `{ "approvals": ApprovalRequestDto[], "next_before": string | null, "total_pending": number, "earliest_pending_expires_at": number | null }`
   Newest first, at most `limit` (1 to 500, default 200) requests. `next_before` is the `before` of the next page. `view=summary` leaves out all exact arguments. `total_pending` counts every unexpired pending request the User may decide, whatever the list contains, and `earliest_pending_expires_at` (Unix ms) is when the first of them expires. No event announces an expiry, so ask again then.
@@ -565,7 +565,7 @@ type GrantDto = {
   - `ntfy`: `config` returns only non-secret fields (`server_url` when a clean origin, optional `priority`, `tags`); `topic` and optional `access_token` / `bearer_token` are write-only and never returned.
   - `matrix`: `config` returns `homeserver_url` (when a clean origin) and `room_id` for standard Matrix room URLs, and `{}` for custom Matrix webhook URLs (`access_token` and custom `webhook_url` are write-only).
   - `slack` and `webhook`: `config` returns `{}` (URLs and `hmac_secret` / `signing_secret` are write-only; redacted origin is in `target_preview`).
-  Omitting any write-only field in `PATCH` preserves the stored encrypted value; optional auth/signing secrets can be replaced with a non-empty value or explicitly removed with `config.clear_secret: true` (refused for Slack). Changing the target server origin while a stored secret exists requires re-entering or clearing the secret (`422`) so credentials are never forwarded to a different host. Only an Admin may change `allowed_cidrs`/`allow_loopback` or change the target URL of a channel that has non-default egress overrides (`403`). Records `notification.channel_updated`.
+  Omitting any write-only field in `PATCH` preserves the stored encrypted value; optional auth/signing secrets can be replaced with a non-empty value or explicitly removed with `config.clear_secret: true` (refused for Slack). Changing the target server origin while a stored secret exists requires re-entering or clearing the secret (`422`) so credentials are never forwarded to a different host. Only an Admin may change `allowed_cidrs`/`allow_loopback` or change the delivery target (including `ntfy` `topic`) of a channel that has non-default egress overrides (`403`). Records `notification.channel_updated`.
 - `DELETE /api/v1/notifications/channels/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/notifications/channels/:id/test` → `{ "delivered": boolean, "detail": string }`
 
@@ -710,7 +710,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 
 ---
 
-## 8. Slice 3 — Credential Rotation, Outbound HTTP Proxy, SSH CA & Generic Secrets
+## 8. Credential Rotation, Outbound HTTP Proxy, SSH CA & Generic Secrets
 
 - `PUT /api/v1/services/:id/credential` (step-up required)
   Body:
@@ -749,7 +749,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 
 ---
 
-## 9. Slice 3 — Optional OIDC SSO & Inbound OAuth 2.1 AS
+## 9. Optional OIDC SSO & Inbound OAuth 2.1 AS
 
 - **OIDC SSO (Human Plane):**
   - `GET /api/v1/auth/oidc/providers` → `{ "providers": [{ "id": string, "display_name": string }] }`
@@ -772,7 +772,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 
 ---
 
-## 10. Slice 4 — Multi-User Invites, Opt-In Cross-User Grants & Curated MCP Bundles
+## 10. Multi-User Invites, Opt-In Cross-User Grants & Curated MCP Bundles
 
 - **Users & Invites:**
   - `GET /api/v1/users` (admin) → `{ "users": UserDto[] }`
@@ -840,7 +840,7 @@ type BundleDto = {
 
 ---
 
-## 11. v0.1 Release Wave — Shared / Team Vaults (ADR-0006), Live SSE, Passkey Hints & Proxy Parity
+## 11. Shared / Team Vaults (ADR-0006), Live SSE, Passkey Hints & Proxy Parity
 
 - **Vault Extensions (`VaultDto` & Vault lifecycle):**
   - `VaultDto` adds:
@@ -917,7 +917,7 @@ type VaultMemberDto = {
 
 ---
 
-## 12. v0.2 — One-Tap ntfy Quick Actions, Session TTL & Password Change
+## 12. One-Tap ntfy Quick Actions, Session TTL & Password Change
 
 - **Opt-in quick actions (`allow_quick_actions`):**
   - `POST /api/v1/notifications/channels` with `kind: "ntfy"` accepts `config.allow_quick_actions?: boolean` (a JSON boolean inside `config`, default `false`; ignored for other kinds). It is stored inside the encrypted channel config and returned as the top-level `NotificationChannelDto.allow_quick_actions`.
@@ -952,7 +952,7 @@ type VaultMemberDto = {
 
 ---
 
-## 13. v0.3 — Streaming HTTP Proxy, Wildcard Host Routing, Path Placeholders & Static OAuth 2.0/2.1 Clients
+## 13. Streaming HTTP Proxy, Wildcard Host Routing, Path Placeholders & Static OAuth 2.0/2.1 Clients
 
 - **Streaming HTTP proxy & configurable timeout:**
   - Both `/proxy/...` and the explicit HTTP/HTTPS CONNECT (MITM) listener stream upstream responses incrementally (supporting SSE / LLM token streams and responses larger than 16 MiB) while scanning across chunk boundaries so injected Credential material never crosses the wire even when split across chunks.
@@ -977,7 +977,7 @@ type VaultMemberDto = {
 
 ---
 
-## 14. v0.4 — 2FA / MFA (TOTP, Recovery Codes & Strong-Auth Policy)
+## 14. 2FA / MFA (TOTP, Recovery Codes & Strong-Auth Policy)
 
 - **Enforced second factor on password login (`POST /api/v1/auth/login`):**
   - When a User has TOTP 2FA enabled, or has `require_strong_auth` enabled with at least one registered Passkey, `POST /api/v1/auth/login` verifies the password, issues **no** `mast_session` cookie, and returns `200 OK`:

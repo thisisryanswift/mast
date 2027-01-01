@@ -1,7 +1,7 @@
 # MAST Architecture Specification
 
-**Status:** Accepted (Slices 1–4 implemented)\
-**Date:** 2026-12-19\
+**Status:** v1.0.0 Reference Architecture\
+**Date:** 2026-12-31\
 **Working Name:** `mast` — **M**anaged **A**ccess, **S**ecrets, and **T**rust\
 **Vocabulary:** See [`GLOSSARY.md`](../GLOSSARY.md)\
 **Decision Records:** [`docs/adr/0001`–`0006`](./adr/)
@@ -31,7 +31,7 @@ flowchart LR
         POL["3-State Policy Engine\n(allow / ask / deny)"]
         JIT["JIT Approval Coordinator\n(Wait-Then-Ticket + Leases)"]
         MCP["MCP OAuth 2.1 Gateway\n(/mcp/:vault/:service)"]
-        HTTP["Dual-Mode HTTP & SSH Broker\n(Slice 3)"]
+        HTTP["Dual-Mode HTTP & SSH Broker"]
         VAULT["Vault & PQ Crypto Engine\n(Per-Vault Keys + Lock State)"]
         STORE["SQLite WAL + STRICT\n(Repository Trait + SHA-512 Audit Chain)"]
     end
@@ -60,7 +60,7 @@ flowchart LR
 
 ### Non-Negotiable Security Invariants
 
-1. **Capability brokering over raw secrets:** Agents never receive raw upstream OAuth refresh tokens, static API keys, SSH private keys, or passwords (except explicit break-glass JIT checkout in Slice 3 if enabled on a specific item).
+1. **Capability brokering over raw secrets:** Agents never receive raw upstream OAuth refresh tokens, static API keys, SSH private keys, or passwords (except explicit opt-in break-glass JIT checkout if enabled on a specific item).
 2. **Fail-closed everywhere:** Missing, invalid, revoked, expired, or mismatched credentials always reject (`401`/`403`/`404`). Never pass through client `Authorization` headers to upstreams and never fall back to an implicit default user, vault, or policy.
 3. **Default-deny authorization:** Unknown tools, unmatched HTTP verbs/paths, and ungranted cross-user targets are rejected by default.
 4. **No secret material in logs, audit rows, UI responses, or error strings:** Secret wrappers implement `Zeroize` / `ZeroizeOnDrop` and custom redacted `Debug` implementations. The sole narrow UI identifier exception is `ServiceDto.credential_hint`: a RAM-only masked suffix (`••••last4`) computed while a Vault is unlocked for static bearer/header values of 16+ characters (excluding `Basic` auth, passwords, OAuth tokens, and SSH keys) and never persisted or logged.
@@ -82,11 +82,11 @@ See [ADR 0002](./adr/0002-post-quantum-cryptography-and-vault-locking.md). MAST 
 | Key Derivation | `HKDF-SHA-512` (domain-separated 256-bit subkeys) | 128–256-bit | Distinct info labels per purpose |
 | Audit Hash Chain | `SHA-512` over canonical JSON + `prev_hash` | 256-bit | Live verification via `mast audit verify`, offline JSONL via `mast audit verify-archive` |
 | Agent Bearer Tokens | 256-bit CSPRNG opaque token (`mast_ag_<prefix>_<secret>`), stored as `SHA-512` digest | 256-bit (Shor-immune) | Constant-time lookup by prefix + digest verification |
-| Transport TLS | `rustls` + `aws-lc-rs` with `X25519MLKEM768` (FIPS 203 hybrid) | Hybrid PQ KEX | Mandatory default for outbound MCP/HTTP clients, optional direct TLS, and Slice 3 CONNECT MITM |
+| Transport TLS | `rustls` + `aws-lc-rs` with `X25519MLKEM768` (FIPS 203 hybrid) | Hybrid PQ KEX | Mandatory default for outbound MCP/HTTP clients and optional CONNECT MITM proxy |
 | Offline Recovery Kit & Exports | Hybrid `ML-KEM-768 + X25519` (`mast-pq1-` keys; `age1pq1` compatibility is a design target) wrapping 256-bit Vault Keys | Hybrid PQ KEM (HNDL-safe) | Protects offline backups and recovery kits against future quantum decryption |
 | MAST-Owned Signatures | Versioned signing trait targeting hybrid `Ed25519 + ML-DSA-65` (FIPS 204) | Hybrid PQ Sig | Planned for signed audit checkpoints and recovery manifests |
 | WebAuthn / Passkeys | Opaque COSE `alg` + public key blob (`webauthn-rs`) | Agile (ecosystem-bound) | Never derives long-term vault encryption keys from classical signatures; ready for COSE `ML-DSA` |
-| OpenSSH CA (Slice 3) | Ephemeral 5–15 min certs behind crypto-agile CA trait | Short TTL defeats HNDL | OpenSSH 10+ uses `mlkem768x25519-sha256` KEX; cert lifetime minimizes real-time Shor exposure |
+| OpenSSH CA | Ephemeral 1–15 min certs behind crypto-agile CA trait | Short TTL defeats HNDL | OpenSSH 10+ uses `mlkem768x25519-sha256` KEX; cert lifetime minimizes real-time Shor exposure |
 
 Every encrypted blob stored in SQLite uses a versioned binary/JSON envelope:
 `{ "v": 1, "suite_id": "xchacha20poly1305-v1", "kek_version": 1, "nonce": "...", "ciphertext": "..." }`
@@ -141,7 +141,7 @@ The checkpoint is unsigned. Changing only the checkpoint or deleting a prefix an
 
 ## 3. SQLite (`WAL` + `STRICT`) Schema Blueprint
 
-All tables use `STRICT` mode, explicit foreign keys (`PRAGMA foreign_keys = ON`), `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, and UTC ISO-8601 / Unix-ms integer timestamps. The schema is multi-user and cross-user ready from Slice 1.
+All tables use `STRICT` mode, explicit foreign keys (`PRAGMA foreign_keys = ON`), `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, and UTC ISO-8601 / Unix-ms integer timestamps. The schema is multi-user and cross-user capable throughout.
 
 The blueprint below covers the core tables. Later migrations add `user_invites`, `bundles`, `bundle_services`, `inbound_oauth_clients`, `inbound_oauth_codes` and `oidc_identities` (`0002`, `0006`), `vault_members` and `user_pq_keys` (`0003`), and `approval_action_tokens` (`0004`).
 
@@ -337,7 +337,7 @@ CREATE TABLE policy_rules (
     updated_at      INTEGER NOT NULL
 ) STRICT;
 
--- 5. JIT Approvals, Ephemeral Leases & Notification Channels (Slice 2)
+-- 5. JIT Approvals, Ephemeral Leases & Notification Channels
 CREATE TABLE approval_requests (
     id                      TEXT PRIMARY KEY,
     grant_id                TEXT NOT NULL REFERENCES grants(id) ON DELETE CASCADE,
@@ -444,7 +444,7 @@ Given `(agent_id, service_id, capability, canonical_args)`:
 
 ---
 
-## 5. Slice 1 MCP Gateway Protocol Specification
+## 5. MCP Gateway Protocol Specification
 
 See [ADR 0005](./adr/0005-dual-mode-http-and-ssh-brokering.md).
 
@@ -475,11 +475,11 @@ See [ADR 0005](./adr/0005-dual-mode-http-and-ssh-brokering.md).
 - **`tools/call`:** MAST parses the JSON-RPC `params.name` and `params.arguments`, runs the Policy Engine, logs the `AuditEvent`, and:
   - On `allow`: injects upstream credentials and forwards to the upstream MCP.
   - On `deny`: returns a structured MCP tool error (`isError: true`) explicitly distinguishing a MAST policy refusal from an empty upstream result.
-  - On `ask`: invokes the Slice 2 JIT Approval Coordinator (in Slice 1, returns a structured `approval_required` policy refusal stub so the wire contract is ready from Day 1).
+  - On `ask`: invokes the JIT Approval Coordinator (hybrid wait-then-ticket flow, §6).
 
 ---
 
-## 6. Slice 2 JIT Approval Protocol & Notification Dispatchers
+## 6. JIT Approval Protocol & Notification Dispatchers
 
 See [ADR 0004](./adr/0004-jit-hybrid-approvals-and-pwa-surface.md).
 
@@ -529,9 +529,9 @@ sequenceDiagram
 
 ---
 
-## 7. Slice 3 & Slice 4 Extension Seams
+## 7. HTTP Proxy, SSH CA, Generic Credentials, Sharing & Bundles
 
-### Slice 3 — Outbound HTTP Proxy, SSH & Generic Credentials
+### Outbound HTTP Proxy, SSH & Generic Credentials
 - **Dual-Mode Outbound HTTP Proxy:**
   - **Reverse-Proxy Mode (`/proxy/<vault>/<service>/*`):** Zero custom CA required; MAST matches `(method, canonical_path)`, injects configured headers/Bearer/Basic/query credentials, and forwards via `rustls` (`X25519MLKEM768`).
   - **Optional Explicit HTTPS CONNECT MITM Listener:** Dedicated opt-in listener with a locally generated MAST CA and ephemeral in-memory leaf certs (`rustls` + `aws-lc-rs`). Replaces legacy forward proxies for unmodified SDKs/CLIs while enforcing:
@@ -543,7 +543,7 @@ sequenceDiagram
 - **Generic Passwords & Logins:** Stored encrypted in Vaults like a personal password manager; brokered to Agents via HTTP Basic/header/form injection first. Raw secret checkout is disabled by default and requires explicit item opt-in plus a JIT Approval Request.
 - **Expanded Auth:** Optional OIDC SSO for Users and optional inbound OAuth 2.1 PKCE (issuing opaque tokens introspected by MAST) for OAuth-only Agent harnesses. Harnesses register (DCR) or present a CIMD URL. MAST fetches a CIMD document only for a signed-in User, through `mast-egress` with no exceptions, caches it in `inbound_oauth_clients` only if its cache headers allow, and signs the identity and redirect URI that were shown into the consent form.
 
-### Slice 4 — Multi-User Sharing & Curated Bundles
+### Multi-User Sharing & Curated Bundles
 - **Strictly Opt-In Cross-User Grants:** A User can explicitly create a `Grant` binding another User's Agent to one of their Services (typically with `ask` policy rules for cross-user one-off delegation). Ungranted cross-user paths return `403`/`404` with zero owner notifications.
 - **Curated MCP Bundles (`/mcp/bundles/<bundle-slug>`):** Aggregates selected allow/ask tools from multiple granted Services under deterministic `<service>__<tool>` prefixes for harnesses that prefer a single MCP endpoint.
 
@@ -562,8 +562,8 @@ mast/
 │   ├── mast-access/               # Shared Agent token / Grant / Service authorization + Vault unlock
 │   ├── mast-egress/               # Shared SSRF guard: egress policy, DNS-pinned HTTP client pool
 │   ├── mast-mcp/                  # Streamable HTTP + legacy SSE proxy, OAuth 2.1 DCR/PKCE, singleflight refresh
-│   ├── mast-jit/                  # Slice 2: Wait-then-ticket coordinator, Leases, cooldowns, ntfy/webhook dispatchers
-│   ├── mast-broker/               # Slice 3: Dual-mode HTTP proxy, OpenSSH CA, generic credential brokering
+│   ├── mast-jit/                  # Wait-then-ticket coordinator, Leases, cooldowns, ntfy/webhook dispatchers
+│   ├── mast-broker/               # Dual-mode HTTP proxy, OpenSSH CA, generic credential brokering
 │   ├── mast-server/               # Axum HTTP router, WebAuthn/Passkeys, admin API, rust-embed SPA, rustls/aws-lc-rs
 │   └── mast/                      # Single CLI + server binary (see CLI Surface below)
 ├── web/                           # pnpm workspace
@@ -581,7 +581,7 @@ mast/
 ```
 
 ### CLI Surface (`mast`)
-- `mast serve` — Run the HTTP/MCP gateway + embedded Web UI (plus optional Slice 3 CONNECT proxy listener).
+- `mast serve` — Run the HTTP/MCP gateway + embedded Web UI (plus optional CONNECT proxy listener).
 - `mast init` — Bootstrap initial admin User, host sealed keyfile, and offline hybrid PQ Recovery Kit.
 - `mast login` / `mast logout` / `mast whoami` — Keep a User session for later commands in a `0600` file. `--browser` has it approved in the Web UI over a PKCE-bound handoff, for Passkeys, SSO and headless machines.
 - `mast audit verify` — Verify the live SHA-512 chain and report the latest archive checkpoint.
@@ -601,7 +601,7 @@ mast/
 - `/vaults` — Vault list with lock status badges, one-tap Lock/Unlock, Panic Lock, and Recovery Kit management.
 - `/vaults/:slug/services` — Service catalog, OAuth 2.1 connect (HTTPS callback + paste-redirect modal), discovered tools viewer.
 - `/agents` — Agent list, opaque Bearer token minting/rotation/revocation, Grant & 3-state Policy Rule editor.
-- `/approvals` & `/approve/:id` — Mobile-first PWA JIT Approval inbox and single-tap Passkey step-up approval card (Slice 2).
+- `/approvals` & `/approve/:id` — Mobile-first PWA JIT Approval inbox and single-tap Passkey step-up approval card.
 - `/audit` — Filterable allow + refusal audit log viewer with chain verification status.
 - `/bundles` — Curated MCP Bundle editor.
 - `/users` — User list and invites (Admin).
@@ -611,29 +611,3 @@ mast/
 - **Unit & property tests:** `mast-crypto` (envelope AAD tamper tests, zeroize/lock state tests, PQ recovery round-trip), `mast-policy` (precedence matrix, fail-closed unknown tools), `mast-broker` (RFC 3986 path canonicalization, SSRF guard), `mast-store` (in-memory SQLite migration & audit chain tamper detection).
 - **Protocol integration tests:** Mock upstream MCP servers (Streamable HTTP, legacy SSE, rotating OAuth 2.1 DCR + PKCE + concurrent singleflight refresh race test, multi-account isolation test, fail-closed auth & refusal audit tests).
 - **Frontend checks:** TypeScript strict mode, Vitest unit and component tests (jsdom) for auth, OAuth enrollment, policy editor, and the approval card.
-
----
-
-## 9. Phased Delivery Cutline
-
-### Slice 1 — Clean Core + Central MCP OAuth 2.1 Gateway
-- SQLite (`WAL` + `STRICT`) multi-user schema + repository trait layer (`mast-store`).
-- PQ-ready envelope encryption, `VaultKeyRing`, `auto_unlock` & `ram_locked` lock/unlock + Panic Lock, hybrid PQ Recovery Kit export (`mast-crypto`).
-- Human local password + WebAuthn/Passkey auth; Agent opaque 256-bit Bearer tokens (`mast-server`).
-- Full remote MCP Gateway (`/mcp/<vault>/<service>`): Streamable HTTP (`Mcp-Session-Id` mapping + streaming), legacy SSE rewrite, upstream OAuth 2.1 (RFC 9728/8414/7591 DCR + PKCE + RFC 9207 + static keys + singleflight refresh), HTTPS callback + paste-redirect fallback (`mast-mcp`).
-- 3-state Policy Engine (`allow`/`deny` enforced, `ask` returning structured refusal stub), `tools/list` filtering, `tools/call` enforcement, `SHA-512` hash-chained audit log + `mast audit verify`.
-- Embedded React + Vite + Tailwind SPA covering setup, vaults/locking, services/OAuth enrollment, tool policy editor, agents/tokens, and audit viewer.
-
-### Slice 2 — JIT One-Off Human Approvals & Mobile PWA Step-Up
-- Hybrid wait-then-ticket approval coordinator (`mast-jit`), `SHA-512` canonical call-hash binding, one-off & short-TTL Leases, promote-to-allow, per-agent pending caps & denial cooldowns, and one-step Unlock + Approve for locked vaults.
-- Pluggable alert dispatchers with first-class `ntfy`, plus Matrix, Slack, and generic webhook support.
-- Mobile-friendly PWA approval cards with Passkey biometric step-up.
-
-### Slice 3 — Outbound HTTP Proxy, SSH & Generic Credentials
-- Dual-mode outbound HTTP brokering (reverse-proxy + optional HTTPS CONNECT MITM with verb allowlisting, RFC 3986 path canonicalization, and SSRF private-IP blocklist).
-- OpenSSH CA ephemeral certificate minting (+ optional SSH-agent/exec broker) and injection-first generic login/password items with break-glass JIT checkout.
-- Optional OIDC SSO for Users and optional inbound OAuth 2.1 PKCE for OAuth-only harnesses.
-
-### Slice 4 — Multi-User Delegation & Curated Bundles
-- Multi-user invites and strictly opt-in cross-user Grants + cross-user JIT approval flows.
-- Curated MCP Bundle endpoints (`/mcp/bundles/<bundle-slug>`).
