@@ -9,7 +9,7 @@ use super::{affected, exec_done, map_opt};
 use crate::error::map_sqlx;
 use crate::rows;
 use crate::store::SqliteStore;
-use crate::traits::{MfaRepo, verified_factor};
+use crate::traits::{MfaRepo, VerifiedCode};
 
 /// Progressive cooldown durations (ms) after consecutive failed TOTP/recovery attempts.
 fn lockout_duration_ms(failed_attempts: i64) -> Option<i64> {
@@ -96,26 +96,54 @@ pub(super) async fn claim_totp_step(
     .map(|n| n == 1)
 }
 
-/// Whether a verified code still is good for a change to the factor it belongs to. Uses up the
-/// time step of a TOTP code.
-async fn code_holds(
+/// Uses a verified code up. Returns `false` if it cannot be used anymore, or TOTP is not enabled
+/// with `secret_enc`; then the transaction may not be committed. `spent_on` is what a recovery
+/// code goes to, given how many unused ones are left.
+pub(super) async fn spend_code(
     conn: &mut SqliteConnection,
     user_id: &UserId,
     secret_enc: &[u8],
-    totp_step: Option<i64>,
+    code: &VerifiedCode,
+    spent_on: fn(i64) -> RecoveryCodeUse,
+    now_ms: i64,
 ) -> MastResult<bool> {
-    match totp_step {
-        Some(step) => claim_totp_step(conn, user_id, secret_enc, step).await,
-        None => sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM user_totp \
-             WHERE user_id = ? AND enabled = 1 AND secret_enc = ?)",
+    let hash = match code {
+        VerifiedCode::Totp { step } => {
+            return claim_totp_step(conn, user_id, secret_enc, *step).await;
+        }
+        VerifiedCode::RecoveryCode { hash } => hash,
+    };
+    let enrolled = affected(
+        sqlx::query(
+            "UPDATE user_totp SET failed_attempts = 0, locked_until = NULL \
+             WHERE user_id = ? AND enabled = 1 AND secret_enc = ?",
         )
         .bind(user_id.as_str())
         .bind(secret_enc)
-        .fetch_one(conn)
-        .await
-        .map_err(map_sqlx),
+        .execute(&mut *conn)
+        .await,
+    )?;
+    let spent = affected(
+        sqlx::query(
+            "UPDATE user_mfa_recovery_codes SET used_at = ? \
+             WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+        )
+        .bind(now_ms)
+        .bind(user_id.as_str())
+        .bind(hash)
+        .execute(&mut *conn)
+        .await,
+    )?;
+    if enrolled == 0 || spent == 0 {
+        return Ok(false);
     }
+    let event = AuditRecord::RecoveryCodeUsed {
+        user: user_id,
+        spent_on: spent_on(unused_recovery_codes(conn, user_id).await?),
+    }
+    .at(now_ms);
+    append_event(conn, event).await?;
+    Ok(true)
 }
 
 #[async_trait]
@@ -253,59 +281,20 @@ impl MfaRepo for SqliteStore {
         Ok(true)
     }
 
-    async fn consume_recovery_code(
+    async fn has_unused_recovery_code(
         &self,
         user_id: &UserId,
-        expected_secret_enc: &[u8],
         code_hash: &[u8],
-        spent_on: fn(i64) -> RecoveryCodeUse,
-        now_ms: i64,
     ) -> MastResult<bool> {
-        let mut tx = self.begin_immediate().await?;
-        require_enabled(&mut tx, user_id).await?;
-        let matching_totp: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM user_totp WHERE user_id = ? AND enabled = 1 AND secret_enc = ?",
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM user_mfa_recovery_codes \
+             WHERE user_id = ? AND code_hash = ? AND used_at IS NULL)",
         )
         .bind(user_id.as_str())
-        .bind(expected_secret_enc)
-        .fetch_optional(&mut *tx)
+        .bind(code_hash)
+        .fetch_one(self.pool())
         .await
-        .map_err(map_sqlx)?;
-        if matching_totp.is_none() {
-            return Ok(false);
-        }
-        let updated = affected(
-            sqlx::query(
-                "UPDATE user_mfa_recovery_codes SET used_at = ? \
-                 WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
-            )
-            .bind(now_ms)
-            .bind(user_id.as_str())
-            .bind(code_hash)
-            .execute(&mut *tx)
-            .await,
-        )?;
-        if updated == 0 {
-            return Ok(false);
-        }
-        exec_done(
-            sqlx::query(
-                "UPDATE user_totp SET failed_attempts = 0, locked_until = NULL \
-                 WHERE user_id = ? AND secret_enc = ?",
-            )
-            .bind(user_id.as_str())
-            .bind(expected_secret_enc)
-            .execute(&mut *tx)
-            .await,
-        )?;
-        let event = AuditRecord::RecoveryCodeUsed {
-            user: user_id,
-            spent_on: spent_on(unused_recovery_codes(&mut tx, user_id).await?),
-        }
-        .at(now_ms);
-        append_event(&mut tx, event).await?;
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(true)
+        .map_err(map_sqlx)
     }
 
     async fn record_mfa_failure(
@@ -367,19 +356,29 @@ impl MfaRepo for SqliteStore {
         user_id: &UserId,
         expected_secret_enc: &[u8],
         codes: &[UserMfaRecoveryCode],
-        totp_step: Option<i64>,
+        code: &VerifiedCode,
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
         require_enabled(&mut tx, user_id).await?;
-        if !code_holds(&mut tx, user_id, expected_secret_enc, totp_step).await? {
+        let spent_on = |_| RecoveryCodeUse::RegenerateCodes;
+        if !spend_code(
+            &mut tx,
+            user_id,
+            expected_secret_enc,
+            code,
+            spent_on,
+            now_ms,
+        )
+        .await?
+        {
             return Ok(false);
         }
         insert_recovery_codes(&mut tx, user_id, codes).await?;
         let event = AuditRecord::RecoveryCodesRegenerated {
             user: user_id,
             recovery_codes_issued: codes.len(),
-            verified_by: verified_factor(totp_step),
+            verified_by: code.factor(),
         }
         .at(now_ms);
         append_event(&mut tx, event).await?;
@@ -391,7 +390,7 @@ impl MfaRepo for SqliteStore {
         &self,
         user_id: &UserId,
         expected_secret_enc: &[u8],
-        totp_step: Option<i64>,
+        code: &VerifiedCode,
         now_ms: i64,
     ) -> MastResult<bool> {
         let mut tx = self.begin_immediate().await?;
@@ -417,7 +416,17 @@ impl MfaRepo for SqliteStore {
                 ));
             }
         }
-        if !code_holds(&mut tx, user_id, expected_secret_enc, totp_step).await? {
+        let spent_on = |_| RecoveryCodeUse::DisableMfa;
+        if !spend_code(
+            &mut tx,
+            user_id,
+            expected_secret_enc,
+            code,
+            spent_on,
+            now_ms,
+        )
+        .await?
+        {
             return Ok(false);
         }
         exec_done(
@@ -429,7 +438,7 @@ impl MfaRepo for SqliteStore {
         delete_recovery_codes(&mut tx, user_id).await?;
         let event = AuditRecord::MfaDisabled {
             user: user_id,
-            verified_by: verified_factor(totp_step),
+            verified_by: code.factor(),
         }
         .at(now_ms);
         append_event(&mut tx, event).await?;

@@ -117,6 +117,8 @@ pub trait ApprovalRepo: Send + Sync {
         upstream_url: Option<&str>,
     ) -> MastResult<()>;
     /// [`Self::create_approval_request`], with its Audit Event in the same transaction.
+    /// `Forbidden`, storing neither, unless the Grant still is what authorizes this Agent to use
+    /// this Service, as for [`Self::claim_lease`].
     async fn create_approval_request_with_audit(
         &self,
         request: &ApprovalRequest,

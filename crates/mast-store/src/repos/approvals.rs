@@ -109,6 +109,39 @@ async fn promote_rule(conn: &mut SqliteConnection, rule: &PolicyRule) -> MastRes
     Ok(())
 }
 
+/// Whether the Agent may use the Service through the Grant now: the Grant is between the two and
+/// active, they and the User who owns the Agent are enabled, and so is the User who granted it,
+/// who still is a Vault member that may grant this Agent.
+async fn grant_authorizes(
+    conn: &mut SqliteConnection,
+    grant_id: &GrantId,
+    agent_id: &AgentId,
+    service_id: &ServiceId,
+    now_ms: i64,
+) -> MastResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM grants g \
+         JOIN agents a ON a.id = g.agent_id \
+         JOIN services s ON s.id = g.service_id \
+         JOIN vault_members m ON m.vault_id = s.vault_id \
+             AND m.user_id = g.granted_by_user_id \
+         JOIN users u ON u.id = m.user_id \
+         JOIN users o ON o.id = a.owner_user_id \
+         WHERE g.id = ? AND g.agent_id = ? AND g.service_id = ? \
+         AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?) \
+         AND a.disabled_at IS NULL AND s.enabled = 1 \
+         AND u.disabled_at IS NULL AND o.disabled_at IS NULL \
+         AND (m.role IN ('owner', 'editor') OR a.owner_user_id = m.user_id))",
+    )
+    .bind(grant_id.as_str())
+    .bind(agent_id.as_str())
+    .bind(service_id.as_str())
+    .bind(now_ms)
+    .fetch_one(conn)
+    .await
+    .map_err(map_sqlx)
+}
+
 /// `upstream_url` is the endpoint the call was made for.
 async fn insert_request(
     conn: &mut SqliteConnection,
@@ -171,28 +204,22 @@ async fn take_lease(
     let candidates = serde_json::json!(candidates).to_string();
     // Waiting for the write lock can outlast the Lease, the token and the Grant.
     let now_ms = mast_core::now_ms().max(now_ms);
+    if !grant_authorizes(conn, &grant.id, &grant.agent_id, &service.id, now_ms).await? {
+        return Ok(None);
+    }
     let claimable = sqlx::query(
         "SELECT l.* FROM ephemeral_leases l \
              JOIN grants g ON g.id = l.grant_id \
-             JOIN agents a ON a.id = g.agent_id \
-             JOIN agent_tokens t ON t.agent_id = a.id \
+             JOIN agent_tokens t ON t.agent_id = g.agent_id \
              JOIN services s ON s.id = g.service_id \
-             JOIN vault_members m ON m.vault_id = s.vault_id \
-                 AND m.user_id = g.granted_by_user_id \
-             JOIN users u ON u.id = m.user_id \
-             JOIN users o ON o.id = a.owner_user_id \
              WHERE l.grant_id = ?1 AND l.capability = ?2 \
              AND l.revoked_at IS NULL AND l.expires_at > ?3 \
              AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
              AND (l.call_hash IS NULL OR l.call_hash = ?4) \
-             AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > ?3) \
              AND g.unknown_tool_action = ?7 \
-             AND a.disabled_at IS NULL \
              AND t.id = ?5 AND t.revoked_at IS NULL \
              AND (t.expires_at IS NULL OR t.expires_at > ?3) \
-             AND u.disabled_at IS NULL AND o.disabled_at IS NULL \
-             AND (m.role IN ('owner', 'editor') OR a.owner_user_id = m.user_id) \
-             AND s.enabled = 1 AND s.id = ?8 AND s.vault_id = ?9 AND s.service_kind = ?10 \
+             AND s.id = ?8 AND s.vault_id = ?9 AND s.service_kind = ?10 \
              AND s.auth_mode = ?11 AND s.upstream_url IS ?12 AND s.config_json = ?13 \
              AND EXISTS (SELECT 1 FROM json_each(?6) c \
                  WHERE json_extract(c.value, '$[0]') = l.id \
@@ -275,6 +302,13 @@ impl ApprovalRepo for SqliteStore {
         audit_event: NewAuditEvent,
     ) -> MastResult<()> {
         let mut tx = self.begin_immediate().await?;
+        // Waiting for the write lock can outlast the Grant.
+        let now = mast_core::now_ms().max(r.created_at);
+        if !grant_authorizes(&mut tx, &r.grant_id, &r.agent_id, &r.service_id, now).await? {
+            return Err(MastError::Forbidden(
+                "The Agent may not use this Service through its Grant anymore".to_string(),
+            ));
+        }
         insert_request(&mut tx, r, upstream_url).await?;
         append_event(&mut tx, audit_event).await?;
         tx.commit().await.map_err(map_sqlx)

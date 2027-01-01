@@ -3,6 +3,24 @@
 use async_trait::async_trait;
 use mast_core::*;
 
+/// A code that was right when it was verified. The write that it authorizes uses it up in its own
+/// transaction, which also forgets failed attempts.
+pub enum VerifiedCode {
+    /// Uses up its time step: no code of that step or an earlier one works anymore.
+    Totp { step: i64 },
+    /// Appends `mfa.recovery_code_used`, too.
+    RecoveryCode { hash: Vec<u8> },
+}
+
+impl VerifiedCode {
+    pub fn factor(&self) -> MfaFactor {
+        match self {
+            Self::Totp { .. } => MfaFactor::Totp,
+            Self::RecoveryCode { .. } => MfaFactor::RecoveryCode,
+        }
+    }
+}
+
 #[async_trait]
 pub trait MfaRepo: Send + Sync {
     /// Stores a pending (`enabled = 0`) TOTP secret for `user_id`, replacing any prior
@@ -27,17 +45,12 @@ pub trait MfaRepo: Send + Sync {
         min_created_at: i64,
         now_ms: i64,
     ) -> MastResult<bool>;
-    /// Atomically consumes one unused recovery code matching `code_hash` for `user_id`
-    /// while `user_totp` still has `enabled = 1 AND secret_enc = expected_secret_enc`,
-    /// resets lockout counters, and appends `mfa.recovery_code_used`. `spent_on` is given how
-    /// many unused codes are left.
-    async fn consume_recovery_code(
+    /// Whether the User has an unused recovery code with this hash. Only tells whether a code is
+    /// right: the write that it authorizes checks that again, and uses it up.
+    async fn has_unused_recovery_code(
         &self,
         user_id: &UserId,
-        expected_secret_enc: &[u8],
         code_hash: &[u8],
-        spent_on: fn(i64) -> RecoveryCodeUse,
-        now_ms: i64,
     ) -> MastResult<bool>;
     /// Records a wrong code: appends `refused`, increments `failed_attempts` on the matching
     /// enabled `user_totp` row and sets exponential `locked_until` backoff once the failure
@@ -54,25 +67,24 @@ pub trait MfaRepo: Send + Sync {
     async fn count_unused_recovery_codes(&self, user_id: &UserId) -> MastResult<i64>;
     /// Atomically replaces all recovery codes for a User whose enabled TOTP row still
     /// matches `expected_secret_enc`, and appends `mfa.recovery_codes_regenerated`.
-    /// `totp_step` is the time step of the TOTP code the User proved for it, which this uses up,
-    /// or `None` if they spent a recovery code. Returns `false`, changing nothing, if TOTP was
-    /// disabled or rotated, or that step used already.
+    /// `code` is what the User proved for it, which this uses up. Returns `false`, changing
+    /// nothing, if TOTP was disabled or rotated, or that code used already.
     async fn replace_recovery_codes(
         &self,
         user_id: &UserId,
         expected_secret_enc: &[u8],
         codes: &[UserMfaRecoveryCode],
-        totp_step: Option<i64>,
+        code: &VerifiedCode,
         now_ms: i64,
     ) -> MastResult<bool>;
     /// Atomically deletes the User's TOTP row and all recovery codes, and appends
-    /// `mfa.disabled`. `totp_step` and the result are as in [`Self::replace_recovery_codes`].
+    /// `mfa.disabled`. `code` and the result are as in [`Self::replace_recovery_codes`].
     /// Fails with `Conflict` if `require_strong_auth` is enabled and no Passkeys exist.
     async fn disable_user_mfa(
         &self,
         user_id: &UserId,
         expected_secret_enc: &[u8],
-        totp_step: Option<i64>,
+        code: &VerifiedCode,
         now_ms: i64,
     ) -> MastResult<bool>;
     /// Offline break-glass recovery: deletes the User's TOTP row, enabled or not, and all

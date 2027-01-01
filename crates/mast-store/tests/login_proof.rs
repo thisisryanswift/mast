@@ -16,6 +16,9 @@ const PASSWORD_HASH: &str = "$argon2id$v=19$placeholder";
 const PASSKEY: &str = "counter 1";
 const PASSKEY_USED: &str = "counter 2";
 const TOTP_SECRET: &[u8] = &[1];
+/// Enrollment uses up step 1.
+const TOTP_CODE: VerifiedCode = VerifiedCode::Totp { step: 2 };
+const RECOVERY_HASH: [u8; 32] = [3; 32];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Proved {
@@ -49,6 +52,7 @@ struct Login {
     user: User,
     session: UserSession,
     passkey: PasskeyUse,
+    recovery_code: VerifiedCode,
     proved: Proved,
 }
 
@@ -86,16 +90,19 @@ impl Login {
                 previous_json: PASSKEY.into(),
                 next_json: PASSKEY_USED.into(),
             },
+            recovery_code: VerifiedCode::RecoveryCode {
+                hash: RECOVERY_HASH.to_vec(),
+            },
             user,
             proved,
         }
     }
 
     fn proof(&self) -> LoginProof<'_> {
-        let code = |totp_step| LoginProof::Code {
+        let code = |code| LoginProof::Code {
             password_hash: PASSWORD_HASH,
             totp_secret_enc: TOTP_SECRET,
-            totp_step,
+            code,
         };
         let passkey = |password_hash| LoginProof::Passkey {
             used: &self.passkey,
@@ -105,9 +112,8 @@ impl Login {
             Password => LoginProof::Password {
                 hash: PASSWORD_HASH,
             },
-            // Enrollment used up step 1.
-            Totp => code(Some(2)),
-            RecoveryCode => code(None),
+            Totp => code(&TOTP_CODE),
+            RecoveryCode => code(&self.recovery_code),
             Passkey => passkey(None),
             PasswordAndPasskey => passkey(Some(PASSWORD_HASH)),
         }
@@ -159,11 +165,18 @@ async fn enroll_totp(s: &SqliteStore, user_id: &UserId, secret_enc: &[u8]) {
         created_at: T0,
     };
     s.create_session(&session).await.unwrap();
+    let codes = [UserMfaRecoveryCode {
+        id: MfaRecoveryCodeId::new(),
+        user_id: user_id.clone(),
+        code_hash: RECOVERY_HASH.to_vec(),
+        used_at: None,
+        created_at: T0,
+    }];
     let enabled = s.enable_user_totp_and_replace_recovery_codes(
         user_id,
         secret_enc,
         1,
-        &[],
+        &codes,
         &session.id,
         T0,
         T0,

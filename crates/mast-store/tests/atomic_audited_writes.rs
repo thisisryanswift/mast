@@ -180,6 +180,12 @@ fn recovery_codes(user: &User, first: u8) -> Vec<UserMfaRecoveryCode> {
         .collect()
 }
 
+fn recovery_code(code: &UserMfaRecoveryCode) -> VerifiedCode {
+    VerifiedCode::RecoveryCode {
+        hash: code.code_hash.clone(),
+    }
+}
+
 #[tokio::test]
 async fn an_inbound_client_registration_that_cannot_be_audited_leaves_no_client() {
     let w = World::new().await;
@@ -592,28 +598,12 @@ async fn factor_writes_are_atomic() {
     assert!(w.atomic(&["mfa.enrolled"], enable).await);
     w.no_op(enable).await;
 
-    let spend = async || {
-        s.consume_recovery_code(
-            id,
-            &secret,
-            &codes[0].code_hash,
-            |left| RecoveryCodeUse::Login {
-                recovery_codes_remaining: left,
-            },
-            T0,
-        )
-        .await
-    };
-    assert!(w.atomic(&["mfa.recovery_code_used"], spend).await);
-    assert_eq!(w.last_meta().await["recovery_codes_remaining"], 2);
-    w.no_op(spend).await;
-
     // A TOTP code is used up by the login or step-up it is for, and only if that is stored.
-    let login = |step, token: u8| {
+    let login = |code, token: u8| {
         let proof = LoginProof::Code {
             password_hash: alice.password_hash.as_deref().unwrap(),
             totp_secret_enc: &secret,
-            totp_step: Some(step),
+            code,
         };
         let session = UserSession {
             token_hash: vec![token; 64],
@@ -625,14 +615,15 @@ async fn factor_writes_are_atomic() {
         let totp = s.get_user_totp(id).await.unwrap().unwrap();
         totp.last_used_step
     };
-    let (created, proof) = login(2, 1);
+    let second_step = VerifiedCode::Totp { step: 2 };
+    let (created, proof) = login(&second_step, 1);
     let log_in = async || {
         let events = vec![audit_event("login")];
         s.create_session_with_proof(&created, &proof, events).await
     };
     assert!(w.atomic(&["mcp.tool_call"], log_in).await);
     assert_eq!(used_step().await, Some(2));
-    let (replay, proof) = login(2, 2);
+    let (replay, proof) = login(&second_step, 2);
     w.no_op(async || {
         let events = vec![audit_event("login")];
         s.create_session_with_proof(&replay, &proof, events).await
@@ -662,8 +653,9 @@ async fn factor_writes_are_atomic() {
     assert_eq!(w.event_types().await.len(), audited + 1);
 
     let fresh = recovery_codes(alice, 10);
+    let fourth_step = VerifiedCode::Totp { step: 4 };
     let regenerate = async || {
-        s.replace_recovery_codes(id, &secret, &fresh, Some(4), T0)
+        s.replace_recovery_codes(id, &secret, &fresh, &fourth_step, T0)
             .await
     };
     assert!(
@@ -671,10 +663,12 @@ async fn factor_writes_are_atomic() {
             .await
     );
     assert_eq!(w.last_meta().await["verified_by"], "totp");
-    w.no_op(async || s.disable_user_mfa(id, &secret, Some(4), T0).await)
+    w.no_op(async || s.disable_user_mfa(id, &secret, &fourth_step, T0).await)
         .await;
-    let disable = async || s.disable_user_mfa(id, &secret, None, T0).await;
-    assert!(w.atomic(&["mfa.disabled"], disable).await);
+    let recovery = recovery_code(&fresh[0]);
+    let disable = async || s.disable_user_mfa(id, &secret, &recovery, T0).await;
+    let events = ["mfa.recovery_code_used", "mfa.disabled"];
+    assert!(w.atomic(&events, disable).await);
     assert_eq!(w.last_meta().await["verified_by"], "recovery_code");
     w.no_op(disable).await;
     w.no_op(regenerate).await;
@@ -1085,18 +1079,153 @@ async fn a_disabled_user_changes_nothing_of_their_own() {
     w.refused("SSO login", login).await;
     let step_up = s.step_up_with_totp(&keep, &secret, 9, T0);
     w.refused("step-up", step_up).await;
-    let spend = s.consume_recovery_code(
-        id,
-        &secret,
-        &codes[0].code_hash,
-        |_| RecoveryCodeUse::DisableMfa,
-        T0,
-    );
-    w.refused("recovery code", spend).await;
-    let replace = s.replace_recovery_codes(id, &secret, &codes, None, T0);
+    let recovery = recovery_code(&codes[0]);
+    let replace = s.replace_recovery_codes(id, &secret, &codes, &recovery, T0);
     w.refused("new recovery codes", replace).await;
-    let disable = s.disable_user_mfa(id, &secret, None, T0);
+    let disable = s.disable_user_mfa(id, &secret, &recovery, T0);
     w.refused("disabling TOTP", disable).await;
     // Recovery on the server itself does not depend on that.
     assert!(s.disable_user_mfa_offline(id, T0).await.unwrap());
+}
+
+/// Otherwise a User could lose their last recovery code and get nothing for it.
+#[tokio::test]
+async fn a_recovery_code_is_spent_only_together_with_what_it_was_given_for() {
+    for last_event in [
+        "mfa.recovery_codes_regenerated",
+        "mfa.disabled",
+        // Stands for the login.
+        "mcp.tool_call",
+    ] {
+        let w = World::new().await;
+        let (s, alice) = (&w.store, &w.f.user);
+        let id = &alice.id;
+        let secret = vec![7; 40];
+        let keep = session(alice, "password");
+        s.create_session(&keep).await.unwrap();
+        let pending = UserTotp {
+            user_id: id.clone(),
+            suite_id: CryptoSuiteId::XChaCha20Poly1305V1,
+            secret_enc: secret.clone(),
+            enabled: false,
+            last_used_step: None,
+            setup_session_id: Some(keep.id.clone()),
+            failed_attempts: 0,
+            locked_until: None,
+            created_at: T0,
+            enabled_at: None,
+        };
+        s.upsert_pending_totp(&pending).await.unwrap();
+        let only = recovery_codes(alice, 1).split_off(2);
+        let enabled =
+            s.enable_user_totp_and_replace_recovery_codes(id, &secret, 1, &only, &keep.id, T0, T0);
+        assert!(enabled.await.unwrap());
+        // A failed attempt, which spending the code would forget.
+        let failed = s.record_mfa_failure(id, &secret, audit_event("wrong code"), T0);
+        assert_eq!(failed.await.unwrap(), Some((1, None)));
+
+        let code = recovery_code(&only[0]);
+        let fresh = recovery_codes(alice, 10);
+        let login = session(alice, "recovery_code");
+        let write = async || match last_event {
+            "mfa.recovery_codes_regenerated" => {
+                s.replace_recovery_codes(id, &secret, &fresh, &code, T0)
+                    .await
+            }
+            "mfa.disabled" => s.disable_user_mfa(id, &secret, &code, T0).await,
+            _ => {
+                let proof = LoginProof::Code {
+                    password_hash: alice.password_hash.as_deref().unwrap(),
+                    totp_secret_enc: &secret,
+                    code: &code,
+                };
+                let events = vec![audit_event("login")];
+                s.create_session_with_proof(&login, &proof, events).await
+            }
+        };
+        let (rows, audited) = (w.db.rows().await, w.event_types().await);
+        // The event about the code can be stored, and only the last one cannot.
+        w.db.break_event(last_event).await;
+        let error = write().await.unwrap_err();
+        assert!(error.to_string().contains("injected fault"), "{error:?}");
+        w.db.repair().await;
+        assert!(w.db.rows().await == rows, "{last_event}: not rolled back");
+        assert_eq!(w.event_types().await, audited, "{last_event}");
+        let unused = s.has_unused_recovery_code(id, &only[0].code_hash).await;
+        assert!(unused.unwrap(), "{last_event}");
+        assert_eq!(s.count_unused_recovery_codes(id).await.unwrap(), 1);
+
+        // So the same code still works, once.
+        let events = ["mfa.recovery_code_used", last_event];
+        assert!(w.atomic(&events, write).await);
+        let unused = s.has_unused_recovery_code(id, &only[0].code_hash).await;
+        assert!(!unused.unwrap(), "{last_event}");
+        if last_event != "mcp.tool_call" {
+            w.no_op(write).await;
+        } else {
+            let again = session(alice, "recovery_code");
+            let proof = LoginProof::Code {
+                password_hash: alice.password_hash.as_deref().unwrap(),
+                totp_secret_enc: &secret,
+                code: &code,
+            };
+            w.no_op(async || s.create_session_with_proof(&again, &proof, vec![]).await)
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn nobody_is_asked_about_a_call_the_agent_may_not_make_anymore() {
+    for (what, change) in [
+        ("Agent disabled", "UPDATE agents SET disabled_at = 1"),
+        (
+            "owner and granter disabled",
+            "UPDATE users SET disabled_at = 1",
+        ),
+        ("Service disabled", "UPDATE services SET enabled = 0"),
+        ("Grant revoked", "UPDATE grants SET revoked_at = 1"),
+        ("Grant expired", "UPDATE grants SET expires_at = 1"),
+        ("granter removed", "DELETE FROM vault_members"),
+    ] {
+        let w = World::new().await;
+        let (s, f) = (&w.store, &w.f);
+        let request = approval(&f.grant, &f.user.id, vec![1; 64]);
+        let url = f.service.upstream_url.as_deref();
+        w.db.sql(change).await;
+        let event = audit_event("requested");
+        let create = s.create_approval_request_with_audit(&request, url, event);
+        w.refused(what, create).await;
+        let pending = s.count_pending_approvals_for_grant(&f.grant.id, T0).await;
+        assert_eq!(pending.unwrap(), 0, "{what}");
+    }
+
+    // The Grant has to be between this Agent and this Service.
+    let w = World::new().await;
+    let (s, f) = (&w.store, &w.f);
+    let url = f.service.upstream_url.as_deref();
+    let other_agent = agent(&f.user.id, "laptop");
+    s.create_agent(&other_agent).await.unwrap();
+    let other_service = service(&f.vault.id, "github");
+    s.create_service(&other_service).await.unwrap();
+    let request = approval(&f.grant, &f.user.id, vec![1; 64]);
+    for mismatched in [
+        ApprovalRequest {
+            agent_id: other_agent.id.clone(),
+            ..request.clone()
+        },
+        ApprovalRequest {
+            service_id: other_service.id.clone(),
+            ..request.clone()
+        },
+    ] {
+        let event = audit_event("requested");
+        let create = s.create_approval_request_with_audit(&mismatched, url, event);
+        w.refused("other Grant", create).await;
+    }
+    // A Service that moved still is a conflict, which a retry can resolve.
+    let event = audit_event("requested");
+    let moved = s.create_approval_request_with_audit(&request, Some("https://old.example/"), event);
+    assert!(matches!(moved.await, Err(MastError::Conflict(_))));
+    assert!(w.event_types().await.is_empty());
 }

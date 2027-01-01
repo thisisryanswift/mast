@@ -3,6 +3,8 @@
 use async_trait::async_trait;
 use mast_core::*;
 
+use super::VerifiedCode;
+
 /// Input for [`UserRepo::update_user_password_and_pq_key`].
 #[derive(Debug)]
 pub struct PasswordChange {
@@ -40,9 +42,7 @@ pub enum LoginProof<'a> {
         /// `UserTotp::secret_enc` as the code was verified. Every enrollment has its own, and
         /// recovery codes belong to one too.
         totp_secret_enc: &'a [u8],
-        /// The time step of a TOTP code, which the login uses up. `None` for a recovery code,
-        /// which was used up when it was verified.
-        totp_step: Option<i64>,
+        code: &'a VerifiedCode,
     },
     /// A Passkey, after the password if one was needed.
     Passkey {
@@ -51,20 +51,12 @@ pub enum LoginProof<'a> {
     },
 }
 
-/// Which kind of code was verified: only a TOTP code has a time step.
-pub fn verified_factor(totp_step: Option<i64>) -> MfaFactor {
-    match totp_step {
-        Some(_) => MfaFactor::Totp,
-        None => MfaFactor::RecoveryCode,
-    }
-}
-
 impl LoginProof<'_> {
     /// What the login counts as for step-up: its strongest factor.
     pub fn step_up_method(&self) -> &'static str {
         match self {
             Self::Password { .. } => "password",
-            Self::Code { totp_step, .. } => verified_factor(*totp_step).as_str(),
+            Self::Code { code, .. } => code.factor().as_str(),
             Self::Passkey { .. } => "passkey",
         }
     }
@@ -193,8 +185,7 @@ pub trait UserRepo: Send + Sync {
     /// - if the password was proved, that it is still the User's password;
     /// - for the password alone, that the User has neither TOTP nor `require_strong_auth`;
     /// - for a code, that TOTP is still enabled with the secret the code was verified against, and
-    ///   for a TOTP code that no code of its time step or a later one was used. Its step is
-    ///   stored as used, and failed attempts are forgotten;
+    ///   that the code can still be used. It is used up, see [`VerifiedCode`];
     /// - for a Passkey, that the User still has it and that its serialized state is still
     ///   [`PasskeyUse::previous_json`]. Its new state is stored, with `session.created_at` as
     ///   its last use.

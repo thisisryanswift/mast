@@ -27,7 +27,7 @@ pub use traits::{
     NewGrant, NewService, NotificationRepo, OAuthFlowRepo, OidcRepo, PasskeyUse, PasswordChange,
     PendingOverview, ReencryptedCredential, ReviewedCall, RuleConstraints, RuleDraft,
     ServiceEditSnapshot, ServicePatch, ServiceRepo, Store, UserPqKeyRepo, UserRepo,
-    VaultMemberRepo, VaultRepo, verified_factor,
+    VaultMemberRepo, VaultRepo, VerifiedCode,
 };
 #[cfg(feature = "test-support")]
 pub use traits::{AuditTestSupport, HeldWrite, MfaTestSupport, UserChange, UserTestSupport};

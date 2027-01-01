@@ -5,7 +5,7 @@ use sqlx::SqliteConnection;
 use super::agents::end_pending_access;
 use super::audit::append_event;
 use super::authority::require_enabled;
-use super::mfa::claim_totp_step;
+use super::mfa::{claim_totp_step, spend_code};
 use super::shared_vaults::upsert_pq_key;
 use super::slices34::link_oidc_identity;
 use super::{affected, exec_done, map_all, map_opt, require_one};
@@ -117,8 +117,8 @@ async fn enabled_totp(
 }
 
 /// Checks that `proof` is still enough to log the User of `s` in, and records the use of a
-/// Passkey or TOTP step. Returns whether it is. Only means something, and may only be committed, in the write
-/// transaction that inserts `s`.
+/// Passkey or code. Returns whether it is. Only means something, and may only be committed, in
+/// the write transaction that inserts `s`.
 async fn apply_login_proof(
     conn: &mut SqliteConnection,
     s: &UserSession,
@@ -148,14 +148,22 @@ async fn apply_login_proof(
         }
         LoginProof::Code {
             totp_secret_enc,
-            totp_step: Some(step),
+            code,
             ..
-        } => claim_totp_step(conn, &user.id, totp_secret_enc, *step).await,
-        LoginProof::Code {
-            totp_secret_enc,
-            totp_step: None,
-            ..
-        } => Ok(enabled_totp(conn, &user.id).await?.as_deref() == Some(*totp_secret_enc)),
+        } => {
+            let spent_on = |left| RecoveryCodeUse::Login {
+                recovery_codes_remaining: left,
+            };
+            spend_code(
+                conn,
+                &user.id,
+                totp_secret_enc,
+                code,
+                spent_on,
+                s.created_at,
+            )
+            .await
+        }
         // The serialized Passkey includes its sign counter and backup state, so this refuses an
         // assertion that was verified against older ones.
         LoginProof::Passkey { used, .. } => affected(

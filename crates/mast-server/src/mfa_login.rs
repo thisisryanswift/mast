@@ -5,7 +5,7 @@
 //! of wrong answers, no more than one login, and none once the account changed.
 
 use mast_core::*;
-use mast_store::{LoginProof, MfaRepo, PasskeyUse, UserRepo};
+use mast_store::{LoginProof, MfaRepo, PasskeyUse, UserRepo, VerifiedCode};
 
 use crate::auth::{SignedIn, log_in_with_audit};
 use crate::error::{ApiError, ApiResult};
@@ -19,7 +19,7 @@ pub enum SecondFactor<'a> {
     /// A code, as in [`LoginProof::Code`].
     Code {
         totp_secret_enc: &'a [u8],
-        totp_step: Option<i64>,
+        code: &'a VerifiedCode,
     },
     Passkey(&'a PasskeyUse),
 }
@@ -138,12 +138,12 @@ impl LoginAttempt {
         let (proof, changed) = match factor {
             SecondFactor::Code {
                 totp_secret_enc,
-                totp_step,
+                code,
             } => (
                 LoginProof::Code {
                     password_hash: &password_hash,
                     totp_secret_enc,
-                    totp_step,
+                    code,
                 },
                 CREDENTIALS_CHANGED,
             ),

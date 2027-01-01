@@ -51,6 +51,16 @@ impl TempDb {
         .await;
     }
 
+    /// Makes only Audit Events of this type fail, until [`Self::repair`].
+    pub async fn break_event(&self, event_type: &str) {
+        self.sql(&format!(
+            "CREATE TRIGGER fault BEFORE INSERT ON audit_events \
+             WHEN NEW.event_type = '{event_type}' \
+             BEGIN SELECT RAISE(ABORT, 'injected fault'); END"
+        ))
+        .await;
+    }
+
     pub async fn repair(&self) {
         self.sql("DROP TRIGGER fault").await;
     }
