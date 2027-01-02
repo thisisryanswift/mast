@@ -31,11 +31,18 @@ pub(crate) fn is_sse(headers: &http::HeaderMap) -> bool {
 }
 
 pub(crate) async fn bounded_bytes(response: reqwest::Response) -> MastResult<Vec<u8>> {
+    bounded_bytes_capped(response, MAX_MESSAGE).await
+}
+
+pub(crate) async fn bounded_bytes_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> MastResult<Vec<u8>> {
     let mut stream = response_stream(response);
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if bytes.len().saturating_add(chunk.len()) > MAX_MESSAGE {
+        if bytes.len().saturating_add(chunk.len()) > limit {
             return Err(upstream("Upstream response exceeds the message limit"));
         }
         bytes.extend_from_slice(&chunk);

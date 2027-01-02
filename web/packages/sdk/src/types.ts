@@ -288,7 +288,15 @@ export type ToolAnnotationsDto = {
 export type ToolCatalogChanges = { added: string[]; removed: string[]; changed: string[]; truncated: boolean };
 export type ToolSyncResponse = { service: ServiceDto; tools: DiscoveredToolDto[]; changes: ToolCatalogChanges };
 
-export type GrantPreset = "read_only" | "read_ask" | "ask_all";
+export type GrantPreset =
+  | "read_only"
+  | "read_ask"
+  | "ask_all"
+  | "github"
+  | "slack"
+  | "google_workspace"
+  | "todoist";
+export type DestructiveMode = "deny" | "ask";
 export type ToolCategory = "read" | "write" | "destructive" | "unknown";
 export type ToolReviewFlag =
   | "annotation_conflict"
@@ -359,6 +367,8 @@ type ServicePresetsBase = {
 
 export type McpServicePresets = ServicePresetsBase & {
   service_kind: "mcp_remote";
+  /** How `read_ask` and curated Service presets treated destructive tools (`"deny"` default). */
+  destructive?: DestructiveMode;
   /** False for a catalog cached before annotations were stored, or an upstream without any. */
   has_annotations: boolean;
   supported_presets: GrantPreset[];
@@ -378,7 +388,11 @@ export type HttpServicePresets = ServicePresetsBase & {
 
 export type ServicePresetsResponse = McpServicePresets | HttpServicePresets;
 
-export type ServicePresetsQuery = { grant_id?: string; preset?: GrantPreset };
+export type ServicePresetsQuery = {
+  grant_id?: string;
+  preset?: GrantPreset;
+  destructive?: DestructiveMode;
+};
 
 /** A draft for an existing Grant may keep its rules' constraints. One for a new Grant cannot. */
 export type PolicyPreviewRequest = { unknown_tool_action?: UnknownToolAction } & (

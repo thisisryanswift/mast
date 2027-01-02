@@ -19,6 +19,7 @@ use super::transport::{
 };
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
 use crate::endpoint::{service_endpoint, upstream};
+use crate::protocol::{finalize_local_rpc_response, sanitize_downstream_request};
 use crate::sse;
 use crate::upstream_auth::UpstreamAuthHeader;
 
@@ -144,11 +145,15 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await
             .clone()
             .ok_or_else(unknown_session)?;
-        let value = parse_request(&req.body)?;
+        let mut value = parse_request(&req.body)?;
+        sanitize_downstream_request(&mut value)?;
         // Forward only the inspected representation, including when JSON contained
         // duplicate object keys and the upstream parser resolves them differently.
         req.body = value.to_string().into();
         let rpc = Rpc::parse(&value)?;
+        if rpc.method == "server/discover" {
+            return Err(MastError::Forbidden("Unsupported MCP method".into()));
+        }
         let transport = Transport {
             endpoint,
             upstream_id: None,
@@ -158,10 +163,14 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .forward_post(&req, &access, &rpc, &transport, true)
             .await?
         {
-            PostResult::Local(response) => Ok(response),
+            PostResult::Local(mut response) => {
+                finalize_local_rpc_response(&mut response, rpc.method, None)?;
+                Ok(response)
+            }
             PostResult::Upstream(response) => {
                 let headers = response_headers(&response);
-                Ok(proxy_response(response, headers))
+                self.sanitize_post_response(&access, response, headers, &rpc, None, req.now_ms)
+                    .await
             }
         }
     }

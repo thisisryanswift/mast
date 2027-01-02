@@ -22,7 +22,8 @@ pub(super) const SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 pub(super) type SessionKey = (AgentId, ServiceId, String);
 
 pub(super) struct HttpSession {
-    pub(super) upstream_id: HeaderValue,
+    pub(super) upstream_id: Option<HeaderValue>,
+    pub(super) upstream_protocol: Option<HeaderValue>,
     pub(super) endpoint: Url,
     pub(super) grant_id: GrantId,
     pub(super) last_used: Instant,
@@ -40,17 +41,27 @@ pub(super) struct PooledSession {
     pub(super) last_used: Instant,
 }
 
+pub(super) struct ResolvedHttpSession {
+    pub(super) key: Option<SessionKey>,
+    pub(super) upstream_id: Option<HeaderValue>,
+    pub(super) upstream_protocol: Option<HeaderValue>,
+}
+
 impl<S: Store + ?Sized + 'static> McpGateway<S> {
     pub(super) async fn http_session(
         &self,
         access: &CallAccess,
         endpoint: &Url,
         downstream: Option<&str>,
-    ) -> MastResult<(Option<SessionKey>, Option<HeaderValue>)> {
+    ) -> MastResult<ResolvedHttpSession> {
         let mut sessions = self.sessions.write().await;
         sessions.retain(|_, session| session.last_used.elapsed() < SESSION_TTL);
         let Some(downstream) = downstream else {
-            return Ok((None, None));
+            return Ok(ResolvedHttpSession {
+                key: None,
+                upstream_id: None,
+                upstream_protocol: None,
+            });
         };
         let key = (
             access.agent.id.clone(),
@@ -62,7 +73,11 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .filter(|session| &session.endpoint == endpoint && session.grant_id == access.grant.id)
             .ok_or_else(unknown_session)?;
         session.last_used = Instant::now();
-        Ok((Some(key), Some(session.upstream_id.clone())))
+        Ok(ResolvedHttpSession {
+            key: Some(key),
+            upstream_id: session.upstream_id.clone(),
+            upstream_protocol: session.upstream_protocol.clone(),
+        })
     }
 
     pub(super) async fn map_response_session(
@@ -72,25 +87,42 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         response: &Response,
         initialize: bool,
     ) -> MastResult<Option<String>> {
+        self.map_response_session_headers(access, key, response.headers(), None, initialize, false)
+            .await
+    }
+
+    pub(super) async fn map_response_session_headers(
+        &self,
+        access: &CallAccess,
+        key: Option<SessionKey>,
+        response_headers: &HeaderMap,
+        upstream_protocol: Option<HeaderValue>,
+        initialize: bool,
+        mint_stateless_bridge: bool,
+    ) -> MastResult<Option<String>> {
         let mut sessions = self.sessions.write().await;
         if let Some(key) = key {
             let session = sessions.get(&key).ok_or_else(unknown_session)?;
-            if response_session(response)?.is_some_and(|id| id != session.upstream_id) {
+            if response_session_headers(response_headers)?
+                .is_some_and(|id| session.upstream_id.as_ref() != Some(&id))
+            {
                 return Err(upstream("Upstream MCP session ID changed"));
             }
             return Ok(Some(key.2));
         }
-        let Some(upstream_id) = response_session(response)? else {
+        let upstream_id = response_session_headers(response_headers)?;
+        if upstream_id.is_none() && !mint_stateless_bridge {
             return Ok(None);
-        };
+        }
         if !initialize {
             return Err(upstream(
                 "Upstream MCP session was issued outside initialization",
             ));
         }
-        if sessions
-            .iter()
-            .any(|(key, session)| key.1 == access.service.id && session.upstream_id == upstream_id)
+        if let Some(ref upstream_id) = upstream_id
+            && sessions.iter().any(|(key, session)| {
+                key.1 == access.service.id && session.upstream_id.as_ref() == Some(upstream_id)
+            })
         {
             return Err(upstream("Upstream reused an active MCP session"));
         }
@@ -103,6 +135,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             ),
             HttpSession {
                 upstream_id,
+                upstream_protocol,
                 endpoint: service_endpoint(&access.service)?,
                 grant_id: access.grant.id.clone(),
                 last_used: Instant::now(),
@@ -269,8 +302,12 @@ pub(super) fn session_header(headers: &HeaderMap) -> MastResult<Option<&str>> {
 }
 
 pub(super) fn response_session(response: &Response) -> MastResult<Option<HeaderValue>> {
-    session_header(response.headers()).map_err(|_| upstream("Invalid upstream MCP session ID"))?;
-    Ok(response.headers().get(SESSION_HEADER).cloned())
+    response_session_headers(response.headers())
+}
+
+pub(super) fn response_session_headers(headers: &HeaderMap) -> MastResult<Option<HeaderValue>> {
+    session_header(headers).map_err(|_| upstream("Invalid upstream MCP session ID"))?;
+    Ok(headers.get(SESSION_HEADER).cloned())
 }
 
 pub(super) fn set_session_header(headers: &mut HeaderMap, session: &str) -> MastResult<()> {

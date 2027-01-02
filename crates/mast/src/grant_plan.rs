@@ -15,7 +15,8 @@ pub struct PlanInput<'a> {
     pub agent_id: &'a str,
     /// `ServiceDto`.
     pub service: &'a Value,
-    /// `read_only`, `read_ask` or `ask_all`.
+    /// `GrantPreset` wire name (`read_only`, `read_ask`, `ask_all`, `github`, `slack`,
+    /// `google_workspace`, or `todoist`).
     pub preset: Option<&'a str>,
     /// Keep the Grant's rules and only add to them.
     pub new_only: bool,

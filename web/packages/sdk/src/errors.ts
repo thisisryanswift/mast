@@ -69,25 +69,41 @@ export type ErrorResponse = {
   details: Record<string, unknown>;
 };
 
+export function parseErrorEnvelopeText(
+  status: number,
+  statusText: string,
+  text: string | null,
+): ErrorResponse {
+  let body: unknown = null;
+  if (text !== null) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      /* non-JSON body */
+    }
+  }
+  const error = isEnvelope(body) ? body.error : null;
+  return {
+    status,
+    code: error && isErrorCode(error.code) ? error.code : (FALLBACK_CODES[status] ?? "internal_error"),
+    ...(error ? { responseCode: error.code } : {}),
+    message: error?.message || statusText || `Request failed (${status})`,
+    details: error?.details ?? {},
+  };
+}
+
 /**
  * Reads the `{ error }` envelope of a non-2xx response. An envelope with any malformed field is
  * ignored as a whole, and the error derived from the status.
  */
 export async function readErrorResponse(res: Response): Promise<ErrorResponse> {
-  let body: unknown = null;
+  let text: string | null = null;
   try {
-    body = await res.json();
+    text = await res.text();
   } catch {
-    /* non-JSON body */
+    /* unreadable body */
   }
-  const error = isEnvelope(body) ? body.error : null;
-  return {
-    status: res.status,
-    code: error && isErrorCode(error.code) ? error.code : (FALLBACK_CODES[res.status] ?? "internal_error"),
-    ...(error ? { responseCode: error.code } : {}),
-    message: error?.message || res.statusText || `Request failed (${res.status})`,
-    details: error?.details ?? {},
-  };
+  return parseErrorEnvelopeText(res.status, res.statusText, text);
 }
 
 /**
@@ -124,6 +140,13 @@ export class MastSdkError extends Error {
   static async fromResponse(res: Response): Promise<MastSdkError> {
     const e = await readErrorResponse(res);
     // Not checked against `MastErrorCode`, on purpose: callers look handlers up by any server code.
+    const code = (e.responseCode ?? e.code) as MastErrorCode;
+    return new MastSdkError(e.status, code, e.message, e.details, e.responseCode);
+  }
+
+  /** Build an error from pre-read bounded text (or `null` when truncated/unreadable). */
+  static fromText(status: number, statusText: string, text: string | null): MastSdkError {
+    const e = parseErrorEnvelopeText(status, statusText, text);
     const code = (e.responseCode ?? e.code) as MastErrorCode;
     return new MastSdkError(e.status, code, e.message, e.details, e.responseCode);
   }

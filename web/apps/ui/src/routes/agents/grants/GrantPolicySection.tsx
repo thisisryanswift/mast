@@ -1,10 +1,10 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useApi } from "@/app/ApiContext";
 import { Alert } from "@/components/ui/alert";
 import { errorMessage } from "@/lib/api";
 import { useResource } from "@/lib/hooks";
 import { asNewRules } from "@/lib/policy";
-import type { ServiceDto } from "@/lib/types";
+import type { DestructiveMode, ServiceDto, ServicePresetsResponse } from "@/lib/types";
 import { PolicyEditor, type EvaluateDraft } from "../PolicyEditor";
 import { GrantNotices } from "./GrantNotices";
 import type { GrantNotice } from "./grantMeta";
@@ -34,24 +34,50 @@ export function GrantPolicySection({
   const api = useApi();
   const { activeGrant, crossAgent, selectedAgentId, selectedServiceId, target, label } = selection;
   const { revision, reload } = writes;
+  const editorKey = `${selectedAgentId}/${selectedServiceId}/${revision}`;
+  const [destructiveState, setDestructiveState] = useState<{ editorKey: string; mode: DestructiveMode }>({
+    editorKey,
+    mode: "deny",
+  });
+  const destructive: DestructiveMode = destructiveState.editorKey === editorKey ? destructiveState.mode : "deny";
+  const setDestructive = useCallback(
+    (mode: DestructiveMode) => setDestructiveState({ editorKey, mode }),
+    [editorKey],
+  );
 
-  const presetsFor = `${selectedServiceId}/${revision}`;
+  const serviceBaseKey = `${selectedServiceId}/${revision}`;
+  const presetsFor = `${serviceBaseKey}/${destructive}`;
   const hasPresets = service.service_kind === "mcp_remote" || service.service_kind === "http_upstream";
   const presets = useResource(async () => {
     if (!hasPresets) return null;
     try {
-      return { key: presetsFor, value: await api.getServicePresets(selectedServiceId), error: null };
+      const value =
+        destructive === "deny"
+          ? await api.getServicePresets(selectedServiceId)
+          : await api.getServicePresets(selectedServiceId, { destructive });
+      return { baseKey: serviceBaseKey, key: presetsFor, value, error: null };
     } catch (e) {
-      return { key: presetsFor, value: undefined, error: errorMessage(e) };
+      return { baseKey: serviceBaseKey, key: presetsFor, value: undefined, error: errorMessage(e) };
     }
-  }, [presetsFor, hasPresets]);
+  }, [presetsFor, serviceBaseKey, destructive, hasPresets]);
+  const lastForService = useRef<{ baseKey: string; value: ServicePresetsResponse } | null>(null);
+  if (presets.data?.baseKey === serviceBaseKey && presets.data.value) {
+    lastForService.current = { baseKey: serviceBaseKey, value: presets.data.value };
+  }
   const loaded = presets.data?.key === presetsFor ? presets.data : null;
-  const outdated = !!loaded?.value && loaded.value.service_revision !== service.service_revision;
+  const destructiveLoading = hasPresets && !loaded && lastForService.current?.baseKey === serviceBaseKey;
+  const activePresets =
+    loaded?.value ?? (lastForService.current?.baseKey === serviceBaseKey ? lastForService.current.value : undefined);
+  const outdated = !!activePresets && activePresets.service_revision !== service.service_revision;
   const presetsUnavailable = outdated
     ? "the tool catalog changed since this page loaded."
     : service.enabled === false
       ? "this Service is disabled."
       : (loaded?.error ?? null);
+
+  useEffect(() => {
+    if (!hasPresets) lastForService.current = null;
+  }, [hasPresets]);
 
   const evaluate = useCallback<EvaluateDraft>(
     (grant_id, unknown_tool_action, rules) =>
@@ -88,11 +114,14 @@ export function GrantPolicySection({
         onReloadTools={() => draft.requestDiscard(() => void reload())}
       />
       <PolicyEditor
-        key={`${selectedAgentId}/${selectedServiceId}/${revision}`}
+        key={editorKey}
         service={service}
         grant={activeGrant}
-        presets={outdated ? undefined : loaded?.value}
+        presets={outdated ? undefined : activePresets}
         presetsUnavailable={presetsUnavailable}
+        destructiveMode={destructive}
+        destructiveLoading={destructiveLoading}
+        onDestructiveModeChange={setDestructive}
         evaluate={evaluate}
         onSave={writes.save}
         onCancel={onCancel}

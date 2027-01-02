@@ -933,6 +933,193 @@ async fn new_only_is_refused_for_http_services() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_set_curated_presets_and_destructive_ask_against_2026_07_28_upstream() {
+    use axum::response::IntoResponse;
+    let handler = |headers: http::HeaderMap, body: String| async move {
+        let rpc: Value = serde_json::from_str(&body).unwrap_or_default();
+        let method = rpc["method"].as_str().unwrap_or_default();
+        let result = match method {
+            // Pure MCP 2026-07-28 stateless upstream: rejects legacy `initialize`, serves `server/discover`.
+            "initialize" => {
+                return (
+                    http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc["id"],
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                            "data": {"supported": ["2026-07-28"]},
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            "server/discover" => json!({
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}},
+                "ttlMs": 60_000,
+                "cacheScope": "public",
+            }),
+            "tools/list" => {
+                assert_eq!(
+                    headers
+                        .get("mcp-protocol-version")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("2026-07-28")
+                );
+                json!({
+                    "tools": [
+                        {"name": "find-tasks", "annotations": {"readOnlyHint": true, "destructiveHint": false}},
+                        {"name": "user-info"},
+                        {"name": "update-tasks", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+                        {"name": "complete-tasks", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+                        {"name": "delete-object", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+                        {"name": "*"},
+                    ]
+                })
+            }
+            _ => return http::StatusCode::ACCEPTED.into_response(),
+        };
+        (
+            [("mcp-protocol-version", "2026-07-28")],
+            axum::Json(json!({"jsonrpc": "2.0", "id": rpc["id"], "result": result})),
+        )
+            .into_response()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(axum::routing::post(handler));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (base, _server) = start_server().await;
+    run_mast(
+        &base,
+        &["agent", "create", "--slug", "bot", "--name", "Bot"],
+        &[],
+    )
+    .await;
+    run_mast(
+        &base,
+        &[
+            "service",
+            "add",
+            "--vault",
+            "personal",
+            "--slug",
+            "api",
+            "--name",
+            "Todoist",
+            "--kind",
+            "mcp_remote",
+            "--auth-mode",
+            "none",
+            "--upstream-url",
+            &url,
+        ],
+        &[],
+    )
+    .await;
+    run_mast(
+        &base,
+        &["service", "sync-tools", "--vault", "personal", "api"],
+        &[],
+    )
+    .await;
+
+    // 1. Fail-closed CLI validation on unknown presets or bad `--destructive` combinations.
+    for (bad, expected) in [
+        (&["--preset", "unknown-service"][..], "todoist"),
+        (
+            &["--preset", "read-ask", "--destructive", "allow"][..],
+            "expected deny or ask",
+        ),
+        (&["--destructive", "ask"][..], "--preset"),
+        (
+            &["--preset", "read-only", "--destructive", "ask"][..],
+            "cannot be used with",
+        ),
+        (
+            &["--preset", "ask-all", "--destructive", "ask"][..],
+            "cannot be used with",
+        ),
+    ] {
+        let err = run_mast_err(&base, &grant_args("set", bad)).await;
+        assert!(err.contains(expected), "{bad:?}: {err}");
+    }
+
+    // 2. `read-ask` defaults to `destructive=deny`, whereas `--destructive ask` maps destructive tools to `ask`.
+    let default_plan = run_mast_json(
+        &base,
+        &grant_args("set", &["--preset", "read-ask", "--dry-run"]),
+        &[],
+    )
+    .await;
+    assert_eq!(default_plan["unknown_tool_action"], "deny");
+    let default_rules = effects(&json!({"rules": default_plan["rules"]}));
+    assert!(default_rules.contains(&"update-tasks=deny".to_string()));
+    assert!(default_rules.contains(&"complete-tasks=deny".to_string()));
+
+    let applied_ask = grant_set_reviewed(
+        &base,
+        &grant_args("set", &["--preset", "read-ask", "--destructive", "ask"]),
+    )
+    .await;
+    assert_eq!(applied_ask["grant"]["unknown_tool_action"], "deny");
+    assert_eq!(
+        effects(&applied_ask["grant"]),
+        [
+            "\\\\*=ask",
+            "complete-tasks=ask",
+            "delete-object=ask",
+            "find-tasks=allow",
+            "update-tasks=ask",
+            "user-info=ask",
+        ]
+    );
+
+    // 3. Curated `todoist` preset allows `user-info`, asks on routine `destructiveHint: true` edits,
+    // and denies `delete-object` while printing the exact effective diff on `--dry-run`.
+    let (todoist_preview, _) = run_mast(
+        &base,
+        &grant_args("set", &["--preset", "todoist", "--dry-run"]),
+        &[],
+    )
+    .await;
+    assert!(
+        todoist_preview.contains("EFFECTIVE CHANGES")
+            && todoist_preview.contains("user-info: ask -> allow")
+            && todoist_preview.contains("delete-object: ask -> deny"),
+        "{todoist_preview}"
+    );
+    let applied_todoist =
+        grant_set_reviewed(&base, &grant_args("set", &["--preset", "todoist"])).await;
+    assert_eq!(applied_todoist["grant"]["unknown_tool_action"], "deny");
+    assert_eq!(
+        effects(&applied_todoist["grant"]),
+        [
+            "\\\\*=ask",
+            "complete-tasks=ask",
+            "delete-object=deny",
+            "find-tasks=allow",
+            "update-tasks=ask",
+            "user-info=allow",
+        ]
+    );
+
+    // Other curated preset spellings parse and plan cleanly too.
+    for preset in ["github", "slack", "google-workspace"] {
+        let plan = run_mast_json(
+            &base,
+            &grant_args("set", &["--preset", preset, "--dry-run"]),
+            &[],
+        )
+        .await;
+        assert_eq!(plan["unknown_tool_action"], "deny", "{preset}");
+    }
+}
+
 /// A standing Lease on the only Grant, and whether it is still active.
 async fn add_lease(store: &SqliteStore) -> mast_core::EphemeralLease {
     use mast_core::*;

@@ -9,7 +9,15 @@ use mast_policy::{filter_tools_for_grant, is_reserved_tool_name};
 use mast_store::Store;
 use serde_json::{Value, json};
 
-use crate::gateway::{McpGateway, McpHttpRequest, McpHttpResponse, Rpc, parse_request};
+use crate::gateway::{
+    McpGateway, McpHttpRequest, McpHttpResponse, Rpc, cached_tools, parse_request,
+};
+use crate::protocol::{
+    LATEST_MCP_PROTOCOL_VERSION, discover_result, finalize_local_rpc_response,
+    has_valid_mcp_header_schema, method_not_allowed_response, negotiate_initialize_version,
+    sanitize_downstream_request, set_protocol_header, validate_incoming_mcp_param_headers,
+    validate_post_protocol,
+};
 
 const TOOL_SEPARATOR: &str = "__";
 
@@ -60,38 +68,70 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
         if agent.id != req.agent.id {
             return Err(MastError::Unauthorized("Valid Agent token required".into()));
         }
+        let services = self.granted_services(&req).await?;
         if req.method != Method::POST {
-            return Err(MastError::Validation(
-                "Unsupported MCP Bundle HTTP method".into(),
+            if services.is_empty() {
+                return Err(MastError::Forbidden("No active Grant in Bundle".into()));
+            }
+            return Ok(method_not_allowed_response(
+                "POST",
+                "MCP Bundles support POST only",
             ));
         }
         let mut value = parse_request(&req.body)?;
-        let rpc = Rpc::parse(&value)?;
-        let services = self.granted_services(&req).await?;
-        if services.is_empty() {
-            if rpc.method == "tools/call" {
-                self.store
-                    .append_audit_event(
-                        AuditRecord::BundleCallDenied {
-                            agent: &req.agent.id,
-                            token: Some(&token_attr),
-                            bundle: &req.bundle,
-                            reason: "No active Grant in Bundle",
-                        }
-                        .at(req.now_ms),
-                    )
-                    .await?;
+        {
+            let rpc = Rpc::parse(&value)?;
+            if services.is_empty() {
+                if rpc.method == "tools/call" {
+                    self.store
+                        .append_audit_event(
+                            AuditRecord::BundleCallDenied {
+                                agent: &req.agent.id,
+                                token: Some(&token_attr),
+                                bundle: &req.bundle,
+                                reason: "No active Grant in Bundle",
+                            }
+                            .at(req.now_ms),
+                        )
+                        .await?;
+                }
+                return Err(MastError::Forbidden("No active Grant in Bundle".into()));
             }
-            return Err(MastError::Forbidden("No active Grant in Bundle".into()));
         }
-        match rpc.method {
-            "initialize" => {
+        let effective_ver = {
+            let rpc = Rpc::parse(&value)?;
+            match validate_post_protocol(&req.headers, &rpc) {
+                Ok(ver) => ver,
+                Err(response) => return Ok(response),
+            }
+        };
+        sanitize_downstream_request(&mut value)?;
+        let rpc = Rpc::parse(&value)?;
+        let mut response = match rpc.method {
+            "server/discover" => {
                 let server_name = format!("mast-bundle-{}", req.bundle.slug);
-                Ok(rpc.respond(json!({
-                    "protocolVersion": "2025-03-26",
+                let mut resp = rpc.respond(discover_result(&server_name, None, false));
+                set_protocol_header(
+                    &mut resp.headers,
+                    effective_ver.unwrap_or(LATEST_MCP_PROTOCOL_VERSION),
+                );
+                return Ok(resp);
+            }
+            "initialize" => {
+                let requested = value
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str)
+                    .or(effective_ver);
+                let negotiated = negotiate_initialize_version(requested);
+                let server_name = format!("mast-bundle-{}", req.bundle.slug);
+                let mut resp = rpc.respond(json!({
+                    "protocolVersion": negotiated,
                     "serverInfo": { "name": server_name, "version": env!("CARGO_PKG_VERSION") },
                     "capabilities": { "tools": {} },
-                })))
+                }));
+                set_protocol_header(&mut resp.headers, negotiated);
+                return Ok(resp);
             }
             "tools/list" => {
                 let tools = self.list_tools(services, req.now_ms).await?;
@@ -106,7 +146,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                         .at(req.now_ms),
                     )
                     .await?;
-                Ok(rpc.respond(json!({"tools": tools})))
+                rpc.respond(json!({"tools": tools}))
             }
             "tools/call" => {
                 let target = value["params"]["name"]
@@ -116,9 +156,9 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                         services
                             .into_iter()
                             .find(|entry| entry.prefix == prefix)
-                            .map(|entry| (entry.service.id, name.to_owned()))
+                            .map(|entry| (entry.service, name.to_owned()))
                     });
-                let Some((service_id, tool_name)) = target else {
+                let Some((service, tool_name)) = target else {
                     let reason = "Bundle tool not found";
                     self.store
                         .append_audit_event(
@@ -131,35 +171,67 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                             .at(req.now_ms),
                         )
                         .await?;
-                    return Ok(rpc.refuse(json!({
+                    let mut refusal = rpc.refuse(json!({
                         "mast_error": "bundle_tool_not_found",
                         "reason": reason,
-                    })));
+                    }));
+                    finalize_local_rpc_response(&mut refusal, rpc.method, effective_ver)?;
+                    if let Some(ver) = effective_ver {
+                        set_protocol_header(&mut refusal.headers, ver);
+                    }
+                    return Ok(refusal);
                 };
+                {
+                    let cached_schema = cached_tools(&service).ok().and_then(|tools| {
+                        tools
+                            .into_iter()
+                            .find(|t| t.name == tool_name)
+                            .and_then(|t| t.input_schema)
+                    });
+                    if let Err(response) = validate_incoming_mcp_param_headers(
+                        &req.headers,
+                        cached_schema.as_ref(),
+                        &rpc,
+                        effective_ver,
+                    ) {
+                        return Ok(response);
+                    }
+                }
                 value["params"]["name"] = Value::String(tool_name);
-                self.gateway
-                    .handle_pooled_post(McpHttpRequest {
-                        method: req.method,
-                        service_id,
-                        endpoint_path: format!("/mcp/bundles/{}", req.bundle.slug),
-                        headers: req.headers,
-                        body: value.to_string().into(),
-                        now_ms: req.now_ms,
-                    })
-                    .await
+                return self
+                    .gateway
+                    .handle_pooled_post(
+                        McpHttpRequest {
+                            method: req.method,
+                            service_id: service.id,
+                            endpoint_path: format!("/mcp/bundles/{}", req.bundle.slug),
+                            headers: req.headers,
+                            body: value.to_string().into(),
+                            now_ms: req.now_ms,
+                        },
+                        effective_ver,
+                    )
+                    .await;
             }
             // Clients probe these eagerly on connect. Bundles expose no resources or
             // prompts, so answer with empty catalogs rather than an error.
-            "resources/list" => Ok(rpc.respond(json!({"resources": []}))),
-            "resources/templates/list" => Ok(rpc.respond(json!({"resourceTemplates": []}))),
-            "prompts/list" => Ok(rpc.respond(json!({"prompts": []}))),
+            "resources/list" => rpc.respond(json!({"resources": []})),
+            "resources/templates/list" => rpc.respond(json!({"resourceTemplates": []})),
+            "prompts/list" => rpc.respond(json!({"prompts": []})),
             "resources/read" | "prompts/get" => {
-                Err(MastError::Forbidden("Unsupported MCP method".into()))
+                return Err(MastError::Forbidden("Unsupported MCP method".into()));
             }
             // The shared parser admits only these methods and the cases above.
-            "ping" | "notifications/initialized" => Ok(rpc.respond(json!({}))),
+            "ping" | "notifications/initialized" => rpc.respond(json!({})),
             _ => unreachable!("validated MCP method"),
+        };
+        finalize_local_rpc_response(&mut response, rpc.method, effective_ver)?;
+        if response.status.is_success()
+            && let Some(ver) = effective_ver
+        {
+            set_protocol_header(&mut response.headers, ver);
         }
+        Ok(response)
     }
 
     async fn granted_services(&self, req: &BundleHttpRequest) -> MastResult<Vec<GrantedService>> {
@@ -220,15 +292,26 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             };
             let rules = self.store.list_policy_rules(&grant.id).await?;
             for tool in filter_tools_for_grant(&tools, Some(&grant), &rules, now) {
-                if is_reserved_tool_name(&tool.name) {
+                if is_reserved_tool_name(&tool.name)
+                    || !has_valid_mcp_header_schema(tool.input_schema.as_ref())
+                {
                     continue;
                 }
                 let mut tool_json = json!({
                     "name": prefix_tool_name(&entry.prefix, &tool.name),
                     "inputSchema": tool.input_schema.unwrap_or_else(|| json!({"type":"object"})),
                 });
+                if let Some(title) = tool.title {
+                    tool_json["title"] = Value::String(title);
+                }
                 if let Some(description) = tool.description {
                     tool_json["description"] = Value::String(description);
+                }
+                if let Some(output_schema) = tool.output_schema {
+                    tool_json["outputSchema"] = output_schema;
+                }
+                if let Some(icons) = tool.icons {
+                    tool_json["icons"] = icons;
                 }
                 // Untrusted upstream hints, passed through for client display only.
                 // MAST policy enforcement never trusts them.

@@ -218,10 +218,51 @@ export function approvalList(approvals: ApprovalRequestDto[], over: Partial<Appr
 /** A classified tool with the effects the server gives an unflagged tool of its category. */
 export function presetTool(name: string, category: ToolCategory, over: Partial<ToolPresetDto> = {}): ToolPresetDto {
   const effects = {
-    read: { read_only: "allow", read_ask: "allow", ask_all: "ask" },
-    write: { read_only: "deny", read_ask: "ask", ask_all: "ask" },
-    unknown: { read_only: "deny", read_ask: "ask", ask_all: "ask" },
-    destructive: { read_only: "deny", read_ask: "deny", ask_all: "ask" },
+    read: {
+      read_only: "allow",
+      read_ask: "allow",
+      ask_all: "ask",
+      github: "allow",
+      slack: "allow",
+      google_workspace: "allow",
+      todoist: "allow",
+    },
+    write: {
+      read_only: "deny",
+      read_ask: "ask",
+      ask_all: "ask",
+      github: "ask",
+      slack: "ask",
+      google_workspace: "ask",
+      todoist: "ask",
+    },
+    unknown: {
+      read_only: "deny",
+      read_ask: "ask",
+      ask_all: "ask",
+      github: "ask",
+      slack: "ask",
+      google_workspace: "ask",
+      todoist: "ask",
+    },
+    destructive: {
+      read_only: "deny",
+      read_ask: "deny",
+      ask_all: "ask",
+      github: "deny",
+      slack: "deny",
+      google_workspace: "deny",
+      todoist: "deny",
+    },
+  } as const;
+  const unsupportedEffects = {
+    read_only: null,
+    read_ask: null,
+    ask_all: null,
+    github: null,
+    slack: null,
+    google_workspace: null,
+    todoist: null,
   } as const;
   const supported = over.supported ?? true;
   return {
@@ -233,7 +274,7 @@ export function presetTool(name: string, category: ToolCategory, over: Partial<T
     source: "annotation",
     flags: [],
     supported,
-    effects: supported ? effects[category] : { read_only: null, read_ask: null, ask_all: null },
+    effects: supported ? effects[category] : unsupportedEffects,
     ...over,
   };
 }
@@ -244,8 +285,9 @@ export function presetsFor(...tools: ToolPresetDto[]): McpServicePresets {
     service_kind: "mcp_remote",
     service_revision: "s1",
     tools_synced_at: null,
+    destructive: "deny",
     has_annotations: true,
-    supported_presets: ["read_only", "read_ask", "ask_all"],
+    supported_presets: ["read_only", "read_ask", "ask_all", "github", "slack", "google_workspace", "todoist"],
     unknown_tool_action: "deny",
     tools,
   };

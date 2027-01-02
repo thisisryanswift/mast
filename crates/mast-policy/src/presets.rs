@@ -11,31 +11,94 @@ use crate::evaluator::escape_capability;
 /// Longest capability a Policy Rule may hold, in bytes.
 pub const MAX_CAPABILITY_BYTES: usize = 256;
 
+/// How presets treat destructive tools (`read_ask` and curated Service presets).
+///
+/// Defaults to [`Self::Deny`] (fail-closed). Setting [`Self::Ask`] lets Users start
+/// `destructiveHint: true` tools (such as Todoist or Slack routine edits) at `ask` without
+/// manual per-tool overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestructiveMode {
+    #[default]
+    Deny,
+    Ask,
+}
+
+impl DestructiveMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "deny" => Some(Self::Deny),
+            "ask" => Some(Self::Ask),
+            _ => None,
+        }
+    }
+}
+
 /// Every preset leaves `unknown_tool_action` at `deny`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantPreset {
     /// Allow reads, deny everything else.
     ReadOnly,
-    /// Allow reads, ask before writes, deny destructive tools.
+    /// Allow reads, ask before writes, deny (or ask, with [`DestructiveMode::Ask`]) destructive tools.
     ReadAsk,
     /// Ask before every call.
     AskAll,
+    /// Curated GitHub MCP starter preset.
+    Github,
+    /// Curated Slack MCP starter preset.
+    Slack,
+    /// Curated Google Workspace MCP starter preset.
+    GoogleWorkspace,
+    /// Curated Todoist MCP starter preset.
+    Todoist,
 }
 
 impl GrantPreset {
-    pub const ALL: [Self; 3] = [Self::ReadOnly, Self::ReadAsk, Self::AskAll];
+    pub const ALL: [Self; 7] = [
+        Self::ReadOnly,
+        Self::ReadAsk,
+        Self::AskAll,
+        Self::Github,
+        Self::Slack,
+        Self::GoogleWorkspace,
+        Self::Todoist,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadOnly => "read_only",
             Self::ReadAsk => "read_ask",
             Self::AskAll => "ask_all",
+            Self::Github => "github",
+            Self::Slack => "slack",
+            Self::GoogleWorkspace => "google_workspace",
+            Self::Todoist => "todoist",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|preset| preset.as_str() == raw)
+    }
+
+    /// Whether [`DestructiveMode::Ask`] changes what this preset suggests.
+    pub fn supports_destructive_mode(self) -> bool {
+        !matches!(self, Self::ReadOnly | Self::AskAll)
+    }
+
+    /// Whether this preset is a curated Service starter preset.
+    pub fn is_curated(self) -> bool {
+        matches!(
+            self,
+            Self::Github | Self::Slack | Self::GoogleWorkspace | Self::Todoist
+        )
     }
 
     /// The presets that work on a kind of Service, or why there are none.
@@ -123,8 +186,14 @@ impl ToolAssessment {
         })
     }
 
-    /// The rule `preset` suggests, or `None` for an unsupported tool.
-    pub fn effect(&self, preset: GrantPreset) -> Option<PolicyEffect> {
+    /// The rule a general preset (`read_only`, `read_ask`, `ask_all`) suggests, or `None` for
+    /// an unsupported tool. Use [`preset_effect`] to evaluate all presets including curated
+    /// Service presets.
+    pub fn general_effect(
+        &self,
+        preset: GrantPreset,
+        destructive: DestructiveMode,
+    ) -> Option<PolicyEffect> {
         use PolicyEffect::{Allow, Ask, Deny};
         if !self.supported() {
             return None;
@@ -134,9 +203,52 @@ impl ToolAssessment {
             (GrantPreset::AskAll, _) => Ask,
             // "Read-only" is about side effects. Disclosing a secret cannot be undone either.
             (_, ToolCategory::Read) if !sensitive => Allow,
-            (GrantPreset::ReadOnly, _) | (_, ToolCategory::Destructive) => Deny,
+            (GrantPreset::ReadOnly, _) => Deny,
+            (GrantPreset::ReadAsk, ToolCategory::Destructive) => match destructive {
+                DestructiveMode::Deny => Deny,
+                DestructiveMode::Ask => Ask,
+            },
             (GrantPreset::ReadAsk, _) => Ask,
+            (
+                GrantPreset::Github
+                | GrantPreset::Slack
+                | GrantPreset::GoogleWorkspace
+                | GrantPreset::Todoist,
+                ToolCategory::Destructive,
+            ) => match destructive {
+                DestructiveMode::Deny => Deny,
+                DestructiveMode::Ask => Ask,
+            },
+            (
+                GrantPreset::Github
+                | GrantPreset::Slack
+                | GrantPreset::GoogleWorkspace
+                | GrantPreset::Todoist,
+                _,
+            ) => Ask,
         })
+    }
+}
+
+/// The rule `preset` suggests for `tool` under `destructive`, or `None` for an unsupported tool.
+pub fn preset_effect(
+    tool: &DiscoveredTool,
+    assessment: &ToolAssessment,
+    preset: GrantPreset,
+    destructive: DestructiveMode,
+) -> Option<PolicyEffect> {
+    if !assessment.supported() {
+        return None;
+    }
+    if preset.is_curated() {
+        Some(crate::curated::curated_effect(
+            tool,
+            assessment,
+            preset,
+            destructive,
+        ))
+    } else {
+        assessment.general_effect(preset, destructive)
     }
 }
 
@@ -369,13 +481,13 @@ impl Name {
         }
     }
 
-    fn words(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn words(&self) -> impl Iterator<Item = &str> {
         self.segments.iter().flatten().map(String::as_str)
     }
 
     /// The verb the tool performs: the first word of the last segment (`cards:read_x`), or
     /// the last word where a noun comes first (`issue_read`).
-    fn action(&self) -> Option<&str> {
+    pub(crate) fn action(&self) -> Option<&str> {
         let words = self.segments.last()?;
         let (first, last) = (words.first()?.as_str(), words.last()?.as_str());
         Some(if is_noun_first(words) { last } else { first })
@@ -383,7 +495,7 @@ impl Name {
 
     /// Whether any namespace segment starts with one of `verbs`: `delete_repo:get` deletes,
     /// whatever its last segment says.
-    fn leads_with(&self, verbs: &[&str]) -> bool {
+    pub(crate) fn leads_with(&self, verbs: &[&str]) -> bool {
         let last = self.segments.len().saturating_sub(1);
         self.segments.iter().enumerate().any(|(index, words)| {
             let bare_namespace =
@@ -398,7 +510,7 @@ impl Name {
     }
 
     /// `search_and_replace` does two things, and `check_out` is not a check.
-    fn is_compound(&self) -> bool {
+    pub(crate) fn is_compound(&self) -> bool {
         self.words().any(is_conjunction)
             || self.segments.iter().any(|words| {
                 matches!(words.as_slice(), [first, second, ..]
@@ -408,7 +520,7 @@ impl Name {
 
     /// Whether the name says the tool does one of `verbs`. Noun-like verbs count only where
     /// the action belongs: leading the name, or right after a conjunction.
-    fn mentions(&self, verbs: &[&str]) -> bool {
+    pub(crate) fn mentions(&self, verbs: &[&str]) -> bool {
         self.words()
             .any(|word| verbs.contains(&word) && !NOUN_LIKE.contains(&word))
             || self.leads_with(verbs)
@@ -419,7 +531,11 @@ impl Name {
             })
     }
 
-    fn sounds_destructive(&self) -> bool {
+    pub(crate) fn mentions_write(&self) -> bool {
+        self.mentions(WRITE_VERBS)
+    }
+
+    pub(crate) fn sounds_destructive(&self) -> bool {
         self.mentions(DESTRUCTIVE_VERBS)
             // `bulk_refund`: without a leading read verb the noun may well be the verb.
             || (!self.starts_with_read_verb()

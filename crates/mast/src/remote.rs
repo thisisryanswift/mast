@@ -831,6 +831,7 @@ pub struct GrantSetArgs {
     pub service: String,
     pub unknown: Option<String>,
     pub preset: Option<GrantPreset>,
+    pub destructive: Option<mast_policy::DestructiveMode>,
     pub new_only: bool,
     pub sync: bool,
     pub dry_run: bool,
@@ -852,6 +853,19 @@ pub async fn grant_set(cfg: &RemoteConfig, args: &GrantSetArgs) -> Result<(), St
         let is_mcp = service["service_kind"] == "mcp_remote";
         if args.new_only && !is_mcp {
             return Err(grant_plan::HTTP_NEW_ONLY.into());
+        }
+        if args.destructive == Some(mast_policy::DestructiveMode::Ask) {
+            if let Some(preset) = args.preset
+                && !preset.supports_destructive_mode()
+            {
+                return Err(format!(
+                    "--destructive ask cannot be used with --preset {}; use read-ask or a curated Service preset",
+                    preset.as_str().replace('_', "-")
+                ));
+            }
+            if !is_mcp {
+                return Err("--destructive ask works only for mcp_remote Services".into());
+            }
         }
         if args.preset.is_some() && service["enabled"] == false {
             return Err("this Service is disabled; enable it before applying a preset".into());
@@ -880,9 +894,13 @@ pub async fn grant_set(cfg: &RemoteConfig, args: &GrantSetArgs) -> Result<(), St
         }
         let preset = args.preset.map(GrantPreset::as_str);
         // Classification is worth showing in any dry run, not only with a preset.
-        let query = match preset {
-            Some(preset) => Some(format!("?preset={preset}")),
-            None => (args.dry_run && is_mcp).then(String::new),
+        let query = match (preset, args.destructive) {
+            (Some(preset), Some(destructive)) => Some(format!(
+                "?preset={preset}&destructive={}",
+                destructive.as_str()
+            )),
+            (Some(preset), None) => Some(format!("?preset={preset}")),
+            (None, _) => (args.dry_run && is_mcp).then(String::new),
         };
         let catalog = match query {
             Some(query) => {

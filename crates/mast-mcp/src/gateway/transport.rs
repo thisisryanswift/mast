@@ -13,17 +13,23 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::access::{CallAccess, require_service, require_unchanged};
-use super::catalog::filter_catalogs;
+use super::catalog::{cached_tools, filter_catalogs, has_catalog};
 use super::policy::Inspection;
 use super::rpc::Rpc;
 use super::sessions::{SESSION_HEADER, response_session};
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
 use crate::endpoint::{send_error, service_egress_policy, upstream, upstream_auth};
+use crate::protocol::{
+    LATEST_HANDSHAKE_PROTOCOL_VERSION, LATEST_MCP_PROTOCOL_VERSION, METHOD_HEADER, NAME_HEADER,
+    adapt_body_for_upstream_version, derive_mcp_param_headers, encode_mcp_name,
+    expected_target_name, is_stateless_rejection_code, sanitize_upstream_rpc_message,
+    server_discover_request, supported_handshake_version, supported_version,
+};
 use crate::sse::{self, BodyStream};
 use crate::static_secret;
 use crate::upstream_auth::UpstreamAuthHeader;
 
-pub(super) const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+pub(super) use crate::protocol::PROTOCOL_HEADER;
 
 pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -140,6 +146,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .map_err(|_| sse::stream_error())??;
         match (value.get("result"), value.get("error")) {
             (Some(result), None) if result.get("tools").is_some() => {
+                sanitize_upstream_rpc_message(&mut value, Some(rpc.method), None)?;
                 filter_catalogs(&mut value, Some(&access.grant), &rules, req.now_ms)?;
             }
             (None, Some(_)) => {}
@@ -149,7 +156,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Ok(PostResult::Local(McpHttpResponse::json(&value)))
     }
 
-    /// Runs `initialize` + `notifications/initialized` against a Streamable HTTP upstream.
+    /// Runs `initialize` + `notifications/initialized` against a Streamable HTTP upstream, or
+    /// falls back to `server/discover` when the upstream is a stateless MCP `2026-07-28` server.
     pub(super) async fn handshake(
         &self,
         caller: Caller<'_>,
@@ -160,19 +168,33 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let mut req = internal_request(caller.service(), Method::POST, now);
         req.body = initialize_request().to_string().into();
         let response = self.send(&req, caller, transport, auth).await?;
-        if !response.status().is_success() {
-            return Ok(Handshake::Refused(response.status()));
+        let status = response.status();
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
+            if is_stateless_rejection(response).await {
+                return self.discover_handshake(caller, transport, auth, now).await;
+            }
+            return Ok(Handshake::Refused(status));
+        }
+        if !status.is_success() {
+            return Ok(Handshake::Refused(status));
         }
         let upstream_id = response_session(&response)?;
         let initialized =
             tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, &json!(1)))
                 .await
                 .map_err(|_| sse::stream_error())??;
-        let protocol = initialized["result"]["protocolVersion"]
+        if initialized["error"]["code"]
+            .as_i64()
+            .is_some_and(is_stateless_rejection_code)
+        {
+            return self.discover_handshake(caller, transport, auth, now).await;
+        }
+        let raw_protocol = initialized["result"]["protocolVersion"]
             .as_str()
             .ok_or_else(|| upstream("Upstream MCP initialization failed"))?;
-        let protocol = HeaderValue::from_str(protocol)
-            .map_err(|_| upstream("Invalid upstream MCP protocol version"))?;
+        let valid_protocol = supported_handshake_version(raw_protocol)
+            .ok_or_else(|| upstream("Unsupported upstream MCP protocol version"))?;
+        let protocol = HeaderValue::from_static(valid_protocol);
         req.headers.insert(PROTOCOL_HEADER, protocol.clone());
         req.body = initialized_notification().to_string().into();
         let session_transport = Transport {
@@ -187,6 +209,48 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Ok(Handshake::Ready {
             upstream_id,
             protocol,
+        })
+    }
+
+    /// Probes a stateless MCP `2026-07-28` upstream with `server/discover`.
+    pub(super) async fn discover_handshake(
+        &self,
+        caller: Caller<'_>,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+        now: i64,
+    ) -> MastResult<Handshake> {
+        let mut req = internal_request(caller.service(), Method::POST, now);
+        req.headers.insert(
+            PROTOCOL_HEADER,
+            HeaderValue::from_static(LATEST_MCP_PROTOCOL_VERSION),
+        );
+        req.body = server_discover_request().to_string().into();
+        let direct = Transport {
+            endpoint: transport.endpoint.clone(),
+            upstream_id: None,
+            pooled: false,
+        };
+        let response = self.send(&req, caller, &direct, auth).await?;
+        if !response.status().is_success() {
+            return Ok(Handshake::Refused(response.status()));
+        }
+        let discovered =
+            tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, &json!(1)))
+                .await
+                .map_err(|_| sse::stream_error())??;
+        let supports_modern = discovered["result"]["supportedVersions"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str() == Some(LATEST_MCP_PROTOCOL_VERSION))
+            });
+        if !supports_modern {
+            return Err(upstream("Upstream MCP discovery failed"));
+        }
+        Ok(Handshake::Ready {
+            upstream_id: None,
+            protocol: HeaderValue::from_static(LATEST_MCP_PROTOCOL_VERSION),
         })
     }
 
@@ -280,6 +344,10 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 },
             )
             .header(ACCEPT_ENCODING, "identity");
+        let out_version = req
+            .headers
+            .get(PROTOCOL_HEADER)
+            .and_then(|v| v.to_str().ok());
         if let Some(value) = req.headers.get(PROTOCOL_HEADER) {
             request = request.header(PROTOCOL_HEADER, value.clone());
         }
@@ -293,9 +361,32 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             request = request.header(name.clone(), value.clone());
         }
         if req.method == Method::POST {
-            request = request
-                .header(CONTENT_TYPE, "application/json")
-                .body(req.body.clone());
+            let body = adapt_body_for_upstream_version(&req.body, out_version)
+                .map_or_else(|| req.body.clone(), Bytes::from);
+            if out_version == Some(LATEST_MCP_PROTOCOL_VERSION)
+                && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
+                && let Some(method) = parsed.get("method").and_then(Value::as_str)
+            {
+                if let Ok(method_hdr) = HeaderValue::from_str(method) {
+                    request = request.header(METHOD_HEADER, method_hdr);
+                }
+                if let Some(target) = expected_target_name(&parsed, method) {
+                    request = request.header(NAME_HEADER, encode_mcp_name(target));
+                    if method == "tools/call"
+                        && let Some(args) = parsed.get("params").and_then(|p| p.get("arguments"))
+                        && let Ok(tools) = cached_tools(service)
+                        && let Some(schema) = tools
+                            .iter()
+                            .find(|t| t.name == target)
+                            .and_then(|t| t.input_schema.as_ref())
+                    {
+                        for (hdr_name, hdr_val) in derive_mcp_param_headers(schema, args) {
+                            request = request.header(hdr_name, hdr_val);
+                        }
+                    }
+                }
+            }
+            request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
         let response = request.send();
         let response = if may_run_long(req) {
@@ -306,6 +397,60 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .map_err(|_| sse::stream_error())?
         };
         response.map_err(|error| send_error(&error, "Upstream MCP request failed"))
+    }
+
+    /// Sanitizes an upstream `POST` response (JSON or `text/event-stream`) before delivering it to
+    /// an Agent: blocks `resultType: "input_required"` and unbrokered server-to-client requests,
+    /// exempts `ping` keep-alives, filters catalogs, and stamps `2026-07-28` result metadata.
+    pub(super) async fn sanitize_post_response(
+        &self,
+        access: &CallAccess,
+        response: Response,
+        mut headers: HeaderMap,
+        rpc: &Rpc<'_>,
+        reply_version: Option<&'static str>,
+        now_ms: i64,
+    ) -> MastResult<McpHttpResponse> {
+        let status = response.status();
+        if !status.is_success() {
+            return Ok(proxy_response(response, headers));
+        }
+        if sse::is_sse(response.headers()) {
+            return Ok(McpHttpResponse {
+                status,
+                headers,
+                body: McpResponseBody::Stream(self.filtered_events_with(
+                    access,
+                    response,
+                    Some(rpc.method.to_owned()),
+                    reply_version,
+                )),
+            });
+        }
+        let bytes = sse::bounded_bytes(response).await?;
+        if rpc.id.is_none()
+            || matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT)
+            || bytes.iter().all(u8::is_ascii_whitespace)
+        {
+            return Ok(McpHttpResponse {
+                status,
+                headers,
+                body: McpResponseBody::Bytes(bytes.into()),
+            });
+        }
+        let mut value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| upstream("Invalid upstream JSON-RPC response"))?;
+        sanitize_upstream_rpc_message(&mut value, Some(rpc.method), reply_version)?;
+        if has_catalog(&value) {
+            let rules = self.store.list_policy_rules(&access.grant.id).await?;
+            filter_catalogs(&mut value, Some(&access.grant), &rules, now_ms)?;
+        }
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        Ok(McpHttpResponse {
+            status,
+            headers,
+            body: McpResponseBody::Bytes(value.to_string().into()),
+        })
     }
 }
 
@@ -376,6 +521,15 @@ pub(super) fn response_headers(response: &Response) -> HeaderMap {
     if let Some(content_type) = response.headers().get(CONTENT_TYPE) {
         headers.insert(CONTENT_TYPE, content_type.clone());
     }
+    if response.status().is_success()
+        && let Some(proto) = response
+            .headers()
+            .get(PROTOCOL_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(supported_version)
+    {
+        headers.insert(PROTOCOL_HEADER, HeaderValue::from_static(proto));
+    }
     headers
 }
 
@@ -418,9 +572,21 @@ pub(super) fn internal_request(service: &Service, method: Method, now_ms: i64) -
     }
 }
 
+pub(super) async fn is_stateless_rejection(response: Response) -> bool {
+    let Ok(Ok(bytes)) =
+        tokio::time::timeout(RPC_TIMEOUT, sse::bounded_bytes_capped(response, 64 * 1024)).await
+    else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["error"]["code"].as_i64())
+        .is_some_and(is_stateless_rejection_code)
+}
+
 pub(super) fn initialize_request() -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-        "protocolVersion":"2025-03-26","capabilities":{},
+        "protocolVersion":LATEST_HANDSHAKE_PROTOCOL_VERSION,"capabilities":{},
         "clientInfo":{"name":"MAST","version":env!("CARGO_PKG_VERSION")},
     }})
 }

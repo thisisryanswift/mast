@@ -10,8 +10,8 @@ use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use mast_core::*;
 use mast_policy::{
-    GrantPreset, HTTP_READ_ONLY_RULES, Limits, PolicyAccess, PolicyView, TooExpensive, assess_tool,
-    compare_policies, escape_capability, json_text_len,
+    DestructiveMode, GrantPreset, HTTP_READ_ONLY_RULES, Limits, PolicyAccess, PolicyView,
+    TooExpensive, assess_tool, compare_policies, escape_capability, json_text_len, preset_effect,
 };
 use mast_store::{GrantRepo, MAX_POLICY_BYTES, resolve_rules};
 use serde::Deserialize;
@@ -105,6 +105,8 @@ fn too_expensive(error: TooExpensive) -> ApiError {
 pub struct PresetsQuery {
     /// Refuse with `422` unless the Service supports this preset.
     preset: Option<String>,
+    /// Destructive-tool handling (`deny` default, or `ask` for `read_ask` / curated MCP presets).
+    destructive: Option<String>,
     /// Also report what the saved policy of this Grant does with each tool.
     grant_id: Option<String>,
 }
@@ -137,10 +139,29 @@ pub async fn get(
 ) -> ApiResult<Response> {
     let (_, service) = member_service(&state, &auth, &id).await?;
     let supported = GrantPreset::supported_by(service.service_kind)?;
+    let destructive = match query.destructive.as_deref() {
+        Some(raw) => DestructiveMode::parse(raw)
+            .ok_or_else(|| ApiError::validation("destructive must be deny or ask"))?,
+        None => DestructiveMode::Deny,
+    };
+    if destructive == DestructiveMode::Ask && service.service_kind != ServiceKind::McpRemote {
+        return Err(ApiError::validation(
+            "destructive=ask is supported for mcp_remote Services only",
+        ));
+    }
     if let Some(raw) = query.preset {
-        GrantPreset::parse(&raw)
-            .ok_or_else(|| ApiError::validation("preset must be read_only, read_ask, or ask_all"))?
-            .require_supported_by(service.service_kind)?;
+        let preset = GrantPreset::parse(&raw).ok_or_else(|| {
+            ApiError::validation(
+                "preset must be read_only, read_ask, ask_all, github, slack, google_workspace, or todoist",
+            )
+        })?;
+        preset.require_supported_by(service.service_kind)?;
+        if destructive == DestructiveMode::Ask && !preset.supports_destructive_mode() {
+            return Err(ApiError::validation(format!(
+                "destructive=ask cannot be used with {}; use read_ask or a curated Service preset",
+                preset.as_str()
+            )));
+        }
     }
     let saved = grant_on(&state, &auth, &service, query.grant_id.as_deref()).await?;
     let limits = Limits::default();
@@ -148,7 +169,7 @@ pub async fn get(
         &state.evaluation_slots,
         EVALUATION_WAIT,
         limits.response_bytes,
-        move || describe_presets(&service, supported, saved, limits),
+        move || describe_presets(&service, supported, destructive, saved, limits),
     )
     .await
 }
@@ -156,6 +177,7 @@ pub async fn get(
 fn describe_presets(
     service: &Service,
     supported: &[GrantPreset],
+    destructive: DestructiveMode,
     saved: Option<(Grant, Vec<PolicyRule>)>,
     mut limits: Limits,
 ) -> ApiResult<Value> {
@@ -195,7 +217,7 @@ fn describe_presets(
         let text = json_text_len(&tool.name)
             + json_text_len(&escaped)
             + tool.description.as_deref().map_or(0, json_text_len);
-        limits.reserve(640 + text).map_err(too_expensive)?;
+        limits.reserve(768 + text).map_err(too_expensive)?;
     }
     let mut access = Vec::new().into_iter();
     if let Some((grant, rules)) = &saved {
@@ -208,6 +230,7 @@ fn describe_presets(
         out["rules"] = json!(described.rules);
         access = described.tools.into_iter();
     }
+    out["destructive"] = json!(destructive.as_str());
     out["has_annotations"] = json!(tools.iter().any(|tool| tool.annotations.is_some()));
     out["tools"] = tools
         .into_iter()
@@ -222,7 +245,8 @@ fn describe_presets(
             value["effects"] = GrantPreset::ALL
                 .iter()
                 .map(|preset| {
-                    let effect = assessment.effect(*preset).map(|effect| effect.as_str());
+                    let effect = preset_effect(&tool, &assessment, *preset, destructive)
+                        .map(|effect| effect.as_str());
                     (preset.as_str().to_owned(), json!(effect))
                 })
                 .collect::<Map<_, _>>()
@@ -388,7 +412,13 @@ mod tests {
                 response_bytes,
                 ..Limits::default()
             };
-            describe_presets(&service(160), &GrantPreset::ALL, None, limits)
+            describe_presets(
+                &service(160),
+                &GrantPreset::ALL,
+                DestructiveMode::Deny,
+                None,
+                limits,
+            )
         };
         let written = serde_json::to_vec(&describe(8 << 20).unwrap())
             .unwrap()
@@ -403,12 +433,20 @@ mod tests {
         let mut starred = service(1);
         starred.discovered_tools_json =
             Some(json!([{"name": "*".repeat(5_000), "description": ""}]).to_string());
-        let ok = describe_presets(&starred, &GrantPreset::ALL, None, Limits::default()).unwrap();
+        let ok = describe_presets(
+            &starred,
+            &GrantPreset::ALL,
+            DestructiveMode::Deny,
+            None,
+            Limits::default(),
+        )
+        .unwrap();
         let actual = serialize_capped(&ok, 8 << 20).unwrap().len();
         assert_eq!(
             describe_presets(
                 &starred,
                 &GrantPreset::ALL,
+                DestructiveMode::Deny,
                 None,
                 Limits {
                     response_bytes: actual,

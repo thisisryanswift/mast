@@ -238,13 +238,15 @@ type VaultDto = {
   - `409 conflict` if, while the tools were being fetched, the Service's configuration changed (they may be another endpoint's) or another sync finished (they may be older). The cached catalog is left alone; sync again. `403` with `error.code = "service_disabled"` for a disabled Service.
   - `502 upstream_auth_failed` if the Service has no usable Credential or the upstream refuses it.
   - `502` if a tool name repeats on any page, or the catalog exceeds 2000 tools or 16 MiB. The cached catalog is then kept.
-- `GET /api/v1/services/:id/presets` (optional `?preset=...&grant_id=...`) → `ServicePresetsResponse`
+- `GET /api/v1/services/:id/presets` (optional `?preset=...&destructive=deny|ask&grant_id=...`) → `ServicePresetsResponse`
   - What each Grant Preset suggests for this Service. Any Vault member may read it. It uses the cached tool catalog only: it works on a locked Vault, never contacts the upstream and saves nothing. Save the rules with `POST /grants` or `PUT /grants/:id/rules`.
-  - `preset` (`read_only`, `read_ask` or `ask_all`) refuses with `422` unless the Service supports it. `http_upstream` supports only `read_only`, because HTTP Services have no approvals yet and refuse every `ask`.
+  - `preset` (`read_only`, `read_ask`, `ask_all`, `github`, `slack`, `google_workspace` or `todoist`) refuses with `422 validation_error` on any unknown name or if the Service does not support it. `http_upstream` supports only `read_only`, because HTTP Services have no approvals yet and refuse every `ask`.
+  - `destructive` (`deny` default, or `ask`) controls how `read_ask` and curated Service presets (`github`, `slack`, `google_workspace`, `todoist`) treat destructive tools (`ToolCategory::Destructive`, or high-risk delete/sharing/repository-settings tools in curated presets). Unknown values, `destructive=ask` on non-`mcp_remote` Services, and `destructive=ask` combined with `preset=read_only` or `preset=ask_all` are refused with `422 validation_error`.
+  - Curated Service presets (`github`, `slack`, `google_workspace`, `todoist`) recognize common read patterns (`allow`), keep routine state-change and collaboration updates at `ask` even when the upstream marks them `destructiveHint: true` (such as Todoist task edits/completions or Slack canvas/list/todo updates and unpins), and default high-risk deletes, sharing changes and repository/workspace settings mutations to `deny` (or `ask` when `destructive=ask`). Like every Grant Preset, they keep `unknown_tool_action: "deny"` and only emit explicit escaped Policy Rules for discovered tools — never blind wildcards.
   - `grant_id` adds the saved policy's `access` to every tool, its `rules`, and `grant_revision`. For either kind of Service, the caller must be able to manage that Grant (`403`), and it must be on this Service (`404`).
   - `422` for `ssh_target` and `generic_secret`, and when the cached catalog is unreadable. An empty `tools` means there is nothing to apply; sync tools first.
   - Send the returned `service_revision` as `expected_service_revision` when saving, so rules reviewed for one endpoint and catalog are never saved for another.
-  - `sensitive_name` matches whole words, their plurals and numbered variants, across punctuation, case and acronyms: secret, token, credential, password, passphrase, key, OAuth, PAN, CVV, CVC, card, x402 and agentic. Such reads are `deny` in `read_only` and `ask` in `read_ask`, whatever the annotations say; only a User's own rule allows them.
+  - `sensitive_name` matches whole words, their plurals and numbered variants, across punctuation, case and acronyms: secret, token, credential, password, passphrase, key, OAuth, PAN, CVV, CVC, card, x402 and agentic. Such reads are `deny` in `read_only` and `ask` in `read_ask` and curated Service presets, whatever the annotations say; only a User's own rule allows them.
   - A destructive or write verb leading any `:` `.` `/` segment outweighs `readOnlyHint: true` (`delete_repo:get`), as does one after `and`, `or` or `then`. `issue` and `comment` count as nouns only as a whole namespace (`issue:list`) or in a two-word name (`issue_read`), so `issue_invoice:get` is a write.
 - `POST /api/v1/services/:id/policy-preview` → `PolicyPreviewResponse`
   Body: `{ "grant_id"?: string, "unknown_tool_action"?: "deny" | "ask", "rules": PolicyRuleInput[] }`
@@ -278,7 +280,16 @@ type DiscoveredToolDto = {
 /** Tool names. Each list is cut at 200 names, and `truncated` is then true. */
 type ToolCatalogChanges = { added: string[]; removed: string[]; changed: string[]; truncated: boolean };
 
-type GrantPreset = "read_only" | "read_ask" | "ask_all";
+type GrantPreset =
+  | "read_only"
+  | "read_ask"
+  | "ask_all"
+  | "github"
+  | "slack"
+  | "google_workspace"
+  | "todoist";
+
+type DestructiveMode = "deny" | "ask";
 
 type ToolPresetDto = {
   name: string;
@@ -334,6 +345,7 @@ type ServicePresetsResponse = {
 } & (
   | {
       service_kind: "mcp_remote";
+      destructive: DestructiveMode; // "deny" (default) or "ask"
       has_annotations: boolean; // false for catalogs cached before annotations were stored
       supported_presets: GrantPreset[];
       tools: ToolPresetDto[];
@@ -716,6 +728,11 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
 - `POST | GET | DELETE /mcp/:vault/:service` (Streamable HTTP)
 - `GET /mcp/:vault/:service/sse` & `POST /mcp/:vault/:service/messages` (legacy SSE)
 - `POST | GET | DELETE /mcp/u/:username/:vault/:service`, with `GET .../sse` and `POST .../messages` (explicit multi-user disambiguation)
+- **Protocol versions & stateless/stateful negotiation:** both single-Service (`/mcp/:vault/:service`) and Bundle (`/mcp/bundles/:bundle`) endpoints support MCP `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`:
+  - **Stateless `2026-07-28` (`server/discover`):** clients may call `server/discover` directly without `initialize` or `Mcp-Session-Id`. MAST returns `DiscoverResult` (`resultType: "complete"`, `supportedVersions`, `capabilities`, `ttlMs: 0`, `cacheScope: "private"`, `_meta["io.modelcontextprotocol/serverInfo"]`), emits `_meta["io.modelcontextprotocol/clientCapabilities"]: {}` on outbound `2026-07-28` calls, stamps `resultType: "complete"` on all `2026-07-28` success results (and `cacheScope: "private"`, `ttlMs: 0` on all list/read/discover results so policy-filtered catalogs are never cached publicly), and bridges transparently across stateless `2026-07-28` upstreams, dual-era upstreams, and session-based `<= 2025-11-25` upstreams.
+  - **Legacy `initialize` (`<= 2025-11-25`):** `initialize` is a stateful legacy handshake capped at `2025-11-25`. Clients sending `initialize` with `2025-11-25` or a newer revision (including `2026-07-28`) negotiate down to `2025-11-25` (or the requested `2025-06-18` / `2025-03-26` / `2024-11-05` revision) with `MCP-Protocol-Version` on `2xx` HTTP responses, and MAST forwards upstream `initialize` cleanly without `2026-07-28` headers or `_meta`.
+  - **Headers, `_meta`, `x-mcp-header`, & version errors:** `MCP-Protocol-Version` (and `_meta["io.modelcontextprotocol/protocolVersion"]`) is validated on every request; unsupported versions return HTTP `400` with JSON-RPC error `-32022` (`data.supported`). When the effective request version is `2026-07-28`, `MCP-Protocol-Version`, `Mcp-Method`, and (on `tools/call`, `prompts/get`, and `resources/read`) `Mcp-Name` (including `=?base64?<utf8>?=` encoding for non-ASCII names) are mandatory and verified against the JSON-RPC body before policy evaluation (`400` / `-32020` when missing or mismatched), and matching `params._meta["io.modelcontextprotocol/protocolVersion"]` plus an object-valued `params._meta["io.modelcontextprotocol/clientCapabilities"]` are required (`400` / `-32602` when omitted or non-object; pre-`2026-07-28` requests may omit `Mcp-Method`, `Mcp-Name`, and `_meta`). For `2026-07-28` `tools/call` requests on tools whose cached `inputSchema` declares valid `x-mcp-header` property annotations (recursively across nested object `properties`, strictly typed as `string`, `boolean`, or safe `integer` — never floating `number` — with unique RFC 9110 token suffixes excluding reserved/auth/control headers; malformed annotated tool definitions are excluded when listing tools), MAST requires and validates incoming `Mcp-Param-<Name>` headers against the inspected arguments (`400` / `-32020` on missing, undeclared, or mismatched headers) and derives clean outbound `Mcp-Param-<Name>` headers upstream. Stateless `GET` and `DELETE` requests with `MCP-Protocol-Version: 2026-07-28` and no `Mcp-Session-Id` return `405 Method Not Allowed` (`Allow: POST`).
+  - **Tool metadata & fail-closed capabilities:** `tools/list` and `tools/call` preserve `title`, `annotations`, `outputSchema`, `icons` and `structuredContent` across single-Service and Bundle gateways. Unsupported or unsafe capabilities — `tasks` (`params.task` / `tasks/*`), client `elicitation` / `sampling` / `roots` (including unbrokered server-to-client SSE requests on `POST` and `GET`/legacy SSE streams, and `2026-07-28` Multi Round-Trip `resultType: "input_required"` / `params.inputResponses` / `params.requestState`) — are stripped from capability advertisements and rejected fail-closed across Streamable HTTP, Bundle, and legacy `/messages` transports, while upstream `ping` keep-alive requests pass through without interrupting open streams or sessions.
 - **Capabilities:** a tool's capability is its name, a prompt's is `prompt:<name>` and a resource's is `resource:<uri>`. Tools whose own name starts with `prompt:` or `resource:` are left out of `tools/list` and refused by `tools/call`, so a rule for a prompt or resource can never authorize a tool.
 - **Disabled Services:** an Agent with an active Grant on a disabled MCP Service gets `403` with `error.code = "service_disabled"`, and an open event stream ends. Without an active Grant, the answer is the same as for an enabled Service: `403 forbidden` in a Vault of the Agent's owner, `404` in any other. A Service that is no `mcp_remote` is `404`. Bundles leave disabled Services out of `tools/list` and refuse their tools like unknown ones. A call that was waiting for approval when its Service was disabled is refused with `403 forbidden`.
 - **Upstream responses:** `2xx` bodies are passed on. For anything else the upstream's body is discarded, because error pages can repeat the injected Credential:
@@ -822,7 +839,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
     Response `201 Created`: `{ "bundle": BundleDto }`
   - `PATCH /api/v1/bundles/:id` (step-up) → `{ "bundle": BundleDto }` (JSON object with at least one field; unknown fields, non-object bodies, empty `{}` and explicit `null` values are refused with `422 validation_error`)
   - `DELETE /api/v1/bundles/:id` (step-up) → `204 No Content`
-  - **Agent Plane:** `POST /mcp/bundles/:bundle` and `POST /mcp/u/:username/bundles/:bundle` (Streamable HTTP JSON-RPC; aggregates filtered `tools/list` as `<tool_prefix>__<tool>` across bundled Services the Agent has active Grants for, and dispatches `tools/call` to the matching Service with full policy, JIT approval, and audit enforcement).
+  - **Agent Plane:** `POST /mcp/bundles/:bundle` and `POST /mcp/u/:username/bundles/:bundle` (Streamable HTTP JSON-RPC supporting MCP `2026-07-28` stateless `server/discover` and legacy `initialize` capped at `2025-11-25` back to `2024-11-05`; aggregates filtered `tools/list` as `<tool_prefix>__<tool>` across bundled Services the Agent has active Grants for with `cacheScope: "private"` and `ttlMs: 0`, preserving tool `title`, `annotations`, `outputSchema` and `icons`, and dispatches `tools/call` to the matching Service with full `2026-07-28` header validation, `x-mcp-header` -> `Mcp-Param-*` derivation, response sanitization, policy, JIT approval, and audit enforcement). `GET` and `DELETE` return `405 Method Not Allowed` (`Allow: POST`).
 
 ```ts
 type UserInviteDto = {

@@ -45,24 +45,29 @@ pub(crate) async fn auth_header<S: Store + ?Sized>(
 }
 
 /// Headers MAST or the HTTP client sets, or that change how a message is framed or read. A
-/// static Credential in one of these would conflict with the transport.
+/// static Credential in one of these would conflict with the transport (`Authorization` is
+/// allowed for `static_header` Services such as `Authorization: Basic ...` or `Token ...`, since
+/// `send_once` never forwards the Agent's incoming `Authorization` header).
 fn reserved_header(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "accept"
-            | "accept-encoding"
-            | "connection"
-            | "content-length"
-            | "content-type"
-            | "cookie"
-            | "host"
-            | "last-event-id"
-            | "mcp-protocol-version"
-            | "mcp-session-id"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    )
+    name.as_str().starts_with("mcp-param-")
+        || matches!(
+            name.as_str(),
+            "accept"
+                | "accept-encoding"
+                | "connection"
+                | "content-length"
+                | "content-type"
+                | "cookie"
+                | "host"
+                | "last-event-id"
+                | "mcp-method"
+                | "mcp-name"
+                | "mcp-protocol-version"
+                | "mcp-session-id"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+        )
 }

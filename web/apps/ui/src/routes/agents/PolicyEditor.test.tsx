@@ -650,4 +650,56 @@ describe("PolicyEditor — Grant Presets and review", () => {
     await userEvent.click(less);
     expect(longP.className).toContain("line-clamp-3");
   });
+
+  it("stages a curated Service Grant Preset with explicit escaped rules and default-deny fallback", async () => {
+    const todoistTools = [
+      { name: "find-tasks", capability: "find-tasks", callable: true, description: "Find tasks" },
+      { name: "update-tasks", capability: "update-tasks", callable: true, description: "Update tasks" },
+      { name: "delete-object", capability: "delete-object", callable: true, description: "Delete object" },
+      { name: "*", capability: "\\*", callable: true, description: "Literal star tool" },
+    ];
+    const todoistPresets = presetsFor(
+      presetTool("find-tasks", "read"),
+      presetTool("update-tasks", "destructive", {
+        effects: {
+          read_only: "deny",
+          read_ask: "deny",
+          ask_all: "ask",
+          github: "deny",
+          slack: "deny",
+          google_workspace: "deny",
+          todoist: "ask",
+        },
+      }),
+      presetTool("delete-object", "destructive"),
+      presetTool("*", "unknown", { capability: "\\*" }),
+    );
+    const { onSave } = setup({
+      service: service({ slug: "todoist", display_name: "Todoist", discovered_tools: todoistTools }),
+      grant: null,
+      presets: todoistPresets,
+    });
+
+    await click("Todoist");
+    await click("Replace discovered tool rules with preset");
+    expect(pressed()).toEqual({
+      "find-tasks": "allow",
+      "update-tasks": "ask",
+      "delete-object": "deny",
+      "*": "ask",
+    });
+    expect(screen.getByText(/^Todoist staged: 1 allow, 2 ask, 1 deny/)).toBeInTheDocument();
+
+    const submitted = await save(onSave, /create grant/i);
+    expect(submitted).toMatchObject({
+      operation: "create",
+      settings: { unknown_tool_action: "deny" },
+      rules: [
+        { capability: "find-tasks", effect: "allow" },
+        { capability: "update-tasks", effect: "ask" },
+        { capability: "delete-object", effect: "deny" },
+        { capability: "\\*", effect: "ask" },
+      ],
+    });
+  });
 });

@@ -837,3 +837,93 @@ describe("Agents — MITM proxy CA download", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/--proxy-bind/);
   });
 });
+
+describe("Grants — destructive-tool preset mode and curated Service presets", () => {
+  it("refetches presets with destructive=ask and stages routine destructiveHint edits at ask", async () => {
+    const slackSvc = service({
+      id: "01SLACK",
+      slug: "slack",
+      display_name: "Slack",
+      mcp_endpoint_path: "/mcp/personal/slack",
+      discovered_tools: [
+        { name: "slack_read_channel", capability: "slack_read_channel", callable: true, description: "Read channel" },
+        { name: "slack_update_canvas", capability: "slack_update_canvas", callable: true, description: "Update canvas" },
+        { name: "slack_delete_message", capability: "slack_delete_message", callable: true, description: "Delete message" },
+      ],
+    });
+    const presetsByMode = (destructive: "deny" | "ask") =>
+      presetsFor(
+        presetTool("slack_read_channel", "read"),
+        presetTool("slack_update_canvas", "destructive", {
+          effects: {
+            read_only: "deny",
+            read_ask: destructive,
+            ask_all: "ask",
+            github: destructive,
+            slack: "ask",
+            google_workspace: destructive,
+            todoist: destructive,
+          },
+        }),
+        presetTool("slack_delete_message", "destructive", {
+          effects: {
+            read_only: "deny",
+            read_ask: destructive,
+            ask_all: "ask",
+            github: destructive,
+            slack: destructive,
+            google_workspace: destructive,
+            todoist: destructive,
+          },
+        }),
+      );
+
+    const api = stubApi({
+      listAgents: async () => ({ agents: [mine] }),
+      listVaults: async () => ({ vaults: [vault()] }),
+      listServices: async () => ({ services: [slackSvc] }),
+      listGrants: async () => ({ grants: [] }),
+      directory: async () => ({ users: [], agents: [] }),
+      getServicePresets: async (_id: string, q?: { destructive?: "deny" | "ask" }) =>
+        presetsByMode(q?.destructive ?? "deny"),
+      previewPolicy: async (_id: string, b: PolicyPreviewRequest) =>
+        fakePreview(slackSvc.discovered_tools, null, b.unknown_tool_action ?? "deny", b.rules),
+      createGrant: async (b: CreateGrantRequest) => ({ grant: grantFor(b) }),
+    });
+    renderWithApi(<GrantsPage />, api, "/grants");
+
+    await userEvent.click(await screen.findByRole("button", { name: /new grant/i }));
+    await userEvent.selectOptions(await screen.findByLabelText("Agent"), "01MINE");
+    await userEvent.selectOptions(screen.getByLabelText("Service"), "01SLACK");
+
+    await userEvent.click(await screen.findByRole("button", { name: "Read + Ask-to-Act" }));
+    const destructiveSelect = screen.getByLabelText("Destructive tools");
+    expect(destructiveSelect).toHaveValue("deny");
+
+    await userEvent.selectOptions(destructiveSelect, "ask");
+    await waitFor(() =>
+      expect(api.getServicePresets).toHaveBeenCalledWith("01SLACK", { destructive: "ask" }),
+    );
+    const replaceBtn = screen.getByRole("button", { name: "Replace discovered tool rules with preset" });
+    await waitFor(() => expect(replaceBtn).toBeEnabled());
+    await userEvent.click(replaceBtn);
+
+    expect(await screen.findByText(/^Read \+ Ask-to-Act staged: 1 allow, 2 ask, 0 deny/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /create grant/i }));
+    const confirm = await screen.findByRole("dialog");
+    await userEvent.click(within(confirm).getByRole("button", { name: /create grant/i }));
+
+    await waitFor(() =>
+      expect(api.createGrant).toHaveBeenCalledWith(
+        expect.objectContaining({
+          unknown_tool_action: "deny",
+          rules: [
+            { capability: "slack_read_channel", effect: "allow" },
+            { capability: "slack_update_canvas", effect: "ask" },
+            { capability: "slack_delete_message", effect: "ask" },
+          ],
+        }),
+      ),
+    );
+  });
+});
