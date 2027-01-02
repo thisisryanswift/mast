@@ -29,7 +29,21 @@ jobs:
 
       - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
-          tool: actionlint,hadolint,shellcheck,cargo-deny,cargo-about@0.9.3
+          tool: shellcheck,cargo-deny,cargo-about@0.9.3
+
+      - name: Install actionlint and hadolint
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="${RUNNER_TEMP}/bin"
+          mkdir -p "${BIN_DIR}"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" -o "${RUNNER_TEMP}/actionlint.tar.gz"
+          printf '%s  %s\n' "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" "${RUNNER_TEMP}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/actionlint.tar.gz" -C "${BIN_DIR}" actionlint
+          curl -fsSL "https://github.com/hadolint/hadolint/releases/download/v2.20.0/hadolint-linux-x86_64" -o "${BIN_DIR}/hadolint"
+          printf '%s  %s\n' "dd80566ef40c34262073b2a01cef83e1d7c7aabafcc389723cc8e2d8a1688c3a" "${BIN_DIR}/hadolint" | sha256sum -c -
+          chmod 0755 "${BIN_DIR}/actionlint" "${BIN_DIR}/hadolint"
+          printf '%s\n' "${BIN_DIR}" >> "${GITHUB_PATH}"
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
