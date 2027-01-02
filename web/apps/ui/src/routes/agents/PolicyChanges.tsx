@@ -17,8 +17,10 @@ function NameList({ label, items }: { label: string; items: string[] }) {
   );
 }
 
-const describe = (r: RuleRef) =>
-  `${printable(r.capability)} = ${r.effect}${r.conditional ? " (for some arguments)" : ""}`;
+const describe = (r: RuleRef) => {
+  const mode = r.effect === "ask" && r.approval_mode && r.approval_mode !== "any" ? ` (${r.approval_mode})` : "";
+  return `${printable(r.capability)} = ${r.effect}${mode}${r.conditional ? " (for some arguments)" : ""}`;
+};
 
 type Compared = PolicyPreviewResponse["tools"][number];
 

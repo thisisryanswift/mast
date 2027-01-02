@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { approval, renderWithApi, stubApi } from "@/test/utils";
+import * as webauthn from "@/lib/webauthn";
 import { ApprovalCard } from "./ApprovalCard";
 import type { DecideRequest } from "@/lib/types";
 
@@ -223,6 +224,119 @@ describe("ApprovalCard (editorial warrant)", () => {
         decision: "approve_lease",
         lease_ttl_seconds: 900,
       });
+    });
+
+    it("omits Lease, Promote, and mobile More controls when approval_mode is once or once_passkey", () => {
+      for (const mode of ["once", "once_passkey"] as const) {
+        const { unmount } = renderWithApi(
+          <ApprovalCard approval={approval({ approval_mode: mode })} />,
+          decideStub(),
+        );
+        expect(screen.queryByRole("button", { name: /lease/i })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /promote/i })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /^more$/i })).not.toBeInTheDocument();
+        unmount();
+      }
+      stubMobileViewport();
+      for (const mode of ["once", "once_passkey"] as const) {
+        const { unmount } = renderWithApi(
+          <ApprovalCard approval={approval({ approval_mode: mode })} />,
+          decideStub(),
+        );
+        expect(screen.queryByRole("button", { name: /^more$/i })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /^deny$/i })).toBeEnabled();
+        unmount();
+      }
+    });
+  });
+
+  describe("approval_mode: once and once_passkey", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("displays Once only badge and approves once without Lease/Promote options", async () => {
+      const api = decideStub();
+      renderWithApi(<ApprovalCard approval={approval({ approval_mode: "once" })} />, api);
+      expect(screen.getByText("Once only")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /lease/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /promote/i })).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("button", { name: /^approve once$/i }));
+      expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "approve_once" });
+      expect(await screen.findByText("Approved once")).toBeInTheDocument();
+    });
+
+    it("completes the two-step WebAuthn Passkey proof ceremony for once_passkey (including Unlock & Approve) and keeps Deny step-up-free", async () => {
+      const fakeAssertion = {
+        id: "cred-1",
+        rawId: "cred-1",
+        type: "public-key",
+        response: {
+          clientDataJSON: "Y2xpZW50",
+          authenticatorData: "YXV0aA",
+          signature: "c2ln",
+          userHandle: null,
+        },
+        clientExtensionResults: {},
+      };
+      const assertionSpy = vi.spyOn(webauthn, "getPasskeyAssertion").mockResolvedValue(fakeAssertion);
+
+      const api = stubApi({
+        passkeyApproveStart: async () => ({
+          challenge_id: "01CHALLENGE",
+          publicKey: { challenge: "det-ch", userVerification: "required" },
+          proof_challenge: {
+            v: 1,
+            domain: "mast.approval-proof.v1",
+            aud: "https://mcp.example.com",
+            approval_id: "01APPROVAL",
+            expires_at: Date.now() + 60_000,
+            capability: "create_issue",
+            call_hash: "a".repeat(64) + "b".repeat(64),
+          },
+        }),
+        passkeyApproveFinish: async (id: string, body: { challenge_id: string; vault_master_password?: string }) => ({
+          approval: approval({ id, approval_mode: "once_passkey", status: "approved", decision_scope: "once" }),
+          lease_id: "01PROOFLEASE",
+          vault_unlocked: Boolean(body.vault_master_password),
+        }),
+        decideApproval: async (id: string) => ({
+          approval: approval({ id, approval_mode: "once_passkey", status: "denied" }),
+        }),
+      });
+
+      const { unmount } = renderWithApi(
+        <ApprovalCard approval={approval({ approval_mode: "once_passkey", vault_locked: true })} />,
+        api,
+      );
+      expect(screen.getByText("Passkey proof required")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /lease/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /promote/i })).not.toBeInTheDocument();
+
+      await userEvent.type(screen.getByLabelText(/vault master password/i), "vault-pass-123");
+      await userEvent.click(screen.getByRole("button", { name: /unlock & approve with passkey/i }));
+
+      expect(api.passkeyApproveStart).toHaveBeenCalledWith("01APPROVAL");
+      expect(assertionSpy).toHaveBeenCalledWith({ challenge: "det-ch", userVerification: "required" });
+      expect(api.passkeyApproveFinish).toHaveBeenCalledWith("01APPROVAL", {
+        challenge_id: "01CHALLENGE",
+        credential: fakeAssertion,
+        vault_master_password: "vault-pass-123",
+      });
+      expect(api.decideApproval).not.toHaveBeenCalled();
+      expect(await screen.findByText("Approved once")).toBeInTheDocument();
+      expect(screen.getByText(/vault unlocked/i)).toBeInTheDocument();
+      unmount();
+
+      // Cancelling the browser WebAuthn prompt returns quietly without firing a destructive error banner,
+      // and Deny works without invoking WebAuthn at all.
+      assertionSpy.mockRejectedValueOnce(new webauthn.PasskeyCancelledError());
+      renderWithApi(<ApprovalCard approval={approval({ approval_mode: "once_passkey" })} />, api);
+      await userEvent.click(screen.getByRole("button", { name: /approve with passkey/i }));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("button", { name: /^deny$/i }));
+      expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "deny" });
+      expect(await screen.findByRole("alert")).toHaveTextContent("Denied");
     });
   });
 });

@@ -186,6 +186,14 @@ pub enum ChallengeKind {
         /// As for `Login`.
         passkeys: Vec<UserPasskey>,
     },
+    ApprovalProof {
+        user_id: UserId,
+        session_id: SessionId,
+        approval_id: ApprovalRequestId,
+        challenge: mast_jit::ApprovalProofChallenge,
+        expected_challenge: [u8; 32],
+        passkeys: Vec<UserPasskey>,
+    },
 }
 
 impl ChallengeKind {
@@ -194,7 +202,8 @@ impl ChallengeKind {
             Self::Registration { user_id, .. }
             | Self::Login { user_id, .. }
             | Self::StepUp { user_id, .. }
-            | Self::MfaPasskey { user_id, .. } => user_id,
+            | Self::MfaPasskey { user_id, .. }
+            | Self::ApprovalProof { user_id, .. } => user_id,
         }
     }
 }
@@ -203,7 +212,7 @@ impl ChallengeKind {
 /// literals, so loopback-IP deployments use RP ID `localhost` on the same port/scheme.
 ///
 /// Also returns `public` as a browser must open it for Passkeys to work.
-fn build_webauthn(public: &Url) -> MastResult<(Webauthn, Vec<String>, Url)> {
+fn build_webauthn(public: &Url) -> MastResult<(Webauthn, String, Vec<String>, Url)> {
     let mut allowed = vec![public.origin().ascii_serialization()];
     let loopback = match public.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -226,7 +235,7 @@ fn build_webauthn(public: &Url) -> MastResult<(Webauthn, Vec<String>, Url)> {
     let webauthn = WebauthnBuilder::new(&rp_id, &rp_origin)
         .and_then(|b| b.rp_name("MAST").build())
         .map_err(|e| MastError::Validation(format!("WebAuthn configuration failed: {e}")))?;
-    Ok((webauthn, allowed, browser_url))
+    Ok((webauthn, rp_id, allowed, browser_url))
 }
 
 fn localhost_alias(public: &Url, allowed: &mut Vec<String>) -> MastResult<Url> {
@@ -427,6 +436,7 @@ pub struct AppInner {
     pub oidc_states: RwLock<HashMap<String, PendingOidcState>>,
     pub dispatcher: Arc<dyn NotificationDispatcher>,
     pub webauthn: Arc<Webauthn>,
+    pub rp_id: String,
     pub challenges: RwLock<HashMap<String, PendingWebAuthnChallenge>>,
     pub mfa_challenges: RwLock<HashMap<String, PendingMfaChallenge>>,
     /// Pending `mast login --browser` handoffs.
@@ -501,7 +511,7 @@ impl AppState {
                 ));
             }
         }
-        let (webauthn, allowed_origins, browser_url) = build_webauthn(&public)?;
+        let (webauthn, rp_id, allowed_origins, browser_url) = build_webauthn(&public)?;
 
         let keyring = Arc::new(VaultKeyRing::new());
         let credentials = Arc::new(CredentialSlots::new(store.clone(), keyring.clone()));
@@ -571,6 +581,7 @@ impl AppState {
             oidc_states: RwLock::default(),
             dispatcher,
             webauthn: Arc::new(webauthn),
+            rp_id,
             challenges: RwLock::default(),
             mfa_challenges: RwLock::default(),
             cli_logins: CliLogins::new(config.cli_login_ttl),
@@ -901,7 +912,7 @@ mod tests {
 
     #[test]
     fn browser_links_use_the_origin_passkeys_belong_to() {
-        let browser = |raw: &str| build_webauthn(&Url::parse(raw).unwrap()).unwrap().2;
+        let browser = |raw: &str| build_webauthn(&Url::parse(raw).unwrap()).unwrap().3;
         assert_eq!(
             browser("http://127.0.0.1:8443").as_str(),
             "http://localhost:8443/"

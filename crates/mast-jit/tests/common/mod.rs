@@ -489,6 +489,7 @@ impl Harness {
             decision,
             via: DecisionVia::Session,
             vault_master_password: None,
+            passkey_approval: None,
         }
     }
 

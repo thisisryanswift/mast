@@ -5,13 +5,15 @@
 use std::fmt;
 
 use mast_core::{
-    Agent, ApprovalRequestId, CallArgs, Grant, LeaseId, MastResult, Service, Vault, now_ms,
+    Agent, ApprovalRequestId, CallArgs, Grant, LeaseId, MastResult, SecretBytes, Service, Vault,
+    now_ms,
 };
 use mast_policy::safe_capability;
 use mast_store::Store;
 use serde_json::Value;
 
 use crate::coordinator::{JitCoordinator, JitOutcome, JitRequestInput, PendingApproval};
+use crate::proof::{VerifiedApprovalProof, open_approval_proof};
 
 #[derive(Clone)]
 pub struct JitCallContext {
@@ -71,6 +73,17 @@ pub trait JitApprovalHook: Send + Sync {
     /// Asks for approval of an `ask` call and may hold it open for a while. Access can be
     /// withdrawn meanwhile, so an approval is only good once everything else was rechecked.
     async fn handle_ask(&self, ctx: JitCallContext) -> MastResult<JitResolution>;
+
+    /// Opens an ephemeral Passkey approval proof consumed alongside a single-use Lease.
+    fn open_approval_proof(
+        &self,
+        _approval_id: &ApprovalRequestId,
+        _call_hash: &[u8],
+        _sealed: &SecretBytes,
+        _now_ms: i64,
+    ) -> MastResult<Option<VerifiedApprovalProof>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -120,5 +133,22 @@ impl<S: Store + 'static> JitApprovalHook for JitCoordinator<S> {
             },
             JitOutcome::RateLimited { reason } => JitResolution::RateLimited { reason },
         })
+    }
+
+    fn open_approval_proof(
+        &self,
+        approval_id: &ApprovalRequestId,
+        call_hash: &[u8],
+        sealed: &SecretBytes,
+        now_ms: i64,
+    ) -> MastResult<Option<VerifiedApprovalProof>> {
+        open_approval_proof(
+            &self.config().channel_enc_key,
+            approval_id,
+            call_hash,
+            sealed,
+            now_ms,
+        )
+        .map(Some)
     }
 }

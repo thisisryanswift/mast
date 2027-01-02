@@ -27,6 +27,7 @@ import {
   removeRow,
   rowsSignature,
   rowsToRuleInputs,
+  setApprovalMode,
   setConstraints,
   setEffects,
   toggleEffect,
@@ -37,6 +38,7 @@ import {
   type ToolView,
 } from "@/lib/policy";
 import type {
+  ApprovalMode,
   GrantDto,
   NewPolicyRuleInput,
   PolicyEffect,
@@ -295,6 +297,10 @@ export function PolicyEditor({
   const onToggle = useCallback((key: string, e: PolicyEffect) => {
     setUndo(null);
     setRows((rs) => toggleEffect(rs, key, e));
+  }, []);
+  const onApprovalMode = useCallback((key: string, mode: ApprovalMode) => {
+    setUndo(null);
+    setRows((rs) => setApprovalMode(rs, key, mode));
   }, []);
   const onExpand = useCallback((key: string) => setExpanded((x) => (x === key ? null : key)), []);
   const onConstraints = useCallback((key: string, text: string) => {
@@ -652,10 +658,12 @@ export function PolicyEditor({
                   row={r}
                   tool={infoOf(info, r)}
                   access={r.kind === "tool" ? access.get(r.pattern) : undefined}
+                  isHttp={isHttp}
                   showCustomBadge={hasDiscoveredTools}
                   reserveRemoveSlot={hasCustomRows}
                   expanded={expanded === r.key}
                   onToggle={onToggle}
+                  onApprovalMode={onApprovalMode}
                   onExpand={onExpand}
                   onConstraints={onConstraints}
                   onRemove={onRemove}

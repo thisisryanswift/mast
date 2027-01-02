@@ -268,4 +268,51 @@ describe("AccountPage Admiralty Ledger", () => {
     expect(screen.getByRole("heading", { name: "Account & Security" })).toBeInTheDocument();
     expect(logoutBtn).toBeEnabled();
   });
+
+  it.each(["admin", "member"] as const)(
+    "discloses Passkey SPKI PEM verification key, credential_id, and rp_id for %s Users",
+    async (role) => {
+      const pem =
+        "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtestspkipemkeymaterial==\n-----END PUBLIC KEY-----";
+      const api = baseAccountApi({
+        authStatus: async () => authStatus({ authenticated: true, user: user({ role }) }),
+        me: async () => ({
+          user: user({ display_name: "Sam Operator", username: "sam", email: "sam@example.com", role }),
+          passkeys: [
+            {
+              id: "01PK1",
+              label: "YubiKey 5C",
+              cose_alg: -7,
+              credential_id: "bWFzdC1zb2Z0LWVzMjU2LWNyZWQtaWQtMDE",
+              rp_id: "mast.example.com",
+              public_key_pem: pem,
+              last_used_at: null,
+              created_at: 1_700_000_000_000,
+            },
+          ],
+          mfa: { totp_enabled: false, recovery_codes_remaining: 0, require_strong_auth: false },
+          step_up_valid_until: Date.now() + 60_000,
+        }),
+      });
+      renderWithAuth(<AppRoutes />, api, "/account", "/*");
+
+      expect(await screen.findByText("YubiKey 5C")).toBeInTheDocument();
+      const toggle = screen.getByRole("button", { name: "Verification key for YubiKey 5C" });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByLabelText("Verification key details for YubiKey 5C")).not.toBeInTheDocument();
+
+      await userEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      const panel = screen.getByLabelText("Verification key details for YubiKey 5C");
+      expect(within(panel).getByText("mast.example.com")).toBeInTheDocument();
+      expect(within(panel).getByText("bWFzdC1zb2Z0LWVzMjU2LWNyZWQtaWQtMDE")).toBeInTheDocument();
+      expect(within(panel).getByText(/BEGIN PUBLIC KEY/)).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: "Copy RP ID" })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: "Copy Credential ID" })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: "Copy PEM" })).toBeInTheDocument();
+
+      await userEvent.click(toggle);
+      expect(screen.queryByLabelText("Verification key details for YubiKey 5C")).not.toBeInTheDocument();
+    },
+  );
 });

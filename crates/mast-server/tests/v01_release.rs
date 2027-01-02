@@ -1371,6 +1371,8 @@ async fn pending_request(
         call_hash,
         sanitized_args_json: "{}".into(),
         full_args_enc: Some(sealed),
+        approval_mode: ApprovalMode::Any,
+        approval_proof_enc: None,
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,

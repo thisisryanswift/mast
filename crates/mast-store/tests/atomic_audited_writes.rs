@@ -995,9 +995,9 @@ async fn an_approval_request_and_the_use_of_its_lease_are_atomic() {
         (0, (ApprovalStatus::Consumed, true)),
     ] {
         let claimed = w.atomic(&["mcp.tool_call"], claim).await.unwrap();
-        assert_eq!(claimed.remaining_uses, Some(left));
+        assert_eq!(claimed.lease.remaining_uses, Some(left));
         let events = s.list_all_audit_events_ordered().await.unwrap();
-        assert_eq!(events.last().unwrap().reason, claimed.id.as_str());
+        assert_eq!(events.last().unwrap().reason, claimed.lease.id.as_str());
         assert_eq!(status().await, expected);
     }
     w.no_op(async || claim().await.map(|lease| lease.is_some()))

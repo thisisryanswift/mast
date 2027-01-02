@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 
 use mast_core::capability_pattern::escaped_literal;
-use mast_core::{Grant, GrantStatus, PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction};
+use mast_core::{
+    ApprovalMode, Grant, GrantStatus, PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction,
+};
 use serde::Serialize;
 
 use crate::evaluator::{Constraints, escape_capability, is_glob, precedence};
@@ -76,11 +78,17 @@ pub fn json_text_len(text: &str) -> usize {
         .sum::<usize>()
 }
 
+fn is_default_approval_mode(mode: &ApprovalMode) -> bool {
+    *mode == ApprovalMode::Any
+}
+
 /// A Policy Rule as shown to a User. Constraint values are left out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RuleRef {
     pub capability: String,
     pub effect: PolicyEffect,
+    #[serde(default, skip_serializing_if = "is_default_approval_mode")]
+    pub approval_mode: ApprovalMode,
     pub priority: i64,
     /// Whether the rule applies only to some arguments.
     pub conditional: bool,
@@ -491,6 +499,7 @@ impl<'a> Side<'a> {
         Ok(RuleRef {
             capability: rule.capability.clone(),
             effect: rule.effect,
+            approval_mode: rule.approval_mode,
             priority: rule.priority,
             conditional: !matches!(self.compiled[i].when, When::Always),
             pattern: is_glob(&rule.capability),
@@ -657,7 +666,7 @@ pub fn compare_policies<'a>(
             _ => &new,
         };
         let rule = &side.index.rules[i];
-        let loosens = match (change, exact_capabilities(rule)) {
+        let mut loosens = match (change, exact_capabilities(rule)) {
             (RuleChange::Kept, _) => false,
             // Names few enough capabilities to look at what happens to each.
             (_, Some(capabilities)) => {
@@ -681,6 +690,47 @@ pub fn compare_policies<'a>(
                 _ => false,
             },
         };
+        if ask_permits
+            && change == RuleChange::Removed
+            && rule.effect == PolicyEffect::Ask
+            && rule.approval_mode != ApprovalMode::Any
+        {
+            // Dropping or relaxing a stricter approval mode (`once_passkey` -> `once` / `any`)
+            // loosens unless every call the rule covered is now denied or guarded by an at-least-as-strict
+            // Ask mode.
+            let mode_relaxed = match exact_capabilities(rule) {
+                Some(capabilities) => capabilities.iter().any(|capability| {
+                    let mut covering: Vec<_> = new.index.covering(capability).collect();
+                    covering.sort_by_key(|j| precedence(&new.index.rules[*j]));
+                    let mut hit_unconditional = false;
+                    for j in covering {
+                        let candidate = &new.index.rules[j];
+                        let unconditional = matches!(new.compiled[j].when, When::Always);
+                        match candidate.effect {
+                            PolicyEffect::Allow => return true,
+                            PolicyEffect::Ask if candidate.approval_mode < rule.approval_mode => {
+                                return true;
+                            }
+                            PolicyEffect::Ask | PolicyEffect::Deny => {}
+                        }
+                        if unconditional {
+                            hit_unconditional = true;
+                            break;
+                        }
+                    }
+                    !hit_unconditional && after.unknown == UnknownToolAction::Ask
+                }),
+                None => !after.rules.iter().any(|after_rule| {
+                    after_rule.capability == rule.capability
+                        && after_rule.constraints_json == rule.constraints_json
+                        && (after_rule.effect == PolicyEffect::Deny
+                            || (after_rule.effect == PolicyEffect::Ask
+                                && after_rule.approval_mode >= rule.approval_mode
+                                && after_rule.priority <= rule.priority))
+                }),
+            };
+            loosens |= mode_relaxed;
+        }
         rules.push(RuleEntry {
             rule: side.rule_ref(i, &mut conditions.limits)?,
             change,

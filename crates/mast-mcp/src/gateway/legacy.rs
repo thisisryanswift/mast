@@ -33,8 +33,9 @@ pub(super) struct LegacySession {
 impl<S: Store + ?Sized + 'static> McpGateway<S> {
     pub async fn handle_legacy_sse_connect(
         &self,
-        req: McpHttpRequest,
+        mut req: McpHttpRequest,
     ) -> MastResult<McpHttpResponse> {
+        req.headers.remove(mast_jit::APPROVAL_PROOF_HEADER);
         if req.method != Method::GET {
             return Err(MastError::Validation(
                 "Legacy SSE connect requires GET".into(),
@@ -121,6 +122,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 "Legacy SSE messages require POST".into(),
             ));
         }
+        req.headers.remove(mast_jit::APPROVAL_PROOF_HEADER);
         let access = self.authorize(&req).await?;
         let service_url = service_endpoint(&access.service)?;
         let key = (

@@ -699,7 +699,7 @@ enum GrantCommand {
         /// Required to allow calls, drop rules or restore a Grant without a terminal.
         #[arg(long, conflicts_with = "dry_run", value_name = "DIGEST")]
         plan_digest: Option<String>,
-        /// Repeatable rule in the form `<capability>=allow|ask|deny` (e.g. `list_*=allow`, `GET /v1/**=allow`).
+        /// Repeatable rule in the form `<capability>=allow|ask|ask:once|ask:once_passkey|deny` (e.g. `list_*=allow`, `delete_*=ask:once_passkey`, `GET /v1/**=allow`).
         /// `*` stops at `/`; use `**` to match nested paths.
         #[arg(long = "rule")]
         rules: Vec<String>,

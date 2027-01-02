@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 
-use mast_core::{PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction, grant_plan_digest};
+use mast_core::{
+    ApprovalMode, PolicyEffect, PolicyRule, ServiceKind, UnknownToolAction, grant_plan_digest,
+};
 use mast_policy::{
     Change, Limits, PolicyDiff, PolicyView, RuleChange, RuleIndex, RuleRef, ToolAccess,
     capability_matches, compare_policies, is_reserved_tool_name, printable_name,
@@ -57,11 +59,21 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 
 /// `priority` is left out at its default, which almost every rule has.
 fn describe(rule: &RuleRef) -> String {
-    let mut out = format!(
-        "{}={}",
-        printable_name(&rule.capability),
-        rule.effect.as_str()
-    );
+    let mut out = match (rule.effect, rule.approval_mode) {
+        (PolicyEffect::Ask, mode) if mode != ApprovalMode::Any => {
+            format!(
+                "{}={}:{}",
+                printable_name(&rule.capability),
+                rule.effect.as_str(),
+                mode.as_str()
+            )
+        }
+        _ => format!(
+            "{}={}",
+            printable_name(&rule.capability),
+            rule.effect.as_str()
+        ),
+    };
     if rule.conditional {
         out.push_str(" (with constraints)");
     }
@@ -79,11 +91,20 @@ fn saved_rule(rule: &Value) -> Result<PolicyRule, String> {
 }
 
 fn policy_rule(rule: &Value, constraints: &str) -> Result<PolicyRule, String> {
+    let effect = PolicyEffect::parse(text(rule, "effect")).ok_or("unknown Policy Rule effect")?;
+    let approval_mode = match rule.get("approval_mode").and_then(Value::as_str) {
+        None | Some("") => ApprovalMode::Any,
+        Some(raw) => ApprovalMode::parse(raw).ok_or("unknown Policy Rule approval_mode")?,
+    };
+    if effect != PolicyEffect::Ask && approval_mode != ApprovalMode::Any {
+        return Err("approval_mode other than any is only valid on ask Policy Rules".into());
+    }
     Ok(PolicyRule {
         id: text(rule, "id").into(),
         grant_id: "plan".into(),
         capability: text(rule, "capability").to_owned(),
-        effect: PolicyEffect::parse(text(rule, "effect")).ok_or("unknown Policy Rule effect")?,
+        effect,
+        approval_mode,
         constraints_json: constraints.to_owned(),
         priority: rule["priority"].as_i64().unwrap_or(DEFAULT_PRIORITY),
         created_at: 0,
@@ -249,6 +270,9 @@ fn draft(
                 "effect": rule.effect.as_str(),
                 "priority": rule.priority,
             });
+            if rule.approval_mode != ApprovalMode::Any {
+                kept["approval_mode"] = json!(rule.approval_mode.as_str());
+            }
             if rule.constraints_json != "{}" {
                 kept["constraints_from"] = json!(rule.id);
             }
@@ -297,6 +321,13 @@ fn draft(
             (None, _) => rules.push(rule.clone()),
             (Some(only), None) if only.get("constraints_from").is_none() => {
                 only["effect"] = rule["effect"].clone();
+                if let Some(obj) = only.as_object_mut() {
+                    if let Some(mode) = rule.get("approval_mode") {
+                        obj.insert("approval_mode".into(), mode.clone());
+                    } else {
+                        obj.remove("approval_mode");
+                    }
+                }
             }
             _ => {
                 return Err(format!(

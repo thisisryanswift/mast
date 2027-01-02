@@ -148,6 +148,7 @@ impl World {
                 grant_id: self.grant.clone(),
                 capability: self.capability().into(),
                 effect: *effect,
+                approval_mode: ApprovalMode::Any,
                 constraints_json: "{}".into(),
                 priority: 0,
                 created_at: now_ms(),
@@ -271,6 +272,7 @@ impl World {
             decision,
             via: DecisionVia::Session,
             vault_master_password: None,
+            passkey_approval: None,
         };
         let decided = self.h.state.jit.decide_approval(input, now_ms()).await;
         decided.unwrap().lease_id
@@ -295,6 +297,8 @@ impl World {
             call_hash: call_hash.clone(),
             sanitized_args_json: "{}".into(),
             full_args_enc: None,
+            approval_mode: ApprovalMode::Any,
+            approval_proof_enc: None,
             status: ApprovalStatus::Approved,
             decision_scope: Some(match exact_reason {
                 Some(_) => DecisionScope::Once,

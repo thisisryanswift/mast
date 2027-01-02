@@ -2,10 +2,11 @@ import { memo, useState } from "react";
 import { Braces, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { cn } from "@/lib/cn";
 import { EFFECTS, isUncovered, printable, rowName, type RuleRow, type ToolView } from "@/lib/policy";
-import type { PolicyEffect, ToolPresetDto, ToolReviewFlag } from "@/lib/types";
+import type { ApprovalMode, PolicyEffect, ToolPresetDto, ToolReviewFlag } from "@/lib/types";
 
 const effectStyles: Record<PolicyEffect, string> = {
   allow: "aria-pressed:bg-allow/20 aria-pressed:text-allow-ink aria-pressed:border-allow/50",
@@ -93,10 +94,12 @@ export const RuleRowItem = memo(function RuleRowItem({
   row: r,
   tool,
   access,
+  isHttp = false,
   showCustomBadge = true,
   reserveRemoveSlot = false,
   expanded,
   onToggle,
+  onApprovalMode,
   onExpand,
   onConstraints,
   onRemove,
@@ -105,12 +108,14 @@ export const RuleRowItem = memo(function RuleRowItem({
   tool: ToolPresetDto | undefined;
   /** What the draft does with the tool. Absent while that is being worked out. */
   access: ToolView | undefined;
+  isHttp?: boolean;
   /** Only needed when custom patterns sit alongside discovered tools. */
   showCustomBadge?: boolean;
   /** Reserves the trailing trash-button column on tool rows when custom rules are visible alongside them. */
   reserveRemoveSlot?: boolean;
   expanded: boolean;
   onToggle: (key: string, effect: PolicyEffect) => void;
+  onApprovalMode?: (key: string, mode: ApprovalMode) => void;
   onExpand: (key: string) => void;
   onConstraints: (key: string, text: string) => void;
   onRemove: (key: string) => void;
@@ -191,8 +196,22 @@ export const RuleRowItem = memo(function RuleRowItem({
             </div>
           )}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-2">
+        <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
           <EffectToggle capability={name} value={r.effect} permits={permits} onToggle={(e) => onToggle(r.key, e)} />
+          {r.effect === "ask" && !isHttp && onApprovalMode && (
+            <div className="w-[8.75rem] shrink-0">
+              <Select
+                aria-label={`Approval mode for ${name}`}
+                className="h-11 py-1 text-xs sm:h-7"
+                value={r.approvalMode ?? "any"}
+                onChange={(e) => onApprovalMode(r.key, e.target.value as ApprovalMode)}
+              >
+                <option value="any">Any scope</option>
+                <option value="once">Once only</option>
+                <option value="once_passkey">Once + Passkey</option>
+              </Select>
+            </div>
+          )}
           <Button
             size="icon"
             variant="ghost"

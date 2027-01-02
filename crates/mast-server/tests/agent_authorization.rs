@@ -213,6 +213,7 @@ impl Rows {
                 grant_id: grant.id.clone(),
                 capability: capability.into(),
                 effect: PolicyEffect::Allow,
+                approval_mode: ApprovalMode::Any,
                 constraints_json: "{}".into(),
                 priority: 0,
                 created_at: 0,

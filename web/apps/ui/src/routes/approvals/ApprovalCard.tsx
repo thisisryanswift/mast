@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router-dom";
-import { ArrowUpRight, Check, ChevronDown, ChevronUp, Hash, Lock, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, ChevronUp, Fingerprint, Hash, Lock, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input, Field } from "@/components/ui/input";
@@ -14,6 +14,7 @@ import { useExpired, useNearViewport, useNow } from "@/lib/hooks";
 import { createRequestQueue } from "@/lib/requestQueue";
 import { errorMessage } from "@/lib/api";
 import { formatDuration, formatShortTime, formatTime, truncateHash } from "@/lib/format";
+import { describeWebAuthnError, getPasskeyAssertion, isWebAuthnCancel } from "@/lib/webauthn";
 import type { ApprovalRequestDto, DecideRequest, DecideResponse, Decision } from "@/lib/types";
 import { ApprovalArgsView, ArgsBoundary, StringValue } from "./ApprovalArgsView";
 import { listedState, readArgs, reconcile, withoutArgs, type Loaded } from "./exactArgs";
@@ -128,6 +129,7 @@ export function ApprovalCard({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [displayFailed, setDisplayFailed] = useState(false);
+  const [argsFolded, setArgsFolded] = useState(false);
   /** The form of the request in which its Vault was locked before it was unlocked here. */
   const [unlockedIn, setUnlockedIn] = useState<ApprovalRequestDto | null>(null);
   const [card, near] = useNearViewport<HTMLElement>();
@@ -179,12 +181,15 @@ export function ApprovalCard({
   }, [expired, approval.id]);
 
   const actionable = a.status === "pending" && !expired;
+  const approvalMode = a.approval_mode ?? "any";
+  const allowBroaderScope = approvalMode === "any";
+  const requiresPasskeyProof = approvalMode === "once_passkey";
   const needsUnlock = a.vault_locked && unlockedIn !== approval;
   const lockedByHand = needsUnlock && a.vault_lock_policy === "auto_unlock";
   const needsPassword = needsUnlock && !lockedByHand;
-  /** Nobody can approve what they were not shown. */
+  /** Nobody can approve what they were not shown or while any exact argument remains folded. */
   const reviewable = args.status === "exact" && !displayFailed;
-  const cannotApprove = !!busy || !reviewable || lockedByHand;
+  const cannotApprove = !!busy || !reviewable || lockedByHand || argsFolded;
 
   const closeMore = useCallback((restoreFocus = false) => {
     setMoreOpen(false);
@@ -192,8 +197,8 @@ export function ApprovalCard({
   }, []);
 
   useEffect(() => {
-    if (!isMobile || !actionable || result || cannotApprove) setMoreOpen(false);
-  }, [isMobile, actionable, result, cannotApprove]);
+    if (!isMobile || !actionable || result || cannotApprove || !allowBroaderScope) setMoreOpen(false);
+  }, [isMobile, actionable, result, cannotApprove, allowBroaderScope]);
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -280,6 +285,20 @@ export function ApprovalCard({
     setBusy(key);
     setError(null);
     try {
+      if (decision === "approve_once" && requiresPasskeyProof) {
+        const start = await api.passkeyApproveStart(a.id);
+        const credential = await getPasskeyAssertion(start.publicKey);
+        const r = await api.passkeyApproveFinish(a.id, {
+          challenge_id: start.challenge_id,
+          credential,
+          ...(needsPassword ? { vault_master_password: password } : {}),
+        });
+        const info: DecisionReceiptInfo = { decision };
+        setPassword("");
+        setResult({ response: r, info });
+        onDecided?.(r, info);
+        return;
+      }
       const body: DecideRequest = { decision };
       if (lease_ttl_seconds) body.lease_ttl_seconds = lease_ttl_seconds;
       if (decision !== "deny" && needsPassword) body.vault_master_password = password;
@@ -290,8 +309,9 @@ export function ApprovalCard({
       onDecided?.(r, info);
     } catch (e) {
       setUnlockedIn(null);
+      if (isWebAuthnCancel(e)) return;
       if (throwOnError) throw e;
-      setError(errorMessage(e));
+      setError(describeWebAuthnError(e, "verify") ?? errorMessage(e));
     } finally {
       setBusy(null);
     }
@@ -416,6 +436,16 @@ export function ApprovalCard({
               <time dateTime={new Date(a.created_at).toISOString()} title={formatTime(a.created_at)} className="tabular-nums">
                 {formatShortTime(a.created_at, now)}
               </time>
+              {approvalMode !== "any" && (
+                <>
+                  <span aria-hidden className="text-border-strong">
+                    ·
+                  </span>
+                  <Badge tone="ask">
+                    {requiresPasskeyProof ? "Passkey proof required" : "Once only"}
+                  </Badge>
+                </>
+              )}
               {actionable && !result && (
                 <>
                   <span aria-hidden className="text-border-strong">
@@ -484,6 +514,7 @@ export function ApprovalCard({
             actionable={actionable}
             loadError={loadError}
             onReload={reload}
+            onFoldedChange={setArgsFolded}
           />
         </ArgsBoundary>
 
@@ -565,7 +596,7 @@ export function ApprovalCard({
         >
           {isMobile ? (
             <>
-              {moreOpen && (
+              {allowBroaderScope && moreOpen && (
                 <>
                   <div
                     className="fixed inset-0 z-40 bg-scrim/40"
@@ -633,24 +664,26 @@ export function ApprovalCard({
                 >
                   <X className="h-4 w-4 shrink-0" aria-hidden /> Deny
                 </Button>
-                <Button
-                  ref={moreBtnRef}
-                  variant="secondary"
-                  size="md"
-                  className={cn(
-                    "min-h-11 shrink-0 gap-1 px-2.5 text-[13px] sm:text-sm",
-                    moreOpen && "border-accent bg-accent text-accent-fg hover:bg-accent/90 hover:text-accent-fg",
-                  )}
-                  aria-haspopup="menu"
-                  aria-expanded={moreOpen}
-                  aria-controls={moreOpen ? moreMenuId : undefined}
-                  loading={busy?.startsWith("approve_lease:") ?? false}
-                  disabled={cannotApprove}
-                  onClick={() => setMoreOpen((open) => !open)}
-                >
-                  More
-                  <ChevronUp className={cn("h-3.5 w-3.5 shrink-0 transition-transform", moreOpen && "rotate-180")} aria-hidden />
-                </Button>
+                {allowBroaderScope && (
+                  <Button
+                    ref={moreBtnRef}
+                    variant="secondary"
+                    size="md"
+                    className={cn(
+                      "min-h-11 shrink-0 gap-1 px-2.5 text-[13px] sm:text-sm",
+                      moreOpen && "border-accent bg-accent text-accent-fg hover:bg-accent/90 hover:text-accent-fg",
+                    )}
+                    aria-haspopup="menu"
+                    aria-expanded={moreOpen}
+                    aria-controls={moreOpen ? moreMenuId : undefined}
+                    loading={busy?.startsWith("approve_lease:") ?? false}
+                    disabled={cannotApprove}
+                    onClick={() => setMoreOpen((open) => !open)}
+                  >
+                    More
+                    <ChevronUp className={cn("h-3.5 w-3.5 shrink-0 transition-transform", moreOpen && "rotate-180")} aria-hidden />
+                  </Button>
+                )}
                 <Button
                   variant="success"
                   size="md"
@@ -662,7 +695,18 @@ export function ApprovalCard({
                     void decide("approve_once");
                   }}
                 >
-                  <Check className="h-4 w-4 shrink-0" aria-hidden /> {needsPassword ? "Unlock & Approve" : "Approve Once"}
+                  {requiresPasskeyProof ? (
+                    <Fingerprint className="h-4 w-4 shrink-0" aria-hidden />
+                  ) : (
+                    <Check className="h-4 w-4 shrink-0" aria-hidden />
+                  )}{" "}
+                  {requiresPasskeyProof
+                    ? needsPassword
+                      ? "Unlock & Passkey"
+                      : "Approve with Passkey"
+                    : needsPassword
+                      ? "Unlock & Approve"
+                      : "Approve Once"}
                 </Button>
               </div>
             </>
@@ -675,31 +719,39 @@ export function ApprovalCard({
                 disabled={cannotApprove}
                 onClick={() => decide("approve_once")}
               >
-                <Check className="h-4 w-4 shrink-0" aria-hidden /> {approveVerb} Once
+                {requiresPasskeyProof ? (
+                  <Fingerprint className="h-4 w-4 shrink-0" aria-hidden />
+                ) : (
+                  <Check className="h-4 w-4 shrink-0" aria-hidden />
+                )}{" "}
+                {requiresPasskeyProof ? `${approveVerb} with Passkey` : `${approveVerb} Once`}
               </Button>
-              {LEASE_OPTIONS.map((o) => (
+              {allowBroaderScope &&
+                LEASE_OPTIONS.map((o) => (
+                  <Button
+                    key={o.seconds}
+                    variant="secondary"
+                    size="md"
+                    title={`Approve this call and auto-approve future calls to this capability for ${o.label}`}
+                    loading={busy === `approve_lease:${o.seconds}`}
+                    disabled={cannotApprove}
+                    onClick={() => decide("approve_lease", o.seconds)}
+                  >
+                    Lease {o.label}
+                  </Button>
+                ))}
+              {allowBroaderScope && (
                 <Button
-                  key={o.seconds}
-                  variant="secondary"
+                  variant="ghost"
                   size="md"
-                  title={`Approve this call and auto-approve future calls to this capability for ${o.label}`}
-                  loading={busy === `approve_lease:${o.seconds}`}
+                  className="text-muted hover:text-fg"
+                  loading={busy === "promote_allow"}
                   disabled={cannotApprove}
-                  onClick={() => decide("approve_lease", o.seconds)}
+                  onClick={openPromote}
                 >
-                  Lease {o.label}
+                  Promote to Allow…
                 </Button>
-              ))}
-              <Button
-                variant="ghost"
-                size="md"
-                className="text-muted hover:text-fg"
-                loading={busy === "promote_allow"}
-                disabled={cannotApprove}
-                onClick={openPromote}
-              >
-                Promote to Allow…
-              </Button>
+              )}
               <Button
                 variant="danger"
                 size="md"
@@ -715,28 +767,30 @@ export function ApprovalCard({
         </div>
       )}
 
-      <ConfirmDialog
-        open={promoteOpen}
-        title="Promote to Allow?"
-        confirmLabel={needsPassword ? "Unlock, Approve & Promote" : "Approve & Promote"}
-        onClose={() => setPromoteOpen(false)}
-        onConfirm={async () => {
-          await decide("promote_allow", undefined, true);
-        }}
-      >
-        <p className="text-muted">
-          Approves this request and permanently changes the Policy Rule for{" "}
-          <code className="break-all font-mono text-xs text-fg">{plainLabel(a.capability)}</code> on{" "}
-          <code className="font-mono text-xs text-fg">
-            {a.vault_slug}/{a.service_slug}
-          </code>{" "}
-          to <strong className="text-fg">allow</strong>.
-        </p>
-        <Alert tone="warning">
-          Future calls from <strong className="font-mono">{a.agent_slug}</strong> to this capability will run without asking,
-          with any arguments. For a temporary burst, prefer <strong>Lease 15m</strong> or <strong>Lease 1h</strong>.
-        </Alert>
-      </ConfirmDialog>
+      {allowBroaderScope && (
+        <ConfirmDialog
+          open={promoteOpen}
+          title="Promote to Allow?"
+          confirmLabel={needsPassword ? "Unlock, Approve & Promote" : "Approve & Promote"}
+          onClose={() => setPromoteOpen(false)}
+          onConfirm={async () => {
+            await decide("promote_allow", undefined, true);
+          }}
+        >
+          <p className="text-muted">
+            Approves this request and permanently changes the Policy Rule for{" "}
+            <code className="break-all font-mono text-xs text-fg">{plainLabel(a.capability)}</code> on{" "}
+            <code className="font-mono text-xs text-fg">
+              {a.vault_slug}/{a.service_slug}
+            </code>{" "}
+            to <strong className="text-fg">allow</strong>.
+          </p>
+          <Alert tone="warning">
+            Future calls from <strong className="font-mono">{a.agent_slug}</strong> to this capability will run without asking,
+            with any arguments. For a temporary burst, prefer <strong>Lease 15m</strong> or <strong>Lease 1h</strong>.
+          </Alert>
+        </ConfirmDialog>
+      )}
     </article>
   );
 }

@@ -1,4 +1,5 @@
 import type {
+  ApprovalMode,
   DiscoveredToolDto,
   GrantPreset,
   NewPolicyRuleInput,
@@ -29,6 +30,8 @@ export type RuleRow = {
   pattern: string;
   /** `null` saves no rule: other matching rules or `unknown_tool_action` decide. */
   effect: PolicyEffect | null;
+  /** Per-rule approval restriction when `effect === "ask"` (`"any"` if omitted). */
+  approvalMode?: ApprovalMode;
   /** JSON text throughout: parsing it would round large integers. */
   constraintsText: string;
   /** The saved rule's constraints. Kept by reference while the text still says the same. */
@@ -72,9 +75,12 @@ export function prettyJson(text: string): string {
 
 const savedFields = (r: PolicyRuleDto) => {
   const constrained = minifyJson(r.constraints_json) !== "{}";
+  const approvalMode =
+    r.effect === "ask" && r.approval_mode && r.approval_mode !== "any" ? r.approval_mode : undefined;
   return {
     pattern: r.capability,
     effect: r.effect,
+    ...(approvalMode ? { approvalMode } : {}),
     constraintsText: constrained ? prettyJson(r.constraints_json) : "",
     saved: constrained ? { id: r.id, json: r.constraints_json } : undefined,
     priority: r.priority,
@@ -131,7 +137,19 @@ export function rowName(r: RuleRow): string {
 
 /** Set (or clear, by selecting the active effect again) a row's effect. */
 export function toggleEffect(rows: RuleRow[], key: string, effect: PolicyEffect): RuleRow[] {
-  return rows.map((r) => (r.key === key ? { ...r, effect: r.effect === effect ? null : effect } : r));
+  return rows.map((r) => {
+    if (r.key !== key) return r;
+    const next = r.effect === effect ? null : effect;
+    return { ...r, effect: next, approvalMode: next === "ask" ? r.approvalMode : undefined };
+  });
+}
+
+export function setApprovalMode(rows: RuleRow[], key: string, mode: ApprovalMode): RuleRow[] {
+  return rows.map((r) =>
+    r.key === key && r.effect === "ask"
+      ? { ...r, approvalMode: mode === "any" ? undefined : mode }
+      : r,
+  );
 }
 
 export function setConstraints(rows: RuleRow[], key: string, constraintsText: string): RuleRow[] {
@@ -145,7 +163,11 @@ export function isBulkEditable(r: RuleRow): boolean {
 
 /** Apply one effect to the rows in `keys`, skipping any that bulk edits may not touch. */
 export function setEffects(rows: RuleRow[], keys: ReadonlySet<string>, effect: PolicyEffect | null): RuleRow[] {
-  return rows.map((r) => (keys.has(r.key) && isBulkEditable(r) ? { ...r, effect } : r));
+  return rows.map((r) =>
+    keys.has(r.key) && isBulkEditable(r)
+      ? { ...r, effect, approvalMode: effect === "ask" ? r.approvalMode : undefined }
+      : r,
+  );
 }
 
 export function addCustomRow(rows: RuleRow[], capability: string, effect: PolicyEffect = "ask"): RuleRow[] {
@@ -189,9 +211,12 @@ export function rowsToRuleInputs(rows: RuleRow[]): PolicyRuleInput[] {
   const out: PolicyRuleInput[] = [];
   for (const r of rows) {
     if (!r.effect) continue;
+    const approvalMode =
+      r.effect === "ask" && r.approvalMode && r.approvalMode !== "any" ? r.approvalMode : undefined;
     const rule = {
       capability: r.pattern,
       effect: r.effect,
+      ...(approvalMode ? { approval_mode: approvalMode } : {}),
       ...(r.priority === undefined ? {} : { priority: r.priority }),
     };
     if (!r.constraintsText.trim()) {
@@ -245,6 +270,7 @@ export function rowsSignature(rows: RuleRow[]): string {
       .map((r) => [
         r.pattern,
         r.effect,
+        r.effect === "ask" ? (r.approvalMode ?? "any") : "any",
         keepsSavedConstraints(r) ? { saved: r.saved!.id } : minifyJson(r.constraintsText),
         r.priority ?? null,
       ]),
@@ -259,8 +285,15 @@ export type ToolView = Omit<ToolAccess, "decided_by" | "conditional"> & {
 
 function toolView(access: ToolAccess, rules: RuleRef[]): ToolView {
   const rule = (i: number): RuleRef => {
-    const { capability, effect, priority, conditional, pattern } = rules[i]!;
-    return { capability, effect, priority, conditional, pattern };
+    const { capability, effect, approval_mode, priority, conditional, pattern } = rules[i]!;
+    return {
+      capability,
+      effect,
+      ...(approval_mode && approval_mode !== "any" ? { approval_mode } : {}),
+      priority,
+      conditional,
+      pattern,
+    };
   };
   return {
     ...access,
@@ -391,7 +424,11 @@ export function replaceWithPreset(rows: RuleRow[], presets: ServicePresetsRespon
   return out;
 }
 
-const savedRule = (r: RuleRow) => (r.effect ? `${r.effect}${r.constraintsText.trim() ? " (constrained)" : ""}` : null);
+const savedRule = (r: RuleRow) => {
+  if (!r.effect) return null;
+  const mode = r.effect === "ask" && r.approvalMode && r.approvalMode !== "any" ? `:${r.approvalMode}` : "";
+  return `${r.effect}${mode}${r.constraintsText.trim() ? " (constrained)" : ""}`;
+};
 
 export type RuleChange = { label: string; before: string; after: string | null };
 

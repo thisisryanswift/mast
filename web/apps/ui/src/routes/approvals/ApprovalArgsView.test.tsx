@@ -538,4 +538,63 @@ describe("ApprovalArgsView", () => {
     expect(ddOf(/^from/).className).not.toContain("border-l");
     expect(ddOf(/^to/).className).not.toContain("border-l");
   });
+
+  describe("unfold-to-approve gate", () => {
+    it("disables Approve, Lease, and Promote while a long string is folded, keeps Deny enabled, and unlocks on Expand all", async () => {
+      const body = `${LONG_BODY}\n${TAIL}`;
+      const api = stubApi({
+        decideApproval: async (_id: string, b: { decision: string }) => ({
+          approval: approval({ status: b.decision === "deny" ? "denied" : "approved" }),
+        }),
+      });
+      show(exact({ body }), api);
+
+      expect(screen.getByText(/unfold all arguments to enable approval/i)).toBeInTheDocument();
+      for (const btn of screen.getAllByRole("button", { name: APPROVE })) {
+        expect(btn).toBeDisabled();
+      }
+      expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+
+      await userEvent.click(screen.getByRole("button", { name: "Expand all" }));
+      expect(screen.queryByText(/unfold all arguments to enable approval/i)).not.toBeInTheDocument();
+      expect(argValueOf("body").getByTestId("exact-text").textContent).toBe(body);
+      for (const btn of screen.getAllByRole("button", { name: APPROVE })) {
+        expect(btn).toBeEnabled();
+      }
+
+      // Manually re-collapsing disables approval again while keeping Deny enabled.
+      await userEvent.click(argValueOf("body").getByRole("button", { name: "Collapse" }));
+      expect(screen.getByText(/unfold all arguments to enable approval/i)).toBeInTheDocument();
+      for (const btn of screen.getAllByRole("button", { name: APPROVE })) {
+        expect(btn).toBeDisabled();
+      }
+      await userEvent.click(screen.getByRole("button", { name: "Deny" }));
+      expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "deny" });
+    });
+
+    it("disables approval across closed nested objects and paginated arrays until Expand all reveals every item", async () => {
+      const wideNested = Object.fromEntries(
+        Array.from({ length: 100 }, (_, i) => [`k${i}`, { items: Array.from({ length: 120 }, (_, j) => `v-${i}-${j}`) }]),
+      );
+      const api = stubApi({
+        decideApproval: async () => ({ approval: approval({ status: "approved", decision_scope: "once" }) }),
+      });
+      show(exact(wideNested), api);
+
+      expect(screen.getByText(/unfold all arguments to enable approval/i)).toBeInTheDocument();
+      for (const btn of screen.getAllByRole("button", { name: APPROVE })) {
+        expect(btn).toBeDisabled();
+      }
+      expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+
+      await userEvent.click(screen.getByRole("button", { name: "Expand all" }));
+      expect(screen.queryByText(/unfold all arguments to enable approval/i)).not.toBeInTheDocument();
+      expect(argValueOf("k99").getByText("v-99-119")).toBeInTheDocument();
+      for (const btn of screen.getAllByRole("button", { name: APPROVE })) {
+        expect(btn).toBeEnabled();
+      }
+      await userEvent.click(screen.getByRole("button", { name: /^approve once$/i }));
+      expect(api.decideApproval).toHaveBeenCalledWith("01APPROVAL", { decision: "approve_once" });
+    });
+  });
 });

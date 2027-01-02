@@ -59,16 +59,17 @@ impl Pending {
             unreachable!()
         };
         *scope = DecisionScope::PromoteAllow;
-        *promoted_rule = Some(PolicyRule {
+        *promoted_rule = Some(Box::new(PolicyRule {
             id: PolicyRuleId::new(),
             grant_id: self.grant.id.clone(),
             capability: self.request.capability.clone(),
             effect: PolicyEffect::Allow,
+            approval_mode: ApprovalMode::Any,
             constraints_json: "{}".into(),
             priority: 0,
             created_at: T0,
             updated_at: T0,
-        });
+        }));
         decision.audit_events = vec![audit_event("unlocked"), audit_event("decided")];
         decision
     }
@@ -189,6 +190,7 @@ async fn promoting_an_already_allowed_capability_adds_no_duplicate_rule() {
         grant_id: p.grant.id.clone(),
         capability: p.request.capability.clone(),
         effect: PolicyEffect::Allow,
+        approval_mode: ApprovalMode::Any,
         constraints_json: "{}".into(),
         priority: 5,
         created_at: T0,
@@ -485,4 +487,196 @@ async fn a_lease_for_a_resource_matches_its_uri_without_storing_it() {
     assert_eq!(listed[0].capability, URI);
     let claimed = claim(URI).await;
     assert_eq!(claimed.unwrap().capability, URI);
+}
+
+#[tokio::test]
+async fn migration_0010_enforces_approval_mode_constraints_and_expected_rules_guard() {
+    let p = pending().await;
+    let mut conn = SqliteConnection::connect(&p.url).await.unwrap();
+
+    // Non-ask rule with non-any approval_mode is rejected by SQLite CHECK constraint.
+    let bad_effect = sqlx::query(
+        "INSERT INTO policy_rules (id, grant_id, capability, effect, approval_mode, constraints_json, priority, created_at, updated_at) \
+         VALUES ('r_bad_1', ?, 'delete_dns', 'allow', 'once', '{}', 100, 0, 0)",
+    )
+    .bind(p.grant.id.as_str())
+    .execute(&mut conn)
+    .await;
+    assert!(bad_effect.is_err(), "allow + once must fail SQLite CHECK");
+
+    // Unknown approval_mode value is rejected by SQLite CHECK constraint.
+    let bad_mode = sqlx::query(
+        "INSERT INTO policy_rules (id, grant_id, capability, effect, approval_mode, constraints_json, priority, created_at, updated_at) \
+         VALUES ('r_bad_2', ?, 'delete_dns', 'ask', 'always', '{}', 100, 0, 0)",
+    )
+    .bind(p.grant.id.as_str())
+    .execute(&mut conn)
+    .await;
+    assert!(
+        bad_mode.is_err(),
+        "unknown approval_mode must fail SQLite CHECK"
+    );
+
+    // Valid once_passkey rule round-trips through GrantRepo; concurrent rule mutation trips expected_rules.
+    let mut strict_rule = rule(&p.grant.id, "delete_dns", PolicyEffect::Ask, 10);
+    strict_rule.approval_mode = ApprovalMode::OncePasskey;
+    p.store.append_policy_rule(&strict_rule).await.unwrap();
+    let stored_rules = p.store.list_policy_rules(&p.grant.id).await.unwrap();
+    assert_eq!(stored_rules[0].approval_mode, ApprovalMode::OncePasskey);
+
+    // Decision expecting empty rules fails with Conflict because strict_rule was added concurrently.
+    let mut stale_decision = approve(&p.request, &p.user.id, T0 + 1);
+    if let ApprovalOutcome::Approved { expected_rules, .. } = &mut stale_decision.outcome {
+        *expected_rules = Some(vec![]);
+    }
+    let err = p.store.decide_approval_request(stale_decision).await;
+    assert!(matches!(err, Err(MastError::Conflict(_))), "{err:?}");
+    assert_eq!(p.stored().await, (ApprovalStatus::Pending, 0, 1, 0));
+}
+
+#[tokio::test]
+async fn ephemeral_approval_proof_is_returned_once_on_lease_claim_and_cleared_at_rest() {
+    let p = pending().await;
+    let proof_ciphertext = vec![0xA5; 72];
+    let mut decision = approve(&p.request, &p.user.id, T0 + 1);
+    if let ApprovalOutcome::Approved {
+        lease,
+        approval_proof_enc,
+        ..
+    } = &mut decision.outcome
+    {
+        lease.call_hash = Some(vec![1; 64]);
+        lease.remaining_uses = Some(1);
+        lease.expires_at = FAR_FUTURE;
+        *approval_proof_enc = Some(SecretBytes::new(proof_ciphertext.clone()));
+    }
+    let decided = p
+        .store
+        .decide_approval_request(decision)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decided.status, ApprovalStatus::Approved);
+    assert!(decided.approval_proof_enc.is_some());
+
+    let leases = p
+        .store
+        .list_active_leases(&p.grant.id, &p.request.capability, T0)
+        .await
+        .unwrap();
+    let refs = [lease_ref(&leases[0])];
+    let token_id = new_token(&p.store, &p.grant.agent_id, None).await;
+    let service = p
+        .store
+        .get_service_by_id(&p.grant.service_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let rules = p.store.list_policy_rules(&p.grant.id).await.unwrap();
+
+    let claimed = p
+        .store
+        .claim_lease_with_audit(
+            LeaseClaim {
+                leases: &refs,
+                token_id: &token_id,
+                grant: &p.grant,
+                service: &service,
+                rules: &rules,
+                capability: &p.request.capability,
+                call_hash: &[1; 64],
+                now_ms: T0 + 2,
+            },
+            &|_| audit_event("consumed_with_proof"),
+        )
+        .await
+        .unwrap()
+        .expect("single-use lease claimed");
+    assert_eq!(
+        claimed
+            .approval_proof_enc
+            .as_ref()
+            .map(SecretBytes::expose_secret),
+        Some(proof_ciphertext.as_slice())
+    );
+
+    // Proof column MUST be NULL at rest immediately after single-use consumption.
+    let reloaded = p
+        .store
+        .get_approval_request(&p.request.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.status, ApprovalStatus::Consumed);
+    assert!(reloaded.approval_proof_enc.is_none());
+
+    let mut conn = SqliteConnection::connect(&p.url).await.unwrap();
+    let raw_blob: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT approval_proof_enc FROM approval_requests WHERE id = ?")
+            .bind(p.request.id.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert!(
+        raw_blob.is_none(),
+        "approval_proof_enc must be NULL in SQLite"
+    );
+}
+
+#[tokio::test]
+async fn expiry_and_panic_lock_purge_unconsumed_ephemeral_approval_proofs() {
+    // 1. Expiry sweep clears approval_proof_enc even if the single-use Lease was never consumed.
+    let p1 = pending().await;
+    let mut d1 = approve(&p1.request, &p1.user.id, T0 + 1);
+    if let ApprovalOutcome::Approved {
+        approval_proof_enc, ..
+    } = &mut d1.outcome
+    {
+        *approval_proof_enc = Some(SecretBytes::new(vec![0x77; 48]));
+    }
+    p1.store.decide_approval_request(d1).await.unwrap().unwrap();
+    p1.store
+        .purge_expired_full_args(FAR_FUTURE + 1)
+        .await
+        .unwrap();
+    let after_expiry = p1
+        .store
+        .get_approval_request(&p1.request.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after_expiry.approval_proof_enc.is_none());
+
+    // 2. Panic Lock revokes Leases and purges unconsumed approval_proof_enc immediately.
+    let p2 = pending().await;
+    let mut d2 = approve(&p2.request, &p2.user.id, T0 + 1);
+    if let ApprovalOutcome::Approved {
+        approval_proof_enc, ..
+    } = &mut d2.outcome
+    {
+        *approval_proof_enc = Some(SecretBytes::new(vec![0x88; 48]));
+    }
+    p2.store.decide_approval_request(d2).await.unwrap().unwrap();
+    let svc = p2
+        .store
+        .get_service_by_id(&p2.grant.service_id)
+        .await
+        .unwrap()
+        .unwrap();
+    p2.store
+        .revoke_leases_for_panic_lock(
+            std::slice::from_ref(&svc.vault_id),
+            std::slice::from_ref(&svc.vault_id),
+            &p2.user.id,
+            T0 + 5,
+        )
+        .await
+        .unwrap();
+    let after_panic = p2
+        .store
+        .get_approval_request(&p2.request.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after_panic.approval_proof_enc.is_none());
 }

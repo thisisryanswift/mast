@@ -1163,6 +1163,9 @@ async fn a_held_call_learns_of_a_decision_it_was_never_told_about() {
                 }),
                 upstream_url: h.service.upstream_url.clone(),
                 promoted_rule: None,
+                expected_rules: None,
+                approval_proof_enc: None,
+                passkey_use: None,
             }
         } else {
             ApprovalOutcome::Denied
@@ -1469,6 +1472,8 @@ async fn deciding_an_older_request_does_not_audit_what_its_capability_gave_away(
         call_hash: vec![7; 64],
         sanitized_args_json: "{}".into(),
         full_args_enc: None,
+        approval_mode: ApprovalMode::Any,
+        approval_proof_enc: None,
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,

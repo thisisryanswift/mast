@@ -1,0 +1,1639 @@
+//! End-to-end integration and offline verification tests for `mas-cz8i`:
+//! - Per-rule `approval_mode` (`any` | `once` | `once_passkey`) validation, precedence, loosening,
+//!   and stricter-of-(snapshot, current rule) enforcement.
+//! - Suppression of `approve_once` quick-action tokens and refusal of `quick_decide` / session
+//!   step-up `decide` for `once_passkey`.
+//! - Two-step WebAuthn Passkey approval proof ceremony (`/passkey-approve/start` & `/finish`)
+//!   with `UV=1` enforcement, Unlock & Approve support, single-use `X-MAST-Approval-Proof`
+//!   forwarding, immediate at-rest proof clearing, and unconditional downstream header stripping.
+//! - Independent offline SPKI PEM verifier (`aws-lc-rs`) validating live forwarded proofs,
+//!   rejection of replay/expiry/wrong-`aud`/altered-args, and byte-for-byte match against the 2
+//!   concrete test vectors documented in `docs/api-contract.md`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
+    UnparsedPublicKey,
+};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use mast_core::{
+    ApprovalActionToken, ApprovalActionTokenId, ApprovalRequestId, ApprovalStatus,
+    QuickDecisionAction, canonical_call_json_string, compute_call_hash, now_ms,
+};
+use mast_jit::ApprovalProofChallenge;
+use mast_store::{ApprovalActionTokenRepo, ApprovalRepo};
+use reqwest::{Method, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256, Sha512};
+
+mod common;
+use common::agents::tool_call;
+use common::upstreams::serve;
+use common::{Harness, PASSWORD, Reply, id_of, respond, spawn};
+
+const BOB_PASSWORD: &str = "bob-strong-passphrase-2027";
+const QUICK_DECIDE: &str = "/api/v1/approvals/quick-decide";
+
+/// Standard X.509 DER `SubjectPublicKeyInfo` prefix for uncompressed P-256 (`id-ecPublicKey` + `prime256v1`).
+const P256_SPKI_DER_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+// ---------------------------------------------------------------------------
+// Software ES256 WebAuthn Passkey (with controllable UV / origin / signature)
+// ---------------------------------------------------------------------------
+
+struct SoftEs256Passkey {
+    key_pair: EcdsaKeyPair,
+    cred_id: Vec<u8>,
+    rp_id: String,
+    origin: String,
+    sign_count: u32,
+}
+
+impl SoftEs256Passkey {
+    fn new(rp_id: &str, origin: &str, cred_id: &[u8]) -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+        Self {
+            key_pair,
+            cred_id: cred_id.to_vec(),
+            rp_id: rp_id.to_owned(),
+            origin: origin.to_owned(),
+            sign_count: 1,
+        }
+    }
+
+    fn cose_es256_public_key(&self) -> Vec<u8> {
+        let pub_bytes = self.key_pair.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        assert_eq!(pub_bytes[0], 0x04);
+        let x = &pub_bytes[1..33];
+        let y = &pub_bytes[33..65];
+        let mut out = Vec::with_capacity(80);
+        out.push(0xa5);
+        out.extend_from_slice(&[0x01, 0x02]); // kty: EC2 (2)
+        out.extend_from_slice(&[0x03, 0x26]); // alg: ES256 (-7)
+        out.extend_from_slice(&[0x20, 0x01]); // crv: P-256 (1)
+        out.extend_from_slice(&[0x21, 0x58, 0x20]);
+        out.extend_from_slice(x);
+        out.extend_from_slice(&[0x22, 0x58, 0x20]);
+        out.extend_from_slice(y);
+        out
+    }
+
+    fn register_response(&self, challenge_b64: &str) -> Value {
+        let client_data = json!({
+            "type": "webauthn.create",
+            "challenge": challenge_b64,
+            "origin": self.origin,
+            "crossOrigin": false,
+        })
+        .to_string();
+        let rp_hash = Sha256::digest(self.rp_id.as_bytes());
+        let cose_key = self.cose_es256_public_key();
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&rp_hash);
+        auth_data.push(0x45); // UP | UV | AT
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(&[0u8; 16]);
+        auth_data.extend_from_slice(&(self.cred_id.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(&self.cred_id);
+        auth_data.extend_from_slice(&cose_key);
+
+        let mut att = Vec::new();
+        att.push(0xa3);
+        att.extend_from_slice(b"\x63fmt\x64none\x67attStmt\xa0\x68authData");
+        assert!(auth_data.len() < 256);
+        att.extend_from_slice(&[0x58, auth_data.len() as u8]);
+        att.extend_from_slice(&auth_data);
+
+        let id_b64 = URL_SAFE_NO_PAD.encode(&self.cred_id);
+        json!({
+            "id": id_b64,
+            "rawId": id_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data.as_bytes()),
+                "attestationObject": URL_SAFE_NO_PAD.encode(&att),
+            }
+        })
+    }
+
+    fn assert_with_options(
+        &mut self,
+        challenge_b64: &str,
+        user_verified: bool,
+        origin_override: Option<&str>,
+        corrupt_sig: bool,
+    ) -> Value {
+        let client_data = json!({
+            "type": "webauthn.get",
+            "challenge": challenge_b64,
+            "origin": origin_override.unwrap_or(&self.origin),
+            "crossOrigin": false,
+        })
+        .to_string();
+        let rp_hash = Sha256::digest(self.rp_id.as_bytes());
+        let client_hash = Sha256::digest(client_data.as_bytes());
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&rp_hash);
+        auth_data.push(if user_verified { 0x05 } else { 0x01 }); // UP=0x01, UV=0x04
+        self.sign_count += 1;
+        auth_data.extend_from_slice(&self.sign_count.to_be_bytes());
+
+        let mut signed = Vec::with_capacity(auth_data.len() + client_hash.len());
+        signed.extend_from_slice(&auth_data);
+        signed.extend_from_slice(&client_hash);
+        let rng = SystemRandom::new();
+        let mut sig = self.key_pair.sign(&rng, &signed).unwrap().as_ref().to_vec();
+        if corrupt_sig {
+            let last = sig.len() - 1;
+            sig[last] ^= 0xff;
+        }
+        let id_b64 = URL_SAFE_NO_PAD.encode(&self.cred_id);
+        json!({
+            "id": id_b64,
+            "rawId": id_b64,
+            "type": "public-key",
+            "response": {
+                "authenticatorData": URL_SAFE_NO_PAD.encode(&auth_data),
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data.as_bytes()),
+                "signature": URL_SAFE_NO_PAD.encode(&sig),
+            }
+        })
+    }
+}
+
+async fn register_passkey(h: &mut Harness, label: &str, soft: &SoftEs256Passkey) -> Value {
+    let start = h
+        .post("/auth/passkeys/register/start", json!({ "label": label }))
+        .await
+        .expect_status(StatusCode::OK);
+    let ch_id = start["challenge_id"].as_str().unwrap();
+    let webauthn_ch = start["publicKey"]["challenge"].as_str().unwrap();
+    let finish = h
+        .post(
+            "/auth/passkeys/register/finish",
+            json!({
+                "challenge_id": ch_id,
+                "label": label,
+                "credential": soft.register_response(webauthn_ch),
+            }),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    finish["passkey"].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Independent Offline Upstream Verifier (uses ONLY SPKI PEM + aws-lc-rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct WireApprovalProof {
+    v: u32,
+    domain: String,
+    aud: String,
+    approval_id: String,
+    expires_at: i64,
+    capability: String,
+    call_hash: String,
+    credential_id: String,
+    authenticator_data: String,
+    client_data_json: String,
+    signature: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireClientData {
+    #[serde(rename = "type")]
+    type_: String,
+    challenge: String,
+    origin: String,
+    #[serde(rename = "crossOrigin", default)]
+    cross_origin: Option<bool>,
+}
+
+struct OfflineProofVerifier {
+    expected_aud: String,
+    expected_rp_id: String,
+    allowed_origins: Vec<String>,
+    /// `credential_id` (base64url) -> 65-byte uncompressed P-256 public key point extracted from SPKI PEM.
+    trusted_keys: HashMap<String, Vec<u8>>,
+    seen_approval_ids: HashSet<String>,
+}
+
+impl OfflineProofVerifier {
+    fn new(expected_aud: &str, expected_rp_id: &str, allowed_origins: &[&str]) -> Self {
+        Self {
+            expected_aud: expected_aud.to_owned(),
+            expected_rp_id: expected_rp_id.to_owned(),
+            allowed_origins: allowed_origins.iter().map(|s| (*s).to_owned()).collect(),
+            trusted_keys: HashMap::new(),
+            seen_approval_ids: HashSet::new(),
+        }
+    }
+
+    /// Parses a standard RFC 7468 `-----BEGIN PUBLIC KEY-----` SPKI PEM exported from MAST's
+    /// `/api/v1/auth/me` (`PasskeyDto.public_key_pem`) without touching `webauthn-rs` or `openssl`.
+    fn add_spki_pem_key(&mut self, credential_id_b64u: &str, spki_pem: &str) {
+        let trimmed = spki_pem.trim();
+        let body = trimmed
+            .strip_prefix("-----BEGIN PUBLIC KEY-----")
+            .and_then(|s| s.strip_suffix("-----END PUBLIC KEY-----"))
+            .expect("RFC 7468 SPKI PEM boundaries");
+        let b64_clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let der = BASE64_STD.decode(b64_clean).expect("valid base64 SPKI DER");
+        assert_eq!(der.len(), 91, "P-256 SPKI DER must be 91 bytes");
+        assert_eq!(&der[..26], &P256_SPKI_DER_PREFIX, "P-256 SPKI OID header");
+        assert_eq!(der[26], 0x04, "uncompressed EC point tag");
+        self.trusted_keys
+            .insert(credential_id_b64u.to_owned(), der[26..].to_vec());
+    }
+
+    /// Independently recomputes `call_hash` and the canonical WebAuthn challenge, checks
+    /// audience/expiry/replay/origin/RP-ID/`UP=1`/`UV=1`, and verifies the ECDSA P-256 signature.
+    fn verify(
+        &mut self,
+        header_b64u: &str,
+        agent_id: &str,
+        service_id: &str,
+        capability: &str,
+        call_args: &Value,
+        now_ms: i64,
+    ) -> Result<(), &'static str> {
+        let raw_json = URL_SAFE_NO_PAD
+            .decode(header_b64u)
+            .map_err(|_| "invalid base64url header")?;
+        let proof: WireApprovalProof =
+            serde_json::from_slice(&raw_json).map_err(|_| "invalid proof JSON")?;
+
+        if proof.v != 1 || proof.domain != "mast.approval-proof.v1" {
+            return Err("unsupported proof version or domain");
+        }
+        if proof.aud != self.expected_aud {
+            return Err("aud mismatch");
+        }
+        if now_ms >= proof.expires_at {
+            return Err("proof expired");
+        }
+        if proof.capability != capability {
+            return Err("capability mismatch");
+        }
+
+        // Independently recompute SHA-512 call_hash over ("mast-call-v2\0" || agent_id || "\0" || service_id || "\0" || capability || "\0" || canonical_args_json).
+        let canonical_args = canonical_call_json_string(call_args);
+        let mut h512 = Sha512::new();
+        h512.update(b"mast-call-v2\0");
+        h512.update(agent_id.as_bytes());
+        h512.update(b"\0");
+        h512.update(service_id.as_bytes());
+        h512.update(b"\0");
+        h512.update(capability.as_bytes());
+        h512.update(b"\0");
+        h512.update(canonical_args.as_bytes());
+        let expected_call_hash = hex::encode(h512.finalize());
+        if proof.call_hash != expected_call_hash {
+            return Err("call_hash mismatch");
+        }
+
+        // Rebuild exact RFC 8785 canonical challenge JSON (keys in UTF-16 code-unit order) and SHA-256 it.
+        let canonical_challenge = serde_json::to_string(&json!({
+            "approval_id": proof.approval_id,
+            "aud": proof.aud,
+            "call_hash": proof.call_hash,
+            "capability": proof.capability,
+            "domain": proof.domain,
+            "expires_at": proof.expires_at,
+            "v": proof.v,
+        }))
+        .map_err(|_| "challenge serialization failed")?;
+        let expected_challenge_sha256 = Sha256::digest(canonical_challenge.as_bytes());
+
+        // Inspect WebAuthn clientDataJSON.
+        let client_data_bytes = URL_SAFE_NO_PAD
+            .decode(&proof.client_data_json)
+            .map_err(|_| "invalid client_data_json base64url")?;
+        let client_data: WireClientData =
+            serde_json::from_slice(&client_data_bytes).map_err(|_| "invalid clientDataJSON")?;
+        if client_data.type_ != "webauthn.get" || client_data.cross_origin == Some(true) {
+            return Err("invalid WebAuthn ceremony type or crossOrigin");
+        }
+        if !self
+            .allowed_origins
+            .iter()
+            .any(|o| o == &client_data.origin)
+        {
+            return Err("origin mismatch");
+        }
+        let asserted_challenge = URL_SAFE_NO_PAD
+            .decode(client_data.challenge.trim_end_matches('='))
+            .map_err(|_| "invalid clientDataJSON challenge")?;
+        if asserted_challenge.as_slice() != expected_challenge_sha256.as_slice() {
+            return Err("deterministic challenge mismatch");
+        }
+
+        // Inspect WebAuthn authenticatorData (rpIdHash, UP=1, UV=1).
+        let auth_data = URL_SAFE_NO_PAD
+            .decode(&proof.authenticator_data)
+            .map_err(|_| "invalid authenticator_data base64url")?;
+        if auth_data.len() < 37 {
+            return Err("authenticator_data too short");
+        }
+        let expected_rp_hash = Sha256::digest(self.expected_rp_id.as_bytes());
+        if auth_data[..32] != expected_rp_hash[..] {
+            return Err("rpIdHash mismatch");
+        }
+        let flags = auth_data[32];
+        if (flags & 0x01) == 0 {
+            return Err("UP flag missing");
+        }
+        if (flags & 0x04) == 0 {
+            return Err("UV flag missing");
+        }
+
+        // Verify cryptographic signature against registered SPKI PEM public key.
+        let pub_key_point = self
+            .trusted_keys
+            .get(&proof.credential_id)
+            .ok_or("unknown credential_id")?;
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(&proof.signature)
+            .map_err(|_| "invalid signature base64url")?;
+        let client_hash = Sha256::digest(&client_data_bytes);
+        let mut signed = Vec::with_capacity(auth_data.len() + 32);
+        signed.extend_from_slice(&auth_data);
+        signed.extend_from_slice(&client_hash);
+
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, pub_key_point)
+            .verify(&signed, &sig_bytes)
+            .map_err(|_| "signature verification failed")?;
+
+        // Single-use replay protection keyed on approval_id.
+        if !self.seen_approval_ids.insert(proof.approval_id) {
+            return Err("replayed approval_id");
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mock MCP & HTTP upstreams recording X-MAST-Approval-Proof
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct ObservedUpstreamCall {
+    method: String,
+    tool_name: Option<String>,
+    proof_header: Option<String>,
+}
+
+async fn mock_mcp_upstream() -> (String, Arc<Mutex<Vec<ObservedUpstreamCall>>>) {
+    let calls = Arc::new(Mutex::new(Vec::<ObservedUpstreamCall>::new()));
+    let recorded = calls.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(
+            move |headers: http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let recorded = recorded.clone();
+                async move {
+                    let method = body["method"].as_str().unwrap_or("").to_owned();
+                    let tool_name = body["params"]["name"].as_str().map(str::to_owned);
+                    let proof_header = headers
+                        .get("x-mast-approval-proof")
+                        .map(|v| v.to_str().unwrap().to_owned());
+                    recorded.lock().unwrap().push(ObservedUpstreamCall {
+                        method: method.clone(),
+                        tool_name: tool_name.clone(),
+                        proof_header,
+                    });
+                    let id = body.get("id").cloned().unwrap_or(Value::Null);
+                    let resp = match method.as_str() {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock-mcp", "version": "1.0" }
+                            }
+                        }),
+                        "notifications/initialized" => {
+                            return axum::response::Response::builder()
+                                .status(http::StatusCode::ACCEPTED)
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    { "name": "ping", "description": "Read status", "inputSchema": { "type": "object" } },
+                                    { "name": "delete_record", "description": "Delete a record", "inputSchema": { "type": "object" } }
+                                ]
+                            }
+                        }),
+                        "tools/call" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("ok:{}", tool_name.unwrap_or_default()) }],
+                                "isError": false
+                            }
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "method not found" }
+                        }),
+                    };
+                    axum::response::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header("Content-Type", "application/json")
+                        .header("mcp-session-id", "upstream-sess-1")
+                        .body(axum::body::Body::from(resp.to_string()))
+                        .unwrap()
+                }
+            },
+        ),
+    );
+    (serve(app).await, calls)
+}
+
+async fn mock_http_upstream() -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    let proofs = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let recorded = proofs.clone();
+    let app = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+        let recorded = recorded.clone();
+        async move {
+            let proof = headers
+                .get("x-mast-approval-proof")
+                .map(|v| v.to_str().unwrap().to_owned());
+            recorded.lock().unwrap().push(proof);
+            axum::Json(json!({ "ok": true }))
+        }
+    });
+    (serve(app).await, proofs)
+}
+
+type ActionHeaders = Arc<Mutex<Vec<Option<String>>>>;
+
+async fn ntfy_actions_receiver() -> (String, ActionHeaders) {
+    let seen = ActionHeaders::default();
+    let recorded = seen.clone();
+    let app = axum::Router::new().route(
+        "/{topic}",
+        axum::routing::post(move |headers: http::HeaderMap| {
+            let recorded = recorded.clone();
+            async move {
+                let actions = headers
+                    .get("Actions")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                recorded.lock().unwrap().push(actions);
+            }
+        }),
+    );
+    (serve(app).await, seen)
+}
+
+async fn nth_actions(seen: &ActionHeaders, n: usize) -> Option<String> {
+    for _ in 0..200 {
+        if let Some(actions) = seen.lock().unwrap().get(n) {
+            return actions.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("ntfy alert {n} never arrived");
+}
+
+fn button_token(actions: &str, label: &str) -> Option<String> {
+    let action = actions
+        .split("; ")
+        .find(|a| a.starts_with(&format!("http, {label}, ")))?;
+    let (_, rest) = action.split_once("headers.Authorization=Bearer ")?;
+    Some(rest.split(',').next().unwrap().to_owned())
+}
+
+async fn quick_decide(h: &Harness, token: &str) -> Reply {
+    let request = h.client.post(h.url(QUICK_DECIDE)).bearer_auth(token);
+    Reply::read(respond(request).await).await
+}
+
+// ---------------------------------------------------------------------------
+// 1. Grant API validation, round-tripping, and policy-preview loosening
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn grant_api_validates_approval_mode_and_reports_loosening() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let (mcp_base, _) = mock_mcp_upstream().await;
+    let svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "dns",
+                "display_name": "DNS",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let service_id = id_of(&svc);
+    h.post(&format!("/services/{service_id}/tools/sync"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    let (agent_id, _) = h.agent_with_token("bot").await;
+
+    // Invalid approval_mode value -> 422 validation_error.
+    let bad_value = h
+        .try_grant(
+            &agent_id,
+            &service_id,
+            json!([{ "capability": "delete_record", "effect": "ask", "approval_mode": "always" }]),
+        )
+        .await;
+    assert_eq!(bad_value.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(bad_value.body["error"]["code"], "validation_error");
+
+    // Non-any approval_mode on allow or deny -> 422 validation_error.
+    for effect in ["allow", "deny"] {
+        for mode in ["once", "once_passkey"] {
+            let bad = h
+                .try_grant(
+                    &agent_id,
+                    &service_id,
+                    json!([{ "capability": "delete_record", "effect": effect, "approval_mode": mode }]),
+                )
+                .await;
+            assert_eq!(
+                bad.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{effect} + {mode}"
+            );
+            assert_eq!(bad.body["error"]["code"], "validation_error");
+        }
+    }
+
+    // Valid any / once / once_passkey rules round-trip cleanly.
+    let grant = h
+        .grant(
+            &agent_id,
+            &service_id,
+            json!([
+                { "capability": "ping", "effect": "ask", "approval_mode": "once" },
+                { "capability": "delete_record", "effect": "ask", "approval_mode": "once_passkey" }
+            ]),
+        )
+        .await;
+    let grant_id = id_of(&grant);
+    let rules_arr = grant["rules"].as_array().unwrap();
+    let mode_of = |cap: &str| {
+        rules_arr.iter().find(|r| r["capability"] == cap).unwrap()["approval_mode"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(mode_of("ping"), "once");
+    assert_eq!(mode_of("delete_record"), "once_passkey");
+
+    // Policy preview: relaxing once_passkey -> once flags loosens = true; tightening once -> once_passkey does not.
+    let relaxed = h
+        .post(
+            &format!("/services/{service_id}/policy-preview"),
+            json!({
+                "grant_id": grant_id,
+                "unknown_tool_action": "deny",
+                "rules": [
+                    { "capability": "ping", "effect": "ask", "approval_mode": "once" },
+                    { "capability": "delete_record", "effect": "ask", "approval_mode": "once" }
+                ]
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(relaxed["loosens"], true);
+
+    let tightened = h
+        .post(
+            &format!("/services/{service_id}/policy-preview"),
+            json!({
+                "grant_id": grant_id,
+                "unknown_tool_action": "deny",
+                "rules": [
+                    { "capability": "ping", "effect": "ask", "approval_mode": "once_passkey" },
+                    { "capability": "delete_record", "effect": "ask", "approval_mode": "once_passkey" }
+                ]
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(tightened["loosens"], false);
+}
+
+// ---------------------------------------------------------------------------
+// 2. `once` mode & stricter-of-(snapshot, current rule) enforcement
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn once_mode_refuses_lease_and_promote_and_stricter_of_snapshot_or_current_rule_wins() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let (mcp_base, _) = mock_mcp_upstream().await;
+    let svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "dns",
+                "display_name": "DNS",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let service_id = id_of(&svc);
+    let (agent_id, token) = h.agent_with_token("bot").await;
+    let grant = h
+        .grant(
+            &agent_id,
+            &service_id,
+            json!([{ "capability": "delete_record", "effect": "ask", "approval_mode": "once" }]),
+        )
+        .await;
+    let grant_id = id_of(&grant);
+    let path = "/mcp/personal/dns";
+    let session = h.mcp_session(path, &token).await;
+
+    // Case A: Request snapshotted as `once`, rule loosened to `any` before deciding ->
+    // `approve_lease` and `promote_allow` MUST STILL fail closed with 403!
+    let call_a = spawn(h.mcp_request(
+        path,
+        &token,
+        tool_call(10, "delete_record", json!({ "record_id": 1 })),
+        Some(&session),
+    ));
+    let pending_a = h.wait_for_pending("dns").await;
+    assert_eq!(pending_a["approval_mode"], "once");
+    let id_a = id_of(&pending_a);
+
+    h.put(
+        &format!("/grants/{grant_id}/rules"),
+        json!({
+            "rules": [{ "capability": "delete_record", "effect": "ask", "approval_mode": "any" }]
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    for forbidden_decision in [
+        json!({ "decision": "approve_lease", "lease_ttl_seconds": 900 }),
+        json!({ "decision": "promote_allow" }),
+    ] {
+        let refused = h.decide(&id_a, forbidden_decision).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(refused.body["error"]["code"], "forbidden");
+    }
+
+    // `approve_once` still works and completes the held call.
+    h.decide(&id_a, json!({ "decision": "approve_once" }))
+        .await
+        .expect_status(StatusCode::OK);
+    let res_a = call_a.await.unwrap();
+    assert_eq!(res_a.body["result"]["isError"], false);
+
+    // Case B: Request snapshotted as `any`, rule tightened to `once` before deciding ->
+    // current rule's stricter `once` mode wins!
+    let call_b = spawn(h.mcp_request(
+        path,
+        &token,
+        tool_call(11, "delete_record", json!({ "record_id": 2 })),
+        Some(&session),
+    ));
+    let pending_b = h.wait_for_pending("dns").await;
+    assert_eq!(pending_b["approval_mode"], "any");
+    let id_b = id_of(&pending_b);
+
+    h.put(
+        &format!("/grants/{grant_id}/rules"),
+        json!({
+            "rules": [{ "capability": "delete_record", "effect": "ask", "approval_mode": "once" }]
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    for forbidden_decision in [
+        json!({ "decision": "approve_lease", "lease_ttl_seconds": 900 }),
+        json!({ "decision": "promote_allow" }),
+    ] {
+        let refused = h.decide(&id_b, forbidden_decision).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(refused.body["error"]["code"], "forbidden");
+    }
+
+    // Tightening further to `once_passkey` while `id_b` is still pending makes regular `approve_once`
+    // fail closed (403), while `deny` without fresh step-up still works!
+    h.put(
+        &format!("/grants/{grant_id}/rules"),
+        json!({
+            "rules": [{ "capability": "delete_record", "effect": "ask", "approval_mode": "once_passkey" }]
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    let refused_once = h.decide(&id_b, json!({ "decision": "approve_once" })).await;
+    assert_eq!(refused_once.status, StatusCode::FORBIDDEN);
+
+    h.set_step_up_age(10 * 60_000).await;
+    h.decide(&id_b, json!({ "decision": "deny" }))
+        .await
+        .expect_status(StatusCode::OK);
+    let res_b = call_b.await.unwrap();
+    assert_eq!(res_b.body["result"]["isError"], true);
+}
+
+// ---------------------------------------------------------------------------
+// 3. `once_passkey`: quick-action suppression, WebAuthn UV=1 proof, Unlock &
+//    Approve, single-use forwarding, at-rest proof clearing, & offline verify
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn once_passkey_enforces_fresh_uv_assertion_forwards_proof_once_and_clears_at_rest() {
+    let mut h = Harness::start().await;
+    let (alice_id, _) = h.setup_admin().await;
+    let port = h.base.rsplit(':').next().unwrap();
+    let localhost_origin = format!("http://localhost:{port}");
+
+    // Register Alice's ES256 Passkey and Bob's ES256 Passkey (to verify cross-user rejection).
+    let mut alice_passkey = SoftEs256Passkey::new("localhost", &localhost_origin, b"alice-pk-01");
+    let registered_dto = register_passkey(&mut h, "Alice YubiKey", &alice_passkey).await;
+    assert_eq!(registered_dto["rp_id"], "localhost");
+    assert_eq!(
+        registered_dto["credential_id"],
+        URL_SAFE_NO_PAD.encode(b"alice-pk-01")
+    );
+    assert!(
+        registered_dto["public_key_pem"]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN PUBLIC KEY-----")
+    );
+
+    let me = h.get("/auth/me").await.expect_status(StatusCode::OK);
+    let exported_pem = me["passkeys"][0]["public_key_pem"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let exported_cred_id = me["passkeys"][0]["credential_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let exported_rp_id = me["passkeys"][0]["rp_id"].as_str().unwrap().to_owned();
+
+    let (bob_cookie, _, _) = h.invite_user("bob", BOB_PASSWORD).await;
+    let alice_cookie = h.cookie.clone();
+    h.cookie = bob_cookie;
+    let mut bob_passkey = SoftEs256Passkey::new("localhost", &localhost_origin, b"bob-pk-01");
+    register_passkey(&mut h, "Bob Key", &bob_passkey).await;
+    h.cookie = alice_cookie;
+
+    // Create a `ram_locked` Vault so we exercise Unlock & Approve with `once_passkey`,
+    // plus an ntfy channel with `allow_quick_actions: true`.
+    let vault = h
+        .create_vault(json!({
+            "slug": "prod",
+            "display_name": "Prod",
+            "lock_policy": "ram_locked",
+        }))
+        .await;
+    let vault_id = id_of(&vault);
+
+    let (ntfy_url, seen_actions) = ntfy_actions_receiver().await;
+    h.post(
+        "/notifications/channels",
+        json!({
+            "kind": "ntfy",
+            "display_name": "Ops Phone",
+            "config": {
+                "server_url": ntfy_url,
+                "topic": "ops-alerts",
+                "allow_quick_actions": true,
+                "allow_loopback": true,
+            }
+        }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
+
+    let (mcp_base, upstream_calls) = mock_mcp_upstream().await;
+    let svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "treasury",
+                "display_name": "Treasury MCP",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let service_id = id_of(&svc);
+
+    let (agent_id, agent_token) = h.agent_with_token("prod-agent").await;
+    let grant = h
+        .grant(
+            &agent_id,
+            &service_id,
+            json!([
+                { "capability": "ping", "effect": "allow" },
+                { "capability": "delete_record", "effect": "ask", "approval_mode": "once_passkey" }
+            ]),
+        )
+        .await;
+    let grant_id = id_of(&grant);
+
+    let mcp_path = "/mcp/prod/treasury";
+    let mcp_sess = h.mcp_session(mcp_path, &agent_token).await;
+
+    // 1. Trigger a `once_passkey` Approval Request on an unlocked Vault first to verify
+    //    ntfy quick-action token suppression (even when Vault is unlocked and preview is complete!).
+    let call_1 = spawn(h.mcp_request(
+        mcp_path,
+        &agent_token,
+        tool_call(21, "delete_record", json!({ "zone": "example.com" })),
+        Some(&mcp_sess),
+    ));
+    let pending_1 = h.wait_for_pending("treasury").await;
+    let approval_1_id = id_of(&pending_1);
+    assert_eq!(pending_1["approval_mode"], "once_passkey");
+
+    let alert_1_actions = nth_actions(&seen_actions, 0).await.unwrap();
+    assert!(
+        button_token(&alert_1_actions, "Approve Once").is_none(),
+        "once_passkey MUST suppress Approve Once quick-action tokens: {alert_1_actions}"
+    );
+    let deny_quick_token = button_token(&alert_1_actions, "Deny")
+        .expect("Deny quick action remains available for once_passkey");
+
+    // Even if a forged/minted `approve_once` quick-action token existed in storage,
+    // `quick_decide` MUST refuse it with 403 forbidden!
+    let (raw_forged, forged_hash) = mast_crypto::generate_action_token();
+    let stored_req_1 = h
+        .state
+        .store
+        .get_approval_request(&ApprovalRequestId::from(approval_1_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        h.state
+            .store
+            .create_approval_action_token(&ApprovalActionToken {
+                id: ApprovalActionTokenId::new(),
+                approval_request_id: stored_req_1.id.clone(),
+                user_id: alice_id.clone(),
+                action: QuickDecisionAction::ApproveOnce,
+                call_hash: stored_req_1.call_hash.clone(),
+                token_hash: forged_hash,
+                expires_at: stored_req_1.expires_at,
+                used_at: None,
+                created_at: now_ms(),
+            })
+            .await
+            .unwrap()
+    );
+
+    let forged_quick = quick_decide(&h, raw_forged.expose_secret()).await;
+    assert_eq!(forged_quick.status, StatusCode::FORBIDDEN);
+    assert_eq!(forged_quick.body["error"]["code"], "forbidden");
+
+    // Standard 60s session step-up `decide` (`approve_once`) is ALSO refused with 403 forbidden!
+    h.post("/auth/step-up/password", json!({ "password": PASSWORD }))
+        .await
+        .expect_status(StatusCode::OK);
+    let session_decide = h
+        .decide(&approval_1_id, json!({ "decision": "approve_once" }))
+        .await;
+    assert_eq!(session_decide.status, StatusCode::FORBIDDEN);
+    assert_eq!(session_decide.body["error"]["code"], "forbidden");
+
+    // `quick_decide` with the real `Deny` token succeeds cleanly.
+    quick_decide(&h, &deny_quick_token)
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(call_1.await.unwrap().body["result"]["isError"], true);
+
+    // Clear deny cooldown on the Grant so the next call can proceed immediately.
+    h.patch(
+        &format!("/grants/{grant_id}"),
+        json!({ "deny_cooldown_seconds": 0 }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // 2. Lock the `ram_locked` Vault, hold a `once_passkey` tool call, test negative WebAuthn
+    //    assertions, then Unlock & Approve with a valid `UV=1` Passkey proof!
+    h.post(&format!("/vaults/{vault_id}/lock"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+
+    let exact_args = json!({ "record_id": 4242, "zone": "prod.example.com" });
+    let call_2 = spawn(h.mcp_request(
+        mcp_path,
+        &agent_token,
+        tool_call(22, "delete_record", exact_args.clone()),
+        Some(&mcp_sess),
+    ));
+    let pending_2 = h.wait_for_pending("treasury").await;
+    let approval_2_id = id_of(&pending_2);
+    assert_eq!(pending_2["vault_locked"], true);
+    assert_eq!(pending_2["approval_mode"], "once_passkey");
+
+    // Age session step-up past 60s to prove `passkey-approve` relies on its own fresh per-request
+    // WebAuthn assertion rather than the 60s session step-up window.
+    h.set_step_up_age(5 * 60_000).await;
+
+    let start_path = format!("/approvals/{approval_2_id}/passkey-approve/start");
+    let finish_path = format!("/approvals/{approval_2_id}/passkey-approve/finish");
+
+    // Negative check A: UV=0 (`user_verified = false`) -> 401 unauthorized.
+    let s_uv0 = h
+        .post(&start_path, json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(s_uv0["publicKey"]["userVerification"], "required");
+    assert_eq!(s_uv0["proof_challenge"]["aud"], mcp_base);
+    let ch_uv0 = s_uv0["challenge_id"].as_str().unwrap();
+    let wa_uv0 = s_uv0["publicKey"]["challenge"].as_str().unwrap();
+    let bad_uv = h
+        .post(
+            &finish_path,
+            json!({
+                "challenge_id": ch_uv0,
+                "credential": alice_passkey.assert_with_options(wa_uv0, false, None, false),
+                "vault_master_password": PASSWORD,
+            }),
+        )
+        .await;
+    assert_eq!(bad_uv.status, StatusCode::UNAUTHORIZED);
+
+    // Replaying consumed challenge_id fails closed with 401.
+    let replay_ch = h
+        .post(
+            &finish_path,
+            json!({
+                "challenge_id": ch_uv0,
+                "credential": alice_passkey.assert_with_options(wa_uv0, true, None, false),
+                "vault_master_password": PASSWORD,
+            }),
+        )
+        .await;
+    assert_eq!(replay_ch.status, StatusCode::UNAUTHORIZED);
+
+    // Negative check B: Wrong origin, corrupted signature, and another User's Passkey -> 401.
+    for case in ["wrong_origin", "corrupt_sig", "wrong_user_passkey"] {
+        let s = h
+            .post(&start_path, json!({}))
+            .await
+            .expect_status(StatusCode::OK);
+        let ch = s["challenge_id"].as_str().unwrap();
+        let wa = s["publicKey"]["challenge"].as_str().unwrap();
+        let cred = match case {
+            "wrong_origin" => {
+                alice_passkey.assert_with_options(wa, true, Some("https://evil.example.com"), false)
+            }
+            "corrupt_sig" => alice_passkey.assert_with_options(wa, true, None, true),
+            "wrong_user_passkey" => bob_passkey.assert_with_options(wa, true, None, false),
+            _ => unreachable!(),
+        };
+        let r = h
+            .post(
+                &finish_path,
+                json!({
+                    "challenge_id": ch,
+                    "credential": cred,
+                    "vault_master_password": PASSWORD,
+                }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{case}");
+    }
+
+    // Positive flow: UV=1 assertion + Unlock & Approve password succeeds!
+    let s_ok = h
+        .post(&start_path, json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    let ch_ok = s_ok["challenge_id"].as_str().unwrap();
+    let wa_ok = s_ok["publicKey"]["challenge"].as_str().unwrap();
+    let finish_ok = h
+        .post(
+            &finish_path,
+            json!({
+                "challenge_id": ch_ok,
+                "credential": alice_passkey.assert_with_options(wa_ok, true, None, false),
+                "vault_master_password": PASSWORD,
+            }),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(finish_ok["approval"]["status"], "approved");
+    assert_eq!(finish_ok["approval"]["decision_scope"], "once");
+    assert_eq!(finish_ok["vault_unlocked"], true);
+
+    let mcp_reply = call_2.await.unwrap();
+    assert_eq!(mcp_reply.status, StatusCode::OK);
+    assert_eq!(mcp_reply.body["result"]["isError"], false);
+
+    // Proof MUST be cleared at rest immediately upon single-use consumption!
+    let after_consume = h
+        .state
+        .store
+        .get_approval_request(&ApprovalRequestId::from(approval_2_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_consume.status, ApprovalStatus::Consumed);
+    assert!(
+        after_consume.approval_proof_enc.is_none(),
+        "approval_proof_enc must be cleared immediately after single-use consumption"
+    );
+
+    // Subsequent allowed tool calls do NOT carry X-MAST-Approval-Proof.
+    let ping_reply = h
+        .mcp(
+            mcp_path,
+            &agent_token,
+            tool_call(23, "ping", json!({})),
+            Some(&mcp_sess),
+        )
+        .await;
+    assert_eq!(ping_reply.status, StatusCode::OK);
+
+    // Inspect upstream recorded calls: ONLY the single `delete_record` tools/call received
+    // `X-MAST-Approval-Proof`; `initialize`, `notifications/initialized`, and `ping` received None!
+    let observed = upstream_calls.lock().unwrap().clone();
+    let with_proof: Vec<_> = observed
+        .iter()
+        .filter(|c| c.proof_header.is_some())
+        .collect();
+    assert_eq!(
+        with_proof.len(),
+        1,
+        "exactly one upstream call may receive X-MAST-Approval-Proof: {observed:?}"
+    );
+    assert_eq!(with_proof[0].method, "tools/call");
+    assert_eq!(with_proof[0].tool_name.as_deref(), Some("delete_record"));
+    let live_proof_header = with_proof[0].proof_header.as_ref().unwrap();
+
+    // Independent offline SPKI PEM verification using ONLY `/api/v1/auth/me` exports!
+    let mut verifier = OfflineProofVerifier::new(&mcp_base, &exported_rp_id, &[&localhost_origin]);
+    verifier.add_spki_pem_key(&exported_cred_id, &exported_pem);
+    assert_eq!(
+        verifier.verify(
+            live_proof_header,
+            &agent_id,
+            &service_id,
+            "delete_record",
+            &exact_args,
+            now_ms(),
+        ),
+        Ok(())
+    );
+    // Replaying the exact same proof header a second time is rejected offline!
+    assert_eq!(
+        verifier.verify(
+            live_proof_header,
+            &agent_id,
+            &service_id,
+            "delete_record",
+            &exact_args,
+            now_ms(),
+        ),
+        Err("replayed approval_id")
+    );
+
+    // Verify audit trail records `via: "passkey_proof"` and valid SHA-512 chain.
+    let audit = h
+        .get("/audit?limit=100")
+        .await
+        .expect_status(StatusCode::OK);
+    let passkey_decided = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["event_type"] == "approval.decided"
+                && e["sanitized_meta"]["approval_id"] == approval_2_id
+        })
+        .expect("approval.decided event for approval_2");
+    assert_eq!(passkey_decided["sanitized_meta"]["via"], "passkey_proof");
+    assert_eq!(passkey_decided["sanitized_meta"]["decision_scope"], "once");
+    h.assert_audit_valid().await;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Downstream `X-MAST-Approval-Proof` stripping across MCP and HTTP proxy
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn downstream_agent_x_mast_approval_proof_is_stripped_on_mcp_and_http_proxy() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let (mcp_base, mcp_calls) = mock_mcp_upstream().await;
+    let (http_base, http_proofs) = mock_http_upstream().await;
+
+    let mcp_svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "mcp-clean",
+                "display_name": "MCP Clean",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let http_svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "http-clean",
+                "display_name": "HTTP Clean",
+                "service_kind": "http_upstream",
+                "upstream_url": http_base,
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+
+    // Configuring `X-MAST-Approval-Proof` as an injected static_header is also forbidden.
+    let bad_static = h
+        .post(
+            &format!("/vaults/{vault_id}/services"),
+            json!({
+                "slug": "bad-header",
+                "display_name": "Bad Header",
+                "service_kind": "http_upstream",
+                "upstream_url": http_base,
+                "auth_mode": "static_header",
+                "static_secret": {
+                    "header_name": "X-MAST-Approval-Proof",
+                    "value": "forged-static-secret-value"
+                },
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    assert_eq!(bad_static.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (agent_id, token) = h.agent_with_token("forger").await;
+    h.grant(
+        &agent_id,
+        &id_of(&mcp_svc),
+        json!([{ "capability": "ping", "effect": "allow" }]),
+    )
+    .await;
+    h.grant(
+        &agent_id,
+        &id_of(&http_svc),
+        json!([{ "capability": "GET /**", "effect": "allow" }]),
+    )
+    .await;
+
+    let mcp_path = "/mcp/personal/mcp-clean";
+    let sess = h.mcp_session(mcp_path, &token).await;
+
+    // Agent sends forged X-MAST-Approval-Proof to MCP gateway.
+    let forged_mcp = h
+        .mcp_request(
+            mcp_path,
+            &token,
+            tool_call(31, "ping", json!({})),
+            Some(&sess),
+        )
+        .header("X-MAST-Approval-Proof", "forged-downstream-mcp-proof");
+    let mcp_res = Reply::read(respond(forged_mcp).await).await;
+    assert_eq!(mcp_res.status, StatusCode::OK);
+    for call in mcp_calls.lock().unwrap().iter() {
+        assert!(
+            call.proof_header.is_none(),
+            "downstream X-MAST-Approval-Proof leaked to MCP upstream: {call:?}"
+        );
+    }
+
+    // Agent sends forged X-MAST-Approval-Proof to HTTP reverse proxy.
+    let forged_http = h
+        .agent_request(Method::GET, "/proxy/personal/http-clean/v1/items", &token)
+        .header("X-MAST-Approval-Proof", "forged-downstream-http-proof");
+    let http_res = Reply::read(respond(forged_http).await).await;
+    assert_eq!(http_res.status, StatusCode::OK);
+    let recorded_http = http_proofs.lock().unwrap().clone();
+    assert_eq!(recorded_http, vec![None]);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Documented Test Vectors & Offline Verifier Negative Cases
+// ---------------------------------------------------------------------------
+
+const VECTOR_1_PEM: &str = "-----BEGIN PUBLIC KEY-----\n\
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEI5mHlPTAf7Qbetm2JwLrUDctXhso\n\
+H4hzdJ9qD+6noDLZ+wrTXMlJYiSRkpTXSYt4o/9tRqvDoxFrwp564VjgMw==\n\
+-----END PUBLIC KEY-----";
+const VECTOR_1_CRED_ID: &str = "bWFzdC1kb2MtdmVjdG9yLWNyZWQtMDE";
+const VECTOR_1_CALL_HASH: &str = "a6b37ea4e055d8a75b249f06faee05749b60d1a39353f001a2576b8c31908a703cbe286b9f084e96e5d8828ef4b11b26e2cb2faa0299c87e158fe1e1b73cd8d6";
+const VECTOR_1_CANONICAL_CHALLENGE: &str = r#"{"approval_id":"01J8Z4K7R0APPRV00000000001","aud":"https://dns-mcp.example.com","call_hash":"a6b37ea4e055d8a75b249f06faee05749b60d1a39353f001a2576b8c31908a703cbe286b9f084e96e5d8828ef4b11b26e2cb2faa0299c87e158fe1e1b73cd8d6","capability":"delete_dns_record","domain":"mast.approval-proof.v1","expires_at":1767225660000,"v":1}"#;
+const VECTOR_1_WEBAUTHN_CHALLENGE: &str = "GPbogvaSSOYDLG4M5SJOYmJTVfuuLXK4f9Jn9SxVa_g";
+const VECTOR_1_PROOF_HEADER: &str = concat!(
+    "eyJhcHByb3ZhbF9pZCI6IjAxSjhaNEs3UjBBUFBSVjAwMDAwMDAwMDAxIiwiYXVkIjoiaHR0cHM6",
+    "Ly9kbnMtbWNwLmV4YW1wbGUuY29tIiwiYXV0aGVudGljYXRvcl9kYXRhIjoiUHBlWHRwLU55STJz",
+    "V3hFTmhEOGF3QS1KM3NKYlBEVlczeVZlVWEzMVh1Y0ZBQUFBQnciLCJjYWxsX2hhc2giOiJhNmIz",
+    "N2VhNGUwNTVkOGE3NWIyNDlmMDZmYWVlMDU3NDliNjBkMWEzOTM1M2YwMDFhMjU3NmI4YzMxOTA4",
+    "YTcwM2NiZTI4NmI5ZjA4NGU5NmU1ZDg4MjhlZjRiMTFiMjZlMmNiMmZhYTAyOTljODdlMTU4ZmUx",
+    "ZTFiNzNjZDhkNiIsImNhcGFiaWxpdHkiOiJkZWxldGVfZG5zX3JlY29yZCIsImNsaWVudF9kYXRh",
+    "X2pzb24iOiJleUowZVhCbElqb2lkMlZpWVhWMGFHNHVaMlYwSWl3aVkyaGhiR3hsYm1kbElqb2lS",
+    "MUJpYjJkMllWTlRUMWxFVEVjMFRUVlRTazlaYlVwVVZtWjFkVXhZU3pSbU9VcHVPVk40Vm1GZlp5",
+    "SXNJbTl5YVdkcGJpSTZJbWgwZEhCek9pOHZiV0Z6ZEM1bGVHRnRjR3hsTG1OdmJTSXNJbU55YjNO",
+    "elQzSnBaMmx1SWpwbVlXeHpaWDAiLCJjcmVkZW50aWFsX2lkIjoiYldGemRDMWtiMk10ZG1WamRH",
+    "OXlMV055WldRdE1ERSIsImRvbWFpbiI6Im1hc3QuYXBwcm92YWwtcHJvb2YudjEiLCJleHBpcmVz",
+    "X2F0IjoxNzY3MjI1NjYwMDAwLCJzaWduYXR1cmUiOiJNRVVDSVFESTVCZXAwYlpHUzdfbnhicU9r",
+    "cUVlazlLTW9fT01Ub25vNjNfak1fV1QzZ0lnQVkwOTd6MmRhTTBWRHloOElyOFh1UWR2bmptZlk5",
+    "aHZ4VktHUENYRHdBcyIsInYiOjF9",
+);
+
+const VECTOR_2_PEM: &str = "-----BEGIN PUBLIC KEY-----\n\
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9sVUHAQfGpFZ0wUR3La6wy/P+fIY\n\
+e55v2KF5+jpzD8ZEk1uV0APaS/zoA+oNgx4qteFm2TZqIgQDBosoeU5KGQ==\n\
+-----END PUBLIC KEY-----";
+const VECTOR_2_CRED_ID: &str = "bWFzdC1kb2MtdmVjdG9yLWNyZWQtMDI";
+const VECTOR_2_CALL_HASH: &str = "f91c55b14f9bbaa4b70496e11aa17e28b969d41d644d6a055c834f465c3e278db5bc489dd3692a73e7da336dcb71b0ba254a0f6904c3cccbec72eee517335aa3";
+const VECTOR_2_CANONICAL_CHALLENGE: &str = r#"{"approval_id":"01J8Z4K7R0APPRV00000000002","aud":"https://treasury.example.com:8444","call_hash":"f91c55b14f9bbaa4b70496e11aa17e28b969d41d644d6a055c834f465c3e278db5bc489dd3692a73e7da336dcb71b0ba254a0f6904c3cccbec72eee517335aa3","capability":"wire_transfer","domain":"mast.approval-proof.v1","expires_at":1767225720000,"v":1}"#;
+const VECTOR_2_WEBAUTHN_CHALLENGE: &str = "iUHMps8o4oAt7oUs4G0u7QEBSNkLuOO1_eV_Gwz6Z68";
+const VECTOR_2_PROOF_HEADER: &str = concat!(
+    "eyJhcHByb3ZhbF9pZCI6IjAxSjhaNEs3UjBBUFBSVjAwMDAwMDAwMDAyIiwiYXVkIjoiaHR0cHM6",
+    "Ly90cmVhc3VyeS5leGFtcGxlLmNvbTo4NDQ0IiwiYXV0aGVudGljYXRvcl9kYXRhIjoiU1pZTjVZ",
+    "Z09qR2gwTkJjUFpIWmdXNF9rcnJtaWhqTEhtVnp6dW9NZGwyTUZBQUFBQVEiLCJjYWxsX2hhc2gi",
+    "OiJmOTFjNTViMTRmOWJiYWE0YjcwNDk2ZTExYWExN2UyOGI5NjlkNDFkNjQ0ZDZhMDU1YzgzNGY0",
+    "NjVjM2UyNzhkYjViYzQ4OWRkMzY5MmE3M2U3ZGEzMzZkY2I3MWIwYmEyNTRhMGY2OTA0YzNjY2Ni",
+    "ZWM3MmVlZTUxNzMzNWFhMyIsImNhcGFiaWxpdHkiOiJ3aXJlX3RyYW5zZmVyIiwiY2xpZW50X2Rh",
+    "dGFfanNvbiI6ImV5SjBlWEJsSWpvaWQyVmlZWFYwYUc0dVoyVjBJaXdpWTJoaGJHeGxibWRsSWpv",
+    "aWFWVklUWEJ6T0c4MGIwRjBOMjlWY3pSSE1IVTNVVVZDVTA1clRIVlBUekZmWlZaZlIzZDZObG8y",
+    "T0NJc0ltOXlhV2RwYmlJNkltaDBkSEE2THk5c2IyTmhiR2h2YzNRNk9EUTBNeUlzSW1OeWIzTnpU",
+    "M0pwWjJsdUlqcG1ZV3h6WlgwIiwiY3JlZGVudGlhbF9pZCI6ImJXRnpkQzFrYjJNdGRtVmpkRzl5",
+    "TFdOeVpXUXRNREkiLCJkb21haW4iOiJtYXN0LmFwcHJvdmFsLXByb29mLnYxIiwiZXhwaXJlc19h",
+    "dCI6MTc2NzIyNTcyMDAwMCwic2lnbmF0dXJlIjoiTUVVQ0lERE9qd2J2M2d5akp3NGJFQWhtSml2",
+    "d29EMldFbnk5UE1XVTFQdmJ4Y1RlQWlFQWdGVWpwU2lQbTNTQ2VsNEhuM0RCX2MtNU5VOEZPdDBR",
+    "TG9XdUM2VVFfb2ciLCJ2IjoxfQ",
+);
+
+#[test]
+fn documented_test_vectors_match_mast_primitives_and_offline_verifier_rejects_tampering() {
+    // --- Vector 1: delete_dns_record ---
+    let v1_args: Value =
+        serde_json::from_str(r#"{"zone":"example.com","record_id":42,"dry_run":false}"#).unwrap();
+    let v1_hash = compute_call_hash(
+        "01J8Z4K7R0AGENT00000000001",
+        "01J8Z4K7R0SERVC00000000001",
+        "delete_dns_record",
+        &v1_args,
+    );
+    assert_eq!(hex::encode(&v1_hash), VECTOR_1_CALL_HASH);
+    let v1_ch = ApprovalProofChallenge::new(
+        "https://dns-mcp.example.com",
+        &ApprovalRequestId::from("01J8Z4K7R0APPRV00000000001"),
+        1_767_225_660_000,
+        "delete_dns_record",
+        &v1_hash,
+    );
+    assert_eq!(v1_ch.canonical_json(), VECTOR_1_CANONICAL_CHALLENGE);
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(v1_ch.challenge_sha256()),
+        VECTOR_1_WEBAUTHN_CHALLENGE
+    );
+
+    let mut verifier_1 = OfflineProofVerifier::new(
+        "https://dns-mcp.example.com",
+        "mast.example.com",
+        &["https://mast.example.com"],
+    );
+    verifier_1.add_spki_pem_key(VECTOR_1_CRED_ID, VECTOR_1_PEM);
+    assert_eq!(
+        verifier_1.verify(
+            VECTOR_1_PROOF_HEADER,
+            "01J8Z4K7R0AGENT00000000001",
+            "01J8Z4K7R0SERVC00000000001",
+            "delete_dns_record",
+            &v1_args,
+            1_767_225_600_000,
+        ),
+        Ok(())
+    );
+    // Replay of the exact same approval_id is rejected.
+    assert_eq!(
+        verifier_1.verify(
+            VECTOR_1_PROOF_HEADER,
+            "01J8Z4K7R0AGENT00000000001",
+            "01J8Z4K7R0SERVC00000000001",
+            "delete_dns_record",
+            &v1_args,
+            1_767_225_600_000,
+        ),
+        Err("replayed approval_id")
+    );
+
+    // --- Vector 2: wire_transfer (nested array/object + negative zero `-0.0` + non-default port aud) ---
+    let v2_args: Value = serde_json::from_str(
+        r#"{"currency":"USD","amount_cents":250000,"memo":"Q1 invoice #104","recipients":[{"share":-0.0,"account":"acct_99"}]}"#,
+    )
+    .unwrap();
+    let v2_hash = compute_call_hash(
+        "01J8Z4K7R0AGENT00000000002",
+        "01J8Z4K7R0SERVC00000000002",
+        "wire_transfer",
+        &v2_args,
+    );
+    assert_eq!(hex::encode(&v2_hash), VECTOR_2_CALL_HASH);
+    let v2_ch = ApprovalProofChallenge::new(
+        "https://treasury.example.com:8444",
+        &ApprovalRequestId::from("01J8Z4K7R0APPRV00000000002"),
+        1_767_225_720_000,
+        "wire_transfer",
+        &v2_hash,
+    );
+    assert_eq!(v2_ch.canonical_json(), VECTOR_2_CANONICAL_CHALLENGE);
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(v2_ch.challenge_sha256()),
+        VECTOR_2_WEBAUTHN_CHALLENGE
+    );
+
+    let mut verifier_2 = OfflineProofVerifier::new(
+        "https://treasury.example.com:8444",
+        "localhost",
+        &["http://localhost:8443"],
+    );
+    verifier_2.add_spki_pem_key(VECTOR_2_CRED_ID, VECTOR_2_PEM);
+    assert_eq!(
+        verifier_2.verify(
+            VECTOR_2_PROOF_HEADER,
+            "01J8Z4K7R0AGENT00000000002",
+            "01J8Z4K7R0SERVC00000000002",
+            "wire_transfer",
+            &v2_args,
+            1_767_225_660_000,
+        ),
+        Ok(())
+    );
+
+    // --- Offline negative checks (fresh verifier instance per check) ---
+    let fresh_v1 = || {
+        let mut v = OfflineProofVerifier::new(
+            "https://dns-mcp.example.com",
+            "mast.example.com",
+            &["https://mast.example.com"],
+        );
+        v.add_spki_pem_key(VECTOR_1_CRED_ID, VECTOR_1_PEM);
+        v
+    };
+
+    // (a) Expired proof (`now_ms == expires_at`).
+    assert_eq!(
+        fresh_v1().verify(
+            VECTOR_1_PROOF_HEADER,
+            "01J8Z4K7R0AGENT00000000001",
+            "01J8Z4K7R0SERVC00000000001",
+            "delete_dns_record",
+            &v1_args,
+            1_767_225_660_000,
+        ),
+        Err("proof expired")
+    );
+
+    // (b) Cross-service / wrong `aud` verifier rejects forwarded proof.
+    let mut wrong_aud_verifier = OfflineProofVerifier::new(
+        "https://other-mcp.example.com",
+        "mast.example.com",
+        &["https://mast.example.com"],
+    );
+    wrong_aud_verifier.add_spki_pem_key(VECTOR_1_CRED_ID, VECTOR_1_PEM);
+    assert_eq!(
+        wrong_aud_verifier.verify(
+            VECTOR_1_PROOF_HEADER,
+            "01J8Z4K7R0AGENT00000000001",
+            "01J8Z4K7R0SERVC00000000001",
+            "delete_dns_record",
+            &v1_args,
+            1_767_225_600_000,
+        ),
+        Err("aud mismatch")
+    );
+
+    // (c) Altered tool arguments (`record_id: 99` instead of `42`) -> `call_hash mismatch`.
+    assert_eq!(
+        fresh_v1().verify(
+            VECTOR_1_PROOF_HEADER,
+            "01J8Z4K7R0AGENT00000000001",
+            "01J8Z4K7R0SERVC00000000001",
+            "delete_dns_record",
+            &json!({"zone": "example.com", "record_id": 99, "dry_run": false}),
+            1_767_225_600_000,
+        ),
+        Err("call_hash mismatch")
+    );
+
+    // (d) Altered capability -> `capability mismatch`.
+    assert_eq!(
+        fresh_v1().verify(
+            VECTOR_1_PROOF_HEADER,
+            "01J8Z4K7R0AGENT00000000001",
+            "01J8Z4K7R0SERVC00000000001",
+            "drop_all_zones",
+            &v1_args,
+            1_767_225_600_000,
+        ),
+        Err("capability mismatch")
+    );
+
+    // (e) Tampered signature byte -> `signature verification failed`.
+    let mut env_json: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(VECTOR_1_PROOF_HEADER).unwrap()).unwrap();
+    let mut sig_raw = URL_SAFE_NO_PAD
+        .decode(env_json["signature"].as_str().unwrap())
+        .unwrap();
+    let last = sig_raw.len() - 1;
+    sig_raw[last] ^= 0x01;
+    env_json["signature"] = json!(URL_SAFE_NO_PAD.encode(&sig_raw));
+    let tampered_header = URL_SAFE_NO_PAD.encode(env_json.to_string().as_bytes());
+    assert_eq!(
+        fresh_v1().verify(
+            &tampered_header,
+            "01J8Z4K7R0AGENT00000000001",
+            "01J8Z4K7R0SERVC00000000001",
+            "delete_dns_record",
+            &v1_args,
+            1_767_225_600_000,
+        ),
+        Err("signature verification failed")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Bundle lazy handshake isolation & retry-after-hold consumption
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bundle_lazy_handshake_and_retry_flow_attach_passkey_proof_only_to_tool_call() {
+    let mut h = Harness::start_with(|cfg| {
+        // Short inline hold so the first call times out into ticket mode (`pending_approval`),
+        // exercising Passkey proof persistence across the retry flow!
+        cfg.jit_hold = Duration::from_millis(120);
+    })
+    .await;
+    let (_, vault_id) = h.setup_admin().await;
+    let port = h.base.rsplit(':').next().unwrap();
+    let localhost_origin = format!("http://localhost:{port}");
+
+    let mut passkey = SoftEs256Passkey::new("localhost", &localhost_origin, b"bundle-pk-01");
+    register_passkey(&mut h, "Bundle Key", &passkey).await;
+
+    let (mcp_base, upstream_calls) = mock_mcp_upstream().await;
+    let svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "dns",
+                "display_name": "DNS",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let service_id = id_of(&svc);
+
+    let bundle = h
+        .post(
+            "/bundles",
+            json!({
+                "slug": "ops",
+                "display_name": "Ops Bundle",
+                "services": [{ "service_id": service_id, "tool_prefix": "dns" }]
+            }),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let bundle_path = bundle["bundle"]["mcp_endpoint_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (agent_id, token) = h.agent_with_token("bundle-bot").await;
+    h.grant(
+        &agent_id,
+        &service_id,
+        json!([{ "capability": "delete_record", "effect": "ask", "approval_mode": "once_passkey" }]),
+    )
+    .await;
+
+    h.mcp(&bundle_path, &token, common::agents::initialize(), None)
+        .await
+        .expect_status(StatusCode::OK);
+    let args = json!({ "record_id": 777, "zone": "bundle.example.com" });
+
+    // First call times out after 120ms inline hold, leaving a pending `once_passkey` ticket.
+    let first = h
+        .mcp(
+            &bundle_path,
+            &token,
+            tool_call(41, "dns__delete_record", args.clone()),
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.body["result"]["isError"], true);
+
+    let pending = h.wait_for_pending("dns").await;
+    let approval_id = id_of(&pending);
+    assert_eq!(pending["approval_mode"], "once_passkey");
+
+    // Approve via Passkey proof while no Agent request is actively held in memory.
+    let start = h
+        .post(
+            &format!("/approvals/{approval_id}/passkey-approve/start"),
+            json!({}),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    let ch_id = start["challenge_id"].as_str().unwrap();
+    let wa_ch = start["publicKey"]["challenge"].as_str().unwrap();
+    h.post(
+        &format!("/approvals/{approval_id}/passkey-approve/finish"),
+        json!({
+            "challenge_id": ch_id,
+            "credential": passkey.assert_with_options(wa_ch, true, None, false),
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // Retry through the Bundle endpoint: lazy upstream `initialize` + `notifications/initialized`
+    // MUST NOT carry `X-MAST-Approval-Proof`, while `tools/call` MUST carry it once!
+    let retry = h
+        .mcp(
+            &bundle_path,
+            &token,
+            tool_call(42, "dns__delete_record", args.clone()),
+            None,
+        )
+        .await;
+    assert_eq!(retry.status, StatusCode::OK);
+    assert_eq!(retry.body["result"]["isError"], false);
+
+    let calls = upstream_calls.lock().unwrap().clone();
+    let init_calls: Vec<_> = calls
+        .iter()
+        .filter(|c| c.method == "initialize" || c.method == "notifications/initialized")
+        .collect();
+    assert!(!init_calls.is_empty(), "bundle lazy handshake must run");
+    for c in &init_calls {
+        assert!(
+            c.proof_header.is_none(),
+            "Bundle handshake leaked X-MAST-Approval-Proof on {}: {c:?}",
+            c.method
+        );
+    }
+    let tool_calls: Vec<_> = calls.iter().filter(|c| c.method == "tools/call").collect();
+    assert_eq!(tool_calls.len(), 1);
+    assert!(tool_calls[0].proof_header.is_some());
+
+    // Stored proof is immediately cleared to NULL after retry consumption.
+    let consumed = h
+        .state
+        .store
+        .get_approval_request(&ApprovalRequestId::from(approval_id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(consumed.status, ApprovalStatus::Consumed);
+    assert!(consumed.approval_proof_enc.is_none());
+}

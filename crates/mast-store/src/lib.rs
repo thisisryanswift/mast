@@ -21,7 +21,7 @@ pub use traits::{
     AdminUserPatch, AgentPatch, AgentRepo, ApprovalActionTokenRepo, ApprovalDecision,
     ApprovalDisplay, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
     AuditCutoff, AuditListFilter, AuditRepo, AuditSnapshot, BundleRepo, ChannelUpdate,
-    CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
+    ClaimedLease, CliSessionApproval, CliSessionOutcome, CredentialInvalidation, CredentialRepo,
     CredentialRotation, EventFor, GrantExpectation, GrantListFilter, GrantRepo, GrantWrite,
     InboundOAuthRepo, InviteRepo, LoginProof, MAX_POLICY_BYTES, MfaFactor, MfaRepo, NewChannel,
     NewGrant, NewService, NotificationRepo, OAuthFlowRepo, OidcRepo, PasskeyUse, PasswordChange,

@@ -275,7 +275,7 @@ pub async fn me(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json
     };
     Ok(Json(json!({
         "user": user_dto(&auth.user),
-        "passkeys": passkeys.iter().map(passkey_dto).collect::<Vec<_>>(),
+        "passkeys": passkeys.iter().map(|p| passkey_dto(p, &state.rp_id)).collect::<Vec<_>>(),
         "mfa": {
             "totp_enabled": totp_enabled,
             "recovery_codes_remaining": recovery_codes_remaining,

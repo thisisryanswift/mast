@@ -15,6 +15,7 @@ pub(crate) mod demo {
 pub mod dto;
 pub mod error;
 pub mod mfa_login;
+pub mod passkey_proof;
 pub mod routes;
 pub mod service_config;
 pub mod service_edit;
@@ -173,6 +174,14 @@ pub fn build_router_with_ui_dir(state: AppState, ui_dir: Option<UiDir>) -> Route
         .route("/approvals/stream", get(approvals::stream))
         .route("/approvals/{id}", get(approvals::get))
         .route("/approvals/{id}/decide", post(approvals::decide))
+        .route(
+            "/approvals/{id}/passkey-approve/start",
+            post(approvals::passkey_approve_start),
+        )
+        .route(
+            "/approvals/{id}/passkey-approve/finish",
+            post(approvals::passkey_approve_finish),
+        )
         .route(
             "/notifications/channels",
             get(notifications::list).post(notifications::create),

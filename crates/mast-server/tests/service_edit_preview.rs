@@ -124,6 +124,8 @@ async fn seeded(h: &mut Harness, vault_id: &str, slug: &str, kind: &str) -> Stri
             call_hash: vec![n as u8; 64],
             sanitized_args_json: "{}".into(),
             full_args_enc: None,
+            approval_mode: ApprovalMode::Any,
+            approval_proof_enc: None,
             status: ApprovalStatus::Pending,
             decision_scope: None,
             decided_by_user_id: None,

@@ -32,6 +32,7 @@ fn rule(capability: &str, effect: PolicyEffect) -> PolicyRule {
         grant_id: "grant".into(),
         capability: capability.into(),
         effect,
+        approval_mode: mast_core::ApprovalMode::Any,
         constraints_json: "{}".into(),
         priority: 100,
         created_at: 0,
@@ -774,4 +775,43 @@ fn signed_zero_predicates_match_evaluator_equality() {
         check(&[allow_pos.clone(), deny_int], &[allow_pos]),
         (Change::Same, false, vec![])
     );
+}
+
+#[test]
+fn relaxing_approval_mode_loosens_policy_while_tightening_does_not() {
+    use mast_core::ApprovalMode::{Any, Once, OncePasskey};
+    let with_mode = |mode| PolicyRule {
+        approval_mode: mode,
+        ..rule("get_a", PolicyEffect::Ask)
+    };
+    let any = with_mode(Any);
+    let once = with_mode(Once);
+    let passkey = with_mode(OncePasskey);
+
+    // Tightening any -> once -> once_passkey never loosens.
+    for (before, after) in [(&any, &once), (&once, &passkey), (&any, &passkey)] {
+        let d = diff(
+            ServiceKind::McpRemote,
+            std::slice::from_ref(before),
+            std::slice::from_ref(after),
+        );
+        assert!(!d.loosens, "{before:?} -> {after:?} must not loosen");
+    }
+
+    // Relaxing once_passkey -> once -> any loosens because Leases/promotion or non-Passkey
+    // approvals become permitted.
+    for (before, after) in [(&passkey, &once), (&once, &any), (&passkey, &any)] {
+        let d = diff(
+            ServiceKind::McpRemote,
+            std::slice::from_ref(before),
+            std::slice::from_ref(after),
+        );
+        assert!(d.loosens, "{before:?} -> {after:?} must flag loosening");
+        assert!(
+            d.rules
+                .iter()
+                .any(|r| r.change == RuleChange::Removed && r.loosens),
+            "removed stricter rule must report loosens = true"
+        );
+    }
 }

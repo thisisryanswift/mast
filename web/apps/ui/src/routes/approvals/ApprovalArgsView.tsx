@@ -1,4 +1,15 @@
-import { Component, createContext, memo, useContext, useMemo, useState, type ReactNode } from "react";
+import {
+  Component,
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import { Braces, List, ShieldCheck } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -56,6 +67,7 @@ export const ApprovalArgsView = memo(function ApprovalArgsView({
   actionable,
   loadError,
   onReload,
+  onFoldedChange,
 }: {
   args: ArgsState;
   /** `sanitized_args`. */
@@ -64,8 +76,24 @@ export const ApprovalArgsView = memo(function ApprovalArgsView({
   actionable: boolean;
   loadError: string | null;
   onReload: () => void;
+  /** Reports whether any part of the exact arguments is currently folded/hidden. */
+  onFoldedChange?: (folded: boolean) => void;
 }) {
-  if (args.status === "exact") return <ExactArgs key={args.json} args={args} />;
+  const isExact = args.status === "exact";
+  useLayoutEffect(() => {
+    if (!isExact) onFoldedChange?.(false);
+  }, [isExact, onFoldedChange]);
+
+  if (args.status === "exact") {
+    return (
+      <ExactArgs
+        key={args.json}
+        args={args}
+        actionable={actionable}
+        onFoldedChange={onFoldedChange}
+      />
+    );
+  }
 
   // While exact arguments are actively fetching, avoid flashing a scrubbed stub above disabled buttons.
   if (args.status === "omitted" && !loadError) {
@@ -121,57 +149,104 @@ export const ApprovalArgsView = memo(function ApprovalArgsView({
 });
 
 const InitialView = createContext<ReadonlySet<JsonNode>>(new Set());
+const ExpandAllContext = createContext<number>(0);
+const FoldReportContext = createContext<((id: string, hidden: boolean) => void) | null>(null);
 
-function ExactArgs({ args }: { args: Extract<ArgsState, { status: "exact" }> }) {
+function ExactArgs({
+  args,
+  actionable,
+  onFoldedChange,
+}: {
+  args: Extract<ArgsState, { status: "exact" }>;
+  actionable: boolean;
+  onFoldedChange?: (folded: boolean) => void;
+}) {
   const { json, node, warnings, onlyCommon } = args;
   const [raw, setRaw] = useState(false);
+  const [expandAllEpoch, setExpandAllEpoch] = useState(0);
+  const [hiddenFolds, setHiddenFolds] = useState<ReadonlySet<string>>(() => new Set());
+  const reportFold = useCallback((id: string, hidden: boolean) => {
+    setHiddenFolds((prev) => {
+      if (prev.has(id) === hidden) return prev;
+      const next = new Set(prev);
+      if (hidden) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+  const hasFolded = hiddenFolds.size > 0;
+  useLayoutEffect(() => {
+    onFoldedChange?.(hasFolded);
+  }, [hasFolded, onFoldedChange]);
+  useLayoutEffect(() => () => onFoldedChange?.(false), [onFoldedChange]);
+
   const initial = useMemo(() => planInitialView(node), [node]);
   return (
-    <section aria-label="Exact arguments" className="flex min-w-0 flex-col gap-1.5 sm:gap-2.5">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 sm:gap-x-3">
-        <h3 className="font-sans text-xs font-medium text-muted">Exact arguments</h3>
-        <span
-          className="inline-flex items-center gap-1 text-xs text-muted"
-          title="Verified · bound to call hash"
-        >
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-allow-ink" aria-hidden />
-          <span className="sr-only sm:not-sr-only">Verified · bound to call hash</span>
-        </span>
-        <div className="ml-auto flex items-center gap-0.5 sm:gap-1">
-          <Button size="sm" variant="ghost" className="min-h-11 px-2 md:min-h-8 sm:px-3" onClick={() => setRaw(!raw)}>
-            {raw ? <List className="h-3.5 w-3.5 shrink-0" aria-hidden /> : <Braces className="h-3.5 w-3.5 shrink-0" aria-hidden />}
-            {raw ? "Formatted" : "Raw JSON"}
-          </Button>
-          <CopyButton value={json} label="Copy" variant="ghost" className="min-h-11 px-2 md:min-h-8 sm:px-3" />
-        </div>
-      </div>
-      {warnings.length > 0 && (
-        <Alert
-          tone={onlyCommon ? "warning" : "danger"}
-          title={onlyCommon ? "Invisible characters in this call" : "Hidden or misleading content in this call"}
-        >
-          <ul className="list-disc pl-4">
-            {warnings.map((warning) => (
-              <li key={warning}>{warning}</li>
-            ))}
-          </ul>
-          <p className="mt-1">
-            {onlyCommon
-              ? "Each one is marked where it occurs. They are common in ordinary text, but can also disguise it."
-              : "Each one is marked where it occurs. Text around it may be meant to escape your notice."}
-          </p>
-        </Alert>
-      )}
-      {raw ? (
-        <RawJson text={formatJsonNode(node)} label="Exact arguments as JSON" />
-      ) : (
-        <div className="min-w-0 text-sm leading-relaxed">
-          <InitialView.Provider value={initial}>
-            <NodeView node={node} depth={0} />
-          </InitialView.Provider>
-        </div>
-      )}
-    </section>
+    <FoldReportContext.Provider value={reportFold}>
+      <ExpandAllContext.Provider value={expandAllEpoch}>
+        <section aria-label="Exact arguments" className="flex min-w-0 flex-col gap-1.5 sm:gap-2.5">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 sm:gap-x-3">
+            <h3 className="font-sans text-xs font-medium text-muted">Exact arguments</h3>
+            <span
+              className="inline-flex items-center gap-1 text-xs text-muted"
+              title="Verified · bound to call hash"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-allow-ink" aria-hidden />
+              <span className="sr-only sm:not-sr-only">Verified · bound to call hash</span>
+            </span>
+            <div className="ml-auto flex items-center gap-0.5 sm:gap-1">
+              <Button size="sm" variant="ghost" className="min-h-11 px-2 md:min-h-8 sm:px-3" onClick={() => setRaw(!raw)}>
+                {raw ? <List className="h-3.5 w-3.5 shrink-0" aria-hidden /> : <Braces className="h-3.5 w-3.5 shrink-0" aria-hidden />}
+                {raw ? "Formatted" : "Raw JSON"}
+              </Button>
+              <CopyButton value={json} label="Copy" variant="ghost" className="min-h-11 px-2 md:min-h-8 sm:px-3" />
+            </div>
+          </div>
+          {actionable && hasFolded && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-ask/60 bg-ask/10 px-3 py-2 font-sans text-xs text-ask-ink sm:text-[13px]"
+            >
+              <span>Unfold all arguments to enable approval (Deny remains available).</span>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="min-h-11 shrink-0 md:min-h-8"
+                onClick={() => setExpandAllEpoch((n) => n + 1)}
+              >
+                Expand all
+              </Button>
+            </div>
+          )}
+          {warnings.length > 0 && (
+            <Alert
+              tone={onlyCommon ? "warning" : "danger"}
+              title={onlyCommon ? "Invisible characters in this call" : "Hidden or misleading content in this call"}
+            >
+              <ul className="list-disc pl-4">
+                {warnings.map((warning) => (
+                  <li key={warning}>{warning}</li>
+                ))}
+              </ul>
+              <p className="mt-1">
+                {onlyCommon
+                  ? "Each one is marked where it occurs. They are common in ordinary text, but can also disguise it."
+                  : "Each one is marked where it occurs. Text around it may be meant to escape your notice."}
+              </p>
+            </Alert>
+          )}
+          {raw ? (
+            <RawJson text={formatJsonNode(node)} label="Exact arguments as JSON" />
+          ) : (
+            <div className="min-w-0 text-sm leading-relaxed">
+              <InitialView.Provider value={initial}>
+                <NodeView node={node} depth={0} />
+              </InitialView.Provider>
+            </div>
+          )}
+        </section>
+      </ExpandAllContext.Provider>
+    </FoldReportContext.Provider>
   );
 }
 
@@ -212,7 +287,11 @@ function needsTreeRule(node: JsonNode): boolean {
 
 function NodeView({ node, depth }: { node: JsonNode; depth: number }) {
   const initiallyOpen = useContext(InitialView).has(node);
-  const [open, setOpen] = useState(initiallyOpen);
+  const expandEpoch = useContext(ExpandAllContext);
+  const [open, setOpen] = useState(initiallyOpen || expandEpoch > 0);
+  useLayoutEffect(() => {
+    if (expandEpoch > 0) setOpen(true);
+  }, [expandEpoch]);
   if (node.type === "string") return <StringValue text={node.value} unfolded={initiallyOpen} />;
   if (node.type === "literal") {
     return <span className="font-mono text-[13px] text-accent [overflow-wrap:anywhere]">{node.raw}</span>;
@@ -363,7 +442,11 @@ function Entries({
   restFlagged: (from: number) => boolean;
   children: (to: number) => ReactNode;
 }) {
-  const [shown, setShown] = useState(PAGE_SIZE);
+  const expandEpoch = useContext(ExpandAllContext);
+  const [shown, setShown] = useState(() => (expandEpoch > 0 ? count : PAGE_SIZE));
+  useLayoutEffect(() => {
+    if (expandEpoch > 0) setShown(count);
+  }, [expandEpoch, count]);
   const rest = count - shown;
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
@@ -426,7 +509,11 @@ export function StringValue({
 }) {
   const { lines, chars, fold, shown } = useMemo(() => measure(text), [text]);
   const flagged = useMemo(() => new AnomalyCounts().add(text, singleLine).any, [text, singleLine]);
-  const [expanded, setExpanded] = useState(unfolded);
+  const expandEpoch = useContext(ExpandAllContext);
+  const [expanded, setExpanded] = useState(unfolded || expandEpoch > 0);
+  useLayoutEffect(() => {
+    if (expandEpoch > 0) setExpanded(true);
+  }, [expandEpoch]);
   const parts = useParts(text, singleLine);
   if (!text) return <Muted>Empty text</Muted>;
   if (fold < 0) return <ExactText>{parts.rendered}</ExactText>;
@@ -479,11 +566,26 @@ export function StringValue({
 
 /** Reads `text` part by part. `rest` is where the unread text begins, or `null` at the end. */
 function useParts(text: string, singleLine = false) {
+  const expandEpoch = useContext(ExpandAllContext);
   const read = (from: typeof START) => readTokens(text, from, PART_TOKENS, PART_LENGTH, singleLine);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const first = useMemo(() => read(START), [text, singleLine]);
   // Belongs to one text only: nothing of it may stay when another one takes its place.
   const [extra, setRead] = useState<{ text: string; parts: ReturnType<typeof readTokens>[] }>({ text, parts: [] });
+  useLayoutEffect(() => {
+    if (expandEpoch <= 0) return;
+    setRead((prev) => {
+      const current = prev.text === text ? [...prev.parts] : [];
+      let cursor = (current.at(-1) ?? first).next;
+      if (!cursor) return prev;
+      while (cursor) {
+        const part = readTokens(text, cursor, PART_TOKENS, PART_LENGTH, singleLine);
+        current.push(part);
+        cursor = part.next;
+      }
+      return { text, parts: current };
+    });
+  }, [expandEpoch, text, first, singleLine]);
   const more = extra.text === text ? extra.parts : [];
   const next = (more.at(-1) ?? first).next;
   const rest = next?.at ?? null;
@@ -515,6 +617,13 @@ function Fold({
   status: string;
   children: ReactNode;
 }) {
+  const foldId = useId();
+  const reportFold = useContext(FoldReportContext);
+  useLayoutEffect(() => {
+    if (!reportFold || !hidden) return;
+    reportFold(foldId, true);
+    return () => reportFold(foldId, false);
+  }, [reportFold, foldId, hidden]);
   return (
     <div
       className={`flex items-center justify-between gap-2 rounded-sm border px-2.5 py-1.5 font-sans text-xs font-normal sm:text-[13px] ${

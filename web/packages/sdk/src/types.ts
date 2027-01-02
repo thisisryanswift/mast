@@ -80,6 +80,12 @@ export type UserDto = {
 export type PasskeyDto = {
   id: string;
   label: string;
+  /** Base64url-encoded WebAuthn credential ID (no padding). */
+  credential_id?: string;
+  /** WebAuthn Relying Party ID expected in `rpIdHash`. */
+  rp_id?: string;
+  /** X.509 `SubjectPublicKeyInfo` (SPKI) PEM public key for offline proof verification. */
+  public_key_pem?: string | null;
   cose_alg: number;
   last_used_at: number | null;
   created_at: number;
@@ -301,6 +307,7 @@ export type ToolReviewFlag =
 export type RuleRef = {
   capability: string;
   effect: PolicyEffect;
+  approval_mode?: ApprovalMode;
   priority: number;
   /** Whether the rule applies only to some arguments. */
   conditional: boolean;
@@ -711,11 +718,14 @@ export type MintTokenRequest = { label: string; expires_at?: number | null };
 export type MintTokenResponse = { token: AgentTokenDto; plaintext_token: string };
 
 export type PolicyEffect = "allow" | "ask" | "deny";
+export type ApprovalMode = "any" | "once" | "once_passkey";
 export type UnknownToolAction = "deny" | "ask";
 
 type PolicyRuleFields = {
   capability: string;
   effect: PolicyEffect;
+  /** Only non-`any` when `effect === "ask"`; `"any"` if omitted. */
+  approval_mode?: ApprovalMode;
   /** An integer within ±(2^53 - 1); 100 if omitted. */
   priority?: number;
 };
@@ -744,6 +754,7 @@ export type PolicyRuleDto = {
   id: string;
   capability: string;
   effect: PolicyEffect;
+  approval_mode?: ApprovalMode;
   /** Parsed, so large integers may already be rounded. Never send this back unedited. */
   constraints: Record<string, unknown>;
   /** The constraints exactly as stored. */
@@ -927,6 +938,8 @@ export type ApprovalRequestDto = {
   integrity_error: boolean;
   /** Hidden or misleading content in the call; `null` whenever `call_args` is. */
   args_warnings: ArgsInspectionDto | null;
+  /** Snapshotted per-rule approval mode (`"any"` if omitted). */
+  approval_mode?: ApprovalMode;
   status: ApprovalStatus;
   decision_scope: DecisionScope | null;
   expires_at: number;
@@ -945,6 +958,26 @@ export type DecideResponse = {
   approval: ApprovalRequestDto;
   lease_id?: string;
   vault_unlocked?: boolean;
+};
+
+export type ApprovalProofChallengeDto = {
+  v: number;
+  domain: string;
+  aud: string;
+  approval_id: string;
+  expires_at: number;
+  capability: string;
+  call_hash: string;
+};
+export type PasskeyApproveStartResponse = {
+  challenge_id: string;
+  publicKey: JsonRequestOptions;
+  proof_challenge: ApprovalProofChallengeDto;
+};
+export type PasskeyApproveFinishRequest = {
+  challenge_id: string;
+  credential: object;
+  vault_master_password?: string;
 };
 
 export type ChannelKind = "ntfy" | "matrix" | "slack" | "webhook";

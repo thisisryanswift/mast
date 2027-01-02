@@ -6,13 +6,14 @@ use super::action_tokens::invalidate_for_approval;
 use super::audit::append_event;
 use super::authority::{require_editor, require_enabled};
 use super::grants::{insert_policy_rule, rules_of};
+use super::users::use_passkey;
 use super::{affected, exec_done, map_all, map_opt};
 use crate::error::{endpoint_changed, map_sqlx};
 use crate::rows;
 use crate::store::SqliteStore;
 use crate::traits::{
-    ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary, EventFor,
-    LeaseClaim, PendingOverview,
+    ApprovalDecision, ApprovalListFilter, ApprovalOutcome, ApprovalRepo, ApprovalSummary,
+    ClaimedLease, EventFor, LeaseClaim, PendingOverview,
 };
 
 /// Selects everything but the sealed arguments, of which it only tells the size. SQLite reads
@@ -21,6 +22,7 @@ macro_rules! select_summary {
     () => {
         "SELECT ar.id, ar.grant_id, ar.agent_id, ar.service_id, ar.approver_user_id, \
          ar.capability, ar.call_hash, ar.sanitized_args_json, NULL AS full_args_enc, \
+         ar.approval_mode, NULL AS approval_proof_enc, \
          length(ar.full_args_enc) AS sealed_bytes, ar.status, ar.decision_scope, \
          ar.decided_by_user_id, ar.decided_at, ar.consumed_at, ar.expires_at, ar.created_at, \
          ag.slug AS agent_slug, s.slug AS service_slug, v.id AS vault_id, v.slug AS vault_slug, \
@@ -152,8 +154,10 @@ async fn insert_request(
         sqlx::query(
             "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, \
                  approver_user_id, capability, call_hash, sanitized_args_json, full_args_enc, \
+                 approval_mode, approval_proof_enc, \
                  status, decision_scope, decided_by_user_id, decided_at, consumed_at, \
-                 expires_at, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 expires_at, created_at) \
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
                  WHERE EXISTS (SELECT 1 FROM services WHERE id = ? AND upstream_url IS ?)",
         )
         .bind(r.id.as_str())
@@ -165,6 +169,12 @@ async fn insert_request(
         .bind(&r.call_hash)
         .bind(&r.sanitized_args_json)
         .bind(r.full_args_enc.as_ref().map(SecretBytes::expose_secret))
+        .bind(r.approval_mode.as_str())
+        .bind(
+            r.approval_proof_enc
+                .as_ref()
+                .map(SecretBytes::expose_secret),
+        )
         .bind(r.status.as_str())
         .bind(r.decision_scope.map(|s| s.as_str()))
         .bind(r.decided_by_user_id.as_ref().map(|u| u.as_str()))
@@ -186,7 +196,7 @@ async fn insert_request(
 async fn take_lease(
     conn: &mut SqliteConnection,
     claim: LeaseClaim<'_>,
-) -> MastResult<Option<EphemeralLease>> {
+) -> MastResult<Option<ClaimedLease>> {
     let LeaseClaim {
         leases,
         token_id,
@@ -269,19 +279,36 @@ async fn take_lease(
         }
         lease.remaining_uses = Some(uses - 1);
     }
+    let approval_proof_enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT approval_proof_enc FROM approval_requests WHERE id = ?")
+            .bind(lease.approval_request_id.as_str())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx)?
+            .flatten();
     if lease.remaining_uses == Some(0) {
         exec_done(
             sqlx::query(
-                "UPDATE approval_requests SET status = 'consumed', consumed_at = ? \
-                     WHERE id = ? AND status = 'approved'",
+                "UPDATE approval_requests SET status = 'consumed', consumed_at = ?, \
+                 approval_proof_enc = NULL WHERE id = ? AND status = 'approved'",
             )
             .bind(now_ms)
             .bind(lease.approval_request_id.as_str())
             .execute(&mut *conn)
             .await,
         )?;
+    } else if approval_proof_enc.is_some() {
+        exec_done(
+            sqlx::query("UPDATE approval_requests SET approval_proof_enc = NULL WHERE id = ?")
+                .bind(lease.approval_request_id.as_str())
+                .execute(&mut *conn)
+                .await,
+        )?;
     }
-    Ok(Some(lease))
+    Ok(Some(ClaimedLease {
+        lease,
+        approval_proof_enc: approval_proof_enc.map(SecretBytes::new),
+    }))
 }
 
 #[async_trait]
@@ -464,11 +491,19 @@ impl ApprovalRepo for SqliteStore {
             audit_events,
             now_ms,
         } = decision;
-        let (status, scope, reviewed) = match &outcome {
-            ApprovalOutcome::Denied => (ApprovalStatus::Denied, None, None),
+        let (status, scope, reviewed, proof_enc) = match &outcome {
+            ApprovalOutcome::Denied => (ApprovalStatus::Denied, None, None, None),
             ApprovalOutcome::Approved {
-                scope, reviewed, ..
-            } => (ApprovalStatus::Approved, Some(*scope), Some(reviewed)),
+                scope,
+                reviewed,
+                approval_proof_enc,
+                ..
+            } => (
+                ApprovalStatus::Approved,
+                Some(*scope),
+                Some(reviewed),
+                approval_proof_enc.as_ref().map(SecretBytes::expose_secret),
+            ),
         };
         // Every early return below drops, and so rolls back, the transaction.
         let mut tx = self.begin_immediate().await?;
@@ -477,7 +512,7 @@ impl ApprovalRepo for SqliteStore {
         let decided = map_opt(
             sqlx::query(
                 "UPDATE approval_requests SET status = ?, decision_scope = ?, \
-                 decided_by_user_id = ?, decided_at = ? \
+                 decided_by_user_id = ?, decided_at = ?, approval_proof_enc = ? \
                  WHERE id = ? AND status = 'pending' AND expires_at > ? \
                    AND (? = 'denied' OR (call_hash = ? AND full_args_enc = ?)) \
                    AND EXISTS ( \
@@ -497,6 +532,7 @@ impl ApprovalRepo for SqliteStore {
             .bind(scope.map(|s| s.as_str()))
             .bind(decided_by.as_str())
             .bind(now_ms)
+            .bind(proof_enc)
             .bind(approval_id.as_str())
             .bind(checked_at)
             .bind(status.as_str())
@@ -516,6 +552,8 @@ impl ApprovalRepo for SqliteStore {
             upstream_url,
             promoted_rule,
             reviewed,
+            expected_rules,
+            passkey_use,
             ..
         } = &outcome
         {
@@ -530,7 +568,24 @@ impl ApprovalRepo for SqliteStore {
                     "lease or policy rule does not belong to the approval request".to_string(),
                 ));
             }
+            if let Some(used) = passkey_use
+                && !use_passkey(&mut tx, &decided_by, used, now_ms).await?
+            {
+                return Err(MastError::Unauthorized(
+                    "Passkey verification failed".to_string(),
+                ));
+            }
             require_active_grant(&mut tx, &decided.grant_id, checked_at).await?;
+            if let Some(expected) = expected_rules {
+                let current = rules_of(&mut tx, &decided.grant_id).await?;
+                let same =
+                    |(a, b): (&PolicyRule, &PolicyRule)| a.id == b.id && a.content() == b.content();
+                if current.len() != expected.len() || !current.iter().zip(expected).all(same) {
+                    return Err(MastError::Conflict(
+                        "Grant policy rules changed while deciding; reload and retry".to_string(),
+                    ));
+                }
+            }
             insert_lease(&mut tx, lease, upstream_url.as_deref()).await?;
             if let Some(rule) = promoted_rule {
                 promote_rule(&mut tx, rule).await?;
@@ -545,15 +600,32 @@ impl ApprovalRepo for SqliteStore {
     }
 
     async fn purge_expired_full_args(&self, now_ms: i64) -> MastResult<u64> {
-        affected(
+        let mut tx = self.begin_immediate().await?;
+        let purged_args = affected(
             sqlx::query(
-                "UPDATE approval_requests SET full_args_enc = NULL \
+                "UPDATE approval_requests SET full_args_enc = NULL, approval_proof_enc = NULL \
                  WHERE full_args_enc IS NOT NULL AND expires_at <= ?",
             )
             .bind(now_ms)
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await,
+        )?;
+        sqlx::query(
+            "UPDATE approval_requests SET approval_proof_enc = NULL \
+             WHERE approval_proof_enc IS NOT NULL AND (expires_at <= ? OR NOT EXISTS ( \
+                 SELECT 1 FROM ephemeral_leases l \
+                 WHERE l.approval_request_id = approval_requests.id \
+                   AND l.revoked_at IS NULL AND l.expires_at > ? \
+                   AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
+             ))",
         )
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(purged_args)
     }
 
     async fn create_lease(
@@ -593,38 +665,49 @@ impl ApprovalRepo for SqliteStore {
 
     async fn claim_lease(&self, claim: LeaseClaim<'_>) -> MastResult<Option<EphemeralLease>> {
         let mut tx = self.begin_immediate().await?;
-        let Some(lease) = take_lease(&mut tx, claim).await? else {
+        let Some(claimed) = take_lease(&mut tx, claim).await? else {
             return Ok(None);
         };
         tx.commit().await.map_err(map_sqlx)?;
-        Ok(Some(lease))
+        Ok(Some(claimed.lease))
     }
 
     async fn claim_lease_with_audit(
         &self,
         claim: LeaseClaim<'_>,
         audit_event: &EventFor<'_, EphemeralLease>,
-    ) -> MastResult<Option<EphemeralLease>> {
+    ) -> MastResult<Option<ClaimedLease>> {
         let mut tx = self.begin_immediate().await?;
-        let Some(lease) = take_lease(&mut tx, claim).await? else {
+        let Some(claimed) = take_lease(&mut tx, claim).await? else {
             return Ok(None);
         };
-        append_event(&mut tx, audit_event(&lease)).await?;
+        append_event(&mut tx, audit_event(&claimed.lease)).await?;
         tx.commit().await.map_err(map_sqlx)?;
-        Ok(Some(lease))
+        Ok(Some(claimed))
     }
 
     async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64> {
-        affected(
+        let mut tx = self.begin_immediate().await?;
+        let revoked = affected(
             sqlx::query(
                 "UPDATE ephemeral_leases SET revoked_at = ? \
                  WHERE grant_id = ? AND revoked_at IS NULL",
             )
             .bind(now_ms)
             .bind(grant_id.as_str())
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await,
+        )?;
+        sqlx::query(
+            "UPDATE approval_requests SET approval_proof_enc = NULL \
+             WHERE grant_id = ? AND approval_proof_enc IS NOT NULL",
         )
+        .bind(grant_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(revoked)
     }
 
     async fn revoke_leases_for_panic_lock(
@@ -648,6 +731,17 @@ impl ApprovalRepo for SqliteStore {
                      )",
                 )
                 .bind(now_ms)
+                .bind(vault_id.as_str())
+                .execute(&mut *tx)
+                .await,
+            )?;
+            exec_done(
+                sqlx::query(
+                    "UPDATE approval_requests SET approval_proof_enc = NULL \
+                     WHERE approval_proof_enc IS NOT NULL AND service_id IN ( \
+                         SELECT id FROM services WHERE vault_id = ? \
+                     )",
+                )
                 .bind(vault_id.as_str())
                 .execute(&mut *tx)
                 .await,

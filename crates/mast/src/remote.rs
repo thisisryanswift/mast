@@ -716,10 +716,12 @@ pub async fn agent_mint_token(
 // ---------------------------------------------------------------------------
 
 pub fn parse_rule_spec(raw: &str) -> Result<Value, String> {
-    let (capability, effect) = raw
-        .rsplit_once('=')
-        .ok_or_else(|| format!("invalid rule '{raw}'; expected <capability>=allow|ask|deny"))?;
-    let effect = effect.trim();
+    let (capability, spec) = raw.rsplit_once('=').ok_or_else(|| {
+        format!(
+            "invalid rule '{raw}'; expected <capability>=allow|ask|ask:once|ask:once_passkey|deny"
+        )
+    })?;
+    let spec = spec.trim();
     if capability.is_empty() {
         return Err(format!("empty capability in rule '{raw}'"));
     }
@@ -729,12 +731,23 @@ pub fn parse_rule_spec(raw: &str) -> Result<Value, String> {
             "capability in rule '{raw}' must not start or end with whitespace"
         ));
     }
-    if !matches!(effect, "allow" | "ask" | "deny") {
-        return Err(format!(
-            "invalid effect '{effect}' in rule '{raw}'; expected allow, ask, or deny"
-        ));
+    let (effect, approval_mode) = match spec {
+        "allow" => ("allow", None),
+        "deny" => ("deny", None),
+        "ask" | "ask:any" => ("ask", None),
+        "ask:once" => ("ask", Some("once")),
+        "ask:once_passkey" => ("ask", Some("once_passkey")),
+        _ => {
+            return Err(format!(
+                "invalid effect '{spec}' in rule '{raw}'; expected allow, ask, ask:once, ask:once_passkey, or deny"
+            ));
+        }
+    };
+    let mut out = json!({ "capability": capability, "effect": effect });
+    if let Some(mode) = approval_mode {
+        out["approval_mode"] = json!(mode);
     }
-    Ok(json!({ "capability": capability, "effect": effect }))
+    Ok(out)
 }
 
 pub async fn grant_list(cfg: &RemoteConfig) -> Result<(), String> {

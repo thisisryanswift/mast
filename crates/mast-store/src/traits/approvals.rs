@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use mast_core::*;
 
-use super::EventFor;
+use super::{EventFor, PasskeyUse};
 
 /// The exact call an approval was given for, as stored when it was verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,8 +67,22 @@ pub enum ApprovalOutcome {
         /// The Service endpoint the decision was made for.
         upstream_url: Option<String>,
         /// Allow rule added to the Grant unless it already has an equivalent one.
-        promoted_rule: Option<PolicyRule>,
+        promoted_rule: Option<Box<PolicyRule>>,
+        /// When set, the Grant's Policy Rules must still match this snapshot under the write lock.
+        expected_rules: Option<Vec<PolicyRule>>,
+        /// Optional ephemeral Passkey approval proof sealed with the host key.
+        approval_proof_enc: Option<SecretBytes>,
+        /// Optional verified Passkey assertion whose counter/state update commits atomically.
+        passkey_use: Option<Box<PasskeyUse>>,
     },
+}
+
+/// A Lease claimed inside `BEGIN IMMEDIATE`, paired with any single-use Passkey approval proof
+/// cleared from `approval_requests` in the same transaction.
+#[derive(Clone, Debug)]
+pub struct ClaimedLease {
+    pub lease: EphemeralLease,
+    pub approval_proof_enc: Option<SecretBytes>,
 }
 
 /// Input for [`ApprovalRepo::decide_approval_request`].
@@ -223,12 +237,12 @@ pub trait ApprovalRepo: Send + Sync {
     /// [`Self::claim_lease_with_audit`].
     async fn claim_lease(&self, claim: LeaseClaim<'_>) -> MastResult<Option<EphemeralLease>>;
     /// [`Self::claim_lease`], with the Audit Event about the call that runs on the claimed Lease
-    /// in the same transaction.
+    /// in the same transaction, returning any ephemeral Passkey approval proof cleared on claim.
     async fn claim_lease_with_audit(
         &self,
         claim: LeaseClaim<'_>,
         audit_event: &EventFor<'_, EphemeralLease>,
-    ) -> MastResult<Option<EphemeralLease>>;
+    ) -> MastResult<Option<ClaimedLease>>;
     /// Revokes all unrevoked leases on `grant_id`.
     async fn revoke_leases_for_grant(&self, grant_id: &GrantId, now_ms: i64) -> MastResult<u64>;
     /// The stored half of a Panic Lock: revokes all unrevoked leases on any Grant targeting a

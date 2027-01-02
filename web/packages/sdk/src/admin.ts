@@ -200,6 +200,18 @@ export class MastAdminClient {
   listApprovals(status?: T.ApprovalStatus, page: T.ApprovalListOptions = {}) {
     return this.#get<T.ApprovalListResponse>(`/approvals${queryString({ status, ...page })}`);
   }
+  getApproval(id: string) {
+    return this.#get<{ approval: T.ApprovalRequestDto }>(`/approvals/${enc(id)}`);
+  }
+  decideApproval(id: string, b: T.DecideRequest) {
+    return this.#post<T.DecideResponse>(`/approvals/${enc(id)}/decide`, b);
+  }
+  passkeyApproveStart(id: string) {
+    return this.#post<T.PasskeyApproveStartResponse>(`/approvals/${enc(id)}/passkey-approve/start`);
+  }
+  passkeyApproveFinish(id: string, b: T.PasskeyApproveFinishRequest) {
+    return this.#post<T.DecideResponse>(`/approvals/${enc(id)}/passkey-approve/finish`, b);
+  }
   listChannels() {
     return this.#get<{ channels: T.NotificationChannelDto[] }>("/notifications/channels");
   }

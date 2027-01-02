@@ -187,21 +187,30 @@ async fn apply_login_proof(
         }
         // The serialized Passkey includes its sign counter and backup state, so this refuses an
         // assertion that was verified against older ones.
-        LoginProof::Passkey { used, .. } => affected(
-            sqlx::query(
-                "UPDATE user_passkeys SET passkey_json = ?, last_used_at = ? \
-                 WHERE id = ? AND user_id = ? AND passkey_json = ?",
-            )
-            .bind(&used.next_json)
-            .bind(s.created_at)
-            .bind(used.id.as_str())
-            .bind(user.id.as_str())
-            .bind(&used.previous_json)
-            .execute(conn)
-            .await,
-        )
-        .map(|n| n > 0),
+        LoginProof::Passkey { used, .. } => use_passkey(conn, &user.id, used, s.created_at).await,
     }
+}
+
+pub(super) async fn use_passkey(
+    conn: &mut SqliteConnection,
+    user_id: &UserId,
+    used: &crate::traits::PasskeyUse,
+    now_ms: i64,
+) -> MastResult<bool> {
+    affected(
+        sqlx::query(
+            "UPDATE user_passkeys SET passkey_json = ?, last_used_at = ? \
+             WHERE id = ? AND user_id = ? AND passkey_json = ?",
+        )
+        .bind(&used.next_json)
+        .bind(now_ms)
+        .bind(used.id.as_str())
+        .bind(user_id.as_str())
+        .bind(&used.previous_json)
+        .execute(conn)
+        .await,
+    )
+    .map(|n| n > 0)
 }
 
 #[async_trait]

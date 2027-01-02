@@ -28,6 +28,7 @@ fn rule(id: &str, effect: PolicyEffect) -> PolicyRule {
         grant_id: "grant".into(),
         capability: id.into(),
         effect,
+        approval_mode: mast_core::ApprovalMode::Any,
         constraints_json: "{}".into(),
         priority: 100,
         created_at: 0,
@@ -554,4 +555,71 @@ fn constraints_may_not_hold_numbers_that_would_be_rounded() {
             assert!(!error.contains(number), "{error}");
         }
     }
+}
+
+#[test]
+fn equal_priority_ask_rules_prefer_stricter_approval_mode_and_effective_ask_mode_agrees() {
+    use mast_core::ApprovalMode;
+    let grant = Grant {
+        unknown_tool_action: UnknownToolAction::Ask,
+        ..grant()
+    };
+    let args = json!({"zone": "example.com"});
+    let ask_any = PolicyRule {
+        capability: "list_*".into(),
+        approval_mode: ApprovalMode::Any,
+        ..rule("a_any", PolicyEffect::Ask)
+    };
+    let ask_once = PolicyRule {
+        capability: "*_read".into(),
+        approval_mode: ApprovalMode::Once,
+        ..rule("z_once", PolicyEffect::Ask)
+    };
+    let ask_passkey = PolicyRule {
+        capability: "*".into(),
+        approval_mode: ApprovalMode::OncePasskey,
+        ..rule("m_passkey", PolicyEffect::Ask)
+    };
+
+    for rules in [
+        vec![ask_any.clone(), ask_once.clone()],
+        vec![ask_once.clone(), ask_any.clone()],
+    ] {
+        assert!(matches!(
+            decide(Some(&grant), &rules, None, &args),
+            PolicyDecision::Ask {
+                matched_rule_id: Some(id),
+                approval_mode: ApprovalMode::Once,
+                ..
+            } if id.as_str() == "z_once"
+        ));
+        assert_eq!(
+            effective_ask_mode(&grant, &rules, "list_read", &args, NOW),
+            ApprovalMode::Once
+        );
+    }
+
+    for rules in [
+        vec![ask_any.clone(), ask_once.clone(), ask_passkey.clone()],
+        vec![ask_passkey.clone(), ask_once, ask_any],
+    ] {
+        assert!(matches!(
+            decide(Some(&grant), &rules, None, &args),
+            PolicyDecision::Ask {
+                matched_rule_id: Some(id),
+                approval_mode: ApprovalMode::OncePasskey,
+                ..
+            } if id.as_str() == "m_passkey"
+        ));
+        assert_eq!(
+            effective_ask_mode(&grant, &rules, "list_read", &args, NOW),
+            ApprovalMode::OncePasskey
+        );
+    }
+
+    // Fallback unknown_tool_action = Ask defaults to ApprovalMode::Any.
+    assert_eq!(
+        effective_ask_mode(&grant, &[], "unlisted_tool", &args, NOW),
+        ApprovalMode::Any
+    );
 }

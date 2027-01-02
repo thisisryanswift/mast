@@ -84,6 +84,12 @@ type PasskeyDto = {
   id: string;
   label: string;
   cose_alg: number;
+  /** Unpadded base64url WebAuthn credential ID, matching `credential_id` in `X-MAST-Approval-Proof` (§16). */
+  credential_id: string;
+  /** MAST's configured WebAuthn Relying Party ID (whose SHA-256 equals `authenticatorData[0..32]`). */
+  rp_id: string;
+  /** RFC 7468 X.509 `SubjectPublicKeyInfo` (SPKI) PEM public key for independent offline verification (§16). */
+  public_key_pem: string;
   last_used_at: number | null;
   created_at: number;
 };
@@ -306,6 +312,7 @@ type ToolPresetDto = {
 type RuleRef = {
   capability: string;
   effect: "allow" | "ask" | "deny";
+  approval_mode?: "once" | "once_passkey"; // omitted when "any"
   priority: number;
   conditional: boolean; // applies only to some arguments
   pattern: boolean;     // can match more than one name
@@ -478,9 +485,14 @@ type AgentDto = {
   created_at: number;
 };
 
+type ApprovalMode = "any" | "once" | "once_passkey";
+
 type PolicyRuleInput = {
   capability: string;
   effect: "allow" | "ask" | "deny";
+  /** Allowed only on `ask` rules (default `"any"`). Non-`"any"` on `allow` or `deny`, or any
+      unknown value, is refused with `422 validation_error` (`details.rule_index`). */
+  approval_mode?: ApprovalMode;
   /** At most one of the three. */
   constraints?: Record<string, unknown>;
   /** The same object as JSON text. Use it for constraints a User edited: a JavaScript number
@@ -496,6 +508,7 @@ type PolicyRuleDto = {
   id: string;
   capability: string;
   effect: "allow" | "ask" | "deny";
+  approval_mode: ApprovalMode; // always "any" on allow and deny rules
   constraints: Record<string, unknown>;
   constraints_json: string; // exactly as stored
   priority: number;
@@ -527,7 +540,7 @@ type GrantDto = {
 };
 ```
 
-**Precedence:** an explicit `deny` beats `allow`, which beats `ask`, whatever the priority or how specific the pattern is. `priority` only breaks ties within one effect. Adding an exact `allow` next to a `*` = `ask` rule therefore loosens the Grant, and an exact `ask` next to a `*` = `allow` rule has no effect.
+**Precedence:** an explicit `deny` beats `allow`, which beats `ask`, whatever the priority or how specific the pattern is. `priority` only breaks ties within one effect; among equal-priority `ask` rules, a stricter `approval_mode` wins (`once_passkey > once > any`), then rule `id`. Adding an exact `allow` next to a `*` = `ask` rule therefore loosens the Grant, an exact `ask` next to a `*` = `allow` rule has no effect, and relaxing an `ask` rule's `approval_mode` (`once_passkey → once` or `once → any`) is flagged as `loosens: true` by `policy-preview`.
 
 **Patterns:** `*` stops at `/` and `**` does not. `GET /*` matches `GET /v1` but not `GET /v1/items`; use `GET /**`.
 
@@ -548,6 +561,19 @@ type GrantDto = {
   }
   ```
   Response `200 OK`: `{ "approval": ApprovalRequestDto, "lease_id"?: string, "vault_unlocked"?: boolean }`
+  - Enforces the **stricter** of the `ApprovalRequest`'s snapshotted `approval_mode` and the current matching `Policy Rule`'s `approval_mode` (`once_passkey > once > any`, rechecked under `BEGIN IMMEDIATE`).
+  - When the effective mode is `once` or `once_passkey`, `approve_lease` and `promote_allow` are refused with `403 forbidden`.
+  - When the effective mode is `once_passkey`, `approve_once` on `/decide` (the 60-second session step-up path) is also refused with `403 forbidden`; use `/passkey-approve/start` and `/passkey-approve/finish` below. `deny` always remains available without step-up.
+- `POST /api/v1/approvals/:id/passkey-approve/start` (authenticated session + CSRF + Vault approver RBAC)
+  Response `200 OK` (`Cache-Control: private, no-store`):
+  `{ "challenge_id": string, "publicKey": PublicKeyCredentialRequestOptions, "proof_challenge": ApprovalProofChallengeDto }`
+  - Builds a single-use WebAuthn assertion request (`userVerification: "required"`) whose `publicKey.challenge` is the unpadded base64url `SHA-256` of the canonical `mast.approval-proof.v1` JSON (§16).
+  - Errors: `409 conflict` (already decided/expired, or exact arguments unavailable), `403 forbidden` (Grant inactive or `service_disabled`), `422 validation_error` (no Passkeys registered for the approving User).
+- `POST /api/v1/approvals/:id/passkey-approve/finish` (authenticated session + CSRF + Vault approver RBAC)
+  Body: `{ "challenge_id": string, "credential": PublicKeyCredential, "vault_master_password"?: string }`
+  Response `200 OK` (`Cache-Control: private, no-store`): `{ "approval": ApprovalRequestDto, "lease_id": string, "vault_unlocked"?: boolean }`
+  - Directly verifies the WebAuthn assertion (`type == "webauthn.get"`, deterministic challenge match, exact allowed `origin`, `rpIdHash`, `UP=1`, `UV=1`, registered credential belonging to the approving User, monotonic `signCount`, and COSE cryptographic signature), seals the `X-MAST-Approval-Proof` wire envelope ephemerally under the host key, and commits the Passkey counter update, single-use `Lease`, and `approval.decided` (`via: "passkey_proof"`) `Audit Event` in one `BEGIN IMMEDIATE` transaction (see §16).
+  - Errors: `401 unauthorized` (invalid/expired/replayed `challenge_id`, missing `UV=1`, origin/RP/challenge/signature mismatch, or deleted/concurrently-used Passkey), `423 vault_locked` / `403 forbidden` (locked Vault without valid `vault_master_password`), `409 conflict` (concurrently decided/expired or Service/rule revision changed).
 - **Exact arguments (`call_args`):** only an `owner` / `editor` of the Service's Vault can read an Approval Request, and so its arguments. All of these responses carry `Cache-Control: private, no-store`.
   - Returned by `GET /api/v1/approvals/:id`, by `decide`, and for `pending` requests in `GET /api/v1/approvals` unless `view=summary`. One list opens at most 15 MB of sealed data (about 4 MiB of arguments), counting requests that fail their check; further requests have `call_args: null` with `full_args_available: true`, and can be read one by one.
   - `capability` is part of the exact call, too: a resource is read by its whole URI. It is exact whenever `call_args` is there. Otherwise, and always in `safe_capability`, it has the safe form of §12, which is all that is stored outside of the encrypted call.
@@ -596,6 +622,7 @@ type ApprovalRequestDto = {
   full_args_available: boolean; // GET /approvals/:id returns them
   integrity_error: boolean; // stored, but not what the call hash covers
   args_warnings: ArgsInspectionDto | null; // null whenever call_args is
+  approval_mode: "any" | "once" | "once_passkey";
   status: "pending" | "approved" | "denied" | "expired" | "consumed";
   decision_scope: "once" | "lease" | "promote_allow" | null;
   expires_at: number;
@@ -714,6 +741,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   - MAST asks for `Accept-Encoding: identity` and refuses any other `Content-Encoding` with `502`.
 - **Event streams** (`GET`, Streamable HTTP and legacy SSE): tools, resources, resource templates and prompts the Agent may not use are removed from every message, using the Policy Rules in effect when it arrives. Before every message, MAST checks again that the token the stream was opened with is valid, that the Grant and Service are active and unchanged, and that the Vault is unlocked; otherwise the stream ends. Messages on a stream do not postpone the Vault's auto-lock. A batched or unreadable message ends the stream, and a `GET` answered with another content type is a `502`.
 - **Bundles** repeat a call in a new upstream session only after a `404` for a session the upstream issued, never after `400` or without a session, so a call cannot run twice.
+- **Approval proof header isolation (`X-MAST-Approval-Proof`):** MAST unconditionally strips any downstream Agent-supplied `X-MAST-Approval-Proof` header at gateway entry (and across `/proxy/...` and the CONNECT MITM proxy in §8). When a single-use `Lease` created via `passkey-approve/finish` is consumed, MAST attaches `X-MAST-Approval-Proof` on that single upstream `tools/call` HTTP request only (never on `initialize`, `notifications/initialized`, or subsequent calls) after verifying `proof.aud` matches the upstream's RFC 6454 ASCII origin and `proof.expires_at > now_ms` (§16).
 
 ---
 
@@ -929,8 +957,8 @@ type VaultMemberDto = {
 - **Opt-in quick actions (`allow_quick_actions`):**
   - `POST /api/v1/notifications/channels` with `kind: "ntfy"` accepts `config.allow_quick_actions?: boolean` (a JSON boolean inside `config`, default `false`; ignored for other kinds). It is stored inside the encrypted channel config and returned as the top-level `NotificationChannelDto.allow_quick_actions`.
   - When enabled, each Approval Request alert on that channel carries an ntfy `Actions` header:
-    - Vault unlocked and the whole call shown: `Approve Once`, `Deny`, and an `Inspect` link to the review page.
-    - If the alert does not show the whole call (`preview_truncated`) or the call has hidden characters (`has_hidden_chars`): `Deny` and `Inspect` only. No `approve_once` token is minted.
+    - Vault unlocked, `approval_mode` is `any` or `once`, and the whole call shown: `Approve Once`, `Deny`, and an `Inspect` link to the review page.
+    - Effective `approval_mode == "once_passkey"`, or the alert does not show the whole call (`preview_truncated`), or the call has hidden characters (`has_hidden_chars`): `Deny` and `Inspect` only. No `approve_once` token is minted.
     - Vault locked, by its policy or by hand: `Deny` and an `Unlock & Approve` link only. No `approve_once` token is minted.
   - Alerts of every kind describe the call with at most 200 characters of its `sanitized_args` and a safe form of its capability: resources are reduced to `resource:<scheme>://<host>/[redacted]` (only the scheme unless it is `http` or `https` with a valid host of at most 100 characters), names that look like a credential are `[REDACTED]`, and names that are longer than 128 characters or contain anything but letters, digits and `_-./:` become `[unusual name: 23 chars]`. Audit Events use the same form. No alert is sent for a request that expired before it could go out. `preview_truncated` is `true` whenever this differs from the exact call in any way. ntfy, Slack and Matrix alerts say so if `preview_truncated` or `has_hidden_chars` is set; webhooks receive both as booleans in `approval`.
   - `approve_lease` and `promote_allow` are never available as quick actions. `POST /api/v1/notifications/channels/:id/test` never sends action buttons.
@@ -941,12 +969,12 @@ type VaultMemberDto = {
   Response `200 OK`: `{ "approval": DecisionReceiptDto, "lease_id"?: string }` (`lease_id` only for `approve_once`)
   `DecisionReceiptDto` has only `id`, `grant_id`, `agent_id`, `service_id`, `status`, `decision_scope`, `expires_at`, `created_at` and `decided_at`: anyone who can read the alert can redeem its tokens, and learns nothing more about the call.
   - `401 unauthorized`: missing, malformed, unknown, used, invalidated, or expired token, or its User is disabled.
-  - `403 forbidden`: the User is no longer an `owner` / `editor` of the Vault, or the Grant is no longer active.
+  - `403 forbidden`: the User is no longer an `owner` / `editor` of the Vault, the Grant is no longer active, or `approve_once` targets an Approval Request whose effective `approval_mode` is `once_passkey`.
   - `409 conflict`: the Approval Request was already decided or expired, or `approve_once` on one without verified exact arguments.
   - `423 vault_locked`: `approve_once` on a Vault that was locked after the alert was sent.
   - A token is spent on its first use even if the decision is then refused; the review page (and, after `423`, the `Deny` button) still works.
   - Any decision, from the UI or a button, invalidates every other token of that Approval Request in the same transaction.
-  - Audit: refusals are `approval.quick_decide_denied`. `approval.decided` metadata now includes `"via": "session" | "quick_action"`.
+  - Audit: refusals are `approval.quick_decide_denied`. `approval.decided` metadata now includes `"via": "session" | "quick_action" | "passkey_proof"`.
 
 - `POST /api/v1/auth/change-password` (session + CSRF + step-up required)
   Body: `{ "current_password": string, "new_password": string }`
@@ -1086,3 +1114,154 @@ type VaultMemberDto = {
 - **Session file.** Sessions are kept per server URL in `$XDG_STATE_HOME/mast/sessions.json` (default `~/.local/state/mast/sessions.json`; `MAST_SESSION_FILE` overrides the path), with mode `0600` in a `0700` directory. For reading and for writing, `mast` refuses a file or directory that is a symbolic link, belongs to someone else, or that others can access. No earlier part of the path may be a symbolic link either, except those root placed directly in `/`, or a directory in which anyone can replace entries.
 - **Which session.** Remote commands use, in this order: the session in `MAST_SESSION_COOKIE`; the cached session for the URL; a login with `MAST_USERNAME` and `MAST_PASSWORD` that lasts for one command. `--fresh-login` goes straight to the last. `MAST_SESSION_COOKIE` needs `MAST_SESSION_URL`, the server it is for, and is an error for any other (a trailing slash makes no difference). If a username is given, a session of another User is never used. A selection that is set but blank or malformed is an error, never treated as absent.
 - **Renewal.** A reused session is not logged out. If its step-up has expired, `mast` asks for the TOTP code or password (or takes it from the environment), or says which `mast login` to run. If the server no longer accepts it at the start of a command, `mast` forgets it and falls back to the username and password, if given. If it ends during a command, `mast` forgets it and stops without repeating anything.
+
+---
+
+## 16. Per-Rule Approval Modes, Unfold-to-Approve & Offline-Verifiable Passkey Approval Proofs (`X-MAST-Approval-Proof`)
+
+### Approval Modes (`any` | `once` | `once_passkey`)
+- Every `ask` `Policy Rule` carries `approval_mode: "any" | "once" | "once_passkey"` (default `"any"`). Supplying a non-`"any"` mode on an `allow` or `deny` rule, or an unrecognized mode string, fails closed with `422 validation_error`.
+- CLI flags & manifests: `mast grant set --rule '<cap>=ask:once'` / `'<cap>=ask:once_passkey'` and `approval_mode: once | once_passkey` on `ask` rule entries in `mast apply` manifests.
+- At `Approval Request` creation, MAST snapshots the matching rule's `approval_mode`. At decision time, MAST enforces `max(snapshot_mode, current_rule_mode)` (`once_passkey > once > any`) inside the `BEGIN IMMEDIATE` decision transaction:
+  - `any`: permits `approve_once`, `approve_lease`, `promote_allow`, and `deny`.
+  - `once`: permits `approve_once` and `deny` only (`approve_lease` and `promote_allow` return `403 forbidden`; the Web UI omits Lease, Promote, and mobile `More` controls).
+  - `once_passkey`: permits `deny` and fresh per-request WebAuthn Passkey approval (`/passkey-approve/start` → `/passkey-approve/finish`) only. Suppresses `approve_once` quick-action tokens, refuses `quick-decide` approvals (`403 forbidden`), and refuses the 60-second session step-up window on `/decide` (`403 forbidden`).
+- **Web UI Unfold-to-Approve Gate:** Whenever any portion of an `Approval Request`'s exact arguments (`call_args`) is folded in `ApprovalArgsView` (long strings, closed nested objects/arrays, paginated arrays, or multi-part text/JSON), all granting actions (`Approve Once`, `Approve with Passkey`, `Lease`, `Promote to Allow`) remain disabled with an inline status banner and an **Expand all** control (`>= 44px` mobile touch target), while **Deny** remains enabled at all times.
+
+### Canonical `call_hash` Construction (`mast-call-v2`)
+For an MCP tool call on a `Service`, `call_hash` is the 128-character lowercase hexadecimal `SHA-512` digest of:
+```text
+"mast-call-v2\0" || utf8(agent_id) || "\0" || utf8(service_id) || "\0" || utf8(capability) || "\0" || utf8(canonical_call_args_json)
+```
+where `canonical_call_args_json` serializes the JSON arguments object with:
+- Object keys sorted lexicographically by UTF-8 byte order (or UTF-16 code units for ASCII keys), with no insignificant whitespace;
+- Strings escaped per RFC 8259 (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and lowercase `\u00xx` for other control characters `< U+0020`);
+- Exact numeric distinction preserved between integer `0`, positive float `0.0`, and negative float `-0.0` (so `-0.0` serializes as `"-0.0"` rather than `"0"`).
+
+### Deterministic WebAuthn Challenge (`mast.approval-proof.v1`)
+`POST /api/v1/approvals/:id/passkey-approve/start` constructs the canonical challenge JSON object with keys in exact RFC 8785 (UTF-16 code-unit) sorted order and no whitespace:
+```json
+{"approval_id":"<ulid>","aud":"<upstream_origin>","call_hash":"<sha512_hex>","capability":"<tool_name>","domain":"mast.approval-proof.v1","expires_at":<unix_ms>,"v":1}
+```
+- `aud` is the `Service`'s `upstream_url` RFC 6454 ASCII origin (`scheme://host` or `scheme://host:non_default_port`, e.g. `https://dns-mcp.example.com` or `https://treasury.example.com:8444`), preventing cross-service or cross-host forwarding.
+- `expires_at` is a short-lived Unix millisecond timestamp (`now_ms + 60_000`), bounding single-use execution and retry windows.
+- The 32-byte WebAuthn challenge passed to `navigator.credentials.get` is `SHA-256(utf8(canonical_challenge_json))`, appearing as unpadded base64url in `clientDataJSON.challenge`.
+
+### Ephemeral Lifecycle & `X-MAST-Approval-Proof` Wire Header
+- Upon `POST /api/v1/approvals/:id/passkey-approve/finish`, MAST encrypts the verified proof envelope under the in-memory 256-bit host key (`XChaCha20-Poly1305`, `suite_id = "xchacha20poly1305-v1"`, AAD bound to `approval_id` + `call_hash`) in `approval_requests.approval_proof_enc`.
+- When the Agent's held request (or immediate retry) claims the single-use `Lease` inside `claim_lease_with_audit` (`BEGIN IMMEDIATE`), MAST reads and clears `approval_requests.approval_proof_enc = NULL` atomically in the same transaction (and also clears any unconsumed proof on Lease revocation, Panic Lock, Service endpoint edit, Agent disable, or `expires_at` sweep). Proofs are never retained at rest.
+- MAST attaches `X-MAST-Approval-Proof: <base64url_no_pad(utf8(envelope_json))>` on that single upstream MCP `tools/call` HTTP request, where `envelope_json` carries:
+```ts
+type ApprovalProofEnvelope = {
+  v: 1;
+  domain: "mast.approval-proof.v1";
+  aud: string;
+  approval_id: string;
+  expires_at: number;
+  capability: string;
+  call_hash: string;          // 128-char lowercase hex SHA-512
+  credential_id: string;      // unpadded base64url
+  authenticator_data: string; // unpadded base64url raw WebAuthn authenticatorData bytes
+  client_data_json: string;   // unpadded base64url raw WebAuthn clientDataJSON UTF-8 bytes
+  signature: string;          // unpadded base64url signature over authenticatorData || SHA-256(clientDataJSON)
+};
+```
+
+### Independent Offline Upstream Verification Algorithm
+An upstream MCP server configured with trusted `(credential_id, rp_id, allowed_mast_origins, public_key_pem)` exported from `GET /api/v1/auth/me` (or `/account` → **Passkeys → Verification key**) verifies an incoming `tools/call` request completely offline without contacting MAST:
+1. Base64url-decode `X-MAST-Approval-Proof` and parse the JSON envelope. Reject unless `v === 1` and `domain === "mast.approval-proof.v1"`.
+2. Check `aud === expected_upstream_origin`, `now_ms < expires_at`, and `capability === rpc.params.name`.
+3. Recompute `call_hash` from `(agent_id, service_id, rpc.params.name, rpc.params.arguments)` (or bind `(agent_id, service_id)` per upstream route/token) and require exact match with `proof.call_hash`.
+4. Rebuild the RFC 8785 canonical challenge JSON string `{"approval_id":...,"aud":...,"call_hash":...,"capability":...,"domain":"mast.approval-proof.v1","expires_at":...,"v":1}` and compute `expected_challenge = base64url_no_pad(SHA-256(utf8(canonical_challenge_json)))`.
+5. Base64url-decode `client_data_json`, parse as UTF-8 JSON, and require `type === "webauthn.get"`, `crossOrigin !== true`, `origin` in `allowed_mast_origins`, and `challenge === expected_challenge`.
+6. Base64url-decode `authenticator_data` (must be `>= 37` bytes), require `authenticator_data[0..32] === SHA-256(utf8(rp_id))`, require `(authenticator_data[32] & 0x01) !== 0` (`UP=1`), and require `(authenticator_data[32] & 0x04) !== 0` (`UV=1`).
+7. Look up the registered SPKI PEM `public_key_pem` for `proof.credential_id` and verify `base64url_decode(signature)` over `authenticator_data || SHA-256(client_data_json_bytes)` (e.g., ECDSA P-256 SHA-256 ASN.1 DER for COSE `alg: -7`).
+8. Record `proof.approval_id` in a bounded replay cache until `proof.expires_at` and reject any duplicate `approval_id`.
+
+### Concrete Test Vectors
+
+#### Test Vector 1 — Standard MCP Tool Call (`delete_dns_record`)
+- **Passkey Verification Parameters (`/api/v1/auth/me`):**
+  - `rp_id`: `mast.example.com`
+  - Allowed MAST WebAuthn `origin`: `https://mast.example.com`
+  - `credential_id`: `bWFzdC1kb2MtdmVjdG9yLWNyZWQtMDE`
+  - `public_key_pem`:
+    ```pem
+    -----BEGIN PUBLIC KEY-----
+    MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEI5mHlPTAf7Qbetm2JwLrUDctXhso
+    H4hzdJ9qD+6noDLZ+wrTXMlJYiSRkpTXSYt4o/9tRqvDoxFrwp564VjgMw==
+    -----END PUBLIC KEY-----
+    ```
+- **Exact Call Inputs:**
+  - `agent_id`: `01J8Z4K7R0AGENT00000000001`
+  - `service_id`: `01J8Z4K7R0SERVC00000000001`
+  - `approval_id`: `01J8Z4K7R0APPRV00000000001`
+  - `aud`: `https://dns-mcp.example.com`
+  - `expires_at`: `1767225660000`
+  - `capability`: `delete_dns_record`
+  - `canonical_call_args_json`: `{"dry_run":false,"record_id":42,"zone":"example.com"}`
+- **Derived Digests & Challenge:**
+  - `call_hash`: `a6b37ea4e055d8a75b249f06faee05749b60d1a39353f001a2576b8c31908a703cbe286b9f084e96e5d8828ef4b11b26e2cb2faa0299c87e158fe1e1b73cd8d6`
+  - Canonical challenge JSON:
+    `{"approval_id":"01J8Z4K7R0APPRV00000000001","aud":"https://dns-mcp.example.com","call_hash":"a6b37ea4e055d8a75b249f06faee05749b60d1a39353f001a2576b8c31908a703cbe286b9f084e96e5d8828ef4b11b26e2cb2faa0299c87e158fe1e1b73cd8d6","capability":"delete_dns_record","domain":"mast.approval-proof.v1","expires_at":1767225660000,"v":1}`
+  - WebAuthn `challenge` (base64url `SHA-256`): `GPbogvaSSOYDLG4M5SJOYmJTVfuuLXK4f9Jn9SxVa_g`
+- **`X-MAST-Approval-Proof` Header Value** *(wrapped across lines for readability; concatenate without whitespace)*:
+  ```text
+  eyJhcHByb3ZhbF9pZCI6IjAxSjhaNEs3UjBBUFBSVjAwMDAwMDAwMDAxIiwiYXVkIjoiaHR0cHM6
+  Ly9kbnMtbWNwLmV4YW1wbGUuY29tIiwiYXV0aGVudGljYXRvcl9kYXRhIjoiUHBlWHRwLU55STJz
+  V3hFTmhEOGF3QS1KM3NKYlBEVlczeVZlVWEzMVh1Y0ZBQUFBQnciLCJjYWxsX2hhc2giOiJhNmIz
+  N2VhNGUwNTVkOGE3NWIyNDlmMDZmYWVlMDU3NDliNjBkMWEzOTM1M2YwMDFhMjU3NmI4YzMxOTA4
+  YTcwM2NiZTI4NmI5ZjA4NGU5NmU1ZDg4MjhlZjRiMTFiMjZlMmNiMmZhYTAyOTljODdlMTU4ZmUx
+  ZTFiNzNjZDhkNiIsImNhcGFiaWxpdHkiOiJkZWxldGVfZG5zX3JlY29yZCIsImNsaWVudF9kYXRh
+  X2pzb24iOiJleUowZVhCbElqb2lkMlZpWVhWMGFHNHVaMlYwSWl3aVkyaGhiR3hsYm1kbElqb2lS
+  MUJpYjJkMllWTlRUMWxFVEVjMFRUVlRTazlaYlVwVVZtWjFkVXhZU3pSbU9VcHVPVk40Vm1GZlp5
+  SXNJbTl5YVdkcGJpSTZJbWgwZEhCek9pOHZiV0Z6ZEM1bGVHRnRjR3hsTG1OdmJTSXNJbU55YjNO
+  elQzSnBaMmx1SWpwbVlXeHpaWDAiLCJjcmVkZW50aWFsX2lkIjoiYldGemRDMWtiMk10ZG1WamRH
+  OXlMV055WldRdE1ERSIsImRvbWFpbiI6Im1hc3QuYXBwcm92YWwtcHJvb2YudjEiLCJleHBpcmVz
+  X2F0IjoxNzY3MjI1NjYwMDAwLCJzaWduYXR1cmUiOiJNRVVDSVFESTVCZXAwYlpHUzdfbnhicU9r
+  cUVlazlLTW9fT01Ub25vNjNfak1fV1QzZ0lnQVkwOTd6MmRhTTBWRHloOElyOFh1UWR2bmptZlk5
+  aHZ4VktHUENYRHdBcyIsInYiOjF9
+  ```
+
+#### Test Vector 2 — Nested Arguments, `-0.0` Preservation & Non-Default Port Origin (`wire_transfer`)
+- **Passkey Verification Parameters (`/api/v1/auth/me`):**
+  - `rp_id`: `localhost`
+  - Allowed MAST WebAuthn `origin`: `http://localhost:8443`
+  - `credential_id`: `bWFzdC1kb2MtdmVjdG9yLWNyZWQtMDI`
+  - `public_key_pem`:
+    ```pem
+    -----BEGIN PUBLIC KEY-----
+    MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9sVUHAQfGpFZ0wUR3La6wy/P+fIY
+    e55v2KF5+jpzD8ZEk1uV0APaS/zoA+oNgx4qteFm2TZqIgQDBosoeU5KGQ==
+    -----END PUBLIC KEY-----
+    ```
+- **Exact Call Inputs:**
+  - `agent_id`: `01J8Z4K7R0AGENT00000000002`
+  - `service_id`: `01J8Z4K7R0SERVC00000000002`
+  - `approval_id`: `01J8Z4K7R0APPRV00000000002`
+  - `aud`: `https://treasury.example.com:8444`
+  - `expires_at`: `1767225720000`
+  - `capability`: `wire_transfer`
+  - `canonical_call_args_json`: `{"amount_cents":250000,"currency":"USD","memo":"Q1 invoice #104","recipients":[{"account":"acct_99","share":-0.0}]}`
+- **Derived Digests & Challenge:**
+  - `call_hash`: `f91c55b14f9bbaa4b70496e11aa17e28b969d41d644d6a055c834f465c3e278db5bc489dd3692a73e7da336dcb71b0ba254a0f6904c3cccbec72eee517335aa3`
+  - Canonical challenge JSON:
+    `{"approval_id":"01J8Z4K7R0APPRV00000000002","aud":"https://treasury.example.com:8444","call_hash":"f91c55b14f9bbaa4b70496e11aa17e28b969d41d644d6a055c834f465c3e278db5bc489dd3692a73e7da336dcb71b0ba254a0f6904c3cccbec72eee517335aa3","capability":"wire_transfer","domain":"mast.approval-proof.v1","expires_at":1767225720000,"v":1}`
+  - WebAuthn `challenge` (base64url `SHA-256`): `iUHMps8o4oAt7oUs4G0u7QEBSNkLuOO1_eV_Gwz6Z68`
+- **`X-MAST-Approval-Proof` Header Value** *(wrapped across lines for readability; concatenate without whitespace)*:
+  ```text
+  eyJhcHByb3ZhbF9pZCI6IjAxSjhaNEs3UjBBUFBSVjAwMDAwMDAwMDAyIiwiYXVkIjoiaHR0cHM6
+  Ly90cmVhc3VyeS5leGFtcGxlLmNvbTo4NDQ0IiwiYXV0aGVudGljYXRvcl9kYXRhIjoiU1pZTjVZ
+  Z09qR2gwTkJjUFpIWmdXNF9rcnJtaWhqTEhtVnp6dW9NZGwyTUZBQUFBQVEiLCJjYWxsX2hhc2gi
+  OiJmOTFjNTViMTRmOWJiYWE0YjcwNDk2ZTExYWExN2UyOGI5NjlkNDFkNjQ0ZDZhMDU1YzgzNGY0
+  NjVjM2UyNzhkYjViYzQ4OWRkMzY5MmE3M2U3ZGEzMzZkY2I3MWIwYmEyNTRhMGY2OTA0YzNjY2Ni
+  ZWM3MmVlZTUxNzMzNWFhMyIsImNhcGFiaWxpdHkiOiJ3aXJlX3RyYW5zZmVyIiwiY2xpZW50X2Rh
+  dGFfanNvbiI6ImV5SjBlWEJsSWpvaWQyVmlZWFYwYUc0dVoyVjBJaXdpWTJoaGJHeGxibWRsSWpv
+  aWFWVklUWEJ6T0c4MGIwRjBOMjlWY3pSSE1IVTNVVVZDVTA1clRIVlBUekZmWlZaZlIzZDZObG8y
+  T0NJc0ltOXlhV2RwYmlJNkltaDBkSEE2THk5c2IyTmhiR2h2YzNRNk9EUTBNeUlzSW1OeWIzTnpU
+  M0pwWjJsdUlqcG1ZV3h6WlgwIiwiY3JlZGVudGlhbF9pZCI6ImJXRnpkQzFrYjJNdGRtVmpkRzl5
+  TFdOeVpXUXRNREkiLCJkb21haW4iOiJtYXN0LmFwcHJvdmFsLXByb29mLnYxIiwiZXhwaXJlc19h
+  dCI6MTc2NzIyNTcyMDAwMCwic2lnbmF0dXJlIjoiTUVVQ0lERE9qd2J2M2d5akp3NGJFQWhtSml2
+  d29EMldFbnk5UE1XVTFQdmJ4Y1RlQWlFQWdGVWpwU2lQbTNTQ2VsNEhuM0RCX2MtNU5VOEZPdDBR
+  TG9XdUM2VVFfb2ciLCJ2IjoxfQ
+  ```

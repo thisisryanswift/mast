@@ -124,6 +124,7 @@ impl World {
             grant_id: self.h.grant.id.clone(),
             capability: CAPABILITY.into(),
             effect,
+            approval_mode: ApprovalMode::Any,
             constraints_json: "{}".into(),
             priority: 0,
             created_at: now_ms(),
@@ -259,6 +260,8 @@ impl World {
             call_hash: call_hash.clone(),
             sanitized_args_json: "{}".into(),
             full_args_enc: None,
+            approval_mode: ApprovalMode::Any,
+            approval_proof_enc: None,
             status: ApprovalStatus::Approved,
             decision_scope: Some(match exact {
                 Some(_) => DecisionScope::Once,
@@ -1680,6 +1683,7 @@ async fn decide_when_held(h: &Harness, args: &Value, decision: DecisionAction) -
                 decision,
                 via: DecisionVia::Session,
                 vault_master_password: None,
+                passkey_approval: None,
             };
             let decided = h.coordinator.decide_approval(input, now_ms()).await;
             decided.unwrap();

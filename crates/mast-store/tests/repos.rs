@@ -1720,6 +1720,7 @@ fn draft(capability: &str, effect: PolicyEffect, priority: i64) -> RuleDraft {
     RuleDraft {
         capability: capability.into(),
         effect,
+        approval_mode: ApprovalMode::Any,
         constraints: RuleConstraints::Json("{}".into()),
         priority,
     }
