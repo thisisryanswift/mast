@@ -652,7 +652,7 @@ type NotificationChannelDto = {
   Returns the instance's public hybrid `Ed25519 + ML-DSA-65` (`ed25519-mldsa65-v1`) verifying key and its SHA-256 `key_id` fingerprint so operators can store it off-host and detect full-chain SQLite rewrites offline. Private key material lives outside SQLite in `mast-audit-signing.key` (`0600`) and is never exposed over HTTP.
 - `POST /api/v1/audit/checkpoint` (Admin User + CSRF)
   Response `200 OK`: `{ "checkpoint": AuditSignedCheckpointDto }`
-  Signs and persists a live hybrid `Ed25519 + ML-DSA-65` checkpoint at the current live Audit Log head (`403 forbidden` for non-admin `member` Users; `409 conflict` if the Audit Log has no events).
+  Verifies the current Audit Log and stored checkpoints against `mast-audit-signing.key`, then atomically persists a live hybrid `Ed25519 + ML-DSA-65` checkpoint at the current live head `seq` and appends an `audit.checkpoint_signed` Audit Event (`seq + 1`) attributed to the Admin User in one `BEGIN IMMEDIATE` transaction (`403 forbidden` for non-admin `member` Users; `409 conflict` if the Audit Log is empty, fails verification, or already has a checkpoint at `seq`). Offline `mast audit checkpoint` performs the same pre-sign verification against a stopped database and signs the head directly without appending a trailing event.
 - `POST /api/v1/audit/verify` (also accepted via `GET /api/v1/audit/verify`; authenticated User)
   Returns `200 OK` with the following fields even when verification detects a broken chain or invalid checkpoint signature.
 
@@ -706,18 +706,20 @@ type AuditVerifyResponse = {
 Verification reads the instance-wide live segment and stored checkpoints in one SQLite snapshot, independent of list filters.
 Without an archive checkpoint, `checkpoint_seq`, `checkpoint_hash_hex`, `archive_sha256_hex`, `archived_at`, and `checkpoint_signed` are `null` and chain verification starts at genesis.
 Otherwise the latest row in `audit_checkpoints` supplies the last archived sequence and its SHA-512 hash,
-the SHA-256 of the entire JSONL file, the time of archival, and (for archives created on `v1.1+`) its hybrid signature.
+the SHA-256 of the entire JSONL file, and the time of archival (`checkpoint_signed` is `true` only when **every** row in `audit_checkpoints` carries a signature, and `false` if any earlier or latest archive row is unsigned).
 The first live sequence must follow that checkpoint, and a matching System `audit.archived` Audit Event must be present in the verified live chain.
 
-When any signed checkpoint exists (either an archived checkpoint in `audit_checkpoints` or a live checkpoint in `audit_live_checkpoints`), verification also checks **both** the Ed25519 signature and the FIPS 204 ML-DSA-65 signature against the server's `mast-audit-signing.key` (and confirms every live checkpoint's `(seq, event_hash)` is present in the live chain), setting `signature_valid` (`true` or `false`) and `signed_checkpoint`. Pre-`0012` databases without signed checkpoints return `signature_valid: null` and `signed_checkpoint: null`.
+When any signed checkpoint exists (across **all** rows in `audit_checkpoints` and `audit_live_checkpoints`), verification checks **both** the Ed25519 signature and the FIPS 204 ML-DSA-65 signature on every signed row against the server's `mast-audit-signing.key` (and confirms every live checkpoint's `(seq, event_hash)` is present in the live chain), setting `signature_valid` (`true` or `false`) and `signed_checkpoint` (the highest-sequence signed checkpoint). Pre-`0012` databases without signed checkpoints return `signature_valid: null` and `signed_checkpoint: null`.
 
 `checked_count` includes the first broken link, if any. `head_hash_hex` is the last successfully checked
 live hash or null. A missing archive event or empty live segment after a checkpoint gives `valid: false`
 and `first_invalid_seq: checkpoint_seq + 1` unless a specific link or signature failure was found first.
 
-Export and store the public verifying key off-host (`GET /api/v1/audit/verifying-key` or `mast audit export-key --out audit-vk.json`).
-Offline `mast audit verify --verifying-key audit-vk.json` fails closed if no signed checkpoint exists, if an archive checkpoint is unsigned, or if a database writer rewrote `audit_events` without `mast-audit-signing.key`.
-Offline `mast audit archive` signs the archive checkpoint and writes a detached signed manifest (`<out>.manifest.json`), which `mast audit verify-archive FILE --verifying-key audit-vk.json` verifies alongside the JSONL chain and SHA-256 digest.
+Checkpoint signatures authenticate history only up through `signed_checkpoint.seq`; events appended after the newest signed checkpoint are protected only by the unkeyed `SHA-512` hash chain until the next checkpoint is signed.
+Export and store the public verifying key and signed checkpoint receipts off-host (`GET /api/v1/audit/verifying-key` + `POST /api/v1/audit/checkpoint`, or offline `mast audit export-key --out audit-vk.json` + `mast audit checkpoint --out audit-cp.json`).
+Unpinned `mast audit verify` (without `--verifying-key`) only checks self-consistency against public keys stored inside SQLite; passing `--verifying-key audit-vk.json` authenticates the signer and fails closed if no signed checkpoint exists, if any archive checkpoint (including an earlier archive row) is unsigned or signed by another key, or if `audit_events` was rewritten without `mast-audit-signing.key`.
+To also detect rollback to an older signed checkpoint or full wipe-and-resign, pin the latest off-host receipt with `mast audit verify --verifying-key audit-vk.json --expect-checkpoint audit-cp.json` (which verifies the receipt's hybrid signature and requires both `seq` and `event_hash_hex` to match the verified chain), and record a fresh checkpoint receipt after archiving.
+Offline `mast audit archive` verifies the full stored chain before signing the archive checkpoint and writing a detached signed manifest (`<out>.manifest.json`), which `mast audit verify-archive FILE --verifying-key audit-vk.json` verifies alongside the JSONL chain and SHA-256 digest.
 
 ```ts
 type AuditEventDto = {

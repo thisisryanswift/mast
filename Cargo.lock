@@ -1547,6 +1547,7 @@ dependencies = [
  "axum",
  "clap",
  "futures",
+ "hex",
  "http",
  "libc",
  "mast-broker",

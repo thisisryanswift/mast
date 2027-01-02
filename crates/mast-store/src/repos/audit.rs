@@ -214,6 +214,19 @@ async fn latest_checkpoint(conn: &mut SqliteConnection) -> MastResult<Option<Aud
     )
 }
 
+async fn list_archive_checkpoints(conn: &mut SqliteConnection) -> MastResult<Vec<AuditCheckpoint>> {
+    map_all(
+        sqlx::query(
+            "SELECT seq, event_hash, archived_count, archive_sha256, archived_at,
+                    suite_id, key_id, public_key, signature, signed_at
+             FROM audit_checkpoints ORDER BY seq ASC",
+        )
+        .fetch_all(conn)
+        .await,
+        decode_archive_checkpoint,
+    )
+}
+
 async fn list_live_checkpoints(
     conn: &mut SqliteConnection,
 ) -> MastResult<Vec<LiveAuditCheckpoint>> {
@@ -230,15 +243,15 @@ async fn list_live_checkpoints(
 
 struct ReadSnapshot {
     tx: sqlx::Transaction<'static, sqlx::Sqlite>,
-    checkpoint: Option<AuditCheckpoint>,
+    archive_checkpoints: Vec<AuditCheckpoint>,
     live_checkpoints: Vec<LiveAuditCheckpoint>,
     next: Option<i64>,
 }
 
 #[async_trait]
 impl AuditSnapshot for ReadSnapshot {
-    fn checkpoint(&self) -> Option<&AuditCheckpoint> {
-        self.checkpoint.as_ref()
+    fn archive_checkpoints(&self) -> &[AuditCheckpoint] {
+        &self.archive_checkpoints
     }
 
     fn live_checkpoints(&self) -> &[LiveAuditCheckpoint] {
@@ -266,11 +279,11 @@ impl AuditSnapshot for ReadSnapshot {
 impl AuditRepo for SqliteStore {
     async fn audit_snapshot(&self) -> MastResult<Box<dyn AuditSnapshot>> {
         let mut tx = self.pool().begin().await.map_err(map_sqlx)?;
-        let checkpoint = latest_checkpoint(&mut tx).await?;
+        let archive_checkpoints = list_archive_checkpoints(&mut tx).await?;
         let live_checkpoints = list_live_checkpoints(&mut tx).await?;
         Ok(Box::new(ReadSnapshot {
             tx,
-            checkpoint,
+            archive_checkpoints,
             live_checkpoints,
             next: Some(i64::MIN),
         }))
@@ -383,18 +396,31 @@ impl AuditRepo for SqliteStore {
             ));
         }
 
+        let existing = map_opt(
+            sqlx::query(
+                "SELECT seq, event_hash, suite_id, key_id, public_key, signature, signed_at
+                 FROM audit_live_checkpoints WHERE seq = ?",
+            )
+            .bind(checkpoint.seq)
+            .fetch_optional(&mut *tx)
+            .await,
+            decode_live_checkpoint,
+        )?;
+        if let Some(existing) = existing {
+            if actor.is_some() || existing != *checkpoint {
+                return Err(MastError::Conflict(
+                    "live audit checkpoint already exists at this sequence".into(),
+                ));
+            }
+            tx.commit().await.map_err(map_sqlx)?;
+            return Ok(());
+        }
+
         let sig = &checkpoint.signature;
         sqlx::query(
             "INSERT INTO audit_live_checkpoints
                 (seq, event_hash, suite_id, key_id, public_key, signature, signed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(seq) DO UPDATE SET
-                event_hash = excluded.event_hash,
-                suite_id = excluded.suite_id,
-                key_id = excluded.key_id,
-                public_key = excluded.public_key,
-                signature = excluded.signature,
-                signed_at = excluded.signed_at",
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(checkpoint.seq)
         .bind(&checkpoint.event_hash)
@@ -406,6 +432,15 @@ impl AuditRepo for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+
+        if let Some(user_id) = actor {
+            let audit = AuditRecord::AuditCheckpointSigned {
+                actor: user_id,
+                checkpoint,
+            }
+            .at(sig.signed_at);
+            append_event(&mut tx, audit).await?;
+        }
 
         tx.commit().await.map_err(map_sqlx)
     }
@@ -491,19 +526,50 @@ impl AuditRepo for SqliteStore {
                 ));
             }
         }
-        // Prevent unsigned downgrade if prior archive or covered live checkpoints were signed.
-        if checkpoint.signature.is_none() {
-            let prior_signed = previous.as_ref().is_some_and(|cp| cp.signature.is_some());
-            let covers_signed_live: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM audit_live_checkpoints WHERE seq <= ?)",
+        let covered_live = map_all(
+            sqlx::query(
+                "SELECT seq, event_hash, suite_id, key_id, public_key, signature, signed_at
+                 FROM audit_live_checkpoints WHERE seq <= ? ORDER BY seq ASC",
             )
             .bind(seq)
+            .fetch_all(&mut *tx)
+            .await,
+            decode_live_checkpoint,
+        )?;
+        // Prevent unsigned downgrade if any prior archive or covered live checkpoint was signed.
+        if checkpoint.signature.is_none() {
+            let any_prior_signed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM audit_checkpoints WHERE suite_id IS NOT NULL)",
+            )
             .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx)?;
-            if prior_signed || covers_signed_live {
+            if any_prior_signed || !covered_live.is_empty() {
                 return Err(MastError::Conflict(
                     "unsigned archive checkpoint cannot supersede a signed checkpoint".into(),
+                ));
+            }
+        }
+        // Refuse to prune any covered live checkpoint that contradicts stored events or the archive key.
+        for live_cp in &covered_live {
+            let stored_hash: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT event_hash FROM audit_events WHERE seq = ?")
+                    .bind(live_cp.seq)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+            if stored_hash.as_deref() != Some(live_cp.event_hash.as_slice()) {
+                return Err(MastError::Conflict(
+                    "covered live audit checkpoint does not match stored Audit Event".into(),
+                ));
+            }
+            if let Some(archive_sig) = &checkpoint.signature
+                && (live_cp.signature.suite_id != archive_sig.suite_id
+                    || live_cp.signature.key_id != archive_sig.key_id
+                    || live_cp.signature.public_key != archive_sig.public_key)
+            {
+                return Err(MastError::Conflict(
+                    "covered live audit checkpoint key does not match archive signing key".into(),
                 ));
             }
         }
@@ -674,6 +740,19 @@ impl crate::traits::AuditTestSupport for SqliteStore {
         .await
         .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn strip_archive_checkpoint_signature_at(&self, seq: i64) -> MastResult<()> {
+        super::exec_done(
+            sqlx::query(
+                "UPDATE audit_checkpoints
+                 SET suite_id = NULL, key_id = NULL, public_key = NULL, signature = NULL, signed_at = NULL
+                 WHERE seq = ?",
+            )
+            .bind(seq)
+            .execute(self.pool())
+            .await,
+        )
     }
 
     async fn overwrite_live_checkpoint(&self, checkpoint: &LiveAuditCheckpoint) -> MastResult<()> {

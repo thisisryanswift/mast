@@ -21,6 +21,13 @@ pub enum CheckpointVerificationMode<'a> {
     Required(&'a AuditVerifyingKey),
 }
 
+/// Off-host verified checkpoint receipt `(seq, event_hash)` that the database chain must contain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedCheckpoint {
+    pub seq: i64,
+    pub event_hash: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SignedCheckpointSummary {
     pub seq: i64,
@@ -56,8 +63,17 @@ pub async fn verify_store_audit_chain_with_mode(
     store: &dyn AuditRepo,
     mode: CheckpointVerificationMode<'_>,
 ) -> MastResult<StoreAuditVerification> {
+    verify_store_audit_chain_with_options(store, mode, None).await
+}
+
+pub async fn verify_store_audit_chain_with_options(
+    store: &dyn AuditRepo,
+    mode: CheckpointVerificationMode<'_>,
+    expected_checkpoint: Option<&ExpectedCheckpoint>,
+) -> MastResult<StoreAuditVerification> {
     let mut snapshot = store.audit_snapshot().await?;
-    let archive_cp: Option<AuditCheckpoint> = snapshot.checkpoint().cloned();
+    let archive_cps: Vec<AuditCheckpoint> = snapshot.archive_checkpoints().to_vec();
+    let archive_cp: Option<AuditCheckpoint> = archive_cps.last().cloned();
     let live_cps: Vec<LiveAuditCheckpoint> = snapshot.live_checkpoints().to_vec();
 
     let checkpoint_seq = archive_cp.as_ref().map(|cp| cp.seq);
@@ -66,7 +82,8 @@ pub async fn verify_store_audit_chain_with_mode(
         .as_ref()
         .map(|cp| hex::encode(&cp.archive_sha256));
     let archived_at = archive_cp.as_ref().map(|cp| cp.archived_at);
-    let checkpoint_signed = archive_cp.as_ref().map(|cp| cp.signature.is_some());
+    let checkpoint_signed =
+        (!archive_cps.is_empty()).then(|| archive_cps.iter().all(|cp| cp.signature.is_some()));
 
     let mut verifier = match &archive_cp {
         Some(cp) => AuditChainVerifier::from_checkpoint(cp.seq, cp.event_hash.clone())?,
@@ -75,6 +92,8 @@ pub async fn verify_store_audit_chain_with_mode(
     let mut needs_archive_event = archive_cp.is_some();
     let mut seen_live_cp = vec![false; live_cps.len()];
     let mut mismatched_live_seq: Option<i64> = None;
+    let mut seen_expected_live = false;
+    let mut mismatched_expected = false;
 
     // Start at the first stored row so a reinserted archived row also fails verification.
     'pages: loop {
@@ -100,6 +119,15 @@ pub async fn verify_store_audit_chain_with_mode(
                     mismatched_live_seq = Some(event.seq);
                 }
             }
+            if let Some(expected) = expected_checkpoint
+                && event.seq == expected.seq
+            {
+                if event.event_hash == expected.event_hash {
+                    seen_expected_live = true;
+                } else {
+                    mismatched_expected = true;
+                }
+            }
         }
     }
 
@@ -122,8 +150,13 @@ pub async fn verify_store_audit_chain_with_mode(
     let mut has_any_signed = false;
     let mut all_sigs_ok = true;
     let mut latest_signed: Option<SignedCheckpointSummary> = None;
+    let mut prev_archive_seq = 0i64;
 
-    if let Some(cp) = &archive_cp {
+    for cp in &archive_cps {
+        if cp.seq <= prev_archive_seq {
+            record_invalid(&mut report, cp.seq.max(1));
+        }
+        prev_archive_seq = cp.seq;
         match &cp.signature {
             Some(sig) => {
                 has_any_signed = true;
@@ -186,6 +219,19 @@ pub async fn verify_store_audit_chain_with_mode(
         } else if report.valid && !seen_live_cp[idx] {
             // The chain verified up to an earlier head, meaning events up to `live_cp.seq` were truncated.
             record_invalid(&mut report, live_cp.seq);
+        }
+    }
+
+    if let Some(expected) = expected_checkpoint {
+        if expected.seq <= 0 || expected.event_hash.len() != mast_core::AUDIT_HASH_LEN {
+            record_invalid(&mut report, expected.seq.max(1));
+        } else {
+            let matched_archive = archive_cps
+                .iter()
+                .any(|cp| cp.seq == expected.seq && cp.event_hash == expected.event_hash);
+            if mismatched_expected || (!seen_expected_live && !matched_archive) {
+                record_invalid(&mut report, expected.seq);
+            }
         }
     }
 

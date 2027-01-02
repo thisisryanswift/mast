@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 
 use mast_core::*;
 use mast_crypto::{
-    Argon2KdfParams, AuditArchive, AuditArchiveManifest, AuditArchiveSummary, AuditSigningKey,
-    AuditVerifyingKey, EnvelopeAad, Key256, PqRecoveryKeypair, SealedRecord, VaultKeyRing,
-    decrypt_record, default_audit_signing_key_path, seal_recovery_kit, unseal_recovery_kit,
-    wrap_vault_key_with_host_key, wrap_vault_key_with_password,
+    Argon2KdfParams, AuditArchive, AuditArchiveManifest, AuditArchiveSummary, AuditCheckpointClaim,
+    AuditSigningKey, AuditVerifyingKey, EnvelopeAad, Key256, PqRecoveryKeypair, SealedRecord,
+    VaultKeyRing, decrypt_record, default_audit_signing_key_path, seal_recovery_kit,
+    unseal_recovery_kit, wrap_vault_key_with_host_key, wrap_vault_key_with_password,
 };
-use mast_server::audit_verify::{CheckpointVerificationMode, verify_store_audit_chain_with_mode};
+use mast_server::audit_verify::{
+    CheckpointVerificationMode, ExpectedCheckpoint, verify_store_audit_chain_with_mode,
+    verify_store_audit_chain_with_options,
+};
 use mast_server::routes::audit::live_checkpoint_dto;
 use mast_server::vault_keys::{self, AdminBootstrap};
 use mast_store::traits::AuditCutoff;
@@ -32,12 +35,22 @@ pub fn resolve_audit_signing_key_path(override_path: Option<PathBuf>, db: &Path)
     override_path.unwrap_or_else(|| default_audit_signing_key_path(db))
 }
 
-fn load_audit_signing_key(
+fn load_or_create_audit_signing_key(
     override_path: Option<&Path>,
     db: &Path,
 ) -> Result<(PathBuf, AuditSigningKey), String> {
     let path = resolve_audit_signing_key_path(override_path.map(Path::to_path_buf), db);
     let key = mast_crypto::load_or_create_audit_signing_key(&path)
+        .map_err(|e| format!("{e} ({})", path.display()))?;
+    Ok((path, key))
+}
+
+fn load_existing_audit_signing_key(
+    override_path: Option<&Path>,
+    db: &Path,
+) -> Result<(PathBuf, AuditSigningKey), String> {
+    let path = resolve_audit_signing_key_path(override_path.map(Path::to_path_buf), db);
+    let key = mast_crypto::load_audit_signing_key(&path)
         .map_err(|e| format!("{e} ({})", path.display()))?;
     Ok((path, key))
 }
@@ -167,7 +180,7 @@ pub async fn init(args: InitArgs) -> Result<(), String> {
     let store = open_store(&args.db).await?;
     let host_key = load_host_key(&args.host_key)?;
     let (audit_key_path, audit_key) =
-        load_audit_signing_key(args.audit_signing_key.as_deref(), &args.db)?;
+        load_or_create_audit_signing_key(args.audit_signing_key.as_deref(), &args.db)?;
     let keyring = VaultKeyRing::new();
     let (user, vault) = vault_keys::bootstrap_admin(
         &store,
@@ -213,7 +226,7 @@ pub async fn init(args: InitArgs) -> Result<(), String> {
 }
 
 async fn audit_store(db: &Path) -> Result<SqliteStore, String> {
-    if !db.exists() {
+    if !std::fs::metadata(db).is_ok_and(|meta| meta.is_file()) {
         return Err(format!("database {} does not exist", db.display()));
     }
     open_store(db).await
@@ -225,7 +238,7 @@ pub fn audit_export_key(
     out: Option<&Path>,
     _json: bool,
 ) -> Result<(), String> {
-    let (_, signer) = load_audit_signing_key(audit_signing_key, db)?;
+    let (_, signer) = load_existing_audit_signing_key(audit_signing_key, db)?;
     let doc = signer.verifying_key().to_document();
     let rendered = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
     if let Some(out_path) = out {
@@ -247,27 +260,62 @@ pub async fn audit_checkpoint(
     out: Option<&Path>,
     _json: bool,
 ) -> Result<(), String> {
-    let (_, signer) = load_audit_signing_key(audit_signing_key, db)?;
     let store = audit_store(db).await?;
     let result = async {
+        let (_, signer) = load_or_create_audit_signing_key(audit_signing_key, db)?;
+        let preflight = verify_store_audit_chain_with_mode(
+            &store,
+            CheckpointVerificationMode::IfPresent {
+                expected_key: Some(signer.verifying_key()),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if !preflight.report.valid {
+            return Err(format!(
+                "cannot create a checkpoint: Audit Log failed verification at seq {}",
+                preflight.report.first_invalid_seq.unwrap_or_default()
+            ));
+        }
         let head = store
             .latest_audit_event()
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "cannot create a checkpoint: Audit Log has no events".to_owned())?;
-        let signed_at = now_ms();
-        let signature = signer
-            .sign_live_checkpoint(head.seq, &head.event_hash, signed_at)
-            .map_err(|e| e.to_string())?;
-        let live = LiveAuditCheckpoint {
-            seq: head.seq,
-            event_hash: head.event_hash,
-            signature,
-        };
-        store
-            .record_live_audit_checkpoint(None, &live)
+        let live = match store
+            .latest_live_audit_checkpoint()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+        {
+            Some(existing) if existing.seq == head.seq => {
+                if existing.event_hash != head.event_hash
+                    || existing.signature.suite_id != signer.suite_id()
+                    || existing.signature.key_id != signer.key_id()
+                    || existing.signature.public_key != signer.verifying_key().public_key()
+                {
+                    return Err(
+                        "conflicting live audit checkpoint already exists at current head".into(),
+                    );
+                }
+                existing
+            }
+            _ => {
+                let signed_at = now_ms();
+                let signature = signer
+                    .sign_live_checkpoint(head.seq, &head.event_hash, signed_at)
+                    .map_err(|e| e.to_string())?;
+                let live = LiveAuditCheckpoint {
+                    seq: head.seq,
+                    event_hash: head.event_hash,
+                    signature,
+                };
+                store
+                    .record_live_audit_checkpoint(None, &live)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                live
+            }
+        };
         let dto = live_checkpoint_dto(&live);
         let rendered = serde_json::to_string_pretty(&dto).map_err(|e| e.to_string())?;
         if let Some(out_path) = out {
@@ -362,7 +410,6 @@ pub async fn audit_archive(
         }
         _ => return Err("specify one archive cutoff".into()),
     };
-    let (_, signer) = load_audit_signing_key(audit_signing_key, db)?;
     let manifest_path = manifest
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_archive_manifest_path(out));
@@ -370,7 +417,11 @@ pub async fn audit_archive(
         return Err("manifest path must differ from archive output path".into());
     }
     let store = audit_store(db).await?;
-    let result = archive_prefix(&store, &signer, out, &manifest_path, cutoff, vacuum).await;
+    let result = async {
+        let (_, signer) = load_or_create_audit_signing_key(audit_signing_key, db)?;
+        archive_prefix(&store, &signer, out, &manifest_path, cutoff, vacuum).await
+    }
+    .await;
     store.close().await;
     result
 }
@@ -422,6 +473,20 @@ async fn archive_prefix(
     cutoff: AuditCutoff,
     vacuum: bool,
 ) -> Result<(), String> {
+    let preflight = verify_store_audit_chain_with_mode(
+        store,
+        CheckpointVerificationMode::IfPresent {
+            expected_key: Some(signer.verifying_key()),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if !preflight.report.valid {
+        return Err(format!(
+            "cannot archive Audit Log: chain or checkpoint verification failed at seq {}",
+            preflight.report.first_invalid_seq.unwrap_or_default()
+        ));
+    }
     let checkpoint = store
         .latest_audit_checkpoint()
         .await
@@ -573,17 +638,152 @@ async fn write_archive(
     archive.finish().map_err(|e| e.to_string())
 }
 
-pub async fn audit_verify(db: &Path, verifying_key: Option<&Path>) -> Result<bool, String> {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedCheckpointReceiptDto {
+    seq: i64,
+    event_hash_hex: String,
+    kind: String,
+    #[serde(default)]
+    archive_sha256_hex: Option<String>,
+    suite_id: AuditSignatureSuiteId,
+    key_id: String,
+    public_key: String,
+    signature: String,
+    signed_at: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrappedCheckpointReceiptDto {
+    checkpoint: SignedCheckpointReceiptDto,
+}
+
+fn is_lower_hex_len(raw: &str, expected_len: usize) -> bool {
+    raw.len() == expected_len && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn load_and_verify_expected_checkpoint(
+    path: &Path,
+    pinned_vk: &AuditVerifyingKey,
+) -> Result<ExpectedCheckpoint, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "could not read expected checkpoint receipt {}: {e}",
+            path.display()
+        )
+    })?;
+    let json_val: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+        format!(
+            "invalid expected checkpoint receipt JSON {}",
+            path.display()
+        )
+    })?;
+    let dto: SignedCheckpointReceiptDto = if json_val
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("checkpoint"))
+    {
+        serde_json::from_value::<WrappedCheckpointReceiptDto>(json_val)
+            .map(|w| w.checkpoint)
+            .map_err(|_| {
+                format!(
+                    "invalid expected checkpoint receipt JSON {}",
+                    path.display()
+                )
+            })?
+    } else {
+        serde_json::from_value(json_val).map_err(|_| {
+            format!(
+                "invalid expected checkpoint receipt JSON {}",
+                path.display()
+            )
+        })?
+    };
+
+    if dto.seq <= 0 || !is_lower_hex_len(&dto.event_hash_hex, AUDIT_HASH_LEN * 2) {
+        return Err("expected checkpoint receipt has invalid seq or event_hash_hex".into());
+    }
+    let event_hash =
+        hex::decode(&dto.event_hash_hex).map_err(|_| "invalid event_hash_hex".to_owned())?;
+    let kind = AuditCheckpointKind::parse(&dto.kind)
+        .ok_or_else(|| "expected checkpoint receipt has unknown kind".to_owned())?;
+    let claim = match kind {
+        AuditCheckpointKind::Live => {
+            if dto.archive_sha256_hex.is_some() {
+                return Err(
+                    "live checkpoint receipt must not contain archive_sha256_hex".to_owned(),
+                );
+            }
+            AuditCheckpointClaim::live(
+                dto.suite_id,
+                &dto.key_id,
+                dto.seq,
+                &event_hash,
+                dto.signed_at,
+            )
+            .map_err(|e| e.to_string())?
+        }
+        AuditCheckpointKind::Archive => {
+            let Some(sha_hex) = &dto.archive_sha256_hex else {
+                return Err("archive checkpoint receipt requires archive_sha256_hex".to_owned());
+            };
+            if !is_lower_hex_len(sha_hex, 64) {
+                return Err("archive checkpoint receipt has invalid archive_sha256_hex".to_owned());
+            }
+            let sha_bytes =
+                hex::decode(sha_hex).map_err(|_| "invalid archive_sha256_hex".to_owned())?;
+            AuditCheckpointClaim::archive(
+                dto.suite_id,
+                &dto.key_id,
+                dto.seq,
+                &event_hash,
+                &sha_bytes,
+                dto.signed_at,
+            )
+            .map_err(|e| e.to_string())?
+        }
+    };
+    let receipt_vk = AuditVerifyingKey::parse(&dto.public_key).map_err(|e| e.to_string())?;
+    if receipt_vk.suite_id() != dto.suite_id || receipt_vk.key_id() != dto.key_id {
+        return Err("expected checkpoint receipt key metadata mismatch".into());
+    }
+    if &receipt_vk != pinned_vk {
+        return Err(
+            "expected checkpoint receipt was not signed by the supplied verifying key".into(),
+        );
+    }
+    pinned_vk
+        .verify_checkpoint_base64(&claim, &dto.signature)
+        .map_err(|e| e.to_string())?;
+    Ok(ExpectedCheckpoint {
+        seq: dto.seq,
+        event_hash,
+    })
+}
+
+pub async fn audit_verify(
+    db: &Path,
+    verifying_key: Option<&Path>,
+    expect_checkpoint: Option<&Path>,
+) -> Result<bool, String> {
+    if expect_checkpoint.is_some() && verifying_key.is_none() {
+        return Err("--expect-checkpoint requires --verifying-key".into());
+    }
     let pinned_vk = verifying_key
         .map(AuditVerifyingKey::load_from_file)
         .transpose()
         .map_err(|e| e.to_string())?;
+    let expected_cp = match (expect_checkpoint, pinned_vk.as_ref()) {
+        (Some(path), Some(vk)) => Some(load_and_verify_expected_checkpoint(path, vk)?),
+        (None, _) => None,
+        (Some(_), None) => unreachable!("checked above"),
+    };
     let mode = match &pinned_vk {
         Some(vk) => CheckpointVerificationMode::Required(vk),
         None => CheckpointVerificationMode::IfPresent { expected_key: None },
     };
     let store = audit_store(db).await?;
-    let result = verify_store_audit_chain_with_mode(&store, mode).await;
+    let result = verify_store_audit_chain_with_options(&store, mode, expected_cp.as_ref()).await;
     store.close().await;
     let result = result.map_err(|e| e.to_string())?;
     println!(

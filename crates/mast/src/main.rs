@@ -398,7 +398,7 @@ enum AuditCommand {
             hide_env_values = true
         )]
         db: PathBuf,
-        /// Audit signing key file (defaults to `<db dir>/mast-audit-signing.key`, created 0600 if missing).
+        /// Existing 0600 audit signing key file (defaults to `<db dir>/mast-audit-signing.key`).
         #[arg(long, env = "MAST_AUDIT_SIGNING_KEY", hide_env_values = true)]
         audit_signing_key: Option<PathBuf>,
         /// Optional new file to write the exported public verifying key JSON document.
@@ -494,6 +494,11 @@ enum AuditCommand {
         /// Requires at least one signed checkpoint and fails closed on unsigned or forged checkpoints.
         #[arg(long, value_name = "PATH")]
         verifying_key: Option<PathBuf>,
+        /// Trusted off-host signed checkpoint receipt JSON (from `audit checkpoint --out` or
+        /// `POST /api/v1/audit/checkpoint`). Requires `--verifying-key` and fails closed on
+        /// rollback, truncation, or full-chain re-signing.
+        #[arg(long, value_name = "PATH", requires = "verifying_key")]
+        expect_checkpoint: Option<PathBuf>,
     },
 }
 
@@ -1303,12 +1308,21 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             expected_end_seq,
         ),
         Command::Audit {
-            command: AuditCommand::Verify { db, verifying_key },
-        } => match offline::audit_verify(&db, verifying_key.as_deref()).await {
-            Ok(true) => Ok(()),
-            Ok(false) => return Ok(ExitCode::from(2)),
-            Err(error) => Err(error),
-        },
+            command:
+                AuditCommand::Verify {
+                    db,
+                    verifying_key,
+                    expect_checkpoint,
+                },
+        } => {
+            match offline::audit_verify(&db, verifying_key.as_deref(), expect_checkpoint.as_deref())
+                .await
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => return Ok(ExitCode::from(2)),
+                Err(error) => Err(error),
+            }
+        }
         Command::Vault { command } => match command {
             VaultCommand::List { remote } => remote::vault_list(&remote.config()?).await,
             VaultCommand::Create {

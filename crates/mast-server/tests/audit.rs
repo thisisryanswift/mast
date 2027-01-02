@@ -247,7 +247,9 @@ async fn signed_checkpoint_and_verifying_key_endpoints_enforce_rbac_and_detect_d
     );
     let exported_vk = AuditVerifyingKey::parse(&vk_admin.to_string()).unwrap();
 
-    // Member is forbidden (403) from creating an instance-wide signed checkpoint.
+    // Member is forbidden (403) from creating an instance-wide signed checkpoint, and records neither checkpoint nor Audit Event.
+    let store = h.state.store.clone();
+    let before_member_seq = store.latest_audit_event().await.unwrap().unwrap().seq;
     let member_cp = h
         .req_with_cookie(
             Method::POST,
@@ -258,18 +260,37 @@ async fn signed_checkpoint_and_verifying_key_endpoints_enforce_rbac_and_detect_d
         .await
         .expect_status(StatusCode::FORBIDDEN);
     assert_eq!(member_cp["error"]["code"], "forbidden");
+    assert!(
+        store
+            .latest_live_audit_checkpoint()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.latest_audit_event().await.unwrap().unwrap().seq,
+        before_member_seq
+    );
 
-    // Admin signs a live checkpoint at the current head; signature verifies offline with exported_vk.
+    // Admin signs a live checkpoint at the current head; signature verifies offline with exported_vk,
+    // and an `audit.checkpoint_signed` event is committed atomically at `cp_seq + 1`.
     let created = h
         .post("/audit/checkpoint", json!({}))
         .await
         .expect_status(StatusCode::OK);
     let cp = &created["checkpoint"];
     let cp_seq = cp["seq"].as_i64().unwrap();
-    assert!(cp_seq >= 1);
+    assert_eq!(cp_seq, before_member_seq);
     assert_eq!(cp["kind"], "live");
     assert_eq!(cp["suite_id"], "ed25519-mldsa65-v1");
     assert_eq!(cp["key_id"], exported_vk.key_id());
+    let head_after_cp = store.latest_audit_event().await.unwrap().unwrap();
+    assert_eq!(head_after_cp.seq, cp_seq + 1);
+    assert_eq!(head_after_cp.event_type, "audit.checkpoint_signed");
+    assert_eq!(head_after_cp.actor_kind, mast_core::ActorKind::User);
+    let cp_event_meta: Value = serde_json::from_str(&head_after_cp.sanitized_meta_json).unwrap();
+    assert_eq!(cp_event_meta["seq"], cp_seq);
+    assert_eq!(cp_event_meta["key_id"], exported_vk.key_id());
     let claim = AuditCheckpointClaim {
         suite_id: exported_vk.suite_id(),
         key_id: cp["key_id"].as_str().unwrap().to_owned(),
@@ -300,7 +321,6 @@ async fn signed_checkpoint_and_verifying_key_endpoints_enforce_rbac_and_detect_d
     }
 
     // Flipping 1 bit in Ed25519 half (byte 0) fails verification; restoring and flipping ML-DSA-65 half (byte 128) also fails.
-    let store = h.state.store.clone();
     store
         .tamper_live_checkpoint_signature(cp_seq, 0)
         .await
@@ -312,6 +332,26 @@ async fn signed_checkpoint_and_verifying_key_endpoints_enforce_rbac_and_detect_d
     assert_eq!(bad_ed["valid"], false);
     assert_eq!(bad_ed["signature_valid"], false);
     assert_eq!(bad_ed["first_invalid_seq"], cp_seq);
+
+    // Attempting to sign a new HTTP checkpoint while an existing checkpoint fails verification MUST reject (409)
+    // without appending an event or masking the tampered checkpoint!
+    let count_before_reject = store.latest_audit_event().await.unwrap().unwrap().seq;
+    let refused_on_tamper = h
+        .post("/audit/checkpoint", json!({}))
+        .await
+        .expect_status(StatusCode::CONFLICT);
+    assert_eq!(refused_on_tamper["error"]["code"], "conflict");
+    assert_eq!(
+        store.latest_audit_event().await.unwrap().unwrap().seq,
+        count_before_reject
+    );
+    let still_bad = h
+        .post("/audit/verify", json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(still_bad["valid"], false);
+    assert_eq!(still_bad["first_invalid_seq"], cp_seq);
+
     store
         .tamper_live_checkpoint_signature(cp_seq, 0)
         .await
@@ -328,8 +368,19 @@ async fn signed_checkpoint_and_verifying_key_endpoints_enforce_rbac_and_detect_d
     assert_eq!(bad_pq["valid"], false);
     assert_eq!(bad_pq["signature_valid"], false);
     assert_eq!(bad_pq["first_invalid_seq"], cp_seq);
+    // Restore ML-DSA-65 bit so cp_seq is clean again before testing rogue-key and chain-rewrite rejections.
+    store
+        .tamper_live_checkpoint_signature(cp_seq, 128)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.post("/audit/verify", json!({}))
+            .await
+            .expect_status(StatusCode::OK)["valid"],
+        true
+    );
 
-    // Replacing the SQLite checkpoint with one signed by a rogue keypair is caught by the server's key.
+    // Replacing a live checkpoint with one signed by a rogue keypair is caught by /audit/verify AND refuses /audit/checkpoint (409)!
     let rogue = AuditSigningKey::generate();
     let head = store.latest_audit_event().await.unwrap().unwrap();
     let rogue_sig = rogue
@@ -349,11 +400,11 @@ async fn signed_checkpoint_and_verifying_key_endpoints_enforce_rbac_and_detect_d
         .expect_status(StatusCode::OK);
     assert_eq!(bad_key["valid"], false);
     assert_eq!(bad_key["signature_valid"], false);
-
-    // Re-sign legitimately, then forge a fresh SHA-512 chain from genesis in SQLite: verify rejects it!
     h.post("/audit/checkpoint", json!({}))
         .await
-        .expect_status(StatusCode::OK);
+        .expect_status(StatusCode::CONFLICT);
+
+    // Forging a fresh SHA-512 chain from genesis in SQLite is rejected by both /audit/verify and /audit/checkpoint!
     let forged_events = [
         AuditRecord::PasswordLoginDenied { user: None }.at(10),
         AuditRecord::PasswordLoginDenied { user: None }.at(20),
@@ -367,4 +418,7 @@ async fn signed_checkpoint_and_verifying_key_endpoints_enforce_rbac_and_detect_d
         .await
         .expect_status(StatusCode::OK);
     assert_eq!(rewritten["valid"], false);
+    h.post("/audit/checkpoint", json!({}))
+        .await
+        .expect_status(StatusCode::CONFLICT);
 }

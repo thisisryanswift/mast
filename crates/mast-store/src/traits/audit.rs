@@ -24,10 +24,13 @@ pub enum AuditCutoff {
     BeforeTime(i64),
 }
 
-/// The latest archive checkpoint, signed live checkpoints, and all live rows in a single read transaction.
+/// All archive checkpoints, signed live checkpoints, and all live rows in a single read transaction.
 #[async_trait]
 pub trait AuditSnapshot: Send {
-    fn checkpoint(&self) -> Option<&AuditCheckpoint>;
+    fn archive_checkpoints(&self) -> &[AuditCheckpoint];
+    fn checkpoint(&self) -> Option<&AuditCheckpoint> {
+        self.archive_checkpoints().last()
+    }
     fn live_checkpoints(&self) -> &[LiveAuditCheckpoint];
     /// Ascending from the first stored row, including any overlap with the checkpoint.
     async fn next_page(&mut self, limit: u32) -> MastResult<Vec<AuditEvent>>;
@@ -81,6 +84,7 @@ pub trait AuditTestSupport: Send + Sync {
     async fn tamper_live_checkpoint_signature(&self, seq: i64, byte_index: usize)
     -> MastResult<()>;
     async fn strip_checkpoint_signatures(&self) -> MastResult<()>;
+    async fn strip_archive_checkpoint_signature_at(&self, seq: i64) -> MastResult<()>;
     async fn overwrite_live_checkpoint(&self, checkpoint: &LiveAuditCheckpoint) -> MastResult<()>;
     async fn forge_rewritten_audit_chain(
         &self,

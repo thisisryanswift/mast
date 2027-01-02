@@ -342,19 +342,24 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 
 ### Archive and verify the Audit Log
 
-Stop MAST first before running offline write commands (`audit checkpoint`, `audit archive`), or call `POST /api/v1/audit/checkpoint` while MAST is running. Export the public hybrid `Ed25519 + ML-DSA-65` verifying key and store it off-host so offline checks can detect a full chain rewrite by anyone with SQLite write access:
+Stop MAST first before running offline write commands (`audit checkpoint`, `audit archive`), or call `POST /api/v1/audit/checkpoint` while MAST is running. On initial setup, export the existing `0600` signing key's public hybrid `Ed25519 + ML-DSA-65` verifying key and record an initial signed checkpoint receipt off-host:
 
 ```sh
 mast audit export-key --db ./mast.db --out audit-verifying-key.json
-mast audit checkpoint --db ./mast.db
-mast audit verify --db ./mast.db --verifying-key audit-verifying-key.json
+mast audit checkpoint --db ./mast.db --out audit-checkpoint.json
 ```
 
-Stop MAST before archiving. (With a stopped container, run the same commands through `docker run --rm -v mast-data:/data ghcr.io/thisisryanswift/mast:v1.0.1 audit ...`.) Archiving verifies the oldest events, writes them to a new JSONL file alongside a detached signed manifest (`audit.jsonl.manifest.json`), and then removes them from the database:
+Before signing a new checkpoint or archiving (with MAST stopped; for a stopped container, run `docker run --rm -v mast-data:/data ghcr.io/thisisryanswift/mast:v1.0.1 audit ...`), verify the database against your off-host verifying key and last pinned receipt **first**, archive old events (writing `audit.jsonl` and `audit.jsonl.manifest.json`), and then record a fresh post-archive checkpoint receipt:
 
 ```sh
+mast audit verify --db ./mast.db \
+  --verifying-key audit-verifying-key.json \
+  --expect-checkpoint audit-checkpoint.json
 mast audit archive --db ./mast.db --out audit.jsonl --older-than-days 90 --vacuum
-mast audit verify --db ./mast.db --verifying-key audit-verifying-key.json
+mast audit checkpoint --db ./mast.db --out audit-checkpoint-next.json
+mast audit verify --db ./mast.db \
+  --verifying-key audit-verifying-key.json \
+  --expect-checkpoint audit-checkpoint-next.json
 ```
 
 Verify the archived segment and its detached hybrid signature offline against your off-host verifying key:
@@ -363,7 +368,7 @@ Verify the archived segment and its detached hybrid signature offline against yo
 mast audit verify-archive audit.jsonl --verifying-key audit-verifying-key.json
 ```
 
-To cut by position instead of age, use `--before-seq N`, which archives events below `N`.
+Unpinned `mast audit verify` (without `--verifying-key`) only checks self-consistency against public keys stored in SQLite; `--verifying-key` authenticates the signer, and `--expect-checkpoint` pins `(seq, event_hash_hex)` to detect rollback to an older checkpoint. Events appended after the latest signed checkpoint are covered only by the unkeyed `SHA-512` chain until the next checkpoint is signed. To cut by position instead of age, use `--before-seq N`, which archives events below `N`.
 
 ## Threat model & security boundaries
 
@@ -379,7 +384,7 @@ To cut by position instead of age, use `--before-seq N`, which archives events b
 - **Host compromise:** Root on the MAST host can read unlocked keys from memory and `mast-host.key` from disk. Put sensitive Credentials in `ram_locked` Vaults.
 - **Misuse of allowed calls and checked-out logins:** A prompt-injected Agent can still abuse any capability marked `allow`, and a checked-out plaintext password cannot be recalled by MAST.
 - **Stolen Agent tokens:** Valid within that Agent's Grants until revoked or expired.
-- **Database write access:** Live and archived Audit Log checkpoints are signed with `mast-audit-signing.key` (`0600`, stored outside SQLite). Export the public verifying key (`mast audit export-key` or `GET /api/v1/audit/verifying-key`) and keep it plus recent checkpoint sequence numbers off-host so `mast audit verify --verifying-key` and `mast audit verify-archive --verifying-key` detect SQLite chain rewrites; an attacker who also compromises `mast-audit-signing.key` on the host can sign new checkpoints.
+- **Database write access:** Live and archived Audit Log checkpoints authenticate history up through `signed_checkpoint.seq` using `mast-audit-signing.key` (`0600`, stored outside SQLite); events appended after the newest signed checkpoint are protected only by the unkeyed `SHA-512` hash chain until checkpointed. Unpinned `mast audit verify` checks self-consistency only; keep the exported public verifying key (`mast audit export-key` or `GET /api/v1/audit/verifying-key`) and latest signed checkpoint receipt off-host (checkpointing again after archiving) so `mast audit verify --verifying-key ... --expect-checkpoint ...` and `mast audit verify-archive --verifying-key ...` detect SQLite rewrites, rollbacks to older checkpoints, and wipe-and-resign attacks prior to the pinned receipt.
 - **Network, CA key, and notification hygiene:** Terminate TLS in front of MAST, keep the `CONNECT` proxy on loopback or a private network, protect `mast-host.key` and `ca/mast-proxy-ca.key` (clients trusting the CA trust anything signed by it), and keep `ntfy` topics private when one-tap approvals are enabled.
 
 See [`SECURITY.md`](SECURITY.md) for vulnerability reporting and cryptographic details.

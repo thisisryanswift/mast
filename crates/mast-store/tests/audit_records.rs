@@ -329,6 +329,34 @@ async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsi
     s.record_live_audit_checkpoint(Some(&admin.id), &live_first)
         .await
         .unwrap();
+    // Admin checkpointing atomically appends `audit.checkpoint_signed` in the same transaction.
+    let post_admin_events = s.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(post_admin_events.len(), 4);
+    assert_eq!(post_admin_events[3].event_type, "audit.checkpoint_signed");
+    assert_eq!(post_admin_events[3].actor_kind, ActorKind::User);
+    assert_eq!(
+        post_admin_events[3].actor_id.as_deref(),
+        Some(admin.id.as_str())
+    );
+    let signed_meta: serde_json::Value =
+        serde_json::from_str(&post_admin_events[3].sanitized_meta_json).unwrap();
+    assert_eq!(signed_meta["seq"], first.seq);
+    assert_eq!(signed_meta["key_id"], sig.key_id);
+
+    // Re-submitting an admin checkpoint at the same seq or overwriting with a conflicting key/signature MUST fail with Conflict and append no second event.
+    assert!(matches!(
+        s.record_live_audit_checkpoint(Some(&admin.id), &live_first)
+            .await,
+        Err(MastError::Conflict(_))
+    ));
+    let mut conflicting_sig = live_first.clone();
+    conflicting_sig.signature.key_id = "b".repeat(64);
+    assert!(matches!(
+        s.record_live_audit_checkpoint(None, &conflicting_sig).await,
+        Err(MastError::Conflict(_))
+    ));
+    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 4);
+
     let live_third = LiveAuditCheckpoint {
         seq: third.seq,
         event_hash: third.event_hash.clone(),
@@ -337,6 +365,11 @@ async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsi
     s.record_live_audit_checkpoint(None, &live_third)
         .await
         .unwrap();
+    // Offline (`actor = None`) checkpointing appends no trailing event and is idempotent on identical data.
+    s.record_live_audit_checkpoint(None, &live_third)
+        .await
+        .unwrap();
+    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 4);
     assert_eq!(
         s.latest_live_audit_checkpoint().await.unwrap().unwrap().seq,
         third.seq
@@ -357,9 +390,22 @@ async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsi
             .is_err()
     );
 
-    // A signed archive checkpoint covering `seq <= 2` succeeds, prunes `live_first`, and keeps `live_third`.
+    // An archive checkpoint signed by a DIFFERENT key than a covered live checkpoint MUST fail with Conflict!
+    let mut wrong_key_sig = sig.clone();
+    wrong_key_sig.key_id = "c".repeat(64);
+    let wrong_key_archive = AuditCheckpoint {
+        signature: Some(wrong_key_sig),
+        ..unsigned_archive.clone()
+    };
+    assert!(matches!(
+        s.record_checkpoint_and_prune_audit(&wrong_key_archive)
+            .await,
+        Err(MastError::Conflict(_))
+    ));
+
+    // A signed archive checkpoint with matching key covering `seq <= 2` succeeds, prunes `live_first`, and keeps `live_third`.
     let signed_archive = AuditCheckpoint {
-        signature: Some(sig),
+        signature: Some(sig.clone()),
         ..unsigned_archive
     };
     assert_eq!(
@@ -368,8 +414,70 @@ async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsi
             .unwrap(),
         2
     );
+    let fourth = post_admin_events[3].clone();
+    let second_archive = AuditCheckpoint {
+        seq: fourth.seq,
+        event_hash: fourth.event_hash,
+        archived_count: 2,
+        archive_sha256: vec![8; 32],
+        archived_at: T0 + 1,
+        signature: Some(sig),
+    };
+    assert_eq!(
+        s.record_checkpoint_and_prune_audit(&second_archive)
+            .await
+            .unwrap(),
+        2
+    );
     let snapshot = s.audit_snapshot().await.unwrap();
-    assert!(snapshot.checkpoint().unwrap().signature.is_some());
-    assert_eq!(snapshot.live_checkpoints().len(), 1);
-    assert_eq!(snapshot.live_checkpoints()[0].seq, third.seq);
+    assert_eq!(snapshot.archive_checkpoints().len(), 2);
+    assert_eq!(snapshot.archive_checkpoints()[0].seq, second.seq);
+    assert_eq!(snapshot.archive_checkpoints()[1].seq, fourth.seq);
+    assert_eq!(snapshot.checkpoint().unwrap().seq, fourth.seq);
+    assert!(snapshot.live_checkpoints().is_empty());
+}
+
+#[tokio::test]
+async fn pruning_refuses_to_delete_a_covered_live_checkpoint_that_contradicts_stored_events() {
+    use mast_store::AuditTestSupport;
+
+    let s = store().await;
+    let first = s.append_audit_event(audit_event("first")).await.unwrap();
+    let second = s.append_audit_event(audit_event("second")).await.unwrap();
+    s.append_audit_event(audit_event("third")).await.unwrap();
+
+    let sig = AuditCheckpointSignature {
+        suite_id: AuditSignatureSuiteId::Ed25519MlDsa65V1,
+        key_id: "d".repeat(64),
+        public_key: "mast-vk1-test".into(),
+        signature: vec![0x77; 128],
+        signed_at: T0,
+    };
+    // Simulate a live checkpoint at seq 1 whose event_hash no longer matches audit_events[1].
+    s.overwrite_live_checkpoint(&LiveAuditCheckpoint {
+        seq: first.seq,
+        event_hash: vec![0xee; 64],
+        signature: sig.clone(),
+    })
+    .await
+    .unwrap();
+
+    let archive = AuditCheckpoint {
+        seq: second.seq,
+        event_hash: second.event_hash,
+        archived_count: 2,
+        archive_sha256: vec![4; 32],
+        archived_at: T0,
+        signature: Some(sig),
+    };
+    assert!(matches!(
+        s.record_checkpoint_and_prune_audit(&archive).await,
+        Err(MastError::Conflict(_))
+    ));
+    // Evidence at seq 1 was NOT deleted or pruned!
+    assert_eq!(
+        s.latest_live_audit_checkpoint().await.unwrap().unwrap().seq,
+        first.seq
+    );
+    assert_eq!(s.min_audit_seq().await.unwrap(), Some(1));
 }

@@ -132,7 +132,7 @@ export const EVENT_CATEGORIES: EventCategory[] = [
         value:
           "notification.channel_created,notification.channel_updated,notification.channel_deleted,notification.delivery_failed",
       },
-      { label: "Audit archives", value: "audit.archived" },
+      { label: "Audit checkpoints & archives", value: "audit.archived,audit.checkpoint_signed" },
     ],
   },
 ];

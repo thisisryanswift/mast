@@ -294,3 +294,70 @@ fn archive_manifest_verifies_summary_and_hybrid_signature() {
             .is_err()
     );
 }
+
+#[test]
+fn unknown_suite_id_is_rejected_at_verifying_key_and_archive_manifest_json_boundaries() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let signer = AuditSigningKey::generate();
+    let vk = signer.verifying_key();
+
+    // 1. Unknown `suite_id` in serialized verifying-key JSON document MUST fail closed.
+    for unknown in [
+        "ed25519-only-v1",
+        "mldsa65-only-v1",
+        "ed25519-mldsa87-v2",
+        "",
+    ] {
+        let mut vk_json = serde_json::to_value(vk.to_document()).unwrap();
+        vk_json["suite_id"] = serde_json::json!(unknown);
+        let rendered = vk_json.to_string();
+        assert!(
+            serde_json::from_str::<mast_crypto::AuditVerifyingKeyDocument>(&rendered).is_err(),
+            "verifying key JSON must reject unknown suite_id '{unknown}'"
+        );
+        assert!(
+            AuditVerifyingKey::parse(&rendered).is_err(),
+            "AuditVerifyingKey::parse must reject unknown suite_id '{unknown}'"
+        );
+    }
+
+    // 2. Unknown `suite_id` inside compact `mast-vk1-...` binary header MUST fail closed.
+    let bad_suite = b"ed25519-mldsa87-v2";
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1u16.to_be_bytes());
+    raw.extend_from_slice(&(bad_suite.len() as u16).to_be_bytes());
+    raw.extend_from_slice(bad_suite);
+    raw.extend_from_slice(&[0x11u8; 32 + 1952]);
+    let bad_compact = format!(
+        "{AUDIT_VERIFYING_KEY_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(raw)
+    );
+    assert!(AuditVerifyingKey::parse(&bad_compact).is_err());
+
+    // 3. Unknown `suite_id` in serialized archive manifest JSON MUST fail closed.
+    let summary = AuditArchiveSummary {
+        from_seq: 1,
+        to_seq: 5,
+        archived_count: 5,
+        event_hash: vec![0x33; 64],
+        archive_sha256: vec![0x44; 32],
+    };
+    let sig = signer
+        .sign_archive_checkpoint(
+            summary.to_seq,
+            &summary.event_hash,
+            &summary.archive_sha256,
+            1_700_000_001_000,
+        )
+        .unwrap();
+    let manifest = AuditArchiveManifest::from_signed_summary(&summary, &sig);
+    for unknown in ["ed25519-only-v1", "ed25519-mldsa87-v2", ""] {
+        let mut manifest_json = serde_json::to_value(&manifest).unwrap();
+        manifest_json["suite_id"] = serde_json::json!(unknown);
+        assert!(
+            serde_json::from_value::<AuditArchiveManifest>(manifest_json).is_err(),
+            "archive manifest JSON must reject unknown suite_id '{unknown}'"
+        );
+    }
+}

@@ -17,6 +17,7 @@ vendored-openssl = ["dep:openssl"]
 
 [dependencies]
 clap.workspace = true
+hex.workspace = true
 mast-broker.workspace = true
 mast-core.workspace = true
 mast-crypto.workspace = true

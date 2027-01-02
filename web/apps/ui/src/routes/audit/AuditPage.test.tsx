@@ -119,6 +119,7 @@ describe("Audit Log", () => {
         "cli_login_approved",
         "cli_login_denied",
         "audit.archived",
+        "audit.checkpoint_signed",
       ]),
     );
 

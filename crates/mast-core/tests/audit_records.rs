@@ -390,7 +390,7 @@ variants! {
     SetupCompleted UserPqKeyCreated LoggedIn OidcLoggedIn PasswordLoginDenied
     PasswordOnlyLoginDenied OidcLoginDenied AgentTokenDenied StepUpVerified StepUpFailed
     PasswordChanged PasswordChangeFailed PasskeyRegistered PasskeyDeleted CliLoginApproved
-    AuditArchived CliLoginDenied MfaEnrolled MfaDisabled MfaDisabledOffline UserMfaResetByAdmin MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
+    AuditArchived AuditCheckpointSigned CliLoginDenied MfaEnrolled MfaDisabled MfaDisabledOffline UserMfaResetByAdmin MfaVerified MfaFailed MfaLockedOut MfaPolicyUpdated
     RecoveryCodeUsed RecoveryCodesRegenerated InviteCreated InviteDeleted UserRegistered UserUpdated
     AgentCreated AgentUpdated AgentDeleted AgentTokenCreated AgentTokenRevoked VaultCreated VaultUpdated
     VaultDeleted VaultLocked VaultUnlocked VaultUnlockFailed VaultUnlockedForApproval
@@ -1372,6 +1372,36 @@ fn offline(w: &World, seen: &mut BTreeSet<&'static str>) {
                 "from_seq": 4, "to_seq": 8, "archived_count": 5,
                 "checkpoint_hash_hex": "ab".repeat(64),
                 "archive_sha256_hex": "cd".repeat(32),
+            }),
+        ),
+    );
+    let live_checkpoint = LiveAuditCheckpoint {
+        seq: 12,
+        event_hash: vec![0xef; 64],
+        signature: AuditCheckpointSignature {
+            suite_id: AuditSignatureSuiteId::Ed25519MlDsa65V1,
+            key_id: "12".repeat(32),
+            public_key: "mast-vk1-example".into(),
+            signature: vec![0xaa; 64],
+            signed_at: 99,
+        },
+    };
+    check(
+        seen,
+        AuditRecord::AuditCheckpointSigned {
+            actor: &w.user.id,
+            checkpoint: &live_checkpoint,
+        },
+        (
+            "audit.checkpoint_signed",
+            Info,
+            "live Audit Log checkpoint signed",
+            user(),
+            json!({
+                "seq": 12,
+                "event_hash_hex": "ef".repeat(64),
+                "suite_id": "ed25519-mldsa65-v1",
+                "key_id": "12".repeat(32),
             }),
         ),
     );

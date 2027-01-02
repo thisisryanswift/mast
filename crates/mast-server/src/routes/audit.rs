@@ -108,6 +108,18 @@ pub async fn checkpoint(State(state): State<AppState>, auth: AuthUser) -> ApiRes
     if auth.user.role != UserRole::Admin {
         return Err(ApiError::forbidden("Administrator role required"));
     }
+    let preflight = verify_store_audit_chain_with_mode(
+        state.store.as_ref(),
+        CheckpointVerificationMode::IfPresent {
+            expected_key: Some(state.audit_signing_key.verifying_key()),
+        },
+    )
+    .await?;
+    if !preflight.report.valid {
+        return Err(ApiError::conflict(
+            "Cannot sign an audit checkpoint while the Audit Log fails verification",
+        ));
+    }
     let head = state.store.latest_audit_event().await?.ok_or_else(|| {
         ApiError::conflict("Cannot sign an audit checkpoint on an empty Audit Log")
     })?;
