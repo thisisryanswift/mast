@@ -204,6 +204,7 @@ impl Fixture {
             grant: &self.grant,
             reason,
             now_ms: NOW,
+            agent_token: None,
         }
     }
 
@@ -306,6 +307,7 @@ async fn reverse_proxy_injects_credentials_and_enforces_grant_and_method() {
     let broker = fixture.http_broker().await;
     let request = |method, raw_path: &str| BrokerHttpRequest {
         agent_id: fixture.agent.id.clone(),
+        agent_token: None,
         service_id: fixture.service.id.clone(),
         method,
         raw_path: raw_path.into(),
@@ -480,15 +482,14 @@ async fn ssh_issues_a_short_lived_signed_user_certificate() {
         force_command: Some(command.into()),
         source_address: Some("192.0.2.0/24".into()),
     };
+    let target = CallTarget {
+        agent: &fixture.agent,
+        token: None,
+        vault: &fixture.vault,
+        service: &fixture.service,
+    };
     let response = broker
-        .sign_user_certificate(
-            &fixture.agent,
-            &fixture.vault,
-            &fixture.service,
-            &fixture.grant,
-            sign(None, "git status"),
-            NOW,
-        )
+        .sign_user_certificate(target, &fixture.grant, sign(None, "git status"), NOW)
         .await
         .unwrap();
     let certificate = Certificate::from_openssh(&response.certificate).unwrap();
@@ -519,27 +520,13 @@ async fn ssh_issues_a_short_lived_signed_user_certificate() {
     assert_eq!(response.serial_str, certificate.serial().to_string());
     assert!(matches!(
         broker
-            .sign_user_certificate(
-                &fixture.agent,
-                &fixture.vault,
-                &fixture.service,
-                &fixture.grant,
-                sign(Some(901), "git status"),
-                NOW
-            )
+            .sign_user_certificate(target, &fixture.grant, sign(Some(901), "git status"), NOW)
             .await,
         Err(MastError::Validation(_))
     ));
     assert!(matches!(
         broker
-            .sign_user_certificate(
-                &fixture.agent,
-                &fixture.vault,
-                &fixture.service,
-                &fixture.grant,
-                sign(None, "another command"),
-                NOW
-            )
+            .sign_user_certificate(target, &fixture.grant, sign(None, "another command"), NOW)
             .await,
         Err(MastError::Forbidden(_))
     ));
@@ -598,9 +585,12 @@ async fn ssh_signing_is_audited_as_the_redaction_mode_of_the_service_says() {
             };
             broker
                 .sign_user_certificate(
-                    &fixture.agent,
-                    &fixture.vault,
-                    &fixture.service,
+                    CallTarget {
+                        agent: &fixture.agent,
+                        token: None,
+                        vault: &fixture.vault,
+                        service: &fixture.service,
+                    },
                     &fixture.grant,
                     request,
                     NOW,
@@ -751,6 +741,9 @@ async fn generic_login_requires_opt_in_and_policy_or_a_single_use_lease() {
                 consumed_at: None,
                 expires_at: NOW + 1000,
                 created_at: NOW,
+                agent_token_id: None,
+                agent_token_prefix: None,
+                agent_token_label: None,
             },
             fixture.service.upstream_url.as_deref(),
         )
@@ -850,6 +843,7 @@ async fn http_basic_uses_the_generic_login_and_keeps_redirects_at_the_broker() {
     let response = broker
         .broker_http_request(BrokerHttpRequest {
             agent_id: fixture.agent.id.clone(),
+            agent_token: None,
             service_id: fixture.service.id.clone(),
             method: Method::GET,
             raw_path: "/start".into(),
@@ -1285,6 +1279,7 @@ async fn oauth_http_service_requires_provider_and_injects_its_access_token() {
     );
     let request = || BrokerHttpRequest {
         agent_id: fixture.agent.id.clone(),
+        agent_token: None,
         service_id: fixture.service.id.clone(),
         method: Method::GET,
         raw_path: "/oauth".into(),
@@ -1474,6 +1469,12 @@ async fn approve_once(
         consumed_at: None,
         expires_at: NOW + 60_000,
         created_at: NOW,
+        agent_token_id: ctx.agent_token.as_ref().map(|t| t.token_id.clone()),
+        agent_token_prefix: ctx.agent_token.as_ref().map(|t| t.token_prefix.clone()),
+        agent_token_label: ctx
+            .agent_token
+            .as_ref()
+            .and_then(|t| sanitize_token_label(&t.token_label)),
     };
     let url = service.upstream_url.as_deref();
     store.create_approval_request(&approval, url).await.unwrap();
@@ -1566,6 +1567,7 @@ async fn a_checkout_that_cannot_be_served_keeps_its_lease_for_a_retry() {
             summary_args: None,
             vault_locked: false,
             may_hold: true,
+            agent_token: None,
         };
         let lease = approve_once(store, &context, service).await;
         let token = fixture.token().await.plaintext;
@@ -1958,6 +1960,7 @@ async fn streaming_http_proxy_delivers_chunks_incrementally_and_aborts_on_split_
     let mut streamed = broker
         .broker_http_stream(BrokerHttpRequest {
             agent_id: fixture.agent.id.clone(),
+            agent_token: None,
             service_id: fixture.service.id.clone(),
             method: Method::GET,
             raw_path: "/stream".into(),
@@ -1992,6 +1995,7 @@ async fn streaming_http_proxy_delivers_chunks_incrementally_and_aborts_on_split_
     let mut leaked = broker
         .broker_http_stream(BrokerHttpRequest {
             agent_id: fixture.agent.id.clone(),
+            agent_token: None,
             service_id: fixture.service.id.clone(),
             method: Method::GET,
             raw_path: "/leak-split".into(),
@@ -2118,6 +2122,7 @@ async fn path_placeholder_substitutes_after_policy_and_rejects_unsafe_secrets() 
     let reply = broker
         .broker_http_request(BrokerHttpRequest {
             agent_id: fixture.agent.id.clone(),
+            agent_token: None,
             service_id: fixture.service.id.clone(),
             method: Method::POST,
             raw_path: "/botBOT_TOKEN_PLACEHOLDER/sendMessage".into(),
@@ -2154,6 +2159,7 @@ async fn path_placeholder_substitutes_after_policy_and_rejects_unsafe_secrets() 
     let err = broker
         .broker_http_request(BrokerHttpRequest {
             agent_id: fixture.agent.id.clone(),
+            agent_token: None,
             service_id: fixture.service.id.clone(),
             method: Method::POST,
             raw_path: "/botBOT_TOKEN_PLACEHOLDER/sendMessage".into(),
@@ -2488,6 +2494,7 @@ async fn check_reverse_proxy_audit(
     let send = async |method: &Method, raw_path: &str| {
         let request = BrokerHttpRequest {
             agent_id: fixture.agent.id.clone(),
+            agent_token: None,
             service_id: fixture.service.id.clone(),
             method: method.clone(),
             raw_path: raw_path.into(),

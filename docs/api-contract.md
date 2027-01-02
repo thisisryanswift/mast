@@ -581,6 +581,9 @@ type ApprovalRequestDto = {
   grant_id: string;
   agent_id: string;
   agent_slug: string;
+  agent_token_id: string | null; // snapshot of the AgentToken that initiated the call (null on legacy rows)
+  agent_token_prefix: string | null;
+  agent_token_label: string | null;
   service_id: string;
   service_slug: string;
   vault_id: string;
@@ -642,8 +645,9 @@ type NotificationChannelDto = {
 
 ## 6. Audit Log
 
-- `GET /api/v1/audit` (optional `?limit=100&before_seq=...&decision=allow|ask|deny|error|info&service_id=...&agent_id=...`)
+- `GET /api/v1/audit` (optional `?limit=100&before_seq=...&decision=allow|ask|deny|error|info&service_id=...&agent_id=...&agent_token_id=...`)
   Response `200 OK`: `{ "events": AuditEventDto[], "next_before_seq": number | null }`
+  Optional `agent_token_id` filters by the `AgentToken` that authenticated a brokered `Agent` call (1–128 printable ASCII characters; malformed values or `mast_ag_...` bearer secrets return `422 validation_error`). Non-`admin` `User`s remain scoped to their own `Audit Event`s, so querying another `User`'s `Agent` token returns an empty list with no existence oracle.
   Optional `event_type` includes exact matches and `exclude_event_types` removes matches before pagination.
   Each is a comma-separated list of 1–32 names matching `[a-z0-9._-]{1,128}`.
   Empty items or invalid lists return `422 validation_error`. All filters apply together, so exclusions win.
@@ -687,6 +691,9 @@ type AuditEventDto = {
   event_type: string;
   actor_kind: "user" | "agent" | "system";
   actor_id: string | null;
+  agent_token_id: string | null;
+  agent_token_prefix: string | null;
+  agent_token_label: string | null;
   vault_id: string | null;
   service_id: string | null;
   credential_id: string | null;

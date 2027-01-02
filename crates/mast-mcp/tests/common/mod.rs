@@ -184,6 +184,12 @@ pub async fn approve_once(store: &SqliteStore, ctx: &JitCallContext) -> JitResol
         consumed_at: None,
         expires_at: now + 60_000,
         created_at: now,
+        agent_token_id: ctx.agent_token.as_ref().map(|t| t.token_id.clone()),
+        agent_token_prefix: ctx.agent_token.as_ref().map(|t| t.token_prefix.clone()),
+        agent_token_label: ctx
+            .agent_token
+            .as_ref()
+            .and_then(|t| sanitize_token_label(&t.token_label)),
     };
     let url = ctx.service.upstream_url.as_deref();
     store.create_approval_request(&approval, url).await.unwrap();

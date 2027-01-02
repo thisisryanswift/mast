@@ -235,6 +235,7 @@ impl Harness {
             args: CallArgs::new(args),
             summary_args: None,
             may_hold: true,
+            agent_token: None,
         }
     }
 

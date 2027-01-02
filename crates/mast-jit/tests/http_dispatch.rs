@@ -82,6 +82,9 @@ fn sample_alert(locked: bool) -> ApprovalAlert {
     ApprovalAlert {
         approval_id: "01APPROVAL".into(),
         agent_slug: "workstation".into(),
+        agent_token_id: None,
+        agent_token_prefix: None,
+        agent_token_label: None,
         vault_slug: "personal".into(),
         service_slug: "cloudflare".into(),
         capability: "delete_dns".into(),
@@ -1144,5 +1147,111 @@ async fn an_alert_held_up_until_its_request_expired_is_not_sent() {
         drop(guard);
         h.settle().await;
         assert_eq!(h.dispatcher.count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn notification_channels_format_labeled_unlabeled_and_control_char_agent_tokens() {
+    let (base, inbox) = mock_receiver().await;
+    let dispatcher = HttpNotificationDispatcher::new().unwrap();
+    let ntfy = ChannelConfig::Ntfy {
+        base_url: base.clone(),
+        topic: "alerts".into(),
+        bearer_token: None,
+        priority: None,
+        tags: vec![],
+        allow_quick_actions: false,
+        egress: loopback(),
+    };
+    let slack = ChannelConfig::Slack {
+        webhook_url: format!("{base}/slack"),
+        egress: loopback(),
+    };
+    let matrix = ChannelConfig::Matrix {
+        webhook_url: format!("{base}/matrix"),
+        access_token: None,
+        egress: loopback(),
+    };
+    let webhook = ChannelConfig::Webhook {
+        url: format!("{base}/webhook"),
+        signing_secret: None,
+        egress: loopback(),
+    };
+
+    // 1. Labeled token with control, newline, and bidi override chars.
+    let mut labeled = sample_alert(false);
+    labeled.agent_slug = "workstation-work".into();
+    labeled.agent_token_id = Some("01TOK_LABELED".into());
+    labeled.agent_token_prefix = Some("aaaaaaaaaaaa".into());
+    labeled.agent_token_label = Some("codex\r\nHeader: spoof\u{202e}".into());
+
+    // 2. Unlabeled token falls back to prefix.
+    let mut unlabeled = sample_alert(false);
+    unlabeled.agent_slug = "workstation-work".into();
+    unlabeled.agent_token_id = Some("01TOK_PREFIX".into());
+    unlabeled.agent_token_prefix = Some("bbbbbbbbbbbb".into());
+    unlabeled.agent_token_label = Some("   ".into());
+
+    // 3. Unattributed alert omits parentheses altogether.
+    let mut unattributed = sample_alert(false);
+    unattributed.agent_slug = "workstation-work".into();
+
+    for (alert, expected_actor, expected_id, expected_prefix, expected_label) in [
+        (
+            &labeled,
+            "workstation-work (codex Header: spoof)",
+            json!("01TOK_LABELED"),
+            json!("aaaaaaaaaaaa"),
+            json!("codex Header: spoof"),
+        ),
+        (
+            &unlabeled,
+            "workstation-work (bbbbbbbbbbbb)",
+            json!("01TOK_PREFIX"),
+            json!("bbbbbbbbbbbb"),
+            Value::Null,
+        ),
+        (
+            &unattributed,
+            "workstation-work",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ),
+    ] {
+        let before = inbox.lock().unwrap().len();
+        for ch in [&ntfy, &slack, &matrix, &webhook] {
+            assert!(dispatcher.send(ch, alert).await.unwrap().delivered);
+        }
+        let all = wait_for(&inbox, before + 4).await;
+        let batch = &all[before..before + 4];
+
+        let title = header(&batch[0], "Title");
+        let expected_wants = format!("{expected_actor} wants delete_dns");
+        assert!(title.contains(&expected_wants), "{title}");
+        assert!(!title.contains('\u{202e}') && !title.contains('\n') && !title.contains('\r'));
+        let ntfy_body = String::from_utf8(batch[0].body.to_vec()).unwrap();
+        assert!(
+            ntfy_body.contains(&format!("Agent: {expected_actor}\n")),
+            "{ntfy_body}"
+        );
+
+        let slack_json: Value = serde_json::from_slice(&batch[1].body).unwrap();
+        let slack_text = slack_json["text"].as_str().unwrap();
+        assert!(slack_text.contains(&expected_wants), "{slack_text}");
+        assert!(!slack_text.contains('\u{202e}'));
+
+        let matrix_json: Value = serde_json::from_slice(&batch[2].body).unwrap();
+        let matrix_body = matrix_json["body"].as_str().unwrap();
+        assert!(matrix_body.contains(&expected_wants), "{matrix_body}");
+        assert!(
+            matrix_body.contains(&format!("Agent: {expected_actor}\n")),
+            "{matrix_body}"
+        );
+
+        let hook_json: Value = serde_json::from_slice(&batch[3].body).unwrap();
+        assert_eq!(hook_json["approval"]["agent_token_id"], expected_id);
+        assert_eq!(hook_json["approval"]["agent_token_prefix"], expected_prefix);
+        assert_eq!(hook_json["approval"]["agent_token_label"], expected_label);
     }
 }

@@ -15,9 +15,9 @@ use std::fmt;
 
 use mast_access::agent::{authorize_service, verify_token};
 use mast_core::{
-    Agent, AgentTokenId, ApprovalRequestId, AuditRecord, AuditRedactionMode, CallArgs, CallOutcome,
-    CallRecord, CallTarget, CapabilityKind, CredentialId, EphemeralLease, Grant, LeaseId,
-    MastError, MastResult, PolicyRule, Scrubbed, SecretString, Service, Vault,
+    Agent, AgentTokenAttribution, AgentTokenId, ApprovalRequestId, AuditRecord, AuditRedactionMode,
+    CallArgs, CallOutcome, CallRecord, CallTarget, CapabilityKind, CredentialId, EphemeralLease,
+    Grant, LeaseId, MastError, MastResult, PolicyRule, Scrubbed, SecretString, Service, Vault,
 };
 use mast_crypto::VaultKeyRing;
 use mast_policy::{PolicyDecision, PolicyInput, evaluate_policy};
@@ -32,6 +32,7 @@ pub struct CapabilityCall<'a> {
     /// What the Agent authenticated with. It must still be good after a hold.
     pub token: &'a SecretString,
     pub agent: &'a Agent,
+    pub agent_token: Option<&'a AgentTokenAttribution>,
     pub vault: &'a Vault,
     pub service: &'a Service,
     pub grant: &'a Grant,
@@ -50,6 +51,7 @@ impl<'a> CapabilityCall<'a> {
     fn target(&self) -> CallTarget<'a> {
         CallTarget {
             agent: self.agent,
+            token: self.agent_token,
             vault: self.vault,
             service: self.service,
         }
@@ -406,6 +408,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         let context = JitCallContext {
             grant: access.grant,
             agent: access.agent,
+            agent_token: call.agent_token.cloned(),
             service: access.service,
             vault: access.vault,
             capability: call.capability.to_owned(),

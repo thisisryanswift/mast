@@ -59,9 +59,10 @@ pub(super) async fn append_event(
 
     sqlx::query(
         "INSERT INTO audit_events (seq, id, occurred_at, event_type, actor_kind, actor_id, \
+             agent_token_id, agent_token_prefix, agent_token_label, \
              owner_user_id, vault_id, service_id, credential_id, capability, decision, reason, \
              sanitized_meta_json, prev_hash, event_hash) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(seq)
     .bind(event.id.as_str())
@@ -69,6 +70,9 @@ pub(super) async fn append_event(
     .bind(&event.event_type)
     .bind(event.actor_kind.as_str())
     .bind(&event.actor_id)
+    .bind(event.agent_token_id.as_ref().map(|v| v.as_str()))
+    .bind(&event.agent_token_prefix)
+    .bind(&event.agent_token_label)
     .bind(event.owner_user_id.as_ref().map(|v| v.as_str()))
     .bind(event.vault_id.as_ref().map(|v| v.as_str()))
     .bind(event.service_id.as_ref().map(|v| v.as_str()))
@@ -90,6 +94,9 @@ pub(super) async fn append_event(
         event_type: event.event_type,
         actor_kind: event.actor_kind,
         actor_id: event.actor_id,
+        agent_token_id: event.agent_token_id,
+        agent_token_prefix: event.agent_token_prefix,
+        agent_token_label: event.agent_token_label,
         owner_user_id: event.owner_user_id,
         vault_id: event.vault_id,
         service_id: event.service_id,
@@ -196,6 +203,10 @@ impl AuditRepo for SqliteStore {
         }
         if let Some(actor_id) = &filter.actor_id {
             qb.push(" AND actor_id = ").push_bind(actor_id.as_str());
+        }
+        if let Some(token_id) = &filter.agent_token_id {
+            qb.push(" AND agent_token_id = ")
+                .push_bind(token_id.as_str());
         }
         if let Some(owner) = &filter.owner_user_id {
             qb.push(" AND owner_user_id = ").push_bind(owner.as_str());

@@ -135,6 +135,24 @@ describe("History", () => {
     expect(api.listApprovals).toHaveBeenLastCalledWith("denied", { view: "summary" });
   });
 
+  it("renders per-token attribution in approval history rows", async () => {
+    const api = stubApi({
+      listApprovals: async () =>
+        approvalList([
+          approval({
+            id: "tok-1",
+            status: "approved",
+            agent_slug: "workstation-work",
+            agent_token_id: "01TOK1",
+            agent_token_prefix: "aaaaaaaaaaaa",
+            agent_token_label: "codex",
+          }),
+        ]),
+    });
+    renderPage("/approvals?tab=history", api);
+    expect(await screen.findByText(/workstation-work \(codex\) → personal\/github/)).toBeInTheDocument();
+  });
+
   it("says next to a clipped name what is missing and whether anything is hidden", async () => {
     const names = [
       `${"a".repeat(200)}\ufe00`,

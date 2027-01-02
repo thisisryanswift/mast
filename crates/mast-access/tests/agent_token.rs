@@ -121,3 +121,92 @@ async fn an_agent_works_only_while_its_owner_is_enabled() {
         assert_eq!(grant.unwrap().is_none(), disabled);
     }
 }
+
+#[tokio::test]
+async fn verify_token_returns_sanitized_attribution_and_withholds_it_on_hash_mismatch() {
+    let store = SqliteStore::connect_in_memory().await.unwrap();
+    let owner = user(&store, "owner").await;
+    let agent = Agent {
+        id: AgentId::new(),
+        owner_user_id: owner.id.clone(),
+        slug: "workstation-work".into(),
+        display_name: "Workstation Work".into(),
+        description: String::new(),
+        disabled_at: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.create_agent(&agent).await.unwrap();
+
+    let gen_labeled = generate_agent_token();
+    let tok_labeled = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: agent.id.clone(),
+        label: "codex\r\n\u{202e}cli".into(),
+        token_prefix: gen_labeled.prefix.clone(),
+        token_hash: gen_labeled.hash.clone(),
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+        created_at: 1,
+    };
+    store.create_agent_token(&tok_labeled).await.unwrap();
+
+    let gen_unlabeled = generate_agent_token();
+    let tok_unlabeled = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: agent.id.clone(),
+        label: "   ".into(),
+        token_prefix: gen_unlabeled.prefix.clone(),
+        token_hash: gen_unlabeled.hash.clone(),
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+        created_at: 1,
+    };
+    store.create_agent_token(&tok_unlabeled).await.unwrap();
+
+    let verified_a = verify_token(&store, gen_labeled.plaintext.expose_secret(), 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified_a.token_id, tok_labeled.id);
+    assert_eq!(verified_a.token_prefix, gen_labeled.prefix);
+    assert_eq!(
+        sanitize_token_label(&verified_a.token_label).as_deref(),
+        Some("codex cli")
+    );
+    let attr_a = verified_a.token_attribution();
+    assert_eq!(attr_a.token_id, tok_labeled.id);
+    assert_eq!(attr_a.token_prefix, gen_labeled.prefix);
+
+    let verified_b = verify_token(&store, gen_unlabeled.plaintext.expose_secret(), 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified_b.token_id, tok_unlabeled.id);
+    assert_eq!(sanitize_token_label(&verified_b.token_label), None);
+
+    // A wrong secret sharing an existing 12-char prefix must not attribute the denial.
+    let guessed = format!(
+        "mast_ag_{}_0000000000000000000000000000000000000000000",
+        gen_labeled.prefix
+    );
+    let mismatch = verify_token(&store, &guessed, 10)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(mismatch.reason, "invalid agent token");
+    assert_eq!(mismatch.agent_id, None);
+    assert_eq!(mismatch.token, None);
+
+    // Once revoked, presenting the authentic token attributes the denial to that token.
+    store.revoke_agent_token(&tok_labeled.id, 20).await.unwrap();
+    let revoked = verify_token(&store, gen_labeled.plaintext.expose_secret(), 21)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(revoked.reason, "revoked agent token");
+    assert_eq!(revoked.agent_id.as_ref(), Some(&agent.id));
+    assert_eq!(revoked.token, Some(attr_a));
+}

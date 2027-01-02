@@ -178,3 +178,547 @@ async fn a_checkpoint_requires_a_matching_live_archive_event_even_when_all_links
         assert_eq!(missing["checked_count"], last - 1);
     }
 }
+
+#[tokio::test]
+async fn per_token_attribution_spans_all_broker_planes_approvals_filtering_and_user_isolation() {
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::routing::{any, post};
+    use common::agents::{rpc, tool_call};
+    use common::upstreams::{loopback, serve};
+    use common::{PASSWORD, id_of, spawn};
+    use mast_broker::{MitmCa, MitmProxyServer};
+    use reqwest::Method;
+
+    const SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFnVQvqpFyyoQOmbsFI4Oym0wkeuL70/J2ECo90BRdVL agent@example.test";
+
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    // Enable passthrough on the Vault so we can exercise both MITM proxy_call and proxy_passthrough.
+    h.patch(
+        &format!("/vaults/{vault_id}"),
+        json!({ "unmatched_host_policy": "passthrough" }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // Start the explicit HTTP/CONNECT MITM proxy listener backed by the server's HttpBroker.
+    mast_crypto::install_pq_crypto_provider().unwrap();
+    let proxy_listener = loopback().await;
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let ca = Arc::new(MitmCa::generate().unwrap());
+    let ca_cert = reqwest::Certificate::from_pem(ca.cert_pem().as_bytes()).unwrap();
+    let mitm = Arc::new(
+        MitmProxyServer::new(h.state.http_broker.clone(), ca).with_passthrough_egress_policy(
+            mast_egress::EgressPolicy {
+                allow_loopback: true,
+                ..Default::default()
+            },
+        ),
+    );
+    tokio::spawn(mitm.serve(proxy_listener));
+
+    // Mock MCP upstream supporting initialize, tools/list, tools/call, prompts/get, resources/read.
+    let mcp_upstream = serve(Router::new().route(
+        "/mcp",
+        post(|axum::Json(req): axum::Json<Value>| async move {
+            let id = req["id"].clone();
+            let result = match req["method"].as_str().unwrap_or("") {
+                "initialize" => json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
+                    "serverInfo": { "name": "mock-mcp", "version": "1.0" },
+                }),
+                "tools/list" => json!({
+                    "tools": [
+                        { "name": "ping_tool", "description": "Ping", "inputSchema": { "type": "object" } },
+                        { "name": "ask_tool", "description": "Needs approval", "inputSchema": { "type": "object" } },
+                        { "name": "deny_tool", "description": "Denied", "inputSchema": { "type": "object" } },
+                    ]
+                }),
+                "tools/call" => json!({ "content": [{ "type": "text", "text": "ok" }] }),
+                "prompts/get" => json!({ "messages": [] }),
+                "resources/read" => json!({ "contents": [] }),
+                _ => json!({}),
+            };
+            axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        }),
+    ))
+    .await;
+
+    // Mock HTTP upstream for reverse proxy + MITM proxy_call + MITM passthrough.
+    let http_listener = loopback().await;
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_upstream = format!("http://127.0.0.1:{http_port}");
+    tokio::spawn(async move {
+        let app = Router::new().fallback(any(|| async { "upstream-ok" }));
+        axum::serve(http_listener, app).await.unwrap();
+    });
+
+    // Create MCP, HTTP, SSH CA, GenericSecret Services, plus a Bundle.
+    let mcp_id = id_of(
+        &h.create_service(
+            &vault_id,
+            json!({
+                "slug": "mcp",
+                "display_name": "MCP",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_upstream}/mcp"),
+                "mcp_transport": "streamable_http",
+                "auth_mode": "none",
+                "audit_redaction_mode": "truncated_scrubbed",
+            }),
+        )
+        .await,
+    );
+    h.post(&format!("/services/{mcp_id}/tools/sync"), json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+
+    let http_id = id_of(
+        &h.create_service(
+            &vault_id,
+            json!({
+                "slug": "api",
+                "display_name": "API",
+                "service_kind": "http_upstream",
+                "upstream_url": http_upstream,
+                "auth_mode": "none",
+                "proxy_config": {
+                    "allowed_hosts": ["api.widgets.test"],
+                    "allow_loopback": true,
+                },
+            }),
+        )
+        .await,
+    );
+
+    let ssh_id = id_of(
+        &h.create_service(
+            &vault_id,
+            json!({
+                "slug": "bastion",
+                "display_name": "Bastion",
+                "service_kind": "ssh_target",
+                "auth_mode": "ssh_ca",
+                "upstream_url": "ssh://bastion.example.test:22",
+                "generate_ssh_ca": true,
+            }),
+        )
+        .await,
+    );
+
+    let secret_id = id_of(
+        &h.create_service(
+            &vault_id,
+            json!({
+                "slug": "breakglass",
+                "display_name": "Breakglass",
+                "service_kind": "generic_secret",
+                "auth_mode": "none",
+                "generic_login": {
+                    "username": "ops",
+                    "password": "ops-secret-password-never-log",
+                    "allow_break_glass_checkout": true,
+                },
+            }),
+        )
+        .await,
+    );
+
+    h.post(
+        "/bundles",
+        json!({
+            "slug": "dev",
+            "display_name": "Dev Bundle",
+            "services": [{ "service_id": mcp_id, "tool_prefix": "m" }],
+        }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
+
+    // Create ONE Agent (`workstation-work`) and mint THREE tokens on it (`codex`, `claude-code`, unlabeled).
+    let agent_id = h.create_agent("workstation-work").await;
+    let mint = async |h: &mut Harness, label: &str| {
+        let res = h
+            .post(
+                &format!("/agents/{agent_id}/tokens"),
+                json!({ "label": label }),
+            )
+            .await
+            .expect_status(StatusCode::CREATED);
+        (
+            id_of(&res["token"]),
+            res["token"]["token_prefix"].as_str().unwrap().to_owned(),
+            res["plaintext_token"].as_str().unwrap().to_owned(),
+        )
+    };
+    let (codex_id, codex_prefix, codex_bearer) = mint(&mut h, "codex").await;
+    let (claude_id, claude_prefix, claude_bearer) = mint(&mut h, "claude-code").await;
+    // Also seed a legacy/unlabeled AgentToken row (`label = ""`) to verify prefix fallback.
+    let (plain_id, plain_prefix, plain_bearer) = {
+        use mast_core::{AgentId, AgentToken, AgentTokenId};
+        use mast_store::AgentRepo;
+        let generated = mast_crypto::generate_agent_token();
+        let id = AgentTokenId::new();
+        let row = AgentToken {
+            id: id.clone(),
+            agent_id: AgentId::from(agent_id.as_str()),
+            label: String::new(),
+            token_prefix: generated.prefix.clone(),
+            token_hash: generated.hash.clone(),
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+            created_at: mast_core::now_ms(),
+        };
+        h.state.store.create_agent_token(&row).await.unwrap();
+        (
+            id.to_string(),
+            generated.prefix,
+            generated.plaintext.expose_secret().to_owned(),
+        )
+    };
+
+    // Configure Grants once on the shared Agent across all 4 Services.
+    h.grant(
+        &agent_id,
+        &mcp_id,
+        json!([
+            { "capability": "ping_tool", "effect": "allow" },
+            { "capability": "ask_tool", "effect": "ask" },
+            { "capability": "deny_tool", "effect": "deny" },
+            { "capability": "prompt:daily", "effect": "allow" },
+            { "capability": "resource:*", "effect": "allow" },
+        ]),
+    )
+    .await;
+    h.grant(
+        &agent_id,
+        &http_id,
+        json!([{ "capability": "GET /widgets", "effect": "allow" }]),
+    )
+    .await;
+    h.grant(
+        &agent_id,
+        &ssh_id,
+        json!([{ "capability": "ssh:sign", "effect": "allow" }]),
+    )
+    .await;
+    h.grant(
+        &agent_id,
+        &secret_id,
+        json!([{ "capability": "secret:checkout", "effect": "allow" }]),
+    )
+    .await;
+
+    // 1. MCP Gateway: tools/call (allow + deny + ask), prompts/get, resources/read.
+    h.mcp(
+        "/mcp/personal/mcp",
+        &codex_bearer,
+        tool_call(2, "ping_tool", json!({})),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+    h.mcp(
+        "/mcp/personal/mcp",
+        &codex_bearer,
+        rpc(3, "prompts/get", json!({ "name": "daily" })),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+    h.mcp(
+        "/mcp/personal/mcp",
+        &codex_bearer,
+        rpc(
+            4,
+            "resources/read",
+            json!({ "uri": "https://docs.example.test/runbook" }),
+        ),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // Held `ask_tool` with `codex` snapshots token attribution onto ApprovalRequestDto.
+    let held_codex = spawn(h.mcp_request(
+        "/mcp/personal/mcp",
+        &codex_bearer,
+        tool_call(5, "ask_tool", json!({ "step": 1 })),
+        None,
+    ));
+    let pending_codex = h.wait_for_pending("mcp").await;
+    assert_eq!(pending_codex["agent_token_id"], codex_id);
+    assert_eq!(pending_codex["agent_token_prefix"], codex_prefix);
+    assert_eq!(pending_codex["agent_token_label"], "codex");
+    let pending_codex_id = id_of(&pending_codex);
+    h.decide(&pending_codex_id, json!({ "decision": "approve_once" }))
+        .await
+        .expect_status(StatusCode::OK);
+    held_codex.await.unwrap().expect_status(StatusCode::OK);
+
+    // Held `ask_tool` with unlabeled token stores null label + valid prefix on ApprovalRequestDto.
+    let held_plain = spawn(h.mcp_request(
+        "/mcp/personal/mcp",
+        &plain_bearer,
+        tool_call(6, "ask_tool", json!({ "step": 2 })),
+        None,
+    ));
+    let pending_plain = h.wait_for_pending("mcp").await;
+    assert_eq!(pending_plain["agent_token_id"], plain_id);
+    assert_eq!(pending_plain["agent_token_prefix"], plain_prefix);
+    assert_eq!(pending_plain["agent_token_label"], Value::Null);
+    h.decide(&id_of(&pending_plain), json!({ "decision": "deny" }))
+        .await
+        .expect_status(StatusCode::OK);
+    held_plain.await.unwrap().expect_status(StatusCode::OK);
+
+    // MCP deny + Bundle tools/list & tools/call using `claude-code` token.
+    h.mcp(
+        "/mcp/personal/mcp",
+        &claude_bearer,
+        tool_call(7, "deny_tool", json!({})),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+    h.mcp(
+        "/mcp/bundles/dev",
+        &claude_bearer,
+        rpc(8, "tools/list", json!({})),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+    h.mcp(
+        "/mcp/bundles/dev",
+        &claude_bearer,
+        tool_call(9, "m__ping_tool", json!({})),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+    h.mcp(
+        "/mcp/bundles/dev",
+        &claude_bearer,
+        tool_call(10, "unknown__tool", json!({})),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // 2. Outbound HTTP reverse proxy (`/proxy/...`) with `codex`, plus MITM proxy with both tokens.
+    h.as_agent(
+        Method::GET,
+        "/proxy/personal/api/widgets",
+        &codex_bearer,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    let mitm_codex = reqwest::Client::builder()
+        .add_root_certificate(ca_cert.clone())
+        .proxy(
+            reqwest::Proxy::all(&proxy_url)
+                .unwrap()
+                .basic_auth(&codex_bearer, "personal"),
+        )
+        .build()
+        .unwrap();
+    let res = mitm_codex
+        .get("https://api.widgets.test/widgets")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // MITM matched proxy_call + unmatched-host passthrough with `claude-code`.
+    let mitm_claude = reqwest::Client::builder()
+        .add_root_certificate(ca_cert)
+        .proxy(
+            reqwest::Proxy::all(&proxy_url)
+                .unwrap()
+                .basic_auth(&claude_bearer, "personal"),
+        )
+        .build()
+        .unwrap();
+    let res = mitm_claude
+        .get("https://api.widgets.test/widgets")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let passthrough_res = mitm_claude
+        .get(format!("{http_upstream}/unmatched"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(passthrough_res.status(), StatusCode::OK);
+
+    // 3. OpenSSH CA certificate signing with `codex`.
+    h.as_agent(
+        Method::POST,
+        &format!("/api/v1/services/{ssh_id}/ssh/sign"),
+        &codex_bearer,
+        Some(json!({
+            "public_key": SSH_PUBKEY,
+            "principals": ["deploy"],
+            "ttl_seconds": 60,
+        })),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // 4. Generic secret break-glass checkout with `claude-code`.
+    h.as_agent(
+        Method::POST,
+        &format!("/api/v1/services/{secret_id}/secret/checkout"),
+        &claude_bearer,
+        Some(json!({ "reason": "incident response" })),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // 5. Revoking `codex` still attributes subsequent `auth.denied` attempts and preserves history!
+    h.delete(&format!("/agents/{agent_id}/tokens/{codex_id}"))
+        .await
+        .expect_status(StatusCode::NO_CONTENT);
+    h.as_agent(
+        Method::GET,
+        &format!("/api/v1/services/{ssh_id}/ssh/ca-pubkey"),
+        &codex_bearer,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::UNAUTHORIZED);
+
+    // Approval history preserves token snapshot metadata even after token revocation.
+    let approval_detail = h
+        .get(&format!("/approvals/{pending_codex_id}"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(approval_detail["approval"]["agent_token_id"], codex_id);
+    assert_eq!(
+        approval_detail["approval"]["agent_token_prefix"],
+        codex_prefix
+    );
+    assert_eq!(approval_detail["approval"]["agent_token_label"], "codex");
+
+    // Verify `?agent_token_id=` separates `codex` vs `claude-code` vs unlabeled cleanly.
+    let codex_audit = h
+        .get(&format!("/audit?agent_token_id={codex_id}&limit=100"))
+        .await
+        .expect_status(StatusCode::OK);
+    let codex_events = codex_audit["events"].as_array().unwrap();
+    let codex_types: Vec<&str> = codex_events
+        .iter()
+        .map(|e| e["event_type"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "mcp.tool_call",
+        "mcp.prompts_get",
+        "mcp.resources_read",
+        "http.proxy_call",
+        "ssh.cert_signed",
+        "auth.denied",
+    ] {
+        assert!(
+            codex_types.contains(&expected),
+            "missing {expected} in codex events: {codex_types:?}"
+        );
+    }
+    for ev in codex_events {
+        assert_eq!(ev["actor_id"], agent_id);
+        assert_eq!(ev["agent_token_id"], codex_id);
+        assert_eq!(ev["agent_token_prefix"], codex_prefix);
+        assert_eq!(ev["agent_token_label"], "codex");
+    }
+
+    let claude_audit = h
+        .get(&format!("/audit?agent_token_id={claude_id}&limit=100"))
+        .await
+        .expect_status(StatusCode::OK);
+    let claude_events = claude_audit["events"].as_array().unwrap();
+    let claude_types: Vec<&str> = claude_events
+        .iter()
+        .map(|e| e["event_type"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "mcp.tool_call",
+        "mcp.bundle_tools_list",
+        "mcp.bundle_tool_call",
+        "http.proxy_call",
+        "http.proxy_passthrough",
+        "secret.break_glass_checkout",
+    ] {
+        assert!(
+            claude_types.contains(&expected),
+            "missing {expected} in claude events: {claude_types:?}"
+        );
+    }
+    for ev in claude_events {
+        assert_eq!(ev["actor_id"], agent_id);
+        assert_eq!(ev["agent_token_id"], claude_id);
+        assert_eq!(ev["agent_token_prefix"], claude_prefix);
+        assert_eq!(ev["agent_token_label"], "claude-code");
+    }
+
+    let plain_audit = h
+        .get(&format!("/audit?agent_token_id={plain_id}&limit=100"))
+        .await
+        .expect_status(StatusCode::OK);
+    let plain_events = plain_audit["events"].as_array().unwrap();
+    assert!(!plain_events.is_empty());
+    for ev in plain_events {
+        assert_eq!(ev["agent_token_id"], plain_id);
+        assert_eq!(ev["agent_token_prefix"], plain_prefix);
+        assert_eq!(ev["agent_token_label"], Value::Null);
+    }
+
+    // Raw token secrets must NEVER appear anywhere in the audit log.
+    let full_text = h.audit_text().await;
+    assert!(
+        !full_text.contains(&codex_bearer)
+            && !full_text.contains(&claude_bearer)
+            && !full_text.contains(&plain_bearer)
+            && !full_text.contains("ops-secret-password-never-log")
+    );
+    h.assert_audit_valid().await;
+
+    // 6. Cross-User fail-closed isolation: non-Admin Member `bob` cannot enumerate Alice's token IDs.
+    let (bob_cookie, _, _) = h.invite_user("bob", PASSWORD).await;
+    let bob_view = h
+        .req_with_cookie(
+            Method::GET,
+            &format!("/audit?agent_token_id={codex_id}"),
+            None,
+            bob_cookie.as_deref(),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(bob_view["events"], json!([]));
+
+    // 7. Empty `agent_token_id=` behaves like `agent_id=` (unfiltered), while malformed values
+    // and pasted `mast_ag_...` bearer secrets reject with 422.
+    h.get("/audit?agent_token_id=")
+        .await
+        .expect_status(StatusCode::OK);
+    for invalid in [
+        "%20",
+        "bad%20id",
+        "bad%0Aid",
+        &"x".repeat(129),
+        &codex_bearer,
+        "mast_ag_aaaaaaaaaaaa_secret",
+    ] {
+        let err = h
+            .get(&format!("/audit?agent_token_id={invalid}"))
+            .await
+            .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err["error"]["code"], "validation_error");
+    }
+}

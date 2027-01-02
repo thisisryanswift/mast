@@ -35,7 +35,7 @@ pub use hashing::{
     service_revision,
 };
 pub use id::*;
-pub use scrubber::{OidcProviderId, Scrubbed};
+pub use scrubber::{OidcProviderId, Scrubbed, sanitize_token_label, sanitize_token_prefix};
 pub use secret::{
     ACTION_TOKEN_PREFIX, AGENT_TOKEN_PREFIX, CREDENTIAL_PREFIXES, INVITE_TOKEN_PREFIX,
     PQ_SECRET_KEY_PREFIX, SecretBytes, SecretString,

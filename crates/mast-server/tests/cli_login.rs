@@ -773,6 +773,9 @@ async fn retrying_a_denial_records_who_made_it_not_who_retried() {
         decision: AuditDecision::Deny,
         reason: "test".into(),
         sanitized_meta_json: json!({ "label": label }).to_string(),
+        agent_token_id: None,
+        agent_token_prefix: None,
+        agent_token_label: None,
     };
     drop(logins.begin_denial(&login.id, &login.code, event).unwrap());
 

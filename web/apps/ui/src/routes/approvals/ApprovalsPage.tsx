@@ -13,7 +13,13 @@ import { cn } from "@/lib/cn";
 import type { ApprovalRequestDto, ApprovalStatus, DecideResponse, DecisionScope } from "@/lib/types";
 import { useAction, useNow, useResource } from "@/lib/hooks";
 import { formatDuration, formatShortTime, formatTime, relativeTime } from "@/lib/format";
-import { ApprovalCard, describeDecision, hasOngoingScope, type DecisionReceiptInfo } from "./ApprovalCard";
+import {
+  ApprovalCard,
+  agentTokenBadge,
+  describeDecision,
+  hasOngoingScope,
+  type DecisionReceiptInfo,
+} from "./ApprovalCard";
 import { ChannelsPanel } from "./ChannelsPanel";
 import { InspectedPreview } from "./ApprovalArgsView";
 import { useSharedVaults } from "./useSharedVaults";
@@ -39,6 +45,8 @@ function queueTabParts(a: ApprovalRequestDto, all: ApprovalRequestDto[]): { cap:
   const cap = plainLabel(a.capability, 32);
   const duplicates = all.some((other) => other.id !== a.id && other.capability === a.capability);
   if (!duplicates) return { cap, suffix: null };
+  const token = agentTokenBadge(a);
+  if (token) return { cap, suffix: plainLabel(token.display, 22) };
   const hint = safeSummaryHint(a.sanitized_args);
   if (hint) return { cap, suffix: plainLabel(hint, 22) };
   return { cap, suffix: `#${a.call_hash_hex.slice(0, 6)}` };
@@ -457,6 +465,7 @@ function History() {
           )}
           {r.data?.approvals.map((a) => {
             const hint = safeSummaryHint(a.sanitized_args);
+            const tokenBadge = agentTokenBadge(a);
             return (
               <li key={a.id}>
                 <Link
@@ -473,8 +482,9 @@ function History() {
                         <InspectedPreview text={a.capability} max={200} />
                       </div>
                       <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 break-words text-[13px] text-muted">
-                        <span className="font-mono text-xs">
-                          {a.agent_slug} → {a.vault_slug}/{a.service_slug}
+                        <span className="break-all font-mono text-xs [overflow-wrap:anywhere]">
+                          {a.agent_slug}
+                          {tokenBadge ? ` (${tokenBadge.display})` : ""} → {a.vault_slug}/{a.service_slug}
                         </span>
                         {hint && (
                           <>

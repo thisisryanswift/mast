@@ -235,6 +235,7 @@ impl World {
             credential_use,
             kind: CapabilityKind::McpTool,
             now_ms: now_ms(),
+            agent_token: None,
         };
         decide_capability(&*h.store, &h.keyring, jit, &call, prepare)
             .await
@@ -269,6 +270,9 @@ impl World {
             consumed_at: None,
             expires_at: now_ms() + 60_000,
             created_at: now_ms(),
+            agent_token_id: None,
+            agent_token_prefix: None,
+            agent_token_label: None,
         };
         let url = h.service.upstream_url.as_deref();
         h.store
@@ -1628,6 +1632,7 @@ async fn diagnostics_never_show_the_resource_of_a_call() {
         summary_args: Some(args.clone()),
         vault_locked: false,
         may_hold: true,
+        agent_token: None,
     };
     for shown in [
         format!("{context:?}"),

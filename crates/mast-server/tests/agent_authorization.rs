@@ -318,6 +318,7 @@ impl Surfaces {
         });
         let broker = state.http_broker.broker_http_request(BrokerHttpRequest {
             agent_id: rows.agent.id.clone(),
+            agent_token: None,
             service_id: rows.services[1].id.clone(),
             method: Method::GET,
             raw_path: "/widgets".into(),

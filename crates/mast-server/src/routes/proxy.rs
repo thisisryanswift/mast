@@ -49,12 +49,13 @@ async fn dispatch(
 ) -> ApiResult<Response> {
     let now = now_ms();
     let endpoint = AgentEndpoint::from_params(Plane::Proxy, params)?;
-    let (agent, service) = endpoint.admit(state, &headers, now).await?;
+    let (verified, service) = endpoint.admit(state, &headers, now).await?;
     let raw_path = raw_suffix(uri.path(), endpoint.names_user());
     let response = state
         .http_broker
         .broker_http_stream(BrokerHttpRequest {
-            agent_id: agent.id.clone(),
+            agent_id: verified.agent.id.clone(),
+            agent_token: Some(verified.token_attribution()),
             service_id: service.id.clone(),
             method,
             raw_path,

@@ -51,11 +51,12 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
     }
 
     pub async fn handle_bundle_http(&self, req: BundleHttpRequest) -> MastResult<McpHttpResponse> {
-        let agent = self
+        let verified = self
             .gateway
             .authenticate_agent(&req.headers, req.now_ms)
-            .await?
-            .agent;
+            .await?;
+        let token_attr = verified.token_attribution();
+        let agent = verified.agent;
         if agent.id != req.agent.id {
             return Err(MastError::Unauthorized("Valid Agent token required".into()));
         }
@@ -73,6 +74,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                     .append_audit_event(
                         AuditRecord::BundleCallDenied {
                             agent: &req.agent.id,
+                            token: Some(&token_attr),
                             bundle: &req.bundle,
                             reason: "No active Grant in Bundle",
                         }
@@ -97,6 +99,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                     .append_audit_event(
                         AuditRecord::BundleToolsListed {
                             agent: &req.agent.id,
+                            token: Some(&token_attr),
                             bundle: &req.bundle,
                             tool_count: tools.len(),
                         }
@@ -121,6 +124,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                         .append_audit_event(
                             AuditRecord::BundleCallDenied {
                                 agent: &req.agent.id,
+                                token: Some(&token_attr),
                                 bundle: &req.bundle,
                                 reason,
                             }

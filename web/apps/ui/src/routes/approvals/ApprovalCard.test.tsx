@@ -122,6 +122,50 @@ describe("ApprovalCard (editorial warrant)", () => {
     expect(screen.queryByRole("button", { name: /approve/i })).not.toBeInTheDocument();
   });
 
+  it("displays labeled Agent token badge, falls back to prefix when unlabeled, and omits badge when unattributed", () => {
+    const { unmount: unmountLabeled } = renderWithApi(
+      <ApprovalCard
+        approval={approval({
+          agent_token_id: "01TOK1",
+          agent_token_prefix: "aaaaaaaaaaaa",
+          agent_token_label: "codex\u202e",
+        })}
+      />,
+      decideStub(),
+    );
+    const labeledBadge = screen.getByText("codex[U+202E RLO]");
+    expect(labeledBadge).toHaveAttribute("title", "Agent token · codex[U+202E RLO] · aaaaaaaaaaaa… · (01TOK1)");
+    unmountLabeled();
+
+    const { unmount: unmountPrefix } = renderWithApi(
+      <ApprovalCard
+        approval={approval({
+          agent_token_id: "01TOK2",
+          agent_token_prefix: "bbbbbbbbbbbb",
+          agent_token_label: null,
+        })}
+      />,
+      decideStub(),
+    );
+    expect(screen.getByText("bbbbbbbbbbbb…")).toHaveAttribute(
+      "title",
+      "Agent token · bbbbbbbbbbbb… · (01TOK2)",
+    );
+    unmountPrefix();
+
+    renderWithApi(
+      <ApprovalCard
+        approval={approval({
+          agent_token_id: null,
+          agent_token_prefix: null,
+          agent_token_label: null,
+        })}
+      />,
+      decideStub(),
+    );
+    expect(screen.queryByTitle(/^Agent token ·/)).not.toBeInTheDocument();
+  });
+
   describe("live hold countdown", () => {
     afterEach(() => vi.useRealTimers());
 

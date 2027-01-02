@@ -255,3 +255,65 @@ async fn interrupted_write_never_publishes_a_prefix() {
     assert_eq!(live["checked_count"], 500);
     assert!(live["checkpoint_seq"].is_null());
 }
+
+#[tokio::test]
+async fn verify_and_archive_round_trip_mixed_legacy_and_token_attributed_events() {
+    use mast_core::AgentTokenId;
+
+    let f = Fixture::new(2, None).await;
+    let tok_id = AgentTokenId::new();
+    let store = SqliteStore::connect(f.0.join("mast.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let mut attributed = AuditRecord::PasswordLoginDenied { user: None }.at(3);
+    attributed.event_type = "mcp.tool_call".into();
+    attributed.agent_token_id = Some(tok_id.clone());
+    attributed.agent_token_prefix = Some("aaaaaaaaaaaa".into());
+    attributed.agent_token_label = Some("codex".into());
+    store.append_audit_event(attributed).await.unwrap();
+    store
+        .append_audit_event(AuditRecord::PasswordLoginDenied { user: None }.at(4))
+        .await
+        .unwrap();
+    store.close().await;
+
+    let verified = f.success(&["verify", "--db", "mast.db"]);
+    assert_eq!(verified["valid"], true);
+    assert_eq!(verified["checked_count"], 4);
+
+    let archived = f.success(&[
+        "archive",
+        "--db",
+        "mast.db",
+        "--out",
+        "mixed.jsonl",
+        "--before-seq",
+        "4",
+    ]);
+    assert_eq!(archived["archived_count"], 3);
+    let check_archive = f.success(&["verify-archive", "mixed.jsonl"]);
+    assert_eq!(
+        check_archive["archive_sha256_hex"],
+        archived["archive_sha256_hex"]
+    );
+
+    let lines: Vec<Value> = fs::read_to_string(f.0.join("mixed.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].get("agent_token_id").is_none());
+    assert_eq!(lines[2]["agent_token_id"], tok_id.as_str());
+    assert_eq!(lines[2]["agent_token_prefix"], "aaaaaaaaaaaa");
+    assert_eq!(lines[2]["agent_token_label"], "codex");
+
+    // Tampering with agent_token_label in the JSONL archive fails verify-archive.
+    let raw = fs::read_to_string(f.0.join("mixed.jsonl")).unwrap();
+    fs::write(f.0.join("tampered.jsonl"), raw.replace("codex", "claude")).unwrap();
+    assert!(
+        !f.run(&["verify-archive", "tampered.jsonl"])
+            .status
+            .success()
+    );
+}

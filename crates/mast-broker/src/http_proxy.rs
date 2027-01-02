@@ -202,6 +202,7 @@ pub struct StaticSecretPayload {
 /// The caller authenticates the Agent before invoking the broker.
 pub struct BrokerHttpRequest {
     pub agent_id: AgentId,
+    pub agent_token: Option<AgentTokenAttribution>,
     pub service_id: ServiceId,
     pub method: Method,
     /// Raw request path before URL normalization, without the query string.
@@ -324,8 +325,10 @@ impl<S: Store> HttpBroker<S> {
     ) -> MastResult<PreparedRequest> {
         let (agent, vault, service) =
             load_context(&*self.store, &req.agent_id, &req.service_id).await?;
+        let agent_token = req.agent_token.clone();
         let access = Access {
             agent: &agent,
+            token: agent_token.as_ref(),
             vault: &vault,
             service: &service,
             now_ms: req.now_ms,

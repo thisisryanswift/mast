@@ -32,8 +32,11 @@ pub async fn ca_pubkey(
 ) -> ApiResult<Json<Value>> {
     let service = if has_bearer(&headers) {
         let now = now_ms();
-        let agent = authenticate_agent(&state, &headers, AgentRoute::SshCaPublicKey, now).await?;
-        granted_service_by_id(&state, &agent, &id, now).await?.1
+        let verified =
+            authenticate_agent(&state, &headers, AgentRoute::SshCaPublicKey, now).await?;
+        granted_service_by_id(&state, &verified.agent, &id, now)
+            .await?
+            .1
     } else {
         let auth = authenticate(&headers, &state)
             .await?
@@ -65,7 +68,9 @@ pub async fn sign(
     ApiJson(mut body): ApiJson<SshSignRequest>,
 ) -> ApiResult<Json<Value>> {
     let now = now_ms();
-    let agent = authenticate_agent(&state, &headers, AgentRoute::SshSign, now).await?;
+    let verified = authenticate_agent(&state, &headers, AgentRoute::SshSign, now).await?;
+    let token_attr = verified.token_attribution();
+    let agent = verified.agent;
     let (vault, service, grant) = granted_service_by_id(&state, &agent, &id, now).await?;
     body.ttl_seconds = Some(
         body.ttl_seconds
@@ -74,7 +79,17 @@ pub async fn sign(
     );
     let signed = state
         .ssh_broker
-        .sign_user_certificate(&agent, &vault, &service, &grant, body, now)
+        .sign_user_certificate(
+            CallTarget {
+                agent: &agent,
+                token: Some(&token_attr),
+                vault: &vault,
+                service: &service,
+            },
+            &grant,
+            body,
+            now,
+        )
         .await
         .map_err(broker_error)?;
     Ok(Json(
@@ -98,11 +113,14 @@ pub async fn checkout(
     ApiJson(body): ApiJson<CheckoutBody>,
 ) -> ApiResult<Response> {
     let now = now_ms();
-    let agent = authenticate_agent(&state, &headers, AgentRoute::SecretCheckout, now).await?;
+    let verified = authenticate_agent(&state, &headers, AgentRoute::SecretCheckout, now).await?;
+    let token_attr = verified.token_attribution();
+    let agent = verified.agent;
     let (vault, service, grant) = granted_service_by_id(&state, &agent, &id, now).await?;
     let request = CheckoutRequest {
         token: &bearer_token(&headers).ok_or_else(ApiError::agent_unauthorized)?,
         agent: &agent,
+        agent_token: Some(&token_attr),
         vault: &vault,
         service: &service,
         grant: &grant,

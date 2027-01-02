@@ -9,8 +9,14 @@ use mast_store::AuditRepo;
 async fn typed_records_are_chained_exactly_as_rendered() {
     let s = store().await;
     let f = fixture(&s, "alice").await;
+    let token_attr = AgentTokenAttribution {
+        token_id: AgentTokenId::new(),
+        token_prefix: "aaaaaaaaaaaa".into(),
+        token_label: "codex".into(),
+    };
     let target = CallTarget {
         agent: &f.agent,
+        token: Some(&token_attr),
         vault: &f.vault,
         service: &f.service,
     };
@@ -276,4 +282,233 @@ async fn a_new_archive_cannot_hide_a_missing_checkpoint_event() {
         Some(checkpoint)
     );
     assert_eq!(store.min_audit_seq().await.unwrap(), Some(2));
+}
+
+#[tokio::test]
+async fn upgrading_a_pre_0009_database_preserves_the_sha512_audit_chain_and_binds_new_token_attribution()
+ {
+    use mast_store::{ApprovalRepo, AuditListFilter};
+    use sqlx::Connection;
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    let db = TempDb::new();
+    let opts = SqliteConnectOptions::new()
+        .filename(&db.path)
+        .create_if_missing(true);
+    let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+    let mut pre_0009 = sqlx::migrate!("./migrations");
+    let mut list = pre_0009.migrations.into_owned();
+    list.retain(|m| m.version < 9);
+    assert_eq!(list.len(), 8);
+    pre_0009.migrations = std::borrow::Cow::Owned(list);
+    pre_0009.run(&mut conn).await.unwrap();
+
+    // Seed pre-0009 entity rows + an Approval Request without the 0009 columns.
+    let (user_id, vault_id, service_id, agent_id, grant_id, approval_id) = (
+        UserId::new(),
+        VaultId::new(),
+        ServiceId::new(),
+        AgentId::new(),
+        GrantId::new(),
+        ApprovalRequestId::new(),
+    );
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, role, created_at, updated_at) \
+         VALUES (?, 'alice', 'Alice', 'admin', ?, ?)",
+    )
+    .bind(user_id.as_str())
+    .bind(T0)
+    .bind(T0)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vaults (id, owner_user_id, slug, display_name, lock_policy, kek_version, created_at, updated_at) \
+         VALUES (?, ?, 'personal', 'Personal', 'auto_unlock', 1, ?, ?)",
+    )
+    .bind(vault_id.as_str())
+    .bind(user_id.as_str())
+    .bind(T0)
+    .bind(T0)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO services (id, vault_id, slug, display_name, service_kind, auth_mode, created_at, updated_at) \
+         VALUES (?, ?, 'dns', 'DNS', 'mcp_remote', 'none', ?, ?)",
+    )
+    .bind(service_id.as_str())
+    .bind(vault_id.as_str())
+    .bind(T0)
+    .bind(T0)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agents (id, owner_user_id, slug, display_name, created_at, updated_at) \
+         VALUES (?, ?, 'workstation', 'Workstation', ?, ?)",
+    )
+    .bind(agent_id.as_str())
+    .bind(user_id.as_str())
+    .bind(T0)
+    .bind(T0)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO grants (id, agent_id, service_id, granted_by_user_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(grant_id.as_str())
+    .bind(agent_id.as_str())
+    .bind(service_id.as_str())
+    .bind(user_id.as_str())
+    .bind(T0)
+    .bind(T0)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, approver_user_id, \
+             capability, call_hash, sanitized_args_json, status, expires_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, 'delete_dns', ?, '{}', 'pending', ?, ?)",
+    )
+    .bind(approval_id.as_str())
+    .bind(grant_id.as_str())
+    .bind(agent_id.as_str())
+    .bind(service_id.as_str())
+    .bind(user_id.as_str())
+    .bind(vec![0x11_u8; 64])
+    .bind(T0 + 60_000)
+    .bind(T0)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Insert 2 pre-0009 hash-chained audit_events rows (before agent_token_* columns existed).
+    let legacy_1 = audit_event("legacy.one");
+    let hash_1 = compute_audit_event_hash(1, &AUDIT_GENESIS_PREV_HASH, &legacy_1);
+    let legacy_2 = audit_event("legacy.two");
+    let hash_2 = compute_audit_event_hash(2, &hash_1, &legacy_2);
+    for (seq, ev, prev, hash) in [
+        (
+            1_i64,
+            &legacy_1,
+            AUDIT_GENESIS_PREV_HASH.as_slice(),
+            hash_1.as_slice(),
+        ),
+        (2_i64, &legacy_2, hash_1.as_slice(), hash_2.as_slice()),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_events (seq, id, occurred_at, event_type, actor_kind, actor_id, \
+                 owner_user_id, vault_id, service_id, credential_id, capability, decision, reason, \
+                 sanitized_meta_json, prev_hash, event_hash) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(seq)
+        .bind(ev.id.as_str())
+        .bind(ev.occurred_at)
+        .bind(&ev.event_type)
+        .bind(ev.actor_kind.as_str())
+        .bind(&ev.actor_id)
+        .bind(ev.owner_user_id.as_ref().map(|v| v.as_str()))
+        .bind(ev.vault_id.as_ref().map(|v| v.as_str()))
+        .bind(ev.service_id.as_ref().map(|v| v.as_str()))
+        .bind(ev.credential_id.as_ref().map(|v| v.as_str()))
+        .bind(&ev.capability)
+        .bind(ev.decision.as_str())
+        .bind(&ev.reason)
+        .bind(&ev.sanitized_meta_json)
+        .bind(prev)
+        .bind(hash)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    conn.close().await.unwrap();
+
+    // Opening SqliteStore applies migration 0009_token_attribution.sql.
+    let store = mast_store::SqliteStore::connect(&db.url()).await.unwrap();
+    let migrated_approval = store
+        .get_approval_request(&approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(migrated_approval.agent_token_id, None);
+    assert_eq!(migrated_approval.agent_token_prefix, None);
+    assert_eq!(migrated_approval.agent_token_label, None);
+
+    let tok_id = AgentTokenId::new();
+    let mut post_0009 = audit_event("mcp.tool_call");
+    post_0009.actor_kind = ActorKind::Agent;
+    post_0009.actor_id = Some(agent_id.to_string());
+    post_0009.owner_user_id = Some(user_id.clone());
+    post_0009.agent_token_id = Some(tok_id.clone());
+    post_0009.agent_token_prefix = Some("aaaaaaaaaaaa".into());
+    post_0009.agent_token_label = Some("codex".into());
+    store.append_audit_event(post_0009).await.unwrap();
+
+    let all = store.list_all_audit_events_ordered().await.unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].event_hash, hash_1);
+    assert_eq!(all[1].event_hash, hash_2);
+    assert_eq!(all[2].agent_token_id.as_ref(), Some(&tok_id));
+    assert_eq!(all[2].agent_token_prefix.as_deref(), Some("aaaaaaaaaaaa"));
+    assert_eq!(all[2].agent_token_label.as_deref(), Some("codex"));
+    assert_valid_chain(&all);
+
+    // Token filter + owner_user_id isolation at the repository seam.
+    let matching = store
+        .list_audit_events(&AuditListFilter {
+            owner_user_id: Some(user_id),
+            agent_token_id: Some(tok_id.clone()),
+            limit: Some(50),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].seq, 3);
+
+    let other_user = store
+        .list_audit_events(&AuditListFilter {
+            owner_user_id: Some(UserId::new()),
+            agent_token_id: Some(tok_id),
+            limit: Some(50),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(other_user.is_empty());
+
+    // Tampering with agent_token_label in SQLite invalidates the SHA-512 hash chain.
+    let mut tamper_conn = sqlx::SqliteConnection::connect(&db.url()).await.unwrap();
+    sqlx::query("UPDATE audit_events SET agent_token_label = 'forged' WHERE seq = 3")
+        .execute(&mut tamper_conn)
+        .await
+        .unwrap();
+    let tampered = store.list_all_audit_events_ordered().await.unwrap();
+    let recomputed = compute_audit_event_hash(
+        tampered[2].seq,
+        &tampered[2].prev_hash,
+        &NewAuditEvent {
+            id: tampered[2].id.clone(),
+            occurred_at: tampered[2].occurred_at,
+            event_type: tampered[2].event_type.clone(),
+            actor_kind: tampered[2].actor_kind,
+            actor_id: tampered[2].actor_id.clone(),
+            agent_token_id: tampered[2].agent_token_id.clone(),
+            agent_token_prefix: tampered[2].agent_token_prefix.clone(),
+            agent_token_label: tampered[2].agent_token_label.clone(),
+            owner_user_id: tampered[2].owner_user_id.clone(),
+            vault_id: tampered[2].vault_id.clone(),
+            service_id: tampered[2].service_id.clone(),
+            credential_id: tampered[2].credential_id.clone(),
+            capability: tampered[2].capability.clone(),
+            decision: tampered[2].decision,
+            reason: tampered[2].reason.clone(),
+            sanitized_meta_json: tampered[2].sanitized_meta_json.clone(),
+        },
+    );
+    assert_ne!(tampered[2].event_hash, recomputed);
 }

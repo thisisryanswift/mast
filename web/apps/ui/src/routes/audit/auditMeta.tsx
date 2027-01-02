@@ -1,5 +1,6 @@
 import { AlertTriangle } from "lucide-react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
+import { plainLabel } from "@/lib/argsInspect";
 import { truncateHash } from "@/lib/format";
 import type { AuditDecision, AuditEventDto } from "@/lib/types";
 
@@ -220,12 +221,48 @@ export function DecisionBadge({ decision }: { decision: AuditDecision }) {
   return <Badge tone={DECISION_TONE[decision]}>{DECISION_LABEL[decision]}</Badge>;
 }
 
+export type AuditTokenInfo = {
+  label: string;
+  prefix: string;
+  agentId: string;
+  agentSlug: string;
+  revoked: boolean;
+};
+
 export type AuditNameMaps = {
   users: Map<string, string>;
   agents: Map<string, string>;
   vaults: Map<string, string>;
   services: Map<string, string>;
+  tokens?: Map<string, AuditTokenInfo>;
 };
+
+export type ResolvedAgentToken = {
+  id: string | null;
+  label: string | null;
+  prefix: string | null;
+  display: string;
+  title: string;
+};
+
+export function resolveAgentToken(
+  e: Pick<AuditEventDto, "agent_token_id" | "agent_token_prefix" | "agent_token_label">,
+  names: AuditNameMaps,
+): ResolvedAgentToken | null {
+  const id = e.agent_token_id?.trim() || null;
+  const known = id ? names.tokens?.get(id) : undefined;
+  const rawLabel = e.agent_token_label?.trim() || known?.label.trim() || "";
+  const rawPrefix = e.agent_token_prefix?.trim() || known?.prefix.trim() || "";
+  if (!id && !rawLabel && !rawPrefix) return null;
+  const label = rawLabel ? plainLabel(rawLabel, 64) : null;
+  const prefix = rawPrefix ? plainLabel(rawPrefix, 24) : null;
+  const display = label ?? (prefix ? `${prefix}…` : truncateHash(id!, 6, 4));
+  const parts = ["token"];
+  if (label) parts.push(label);
+  if (prefix) parts.push(`${prefix}…`);
+  if (id) parts.push(`(${plainLabel(id, 64)})`);
+  return { id, label, prefix, display, title: parts.join(" · ") };
+}
 
 export function resolveActor(
   e: Pick<AuditEventDto, "actor_kind" | "actor_id">,
@@ -250,6 +287,7 @@ export function matchesQuickSearch(e: AuditEventDto, query: string, names: Audit
   const q = query.trim().toLowerCase();
   if (!q) return true;
   const actor = resolveActor(e, names);
+  const token = resolveAgentToken(e, names);
   const serviceName = e.service_id ? (names.services.get(e.service_id) ?? e.service_id) : "";
   const vaultName = e.vault_id ? (names.vaults.get(e.vault_id) ?? e.vault_id) : "";
   const seqNeedle = q.startsWith("#") ? q.slice(1) : q;
@@ -262,6 +300,10 @@ export function matchesQuickSearch(e: AuditEventDto, query: string, names: Audit
     e.actor_kind.toLowerCase().includes(q) ||
     actor.label.toLowerCase().includes(q) ||
     (e.actor_id?.toLowerCase().includes(q) ?? false) ||
+    (e.agent_token_id?.toLowerCase().includes(q) ?? false) ||
+    (e.agent_token_prefix?.toLowerCase().includes(q) ?? false) ||
+    (e.agent_token_label?.toLowerCase().includes(q) ?? false) ||
+    (token?.display.toLowerCase().includes(q) ?? false) ||
     serviceName.toLowerCase().includes(q) ||
     vaultName.toLowerCase().includes(q) ||
     e.id.toLowerCase().includes(q)

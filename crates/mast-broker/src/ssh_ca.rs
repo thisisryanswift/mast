@@ -96,13 +96,17 @@ impl<S: Store> SshCaBroker<S> {
 
     pub async fn sign_user_certificate(
         &self,
-        agent: &Agent,
-        vault: &Vault,
-        service: &Service,
+        target: CallTarget<'_>,
         grant: &Grant,
         req: SshSignRequest,
         now_ms: i64,
     ) -> MastResult<SshSignResponse> {
+        let CallTarget {
+            agent,
+            token,
+            vault,
+            service,
+        } = target;
         let (active_agent, active_vault, active_service) =
             load_context(&*self.store, &agent.id, &service.id).await?;
         if active_vault.id != vault.id {
@@ -116,6 +120,7 @@ impl<S: Store> SshCaBroker<S> {
         let service = &active_service;
         let access = Access {
             agent,
+            token,
             vault,
             service,
             now_ms,

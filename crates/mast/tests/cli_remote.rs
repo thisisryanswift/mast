@@ -969,6 +969,9 @@ async fn add_lease(store: &SqliteStore) -> mast_core::EphemeralLease {
         consumed_at: None,
         expires_at: now_ms() + 600_000,
         created_at: now_ms(),
+        agent_token_id: None,
+        agent_token_prefix: None,
+        agent_token_label: None,
     };
     let url = service.upstream_url.as_deref();
     store.create_approval_request(&approval, url).await.unwrap();
@@ -2674,4 +2677,113 @@ mod sessions {
         let polls = requests.lock().unwrap();
         assert_eq!(polls.iter().filter(|p| p.ends_with("/poll")).count(), 1);
     }
+}
+
+#[tokio::test]
+async fn cli_audit_list_filters_by_agent_token_id_and_renders_attribution() {
+    let (base, _server) = start_server().await;
+
+    run_mast_json(
+        &base,
+        &[
+            "service",
+            "add",
+            "--vault",
+            "personal",
+            "--slug",
+            "echo",
+            "--name",
+            "Echo",
+            "--kind",
+            "http_upstream",
+            "--auth-mode",
+            "none",
+            "--upstream-url",
+            "https://api.example.test",
+        ],
+        &[],
+    )
+    .await;
+    run_mast_json(
+        &base,
+        &[
+            "agent",
+            "create",
+            "--slug",
+            "workstation-work",
+            "--name",
+            "Workstation",
+        ],
+        &[],
+    )
+    .await;
+    let tok_codex = run_mast_json(
+        &base,
+        &[
+            "agent",
+            "mint-token",
+            "workstation-work",
+            "--label",
+            "codex",
+        ],
+        &[],
+    )
+    .await;
+    let tok_claude = run_mast_json(
+        &base,
+        &[
+            "agent",
+            "mint-token",
+            "workstation-work",
+            "--label",
+            "claude-code",
+        ],
+        &[],
+    )
+    .await;
+    grant_set_reviewed(
+        &base,
+        &[
+            "grant",
+            "set",
+            "--agent",
+            "workstation-work",
+            "--vault",
+            "personal",
+            "--service",
+            "echo",
+            "--rule",
+            "GET /api/v1/ping=deny",
+        ],
+    )
+    .await;
+
+    let codex_id = tok_codex["token"]["id"].as_str().unwrap();
+    let codex_secret = tok_codex["plaintext_token"].as_str().unwrap();
+    let claude_secret = tok_claude["plaintext_token"].as_str().unwrap();
+
+    let client = reqwest::Client::new();
+    for secret in [codex_secret, claude_secret] {
+        let resp = client
+            .get(format!("{base}/proxy/personal/echo/api/v1/ping"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    let filtered =
+        run_mast_json(&base, &["audit", "list", "--agent-token-id", codex_id], &[]).await;
+    let events = filtered["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event_type"], "http.proxy_call");
+    assert_eq!(events[0]["agent_token_id"], codex_id);
+    assert_eq!(events[0]["agent_token_label"], "codex");
+
+    let (human, _) = run_mast(&base, &["audit", "list", "--agent-token-id", codex_id], &[]).await;
+    assert!(human.contains("http.proxy_call"), "{human}");
+    assert!(human.contains("(codex)"), "{human}");
+    assert!(!human.contains("claude-code"), "{human}");
+    assert!(!human.contains(codex_secret) && !human.contains(claude_secret));
 }

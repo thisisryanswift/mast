@@ -5,7 +5,8 @@
 use std::fmt;
 
 use mast_core::{
-    Agent, ApprovalRequestId, CallArgs, Grant, LeaseId, MastResult, Service, Vault, now_ms,
+    Agent, AgentTokenAttribution, ApprovalRequestId, CallArgs, Grant, LeaseId, MastResult, Service,
+    Vault, now_ms,
 };
 use mast_policy::safe_capability;
 use mast_store::Store;
@@ -17,6 +18,7 @@ use crate::coordinator::{JitCoordinator, JitOutcome, JitRequestInput, PendingApp
 pub struct JitCallContext {
     pub grant: Grant,
     pub agent: Agent,
+    pub agent_token: Option<AgentTokenAttribution>,
     pub service: Service,
     pub vault: Vault,
     /// The exact capability, which can hold a whole resource URI. Never log it.
@@ -36,6 +38,10 @@ impl fmt::Debug for JitCallContext {
         f.debug_struct("JitCallContext")
             .field("grant", &self.grant.id)
             .field("agent", &self.agent.id)
+            .field(
+                "agent_token_id",
+                &self.agent_token.as_ref().map(|t| &t.token_id),
+            )
             .field("service", &self.service.id)
             .field("vault", &self.vault.id)
             .field("capability", &safe_capability(&self.capability))
@@ -93,6 +99,7 @@ impl<S: Store + 'static> JitApprovalHook for JitCoordinator<S> {
         let input = JitRequestInput {
             grant: ctx.grant,
             agent: ctx.agent,
+            agent_token: ctx.agent_token,
             service: ctx.service,
             vault: ctx.vault,
             capability: ctx.capability,

@@ -380,6 +380,35 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AuditCommand {
+    /// Query Audit Events on a running MAST instance.
+    List {
+        /// Maximum Audit Events to return (1 to 1000, default 100).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Only events with sequence numbers strictly below this value.
+        #[arg(long)]
+        before_seq: Option<i64>,
+        /// Filter by decision: allow, ask, deny, error, or info.
+        #[arg(long)]
+        decision: Option<String>,
+        /// Filter by Service ID.
+        #[arg(long)]
+        service_id: Option<String>,
+        /// Filter by actor / Agent ID.
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Filter by Agent token ID.
+        #[arg(long)]
+        agent_token_id: Option<String>,
+        /// Comma-separated exact event types to include.
+        #[arg(long)]
+        event_type: Option<String>,
+        /// Comma-separated exact event types to exclude.
+        #[arg(long)]
+        exclude_event_types: Option<String>,
+        #[command(flatten)]
+        remote: RemoteArgs,
+    },
     /// Offline only. Write a verified JSONL prefix and prune it, retaining the live head.
     Archive {
         #[arg(
@@ -1163,6 +1192,35 @@ async fn run(command: Command) -> Result<ExitCode, String> {
         Command::Whoami(args) => {
             let username = requested_username(args.username.as_deref())?;
             login::whoami(&args.session.config(username)?).await
+        }
+        Command::Audit {
+            command:
+                AuditCommand::List {
+                    limit,
+                    before_seq,
+                    decision,
+                    service_id,
+                    agent_id,
+                    agent_token_id,
+                    event_type,
+                    exclude_event_types,
+                    remote,
+                },
+        } => {
+            remote::audit_list(
+                &remote.config()?,
+                remote::AuditListArgs {
+                    limit,
+                    before_seq,
+                    decision,
+                    service_id,
+                    agent_id,
+                    agent_token_id,
+                    event_type,
+                    exclude_event_types,
+                },
+            )
+            .await
         }
         Command::Audit {
             command:

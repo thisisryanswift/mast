@@ -19,6 +19,7 @@ async fn default_jit_hook_denies_without_a_coordinator() {
             summary_args: None,
             vault_locked: false,
             may_hold: true,
+            agent_token: None,
         })
         .await
         .unwrap();
@@ -1230,6 +1231,9 @@ async fn only_one_retry_can_execute_with_an_exact_call_lease() {
         consumed_at: None,
         expires_at: now + 60_000,
         created_at: now,
+        agent_token_id: None,
+        agent_token_prefix: None,
+        agent_token_label: None,
     };
     fixture
         .store

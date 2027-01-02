@@ -513,4 +513,116 @@ describe("Audit Log", () => {
     await userEvent.click(screen.getByRole("button", { name: "Dismiss verification receipt" }));
     expect(screen.queryByText("Audit chain broken at #11,517")).not.toBeInTheDocument();
   });
+
+  it("filters by Agent token, renders token attribution in ledger and inspector, and supports quick search across Admin and Member views", async () => {
+    const tokenLookups = {
+      ...lookups,
+      listAgents: async () => ({
+        agents: [
+          {
+            id: "01AG",
+            slug: "workstation-work",
+            disabled_at: null,
+            tokens: [
+              {
+                id: "01TOK_CODEX",
+                label: "codex",
+                token_prefix: "aaaaaaaaaaaa",
+                expires_at: null,
+                revoked_at: null,
+                last_used_at: null,
+                created_at: 1,
+              },
+              {
+                id: "01TOK_REVOKED",
+                label: "",
+                token_prefix: "bbbbbbbbbbbb",
+                expires_at: null,
+                revoked_at: 1_700_000_000_000,
+                last_used_at: null,
+                created_at: 1,
+              },
+            ],
+          },
+        ],
+      }),
+    };
+    const codexEvent: AuditEventDto = {
+      ...entry,
+      seq: 31,
+      id: "e31",
+      event_type: "mcp.tool_call",
+      actor_kind: "agent",
+      actor_id: "01AG",
+      agent_token_id: "01TOK_CODEX",
+      agent_token_prefix: "aaaaaaaaaaaa",
+      agent_token_label: "codex",
+      vault_id: "01VAULT",
+      service_id: "01SVC",
+      capability: "create_issue",
+      decision: "allow",
+      reason: "Policy allowed",
+    };
+    const prefixOnlyEvent: AuditEventDto = {
+      ...codexEvent,
+      seq: 30,
+      id: "e30",
+      agent_token_id: "01TOK_REVOKED",
+      agent_token_prefix: "bbbbbbbbbbbb",
+      agent_token_label: null,
+    };
+
+    for (const role of ["admin", "member"] as const) {
+      const api = stubApi({
+        ...tokenLookups,
+        authStatus: async () => authStatus({ authenticated: true, user: user({ role }) }),
+        ...(role === "admin" ? { listUsers: async () => ({ users: [user()] }) } : {}),
+        listAudit: async (q: AuditQuery) => ({
+          events:
+            q.agent_token_id === "01TOK_CODEX"
+              ? [codexEvent]
+              : q.agent_token_id === "01TOK_REVOKED"
+                ? [prefixOnlyEvent]
+                : [codexEvent, prefixOnlyEvent],
+          next_before_seq: null,
+        }),
+      });
+      const { unmount } = renderWithAuth(<AuditPage />, api, "/audit", "/audit");
+
+      const list = await screen.findByRole("list", { name: "Audit Events" });
+      expect(within(list).getByText("workstation-work · codex")).toBeInTheDocument();
+      expect(within(list).getByText("workstation-work · bbbbbbbbbbbb…")).toBeInTheDocument();
+
+      const inspector = screen.getByRole("complementary", { name: "Audit Event details" });
+      expect(within(inspector).getByText("Agent token")).toBeInTheDocument();
+      expect(within(inspector).getByText("codex")).toBeInTheDocument();
+      expect(within(inspector).getByText("aaaaaaaaaaaa…")).toBeInTheDocument();
+      expect(within(inspector).getByText("01TOK_CODEX")).toBeInTheDocument();
+
+      // Quick search matches by token label and token prefix without extra server round-trips.
+      const search = screen.getByLabelText("Search loaded events");
+      await userEvent.type(search, "bbbbbbbbbbbb");
+      expect(within(list).queryByText("workstation-work · codex")).not.toBeInTheDocument();
+      expect(within(list).getByText("workstation-work · bbbbbbbbbbbb…")).toBeInTheDocument();
+      await userEvent.clear(search);
+
+      // Token dropdown includes labeled + unlabeled/revoked tokens and passes `agent_token_id`.
+      const tokenSelect = screen.getByLabelText<HTMLSelectElement>("Agent token");
+      expect(Array.from(tokenSelect.querySelectorAll("optgroup"), (g) => g.label)).toEqual(["workstation-work"]);
+      expect(Array.from(tokenSelect.options, (o) => o.text)).toEqual([
+        "All Agent tokens",
+        "codex (aaaaaaaaaaaa…)",
+        "bbbbbbbbbbbb… · revoked",
+      ]);
+      await userEvent.selectOptions(tokenSelect, "01TOK_CODEX");
+      expect(api.listAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ agent_token_id: "01TOK_CODEX" }),
+        expect.any(AbortSignal),
+      );
+
+      await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+      expect(tokenSelect.value).toBe("");
+      unmount();
+    }
+  });
 });

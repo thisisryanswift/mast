@@ -4,7 +4,7 @@ import { CopyButton } from "@/components/CopyButton";
 import { JsonBlock } from "@/components/PageHeader";
 import { formatTime } from "@/lib/format";
 import type { AuditEventDto } from "@/lib/types";
-import { DecisionBadge, resolveActor, type AuditNameMaps } from "./auditMeta";
+import { DecisionBadge, resolveActor, resolveAgentToken, type AuditNameMaps } from "./auditMeta";
 
 const INSPECTOR_ROW =
   "grid grid-cols-1 gap-1 py-2.5 sm:grid-cols-[6.75rem_minmax(0,1fr)] sm:items-start sm:gap-3";
@@ -31,6 +31,7 @@ export function AuditInspector({
   }
 
   const actor = resolveActor(event, names);
+  const token = resolveAgentToken(event, names);
   const vaultName = event.vault_id ? names.vaults.get(event.vault_id) : undefined;
   const serviceName = event.service_id ? names.services.get(event.service_id) : undefined;
   const occurredIso = new Date(event.occurred_at).toISOString();
@@ -89,6 +90,25 @@ export function AuditInspector({
               )}
             </dd>
           </div>
+
+          {token && (
+            <div className={INSPECTOR_ROW}>
+              <dt className="text-muted">Agent token</dt>
+              <dd className="min-w-0">
+                <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                  <span className="break-all font-mono font-medium text-fg [overflow-wrap:anywhere]">
+                    {token.display}
+                  </span>
+                  {token.label && token.prefix && (
+                    <code className="break-all font-mono text-xs text-muted">{token.prefix}…</code>
+                  )}
+                </div>
+                {token.id && (
+                  <code className="mt-0.5 block break-all font-mono text-xs text-muted">{token.id}</code>
+                )}
+              </dd>
+            </div>
+          )}
 
           <div className={INSPECTOR_ROW}>
             <dt className="text-muted">Reason</dt>

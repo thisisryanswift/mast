@@ -22,8 +22,24 @@ pub struct ListQuery {
     decision: Option<String>,
     service_id: Option<String>,
     agent_id: Option<String>,
+    agent_token_id: Option<String>,
     event_type: Option<String>,
     exclude_event_types: Option<String>,
+}
+
+fn parse_agent_token_id(input: Option<String>) -> ApiResult<Option<AgentTokenId>> {
+    let Some(raw) = input.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() > 128
+        || raw.starts_with(AGENT_TOKEN_PREFIX)
+        || !raw.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(ApiError::validation(
+            "expected agent_token_id of 1 to 128 printable ASCII characters (token ID, not bearer secret)",
+        ));
+    }
+    Ok(Some(AgentTokenId::from(raw)))
 }
 
 fn event_types(input: Option<String>) -> ApiResult<Vec<String>> {
@@ -69,6 +85,7 @@ pub async fn list(
             .filter(|s| !s.is_empty())
             .map(ServiceId::from),
         actor_id: query.agent_id.filter(|s| !s.is_empty()),
+        agent_token_id: parse_agent_token_id(query.agent_token_id)?,
         // Admins see the whole instance log; members see only their own events.
         owner_user_id: (auth.user.role != UserRole::Admin).then(|| auth.user.id.clone()),
     };

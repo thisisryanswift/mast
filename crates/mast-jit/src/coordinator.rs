@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
-    Agent, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest, ApprovalRequestId,
-    ApprovalStatus, AuditRecord, CallArgs, CallTarget, DecisionScope, DecisionVia, EphemeralLease,
-    Grant, LeaseId, MastError, MastResult, NotificationFailure, PolicyEffect, PolicyRule,
-    PolicyRuleId, QuickDecisionAction, Scrubbed, SecretString, Service, UserId, Vault, VaultId,
-    VaultLockPolicy, canonical_json_string,
+    Agent, AgentTokenAttribution, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest,
+    ApprovalRequestId, ApprovalStatus, AuditRecord, CallArgs, CallTarget, DecisionScope,
+    DecisionVia, EphemeralLease, Grant, LeaseId, MastError, MastResult, NotificationFailure,
+    PolicyEffect, PolicyRule, PolicyRuleId, QuickDecisionAction, Scrubbed, SecretString, Service,
+    UserId, Vault, VaultId, VaultLockPolicy, canonical_json_string, sanitize_token_label,
+    sanitize_token_prefix,
 };
 use mast_crypto::Key256;
 use mast_store::{ApprovalDecision, ApprovalOutcome, ReviewedCall, Store};
@@ -89,6 +90,7 @@ pub fn review_path(approval_id: &ApprovalRequestId) -> String {
 pub struct JitRequestInput {
     pub grant: Grant,
     pub agent: Agent,
+    pub agent_token: Option<AgentTokenAttribution>,
     pub service: Service,
     pub vault: Vault,
     pub capability: String,
@@ -107,6 +109,10 @@ impl fmt::Debug for JitRequestInput {
         f.debug_struct("JitRequestInput")
             .field("grant", &self.grant.id)
             .field("agent", &self.agent.id)
+            .field(
+                "agent_token_id",
+                &self.agent_token.as_ref().map(|t| &t.token_id),
+            )
             .field("service", &self.service.id)
             .field("vault", &self.vault.id)
             .field(
@@ -326,6 +332,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
         let JitRequestInput {
             grant,
             agent,
+            agent_token,
             service,
             vault,
             capability,
@@ -336,6 +343,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
         let shown_capability = Scrubbed::capability(&capability);
         let target = CallTarget {
             agent: &agent,
+            token: agent_token.as_ref(),
             vault: &vault,
             service: &service,
         };
@@ -463,10 +471,21 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 )?;
                 let ttl_ms =
                     i64::try_from(self.config.default_request_ttl.as_millis()).unwrap_or(i64::MAX);
+                let (agent_token_id, agent_token_prefix, agent_token_label) = match &agent_token {
+                    Some(tok) => (
+                        Some(tok.token_id.clone()),
+                        sanitize_token_prefix(&tok.token_prefix),
+                        sanitize_token_label(&tok.token_label),
+                    ),
+                    None => (None, None, None),
+                };
                 let approval = ApprovalRequest {
                     id: approval_id,
                     grant_id: grant.id.clone(),
                     agent_id: agent.id.clone(),
+                    agent_token_id,
+                    agent_token_prefix,
+                    agent_token_label,
                     service_id: service.id.clone(),
                     approver_user_id: vault.owner_user_id.clone(),
                     capability: shown_capability.get().clone(),
@@ -503,6 +522,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 let alert = ApprovalAlert {
                     approval_id: approval.id.to_string(),
                     agent_slug: clip(&agent.slug),
+                    agent_token_id: approval.agent_token_id.as_ref().map(ToString::to_string),
+                    agent_token_prefix: approval.agent_token_prefix.clone(),
+                    agent_token_label: approval.agent_token_label.clone(),
                     vault_slug: clip(&vault.slug),
                     service_slug: clip(&service.slug),
                     preview_truncated: sanitized_args_preview != canonical_args

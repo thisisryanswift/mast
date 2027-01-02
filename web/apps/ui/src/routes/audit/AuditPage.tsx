@@ -9,6 +9,7 @@ import { Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useApi } from "@/app/ApiContext";
 import { useOptionalAuth } from "@/app/AuthContext";
+import { plainLabel } from "@/lib/argsInspect";
 import { errorMessage } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { formatShortTime, formatTime, truncateHash } from "@/lib/format";
@@ -34,7 +35,9 @@ import {
   parsePageSize,
   parsePositiveInt,
   resolveActor,
+  resolveAgentToken,
   type AuditNameMaps,
+  type AuditTokenInfo,
   type PageSize,
 } from "./auditMeta";
 
@@ -59,6 +62,7 @@ export function AuditPage() {
   const decision: AuditDecision | "" = isAuditDecision(rawDecision) ? rawDecision : "";
   const serviceId = searchParams.get("service_id") ?? "";
   const actorId = searchParams.get("agent_id") ?? "";
+  const agentTokenId = searchParams.get("agent_token_id") ?? "";
   const hideNoise = searchParams.get("hide_noise") === "1";
   const beforeSeq = parsePositiveInt(searchParams.get("before_seq"));
   const pageSize: PageSize = parsePageSize(searchParams.get("limit"));
@@ -97,9 +101,10 @@ export function AuditPage() {
       decision: decision || undefined,
       service_id: serviceId || undefined,
       agent_id: actorId || undefined,
+      agent_token_id: agentTokenId || undefined,
       before_seq: beforeSeq,
     }),
-    [pageSize, eventType, hideNoise, showExplicit, decision, serviceId, actorId, beforeSeq],
+    [pageSize, eventType, hideNoise, showExplicit, decision, serviceId, actorId, agentTokenId, beforeSeq],
   );
 
   const activeFilterCount =
@@ -107,18 +112,36 @@ export function AuditPage() {
     Number(Boolean(decision)) +
     Number(Boolean(serviceId)) +
     Number(Boolean(actorId)) +
+    Number(Boolean(agentTokenId)) +
     Number(hideNoise) +
     Number(beforeSeq !== undefined) +
     Number(Boolean(quickQuery.trim()));
   const hasAnyFilter = activeFilterCount > 0;
-  const hasServerFilter = Boolean(eventType || decision || serviceId || actorId || (hideNoise && !showExplicit) || beforeSeq !== undefined);
+  const hasServerFilter = Boolean(
+    eventType ||
+      decision ||
+      serviceId ||
+      actorId ||
+      agentTokenId ||
+      (hideNoise && !showExplicit) ||
+      beforeSeq !== undefined,
+  );
 
   const clearFilters = useCallback(() => {
     setBeforeInput("");
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
-        for (const k of ["event_type", "decision", "service_id", "agent_id", "hide_noise", "before_seq", "q"]) {
+        for (const k of [
+          "event_type",
+          "decision",
+          "service_id",
+          "agent_id",
+          "agent_token_id",
+          "hide_noise",
+          "before_seq",
+          "q",
+        ]) {
           next.delete(k);
         }
         return next;
@@ -186,9 +209,31 @@ export function AuditPage() {
     return labels;
   }, [serviceLookups.data]);
 
+  const tokenLookup = useMemo(() => {
+    const map = new Map<string, AuditTokenInfo>();
+    for (const a of ownAgents.data?.agents ?? []) {
+      for (const t of a.tokens ?? []) {
+        map.set(t.id, {
+          label: t.label,
+          prefix: t.token_prefix,
+          agentId: a.id,
+          agentSlug: a.slug,
+          revoked: Boolean(t.revoked_at),
+        });
+      }
+    }
+    return map;
+  }, [ownAgents.data]);
+
   const names = useMemo<AuditNameMaps>(
-    () => ({ users: userLabels, agents: agentLabels, vaults: vaultLabels, services: serviceLabels }),
-    [userLabels, agentLabels, vaultLabels, serviceLabels],
+    () => ({
+      users: userLabels,
+      agents: agentLabels,
+      vaults: vaultLabels,
+      services: serviceLabels,
+      tokens: tokenLookup,
+    }),
+    [userLabels, agentLabels, vaultLabels, serviceLabels, tokenLookup],
   );
 
   const servicesByVault = useMemo(() => {
@@ -319,6 +364,42 @@ export function AuditPage() {
   const events = useMemo(() => ledger?.events ?? [], [ledger]);
   const cursor = ledger?.next_before_seq ?? null;
 
+  const tokensByGroup = useMemo(() => {
+    const groups = new Map<string, { label: string; items: { id: string; text: string }[] }>();
+    const seen = new Set<string>();
+    const push = (groupKey: string, groupLabel: string, id: string, text: string) => {
+      seen.add(id);
+      const group = groups.get(groupKey) ?? { label: groupLabel, items: [] };
+      group.items.push({ id, text });
+      groups.set(groupKey, group);
+    };
+    for (const a of ownAgents.data?.agents ?? []) {
+      for (const t of a.tokens ?? []) {
+        const lbl = t.label.trim() ? plainLabel(t.label.trim(), 48) : "";
+        const pfx = t.token_prefix.trim() ? `${plainLabel(t.token_prefix.trim(), 20)}…` : truncateHash(t.id, 6, 4);
+        const base = lbl ? `${lbl} (${pfx})` : pfx;
+        push(`agent:${a.id}`, a.slug, t.id, t.revoked_at ? `${base} · revoked` : base);
+      }
+    }
+    for (const ev of events) {
+      const tid = ev.agent_token_id?.trim();
+      if (!tid || seen.has(tid)) continue;
+      const actorSlug = ev.actor_kind === "agent" && ev.actor_id ? agentLabels.get(ev.actor_id) : undefined;
+      const lbl = ev.agent_token_label?.trim() ? plainLabel(ev.agent_token_label.trim(), 48) : "";
+      const pfx = ev.agent_token_prefix?.trim()
+        ? `${plainLabel(ev.agent_token_prefix.trim(), 20)}…`
+        : truncateHash(tid, 6, 4);
+      const text = lbl ? `${lbl} (${pfx})` : pfx;
+      push(
+        actorSlug ? `observed:${actorSlug}` : "observed",
+        actorSlug ? `${actorSlug} (observed)` : "Observed tokens",
+        tid,
+        text,
+      );
+    }
+    return { groups: Array.from(groups.values()), seen };
+  }, [ownAgents.data, events, agentLabels]);
+
   const visibleEvents = useMemo(
     () => (quickQuery.trim() ? events.filter((ev) => matchesQuickSearch(ev, quickQuery, names)) : events),
     [events, quickQuery, names],
@@ -382,7 +463,7 @@ export function AuditPage() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
-          for (const k of ["event_type", "decision", "service_id", "agent_id", "hide_noise", "q"]) {
+          for (const k of ["event_type", "decision", "service_id", "agent_id", "agent_token_id", "hide_noise", "q"]) {
             next.delete(k);
           }
           next.set("before_seq", String(seq + 1));
@@ -532,7 +613,7 @@ export function AuditPage() {
           showMobileDetail ? "hidden md:block" : mobileFiltersOpen ? "block" : "hidden md:block",
         )}
       >
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
           <Field label="Event">
             {(id) => (
               <Select
@@ -629,6 +710,31 @@ export function AuditPage() {
                     ))}
                   </optgroup>
                 )}
+              </Select>
+            )}
+          </Field>
+
+          <Field label="Agent token">
+            {(id) => (
+              <Select
+                id={id}
+                className="h-11 sm:h-10"
+                value={agentTokenId}
+                onChange={(e) => updateParams({ agent_token_id: e.target.value })}
+              >
+                <option value="">All Agent tokens</option>
+                {agentTokenId && !tokensByGroup.seen.has(agentTokenId) && (
+                  <option value={agentTokenId}>{truncateHash(agentTokenId, 6, 4)}</option>
+                )}
+                {tokensByGroup.groups.map((group) => (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.items.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.text}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
               </Select>
             )}
           </Field>
@@ -858,6 +964,7 @@ export function AuditPage() {
                   const selected = activeSeq === e.seq;
                   const flagged = brokenSeq === e.seq || highlightSeq === e.seq;
                   const actor = resolveActor(e, names);
+                  const token = resolveAgentToken(e, names);
                   const occurredIso = new Date(e.occurred_at).toISOString();
                   return (
                     <li
@@ -891,9 +998,13 @@ export function AuditPage() {
                           <DecisionText decision={e.decision} />
                         </div>
                         <div className="flex w-full min-w-0 items-baseline justify-between gap-2.5 text-xs text-muted">
-                          <span className="min-w-0 truncate font-mono" title={actor.title}>
+                          <span
+                            className="min-w-0 truncate font-mono"
+                            title={token ? `${actor.title} · ${token.title}` : actor.title}
+                          >
                             <span className="sr-only">{e.actor_kind} </span>
                             {e.actor_id ? actor.label : e.actor_kind}
+                            {token ? ` · ${token.display}` : ""}
                           </span>
                           <time
                             dateTime={occurredIso}

@@ -19,7 +19,8 @@ use crate::traits::{
 /// that from the row's header.
 macro_rules! select_summary {
     () => {
-        "SELECT ar.id, ar.grant_id, ar.agent_id, ar.service_id, ar.approver_user_id, \
+        "SELECT ar.id, ar.grant_id, ar.agent_id, ar.agent_token_id, ar.agent_token_prefix, \
+         ar.agent_token_label, ar.service_id, ar.approver_user_id, \
          ar.capability, ar.call_hash, ar.sanitized_args_json, NULL AS full_args_enc, \
          length(ar.full_args_enc) AS sealed_bytes, ar.status, ar.decision_scope, \
          ar.decided_by_user_id, ar.decided_at, ar.consumed_at, ar.expires_at, ar.created_at, \
@@ -150,15 +151,20 @@ async fn insert_request(
 ) -> MastResult<()> {
     let inserted = affected(
         sqlx::query(
-            "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, \
+            "INSERT INTO approval_requests (id, grant_id, agent_id, agent_token_id, \
+                 agent_token_prefix, agent_token_label, service_id, \
                  approver_user_id, capability, call_hash, sanitized_args_json, full_args_enc, \
                  status, decision_scope, decided_by_user_id, decided_at, consumed_at, \
-                 expires_at, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 expires_at, created_at) \
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
                  WHERE EXISTS (SELECT 1 FROM services WHERE id = ? AND upstream_url IS ?)",
         )
         .bind(r.id.as_str())
         .bind(r.grant_id.as_str())
         .bind(r.agent_id.as_str())
+        .bind(r.agent_token_id.as_ref().map(|t| t.as_str()))
+        .bind(&r.agent_token_prefix)
+        .bind(&r.agent_token_label)
         .bind(r.service_id.as_str())
         .bind(r.approver_user_id.as_str())
         .bind(&r.capability)

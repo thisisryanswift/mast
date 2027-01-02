@@ -26,6 +26,7 @@ pub(crate) async fn load_context(
 
 pub(crate) struct Access<'a> {
     pub agent: &'a Agent,
+    pub token: Option<&'a AgentTokenAttribution>,
     pub vault: &'a Vault,
     pub service: &'a Service,
     pub now_ms: i64,
@@ -36,6 +37,7 @@ impl Access<'_> {
     pub fn target(&self) -> CallTarget<'_> {
         CallTarget {
             agent: self.agent,
+            token: self.token,
             vault: self.vault,
             service: self.service,
         }

@@ -31,6 +31,10 @@ const MAX_COUNT: u64 = 1_000_000;
 const MAX_HOST_CHARS: usize = 100;
 /// The longest tool or prompt name that MCP recommends.
 const MAX_NAME_CHARS: usize = 128;
+/// Maximum Unicode scalar values kept in a stored or notified Agent token label.
+const MAX_TOKEN_LABEL_CHARS: usize = 64;
+/// Maximum ASCII characters kept in a stored or notified Agent token prefix.
+const MAX_TOKEN_PREFIX_CHARS: usize = 20;
 const HTTP_METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
 
 /// Counts and positions, shown if they are small whole numbers.
@@ -467,6 +471,96 @@ pub fn safe_client_id(client_id: &str) -> Cow<'_, str> {
     } else {
         client_id.into()
     }
+}
+
+/// Sanitizes an [`crate::AgentToken`] label for Audit Events, Approval Requests, and Notification
+/// payloads. Collapses line breaks, tabs, and unusual spaces to single ASCII spaces, strips
+/// control, bidirectional, zero-width, tag, variation-selector, and default-ignorable code points,
+/// redacts anything looking like a URL or credential before truncating, and returns `None` when
+/// empty.
+pub fn sanitize_token_label(label: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(label.len().min(MAX_TOKEN_LABEL_CHARS));
+    let mut pending_space = false;
+    for c in label.chars() {
+        if c.is_whitespace() || c == '\u{2800}' {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+        } else if c.is_control() || is_invisible_or_bidi(c) {
+            continue;
+        } else {
+            if pending_space {
+                cleaned.push(' ');
+                pending_space = false;
+            }
+            cleaned.push(c);
+        }
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if safe_text(&cleaned) != cleaned {
+        return Some(REDACTED.to_owned());
+    }
+    let truncated: String = cleaned.chars().take(MAX_TOKEN_LABEL_CHARS).collect();
+    let trimmed = truncated.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(safe_text(trimmed).to_owned())
+    }
+}
+
+/// Sanitizes an [`crate::AgentToken`] prefix for Audit Events, Approval Requests, and Notification
+/// payloads. Keeps only ASCII alphanumeric, `_`, and `-` characters, strips any secret suffix if a
+/// full `mast_ag_<prefix>_<secret>` string was ever supplied, caps length, and returns `None` when
+/// empty.
+pub fn sanitize_token_prefix(prefix: &str) -> Option<String> {
+    let cleaned: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let without_secret = match cleaned.strip_prefix("mast_ag_") {
+        Some(rest) => {
+            let head = rest.split('_').next().unwrap_or_default();
+            if head.is_empty() {
+                return None;
+            }
+            format!("mast_ag_{head}")
+        }
+        None => cleaned,
+    };
+    let capped: String = without_secret
+        .chars()
+        .take(MAX_TOKEN_PREFIX_CHARS)
+        .collect();
+    (!capped.is_empty()).then_some(capped)
+}
+
+fn is_invisible_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 fn unusual_name(name: &str) -> String {

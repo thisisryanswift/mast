@@ -140,6 +140,9 @@ fn world() -> World {
             id: approval.clone(),
             grant_id: grant,
             agent_id: agent.clone(),
+            agent_token_id: None,
+            agent_token_prefix: None,
+            agent_token_label: None,
             service_id: service,
             approver_user_id: UserId::from("owner-1"),
             capability: "delete_zone".into(),
@@ -256,6 +259,7 @@ fn world() -> World {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Scope {
     actor: Option<(&'static str, Option<&'static str>)>,
+    token: Option<(&'static str, Option<&'static str>, Option<&'static str>)>,
     owner: Option<&'static str>,
     vault: Option<&'static str>,
     service: Option<&'static str>,
@@ -329,6 +333,13 @@ impl Scope {
             ..self
         }
     }
+
+    fn token(self) -> Self {
+        Self {
+            token: Some(("token-1", Some("mast_ag_abcd"), Some("laptop"))),
+            ..self
+        }
+    }
 }
 
 type Row = (&'static str, AuditDecision, &'static str, Scope, Value);
@@ -346,6 +357,19 @@ fn assert_row(record: AuditRecord<'_>, (event_type, decision, reason, scope, met
     assert_eq!(event.actor_kind.as_str(), kind, "{event_type}");
     assert_eq!(event.actor_id.as_deref(), actor, "{event_type}");
     let id = |id: Option<&str>| id.map(str::to_owned);
+    let (tok_id, tok_prefix, tok_label) = match scope.token {
+        Some((tid, pfx, lbl)) => (Some(tid), pfx, lbl),
+        None => (None, None, None),
+    };
+    assert_eq!(
+        [
+            event.agent_token_id.as_ref().map(ToString::to_string),
+            event.agent_token_prefix.clone(),
+            event.agent_token_label.clone(),
+        ],
+        [id(tok_id), id(tok_prefix), id(tok_label)],
+        "{event_type}"
+    );
     assert_eq!(
         [
             event.owner_user_id.as_ref().map(ToString::to_string),
@@ -550,11 +574,21 @@ fn users(w: &World, seen: &mut BTreeSet<&'static str>) {
         owner: Some("user-1"),
         ..Scope::default()
     };
-    for (agent, scope) in [(Some(&w.agent.id), known_agent), (None, nobody("agent"))] {
+    let token_attr = w.token.attribution();
+    for (agent, token, scope) in [
+        (
+            Some(&w.agent.id),
+            Some(&token_attr),
+            known_agent.clone().token(),
+        ),
+        (Some(&w.agent.id), None, known_agent),
+        (None, None, nobody("agent")),
+    ] {
         check(
             seen,
             AuditRecord::AgentTokenDenied {
                 agent,
+                token,
                 owner: agent.map(|_| id),
                 route: AgentRoute::McpService,
                 reason: "token expired",
@@ -1679,6 +1713,7 @@ fn services_and_grants(w: &World, seen: &mut BTreeSet<&'static str>) {
 fn target(w: &World) -> CallTarget<'_> {
     CallTarget {
         agent: &w.agent,
+        token: None,
         vault: &w.vault,
         service: &w.service,
     }
@@ -2019,10 +2054,12 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
         service: None,
         ..agent()
     };
+    let token_attr = w.token.attribution();
     check(
         seen,
         AuditRecord::BundleToolsListed {
             agent: &w.agent.id,
+            token: Some(&token_attr),
             bundle: &w.bundle,
             tool_count: 4,
         },
@@ -2030,7 +2067,7 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
             "mcp.bundle_tools_list",
             Allow,
             "Filtered Bundle tool catalog",
-            in_bundle(),
+            in_bundle().token(),
             json!({ "bundle_id": "bundle-1", "tool_count": 4 }),
         ),
     );
@@ -2038,6 +2075,7 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
         seen,
         AuditRecord::BundleCallDenied {
             agent: &w.agent.id,
+            token: Some(&token_attr),
             bundle: &w.bundle,
             reason: "Bundle tool not found",
         },
@@ -2045,7 +2083,7 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
             "mcp.bundle_tool_call",
             Deny,
             "Bundle tool not found",
-            in_bundle(),
+            in_bundle().token(),
             json!({ "bundle_id": "bundle-1" }),
         ),
     );
@@ -2091,6 +2129,7 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
             seen,
             AuditRecord::HttpProxyPassedThrough {
                 agent: &w.agent.id,
+                token: Some(&token_attr),
                 vault: &w.vault,
                 request,
             },
@@ -2100,7 +2139,7 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
                 "allowed",
                 Scope {
                     service: None,
-                    ..proxied()
+                    ..proxied().token()
                 },
                 meta,
             ),
@@ -2745,6 +2784,7 @@ fn proxied_meta(request: &ProxiedRequest) -> Value {
     let w = world();
     let event = AuditRecord::HttpProxyPassedThrough {
         agent: &w.agent.id,
+        token: None,
         vault: &w.vault,
         request,
     }
@@ -2955,4 +2995,38 @@ fn a_proxied_request_bounds_long_paths_after_redacting_them() {
     for path in ["/é".repeat(20_000), "/;".repeat(20_000)] {
         assert!(stored_path(&path).chars().count() < 600);
     }
+}
+
+#[test]
+fn token_label_and_prefix_sanitization_strips_controls_bidi_and_secrets() {
+    assert_eq!(sanitize_token_label("codex"), Some("codex".into()));
+    for blank in ["", "   ", "\r\n\t", "\u{202e}\u{200b}\u{feff}"] {
+        assert_eq!(sanitize_token_label(blank), None);
+    }
+    assert_eq!(
+        sanitize_token_label("  codex\r\nTitle: spoof\u{202e}nimda\tcli  "),
+        Some("codex Title: spoofnimda cli".into())
+    );
+    assert_eq!(
+        sanitize_token_label(&"a".repeat(80)).as_deref(),
+        Some("a".repeat(64).as_str())
+    );
+    // Secret material past the 64-character cap is scrubbed before truncation.
+    let trailing_secret = format!("{} https://user:hunter2@api.example.test", "a".repeat(62));
+    let cleaned = sanitize_token_label(&trailing_secret).unwrap();
+    assert!(cleaned.chars().count() <= 64);
+    assert!(!cleaned.contains("hunter2") && !cleaned.contains("user:"));
+
+    assert_eq!(
+        sanitize_token_prefix("aaaaaaaaaaaa").as_deref(),
+        Some("aaaaaaaaaaaa")
+    );
+    assert_eq!(
+        sanitize_token_prefix("mast_ag_aaaaaaaaaaaa_secret").as_deref(),
+        Some("mast_ag_aaaaaaaaaaaa")
+    );
+    assert_eq!(
+        sanitize_token_prefix("AbCd\r\n\u{202e}01234567899999999999999").as_deref(),
+        Some("AbCd0123456789999999")
+    );
 }

@@ -14,7 +14,7 @@ pub const AUDIT_GENESIS_PREV_HASH: [u8; AUDIT_HASH_LEN] = [0u8; AUDIT_HASH_LEN];
 pub fn compute_audit_event_hash(seq: i64, prev_hash: &[u8], event: &NewAuditEvent) -> Vec<u8> {
     let meta_val: Value =
         serde_json::from_str(&event.sanitized_meta_json).unwrap_or_else(|_| json!({}));
-    let payload = json!({
+    let mut payload = json!({
         "id": event.id.as_str(),
         "occurred_at": event.occurred_at,
         "event_type": event.event_type,
@@ -29,6 +29,17 @@ pub fn compute_audit_event_hash(seq: i64, prev_hash: &[u8], event: &NewAuditEven
         "reason": event.reason,
         "sanitized_meta": meta_val,
     });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(id) = &event.agent_token_id {
+            obj.insert("agent_token_id".into(), json!(id.as_str()));
+        }
+        if let Some(prefix) = &event.agent_token_prefix {
+            obj.insert("agent_token_prefix".into(), json!(prefix));
+        }
+        if let Some(label) = &event.agent_token_label {
+            obj.insert("agent_token_label".into(), json!(label));
+        }
+    }
     let canonical = canonical_json_string(&payload);
 
     let mut hasher = Sha512::new();
@@ -213,6 +224,9 @@ mod tests {
             event_type: "mcp.tool_call".to_string(),
             actor_kind: ActorKind::Agent,
             actor_id: Some("ag1".to_string()),
+            agent_token_id: None,
+            agent_token_prefix: None,
+            agent_token_label: None,
             owner_user_id: None,
             vault_id: None,
             service_id: None,

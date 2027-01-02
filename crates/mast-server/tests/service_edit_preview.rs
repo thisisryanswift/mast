@@ -131,6 +131,9 @@ async fn seeded(h: &mut Harness, vault_id: &str, slug: &str, kind: &str) -> Stri
             consumed_at: None,
             expires_at,
             created_at: now,
+            agent_token_id: None,
+            agent_token_prefix: None,
+            agent_token_label: None,
         };
         store.create_approval_request(&request, url).await.unwrap();
         let lease = EphemeralLease {

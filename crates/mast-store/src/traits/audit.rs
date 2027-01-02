@@ -15,6 +15,7 @@ pub struct AuditListFilter {
     pub decision: Option<AuditDecision>,
     pub service_id: Option<ServiceId>,
     pub actor_id: Option<String>,
+    pub agent_token_id: Option<AgentTokenId>,
     pub owner_user_id: Option<UserId>,
 }
 

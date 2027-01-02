@@ -15,7 +15,7 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, upgrade::Upgraded};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use mast_access::agent::grant_is_effective;
+use mast_access::agent::{VerifiedAgent, grant_is_effective};
 use mast_core::{audit::ProxiedRequest, *};
 use mast_store::Store;
 use rcgen::{
@@ -414,7 +414,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             .ok_or(StatusCode::BAD_REQUEST)?;
         let host = normalized_host(&authority).ok_or(StatusCode::BAD_REQUEST)?;
         let login = take_proxy_login(req.headers_mut())?;
-        let (agent, vault) = self.proxy_context(&login, now_ms()).await?;
+        let (verified, vault) = self.proxy_context(&login, now_ms()).await?;
         let route = if self.match_service(&vault, &host, None).await?.is_some() {
             TunnelRoute::Mitm {
                 tls: self.ca.tls_acceptor(&host)?,
@@ -424,13 +424,19 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                 authority,
             }
         } else {
-            self.check_passthrough(&agent, &vault, now_ms(), "CONNECT host unmatched")
+            self.check_passthrough(&verified.agent, &vault, now_ms(), "CONNECT host unmatched")
                 .await?;
             let url = url::Url::parse(&format!("https://{authority}/"))
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
             let addresses = validate_outbound_url(&url, &self.passthrough_egress).await?;
-            self.audit_passthrough(&agent, &vault, &ProxiedRequest::tunnel())
-                .await?;
+            let token_attr = verified.token_attribution();
+            self.audit_passthrough(
+                &verified.agent,
+                Some(&token_attr),
+                &vault,
+                &ProxiedRequest::tunnel(),
+            )
+            .await?;
             let upstream = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(addresses.as_slice()))
                 .await
                 .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
@@ -447,16 +453,16 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         &self,
         login: &str,
         now_ms: i64,
-    ) -> Result<(Agent, Vault), ProxyFailure> {
+    ) -> Result<(VerifiedAgent, Vault), ProxyFailure> {
         let (token, slug) = split_login(login).ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED)?;
-        let agent = self
+        let verified = self
             .authenticate(token, now_ms)
             .await
             .map_err(status_for_authentication)?;
         let vault = match self
             .broker
             .store
-            .get_vault_by_owner_slug(&agent.owner_user_id, slug)
+            .get_vault_by_owner_slug(&verified.agent.owner_user_id, slug)
             .await?
         {
             Some(vault) => vault,
@@ -467,12 +473,13 @@ impl<S: Store + 'static> MitmProxyServer<S> {
                 .await?
                 .ok_or(StatusCode::FORBIDDEN)?,
         };
-        Ok((agent, vault))
+        Ok((verified, vault))
     }
 
     async fn audit_passthrough(
         &self,
         agent: &Agent,
+        token: Option<&AgentTokenAttribution>,
         vault: &Vault,
         request: &ProxiedRequest,
     ) -> MastResult<()> {
@@ -481,6 +488,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
             .append_audit_event(
                 AuditRecord::HttpProxyPassedThrough {
                     agent: &agent.id,
+                    token,
                     vault,
                     request,
                 }
@@ -490,7 +498,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         Ok(())
     }
 
-    async fn authenticate(&self, token: &str, now_ms: i64) -> MastResult<Agent> {
+    async fn authenticate(&self, token: &str, now_ms: i64) -> MastResult<VerifiedAgent> {
         let store = &*self.broker.store;
         let verified = mast_access::agent::verify_token(store, token, now_ms)
             .await?
@@ -502,7 +510,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         {
             tracing::warn!(%error, "cannot update when an Agent token was last used");
         }
-        Ok(verified.agent)
+        Ok(verified)
     }
 
     async fn match_service(
@@ -606,18 +614,18 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         }
         let (method, raw_path) = (req.method().clone(), req.uri().path().to_owned());
         let route = || async {
-            let access = self.route(login, host, &method, &raw_path).await?;
+            let mut access = self.route(login, host, &method, &raw_path).await?;
             if &access.vault.id != vault_id {
                 return Err(StatusCode::FORBIDDEN.into());
             }
-            let service = access.service.ok_or(StatusCode::FORBIDDEN)?;
-            Ok::<_, ProxyFailure>((access.agent, service, access.now_ms))
+            let service = access.service.take().ok_or(StatusCode::FORBIDDEN)?;
+            Ok::<_, ProxyFailure>((access, service))
         };
         route().await?;
         let (parts, body) = req.into_parts();
         let body = request_body(body).await?;
-        let (agent, service, now_ms) = route().await?;
-        self.forward_service(parts, body, &agent, service, host, now_ms)
+        let (access, service) = route().await?;
+        self.forward_service(parts, body, access, service, host)
             .await
     }
 
@@ -648,18 +656,19 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         route().await?;
         let (parts, body) = req.into_parts();
         let body = request_body(body).await?;
-        let RequestAccess {
-            agent,
-            vault,
-            service,
-            path,
-            now_ms,
-        } = route().await?;
-        if let Some(service) = service {
+        let mut access = route().await?;
+        if let Some(service) = access.service.take() {
             return self
-                .forward_service(parts, body, &agent, service, &host, now_ms)
+                .forward_service(parts, body, access, service, &host)
                 .await;
         }
+        let RequestAccess {
+            agent,
+            token,
+            vault,
+            path,
+            ..
+        } = access;
         let mut url =
             url::Url::parse(&parts.uri.to_string()).map_err(|_| StatusCode::BAD_REQUEST)?;
         url.set_path(&path);
@@ -674,7 +683,8 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         .await?;
         let mut request = ProxiedRequest::new(method.as_str(), &path);
         request.redact_authority(&raw_path);
-        self.audit_passthrough(&agent, &vault, &request).await?;
+        self.audit_passthrough(&agent, Some(&token), &vault, &request)
+            .await?;
         Ok(broker_reply(prepared.send_stream().await?))
     }
 
@@ -691,12 +701,15 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         raw_path: &str,
     ) -> Result<RequestAccess, ProxyFailure> {
         let now_ms = now_ms();
-        let (agent, vault) = self.proxy_context(login, now_ms).await?;
+        let (verified, vault) = self.proxy_context(login, now_ms).await?;
+        let token = verified.token_attribution();
+        let agent = verified.agent;
         let path = canonicalize_request_path(raw_path)?;
         let service = self.match_service(&vault, host, Some(&path)).await?;
         if let Some(service) = service.as_ref().filter(|service| !service.enabled) {
             let access = Access {
                 agent: &agent,
+                token: Some(&token),
                 vault: &vault,
                 service,
                 now_ms,
@@ -718,6 +731,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         }
         Ok(RequestAccess {
             agent,
+            token,
             vault,
             service,
             path,
@@ -729,23 +743,23 @@ impl<S: Store + 'static> MitmProxyServer<S> {
         &self,
         parts: http::request::Parts,
         body: Bytes,
-        agent: &Agent,
+        access: RequestAccess,
         service: Service,
         host: &str,
-        now_ms: i64,
     ) -> Result<ProxyResponse, ProxyFailure> {
         let reply = self
             .broker
             .broker_request_stream(
                 BrokerHttpRequest {
-                    agent_id: agent.id.clone(),
+                    agent_id: access.agent.id,
+                    agent_token: Some(access.token),
                     service_id: service.id,
                     method: parts.method,
                     raw_path: parts.uri.path().into(),
                     query: parts.uri.query().map(str::to_owned),
                     headers: parts.headers,
                     body,
-                    now_ms,
+                    now_ms: access.now_ms,
                 },
                 Some(host),
             )
@@ -796,6 +810,7 @@ impl<S: Store + 'static> MitmProxyServer<S> {
 /// Who sent a request, and the enabled Service it is for, if any.
 struct RequestAccess {
     agent: Agent,
+    token: AgentTokenAttribution,
     vault: Vault,
     service: Option<Service>,
     /// Canonical form of the request path.

@@ -900,6 +900,10 @@ export type ApprovalRequestDto = {
   grant_id: string;
   agent_id: string;
   agent_slug: string;
+  /** Snapshot of the AgentToken that initiated the call (`null` on pre-attribution rows). */
+  agent_token_id?: string | null;
+  agent_token_prefix?: string | null;
+  agent_token_label?: string | null;
   service_id: string;
   service_slug: string;
   vault_id: string;
@@ -986,6 +990,10 @@ export type AuditEventDto = {
   event_type: string;
   actor_kind: "user" | "agent" | "system";
   actor_id: string | null;
+  /** Snapshot of the AgentToken that authenticated a brokered Agent call (`null` when unattributed). */
+  agent_token_id?: string | null;
+  agent_token_prefix?: string | null;
+  agent_token_label?: string | null;
   vault_id: string | null;
   service_id: string | null;
   credential_id: string | null;
@@ -1005,6 +1013,7 @@ export type AuditQuery = {
   decision?: AuditDecision;
   service_id?: string;
   agent_id?: string;
+  agent_token_id?: string;
 };
 export type AuditListResponse = { events: AuditEventDto[]; next_before_seq: number | null };
 export type AuditVerifyResponse = {

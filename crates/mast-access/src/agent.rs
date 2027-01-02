@@ -3,16 +3,33 @@
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
 use mast_core::{
-    Agent, AgentId, AgentTokenId, Grant, MastResult, SecretString, Service, UserId, Vault,
+    Agent, AgentId, AgentTokenAttribution, AgentTokenId, Grant, MastResult, SecretString, Service,
+    UserId, Vault,
 };
 use mast_crypto::{parse_agent_token_prefix, verify_agent_token};
 use mast_store::Store;
 
 /// An enabled Agent of an enabled User, authenticated by a current token.
+///
+/// Both direct opaque `mast_ag_...` tokens and inbound OAuth 2.1 access tokens minted by
+/// `/oauth2/token` resolve a row in `agent_tokens`, so `token_id`, `token_prefix`, and
+/// `token_label` are always populated without ever carrying raw token secrets or hashes.
 #[derive(Clone, Debug)]
 pub struct VerifiedAgent {
     pub agent: Agent,
     pub token_id: AgentTokenId,
+    pub token_prefix: String,
+    pub token_label: String,
+}
+
+impl VerifiedAgent {
+    pub fn token_attribution(&self) -> AgentTokenAttribution {
+        AgentTokenAttribution {
+            token_id: self.token_id.clone(),
+            token_prefix: self.token_prefix.clone(),
+            token_label: self.token_label.clone(),
+        }
+    }
 }
 
 /// Why a token was refused. For Audit Events only: never tell the caller.
@@ -21,6 +38,8 @@ pub struct TokenDenial {
     pub reason: &'static str,
     /// Set only once the full token matched, so a guessed prefix identifies no Agent.
     pub agent_id: Option<AgentId>,
+    /// Set only once the full token matched, so a guessed prefix identifies no Agent token.
+    pub token: Option<AgentTokenAttribution>,
 }
 
 /// The token of the request's only `Authorization: Bearer` header. Repeated headers are
@@ -40,32 +59,45 @@ pub async fn verify_token<S: Store + ?Sized>(
     token: &str,
     now_ms: i64,
 ) -> MastResult<Result<VerifiedAgent, TokenDenial>> {
-    let deny = |reason, agent_id| Ok(Err(TokenDenial { reason, agent_id }));
+    let deny = |reason, agent_id, token| {
+        Ok(Err(TokenDenial {
+            reason,
+            agent_id,
+            token,
+        }))
+    };
     let Some(prefix) = parse_agent_token_prefix(token) else {
-        return deny("malformed agent token", None);
+        return deny("malformed agent token", None, None);
     };
     let Some(row) = store.get_agent_token_by_prefix(&prefix).await? else {
-        return deny("unknown agent token", None);
+        return deny("unknown agent token", None, None);
     };
     if !verify_agent_token(token, &row.token_hash) {
-        return deny("invalid agent token", None);
+        return deny("invalid agent token", None, None);
     }
+    let attr = row.attribution();
     if row.revoked_at.is_some() {
-        return deny("revoked agent token", Some(row.agent_id));
+        return deny("revoked agent token", Some(row.agent_id), Some(attr));
     }
     if row.expires_at.is_some_and(|expiry| expiry <= now_ms) {
-        return deny("expired agent token", Some(row.agent_id));
+        return deny("expired agent token", Some(row.agent_id), Some(attr));
     }
     let agent = store.get_agent_by_id(&row.agent_id).await?;
     let Some(agent) = agent.filter(|agent| agent.disabled_at.is_none()) else {
-        return deny("agent disabled or missing", Some(row.agent_id));
+        return deny("agent disabled or missing", Some(row.agent_id), Some(attr));
     };
     if !user_is_enabled(store, &agent.owner_user_id).await? {
-        return deny("agent owner disabled or missing", Some(row.agent_id));
+        return deny(
+            "agent owner disabled or missing",
+            Some(row.agent_id),
+            Some(attr),
+        );
     }
     Ok(Ok(VerifiedAgent {
         agent,
         token_id: row.id,
+        token_prefix: row.token_prefix,
+        token_label: row.label,
     }))
 }
 

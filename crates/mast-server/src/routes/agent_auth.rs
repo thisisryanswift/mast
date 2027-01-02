@@ -35,21 +35,26 @@ pub async fn authenticate_agent(
     headers: &HeaderMap,
     route: AgentRoute,
     now: i64,
-) -> ApiResult<Agent> {
+) -> ApiResult<VerifiedAgent> {
     let verified = match bearer_token(headers) {
         Some(token) => verify_token(&*state.store, token.expose_secret(), now).await?,
         None => Err(TokenDenial {
             reason: "missing or malformed bearer token",
             agent_id: None,
+            token: None,
         }),
     };
-    let TokenDenial { reason, agent_id } = match verified {
-        Ok(VerifiedAgent { agent, token_id }) => {
+    let TokenDenial {
+        reason,
+        agent_id,
+        token,
+    } = match verified {
+        Ok(verified) => {
             state
                 .store
-                .touch_agent_token_last_used(&token_id, now)
+                .touch_agent_token_last_used(&verified.token_id, now)
                 .await?;
-            return Ok(agent);
+            return Ok(verified);
         }
         Err(denial) => denial,
     };
@@ -66,6 +71,7 @@ pub async fn authenticate_agent(
         .append_audit_event(
             AuditRecord::AgentTokenDenied {
                 agent: agent_id.as_ref(),
+                token: token.as_ref(),
                 owner: owner.as_ref(),
                 route,
                 reason,
@@ -140,10 +146,10 @@ impl AgentEndpoint {
         state: &AppState,
         headers: &HeaderMap,
         now: i64,
-    ) -> ApiResult<(Agent, Service)> {
-        let agent = authenticate_agent(state, headers, self.route(), now).await?;
-        let service = resolve(state, &agent, self, now).await?;
-        Ok((agent, service))
+    ) -> ApiResult<(VerifiedAgent, Service)> {
+        let verified = authenticate_agent(state, headers, self.route(), now).await?;
+        let service = resolve(state, &verified.agent, self, now).await?;
+        Ok((verified, service))
     }
 }
 

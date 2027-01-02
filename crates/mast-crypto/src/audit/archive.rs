@@ -70,7 +70,7 @@ impl AuditArchive {
                 event.seq
             )));
         }
-        let mut line = canonical_json_string(&json!({
+        let mut record = json!({
             "seq": event.seq,
             "id": event.id,
             "occurred_at": event.occurred_at,
@@ -87,7 +87,19 @@ impl AuditArchive {
             "sanitized_meta_json": event.sanitized_meta_json,
             "prev_hash_hex": hex::encode(&event.prev_hash),
             "event_hash_hex": hex::encode(&event.event_hash),
-        }));
+        });
+        if let Some(obj) = record.as_object_mut() {
+            if let Some(id) = &event.agent_token_id {
+                obj.insert("agent_token_id".into(), json!(id));
+            }
+            if let Some(prefix) = &event.agent_token_prefix {
+                obj.insert("agent_token_prefix".into(), json!(prefix));
+            }
+            if let Some(label) = &event.agent_token_label {
+                obj.insert("agent_token_label".into(), json!(label));
+            }
+        }
+        let mut line = canonical_json_string(&record);
         line.push('\n');
         self.digest.update(line.as_bytes());
         self.to_seq = event.seq;

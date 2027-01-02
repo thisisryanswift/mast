@@ -65,6 +65,7 @@ impl Drop for GenericLoginCheckout {
 pub struct CheckoutRequest<'a> {
     pub token: &'a SecretString,
     pub agent: &'a Agent,
+    pub agent_token: Option<&'a AgentTokenAttribution>,
     pub vault: &'a Vault,
     pub service: &'a Service,
     pub grant: &'a Grant,
@@ -137,6 +138,7 @@ impl<S: Store> GenericSecretBroker<S> {
         }
         let access = Access {
             agent: &agent,
+            token: request.agent_token,
             vault: &vault,
             service: &service,
             now_ms,
@@ -151,6 +153,7 @@ impl<S: Store> GenericSecretBroker<S> {
         let call = CapabilityCall {
             token: request.token,
             agent: &agent,
+            agent_token: request.agent_token,
             vault: &vault,
             service: &service,
             grant: &grant,

@@ -1476,6 +1476,9 @@ async fn deciding_an_older_request_does_not_audit_what_its_capability_gave_away(
         consumed_at: None,
         expires_at: now + 60_000,
         created_at: now,
+        agent_token_id: None,
+        agent_token_prefix: None,
+        agent_token_label: None,
     };
     h.store
         .create_approval_request(&older, h.service.upstream_url.as_deref())

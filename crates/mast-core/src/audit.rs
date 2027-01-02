@@ -84,7 +84,8 @@ use crate::error::MastError;
 use crate::id::*;
 use crate::scrubber::{
     OidcProviderId, Scrubbed, has_credential, rescrub_capability, safe_capability, safe_client_id,
-    safe_rule_capability, safe_text, scrub_ssh_request,
+    safe_rule_capability, safe_text, sanitize_token_label, sanitize_token_prefix,
+    scrub_ssh_request,
 };
 
 /// Of User keypairs and Recovery Kits.
@@ -134,6 +135,7 @@ impl CallRecord {
 #[derive(Clone, Copy)]
 pub struct CallTarget<'a> {
     pub agent: &'a Agent,
+    pub token: Option<&'a AgentTokenAttribution>,
     pub vault: &'a Vault,
     /// In `vault`.
     pub service: &'a Service,
@@ -610,6 +612,7 @@ pub enum AuditRecord<'a> {
     AgentTokenDenied {
         /// If the token was recognized.
         agent: Option<&'a AgentId>,
+        token: Option<&'a AgentTokenAttribution>,
         owner: Option<&'a UserId>,
         route: AgentRoute,
         reason: &'static str,
@@ -1017,11 +1020,13 @@ pub enum AuditRecord<'a> {
     },
     BundleToolsListed {
         agent: &'a AgentId,
+        token: Option<&'a AgentTokenAttribution>,
         bundle: &'a Bundle,
         tool_count: usize,
     },
     BundleCallDenied {
         agent: &'a AgentId,
+        token: Option<&'a AgentTokenAttribution>,
         bundle: &'a Bundle,
         reason: &'static str,
     },
@@ -1038,6 +1043,7 @@ pub enum AuditRecord<'a> {
     /// To a host that no Service covers.
     HttpProxyPassedThrough {
         agent: &'a AgentId,
+        token: Option<&'a AgentTokenAttribution>,
         vault: &'a Vault,
         request: &'a ProxiedRequest,
     },
@@ -1080,6 +1086,9 @@ impl AuditRecord<'_> {
             event_type: event_type.to_owned(),
             actor_kind: scope.actor_kind,
             actor_id: scope.actor_id.map(str::to_owned),
+            agent_token_id: scope.token_id.cloned(),
+            agent_token_prefix: scope.token_prefix,
+            agent_token_label: scope.token_label,
             owner_user_id: scope.owner.cloned(),
             vault_id: scope.vault.cloned(),
             service_id: scope.service.cloned(),
@@ -1178,6 +1187,7 @@ impl AuditRecord<'_> {
             },
             Self::AgentTokenDenied {
                 agent,
+                token,
                 owner,
                 route,
                 reason,
@@ -1189,7 +1199,8 @@ impl AuditRecord<'_> {
                     actor_id: agent.map(AgentId::as_str),
                     owner,
                     ..Scope::unknown(ActorKind::Agent)
-                },
+                }
+                .token(token),
                 meta: json!({ "path": route.template() }),
             },
             Self::StepUpVerified { user } => Row {
@@ -2207,24 +2218,26 @@ impl AuditRecord<'_> {
             },
             Self::BundleToolsListed {
                 agent,
+                token,
                 bundle,
                 tool_count,
             } => Row {
                 event_type: "mcp.bundle_tools_list",
                 decision: Allow,
                 reason: "Filtered Bundle tool catalog",
-                scope: Scope::agent(agent, &bundle.owner_user_id),
+                scope: Scope::agent(agent, &bundle.owner_user_id).token(token),
                 meta: json!({ "bundle_id": bundle.id, "tool_count": tool_count }),
             },
             Self::BundleCallDenied {
                 agent,
+                token,
                 bundle,
                 reason,
             } => Row {
                 event_type: "mcp.bundle_tool_call",
                 decision: Deny,
                 reason,
-                scope: Scope::agent(agent, &bundle.owner_user_id),
+                scope: Scope::agent(agent, &bundle.owner_user_id).token(token),
                 meta: json!({ "bundle_id": bundle.id }),
             },
             Self::HttpProxyCalled {
@@ -2257,6 +2270,7 @@ impl AuditRecord<'_> {
             }
             Self::HttpProxyPassedThrough {
                 agent,
+                token,
                 vault,
                 request,
             } => {
@@ -2266,6 +2280,7 @@ impl AuditRecord<'_> {
                     decision,
                     reason,
                     scope: Scope::agent(agent, &vault.owner_user_id)
+                        .token(token)
                         .vault(&vault.id)
                         .capability(HTTP_PROXY),
                     meta: request.metadata(),
@@ -2305,6 +2320,9 @@ impl fmt::Debug for AuditRecord<'_> {
             .field("decision", &row.decision)
             .field("reason", &row.reason)
             .field("actor_id", &row.scope.actor_id)
+            .field("agent_token_id", &row.scope.token_id)
+            .field("agent_token_prefix", &row.scope.token_prefix)
+            .field("agent_token_label", &row.scope.token_label)
             .field("meta", &row.meta)
             .finish_non_exhaustive()
     }
@@ -2323,6 +2341,9 @@ struct Row<'a> {
 struct Scope<'a> {
     actor_kind: ActorKind,
     actor_id: Option<&'a str>,
+    token_id: Option<&'a AgentTokenId>,
+    token_prefix: Option<String>,
+    token_label: Option<String>,
     /// Sees the event in their audit log.
     owner: Option<&'a UserId>,
     vault: Option<&'a VaultId>,
@@ -2337,6 +2358,9 @@ impl<'a> Scope<'a> {
         Self {
             actor_kind,
             actor_id: None,
+            token_id: None,
+            token_prefix: None,
+            token_label: None,
             owner: None,
             vault: None,
             service: None,
@@ -2373,7 +2397,21 @@ impl<'a> Scope<'a> {
     fn call(target: CallTarget<'a>) -> Self {
         Self {
             service: Some(&target.service.id),
-            ..Self::agent(&target.agent.id, &target.vault.owner_user_id).vault(&target.vault.id)
+            ..Self::agent(&target.agent.id, &target.vault.owner_user_id)
+                .token(target.token)
+                .vault(&target.vault.id)
+        }
+    }
+
+    fn token(self, token: Option<&'a AgentTokenAttribution>) -> Self {
+        let Some(token) = token else {
+            return self;
+        };
+        Self {
+            token_id: Some(&token.token_id),
+            token_prefix: sanitize_token_prefix(&token.token_prefix),
+            token_label: sanitize_token_label(&token.token_label),
+            ..self
         }
     }
 

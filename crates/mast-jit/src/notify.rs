@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use ipnet::IpNet;
 use mast_core::{
     ChannelTargetPreview, MastError, MastResult, NotificationChannel, NotificationChannelId,
-    NotificationChannelKind, SecretString, UserId, UserRole,
+    NotificationChannelKind, SecretString, UserId, UserRole, sanitize_token_label,
+    sanitize_token_prefix,
 };
 use mast_crypto::Key256;
 use mast_egress::{
@@ -40,6 +41,12 @@ const MAX_ALLOW_CIDRS: usize = 64;
 pub struct ApprovalAlert {
     pub approval_id: String,
     pub agent_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_label: Option<String>,
     pub vault_slug: String,
     pub service_slug: String,
     /// In its safe form, see [`mast_policy::safe_capability`].
@@ -65,6 +72,51 @@ impl ApprovalAlert {
     /// and approving needs no password.
     pub fn allows_approve_once(&self) -> bool {
         !(self.vault_locked || self.preview_truncated || self.has_hidden_chars)
+    }
+
+    /// Returns a copy with `agent_token_id`, `agent_token_prefix`, and `agent_token_label`
+    /// scrubbed of control, newline, and bidirectional/invisible characters.
+    pub fn sanitized(&self) -> Self {
+        let mut clean = self.clone();
+        clean.agent_token_id = self
+            .agent_token_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && !s.starts_with(mast_core::AGENT_TOKEN_PREFIX)
+                    && s.bytes().all(|b| b.is_ascii_graphic())
+            })
+            .map(str::to_owned);
+        clean.agent_token_prefix = self
+            .agent_token_prefix
+            .as_deref()
+            .and_then(sanitize_token_prefix);
+        clean.agent_token_label = self
+            .agent_token_label
+            .as_deref()
+            .and_then(sanitize_token_label);
+        clean
+    }
+
+    /// Human-readable Agent + token attribution for notification titles and bodies:
+    /// `<agent_slug> (<token_label>)`, falling back to `<agent_slug> (<token_prefix>)` when
+    /// unlabeled, or `<agent_slug>` when no AgentToken is present.
+    pub fn agent_display(&self) -> String {
+        let badge = self
+            .agent_token_label
+            .as_deref()
+            .and_then(sanitize_token_label)
+            .or_else(|| {
+                self.agent_token_prefix
+                    .as_deref()
+                    .and_then(sanitize_token_prefix)
+            });
+        match badge {
+            Some(token) => format!("{} ({token})", self.agent_slug),
+            None => self.agent_slug.clone(),
+        }
     }
 }
 
@@ -942,6 +994,8 @@ impl NotificationDispatcher for HttpNotificationDispatcher {
         alert: &ApprovalAlert,
     ) -> MastResult<DeliveryResult> {
         channel_config.validate()?;
+        let sanitized = alert.sanitized();
+        let alert = &sanitized;
         let client = self.egress.client(
             &channel_config.egress().policy()?,
             EgressTimeouts {
@@ -1081,7 +1135,8 @@ pub fn hmac_sha512(key: &[u8], message: &[u8]) -> [u8; 64] {
 fn ntfy_title(alert: &ApprovalAlert) -> String {
     format!(
         "MAST approval: {} wants {}",
-        alert.agent_slug, alert.capability
+        alert.agent_display(),
+        alert.capability
     )
 }
 
@@ -1089,7 +1144,7 @@ fn ntfy_title(alert: &ApprovalAlert) -> String {
 pub fn ntfy_body(alert: &ApprovalAlert) -> String {
     let mut body = format!(
         "Agent: {}\nService: {}/{}\nCapability: {}\nArgs: {}\nCall: {}",
-        alert.agent_slug,
+        alert.agent_display(),
         alert.vault_slug,
         alert.service_slug,
         alert.capability,
@@ -1198,6 +1253,9 @@ pub async fn test_channel(
     let alert = ApprovalAlert {
         approval_id: "test".into(),
         agent_slug: "mast-test".into(),
+        agent_token_id: None,
+        agent_token_prefix: None,
+        agent_token_label: None,
         vault_slug: "test-vault".into(),
         service_slug: "test-service".into(),
         capability: "notification.test".into(),

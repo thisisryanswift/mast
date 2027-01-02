@@ -415,6 +415,25 @@ pub struct AgentToken {
     pub created_at: i64,
 }
 
+/// Non-secret attribution metadata identifying which [`AgentToken`] authenticated an [`Agent`]
+/// call. Never carries plaintext secrets or token hashes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTokenAttribution {
+    pub token_id: AgentTokenId,
+    pub token_prefix: String,
+    pub token_label: String,
+}
+
+impl AgentToken {
+    pub fn attribution(&self) -> AgentTokenAttribution {
+        AgentTokenAttribution {
+            token_id: self.id.clone(),
+            token_prefix: self.token_prefix.clone(),
+            token_label: self.label.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownToolAction {
@@ -614,6 +633,12 @@ pub struct ApprovalRequest {
     pub id: ApprovalRequestId,
     pub grant_id: GrantId,
     pub agent_id: AgentId,
+    #[serde(default)]
+    pub agent_token_id: Option<AgentTokenId>,
+    #[serde(default)]
+    pub agent_token_prefix: Option<String>,
+    #[serde(default)]
+    pub agent_token_label: Option<String>,
     pub service_id: ServiceId,
     pub approver_user_id: UserId,
     /// In its safe form, which can differ from the exact one in `full_args_enc`.
@@ -904,6 +929,12 @@ pub struct AuditEvent {
     pub event_type: String,
     pub actor_kind: ActorKind,
     pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_id: Option<AgentTokenId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_label: Option<String>,
     pub owner_user_id: Option<UserId>,
     pub vault_id: Option<VaultId>,
     pub service_id: Option<ServiceId>,
@@ -934,6 +965,12 @@ pub struct NewAuditEvent {
     pub event_type: String,
     pub actor_kind: ActorKind,
     pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_id: Option<AgentTokenId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_label: Option<String>,
     pub owner_user_id: Option<UserId>,
     pub vault_id: Option<VaultId>,
     pub service_id: Option<ServiceId>,

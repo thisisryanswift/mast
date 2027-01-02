@@ -1378,6 +1378,9 @@ async fn pending_request(
         consumed_at: None,
         expires_at: now_ms() + 600_000,
         created_at: now_ms(),
+        agent_token_id: None,
+        agent_token_prefix: None,
+        agent_token_label: None,
     };
     change(&mut request);
     h.state

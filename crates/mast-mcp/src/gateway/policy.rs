@@ -73,6 +73,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let call = CapabilityCall {
             token: &bearer_token(&req.headers).ok_or_else(unauthorized)?,
             agent: &access.agent,
+            agent_token: Some(&access.token),
             vault: &access.vault,
             service: &access.service,
             grant: &access.grant,

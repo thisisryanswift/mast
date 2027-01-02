@@ -11,7 +11,7 @@ use super::{McpGateway, McpHttpRequest};
 #[derive(Clone)]
 pub(super) struct CallAccess {
     /// The token the request was authenticated with.
-    pub(super) token_id: AgentTokenId,
+    pub(super) token: AgentTokenAttribution,
     pub(super) agent: Agent,
     pub(super) service: Service,
     pub(super) vault: Vault,
@@ -23,6 +23,7 @@ impl CallAccess {
     pub(super) fn target(&self) -> CallTarget<'_> {
         CallTarget {
             agent: &self.agent,
+            token: Some(&self.token),
             vault: &self.vault,
             service: &self.service,
         }
@@ -55,8 +56,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     /// Only an Agent with an active Grant learns that the Service is disabled.
     pub(super) async fn authorize(&self, req: &McpHttpRequest) -> MastResult<CallAccess> {
         let now_ms = req.now_ms;
-        let VerifiedAgent { agent, token_id } =
-            self.authenticate_agent(&req.headers, now_ms).await?;
+        let verified = self.authenticate_agent(&req.headers, now_ms).await?;
+        let token = verified.token_attribution();
+        let agent = verified.agent;
         let service = self
             .store
             .get_service_by_id(&req.service_id)
@@ -73,7 +75,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
         require_enabled(&service)?;
         Ok(CallAccess {
-            token_id,
+            token,
             agent,
             service,
             vault,
@@ -99,7 +101,7 @@ impl CallAccess {
         now_ms: i64,
     ) -> MastResult<(Service, Grant)> {
         store
-            .get_agent_token_by_id(&self.token_id)
+            .get_agent_token_by_id(&self.token.token_id)
             .await?
             .filter(|token| {
                 token.agent_id == self.agent.id

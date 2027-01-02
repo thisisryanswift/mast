@@ -446,6 +446,9 @@ mod tests {
             decision: AuditDecision::Deny,
             reason: label.unwrap_or_default().into(),
             sanitized_meta_json: "{}".into(),
+            agent_token_id: None,
+            agent_token_prefix: None,
+            agent_token_label: None,
         }
     }
 

@@ -72,6 +72,24 @@ export function describeDecision(r: DecideResponse, info?: DecisionReceiptInfo):
   return "Approved once";
 }
 
+/** Formats the snapshotted AgentToken attribution badge (label, or `prefix…` when unlabeled). */
+export function agentTokenBadge(
+  a: Pick<ApprovalRequestDto, "agent_token_id" | "agent_token_prefix" | "agent_token_label">,
+): { display: string; title: string } | null {
+  const rawLabel = a.agent_token_label?.trim() ?? "";
+  const rawPrefix = a.agent_token_prefix?.trim() ?? "";
+  const rawId = a.agent_token_id?.trim() ?? "";
+  if (!rawLabel && !rawPrefix && !rawId) return null;
+  const label = rawLabel ? plainLabel(rawLabel, 64) : "";
+  const prefix = rawPrefix ? plainLabel(rawPrefix, 24) : "";
+  const display = label || (prefix ? `${prefix}…` : truncateHash(rawId, 6, 4));
+  const parts = ["Agent token"];
+  if (label) parts.push(label);
+  if (prefix) parts.push(`${prefix}…`);
+  if (rawId) parts.push(`(${plainLabel(rawId, 64)})`);
+  return { display, title: parts.join(" · ") };
+}
+
 /**
  * Editorial JIT Approval warrant. When the target Vault is locked, an inline `<form>`
  * lets the User Unlock & Approve in one step (the server unlocks, then decides).
@@ -325,6 +343,7 @@ export function ApprovalCard({
 
   const approveVerb = needsPassword ? "Unlock & Approve" : "Approve";
   const displayStatus = expired && a.status === "pending" ? "expired" : a.status;
+  const tokenBadge = useMemo(() => agentTokenBadge(a), [a]);
   // Avoid nesting StringValue's fold controls inside a Link for unusually long or multi-line capability names.
   const linkTitle = Boolean(detailHref && inRouter && a.capability.length <= 300 && !/[\r\n]/.test(a.capability));
   const grantHref = `/grants?agent_id=${encodeURIComponent(a.agent_id)}&service_id=${encodeURIComponent(a.service_id)}`;
@@ -404,6 +423,16 @@ export function ApprovalCard({
               <span className="break-all font-mono text-xs text-fg" title="Agent">
                 {a.agent_slug}
               </span>
+              {tokenBadge && (
+                <Badge
+                  tone="info"
+                  title={tokenBadge.title}
+                  aria-label={`Agent token ${tokenBadge.display}`}
+                  className="max-w-full min-w-0 whitespace-normal break-all border border-border/80 font-mono text-[11.5px] [overflow-wrap:anywhere]"
+                >
+                  {tokenBadge.display}
+                </Badge>
+              )}
               <span aria-hidden className="text-border-strong">
                 →
               </span>

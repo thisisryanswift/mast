@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::grant_plan::{self, PlanInput};
 use crate::read_secret_env;
 use crate::session::{RemoteConfig, Session, StepUp, id_of, with_session};
-use crate::terminal::emit_json;
+use crate::terminal::{emit_json, printable};
 
 // ---------------------------------------------------------------------------
 // Vaults
@@ -1108,6 +1108,92 @@ pub async fn bundle_create(
             b["slug"].as_str().unwrap_or(""),
             b["mcp_endpoint_path"].as_str().unwrap_or(""),
         );
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Audit Log
+// ---------------------------------------------------------------------------
+
+pub struct AuditListArgs {
+    pub limit: Option<u32>,
+    pub before_seq: Option<i64>,
+    pub decision: Option<String>,
+    pub service_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_token_id: Option<String>,
+    pub event_type: Option<String>,
+    pub exclude_event_types: Option<String>,
+}
+
+pub async fn audit_list(cfg: &RemoteConfig, args: AuditListArgs) -> Result<(), String> {
+    let mut qs = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(limit) = args.limit {
+        qs.append_pair("limit", &limit.to_string());
+    }
+    if let Some(before_seq) = args.before_seq {
+        qs.append_pair("before_seq", &before_seq.to_string());
+    }
+    for (key, val) in [
+        ("decision", args.decision.as_deref()),
+        ("service_id", args.service_id.as_deref()),
+        ("agent_id", args.agent_id.as_deref()),
+        ("agent_token_id", args.agent_token_id.as_deref()),
+        ("event_type", args.event_type.as_deref()),
+        ("exclude_event_types", args.exclude_event_types.as_deref()),
+    ] {
+        if let Some(v) = val.filter(|s| !s.is_empty()) {
+            qs.append_pair(key, v);
+        }
+    }
+    let encoded = qs.finish();
+    let path = if encoded.is_empty() {
+        "/audit".to_owned()
+    } else {
+        format!("/audit?{encoded}")
+    };
+    with_session(cfg, StepUp::NotYet, async |session| {
+        let body = session.call_json(Method::GET, &path, None).await?;
+        if cfg.json {
+            return emit_json(&body);
+        }
+        for e in body["events"].as_array().into_iter().flatten() {
+            let seq = e["seq"].as_i64().unwrap_or(0);
+            let decision = printable(e["decision"].as_str().unwrap_or(""));
+            let event_type = printable(e["event_type"].as_str().unwrap_or(""));
+            let actor_kind = printable(e["actor_kind"].as_str().unwrap_or(""));
+            let actor = e["actor_id"]
+                .as_str()
+                .map(printable)
+                .unwrap_or_else(|| actor_kind.clone());
+            let token_badge = e["agent_token_label"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(printable)
+                .or_else(|| {
+                    e["agent_token_prefix"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|p| format!("{}...", printable(p)))
+                })
+                .or_else(|| {
+                    e["agent_token_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(printable)
+                });
+            let actor_display = match token_badge {
+                Some(tok) => format!("{actor} ({tok})"),
+                None => actor,
+            };
+            let capability = printable(e["capability"].as_str().unwrap_or("-"));
+            let reason = printable(e["reason"].as_str().unwrap_or(""));
+            println!(
+                "#{seq:<6} {decision:<5} {event_type:<28} actor={actor_display} cap={capability} reason={reason}"
+            );
+        }
         Ok(())
     })
     .await
