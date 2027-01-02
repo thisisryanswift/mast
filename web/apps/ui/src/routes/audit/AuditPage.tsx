@@ -718,7 +718,7 @@ export function AuditPage() {
             {(id) => (
               <Select
                 id={id}
-                className="h-11 sm:h-10"
+                className="h-11 md:h-10"
                 value={agentTokenId}
                 onChange={(e) => updateParams({ agent_token_id: e.target.value })}
               >

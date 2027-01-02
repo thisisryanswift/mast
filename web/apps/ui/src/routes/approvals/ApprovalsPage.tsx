@@ -43,10 +43,12 @@ function safeSummaryHint(summary: Record<string, unknown> | null | undefined): s
 /** Returns the capability label and an optional distinguishing suffix for duplicate sibling calls. */
 function queueTabParts(a: ApprovalRequestDto, all: ApprovalRequestDto[]): { cap: string; suffix: string | null } {
   const cap = plainLabel(a.capability, 32);
-  const duplicates = all.some((other) => other.id !== a.id && other.capability === a.capability);
-  if (!duplicates) return { cap, suffix: null };
+  const siblings = all.filter((other) => other.id !== a.id && other.capability === a.capability);
+  if (!siblings.length) return { cap, suffix: null };
   const token = agentTokenBadge(a);
-  if (token) return { cap, suffix: plainLabel(token.display, 22) };
+  if (token && siblings.every((other) => agentTokenBadge(other)?.display !== token.display)) {
+    return { cap, suffix: plainLabel(token.display, 22) };
+  }
   const hint = safeSummaryHint(a.sanitized_args);
   if (hint) return { cap, suffix: plainLabel(hint, 22) };
   return { cap, suffix: `#${a.call_hash_hex.slice(0, 6)}` };

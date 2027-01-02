@@ -73,7 +73,18 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let grant = active_grant(&*self.store, &agent, &vault, &service, now_ms)
             .await?
             .ok_or_else(|| MastError::Forbidden("No active Grant".into()))?;
-        require_enabled(&service)?;
+        if let Err(err) = require_enabled(&service) {
+            let target = CallTarget {
+                agent: &agent,
+                token: Some(&token),
+                vault: &vault,
+                service: &service,
+            };
+            self.store
+                .append_audit_event(AuditRecord::McpServiceDisabled { target }.at(now_ms))
+                .await?;
+            return Err(err);
+        }
         Ok(CallAccess {
             token,
             agent,

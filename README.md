@@ -329,12 +329,13 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 | `mast grant list`, `set`, `revoke` | Manage Grants and Policy Rules |
 | `mast bundle list`, `create` | Manage Bundles |
 | `mast apply -f manifest.json` | Create or update Vaults, Services, Agents, Grants, and Bundles from a JSON file |
-| `mast audit verify`, `archive`, `verify-archive` | Check and archive the Audit Log |
+| `mast audit list` | List and filter Audit Events from the server (including `--agent-token-id`) |
+| `mast audit verify`, `archive`, `verify-archive` | Check and archive the Audit Log offline |
 | `mast recovery export`, `restore` | Export or use a Recovery Kit |
 | `mast mfa disable <username>` | Turn off two-factor sign-in for a locked-out User |
 
-- **Remote commands** (`login` through `apply`, plus `health`) talk to `MAST_URL`, default `http://127.0.0.1:8443`. Any other host must use `https://`.
-- **Offline commands** (`init`, `audit`, `recovery`, `mfa`) open the database file directly with `--db`. Read-only checks (`mast audit verify`) can run against a live container via `docker exec mast mast audit verify`; write commands (`init`, `audit archive`, `recovery restore`, `mfa disable`) require stopping MAST first.
+- **Remote commands** (`login` through `apply`, `audit list`, and `health`) talk to `MAST_URL`, default `http://127.0.0.1:8443`. Any other host must use `https://`.
+- **Offline commands** (`init`, `audit verify`, `audit archive`, `audit verify-archive`, `recovery`, `mfa`) open the database file directly with `--db`. Read-only checks (`mast audit verify`) can run against a live container via `docker exec mast mast audit verify`; write commands (`init`, `audit archive`, `recovery restore`, `mfa disable`) require stopping MAST first.
 
 **Scripting.** Add `--json` to any remote command. Set `MAST_USERNAME` and `MAST_PASSWORD` to sign in without a browser, plus `MAST_TOTP_CODE` if two-factor is on. You can also reuse a session with `MAST_SESSION_COOKIE` and `MAST_SESSION_URL`. Without a terminal, `mast grant set` refuses to allow calls or drop rules unless you pass `--plan-digest` with the digest from `--dry-run`.
 

@@ -429,4 +429,84 @@ describe("Single-focus Inbox (Option B)", () => {
     expect(screen.queryByRole("link", { name: "gmail_create_draft" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Approvals" })).toHaveAttribute("href", "/approvals");
   });
+
+  it("disambiguates same-capability queue tabs by distinct Agent tokens and falls back to args or call hash when one token submits multiple calls", async () => {
+    const distinctTokens = [
+      approval({
+        id: "t1",
+        capability: "delete_dns",
+        agent_token_id: "01TOK_A",
+        agent_token_prefix: "aaaaaaaaaaaa",
+        agent_token_label: "codex",
+        sanitized_args: { zone: "alpha.example" },
+      }),
+      approval({
+        id: "t2",
+        capability: "delete_dns",
+        agent_token_id: "01TOK_B",
+        agent_token_prefix: "bbbbbbbbbbbb",
+        agent_token_label: "claude-code",
+        sanitized_args: { zone: "beta.example" },
+      }),
+    ];
+    const { unmount } = render(
+      <ApiProvider
+        client={stubApi({
+          listVaults: async () => ({ vaults: [] }),
+          listApprovals: async () => approvalList(distinctTokens),
+          approvalsStreamUrl: () => "/stream",
+        })}
+      >
+        <MemoryRouter initialEntries={["/approvals"]}>
+          <ApprovalsProvider>
+            <ApprovalsPage />
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+    const queue1 = await screen.findByRole("list", { name: "Pending approvals inbox" });
+    expect(within(queue1).getByRole("button", { name: /delete_dns.*codex/i })).toBeInTheDocument();
+    expect(within(queue1).getByRole("button", { name: /delete_dns.*claude-code/i })).toBeInTheDocument();
+    unmount();
+
+    // Two pending calls of the same capability from the SAME Agent token fall through to arg hints and #call_hash.
+    const sameToken = [
+      approval({
+        id: "s1",
+        capability: "delete_dns",
+        agent_token_id: "01TOK_A",
+        agent_token_prefix: "aaaaaaaaaaaa",
+        agent_token_label: "codex",
+        sanitized_args: { zone: "alpha.example" },
+        call_hash_hex: `111111${"a".repeat(122)}`,
+      }),
+      approval({
+        id: "s2",
+        capability: "delete_dns",
+        agent_token_id: "01TOK_A",
+        agent_token_prefix: "aaaaaaaaaaaa",
+        agent_token_label: "codex",
+        sanitized_args: {},
+        call_hash_hex: `222222${"b".repeat(122)}`,
+      }),
+    ];
+    render(
+      <ApiProvider
+        client={stubApi({
+          listVaults: async () => ({ vaults: [] }),
+          listApprovals: async () => approvalList(sameToken),
+          approvalsStreamUrl: () => "/stream",
+        })}
+      >
+        <MemoryRouter initialEntries={["/approvals"]}>
+          <ApprovalsProvider>
+            <ApprovalsPage />
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+    const queue2 = await screen.findByRole("list", { name: "Pending approvals inbox" });
+    expect(within(queue2).getByRole("button", { name: /delete_dns.*zone: alpha\.example/i })).toBeInTheDocument();
+    expect(within(queue2).getByRole("button", { name: /delete_dns.*#222222/i })).toBeInTheDocument();
+  });
 });

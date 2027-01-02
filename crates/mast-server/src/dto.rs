@@ -610,7 +610,22 @@ pub fn decision_receipt_dto(approval: &ApprovalRequest) -> Value {
     })
 }
 
-pub fn audit_dto(event: &AuditEvent) -> Value {
+pub fn audit_dto(event: &AuditEvent, include_token_attribution: bool) -> Value {
+    let (agent_token_id, agent_token_prefix, agent_token_label) = if include_token_attribution {
+        (
+            event.agent_token_id.as_ref(),
+            event
+                .agent_token_prefix
+                .as_deref()
+                .and_then(sanitize_token_prefix),
+            event
+                .agent_token_label
+                .as_deref()
+                .and_then(sanitize_token_label),
+        )
+    } else {
+        (None, None, None)
+    };
     json!({
         "seq": event.seq,
         "id": event.id,
@@ -618,9 +633,9 @@ pub fn audit_dto(event: &AuditEvent) -> Value {
         "event_type": event.event_type,
         "actor_kind": event.actor_kind.as_str(),
         "actor_id": event.actor_id,
-        "agent_token_id": event.agent_token_id,
-        "agent_token_prefix": event.agent_token_prefix.as_deref().and_then(sanitize_token_prefix),
-        "agent_token_label": event.agent_token_label.as_deref().and_then(sanitize_token_label),
+        "agent_token_id": agent_token_id,
+        "agent_token_prefix": agent_token_prefix,
+        "agent_token_label": agent_token_label,
         "vault_id": event.vault_id,
         "service_id": event.service_id,
         "credential_id": event.credential_id,

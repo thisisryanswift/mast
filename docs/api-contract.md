@@ -574,6 +574,9 @@ type GrantDto = {
   Omitting any write-only field in `PATCH` preserves the stored encrypted value; optional auth/signing secrets can be replaced with a non-empty value or explicitly removed with `config.clear_secret: true` (refused for Slack). Changing the target server origin while a stored secret exists requires re-entering or clearing the secret (`422`) so credentials are never forwarded to a different host. Only an Admin may change `allowed_cidrs`/`allow_loopback` or change the delivery target (including `ntfy` `topic`) of a channel that has non-default egress overrides (`403`). Records `notification.channel_updated`.
 - `DELETE /api/v1/notifications/channels/:id` (step-up required) → `204 No Content`
 - `POST /api/v1/notifications/channels/:id/test` → `{ "delivered": boolean, "detail": string }`
+- **Approval alert & webhook attribution:**
+  - `ntfy`, Matrix, and Slack alerts format the acting `Agent` as `<agent_slug> (<token_label>)` when the initiating `AgentToken` carries a non-empty label, `<agent_slug> (<token_prefix>)` when unlabeled, and `<agent_slug>` when unattributed (`agent_token_label` and `agent_token_prefix` strip control, bidirectional, zero-width, and line-break characters).
+  - Signed and unsigned `webhook` channels deliver `{ "type": "approval.requested", "approval": { ... } }` where `approval` includes `agent_token_id: string | null`, `agent_token_prefix: string | null`, and `agent_token_label: string | null` alongside `approval_id`, `agent_slug`, `vault_slug`, `service_slug`, `capability`, `sanitized_args_preview`, `preview_truncated`, `has_hidden_chars`, `call_hash_short`, `vault_locked`, `review_url`, and `expires_at`.
 
 ```ts
 type ApprovalRequestDto = {
@@ -647,7 +650,7 @@ type NotificationChannelDto = {
 
 - `GET /api/v1/audit` (optional `?limit=100&before_seq=...&decision=allow|ask|deny|error|info&service_id=...&agent_id=...&agent_token_id=...`)
   Response `200 OK`: `{ "events": AuditEventDto[], "next_before_seq": number | null }`
-  Optional `agent_token_id` filters by the `AgentToken` that authenticated a brokered `Agent` call (1–128 printable ASCII characters; malformed values or `mast_ag_...` bearer secrets return `422 validation_error`). Non-`admin` `User`s remain scoped to their own `Audit Event`s, so querying another `User`'s `Agent` token returns an empty list with no existence oracle.
+  Optional `agent_token_id` filters by the `AgentToken` that authenticated a brokered `Agent` call (1–128 non-whitespace printable ASCII characters `0x21..=0x7E`, spaces/whitespace excluded; omit `agent_token_id` for all tokens; an explicit empty `?agent_token_id=`, whitespace, control characters, >128 characters, or `mast_ag_...` bearer secrets return `422 validation_error`). Non-`admin` `User`s remain scoped to their own `Audit Event`s and only match `agent_token_id` on `Audit Event`s produced by `Agent`s they own (querying another `User`'s `Agent` token returns an empty list with no existence oracle); on `Audit Event`s in a non-`admin` `User`'s `Vault` where the acting `Agent` belongs to another `User`, `agent_token_id`, `agent_token_prefix`, and `agent_token_label` are projected as `null` (while `admin` `User`s see full attribution).
   Optional `event_type` includes exact matches and `exclude_event_types` removes matches before pagination.
   Each is a comma-separated list of 1–32 names matching `[a-z0-9._-]{1,128}`.
   Empty items or invalid lists return `422 validation_error`. All filters apply together, so exclusions win.

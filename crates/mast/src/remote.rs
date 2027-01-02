@@ -1140,11 +1140,17 @@ pub async fn audit_list(cfg: &RemoteConfig, args: AuditListArgs) -> Result<(), S
         ("decision", args.decision.as_deref()),
         ("service_id", args.service_id.as_deref()),
         ("agent_id", args.agent_id.as_deref()),
+    ] {
+        if let Some(v) = val.filter(|s| !s.is_empty()) {
+            qs.append_pair(key, v);
+        }
+    }
+    for (key, val) in [
         ("agent_token_id", args.agent_token_id.as_deref()),
         ("event_type", args.event_type.as_deref()),
         ("exclude_event_types", args.exclude_event_types.as_deref()),
     ] {
-        if let Some(v) = val.filter(|s| !s.is_empty()) {
+        if let Some(v) = val {
             qs.append_pair(key, v);
         }
     }

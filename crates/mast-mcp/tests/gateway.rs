@@ -2592,3 +2592,106 @@ async fn scope_options_notice_a_replaced_client_even_after_a_timeout() {
         }
     }
 }
+
+#[tokio::test]
+async fn disabled_mcp_service_appends_attributed_denial_only_for_granted_agent_without_contacting_upstream()
+ {
+    use http::Method;
+    use mast_crypto::{generate_agent_token, verify_audit_chain};
+    use mast_store::{AgentRepo, AuditRepo, ServiceRepo};
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    let mut fixture = Fixture::new().await;
+    let (_, stranger_token) = create_agent(&fixture.store, &fixture.user, "stranger").await;
+
+    // Mint a labeled token on the granted Agent so we verify full token attribution.
+    let generated = generate_agent_token();
+    let labeled = AgentToken {
+        id: AgentTokenId::new(),
+        agent_id: fixture.agent.id.clone(),
+        label: "codex".into(),
+        token_prefix: generated.prefix.clone(),
+        token_hash: generated.hash,
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+        created_at: now_ms(),
+    };
+    fixture.store.create_agent_token(&labeled).await.unwrap();
+
+    fixture.service.enabled = false;
+    fixture
+        .store
+        .update_service(&fixture.service)
+        .await
+        .unwrap();
+
+    // 1. Ungranted caller learns nothing about disabled state and writes no mcp.service_disabled row.
+    let ungranted_req = fixture.request_for(
+        Method::POST,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        &fixture.service,
+        &stranger_token,
+    );
+    let err = fixture
+        .gateway
+        .handle_streamable_http(ungranted_req)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(&err, MastError::Forbidden(m) if m == "No active Grant"));
+    let before = fixture
+        .store
+        .list_all_audit_events_ordered()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event_type == "mcp.service_disabled")
+        .count();
+    assert_eq!(before, 0);
+
+    // 2. Granted caller gets ServiceDisabled, zero upstream calls, and one attributed denial Audit Event.
+    let granted_req = fixture.request_for(
+        Method::POST,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "read", "arguments": { "note": "never-logged-payload" } },
+        }),
+        &fixture.service,
+        &generated.plaintext,
+    );
+    let err = fixture
+        .gateway
+        .handle_streamable_http(granted_req)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(&err, MastError::ServiceDisabled(m) if m == "Service is disabled"));
+    assert_eq!(fixture.mock.calls.load(Ordering::SeqCst), 0);
+
+    let all = fixture.store.list_all_audit_events_ordered().await.unwrap();
+    assert!(verify_audit_chain(&all).valid);
+    let disabled_events: Vec<_> = all
+        .iter()
+        .filter(|e| e.event_type == "mcp.service_disabled")
+        .collect();
+    assert_eq!(disabled_events.len(), 1);
+    let ev = disabled_events[0];
+    assert_eq!(ev.decision, AuditDecision::Deny);
+    assert_eq!(ev.reason, "Service is disabled");
+    assert_eq!(ev.actor_kind, ActorKind::Agent);
+    assert_eq!(ev.actor_id.as_deref(), Some(fixture.agent.id.as_str()));
+    assert_eq!(ev.agent_token_id.as_ref(), Some(&labeled.id));
+    assert_eq!(
+        ev.agent_token_prefix.as_deref(),
+        Some(generated.prefix.as_str())
+    );
+    assert_eq!(ev.agent_token_label.as_deref(), Some("codex"));
+    assert_eq!(ev.vault_id.as_ref(), Some(&fixture.vault.id));
+    assert_eq!(ev.service_id.as_ref(), Some(&fixture.service.id));
+    assert_eq!(ev.sanitized_meta_json, r#"{"code":"service_disabled"}"#);
+    assert!(!ev.sanitized_meta_json.contains("never-logged-payload"));
+}

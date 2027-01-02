@@ -1,9 +1,11 @@
 //! Audit log viewer and SHA-512 hash-chain verification.
 
+use std::collections::HashSet;
+
 use axum::Json;
 use axum::extract::{Query, State};
 use mast_core::*;
-use mast_store::{AuditListFilter, AuditRepo};
+use mast_store::{AgentRepo, AuditListFilter, AuditRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,15 +30,16 @@ pub struct ListQuery {
 }
 
 fn parse_agent_token_id(input: Option<String>) -> ApiResult<Option<AgentTokenId>> {
-    let Some(raw) = input.filter(|s| !s.is_empty()) else {
+    let Some(raw) = input else {
         return Ok(None);
     };
-    if raw.len() > 128
+    if raw.is_empty()
+        || raw.len() > 128
         || raw.starts_with(AGENT_TOKEN_PREFIX)
         || !raw.bytes().all(|b| b.is_ascii_graphic())
     {
         return Err(ApiError::validation(
-            "expected agent_token_id of 1 to 128 printable ASCII characters (token ID, not bearer secret)",
+            "expected agent_token_id of 1 to 128 non-whitespace ASCII characters (token ID, not bearer secret)",
         ));
     }
     Ok(Some(AgentTokenId::from(raw)))
@@ -68,6 +71,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<Value>> {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 1000);
+    let is_admin = auth.user.role == UserRole::Admin;
     let filter = AuditListFilter {
         limit: Some(limit),
         before_seq: query.before_seq,
@@ -87,14 +91,42 @@ pub async fn list(
         actor_id: query.agent_id.filter(|s| !s.is_empty()),
         agent_token_id: parse_agent_token_id(query.agent_token_id)?,
         // Admins see the whole instance log; members see only their own events.
-        owner_user_id: (auth.user.role != UserRole::Admin).then(|| auth.user.id.clone()),
+        owner_user_id: (!is_admin).then(|| auth.user.id.clone()),
     };
     let events = state.store.list_audit_events(&filter).await?;
+    let owned_agents: Option<HashSet<String>> = if is_admin {
+        None
+    } else {
+        Some(
+            state
+                .store
+                .list_agents_for_user(&auth.user.id)
+                .await?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+        )
+    };
     let next_before_seq = (events.len() == limit as usize)
         .then(|| events.last().map(|e| e.seq))
         .flatten();
     Ok(Json(json!({
-        "events": events.iter().map(audit_dto).collect::<Vec<_>>(),
+        "events": events
+            .iter()
+            .map(|event| {
+                let include_token = match &owned_agents {
+                    None => true,
+                    Some(owned) => {
+                        event.actor_kind == ActorKind::Agent
+                            && event
+                                .actor_id
+                                .as_deref()
+                                .is_some_and(|id| owned.contains(id))
+                    }
+                };
+                audit_dto(event, include_token)
+            })
+            .collect::<Vec<_>>(),
         "next_before_seq": next_before_seq,
     })))
 }

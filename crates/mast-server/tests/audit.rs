@@ -702,12 +702,10 @@ async fn per_token_attribution_spans_all_broker_planes_approvals_filtering_and_u
         .expect_status(StatusCode::OK);
     assert_eq!(bob_view["events"], json!([]));
 
-    // 7. Empty `agent_token_id=` behaves like `agent_id=` (unfiltered), while malformed values
-    // and pasted `mast_ag_...` bearer secrets reject with 422.
-    h.get("/audit?agent_token_id=")
-        .await
-        .expect_status(StatusCode::OK);
+    // 7. Explicit empty `agent_token_id=`, whitespace, malformed values, and pasted `mast_ag_...`
+    // bearer secrets all reject with 422 (omit `agent_token_id` to list all tokens).
     for invalid in [
+        "",
         "%20",
         "bad%20id",
         "bad%0Aid",
@@ -721,4 +719,195 @@ async fn per_token_attribution_spans_all_broker_planes_approvals_filtering_and_u
             .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(err["error"]["code"], "validation_error");
     }
+}
+
+#[tokio::test]
+async fn cross_owner_grant_hides_foreign_agent_token_attribution_from_non_admin_vault_owner() {
+    use common::agents::rpc;
+    use common::{PASSWORD, id_of};
+    use reqwest::Method;
+
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let admin_cookie = h.cookie.clone();
+
+    let (carol_cookie, _, carol_vault) = h.invite_user("carol", PASSWORD).await;
+    let (bob_cookie, _, bob_vault) = h.invite_user("bob", PASSWORD).await;
+
+    // Non-Admin Carol creates her Agent, mints a labeled token, and sets up her own Service + Bundle.
+    h.cookie = carol_cookie.clone();
+    let alice_agent = h.create_agent("workstation-work").await;
+    let minted = h
+        .post(
+            &format!("/agents/{alice_agent}/tokens"),
+            json!({ "label": "codex" }),
+        )
+        .await
+        .expect_status(StatusCode::CREATED);
+    let alice_tok_id = id_of(&minted["token"]);
+    let alice_tok_prefix = minted["token"]["token_prefix"].as_str().unwrap().to_owned();
+    let alice_bearer = minted["plaintext_token"].as_str().unwrap().to_owned();
+
+    let alice_http = id_of(
+        &h.create_service(
+            &carol_vault,
+            json!({
+                "slug": "alice-api",
+                "display_name": "Alice API",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://alice.example.test",
+                "auth_mode": "none",
+            }),
+        )
+        .await,
+    );
+    let alice_mcp = id_of(
+        &h.create_service(
+            &carol_vault,
+            json!({
+                "slug": "alice-mcp",
+                "display_name": "Alice MCP",
+                "service_kind": "mcp_remote",
+                "upstream_url": "https://alice-mcp.example.test/mcp",
+                "auth_mode": "none",
+            }),
+        )
+        .await,
+    );
+    h.grant(
+        &alice_agent,
+        &alice_http,
+        json!([{ "capability": "GET /v1/items", "effect": "deny" }]),
+    )
+    .await;
+    h.grant(
+        &alice_agent,
+        &alice_mcp,
+        json!([{ "capability": "ping", "effect": "allow" }]),
+    )
+    .await;
+    h.post(
+        "/bundles",
+        json!({
+            "slug": "alice-dev",
+            "display_name": "Alice Dev",
+            "services": [{ "service_id": alice_mcp, "tool_prefix": "a" }],
+        }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
+
+    // Non-Admin Bob creates a Service in his Vault and grants Alice's Agent access to it.
+    h.cookie = bob_cookie.clone();
+    let bob_http = id_of(
+        &h.create_service(
+            &bob_vault,
+            json!({
+                "slug": "bob-api",
+                "display_name": "Bob API",
+                "service_kind": "http_upstream",
+                "upstream_url": "https://bob.example.test",
+                "auth_mode": "none",
+            }),
+        )
+        .await,
+    );
+    h.grant(
+        &alice_agent,
+        &bob_http,
+        json!([{ "capability": "GET /v1/items", "effect": "deny" }]),
+    )
+    .await;
+
+    // Carol's Agent invokes Bob's Service (cross-owner Grant), plus Carol's own Service and Bundle.
+    h.as_agent(
+        Method::GET,
+        "/proxy/u/bob/personal/bob-api/v1/items",
+        &alice_bearer,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
+    h.as_agent(
+        Method::GET,
+        "/proxy/personal/alice-api/v1/items",
+        &alice_bearer,
+        None,
+    )
+    .await
+    .expect_status(StatusCode::FORBIDDEN);
+    h.mcp(
+        "/mcp/bundles/alice-dev",
+        &alice_bearer,
+        rpc(1, "tools/list", json!({})),
+        None,
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // 1. Bob (non-Admin Vault owner) sees the Audit Event on his Vault, with foreign token fields nulled,
+    // and filtering by Alice's `agent_token_id` returns empty.
+    let bob_unfiltered = h
+        .req_with_cookie(Method::GET, "/audit?limit=50", None, bob_cookie.as_deref())
+        .await
+        .expect_status(StatusCode::OK);
+    let bob_proxy_events: Vec<&Value> = bob_unfiltered["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_type"] == "http.proxy_call")
+        .collect();
+    assert_eq!(bob_proxy_events.len(), 1);
+    assert_eq!(bob_proxy_events[0]["actor_id"], alice_agent);
+    assert_eq!(bob_proxy_events[0]["vault_id"], bob_vault);
+    assert_eq!(bob_proxy_events[0]["service_id"], bob_http);
+    assert_eq!(bob_proxy_events[0]["agent_token_id"], Value::Null);
+    assert_eq!(bob_proxy_events[0]["agent_token_prefix"], Value::Null);
+    assert_eq!(bob_proxy_events[0]["agent_token_label"], Value::Null);
+
+    let bob_filtered = h
+        .req_with_cookie(
+            Method::GET,
+            &format!("/audit?agent_token_id={alice_tok_id}"),
+            None,
+            bob_cookie.as_deref(),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(bob_filtered["events"], json!([]));
+
+    // 2. Carol (non-Admin Agent owner) sees full token attribution on her own Vault & Bundle events.
+    let alice_filtered = h
+        .req_with_cookie(
+            Method::GET,
+            &format!("/audit?agent_token_id={alice_tok_id}"),
+            None,
+            carol_cookie.as_deref(),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    let alice_events = alice_filtered["events"].as_array().unwrap();
+    assert_eq!(alice_events.len(), 2);
+    for ev in alice_events {
+        assert_ne!(ev["vault_id"], bob_vault);
+        assert_eq!(ev["agent_token_id"], alice_tok_id);
+        assert_eq!(ev["agent_token_prefix"], alice_tok_prefix);
+        assert_eq!(ev["agent_token_label"], "codex");
+    }
+
+    // 3. Admin User sees full token attribution across ALL 3 events, and hash chain verifies intact.
+    h.cookie = admin_cookie;
+    let admin_filtered = h
+        .get(&format!("/audit?agent_token_id={alice_tok_id}"))
+        .await
+        .expect_status(StatusCode::OK);
+    let admin_events = admin_filtered["events"].as_array().unwrap();
+    assert_eq!(admin_events.len(), 3);
+    assert!(admin_events.iter().any(|e| e["vault_id"] == bob_vault));
+    for ev in admin_events {
+        assert_eq!(ev["agent_token_id"], alice_tok_id);
+        assert_eq!(ev["agent_token_prefix"], alice_tok_prefix);
+        assert_eq!(ev["agent_token_label"], "codex");
+    }
+    h.assert_audit_valid().await;
 }

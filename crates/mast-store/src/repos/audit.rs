@@ -207,6 +207,14 @@ impl AuditRepo for SqliteStore {
         if let Some(token_id) = &filter.agent_token_id {
             qb.push(" AND agent_token_id = ")
                 .push_bind(token_id.as_str());
+            if let Some(owner) = &filter.owner_user_id {
+                qb.push(
+                    " AND actor_kind = 'agent' AND EXISTS \
+                     (SELECT 1 FROM agents ag WHERE ag.id = audit_events.actor_id AND ag.owner_user_id = ",
+                )
+                .push_bind(owner.as_str())
+                .push(")");
+            }
         }
         if let Some(owner) = &filter.owner_user_id {
             qb.push(" AND owner_user_id = ").push_bind(owner.as_str());

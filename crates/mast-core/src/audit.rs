@@ -1018,6 +1018,9 @@ pub enum AuditRecord<'a> {
         credential: Option<&'a CredentialId>,
         supported: bool,
     },
+    McpServiceDisabled {
+        target: CallTarget<'a>,
+    },
     BundleToolsListed {
         agent: &'a AgentId,
         token: Option<&'a AgentTokenAttribution>,
@@ -2215,6 +2218,13 @@ impl AuditRecord<'_> {
                 },
                 scope: Scope::call(target).credential(credential),
                 meta: json!({ "method": "prompts/list" }),
+            },
+            Self::McpServiceDisabled { target } => Row {
+                event_type: "mcp.service_disabled",
+                decision: Deny,
+                reason: "Service is disabled",
+                scope: Scope::call(target),
+                meta: json!({ "code": "service_disabled" }),
             },
             Self::BundleToolsListed {
                 agent,

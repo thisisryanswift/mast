@@ -24,7 +24,7 @@ export const EVENT_CATEGORIES: EventCategory[] = [
       {
         label: "Tool & Credential calls",
         value:
-          "mcp.tool_call,mcp.bundle_tool_call,mcp.prompts_get,mcp.resources_read,secret.break_glass_checkout,ssh.cert_signed",
+          "mcp.tool_call,mcp.bundle_tool_call,mcp.prompts_get,mcp.resources_read,mcp.service_disabled,secret.break_glass_checkout,ssh.cert_signed",
       },
       { label: "HTTP proxy calls", value: PROXY_EVENTS },
       { label: "MCP discovery", value: DISCOVERY_EVENTS },

@@ -426,7 +426,7 @@ variants! {
     ChannelUpdated ChannelDeleted ChannelDeliveryFailed InboundClientRegistered InboundClientAuthorized
     InboundTokenIssued ApprovalRequested ApprovalArgsTooLarge ApprovalCooldownBlocked
     ApprovalRateLimited ApprovalDecided QuickDecisionDenied CapabilityDecided CallTokenDenied
-    CheckoutRefused McpToolsListed McpResourcesListed McpPromptsListed BundleToolsListed
+    CheckoutRefused McpToolsListed McpResourcesListed McpPromptsListed McpServiceDisabled BundleToolsListed
     BundleCallDenied HttpProxyCalled HttpProxyServiceDisabled HttpProxyPassedThrough
     SshCertSigned
 }
@@ -2055,6 +2055,22 @@ fn calls(w: &World, seen: &mut BTreeSet<&'static str>) {
         ..agent()
     };
     let token_attr = w.token.attribution();
+    check(
+        seen,
+        AuditRecord::McpServiceDisabled {
+            target: CallTarget {
+                token: Some(&token_attr),
+                ..target
+            },
+        },
+        (
+            "mcp.service_disabled",
+            Deny,
+            "Service is disabled",
+            agent().token(),
+            json!({ "code": "service_disabled" }),
+        ),
+    );
     check(
         seen,
         AuditRecord::BundleToolsListed {

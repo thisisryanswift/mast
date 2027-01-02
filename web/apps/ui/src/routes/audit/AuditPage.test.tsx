@@ -75,7 +75,7 @@ describe("Audit Log", () => {
         decision: "deny",
         exclude_event_types: exclude,
         event_type:
-          "mcp.tool_call,mcp.bundle_tool_call,mcp.prompts_get,mcp.resources_read,secret.break_glass_checkout,ssh.cert_signed",
+          "mcp.tool_call,mcp.bundle_tool_call,mcp.prompts_get,mcp.resources_read,mcp.service_disabled,secret.break_glass_checkout,ssh.cert_signed",
       }),
       expect.any(AbortSignal),
     );
@@ -608,6 +608,9 @@ describe("Audit Log", () => {
 
       // Token dropdown includes labeled + unlabeled/revoked tokens and passes `agent_token_id`.
       const tokenSelect = screen.getByLabelText<HTMLSelectElement>("Agent token");
+      expect(tokenSelect.className).toContain("h-11");
+      expect(tokenSelect.className).toContain("md:h-10");
+      expect(tokenSelect.className).not.toContain("sm:h-10");
       expect(Array.from(tokenSelect.querySelectorAll("optgroup"), (g) => g.label)).toEqual(["workstation-work"]);
       expect(Array.from(tokenSelect.options, (o) => o.text)).toEqual([
         "All Agent tokens",
