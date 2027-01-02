@@ -1,6 +1,7 @@
 //! Fail-closed 3-state policy engine, argument scrubber, canonical call_hash, and tools/list filter.
 pub mod access;
 pub mod args_inspect;
+mod curated;
 pub mod evaluator;
 pub mod mcp_filter;
 mod predicate;
@@ -21,9 +22,9 @@ pub use mast_core::compute_call_hash;
 pub use mast_core::scrubber;
 pub use mcp_filter::filter_tools_for_grant;
 pub use presets::{
-    ClassificationSource, GrantPreset, HTTP_READ_ONLY_RULES, MAX_CAPABILITY_BYTES, ReviewFlag,
-    ToolAssessment, ToolCategory, assess_tool, is_reserved_tool_name, is_unprintable,
-    printable_name,
+    ClassificationSource, DestructiveMode, GrantPreset, HTTP_READ_ONLY_RULES, MAX_CAPABILITY_BYTES,
+    ReviewFlag, ToolAssessment, ToolCategory, assess_tool, is_reserved_tool_name, is_unprintable,
+    preset_effect, printable_name,
 };
 pub use scopes::is_sensitive_scope;
 pub use scrubber::{

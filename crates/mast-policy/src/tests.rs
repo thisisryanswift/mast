@@ -313,6 +313,7 @@ fn tools_list_preserves_visible_tools_and_applies_unconditional_denies() {
         },
         input_schema: Some(json!({"type":"object"})),
         annotations: None,
+        ..Default::default()
     })
     .collect();
     let rules = [

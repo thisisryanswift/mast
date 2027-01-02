@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  MCP_PROTOCOL_VERSION,
   MastAgentClient,
   MastApprovalPendingError,
   MastPolicyDeniedError,
   MastSdkError,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
+  encodeMcpHeaderValue,
+  parseMcpCallResult,
   unwrapMcpOutcome,
   type FetchLike,
 } from "./index.js";
@@ -256,6 +260,122 @@ describe("MastAgentClient — MCP", () => {
 
   it("rejects endpoint paths outside /mcp/", async () => {
     await expect(client(vi.fn<FetchLike>()).mcpCall("/api/v1/vaults", "x")).rejects.toThrow(/\/mcp\//);
+  });
+
+  it("defaults MCP_PROTOCOL_VERSION to 2026-07-28 and negotiates 2026-07-28, 2025-11-25, 2025-06-18, and 2025-03-26", async () => {
+    expect(MCP_PROTOCOL_VERSION).toBe("2026-07-28");
+    expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain("2026-07-28");
+    expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain("2025-11-25");
+    expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain("2025-06-18");
+    expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain("2025-03-26");
+
+    for (const negotiated of ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"] as const) {
+      const calls: Call[] = [];
+      const fetch = vi.fn<FetchLike>(async (url, init = {}) => {
+        const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+        calls.push({ url, init, headers: new Headers(init.headers), body });
+        if (body?.method === "initialize") {
+          return json(200, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: negotiated, capabilities: {} } }, {
+            "mcp-session-id": `sess-${negotiated}`,
+            "mcp-protocol-version": negotiated,
+          });
+        }
+        if (body?.method === "notifications/initialized") return new Response(null, { status: 202 });
+        return json(200, {
+          jsonrpc: "2.0",
+          id: body?.id,
+          result: { resultType: "complete", content: [{ type: "text", text: negotiated }] },
+        });
+      });
+
+      const out = await client(fetch).mcpCall("/mcp/personal/github", "wetter_zürich");
+      expect(out.status).toBe("ok");
+      // initialize proposes 2026-07-28; subsequent calls honor the server's negotiated version.
+      expect(calls[0]!.headers.get("mcp-protocol-version")).toBe("2026-07-28");
+      expect(((calls[0]!.body?.params ?? {}) as { protocolVersion?: string }).protocolVersion).toBe("2026-07-28");
+      expect(calls[1]!.headers.get("mcp-protocol-version")).toBe(negotiated);
+      expect(calls[2]!.headers.get("mcp-protocol-version")).toBe(negotiated);
+      if (negotiated === "2026-07-28") {
+        expect(calls[2]!.headers.get("mcp-method")).toBe("tools/call");
+        expect(calls[2]!.headers.get("mcp-name")).toBe(encodeMcpHeaderValue("wetter_zürich"));
+        expect(calls[2]!.headers.get("mcp-name")).toMatch(/^=\?base64\?.+\?=$/);
+      } else {
+        expect(calls[2]!.headers.get("mcp-method")).toBeNull();
+        expect(calls[2]!.headers.get("mcp-name")).toBeNull();
+      }
+    }
+  });
+
+  it("bridges pure stateless MCP 2026-07-28 servers via server/discover when initialize returns -32022", async () => {
+    const calls: Call[] = [];
+    const fetch = vi.fn<FetchLike>(async (url, init = {}) => {
+      const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+      calls.push({ url, init, headers: new Headers(init.headers), body });
+      if (body?.method === "initialize") {
+        return json(400, {
+          jsonrpc: "2.0",
+          id: body.id,
+          error: { code: -32022, message: "Unsupported protocol version", data: { supported: ["2026-07-28"] } },
+        });
+      }
+      if (body?.method === "server/discover") {
+        return json(200, {
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            supportedVersions: ["2026-07-28"],
+            capabilities: { tools: {} },
+            ttlMs: 0,
+            cacheScope: "private",
+          },
+        }, { "mcp-protocol-version": "2026-07-28" });
+      }
+      if (body?.method === "tools/list") {
+        return json(200, {
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: "gh__list_repos",
+                title: "List Repositories",
+                outputSchema: { type: "object" },
+                icons: [{ src: "https://example.com/icon.svg", mimeType: "image/svg+xml" }],
+              },
+            ],
+          },
+        });
+      }
+      return json(200, { jsonrpc: "2.0", id: body?.id, result: { content: [{ type: "text", text: "stateless" }] } });
+    });
+
+    const c = client(fetch);
+    const tools = await c.mcpListTools("/mcp/bundles/dev");
+    expect(tools[0]).toMatchObject({ name: "gh__list_repos", title: "List Repositories" });
+    const out = await c.mcpCall("/mcp/bundles/dev", "gh__list_repos", { org: "acme" });
+    expect(out.status).toBe("ok");
+
+    expect(calls.map((x) => x.body?.method)).toEqual(["initialize", "server/discover", "tools/list", "tools/call"]);
+    expect(calls[2]!.headers.get("mcp-session-id")).toBeNull();
+    expect(calls[2]!.headers.get("mcp-method")).toBe("tools/list");
+    expect((calls[2]!.body?.params as { _meta?: Record<string, unknown> })?._meta).toEqual({
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    });
+    expect(calls[3]!.headers.get("mcp-method")).toBe("tools/call");
+    expect(calls[3]!.headers.get("mcp-name")).toBe("gh__list_repos");
+  });
+
+  it("fails closed when server negotiates an unsupported protocol version or returns input_required elicitation", async () => {
+    const badVer = vi.fn<FetchLike>(async (_url, init = {}) => {
+      const body = JSON.parse(init.body as string) as { id?: number };
+      return json(200, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: "1999-01-01" } });
+    });
+    await expect(client(badVer).mcpListTools("/mcp/personal/github")).rejects.toMatchObject({
+      code: "mcp_error",
+      details: { rpc_code: -32022 },
+    });
+
+    expect(() => parseMcpCallResult({ resultType: "input_required", inputRequests: {} })).toThrow(MastSdkError);
   });
 });
 

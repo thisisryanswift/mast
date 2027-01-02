@@ -6,11 +6,11 @@ use serde_json::json;
 
 use crate::{
     ClassificationSource::{self, *},
-    GrantPreset, HTTP_READ_ONLY_RULES, PolicyDecision, PolicyInput,
+    DestructiveMode, GrantPreset, HTTP_READ_ONLY_RULES, PolicyDecision, PolicyInput,
     ReviewFlag::{self, *},
     ToolCategory::{self, *},
     assess_tool, capability_matches, escape_capability, evaluate_policy, filter_tools_for_grant,
-    is_reserved_tool_name, printable_name,
+    is_reserved_tool_name, preset_effect, printable_name,
 };
 
 const NOW: i64 = 100;
@@ -26,9 +26,8 @@ fn hints(read_only: Option<bool>, destructive: Option<bool>) -> Option<ToolAnnot
 fn tool(name: &str, annotations: Option<ToolAnnotations>) -> DiscoveredTool {
     DiscoveredTool {
         name: name.into(),
-        description: None,
-        input_schema: None,
         annotations,
+        ..Default::default()
     }
 }
 
@@ -64,15 +63,21 @@ fn rule(capability: &str, effect: PolicyEffect) -> PolicyRule {
 /// (read_only, read_ask, ask_all) as `+` allow, `?` ask, `-` deny, `.` no rule.
 fn effects(tool: &DiscoveredTool) -> String {
     let assessment = assess_tool(tool);
-    GrantPreset::ALL
-        .iter()
-        .map(|preset| match assessment.effect(*preset) {
+    [
+        GrantPreset::ReadOnly,
+        GrantPreset::ReadAsk,
+        GrantPreset::AskAll,
+    ]
+    .iter()
+    .map(
+        |preset| match preset_effect(tool, &assessment, *preset, DestructiveMode::Deny) {
             Some(PolicyEffect::Allow) => '+',
             Some(PolicyEffect::Ask) => '?',
             Some(PolicyEffect::Deny) => '-',
             None => '.',
-        })
-        .collect()
+        },
+    )
+    .collect()
 }
 
 #[test]
@@ -493,7 +498,20 @@ fn unusable_names_never_get_a_preset_rule() {
         assert!(assess_tool(&tool).flags.contains(&flag), "{name:?}");
         assert_eq!(effects(&tool), "...", "{name:?}");
     }
-    assert!(assess_tool(&tool(&"a".repeat(256), None)).supported());
+    assert!(
+        assess_tool(&tool(&"a".repeat(256), None)).supported(),
+        "256-byte ASCII tool is supported"
+    );
+    // Unusable names produce `None` across every general and curated preset and destructive mode.
+    for bad in ["prompt:foo", "resource:bar", "get_x ", "get_\u{202e}x"] {
+        let bad_tool = tool(bad, hints(Some(true), None));
+        let assessment = assess_tool(&bad_tool);
+        for preset in GrantPreset::ALL {
+            for mode in [DestructiveMode::Deny, DestructiveMode::Ask] {
+                assert_eq!(preset_effect(&bad_tool, &assessment, preset, mode), None);
+            }
+        }
+    }
     assert!(!is_reserved_tool_name("prompts:list") && !is_reserved_tool_name("resources"));
     assert_eq!(
         printable_name("ok\u{1b}[31m\u{202e}é"),
@@ -576,7 +594,14 @@ fn http_services_support_only_read_only_and_it_covers_nested_paths() {
         GrantPreset::supported_by(http).unwrap(),
         [GrantPreset::ReadOnly]
     );
-    for preset in [GrantPreset::ReadAsk, GrantPreset::AskAll] {
+    for preset in [
+        GrantPreset::ReadAsk,
+        GrantPreset::AskAll,
+        GrantPreset::Github,
+        GrantPreset::Slack,
+        GrantPreset::GoogleWorkspace,
+        GrantPreset::Todoist,
+    ] {
         let error = preset.require_supported_by(http).unwrap_err().to_string();
         assert!(error.contains("approvals"), "{error}");
         assert!(preset.require_supported_by(ServiceKind::McpRemote).is_ok());
@@ -597,5 +622,323 @@ fn http_services_support_only_read_only_and_it_covers_nested_paths() {
         for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
             assert!(!allowed(&format!("{method} {path}")), "{method} {path}");
         }
+    }
+}
+
+fn decide_for(
+    preset: GrantPreset,
+    destructive: DestructiveMode,
+    t: &DiscoveredTool,
+) -> Option<PolicyEffect> {
+    let assessment = assess_tool(t);
+    preset_effect(t, &assessment, preset, destructive)
+}
+
+#[test]
+fn read_ask_destructive_mode_toggles_todoist_and_slack_destructive_hints() {
+    use PolicyEffect::{Allow, Ask, Deny};
+
+    let todoist_catalog = [
+        tool("find-tasks", hints(Some(true), Some(false))),
+        tool("user-info", hints(Some(true), Some(false))),
+        tool("add-tasks", hints(Some(false), Some(false))),
+        // Official Todoist MCP marks routine edits/completions `destructiveHint: true`.
+        tool("update-tasks", hints(Some(false), Some(true))),
+        tool("complete-tasks", hints(Some(false), Some(true))),
+        tool("reschedule-tasks", hints(Some(false), Some(true))),
+        tool("update-comments", hints(Some(false), Some(true))),
+        tool("update-reminders", hints(Some(false), Some(true))),
+        tool("delete-object", hints(Some(false), Some(true))),
+    ];
+    let slack_catalog = [
+        tool("slack_read_channel", hints(Some(true), Some(false))),
+        tool("slack_send_message", hints(Some(false), Some(false))),
+        // Official Slack MCP marks list/todo/canvas updates & unpins `destructiveHint: true`.
+        tool("slack_update_list_items", hints(Some(false), Some(true))),
+        tool("slack_update_todo", hints(Some(false), Some(true))),
+        tool("slack_update_canvas", hints(Some(false), Some(true))),
+        tool("slack_unpin_message", hints(Some(false), Some(true))),
+        tool("slack_delete_message", hints(Some(false), Some(true))),
+    ];
+
+    for t in todoist_catalog.iter().chain(slack_catalog.iter()) {
+        let is_read = t.annotations.unwrap().read_only_hint == Some(true);
+        let is_destructive = t.annotations.unwrap().destructive_hint == Some(true);
+        assert_eq!(
+            decide_for(GrantPreset::ReadAsk, DestructiveMode::Deny, t),
+            Some(if is_read {
+                Allow
+            } else if is_destructive {
+                Deny
+            } else {
+                Ask
+            }),
+            "read_ask default deny on {}",
+            t.name
+        );
+        assert_eq!(
+            decide_for(GrantPreset::ReadAsk, DestructiveMode::Ask, t),
+            Some(if is_read { Allow } else { Ask }),
+            "read_ask destructive=ask on {}",
+            t.name
+        );
+        // `read_only` stays fail-closed even if `DestructiveMode::Ask` is passed to `preset_effect`.
+        assert_eq!(
+            decide_for(GrantPreset::ReadOnly, DestructiveMode::Ask, t),
+            Some(if is_read { Allow } else { Deny }),
+            "read_only ignores destructive=ask on {}",
+            t.name
+        );
+    }
+}
+
+#[test]
+fn curated_service_presets_classify_realistic_catalogs_safely() {
+    use PolicyEffect::{Allow, Ask, Deny};
+
+    // 1. Todoist curated preset (handles both `@doist/todoist-ai` and `todoist_*` catalogs).
+    for (name, h, expected_deny, expected_ask) in [
+        ("find-tasks", hints(Some(true), Some(false)), Allow, Allow),
+        ("find-tasks-by-date", None, Allow, Allow),
+        ("get-overview", None, Allow, Allow),
+        ("user-info", None, Allow, Allow),
+        ("todoist_get_task", None, Allow, Allow),
+        ("todoist_list_projects", None, Allow, Allow),
+        ("todoist_filter_tasks", None, Allow, Allow),
+        ("todoist_status", None, Allow, Allow),
+        ("add-tasks", hints(Some(false), Some(false)), Ask, Ask),
+        ("quick-add", None, Ask, Ask),
+        ("update-tasks", hints(Some(false), Some(true)), Ask, Ask),
+        ("complete-tasks", hints(Some(false), Some(true)), Ask, Ask),
+        ("reschedule-tasks", hints(Some(false), Some(true)), Ask, Ask),
+        ("update-comments", hints(Some(false), Some(true)), Ask, Ask),
+        ("update-reminders", hints(Some(false), Some(true)), Ask, Ask),
+        (
+            "manage-assignments",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        ("delete-object", hints(Some(false), Some(true)), Deny, Ask),
+        ("delete-tasks", None, Deny, Ask),
+        ("todoist_delete_task", None, Deny, Ask),
+        // Hostile / sensitive / conflicted tools never get Allow.
+        (
+            "todoist_get_api_token",
+            hints(Some(true), Some(false)),
+            Ask,
+            Ask,
+        ),
+        ("update-tasks", hints(Some(true), Some(true)), Deny, Ask),
+    ] {
+        let t = tool(name, h);
+        assert_eq!(
+            decide_for(GrantPreset::Todoist, DestructiveMode::Deny, &t),
+            Some(expected_deny),
+            "todoist deny: {name}"
+        );
+        assert_eq!(
+            decide_for(GrantPreset::Todoist, DestructiveMode::Ask, &t),
+            Some(expected_ask),
+            "todoist ask: {name}"
+        );
+    }
+
+    // 2. Slack curated preset (handles both `slack_*` and Slack Web API method names).
+    for (name, h, expected_deny, expected_ask) in [
+        ("slack_read_channel", None, Allow, Allow),
+        (
+            "slack_read_thread",
+            hints(Some(true), Some(false)),
+            Allow,
+            Allow,
+        ),
+        ("slack_search_public_and_private", None, Allow, Allow),
+        ("channels_list", None, Allow, Allow),
+        ("channels_me", None, Allow, Allow),
+        ("conversations_history", None, Allow, Allow),
+        ("conversations_replies", None, Allow, Allow),
+        ("conversations_search_messages", None, Allow, Allow),
+        ("users_search", None, Allow, Allow),
+        (
+            "slack_send_message",
+            hints(Some(false), Some(false)),
+            Ask,
+            Ask,
+        ),
+        ("slack_create_draft", None, Ask, Ask),
+        ("slack_add_reaction", None, Ask, Ask),
+        (
+            "slack_remove_reaction",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        (
+            "slack_unpin_message",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        (
+            "slack_update_canvas",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        (
+            "slack_update_list_items",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        (
+            "slack_update_todo",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        (
+            "slack_delete_message",
+            hints(Some(false), Some(true)),
+            Deny,
+            Ask,
+        ),
+        ("chat_delete", None, Deny, Ask),
+        ("slack_archive_channel", None, Deny, Ask),
+        ("conversations_archive", None, Deny, Ask),
+        ("slack_kick_user", None, Deny, Ask),
+        ("slack_invite_external_user", None, Deny, Ask),
+        ("slack_admin_reset_sessions", None, Deny, Ask),
+        ("slack_get_oauth_token", hints(Some(true), None), Ask, Ask),
+    ] {
+        let t = tool(name, h);
+        assert_eq!(
+            decide_for(GrantPreset::Slack, DestructiveMode::Deny, &t),
+            Some(expected_deny),
+            "slack deny: {name}"
+        );
+        assert_eq!(
+            decide_for(GrantPreset::Slack, DestructiveMode::Ask, &t),
+            Some(expected_ask),
+            "slack ask: {name}"
+        );
+    }
+
+    // 3. GitHub curated preset.
+    for (name, h, expected_deny, expected_ask) in [
+        ("get_me", hints(Some(true), Some(false)), Allow, Allow),
+        ("list_issues", None, Allow, Allow),
+        ("pull_request_read", None, Allow, Allow),
+        ("github_search_code", None, Allow, Allow),
+        ("get_workflow_run_logs", None, Allow, Allow),
+        // Secret scanning alerts contain leaked secret values: must stay Ask, never Allow.
+        (
+            "list_secret_scanning_alerts",
+            hints(Some(true), Some(false)),
+            Ask,
+            Ask,
+        ),
+        ("create_issue", None, Ask, Ask),
+        ("create_or_update_file", None, Ask, Ask),
+        ("create_and_submit_pull_request_review", None, Ask, Ask),
+        ("merge_pull_request", None, Ask, Ask),
+        ("cancel_workflow_run", None, Ask, Ask),
+        ("rerun_failed_jobs", None, Ask, Ask),
+        ("delete_branch", None, Deny, Ask),
+        ("delete_repository", None, Deny, Ask),
+        ("transfer_repository", None, Deny, Ask),
+        ("archive_repository", None, Deny, Ask),
+        ("update_branch_protection", None, Deny, Ask),
+        ("add_collaborator", None, Deny, Ask),
+        ("create_webhook", None, Deny, Ask),
+        ("add_deploy_key", None, Deny, Ask),
+    ] {
+        let t = tool(name, h);
+        assert_eq!(
+            decide_for(GrantPreset::Github, DestructiveMode::Deny, &t),
+            Some(expected_deny),
+            "github deny: {name}"
+        );
+        assert_eq!(
+            decide_for(GrantPreset::Github, DestructiveMode::Ask, &t),
+            Some(expected_ask),
+            "github ask: {name}"
+        );
+    }
+
+    // 4. Google Workspace curated preset.
+    for (name, h, expected_deny, expected_ask) in [
+        ("gmail_search_messages", None, Allow, Allow),
+        ("drive_list_files", None, Allow, Allow),
+        ("drive_list_shared_drives", None, Allow, Allow),
+        ("drive_list_permissions", None, Allow, Allow),
+        ("calendar_list_events", None, Allow, Allow),
+        ("calendar_query_freebusy", None, Allow, Allow),
+        ("sheets_batch_get_values", None, Allow, Allow),
+        ("docs_get_document", None, Allow, Allow),
+        ("gmail_create_draft", None, Ask, Ask),
+        ("gmail_send_message", None, Ask, Ask),
+        ("gmail_archive_message", None, Ask, Ask),
+        ("gmail_remove_label", None, Ask, Ask),
+        ("calendar_create_event", None, Ask, Ask),
+        (
+            "calendar_update_event",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        ("docs_batch_update", None, Ask, Ask),
+        (
+            "sheets_update_values",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        ("drive_move_file", None, Ask, Ask),
+        (
+            "tasks_complete_task",
+            hints(Some(false), Some(true)),
+            Ask,
+            Ask,
+        ),
+        ("chat_send_message", None, Ask, Ask),
+        ("drive_delete_file", None, Deny, Ask),
+        ("drive_trash_file", None, Deny, Ask),
+        ("gmail_delete_message", None, Deny, Ask),
+        ("calendar_cancel_event", None, Deny, Ask),
+        ("drive_share_file", None, Deny, Ask),
+        ("drive_create_permission", None, Deny, Ask),
+        ("drive_transfer_ownership", None, Deny, Ask),
+        ("docs_publish_to_web", None, Deny, Ask),
+        ("workspace_admin_suspend_user", None, Deny, Ask),
+    ] {
+        let t = tool(name, h);
+        assert_eq!(
+            decide_for(GrantPreset::GoogleWorkspace, DestructiveMode::Deny, &t),
+            Some(expected_deny),
+            "google_workspace deny: {name}"
+        );
+        assert_eq!(
+            decide_for(GrantPreset::GoogleWorkspace, DestructiveMode::Ask, &t),
+            Some(expected_ask),
+            "google_workspace ask: {name}"
+        );
+    }
+
+    // Strict parsing: unknown preset or destructive names return None (never fall back).
+    for unknown in [
+        "",
+        "all",
+        "allow_all",
+        "default",
+        "linear",
+        "read-ask",
+        "google-workspace",
+    ] {
+        assert_eq!(GrantPreset::parse(unknown), None, "{unknown}");
+    }
+    for unknown in ["", "allow", "true", "false", "ignore"] {
+        assert_eq!(DestructiveMode::parse(unknown), None, "{unknown}");
     }
 }

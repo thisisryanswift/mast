@@ -37,6 +37,7 @@ import {
   type ToolView,
 } from "@/lib/policy";
 import type {
+  DestructiveMode,
   GrantDto,
   NewPolicyRuleInput,
   PolicyEffect,
@@ -133,6 +134,9 @@ export function PolicyEditor({
   grant,
   presets,
   presetsUnavailable,
+  destructiveMode = "deny",
+  destructiveLoading = false,
+  onDestructiveModeChange,
   evaluate,
   onSave,
   onCancel,
@@ -146,6 +150,10 @@ export function PolicyEditor({
   presets?: ServicePresetsResponse;
   /** Why presets cannot be applied now, if they cannot. */
   presetsUnavailable?: string | null;
+  /** How `read_ask` and curated Service presets treat destructive tools (`"deny"` default). */
+  destructiveMode?: DestructiveMode;
+  destructiveLoading?: boolean;
+  onDestructiveModeChange?: (mode: DestructiveMode) => void;
   evaluate: EvaluateDraft;
   onSave: (draft: PolicyDraft) => Promise<void> | void;
   /** Optional cancel button in the sticky footer when editing inline. */
@@ -458,6 +466,9 @@ export function PolicyEditor({
                 service={service}
                 presets={presets}
                 unavailable={presetsUnavailable}
+                destructiveMode={destructiveMode}
+                destructiveLoading={destructiveLoading}
+                onDestructiveModeChange={onDestructiveModeChange}
                 info={info}
                 rows={rows}
                 access={evaluated ? access : null}

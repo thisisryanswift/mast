@@ -26,7 +26,7 @@ use tokio_stream::wrappers::{IntervalStream, ReceiverStream};
 use super::{TaskGuard, html_escape};
 
 const ACCESS_TTL: Duration = Duration::from_secs(3600);
-const PROTOCOL_VERSION: &str = "2025-03-26";
+const PROTOCOL_VERSION: &str = "2026-07-28";
 /// Static Bearer tokens accepted by the demo HTTP API (`/api/v1/*`). The second one
 /// exists so credential rotation can be demonstrated end-to-end.
 pub const DEMO_HTTP_TOKEN: &str = "demo-http-token";
@@ -638,6 +638,21 @@ fn handle_rpc(state: &DemoState, rpc: &Value, transport: &'static str) -> Option
     let method = rpc["method"].as_str().unwrap_or_default();
     let id = id?;
     Some(match method {
+        "server/discover" => rpc_result(
+            &id,
+            json!({
+                "supportedVersions": mast_mcp::SUPPORTED_MCP_PROTOCOL_VERSIONS,
+                "capabilities": { "tools": { "listChanged": false } },
+                "ttlMs": 0,
+                "cacheScope": "private",
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "mast-demo-dns",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }
+            }),
+        ),
         "initialize" => rpc_result(
             &id,
             json!({

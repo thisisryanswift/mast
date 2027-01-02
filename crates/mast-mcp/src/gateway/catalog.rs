@@ -340,8 +340,11 @@ pub(super) fn tool_list(result: &Value) -> MastResult<Vec<DiscoveredTool>> {
                 .ok_or_else(|| upstream("Invalid upstream tool name"))?;
             Ok(DiscoveredTool {
                 name: name.to_owned(),
+                title: tool.get("title").and_then(Value::as_str).map(str::to_owned),
                 description: tool["description"].as_str().map(str::to_owned),
                 input_schema: tool.get("inputSchema").cloned(),
+                output_schema: tool.get("outputSchema").filter(|v| v.is_object()).cloned(),
+                icons: tool.get("icons").filter(|v| v.is_array()).cloned(),
                 annotations: tool_annotations(&tool["annotations"]),
             })
         })

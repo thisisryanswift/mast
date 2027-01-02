@@ -19,11 +19,16 @@ use super::rpc::Rpc;
 use super::sessions::{SESSION_HEADER, response_session};
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
 use crate::endpoint::{send_error, service_egress_policy, upstream, upstream_auth};
+use crate::protocol::{
+    ERR_UNSUPPORTED_PROTOCOL_VERSION, LATEST_HANDSHAKE_PROTOCOL_VERSION,
+    LATEST_MCP_PROTOCOL_VERSION, METHOD_HEADER, NAME_HEADER, adapt_body_for_upstream_version,
+    encode_mcp_name, expected_target_name, server_discover_request, supported_version,
+};
 use crate::sse::{self, BodyStream};
 use crate::static_secret;
 use crate::upstream_auth::UpstreamAuthHeader;
 
-pub(super) const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+pub(super) use crate::protocol::PROTOCOL_HEADER;
 
 pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -149,7 +154,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Ok(PostResult::Local(McpHttpResponse::json(&value)))
     }
 
-    /// Runs `initialize` + `notifications/initialized` against a Streamable HTTP upstream.
+    /// Runs `initialize` + `notifications/initialized` against a Streamable HTTP upstream, or
+    /// falls back to `server/discover` when the upstream is a stateless MCP `2026-07-28` server.
     pub(super) async fn handshake(
         &self,
         caller: Caller<'_>,
@@ -160,6 +166,12 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let mut req = internal_request(caller.service(), Method::POST, now);
         req.body = initialize_request().to_string().into();
         let response = self.send(&req, caller, transport, auth).await?;
+        if response.status() == StatusCode::BAD_REQUEST {
+            if is_stateless_rejection(response).await {
+                return self.discover_handshake(caller, transport, auth, now).await;
+            }
+            return Ok(Handshake::Refused(StatusCode::BAD_REQUEST));
+        }
         if !response.status().is_success() {
             return Ok(Handshake::Refused(response.status()));
         }
@@ -168,6 +180,12 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, &json!(1)))
                 .await
                 .map_err(|_| sse::stream_error())??;
+        if matches!(
+            initialized["error"]["code"].as_i64(),
+            Some(ERR_UNSUPPORTED_PROTOCOL_VERSION | -32601)
+        ) {
+            return self.discover_handshake(caller, transport, auth, now).await;
+        }
         let protocol = initialized["result"]["protocolVersion"]
             .as_str()
             .ok_or_else(|| upstream("Upstream MCP initialization failed"))?;
@@ -187,6 +205,48 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         Ok(Handshake::Ready {
             upstream_id,
             protocol,
+        })
+    }
+
+    /// Probes a stateless MCP `2026-07-28` upstream with `server/discover`.
+    pub(super) async fn discover_handshake(
+        &self,
+        caller: Caller<'_>,
+        transport: &Transport,
+        auth: &UpstreamAuthHeader,
+        now: i64,
+    ) -> MastResult<Handshake> {
+        let mut req = internal_request(caller.service(), Method::POST, now);
+        req.headers.insert(
+            PROTOCOL_HEADER,
+            HeaderValue::from_static(LATEST_MCP_PROTOCOL_VERSION),
+        );
+        req.body = server_discover_request().to_string().into();
+        let direct = Transport {
+            endpoint: transport.endpoint.clone(),
+            upstream_id: None,
+            pooled: false,
+        };
+        let response = self.send(&req, caller, &direct, auth).await?;
+        if !response.status().is_success() {
+            return Ok(Handshake::Refused(response.status()));
+        }
+        let discovered =
+            tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, &json!(1)))
+                .await
+                .map_err(|_| sse::stream_error())??;
+        let supports_modern = discovered["result"]["supportedVersions"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str() == Some(LATEST_MCP_PROTOCOL_VERSION))
+            });
+        if !supports_modern {
+            return Err(upstream("Upstream MCP discovery failed"));
+        }
+        Ok(Handshake::Ready {
+            upstream_id: None,
+            protocol: HeaderValue::from_static(LATEST_MCP_PROTOCOL_VERSION),
         })
     }
 
@@ -280,6 +340,10 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 },
             )
             .header(ACCEPT_ENCODING, "identity");
+        let out_version = req
+            .headers
+            .get(PROTOCOL_HEADER)
+            .and_then(|v| v.to_str().ok());
         if let Some(value) = req.headers.get(PROTOCOL_HEADER) {
             request = request.header(PROTOCOL_HEADER, value.clone());
         }
@@ -293,9 +357,20 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             request = request.header(name.clone(), value.clone());
         }
         if req.method == Method::POST {
-            request = request
-                .header(CONTENT_TYPE, "application/json")
-                .body(req.body.clone());
+            let body = adapt_body_for_upstream_version(&req.body, out_version)
+                .map_or_else(|| req.body.clone(), Bytes::from);
+            if out_version == Some(LATEST_MCP_PROTOCOL_VERSION)
+                && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
+                && let Some(method) = parsed.get("method").and_then(Value::as_str)
+            {
+                if let Ok(method_hdr) = HeaderValue::from_str(method) {
+                    request = request.header(METHOD_HEADER, method_hdr);
+                }
+                if let Some(target) = expected_target_name(&parsed, method) {
+                    request = request.header(NAME_HEADER, encode_mcp_name(target));
+                }
+            }
+            request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
         let response = request.send();
         let response = if may_run_long(req) {
@@ -376,6 +451,15 @@ pub(super) fn response_headers(response: &Response) -> HeaderMap {
     if let Some(content_type) = response.headers().get(CONTENT_TYPE) {
         headers.insert(CONTENT_TYPE, content_type.clone());
     }
+    if response.status().is_success()
+        && let Some(proto) = response
+            .headers()
+            .get(PROTOCOL_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(supported_version)
+    {
+        headers.insert(PROTOCOL_HEADER, HeaderValue::from_static(proto));
+    }
     headers
 }
 
@@ -418,9 +502,22 @@ pub(super) fn internal_request(service: &Service, method: Method, now_ms: i64) -
     }
 }
 
+pub(super) async fn is_stateless_rejection(response: Response) -> bool {
+    let Ok(Ok(bytes)) = tokio::time::timeout(RPC_TIMEOUT, response.bytes()).await else {
+        return false;
+    };
+    if bytes.len() > 64 * 1024 {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["error"]["code"].as_i64())
+        .is_some_and(|code| matches!(code, ERR_UNSUPPORTED_PROTOCOL_VERSION | -32601))
+}
+
 pub(super) fn initialize_request() -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-        "protocolVersion":"2025-03-26","capabilities":{},
+        "protocolVersion":LATEST_HANDSHAKE_PROTOCOL_VERSION,"capabilities":{},
         "clientInfo":{"name":"MAST","version":env!("CARGO_PKG_VERSION")},
     }})
 }

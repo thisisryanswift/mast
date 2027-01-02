@@ -19,7 +19,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use mast_broker::{MitmCa, MitmProxyServer};
 use mast_core::SecretString;
-use mast_policy::GrantPreset;
+use mast_policy::{DestructiveMode, GrantPreset};
 use mast_server::state::{
     DEFAULT_PROXY_TIMEOUT_SECS, DEFAULT_SESSION_TTL_HOURS, OidcProviderConfig,
 };
@@ -656,8 +656,13 @@ enum AgentCommand {
 }
 
 fn parse_preset(raw: &str) -> Result<GrantPreset, String> {
-    GrantPreset::parse(&raw.replace('-', "_"))
-        .ok_or_else(|| "expected read-only, read-ask, or ask-all".into())
+    GrantPreset::parse(&raw.replace('-', "_")).ok_or_else(|| {
+        "expected read-only, read-ask, ask-all, github, slack, google-workspace, or todoist".into()
+    })
+}
+
+fn parse_destructive(raw: &str) -> Result<DestructiveMode, String> {
+    DestructiveMode::parse(raw).ok_or_else(|| "expected deny or ask".into())
 }
 
 #[derive(Subcommand)]
@@ -680,10 +685,23 @@ enum GrantCommand {
         /// --new-only, which keeps the Grant's current value.
         #[arg(long)]
         unknown: Option<String>,
-        /// Suggest a rule for every cached tool. HTTP Services support read-only.
+        /// Suggest a rule for every cached tool (read-only, read-ask, ask-all, github, slack,
+        /// google-workspace, or todoist). HTTP Services support read-only.
         /// --rule options override it. Check the result with --dry-run first.
-        #[arg(long, value_parser = parse_preset, value_name = "read-only|read-ask|ask-all")]
+        #[arg(
+            long,
+            value_parser = parse_preset,
+            value_name = "read-only|read-ask|ask-all|github|slack|google-workspace|todoist"
+        )]
         preset: Option<GrantPreset>,
+        /// How read-ask and curated Service presets treat destructive tools: deny (default) or ask.
+        #[arg(
+            long,
+            requires = "preset",
+            value_parser = parse_destructive,
+            value_name = "deny|ask"
+        )]
+        destructive: Option<DestructiveMode>,
         /// Keep an active Grant's rules and apply the preset only to tools no rule covers.
         /// MCP Services only.
         #[arg(long, requires = "preset")]
@@ -1373,6 +1391,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 service,
                 unknown,
                 preset,
+                destructive,
                 new_only,
                 sync,
                 dry_run,
@@ -1388,6 +1407,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                         service,
                         unknown,
                         preset,
+                        destructive,
                         new_only,
                         sync,
                         dry_run,

@@ -44,6 +44,13 @@ impl<S: Store + ?Sized + 'static> EventFilter<S> {
         if value.is_array() {
             return Err(upstream("Batched upstream MCP messages are unsupported"));
         }
+        // Fail closed on server-to-client JSON-RPC requests (such as `sampling/createMessage`,
+        // `elicitation/create`, or `roots/list`) that MAST does not broker.
+        if value.get("method").is_some() && value.get("id").is_some() {
+            return Err(upstream(
+                "Unsupported upstream MCP server-to-client request",
+            ));
+        }
         // Recognized by shape: a replayed response has no request here to match it to.
         if has_catalog(&value) {
             let rules = self.store.list_policy_rules(&grant.id).await?;

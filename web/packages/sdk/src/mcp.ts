@@ -12,12 +12,67 @@ export type McpToolResult = {
   [k: string]: unknown;
 };
 
+export type McpToolIcon = {
+  src: string;
+  mimeType?: string;
+  sizes?: string[];
+  theme?: "light" | "dark";
+};
+
+export type McpToolAnnotations = {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+
 export type McpTool = {
   name: string;
+  title?: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  icons?: McpToolIcon[];
+  annotations?: McpToolAnnotations;
   [k: string]: unknown;
 };
+
+export type McpDiscoverResult = {
+  supportedVersions: string[];
+  capabilities: Record<string, unknown>;
+  instructions?: string;
+  ttlMs?: number;
+  cacheScope?: "public" | "private";
+  _meta?: {
+    "io.modelcontextprotocol/serverInfo"?: { name: string; version: string; [k: string]: unknown };
+    [k: string]: unknown;
+  };
+};
+
+const BASE64_PREFIX = "=?base64?";
+const BASE64_SUFFIX = "?=";
+
+function utf8ToBase64(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+/**
+ * Encode a tool/prompt name or resource URI for the MCP `2026-07-28` `Mcp-Name` HTTP header.
+ * Plain printable ASCII without leading/trailing whitespace is sent directly; non-ASCII, control
+ * characters, surrounding whitespace, and literal `=?base64?…?=` values use `=?base64?<utf8>?=`.
+ */
+export function encodeMcpHeaderValue(value: string): string {
+  const needsBase64 =
+    value.length === 0 ||
+    value.trim() !== value ||
+    (value.startsWith(BASE64_PREFIX) && value.endsWith(BASE64_SUFFIX)) ||
+    !/^[\x20-\x7e]+$/.test(value);
+  return needsBase64 ? `${BASE64_PREFIX}${utf8ToBase64(value)}${BASE64_SUFFIX}` : value;
+}
 
 /**
  * Outcome of `tools/call` through MAST. Refusals are *results* (JSON-RPC success with
@@ -46,7 +101,16 @@ export function parseMcpCallResult(raw: unknown): McpCallOutcome {
   if (!raw || typeof raw !== "object") {
     throw new MastSdkError(200, "invalid_response", "MCP tools/call result is not an object");
   }
-  const result = raw as McpToolResult;
+  const result = raw as McpToolResult & { resultType?: unknown };
+  // Fail closed on MCP 2026-07-28 Multi Round-Trip Request (`input_required`) elicitation so an
+  // incomplete elicitation challenge is never mistaken for a completed tool execution.
+  if (result.resultType !== undefined && result.resultType !== "complete") {
+    throw new MastSdkError(
+      200,
+      "mcp_error",
+      `Unsupported MCP tools/call resultType: ${String(result.resultType)}`,
+    );
+  }
   if (!Array.isArray(result.content)) result.content = [];
   if (!result.isError) return { status: "ok", result };
 

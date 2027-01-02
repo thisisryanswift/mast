@@ -57,6 +57,8 @@ fn reserved_header(name: &HeaderName) -> bool {
             | "cookie"
             | "host"
             | "last-event-id"
+            | "mcp-method"
+            | "mcp-name"
             | "mcp-protocol-version"
             | "mcp-session-id"
             | "proxy-authorization"

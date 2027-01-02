@@ -30,7 +30,8 @@ impl<'a> Rpc<'a> {
             return Err(invalid());
         }
         match method {
-            "initialize"
+            "server/discover"
+            | "initialize"
             | "tools/list"
             | "tools/call"
             | "resources/list"
@@ -44,6 +45,14 @@ impl<'a> Rpc<'a> {
             _ => return Err(MastError::Forbidden("Unsupported MCP method".into())),
         }
         Ok(Self { value, id, method })
+    }
+
+    pub(crate) fn value(&self) -> &'a Value {
+        self.value
+    }
+
+    pub(crate) fn id(&self) -> Option<&'a Value> {
+        self.id
     }
 
     pub(crate) fn respond(&self, result: Value) -> McpHttpResponse {

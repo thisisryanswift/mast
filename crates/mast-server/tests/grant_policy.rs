@@ -761,10 +761,19 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
     assert_eq!(presets["service_kind"], "mcp_remote");
     assert_eq!(presets["tools_synced_at"], 42);
     assert_eq!(presets["has_annotations"], true);
+    assert_eq!(presets["destructive"], "deny");
     assert_eq!(presets["unknown_tool_action"], "deny");
     assert_eq!(
         presets["supported_presets"],
-        json!(["read_only", "read_ask", "ask_all"])
+        json!([
+            "read_only",
+            "read_ask",
+            "ask_all",
+            "github",
+            "slack",
+            "google_workspace",
+            "todoist"
+        ])
     );
     assert_eq!(
         *tool(&presets, "list_x"),
@@ -772,7 +781,15 @@ async fn presets_describe_the_cached_catalog_to_vault_members_only() {
             "name": "list_x", "capability": "list_x", "description": "Lists",
             "annotations": {"readOnlyHint": true},
             "category": "read", "source": "annotation", "flags": [], "supported": true,
-            "effects": {"read_only": "allow", "read_ask": "allow", "ask_all": "ask"},
+            "effects": {
+                "read_only": "allow",
+                "read_ask": "allow",
+                "ask_all": "ask",
+                "github": "allow",
+                "slack": "allow",
+                "google_workspace": "allow",
+                "todoist": "allow",
+            },
             "callable": true,
         })
     );
@@ -903,13 +920,23 @@ async fn the_http_read_only_preset_allows_nested_reads_and_nothing_else() {
             {"capability": "HEAD /**", "effect": "allow"},
         ])
     );
-    for preset in ["read_ask", "ask_all"] {
+    for preset in [
+        "read_ask",
+        "ask_all",
+        "github",
+        "slack",
+        "google_workspace",
+        "todoist",
+    ] {
         let body = h
             .get(&format!("{path}?preset={preset}"))
             .await
             .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
         assert!(message(&body).contains("approvals"));
     }
+    h.get(&format!("{path}?preset=read_only&destructive=ask"))
+        .await
+        .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
     h.get(&format!("{path}?preset=everything"))
         .await
         .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
@@ -1419,4 +1446,209 @@ async fn private_names_in_rules_and_catalogs_stay_out_of_audit_events() {
 
     let events = h.state.store.list_all_audit_events_ordered().await.unwrap();
     assert!(!format!("{events:?}").contains(PRIVATE));
+}
+
+#[tokio::test]
+async fn curated_presets_and_destructive_mode_enforce_fail_closed_defaults() {
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
+    let catalog = json!([
+        {"name": "find-tasks", "annotations": {"readOnlyHint": true, "destructiveHint": false}},
+        {"name": "user-info"},
+        {"name": "todoist_filter_tasks"},
+        {"name": "update-tasks", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+        {"name": "complete-tasks", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+        {"name": "delete-object", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+        {"name": "slack_read_channel"},
+        {"name": "slack_search_public_and_private"},
+        {"name": "conversations_history"},
+        {"name": "slack_send_message", "annotations": {"readOnlyHint": false, "destructiveHint": false}},
+        {"name": "slack_update_canvas", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+        {"name": "slack_unpin_message", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+        {"name": "slack_delete_message", "annotations": {"readOnlyHint": false, "destructiveHint": true}},
+        {"name": "list_issues"},
+        {"name": "pull_request_read"},
+        {"name": "list_secret_scanning_alerts", "annotations": {"readOnlyHint": true, "destructiveHint": false}},
+        {"name": "cancel_workflow_run"},
+        {"name": "create_or_update_file"},
+        {"name": "delete_repository"},
+        {"name": "update_branch_protection"},
+        {"name": "gmail_search_messages"},
+        {"name": "drive_list_shared_drives"},
+        {"name": "gmail_send_message"},
+        {"name": "docs_batch_update"},
+        {"name": "drive_share_file"},
+        {"name": "drive_delete_file"},
+        {"name": "*"},
+        {"name": "prompt:inject"},
+    ]);
+    let service = h.mcp_service(&vault, "curated", catalog).await;
+    let base = format!("/services/{service}/presets");
+
+    // 1. Default destructive=deny vs explicit destructive=ask.
+    let deny_mode = h.get(&base).await.expect_status(StatusCode::OK);
+    let ask_mode = h
+        .get(&format!("{base}?preset=read_ask&destructive=ask"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(deny_mode["destructive"], "deny");
+    assert_eq!(ask_mode["destructive"], "ask");
+    assert_eq!(deny_mode["unknown_tool_action"], "deny");
+    assert_eq!(ask_mode["unknown_tool_action"], "deny");
+
+    for routine_destructive in [
+        "update-tasks",
+        "complete-tasks",
+        "slack_update_canvas",
+        "slack_unpin_message",
+    ] {
+        assert_eq!(
+            tool(&deny_mode, routine_destructive)["effects"]["read_ask"],
+            "deny",
+            "{routine_destructive}"
+        );
+        assert_eq!(
+            tool(&ask_mode, routine_destructive)["effects"]["read_ask"],
+            "ask",
+            "{routine_destructive}"
+        );
+    }
+
+    // 2. Curated presets with default destructive=deny.
+    assert_eq!(tool(&deny_mode, "user-info")["effects"]["todoist"], "allow");
+    assert_eq!(
+        tool(&deny_mode, "todoist_filter_tasks")["effects"]["todoist"],
+        "allow"
+    );
+    assert_eq!(
+        tool(&deny_mode, "update-tasks")["effects"]["todoist"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "complete-tasks")["effects"]["todoist"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "delete-object")["effects"]["todoist"],
+        "deny"
+    );
+    assert_eq!(
+        tool(&ask_mode, "delete-object")["effects"]["todoist"],
+        "ask"
+    );
+
+    assert_eq!(
+        tool(&deny_mode, "slack_read_channel")["effects"]["slack"],
+        "allow"
+    );
+    assert_eq!(
+        tool(&deny_mode, "slack_search_public_and_private")["effects"]["slack"],
+        "allow"
+    );
+    assert_eq!(
+        tool(&deny_mode, "conversations_history")["effects"]["slack"],
+        "allow"
+    );
+    assert_eq!(
+        tool(&deny_mode, "slack_update_canvas")["effects"]["slack"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "slack_unpin_message")["effects"]["slack"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "slack_delete_message")["effects"]["slack"],
+        "deny"
+    );
+    assert_eq!(
+        tool(&ask_mode, "slack_delete_message")["effects"]["slack"],
+        "ask"
+    );
+
+    assert_eq!(
+        tool(&deny_mode, "pull_request_read")["effects"]["github"],
+        "allow"
+    );
+    assert_eq!(
+        tool(&deny_mode, "list_secret_scanning_alerts")["effects"]["github"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "cancel_workflow_run")["effects"]["github"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "create_or_update_file")["effects"]["github"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "delete_repository")["effects"]["github"],
+        "deny"
+    );
+    assert_eq!(
+        tool(&deny_mode, "update_branch_protection")["effects"]["github"],
+        "deny"
+    );
+
+    assert_eq!(
+        tool(&deny_mode, "drive_list_shared_drives")["effects"]["google_workspace"],
+        "allow"
+    );
+    assert_eq!(
+        tool(&deny_mode, "gmail_send_message")["effects"]["google_workspace"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "docs_batch_update")["effects"]["google_workspace"],
+        "ask"
+    );
+    assert_eq!(
+        tool(&deny_mode, "drive_share_file")["effects"]["google_workspace"],
+        "deny"
+    );
+    assert_eq!(
+        tool(&deny_mode, "drive_delete_file")["effects"]["google_workspace"],
+        "deny"
+    );
+
+    // Zero blind wildcard `allow`s and reserved names never receive rules.
+    let star = tool(&deny_mode, "*");
+    assert_eq!(star["capability"], "\\*");
+    for preset in [
+        "read_only",
+        "read_ask",
+        "ask_all",
+        "github",
+        "slack",
+        "google_workspace",
+        "todoist",
+    ] {
+        assert_ne!(star["effects"][preset], "allow", "star under {preset}");
+        assert_eq!(
+            tool(&deny_mode, "prompt:inject")["effects"][preset],
+            Value::Null
+        );
+        h.get(&format!("{base}?preset={preset}"))
+            .await
+            .expect_status(StatusCode::OK);
+    }
+
+    // 3. Fail-closed 422 on unknown preset names, unknown destructive modes, or incompatible combos.
+    for bad_query in [
+        "preset=linear",
+        "preset=allow_all",
+        "preset=read-ask",
+        "preset=google-workspace",
+        "destructive=allow",
+        "destructive=true",
+        "preset=read_only&destructive=ask",
+        "preset=ask_all&destructive=ask",
+    ] {
+        let err = h
+            .get(&format!("{base}?{bad_query}"))
+            .await
+            .expect_status(StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err["error"]["code"], "validation_error", "{bad_query}");
+    }
 }
