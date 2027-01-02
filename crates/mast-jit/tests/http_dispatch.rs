@@ -1200,24 +1200,18 @@ async fn notification_channels_format_labeled_unlabeled_and_control_char_agent_t
         (
             &labeled,
             "workstation-work (codex Header: spoof)",
-            json!("01TOK_LABELED"),
-            json!("aaaaaaaaaaaa"),
-            json!("codex Header: spoof"),
+            Some("01TOK_LABELED"),
+            Some("aaaaaaaaaaaa"),
+            Some("codex Header: spoof"),
         ),
         (
             &unlabeled,
             "workstation-work (bbbbbbbbbbbb)",
-            json!("01TOK_PREFIX"),
-            json!("bbbbbbbbbbbb"),
-            Value::Null,
+            Some("01TOK_PREFIX"),
+            Some("bbbbbbbbbbbb"),
+            None,
         ),
-        (
-            &unattributed,
-            "workstation-work",
-            Value::Null,
-            Value::Null,
-            Value::Null,
-        ),
+        (&unattributed, "workstation-work", None, None, None),
     ] {
         let before = inbox.lock().unwrap().len();
         for ch in [&ntfy, &slack, &matrix, &webhook] {
@@ -1250,8 +1244,27 @@ async fn notification_channels_format_labeled_unlabeled_and_control_char_agent_t
         );
 
         let hook_json: Value = serde_json::from_slice(&batch[3].body).unwrap();
-        assert_eq!(hook_json["approval"]["agent_token_id"], expected_id);
-        assert_eq!(hook_json["approval"]["agent_token_prefix"], expected_prefix);
-        assert_eq!(hook_json["approval"]["agent_token_label"], expected_label);
+        let approval_obj = hook_json["approval"].as_object().unwrap();
+        for (key, expected) in [
+            ("agent_token_id", expected_id),
+            ("agent_token_prefix", expected_prefix),
+            ("agent_token_label", expected_label),
+        ] {
+            match expected {
+                Some(val) => {
+                    assert!(
+                        approval_obj.get(key).is_some(),
+                        "expected {key} present in {approval_obj:?}"
+                    );
+                    assert_eq!(approval_obj.get(key).and_then(Value::as_str), Some(val));
+                }
+                None => {
+                    assert!(
+                        approval_obj.get(key).is_none(),
+                        "expected {key} omitted from wire JSON, got {approval_obj:?}"
+                    );
+                }
+            }
+        }
     }
 }

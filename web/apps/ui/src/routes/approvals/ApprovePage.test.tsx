@@ -509,4 +509,48 @@ describe("Single-focus Inbox (Option B)", () => {
     expect(within(queue2).getByRole("button", { name: /delete_dns.*zone: alpha\.example/i })).toBeInTheDocument();
     expect(within(queue2).getByRole("button", { name: /delete_dns.*#222222/i })).toBeInTheDocument();
   });
+
+  it("falls through to arg hints or call hash when two distinct Agent token labels share their first 22 characters", async () => {
+    const collidingPrefixTokens = [
+      approval({
+        id: "c1",
+        capability: "delete_dns",
+        agent_token_id: "01TOK_C1",
+        agent_token_prefix: "aaaaaaaaaaaa",
+        agent_token_label: "development-workstation-codex",
+        sanitized_args: { zone: "alpha.example" },
+        call_hash_hex: `333333${"a".repeat(122)}`,
+      }),
+      approval({
+        id: "c2",
+        capability: "delete_dns",
+        agent_token_id: "01TOK_C2",
+        agent_token_prefix: "bbbbbbbbbbbb",
+        agent_token_label: "development-workstation-claude",
+        sanitized_args: { zone: "beta.example" },
+        call_hash_hex: `444444${"b".repeat(122)}`,
+      }),
+    ];
+    render(
+      <ApiProvider
+        client={stubApi({
+          listVaults: async () => ({ vaults: [] }),
+          listApprovals: async () => approvalList(collidingPrefixTokens),
+          approvalsStreamUrl: () => "/stream",
+        })}
+      >
+        <MemoryRouter initialEntries={["/approvals"]}>
+          <ApprovalsProvider>
+            <ApprovalsPage />
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+    const queue = await screen.findByRole("list", { name: "Pending approvals inbox" });
+    const tabs = within(queue).getAllByRole("button");
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]!.textContent).not.toBe(tabs[1]!.textContent);
+    expect(within(queue).getByRole("button", { name: /delete_dns.*zone: alpha\.example/i })).toBeInTheDocument();
+    expect(within(queue).getByRole("button", { name: /delete_dns.*zone: beta\.example/i })).toBeInTheDocument();
+  });
 });
