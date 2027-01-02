@@ -680,3 +680,240 @@ async fn expiry_and_panic_lock_purge_unconsumed_ephemeral_approval_proofs() {
         .unwrap();
     assert!(after_panic.approval_proof_enc.is_none());
 }
+
+#[tokio::test]
+async fn an_approval_is_refused_in_transaction_when_service_agent_or_granter_is_disabled() {
+    // 1. Service disabled between pre-checks and BEGIN IMMEDIATE write transaction.
+    {
+        let p = pending().await;
+        let mut svc = p
+            .store
+            .get_service_by_id(&p.grant.service_id)
+            .await
+            .unwrap()
+            .unwrap();
+        svc.enabled = false;
+        p.store.update_service(&svc).await.unwrap();
+
+        let refused = p.store.decide_approval_request(p.promote()).await;
+        assert!(matches!(refused, Err(MastError::Forbidden(_))));
+        assert_eq!(p.stored().await, UNTOUCHED);
+
+        // Denying still succeeds on a disabled Service.
+        let denied = p
+            .store
+            .decide_approval_request(deny(&p.request, &p.user.id, T0 + 1))
+            .await
+            .unwrap();
+        assert_eq!(denied.unwrap().status, ApprovalStatus::Denied);
+    }
+
+    // 2. Agent disabled (`disabled_at IS NOT NULL`) between pre-checks and BEGIN IMMEDIATE write transaction.
+    {
+        let p = pending().await;
+        let mut conn = SqliteConnection::connect(&p.url).await.unwrap();
+        sqlx::query("UPDATE agents SET disabled_at = ? WHERE id = ?")
+            .bind(T0 + 1)
+            .bind(p.grant.agent_id.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        let refused = p.store.decide_approval_request(p.promote()).await;
+        assert!(matches!(refused, Err(MastError::Forbidden(_))));
+        assert_eq!(p.stored().await, UNTOUCHED);
+    }
+
+    // 3. Granter User (distinct from the approving Vault owner) disabled between pre-checks and
+    //    BEGIN IMMEDIATE write transaction.
+    {
+        let p = pending().await;
+        let bob = user("bob");
+        p.store.create_user(&bob).await.unwrap();
+        let svc = p
+            .store
+            .get_service_by_id(&p.grant.service_id)
+            .await
+            .unwrap()
+            .unwrap();
+        p.store
+            .upsert_vault_member(&VaultMember {
+                vault_id: svc.vault_id.clone(),
+                user_id: bob.id.clone(),
+                role: VaultMemberRole::Editor,
+                added_by_user_id: Some(p.user.id.clone()),
+                created_at: T0,
+                updated_at: T0,
+            })
+            .await
+            .unwrap();
+        let mut conn = SqliteConnection::connect(&p.url).await.unwrap();
+        sqlx::query("UPDATE grants SET granted_by_user_id = ? WHERE id = ?")
+            .bind(bob.id.as_str())
+            .bind(p.grant.id.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET disabled_at = ? WHERE id = ?")
+            .bind(T0 + 1)
+            .bind(bob.id.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        let refused = p.store.decide_approval_request(p.promote()).await;
+        assert!(matches!(refused, Err(MastError::Forbidden(_))));
+        assert_eq!(p.stored().await, UNTOUCHED);
+    }
+}
+
+#[tokio::test]
+async fn late_approval_proof_survives_request_expiry_until_lease_expires_and_missing_proof_fails_closed()
+ {
+    // Part A: Request approved right before `request.expires_at` keeps `approval_proof_enc` alive
+    // while its 60s single-use Lease is still unexpired, even as `full_args_enc` is purged.
+    let p = pending().await;
+    let svc = p
+        .store
+        .get_service_by_id(&p.grant.service_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let req_expiry = now_ms() + 1_000;
+    let lease_expiry = req_expiry + 60_000;
+    let late_req = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        approval_mode: ApprovalMode::OncePasskey,
+        expires_at: req_expiry,
+        ..p.request.clone()
+    };
+    p.store
+        .create_approval_request(&late_req, svc.upstream_url.as_deref())
+        .await
+        .unwrap();
+
+    let mut d = approve(&late_req, &p.user.id, T0 + 1);
+    if let ApprovalOutcome::Approved {
+        lease,
+        approval_proof_enc,
+        ..
+    } = &mut d.outcome
+    {
+        lease.call_hash = Some(vec![1; 64]);
+        lease.remaining_uses = Some(1);
+        lease.expires_at = lease_expiry;
+        *approval_proof_enc = Some(SecretBytes::new(vec![0x5A; 64]));
+    }
+    p.store.decide_approval_request(d).await.unwrap().unwrap();
+
+    // Sweep runs AFTER `req_expiry` while `lease_expiry` is still in the future.
+    p.store
+        .purge_expired_full_args(req_expiry + 500)
+        .await
+        .unwrap();
+    let mid = p
+        .store
+        .get_approval_request(&late_req.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        mid.full_args_enc.is_none(),
+        "expired request full_args_enc must still be purged"
+    );
+    assert!(
+        mid.approval_proof_enc.is_some(),
+        "approval_proof_enc must survive while the single-use Lease is still active"
+    );
+
+    // Once the single-use Lease itself expires, the sweep purges `approval_proof_enc`.
+    p.store.purge_expired_full_args(lease_expiry).await.unwrap();
+    let after_lease = p
+        .store
+        .get_approval_request(&late_req.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after_lease.approval_proof_enc.is_none());
+
+    // Part B: If a proof-required request ever lacks `approval_proof_enc` at claim time,
+    // `claim_lease_with_audit` MUST fail closed (`Forbidden`) without consuming or auditing Allow.
+    let p2 = pending().await;
+    let svc2 = p2
+        .store
+        .get_service_by_id(&p2.grant.service_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let strict_req = ApprovalRequest {
+        id: ApprovalRequestId::new(),
+        approval_mode: ApprovalMode::OncePasskey,
+        expires_at: FAR_FUTURE,
+        ..p2.request.clone()
+    };
+    p2.store
+        .create_approval_request(&strict_req, svc2.upstream_url.as_deref())
+        .await
+        .unwrap();
+    let mut d2 = approve(&strict_req, &p2.user.id, T0 + 1);
+    if let ApprovalOutcome::Approved {
+        lease,
+        approval_proof_enc,
+        ..
+    } = &mut d2.outcome
+    {
+        lease.call_hash = Some(vec![1; 64]);
+        lease.remaining_uses = Some(1);
+        lease.expires_at = FAR_FUTURE;
+        *approval_proof_enc = Some(SecretBytes::new(vec![0x33; 48]));
+    }
+    p2.store.decide_approval_request(d2).await.unwrap().unwrap();
+
+    // Corrupt/clear `approval_proof_enc` directly in SQLite while the Lease is still active.
+    let mut conn = SqliteConnection::connect(&p2.url).await.unwrap();
+    sqlx::query("UPDATE approval_requests SET approval_proof_enc = NULL WHERE id = ?")
+        .bind(strict_req.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let leases = p2
+        .store
+        .list_active_leases(&p2.grant.id, &strict_req.capability, T0)
+        .await
+        .unwrap();
+    let refs = [lease_ref(&leases[0])];
+    let token_id = new_token(&p2.store, &p2.grant.agent_id, None).await;
+    let rules = p2.store.list_policy_rules(&p2.grant.id).await.unwrap();
+    let events_before = p2
+        .store
+        .list_all_audit_events_ordered()
+        .await
+        .unwrap()
+        .len();
+
+    let claim_res = p2
+        .store
+        .claim_lease_with_audit(
+            LeaseClaim {
+                leases: &refs,
+                token_id: &token_id,
+                grant: &p2.grant,
+                service: &svc2,
+                rules: &rules,
+                capability: &strict_req.capability,
+                call_hash: &[1; 64],
+                now_ms: T0 + 5,
+            },
+            &|_| audit_event("must_not_commit"),
+        )
+        .await;
+    assert!(matches!(claim_res, Err(MastError::Forbidden(_))));
+    let events_after = p2
+        .store
+        .list_all_audit_events_ordered()
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(events_after, events_before);
+}

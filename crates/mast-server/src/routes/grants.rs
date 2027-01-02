@@ -65,7 +65,7 @@ pub async fn list(
 pub struct RuleInput {
     capability: String,
     effect: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "non_null")]
     approval_mode: Option<String>,
     /// Kept as text: parsing it here would round integers beyond 64 bits unnoticed.
     #[serde(default)]

@@ -22,10 +22,10 @@ use aws_lc_rs::signature::{
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use mast_core::{
-    ApprovalActionToken, ApprovalActionTokenId, ApprovalRequestId, ApprovalStatus,
-    QuickDecisionAction, canonical_call_json_string, compute_call_hash, now_ms,
+    ApprovalActionToken, ApprovalActionTokenId, ApprovalMode, ApprovalRequestId, ApprovalStatus,
+    EphemeralLease, GrantId, LeaseId, QuickDecisionAction, compute_call_hash, now_ms,
 };
-use mast_jit::ApprovalProofChallenge;
+use mast_jit::{ApprovalProofChallenge, PASSKEY_PROOF_WINDOW_MS};
 use mast_store::{ApprovalActionTokenRepo, ApprovalRepo};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -224,6 +224,36 @@ struct WireClientData {
     cross_origin: Option<bool>,
 }
 
+/// Independently constructs MAST's canonical argument JSON per `docs/api-contract.md` §16
+/// (RFC 8785 §3.2.3 UTF-16 code-unit key sorting, compact formatting, verbatim number/string
+/// tokens) WITHOUT importing `mast_core::canonical_call_json_string`.
+fn independent_canonical_args_json(value: &Value) -> String {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            serde_json::to_string(value).unwrap()
+        }
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(independent_canonical_args_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            let inner: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap(),
+                        independent_canonical_args_json(v)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+    }
+}
+
 struct OfflineProofVerifier {
     expected_aud: String,
     expected_rp_id: String,
@@ -272,6 +302,26 @@ impl OfflineProofVerifier {
         call_args: &Value,
         now_ms: i64,
     ) -> Result<(), &'static str> {
+        let canonical_args = independent_canonical_args_json(call_args);
+        self.verify_canonical_bytes(
+            header_b64u,
+            agent_id,
+            service_id,
+            capability,
+            canonical_args.as_bytes(),
+            now_ms,
+        )
+    }
+
+    fn verify_canonical_bytes(
+        &mut self,
+        header_b64u: &str,
+        agent_id: &str,
+        service_id: &str,
+        capability: &str,
+        canonical_args_bytes: &[u8],
+        now_ms: i64,
+    ) -> Result<(), &'static str> {
         let raw_json = URL_SAFE_NO_PAD
             .decode(header_b64u)
             .map_err(|_| "invalid base64url header")?;
@@ -292,7 +342,6 @@ impl OfflineProofVerifier {
         }
 
         // Independently recompute SHA-512 call_hash over ("mast-call-v2\0" || agent_id || "\0" || service_id || "\0" || capability || "\0" || canonical_args_json).
-        let canonical_args = canonical_call_json_string(call_args);
         let mut h512 = Sha512::new();
         h512.update(b"mast-call-v2\0");
         h512.update(agent_id.as_bytes());
@@ -301,7 +350,7 @@ impl OfflineProofVerifier {
         h512.update(b"\0");
         h512.update(capability.as_bytes());
         h512.update(b"\0");
-        h512.update(canonical_args.as_bytes());
+        h512.update(canonical_args_bytes);
         let expected_call_hash = hex::encode(h512.finalize());
         if proof.call_hash != expected_call_hash {
             return Err("call_hash mismatch");
@@ -588,6 +637,17 @@ async fn grant_api_validates_approval_mode_and_reports_loosening() {
         }
     }
 
+    // Explicit JSON `null` for `approval_mode` on POST /grants -> 422 validation_error.
+    let null_create = h
+        .try_grant(
+            &agent_id,
+            &service_id,
+            json!([{ "capability": "delete_record", "effect": "ask", "approval_mode": null }]),
+        )
+        .await;
+    assert_eq!(null_create.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(null_create.body["error"]["code"], "validation_error");
+
     // Valid any / once / once_passkey rules round-trip cleanly.
     let grant = h
         .grant(
@@ -600,6 +660,43 @@ async fn grant_api_validates_approval_mode_and_reports_loosening() {
         )
         .await;
     let grant_id = id_of(&grant);
+    let initial_revision = grant["grant_revision"].as_str().unwrap().to_owned();
+    let audit_before_null = h
+        .get("/audit?limit=200")
+        .await
+        .expect_status(StatusCode::OK)["events"]
+        .as_array()
+        .unwrap()
+        .len();
+
+    // Explicit JSON `null` on PUT /grants/:id/rules -> 422 validation_error with unchanged
+    // Grant revision and unchanged Audit Log count (Astra M1.2).
+    let null_put = h
+        .put(
+            &format!("/grants/{grant_id}/rules"),
+            json!({
+                "rules": [{ "capability": "ping", "effect": "ask", "approval_mode": null }]
+            }),
+        )
+        .await;
+    assert_eq!(null_put.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(null_put.body["error"]["code"], "validation_error");
+    let grants_after_null = h.get("/grants").await.expect_status(StatusCode::OK);
+    let grant_after_null = grants_after_null["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == grant_id)
+        .expect("grant still present");
+    assert_eq!(grant_after_null["grant_revision"], initial_revision);
+    let audit_after_null = h
+        .get("/audit?limit=200")
+        .await
+        .expect_status(StatusCode::OK)["events"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(audit_after_null, audit_before_null);
     let rules_arr = grant["rules"].as_array().unwrap();
     let mode_of = |cap: &str| {
         rules_arr.iter().find(|r| r["capability"] == cap).unwrap()["approval_mode"]
@@ -736,6 +833,14 @@ async fn once_mode_refuses_lease_and_promote_and_stricter_of_snapshot_or_current
     .await
     .expect_status(StatusCode::OK);
 
+    // Pending GET detail and list endpoints compute effective `approval_mode` ("once"), while
+    // SQLite preserves the untouched creation snapshot ("any").
+    let detail_once = h
+        .get(&format!("/approvals/{id_b}"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(detail_once["approval"]["approval_mode"], "once");
+
     for forbidden_decision in [
         json!({ "decision": "approve_lease", "lease_ttl_seconds": 900 }),
         json!({ "decision": "promote_allow" }),
@@ -745,7 +850,8 @@ async fn once_mode_refuses_lease_and_promote_and_stricter_of_snapshot_or_current
         assert_eq!(refused.body["error"]["code"], "forbidden");
     }
 
-    // Tightening further to `once_passkey` while `id_b` is still pending makes regular `approve_once`
+    // Tightening further to `once_passkey` while `id_b` is still pending updates `GET /approvals/:id`
+    // and `GET /approvals` (`full` and `summary`) to `"once_passkey"` and makes regular `approve_once`
     // fail closed (403), while `deny` without fresh step-up still works!
     h.put(
         &format!("/grants/{grant_id}/rules"),
@@ -755,6 +861,28 @@ async fn once_mode_refuses_lease_and_promote_and_stricter_of_snapshot_or_current
     )
     .await
     .expect_status(StatusCode::OK);
+
+    let detail_passkey = h
+        .get(&format!("/approvals/{id_b}"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(detail_passkey["approval"]["approval_mode"], "once_passkey");
+    for list_path in [
+        "/approvals?status=pending",
+        "/approvals?status=pending&view=summary",
+    ] {
+        let listed = h.get(list_path).await.expect_status(StatusCode::OK);
+        assert_eq!(listed["approvals"][0]["id"], id_b);
+        assert_eq!(listed["approvals"][0]["approval_mode"], "once_passkey");
+    }
+    let raw_snapshot = h
+        .state
+        .store
+        .get_approval_request(&ApprovalRequestId::from(id_b.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_snapshot.approval_mode, ApprovalMode::Any);
 
     let refused_once = h.decide(&id_b, json!({ "decision": "approve_once" })).await;
     assert_eq!(refused_once.status, StatusCode::FORBIDDEN);
@@ -887,7 +1015,7 @@ async fn once_passkey_enforces_fresh_uv_assertion_forwards_proof_once_and_clears
     let alert_1_actions = nth_actions(&seen_actions, 0).await.unwrap();
     assert!(
         button_token(&alert_1_actions, "Approve Once").is_none(),
-        "once_passkey MUST suppress Approve Once quick-action tokens: {alert_1_actions}"
+        "once_passkey MUST suppress Approve Once quick-action tokens"
     );
     let deny_quick_token = button_token(&alert_1_actions, "Deny")
         .expect("Deny quick action remains available for once_passkey");
@@ -966,9 +1094,10 @@ async fn once_passkey_enforces_fresh_uv_assertion_forwards_proof_once_and_clears
     assert_eq!(pending_2["vault_locked"], true);
     assert_eq!(pending_2["approval_mode"], "once_passkey");
 
-    // Age session step-up past 60s to prove `passkey-approve` relies on its own fresh per-request
-    // WebAuthn assertion rather than the 60s session step-up window.
-    h.set_step_up_age(5 * 60_000).await;
+    // Age session step-up past the 5-minute management step-up window (and 60s JIT window) to
+    // prove `passkey-approve` relies on its own fresh per-request WebAuthn assertion and never
+    // grants general session step-up.
+    h.set_step_up_age(10 * 60_000).await;
 
     let start_path = format!("/approvals/{approval_2_id}/passkey-approve/start");
     let finish_path = format!("/approvals/{approval_2_id}/passkey-approve/finish");
@@ -1036,11 +1165,20 @@ async fn once_passkey_enforces_fresh_uv_assertion_forwards_proof_once_and_clears
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{case}");
     }
 
-    // Positive flow: UV=1 assertion + Unlock & Approve password succeeds!
+    // Positive flow: UV=1 assertion + Unlock & Approve password succeeds, and proof expiry is
+    // strictly bounded to PASSKEY_PROOF_WINDOW_MS (60_000 ms), WITHOUT refreshing session step-up!
+    let before_start = now_ms();
     let s_ok = h
         .post(&start_path, json!({}))
         .await
         .expect_status(StatusCode::OK);
+    let after_start = now_ms();
+    let proof_exp = s_ok["proof_challenge"]["expires_at"].as_i64().unwrap();
+    assert!(
+        proof_exp >= before_start + PASSKEY_PROOF_WINDOW_MS
+            && proof_exp <= after_start + PASSKEY_PROOF_WINDOW_MS,
+        "proof_challenge.expires_at must use 60_000 ms window"
+    );
     let ch_ok = s_ok["challenge_id"].as_str().unwrap();
     let wa_ok = s_ok["publicKey"]["challenge"].as_str().unwrap();
     let finish_ok = h
@@ -1057,6 +1195,22 @@ async fn once_passkey_enforces_fresh_uv_assertion_forwards_proof_once_and_clears
     assert_eq!(finish_ok["approval"]["status"], "approved");
     assert_eq!(finish_ok["approval"]["decision_scope"], "once");
     assert_eq!(finish_ok["vault_unlocked"], true);
+
+    // Completing `/passkey-approve/finish` MUST NOT refresh session step-up (`least privilege`):
+    // a step-up-gated Grant mutation on the stale session still returns `403 step_up_required`.
+    let step_up_check = h
+        .put(
+            &format!("/grants/{grant_id}/rules"),
+            json!({
+                "rules": [
+                    { "capability": "ping", "effect": "allow" },
+                    { "capability": "delete_record", "effect": "ask", "approval_mode": "once_passkey" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(step_up_check.status, StatusCode::FORBIDDEN);
+    assert_eq!(step_up_check.body["error"]["code"], "step_up_required");
 
     let mcp_reply = call_2.await.unwrap();
     assert_eq!(mcp_reply.status, StatusCode::OK);
@@ -1097,7 +1251,7 @@ async fn once_passkey_enforces_fresh_uv_assertion_forwards_proof_once_and_clears
     assert_eq!(
         with_proof.len(),
         1,
-        "exactly one upstream call may receive X-MAST-Approval-Proof: {observed:?}"
+        "exactly one upstream call may receive X-MAST-Approval-Proof"
     );
     assert_eq!(with_proof[0].method, "tools/call");
     assert_eq!(with_proof[0].tool_name.as_deref(), Some("delete_record"));
@@ -1238,7 +1392,7 @@ async fn downstream_agent_x_mast_approval_proof_is_stripped_on_mcp_and_http_prox
     for call in mcp_calls.lock().unwrap().iter() {
         assert!(
             call.proof_header.is_none(),
-            "downstream X-MAST-Approval-Proof leaked to MCP upstream: {call:?}"
+            "downstream X-MAST-Approval-Proof leaked to MCP upstream"
         );
     }
 
@@ -1618,7 +1772,7 @@ async fn bundle_lazy_handshake_and_retry_flow_attach_passkey_proof_only_to_tool_
     for c in &init_calls {
         assert!(
             c.proof_header.is_none(),
-            "Bundle handshake leaked X-MAST-Approval-Proof on {}: {c:?}",
+            "Bundle handshake leaked X-MAST-Approval-Proof on {}",
             c.method
         );
     }
@@ -1636,4 +1790,546 @@ async fn bundle_lazy_handshake_and_retry_flow_attach_passkey_proof_only_to_tool_
         .unwrap();
     assert_eq!(consumed.status, ApprovalStatus::Consumed);
     assert!(consumed.approval_proof_enc.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Mixed-constraint Grant (`any` priority 100 + `zone=prod` `once_passkey`
+//    priority 10) blocks Lease & Promote bypass end-to-end (Opus B1, Astra M1.1)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mixed_constraint_grant_blocks_lease_and_promote_and_requires_passkey_for_prod() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let port = h.base.rsplit(':').next().unwrap();
+    let localhost_origin = format!("http://localhost:{port}");
+
+    let mut passkey = SoftEs256Passkey::new("localhost", &localhost_origin, b"mixed-pk-01");
+    let pk_dto = register_passkey(&mut h, "Mixed Key", &passkey).await;
+    let exported_pem = pk_dto["public_key_pem"].as_str().unwrap().to_owned();
+    let exported_cred_id = pk_dto["credential_id"].as_str().unwrap().to_owned();
+
+    let (mcp_base, upstream_calls) = mock_mcp_upstream().await;
+    let svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "dns",
+                "display_name": "DNS",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let service_id = id_of(&svc);
+    let (agent_id, token) = h.agent_with_token("mixed-bot").await;
+
+    let grant = h
+        .grant(
+            &agent_id,
+            &service_id,
+            json!([
+                {
+                    "capability": "delete_record",
+                    "effect": "ask",
+                    "approval_mode": "any",
+                    "priority": 100
+                },
+                {
+                    "capability": "delete_record",
+                    "effect": "ask",
+                    "approval_mode": "once_passkey",
+                    "constraints": { "arg_equals": { "zone": "prod" } },
+                    "priority": 10
+                }
+            ]),
+        )
+        .await;
+    let grant_id = id_of(&grant);
+
+    let path = "/mcp/personal/dns";
+    let sess = h.mcp_session(path, &token).await;
+
+    // 1. Unconstrained staging call (`zone = "staging"`) matches the `any` rule, yet `approve_lease`
+    //    and `promote_allow` MUST be refused (403) because a constrained `once_passkey` rule
+    //    covers `delete_record`, and pending DTO reports effective `approval_mode: "once"`.
+    let staging_call = spawn(h.mcp_request(
+        path,
+        &token,
+        tool_call(51, "delete_record", json!({ "zone": "staging" })),
+        Some(&sess),
+    ));
+    let pending_staging = h.wait_for_pending("dns").await;
+    let staging_id = id_of(&pending_staging);
+    assert_eq!(pending_staging["approval_mode"], "once");
+
+    for forbidden in [
+        json!({ "decision": "approve_lease", "lease_ttl_seconds": 900 }),
+        json!({ "decision": "promote_allow" }),
+    ] {
+        let r = h.decide(&staging_id, forbidden).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.body["error"]["code"], "forbidden");
+    }
+
+    // Exact single-call `approve_once` still works for staging without a Passkey proof.
+    h.decide(&staging_id, json!({ "decision": "approve_once" }))
+        .await
+        .expect_status(StatusCode::OK);
+    let staging_res = staging_call.await.unwrap();
+    assert_eq!(staging_res.body["result"]["isError"], false);
+
+    // 2. Defense-in-depth: even if a capability-wide timed Lease (`call_hash: None`) existed in
+    //    storage on `delete_record`, `zone = "prod"` MUST ignore it and hold for `once_passkey`!
+    h.state
+        .store
+        .create_lease(
+            &EphemeralLease {
+                id: LeaseId::new(),
+                approval_request_id: ApprovalRequestId::from(staging_id.as_str()),
+                grant_id: GrantId::from(grant_id.as_str()),
+                capability: "delete_record".into(),
+                call_hash: None,
+                remaining_uses: None,
+                expires_at: now_ms() + 600_000,
+                revoked_at: None,
+                created_at: now_ms(),
+            },
+            Some(&format!("{mcp_base}/mcp")),
+        )
+        .await
+        .unwrap();
+
+    let prod_args = json!({ "zone": "prod", "\u{E000}": "bmp-pua", "\u{1F600}": "supplementary" });
+    let prod_call = spawn(h.mcp_request(
+        path,
+        &token,
+        tool_call(52, "delete_record", prod_args.clone()),
+        Some(&sess),
+    ));
+    let pending_prod = h.wait_for_pending("dns").await;
+    let prod_id = id_of(&pending_prod);
+    assert_eq!(pending_prod["approval_mode"], "once_passkey");
+
+    for forbidden in [
+        json!({ "decision": "approve_once" }),
+        json!({ "decision": "approve_lease", "lease_ttl_seconds": 900 }),
+        json!({ "decision": "promote_allow" }),
+    ] {
+        let r = h.decide(&prod_id, forbidden).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+
+    // Approve `zone = "prod"` via fresh WebAuthn Passkey proof.
+    let start = h
+        .post(
+            &format!("/approvals/{prod_id}/passkey-approve/start"),
+            json!({}),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    let ch = start["challenge_id"].as_str().unwrap();
+    let wa = start["publicKey"]["challenge"].as_str().unwrap();
+    h.post(
+        &format!("/approvals/{prod_id}/passkey-approve/finish"),
+        json!({
+            "challenge_id": ch,
+            "credential": passkey.assert_with_options(wa, true, None, false),
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    let prod_res = prod_call.await.unwrap();
+    assert_eq!(prod_res.body["result"]["isError"], false);
+
+    let observed = upstream_calls.lock().unwrap().clone();
+    let tool_calls: Vec<_> = observed
+        .iter()
+        .filter(|c| c.method == "tools/call")
+        .collect();
+    assert_eq!(tool_calls.len(), 2);
+    assert!(tool_calls[0].proof_header.is_none());
+    let prod_proof = tool_calls[1]
+        .proof_header
+        .as_ref()
+        .expect("zone=prod must carry X-MAST-Approval-Proof");
+
+    // Item 7: Verify mixed Unicode key ordering (`U+1F600` [0xD83D, 0xDE00] < `U+E000` [0xE000]
+    // in RFC 8785 UTF-16 code-unit order, opposite of UTF-8 byte order 0xEE < 0xF0) using
+    // hand-constructed canonical bytes!
+    let utf16_sorted_bytes =
+        "{\"zone\":\"prod\",\"\u{1F600}\":\"supplementary\",\"\u{E000}\":\"bmp-pua\"}";
+    let utf8_sorted_bytes =
+        "{\"zone\":\"prod\",\"\u{E000}\":\"bmp-pua\",\"\u{1F600}\":\"supplementary\"}";
+
+    let mut verifier_utf8 = OfflineProofVerifier::new(&mcp_base, "localhost", &[&localhost_origin]);
+    verifier_utf8.add_spki_pem_key(&exported_cred_id, &exported_pem);
+    assert_eq!(
+        verifier_utf8.verify_canonical_bytes(
+            prod_proof,
+            &agent_id,
+            &service_id,
+            "delete_record",
+            utf8_sorted_bytes.as_bytes(),
+            now_ms(),
+        ),
+        Err("call_hash mismatch"),
+        "UTF-8 byte-sorted keys must fail RFC 8785 UTF-16 canonicalization check"
+    );
+
+    let mut verifier_utf16 =
+        OfflineProofVerifier::new(&mcp_base, "localhost", &[&localhost_origin]);
+    verifier_utf16.add_spki_pem_key(&exported_cred_id, &exported_pem);
+    assert_eq!(
+        verifier_utf16.verify_canonical_bytes(
+            prod_proof,
+            &agent_id,
+            &service_id,
+            "delete_record",
+            utf16_sorted_bytes.as_bytes(),
+            now_ms(),
+        ),
+        Ok(())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Disabling Service between `/passkey-approve/start` and `/finish` fails
+//    closed in-transaction with zero Lease created (Astra S1)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn disabling_service_between_passkey_approve_start_and_finish_fails_closed() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let port = h.base.rsplit(':').next().unwrap();
+    let localhost_origin = format!("http://localhost:{port}");
+
+    let mut passkey = SoftEs256Passkey::new("localhost", &localhost_origin, b"race-pk-01");
+    register_passkey(&mut h, "Race Key", &passkey).await;
+
+    let (mcp_base, upstream_calls) = mock_mcp_upstream().await;
+    let svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "dns",
+                "display_name": "DNS",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let service_id = id_of(&svc);
+    let (agent_id, token) = h.agent_with_token("race-bot").await;
+    let grant = h
+        .grant(
+            &agent_id,
+            &service_id,
+            json!([{ "capability": "delete_record", "effect": "ask", "approval_mode": "once_passkey" }]),
+        )
+        .await;
+    let grant_id = id_of(&grant);
+
+    let path = "/mcp/personal/dns";
+    let sess = h.mcp_session(path, &token).await;
+    let held = spawn(h.mcp_request(
+        path,
+        &token,
+        tool_call(61, "delete_record", json!({ "record_id": 88 })),
+        Some(&sess),
+    ));
+    let pending = h.wait_for_pending("dns").await;
+    let approval_id = id_of(&pending);
+
+    let start = h
+        .post(
+            &format!("/approvals/{approval_id}/passkey-approve/start"),
+            json!({}),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    let ch_id = start["challenge_id"].as_str().unwrap();
+    let wa_ch = start["publicKey"]["challenge"].as_str().unwrap();
+
+    // Disable the Service while the Passkey prompt is open.
+    h.patch(
+        &format!("/services/{service_id}"),
+        json!({ "enabled": false }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    let finish = h
+        .post(
+            &format!("/approvals/{approval_id}/passkey-approve/finish"),
+            json!({
+                "challenge_id": ch_id,
+                "credential": passkey.assert_with_options(wa_ch, true, None, false),
+            }),
+        )
+        .await;
+    assert_eq!(finish.status, StatusCode::FORBIDDEN);
+
+    let leases = h
+        .state
+        .store
+        .list_active_leases(&GrantId::from(grant_id.as_str()), "delete_record", now_ms())
+        .await
+        .unwrap();
+    assert!(
+        leases.is_empty(),
+        "no Lease may be created when Service is disabled"
+    );
+
+    // Denying still succeeds even while the Service is disabled, releasing the held request cleanly.
+    h.decide(&approval_id, json!({ "decision": "deny" }))
+        .await
+        .expect_status(StatusCode::OK);
+    let res = held.await.unwrap();
+    assert_eq!(res.body["result"]["isError"], true);
+    let tool_calls = upstream_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.method == "tools/call")
+        .count();
+    assert_eq!(tool_calls, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Late Passkey approval right before request expiry survives expiry sweep
+//    with `X-MAST-Approval-Proof` (60s window) and never executes headerless
+//    (Astra M2.1, Fable B1a)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn late_passkey_approval_survives_request_expiry_sweep_and_never_executes_headerless() {
+    let mut h = Harness::start_with(|cfg| {
+        cfg.jit_hold = Duration::from_millis(80);
+        // Short pending request TTL (1.2s) so we genuinely approve right before request expiry
+        // and let real wall-clock time pass `approval_requests.expires_at` while the 60s
+        // single-use Lease + Passkey proof remain active.
+        cfg.jit_request_ttl = Duration::from_millis(1_200);
+    })
+    .await;
+    let (_, vault_id) = h.setup_admin().await;
+    let port = h.base.rsplit(':').next().unwrap();
+    let localhost_origin = format!("http://localhost:{port}");
+
+    let mut passkey = SoftEs256Passkey::new("localhost", &localhost_origin, b"late-pk-01");
+    let pk_dto = register_passkey(&mut h, "Late Key", &passkey).await;
+    let exported_pem = pk_dto["public_key_pem"].as_str().unwrap().to_owned();
+    let exported_cred_id = pk_dto["credential_id"].as_str().unwrap().to_owned();
+
+    let (mcp_base, upstream_calls) = mock_mcp_upstream().await;
+    let svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "dns",
+                "display_name": "DNS",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let service_id = id_of(&svc);
+    let (agent_id, token) = h.agent_with_token("late-bot").await;
+    let grant = h
+        .grant(
+            &agent_id,
+            &service_id,
+            json!([{ "capability": "delete_record", "effect": "ask", "approval_mode": "once_passkey" }]),
+        )
+        .await;
+    let grant_id = id_of(&grant);
+
+    let path = "/mcp/personal/dns";
+    let sess = h.mcp_session(path, &token).await;
+
+    // Case 1: Late Passkey approval right before `approval_requests.expires_at`, followed by
+    // request expiry + `purge_expired_full_args` sweep -> Agent retry within 60s MUST still
+    // receive `X-MAST-Approval-Proof`!
+    let args_1 = json!({ "record_id": 101 });
+    let first = h
+        .mcp(
+            path,
+            &token,
+            tool_call(71, "delete_record", args_1.clone()),
+            Some(&sess),
+        )
+        .await;
+    assert_eq!(first.body["result"]["isError"], true);
+    let pending_1 = h.wait_for_pending("dns").await;
+    let id_1 = id_of(&pending_1);
+    let req_1_expires_at = pending_1["expires_at"].as_i64().unwrap();
+
+    let start_1 = h
+        .post(
+            &format!("/approvals/{id_1}/passkey-approve/start"),
+            json!({}),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    let proof_exp_1 = start_1["proof_challenge"]["expires_at"].as_i64().unwrap();
+    let ch_1 = start_1["challenge_id"].as_str().unwrap();
+    let wa_1 = start_1["publicKey"]["challenge"].as_str().unwrap();
+    h.post(
+        &format!("/approvals/{id_1}/passkey-approve/finish"),
+        json!({
+            "challenge_id": ch_1,
+            "credential": passkey.assert_with_options(wa_1, true, None, false),
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // Single-use Lease `expires_at` matches `proof_challenge.expires_at` (`now + 60_000`).
+    let leases_1 = h
+        .state
+        .store
+        .list_active_leases(&GrantId::from(grant_id.as_str()), "delete_record", now_ms())
+        .await
+        .unwrap();
+    assert_eq!(leases_1.len(), 1);
+    assert_eq!(leases_1[0].expires_at, proof_exp_1);
+
+    // Wait past `approval_requests.expires_at` on the real clock and run the expiry sweep.
+    let wait_ms = (req_1_expires_at - now_ms() + 50).max(1);
+    tokio::time::sleep(Duration::from_millis(wait_ms as u64)).await;
+    assert!(now_ms() > req_1_expires_at);
+    h.state
+        .store
+        .purge_expired_full_args(now_ms())
+        .await
+        .unwrap();
+
+    let swept_1 = h
+        .state
+        .store
+        .get_approval_request(&ApprovalRequestId::from(id_1.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(swept_1.full_args_enc.is_none());
+    assert!(
+        swept_1.approval_proof_enc.is_some(),
+        "proof must remain available while its 60s single-use Lease is unexpired"
+    );
+
+    let retry_1 = h
+        .mcp(
+            path,
+            &token,
+            tool_call(72, "delete_record", args_1.clone()),
+            Some(&sess),
+        )
+        .await;
+    assert_eq!(retry_1.status, StatusCode::OK);
+    assert_eq!(retry_1.body["result"]["isError"], false);
+
+    let calls_after_1 = upstream_calls.lock().unwrap().clone();
+    let tool_calls_1: Vec<_> = calls_after_1
+        .iter()
+        .filter(|c| c.method == "tools/call")
+        .collect();
+    assert_eq!(tool_calls_1.len(), 1);
+    let proof_1 = tool_calls_1[0]
+        .proof_header
+        .as_ref()
+        .expect("late-approved retry within 60s must carry X-MAST-Approval-Proof");
+    let mut verifier = OfflineProofVerifier::new(&mcp_base, "localhost", &[&localhost_origin]);
+    verifier.add_spki_pem_key(&exported_cred_id, &exported_pem);
+    assert_eq!(
+        verifier.verify(
+            proof_1,
+            &agent_id,
+            &service_id,
+            "delete_record",
+            &args_1,
+            now_ms(),
+        ),
+        Ok(())
+    );
+
+    // Case 2: Once the 60s Lease/proof window expires (swept at `proof_exp_2 + 1`),
+    // `approval_proof_enc` is purged and any claim with missing proof fails closed (403) —
+    // NEVER executing upstream without `X-MAST-Approval-Proof`!
+    let args_2 = json!({ "record_id": 202 });
+    let _ = h
+        .mcp(
+            path,
+            &token,
+            tool_call(73, "delete_record", args_2.clone()),
+            Some(&sess),
+        )
+        .await;
+    let pending_2 = h.wait_for_pending("dns").await;
+    let id_2 = id_of(&pending_2);
+    let start_2 = h
+        .post(
+            &format!("/approvals/{id_2}/passkey-approve/start"),
+            json!({}),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    let proof_exp_2 = start_2["proof_challenge"]["expires_at"].as_i64().unwrap();
+    h.post(
+        &format!("/approvals/{id_2}/passkey-approve/finish"),
+        json!({
+            "challenge_id": start_2["challenge_id"].as_str().unwrap(),
+            "credential": passkey.assert_with_options(
+                start_2["publicKey"]["challenge"].as_str().unwrap(),
+                true,
+                None,
+                false,
+            ),
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    // Sweeping at `proof_exp_2 + 1` purges `approval_proof_enc`; attempting to claim the Lease
+    // while `approval_proof_enc` is NULL fails closed (403) with zero headerless upstream calls.
+    h.state
+        .store
+        .purge_expired_full_args(proof_exp_2 + 1)
+        .await
+        .unwrap();
+    let purged_2 = h
+        .state
+        .store
+        .get_approval_request(&ApprovalRequestId::from(id_2.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(purged_2.approval_proof_enc.is_none());
+
+    let missing_proof_retry = h
+        .mcp(
+            path,
+            &token,
+            tool_call(74, "delete_record", args_2.clone()),
+            Some(&sess),
+        )
+        .await;
+    assert_eq!(missing_proof_retry.status, StatusCode::FORBIDDEN);
+    let tool_calls_after_2 = upstream_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.method == "tools/call")
+        .count();
+    assert_eq!(
+        tool_calls_after_2, 1,
+        "missing proof must never reach upstream headerless"
+    );
 }

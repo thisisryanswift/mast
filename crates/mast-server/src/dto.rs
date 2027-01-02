@@ -546,11 +546,74 @@ impl CallView {
     }
 }
 
+/// Computes the effective [`ApprovalMode`] reported for a live pending `ApprovalRequest`: the
+/// stricter of its creation snapshot and the Grant's current matching Policy Rule (and at least
+/// [`ApprovalMode::Once`] whenever any Ask rule covering the capability forbids broader Leases or
+/// Allow promotion).
+pub fn effective_pending_approval_mode(
+    snapshot: ApprovalMode,
+    grant: Option<&Grant>,
+    rules: &[PolicyRule],
+    exact: Option<(&str, &Value)>,
+    fallback_capability: &str,
+    now_ms: i64,
+) -> ApprovalMode {
+    let Some(grant) = grant else {
+        return snapshot;
+    };
+    let forbids_broader = |cap: &str| {
+        rules.iter().any(|rule| {
+            rule.grant_id == grant.id
+                && rule.effect == PolicyEffect::Ask
+                && !rule.approval_mode.allows_broader_scope()
+                && mast_policy::capability_matches(&rule.capability, cap)
+        })
+    };
+    if let Some((capability, args)) = exact {
+        let matched = mast_policy::effective_ask_mode(grant, rules, capability, args, now_ms);
+        let scope_floor = if forbids_broader(capability) {
+            ApprovalMode::Once
+        } else {
+            ApprovalMode::Any
+        };
+        snapshot.max(matched).max(scope_floor)
+    } else {
+        let unconditional_matched = mast_policy::effective_ask_mode(
+            grant,
+            rules,
+            fallback_capability,
+            &Value::Object(Default::default()),
+            now_ms,
+        );
+        let conditional_max = rules
+            .iter()
+            .filter(|rule| {
+                rule.grant_id == grant.id
+                    && rule.effect == PolicyEffect::Ask
+                    && rule.constraints_json.trim() != "{}"
+                    && mast_policy::capability_matches(&rule.capability, fallback_capability)
+            })
+            .map(|rule| rule.approval_mode)
+            .max()
+            .unwrap_or(ApprovalMode::Any);
+        let scope_floor = if forbids_broader(fallback_capability) {
+            ApprovalMode::Once
+        } else {
+            ApprovalMode::Any
+        };
+        snapshot
+            .max(unconditional_matched)
+            .max(conditional_max)
+            .max(scope_floor)
+    }
+}
+
 pub fn approval_dto(
     state: &AppState,
     approval: &ApprovalRequest,
     display: &ApprovalDisplay,
     call: CallView,
+    effective_approval_mode: Option<ApprovalMode>,
 ) -> ApiResult<Value> {
     let live = approval.expires_at > now_ms();
     // Pending requests past their TTL are reported as expired.
@@ -604,7 +667,7 @@ pub fn approval_dto(
         "full_args_available": full_args_available,
         "integrity_error": integrity_error,
         "args_warnings": warnings,
-        "approval_mode": approval.approval_mode.as_str(),
+        "approval_mode": effective_approval_mode.unwrap_or(approval.approval_mode).as_str(),
         "status": status.as_str(),
         "decision_scope": approval.decision_scope.map(|s| s.as_str()),
         "expires_at": approval.expires_at,

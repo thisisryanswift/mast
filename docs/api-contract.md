@@ -88,8 +88,9 @@ type PasskeyDto = {
   credential_id: string;
   /** MAST's configured WebAuthn Relying Party ID (whose SHA-256 equals `authenticatorData[0..32]`). */
   rp_id: string;
-  /** RFC 7468 X.509 `SubjectPublicKeyInfo` (SPKI) PEM public key for independent offline verification (§16). */
-  public_key_pem: string;
+  /** RFC 7468 X.509 `SubjectPublicKeyInfo` (SPKI) PEM public key for independent offline verification (§16),
+      or `null` if the stored COSE key cannot be encoded as SPKI PEM. */
+  public_key_pem: string | null;
   last_used_at: number | null;
   created_at: number;
 };
@@ -490,8 +491,8 @@ type ApprovalMode = "any" | "once" | "once_passkey";
 type PolicyRuleInput = {
   capability: string;
   effect: "allow" | "ask" | "deny";
-  /** Allowed only on `ask` rules (default `"any"`). Non-`"any"` on `allow` or `deny`, or any
-      unknown value, is refused with `422 validation_error` (`details.rule_index`). */
+  /** Allowed only on `ask` rules (default `"any"` when omitted). Explicit `null`, non-`"any"` on
+      `allow` or `deny`, or any unknown value is refused with `422 validation_error`. */
   approval_mode?: ApprovalMode;
   /** At most one of the three. */
   constraints?: Record<string, unknown>;
@@ -622,6 +623,9 @@ type ApprovalRequestDto = {
   full_args_available: boolean; // GET /approvals/:id returns them
   integrity_error: boolean; // stored, but not what the call hash covers
   args_warnings: ArgsInspectionDto | null; // null whenever call_args is
+  /** Effective approval mode for pending requests (`max(snapshot_mode, current_rule_mode)`, and at
+      least `"once"` whenever any Ask rule covering the capability forbids broader Leases/promotion);
+      stored snapshot on decided/expired requests. */
   approval_mode: "any" | "once" | "once_passkey";
   status: "pending" | "approved" | "denied" | "expired" | "consumed";
   decision_scope: "once" | "lease" | "promote_allow" | null;
@@ -741,7 +745,7 @@ Authenticated strictly via `Authorization: Bearer mast_ag_...` (fail-closed `401
   - MAST asks for `Accept-Encoding: identity` and refuses any other `Content-Encoding` with `502`.
 - **Event streams** (`GET`, Streamable HTTP and legacy SSE): tools, resources, resource templates and prompts the Agent may not use are removed from every message, using the Policy Rules in effect when it arrives. Before every message, MAST checks again that the token the stream was opened with is valid, that the Grant and Service are active and unchanged, and that the Vault is unlocked; otherwise the stream ends. Messages on a stream do not postpone the Vault's auto-lock. A batched or unreadable message ends the stream, and a `GET` answered with another content type is a `502`.
 - **Bundles** repeat a call in a new upstream session only after a `404` for a session the upstream issued, never after `400` or without a session, so a call cannot run twice.
-- **Approval proof header isolation (`X-MAST-Approval-Proof`):** MAST unconditionally strips any downstream Agent-supplied `X-MAST-Approval-Proof` header at gateway entry (and across `/proxy/...` and the CONNECT MITM proxy in §8). When a single-use `Lease` created via `passkey-approve/finish` is consumed, MAST attaches `X-MAST-Approval-Proof` on that single upstream `tools/call` HTTP request only (never on `initialize`, `notifications/initialized`, or subsequent calls) after verifying `proof.aud` matches the upstream's RFC 6454 ASCII origin and `proof.expires_at > now_ms` (§16).
+- **Approval proof header isolation (`X-MAST-Approval-Proof`):** MAST unconditionally strips any downstream Agent-supplied `X-MAST-Approval-Proof` header at gateway entry (and across `/proxy/...` and the CONNECT MITM proxy in §8). When a single-use `Lease` created via `passkey-approve/finish` is consumed, MAST attaches `X-MAST-Approval-Proof` on that single logical upstream MCP execution (`tools/call`, `resources/read`, or `prompts/get` — never on `initialize`, `notifications/initialized`, `tools/list`, or subsequent calls, though it may be re-sent on that single execution's internal 401 OAuth token-refresh retry or stale pooled Bundle session reconnect) after verifying `proof.aud` matches the upstream's RFC 6454 ASCII origin and `proof.expires_at > now_ms` (§16).
 
 ---
 
@@ -1122,35 +1126,35 @@ type VaultMemberDto = {
 ### Approval Modes (`any` | `once` | `once_passkey`)
 - Every `ask` `Policy Rule` carries `approval_mode: "any" | "once" | "once_passkey"` (default `"any"`). Supplying a non-`"any"` mode on an `allow` or `deny` rule, or an unrecognized mode string, fails closed with `422 validation_error`.
 - CLI flags & manifests: `mast grant set --rule '<cap>=ask:once'` / `'<cap>=ask:once_passkey'` and `approval_mode: once | once_passkey` on `ask` rule entries in `mast apply` manifests.
-- At `Approval Request` creation, MAST snapshots the matching rule's `approval_mode`. At decision time, MAST enforces `max(snapshot_mode, current_rule_mode)` (`once_passkey > once > any`) inside the `BEGIN IMMEDIATE` decision transaction:
-  - `any`: permits `approve_once`, `approve_lease`, `promote_allow`, and `deny`.
+- At `Approval Request` creation, MAST snapshots the matching rule's `approval_mode`. For pending requests, `GET /api/v1/approvals` and `GET /api/v1/approvals/:id` report the effective `approval_mode` (`max(snapshot_mode, current_rule_mode)`, and at least `"once"` when any `ask` rule covering the capability forbids broader scope). At decision time, MAST enforces `max(snapshot_mode, current_rule_mode)` (`once_passkey > once > any`) inside the `BEGIN IMMEDIATE` decision transaction (also verifying `grant_authorizes` — active Grant, enabled Service, enabled Agent, and active granter authority):
+  - `any`: permits `approve_once`, `approve_lease`, `promote_allow`, and `deny` (unless another constrained `ask` rule covering the same capability has `once` or `once_passkey`, in which case capability-wide `approve_lease` and `promote_allow` are refused with `403 forbidden` and capability-wide `Lease`s never satisfy `once` / `once_passkey` rules).
   - `once`: permits `approve_once` and `deny` only (`approve_lease` and `promote_allow` return `403 forbidden`; the Web UI omits Lease, Promote, and mobile `More` controls).
-  - `once_passkey`: permits `deny` and fresh per-request WebAuthn Passkey approval (`/passkey-approve/start` → `/passkey-approve/finish`) only. Suppresses `approve_once` quick-action tokens, refuses `quick-decide` approvals (`403 forbidden`), and refuses the 60-second session step-up window on `/decide` (`403 forbidden`).
+  - `once_passkey`: permits `deny` and fresh per-request WebAuthn Passkey approval (`/passkey-approve/start` → `/passkey-approve/finish`) only. Completing `/passkey-approve/finish` authorizes only that single `Approval Request` and does not grant or extend a browser session step-up window. Suppresses `approve_once` quick-action tokens, refuses `quick-decide` approvals (`403 forbidden`), and refuses the 60-second session step-up window on `/decide` (`403 forbidden`).
 - **Web UI Unfold-to-Approve Gate:** Whenever any portion of an `Approval Request`'s exact arguments (`call_args`) is folded in `ApprovalArgsView` (long strings, closed nested objects/arrays, paginated arrays, or multi-part text/JSON), all granting actions (`Approve Once`, `Approve with Passkey`, `Lease`, `Promote to Allow`) remain disabled with an inline status banner and an **Expand all** control (`>= 44px` mobile touch target), while **Deny** remains enabled at all times.
 
 ### Canonical `call_hash` Construction (`mast-call-v2`)
-For an MCP tool call on a `Service`, `call_hash` is the 128-character lowercase hexadecimal `SHA-512` digest of:
+For an MCP call on a `Service` (`tools/call` with `capability = "<tool_name>"`, `resources/read` with `capability = "resource:<uri>"`, or `prompts/get` with `capability = "prompt:<name>"`), `call_hash` is the 128-character lowercase hexadecimal `SHA-512` digest of:
 ```text
 "mast-call-v2\0" || utf8(agent_id) || "\0" || utf8(service_id) || "\0" || utf8(capability) || "\0" || utf8(canonical_call_args_json)
 ```
-where `canonical_call_args_json` serializes the JSON arguments object with:
-- Object keys sorted lexicographically by UTF-8 byte order (or UTF-16 code units for ASCII keys), with no insignificant whitespace;
+where `canonical_call_args_json` serializes the JSON arguments object (defaulting to `"{}"` when `arguments` is omitted on `tools/call` / `prompts/get`, and always `"{}"` on `resources/read` whose URI is carried in `capability`) with:
+- Object keys sorted lexicographically by **UTF-16 code units (RFC 8785 §3.2.3)** — NOT UTF-8 byte order (for example, `U+1F600` (`0xD83D 0xDE00`) sorts before `U+E000` (`0xE000`)), with no insignificant whitespace;
 - Strings escaped per RFC 8259 (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and lowercase `\u00xx` for other control characters `< U+0020`);
-- Exact numeric distinction preserved between integer `0`, positive float `0.0`, and negative float `-0.0` (so `-0.0` serializes as `"-0.0"` rather than `"0"`).
+- Number tokens copied verbatim as parsed from the received JSON-RPC request body (preserving exact 64-bit integer digits and exact distinction between integer `0`, positive float `0.0`, and negative float `-0.0`, so `-0.0` serializes as `"-0.0"` rather than `"0"`).
 
 ### Deterministic WebAuthn Challenge (`mast.approval-proof.v1`)
 `POST /api/v1/approvals/:id/passkey-approve/start` constructs the canonical challenge JSON object with keys in exact RFC 8785 (UTF-16 code-unit) sorted order and no whitespace:
 ```json
-{"approval_id":"<ulid>","aud":"<upstream_origin>","call_hash":"<sha512_hex>","capability":"<tool_name>","domain":"mast.approval-proof.v1","expires_at":<unix_ms>,"v":1}
+{"approval_id":"<ulid>","aud":"<upstream_origin>","call_hash":"<sha512_hex>","capability":"<capability>","domain":"mast.approval-proof.v1","expires_at":<unix_ms>,"v":1}
 ```
 - `aud` is the `Service`'s `upstream_url` RFC 6454 ASCII origin (`scheme://host` or `scheme://host:non_default_port`, e.g. `https://dns-mcp.example.com` or `https://treasury.example.com:8444`), preventing cross-service or cross-host forwarding.
-- `expires_at` is a short-lived Unix millisecond timestamp (`now_ms + 60_000`), bounding single-use execution and retry windows.
+- `expires_at` is a short-lived Unix millisecond timestamp (`now_ms + 60_000`), shared by both the proof and its paired single-use `Lease`, bounding single-use execution and retry windows.
 - The 32-byte WebAuthn challenge passed to `navigator.credentials.get` is `SHA-256(utf8(canonical_challenge_json))`, appearing as unpadded base64url in `clientDataJSON.challenge`.
 
 ### Ephemeral Lifecycle & `X-MAST-Approval-Proof` Wire Header
 - Upon `POST /api/v1/approvals/:id/passkey-approve/finish`, MAST encrypts the verified proof envelope under the in-memory 256-bit host key (`XChaCha20-Poly1305`, `suite_id = "xchacha20poly1305-v1"`, AAD bound to `approval_id` + `call_hash`) in `approval_requests.approval_proof_enc`.
-- When the Agent's held request (or immediate retry) claims the single-use `Lease` inside `claim_lease_with_audit` (`BEGIN IMMEDIATE`), MAST reads and clears `approval_requests.approval_proof_enc = NULL` atomically in the same transaction (and also clears any unconsumed proof on Lease revocation, Panic Lock, Service endpoint edit, Agent disable, or `expires_at` sweep). Proofs are never retained at rest.
-- MAST attaches `X-MAST-Approval-Proof: <base64url_no_pad(utf8(envelope_json))>` on that single upstream MCP `tools/call` HTTP request, where `envelope_json` carries:
+- When the Agent's held request (or immediate retry within `60s`) claims the single-use `Lease` inside `claim_lease_with_audit` (`BEGIN IMMEDIATE`), MAST verifies `approval_proof_enc` is present and unexpired under the post-lock clock (failing closed if missing or expired so a proof-required call never executes without `X-MAST-Approval-Proof`), and clears `approval_requests.approval_proof_enc = NULL` atomically in the same transaction (also clearing any unconsumed proof on Lease revocation, Panic Lock, Service endpoint edit, Agent disable, or once the single-use Lease expires). Proofs are never retained at rest.
+- MAST attaches `X-MAST-Approval-Proof: <base64url_no_pad(utf8(envelope_json))>` on that single logical upstream MCP execution (`tools/call`, `resources/read`, or `prompts/get`; re-sent only if that single execution performs an internal 401 OAuth token-refresh retry or reconnects a stale pooled Bundle session), where `envelope_json` carries:
 ```ts
 type ApprovalProofEnvelope = {
   v: 1;
@@ -1168,10 +1172,10 @@ type ApprovalProofEnvelope = {
 ```
 
 ### Independent Offline Upstream Verification Algorithm
-An upstream MCP server configured with trusted `(credential_id, rp_id, allowed_mast_origins, public_key_pem)` exported from `GET /api/v1/auth/me` (or `/account` → **Passkeys → Verification key**) verifies an incoming `tools/call` request completely offline without contacting MAST:
+An upstream MCP server configured with trusted `(credential_id, rp_id, allowed_mast_origins, public_key_pem)` exported from `GET /api/v1/auth/me` (or `/account` → **Passkeys → Verification key**) verifies an incoming MCP request (`tools/call`, `resources/read`, or `prompts/get`) completely offline without contacting MAST:
 1. Base64url-decode `X-MAST-Approval-Proof` and parse the JSON envelope. Reject unless `v === 1` and `domain === "mast.approval-proof.v1"`.
-2. Check `aud === expected_upstream_origin`, `now_ms < expires_at`, and `capability === rpc.params.name`.
-3. Recompute `call_hash` from `(agent_id, service_id, rpc.params.name, rpc.params.arguments)` (or bind `(agent_id, service_id)` per upstream route/token) and require exact match with `proof.call_hash`.
+2. Check `aud === expected_upstream_origin`, `now_ms < expires_at`, and `capability` matches the invoked capability (`rpc.params.name` for `tools/call`, `"resource:" + rpc.params.uri` for `resources/read`, or `"prompt:" + rpc.params.name` for `prompts/get`).
+3. Recompute `call_hash` from `(agent_id, service_id, capability, canonical_call_args_json)` using RFC 8785 UTF-16 code-unit key sorting (defaulting to `"{}"` when `arguments` is omitted or for `resources/read`) and require exact match with `proof.call_hash`.
 4. Rebuild the RFC 8785 canonical challenge JSON string `{"approval_id":...,"aud":...,"call_hash":...,"capability":...,"domain":"mast.approval-proof.v1","expires_at":...,"v":1}` and compute `expected_challenge = base64url_no_pad(SHA-256(utf8(canonical_challenge_json)))`.
 5. Base64url-decode `client_data_json`, parse as UTF-8 JSON, and require `type === "webauthn.get"`, `crossOrigin !== true`, `origin` in `allowed_mast_origins`, and `challenge === expected_challenge`.
 6. Base64url-decode `authenticator_data` (must be `>= 37` bytes), require `authenticator_data[0..32] === SHA-256(utf8(rp_id))`, require `(authenticator_data[32] & 0x01) !== 0` (`UP=1`), and require `(authenticator_data[32] & 0x04) !== 0` (`UV=1`).

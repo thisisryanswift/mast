@@ -13,7 +13,7 @@ use mast_core::{
 };
 use serde::Serialize;
 
-use crate::evaluator::{Constraints, escape_capability, is_glob, precedence};
+use crate::evaluator::{Constraints, escape_capability, is_glob, precedence, rule_covers};
 use crate::predicate::Predicate;
 use crate::presets::is_reserved_tool_name;
 
@@ -608,6 +608,138 @@ fn exact_capabilities(rule: &PolicyRule) -> Option<Vec<String>> {
     Some(capabilities)
 }
 
+/// Permissiveness rank incorporating `ApprovalMode`:
+/// `Deny (0) < Ask(OncePasskey) (1) < Ask(Once) (2) < Ask(Any) (3) < Allow (4)`.
+fn rule_mode_rank(rule: &PolicyRule) -> u8 {
+    match rule.effect {
+        PolicyEffect::Deny => 0,
+        PolicyEffect::Ask => match rule.approval_mode {
+            ApprovalMode::OncePasskey => 1,
+            ApprovalMode::Once => 2,
+            ApprovalMode::Any => 3,
+        },
+        PolicyEffect::Allow => 4,
+    }
+}
+
+fn fallback_mode_rank(unknown: UnknownToolAction) -> u8 {
+    match unknown {
+        UnknownToolAction::Deny => 0,
+        UnknownToolAction::Ask => 3,
+    }
+}
+
+/// Whether either side has a covering `Ask` rule with `approval_mode != ApprovalMode::Any`
+/// (`once` or `once_passkey`). When false, `Conditions::admits` already captures every possible
+/// difference because all `Ask` rules share `ApprovalMode::Any`.
+fn has_strict_ask_mode(old: &Side<'_>, new: &Side<'_>, capability: &str) -> bool {
+    old.index
+        .covering(capability)
+        .map(|i| &old.index.rules[i])
+        .chain(new.index.covering(capability).map(|i| &new.index.rules[i]))
+        .any(|r| r.effect == PolicyEffect::Ask && r.approval_mode != ApprovalMode::Any)
+}
+
+/// Inspects the `(unconditional_rank, conditional_rules)` of `side` for `capability` in
+/// precedence order ahead of the first unconditional rule, ignoring unsatisfiable `When::Never` rules.
+fn mode_profile<'a>(
+    side: &'a Side<'a>,
+    unknown: UnknownToolAction,
+    capability: &str,
+) -> (u8, Vec<(u8, &'a str)>) {
+    let mut covering: Vec<_> = side.index.covering(capability).collect();
+    covering.sort_by_key(|i| precedence(&side.index.rules[*i]));
+    let mut unconditional_rank = fallback_mode_rank(unknown);
+    let mut conditional = Vec::new();
+    for i in covering {
+        if matches!(side.compiled[i].when, When::Never) {
+            continue;
+        }
+        let rule = &side.index.rules[i];
+        let rank = rule_mode_rank(rule);
+        if matches!(side.compiled[i].when, When::Always) {
+            unconditional_rank = rank;
+            break;
+        }
+        conditional.push((rank, rule.constraints_json.as_str()));
+    }
+    conditional.retain(|(rank, _)| *rank != unconditional_rank);
+    (unconditional_rank, conditional)
+}
+
+/// Whether `new` relaxes an `Ask` rule's `approval_mode` compared to `old` on `capability`
+/// (e.g. `once_passkey -> once/any`, including via a newly added higher-priority weaker `Ask` rule
+/// or by removing/shadowing a stricter conditional `Ask` guard).
+fn ask_mode_relaxed_on_capability(
+    old: &Side<'_>,
+    old_unknown: UnknownToolAction,
+    new: &Side<'_>,
+    new_unknown: UnknownToolAction,
+    capability: &str,
+) -> bool {
+    if !has_strict_ask_mode(old, new, capability) {
+        return false;
+    }
+    let (old_default, old_cond) = mode_profile(old, old_unknown, capability);
+    let (new_default, new_cond) = mode_profile(new, new_unknown, capability);
+    // `Allow` (4) and `Deny` (0) transitions are already handled by `admits_more`; here we look
+    // strictly for Ask->Ask relaxations (ranks 1..=3) where `old` required `once` or `once_passkey`.
+    if (1..=2).contains(&old_default) && (2..=3).contains(&new_default) && new_default > old_default
+    {
+        return true;
+    }
+    let looser_branch_added = (1..=2).contains(&old_default)
+        && new_cond.iter().any(|(new_rank, new_json)| {
+            (2..=3).contains(new_rank)
+                && *new_rank > old_default
+                && !old_cond
+                    .iter()
+                    .any(|(old_rank, old_json)| *old_json == *new_json && *old_rank >= *new_rank)
+        });
+    if looser_branch_added {
+        return true;
+    }
+    old_cond.iter().any(|(old_rank, old_json)| {
+        if !(1..=2).contains(old_rank) || *old_rank >= old_default || old_default > 3 {
+            return false;
+        }
+        if new_default <= *old_rank && new_cond.iter().all(|(r, _)| *r <= *old_rank) {
+            return false;
+        }
+        for (new_rank, new_json) in &new_cond {
+            if *new_json == *old_json && *new_rank <= *old_rank {
+                return false;
+            }
+            if *new_rank > *old_rank {
+                return true;
+            }
+        }
+        new_default > *old_rank && new_default <= 3
+    })
+}
+
+/// Whether `new` tightens an `Ask` rule's `approval_mode` compared to `old` on `capability`
+/// without loosening any conditional branch.
+fn ask_mode_tightened_on_capability(
+    old: &Side<'_>,
+    old_unknown: UnknownToolAction,
+    new: &Side<'_>,
+    new_unknown: UnknownToolAction,
+    capability: &str,
+) -> bool {
+    if !has_strict_ask_mode(old, new, capability)
+        || ask_mode_relaxed_on_capability(old, old_unknown, new, new_unknown, capability)
+    {
+        return false;
+    }
+    let (old_default, _) = mode_profile(old, old_unknown, capability);
+    let (new_default, new_cond) = mode_profile(new, new_unknown, capability);
+    (1..=3).contains(&old_default)
+        && (1..=3).contains(&new_default)
+        && new_default < old_default
+        && new_cond.iter().all(|(rank, _)| *rank <= new_default)
+}
+
 /// Compares what two policies do on a Service offering `tools`.
 pub fn compare_policies<'a>(
     kind: ServiceKind,
@@ -619,6 +751,7 @@ pub fn compare_policies<'a>(
     let mut conditions = Conditions::new(limits);
     conditions.limits.reserve(512)?;
     let old_rules = before.map_or(&[][..], |view| view.rules);
+    let old_unknown = before.map_or(UnknownToolAction::Deny, |view| view.unknown);
 
     // Pair up rules both policies contain, then lay out one table: new rules, removed rules.
     let mut unpaired: HashMap<_, Vec<usize>> = HashMap::new();
@@ -678,6 +811,18 @@ pub fn compare_policies<'a>(
                     };
                     let is = new.evaluate(&capability, &mut conditions)?.0;
                     loosens |= admits_more(&mut conditions, &was, &is)?.1 != Verdict::No;
+                    if ask_permits
+                        && !loosens
+                        && let Some(old) = &old
+                    {
+                        loosens |= ask_mode_relaxed_on_capability(
+                            old,
+                            old_unknown,
+                            &new,
+                            after.unknown,
+                            &capability,
+                        );
+                    }
                 }
                 loosens
             }
@@ -685,7 +830,21 @@ pub fn compare_policies<'a>(
                 (RuleChange::Added, PolicyEffect::Allow)
                 | (RuleChange::Removed, PolicyEffect::Deny) => true,
                 (RuleChange::Added, PolicyEffect::Ask) => {
-                    ask_permits && before.is_none_or(|v| v.unknown == UnknownToolAction::Deny)
+                    let opens_fallback =
+                        before.is_none_or(|v| v.unknown == UnknownToolAction::Deny);
+                    // A newly added pattern Ask rule also loosens if it can shadow an existing
+                    // stricter Ask rule (`rule.priority < old_rule.priority` and weaker mode).
+                    let shadows_stricter = old_rules.iter().any(|old_rule| {
+                        old_rule.effect == PolicyEffect::Ask
+                            && old_rule.approval_mode > rule.approval_mode
+                            && rule.priority < old_rule.priority
+                            && match exact_capabilities(old_rule) {
+                                Some(caps) => caps.iter().any(|cap| rule_covers(rule, cap)),
+                                // Two arbitrary globs may overlap on unseen tools/prompts/resources.
+                                None => true,
+                            }
+                    });
+                    ask_permits && (opens_fallback || shadows_stricter)
                 }
                 _ => false,
             },
@@ -695,31 +854,22 @@ pub fn compare_policies<'a>(
             && rule.effect == PolicyEffect::Ask
             && rule.approval_mode != ApprovalMode::Any
         {
-            // Dropping or relaxing a stricter approval mode (`once_passkey` -> `once` / `any`)
-            // loosens unless every call the rule covered is now denied or guarded by an at-least-as-strict
-            // Ask mode.
             let mode_relaxed = match exact_capabilities(rule) {
-                Some(capabilities) => capabilities.iter().any(|capability| {
-                    let mut covering: Vec<_> = new.index.covering(capability).collect();
-                    covering.sort_by_key(|j| precedence(&new.index.rules[*j]));
-                    let mut hit_unconditional = false;
-                    for j in covering {
-                        let candidate = &new.index.rules[j];
-                        let unconditional = matches!(new.compiled[j].when, When::Always);
-                        match candidate.effect {
-                            PolicyEffect::Allow => return true,
-                            PolicyEffect::Ask if candidate.approval_mode < rule.approval_mode => {
-                                return true;
-                            }
-                            PolicyEffect::Ask | PolicyEffect::Deny => {}
-                        }
-                        if unconditional {
-                            hit_unconditional = true;
-                            break;
-                        }
+                Some(capabilities) => {
+                    if let Some(old) = &old {
+                        capabilities.iter().any(|capability| {
+                            ask_mode_relaxed_on_capability(
+                                old,
+                                old_unknown,
+                                &new,
+                                after.unknown,
+                                capability,
+                            )
+                        })
+                    } else {
+                        false
                     }
-                    !hit_unconditional && after.unknown == UnknownToolAction::Ask
-                }),
+                }
                 None => !after.rules.iter().any(|after_rule| {
                     after_rule.capability == rule.capability
                         && after_rule.constraints_json == rule.constraints_json
@@ -746,16 +896,16 @@ pub fn compare_policies<'a>(
         conditions.limits.reserve(
             120 + 2 * ToolAccess::JSON_LEN + 2 * json_text_len(name) + json_text_len(&capability),
         )?;
-        let (was, before) = match &old {
+        let (was, before_access) = match &old {
             Some(old) => {
                 let (outcome, access) = old.evaluate_tool(name, &mut conditions)?;
                 (outcome, Some(access))
             }
             None => (Outcome::nothing(), None),
         };
-        let (is, after) = new.evaluate_tool(name, &mut conditions)?;
+        let (is, after_access) = new.evaluate_tool(name, &mut conditions)?;
         let (allow, any) = admits_more(&mut conditions, &was, &is)?;
-        let change = match any {
+        let mut change = match any {
             Verdict::Yes => Change::Looser,
             Verdict::Maybe => Change::Changed,
             Verdict::No if was == is => Change::Same,
@@ -764,6 +914,18 @@ pub fn compare_policies<'a>(
                 _ => Change::Tighter,
             },
         };
+        if ask_permits
+            && change == Change::Same
+            && !is_reserved_tool_name(name)
+            && let Some(old) = &old
+        {
+            if ask_mode_relaxed_on_capability(old, old_unknown, &new, after.unknown, name) {
+                change = Change::Looser;
+            } else if ask_mode_tightened_on_capability(old, old_unknown, &new, after.unknown, name)
+            {
+                change = Change::Tighter;
+            }
+        }
         match allow {
             Verdict::Yes => newly_allowed.push(name.to_owned()),
             Verdict::Maybe => possibly_newly_allowed.push(name.to_owned()),
@@ -772,8 +934,8 @@ pub fn compare_policies<'a>(
         changes.push(ToolChange {
             name: name.to_owned(),
             capability,
-            before,
-            after,
+            before: before_access,
+            after: after_access,
             change,
         });
     }

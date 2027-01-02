@@ -83,6 +83,8 @@ pub enum ApprovalOutcome {
 pub struct ClaimedLease {
     pub lease: EphemeralLease,
     pub approval_proof_enc: Option<SecretBytes>,
+    pub proof_required: bool,
+    pub claimed_at: i64,
 }
 
 /// Input for [`ApprovalRepo::decide_approval_request`].

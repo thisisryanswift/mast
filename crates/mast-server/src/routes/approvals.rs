@@ -1,5 +1,6 @@
 //! JIT Approval inbox and decisions (Slice 2), including one-step Unlock + Approve.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use mast_access::agent::bearer_token;
 use mast_core::*;
 use mast_jit::{
     ApprovalProofChallenge, ApprovalStreamEvent, DecideInput, DecideOutput, DecisionAction,
-    DecisionVia, ONCE_LEASE_WINDOW_MS, VerifiedPasskeyApproval, seal_approval_proof,
+    DecisionVia, PASSKEY_PROOF_WINDOW_MS, VerifiedPasskeyApproval, seal_approval_proof,
 };
 use mast_store::{
     ApprovalActionTokenRepo, ApprovalDisplay, ApprovalListFilter, ApprovalRepo, GrantRepo,
@@ -26,7 +27,7 @@ use webauthn_rs::prelude::PublicKeyCredential;
 
 use super::{ApiJson, role_on_vault};
 use crate::auth::{AuthUser, require_step_up};
-use crate::dto::{CallView, approval_dto, decision_receipt_dto};
+use crate::dto::{CallView, approval_dto, decision_receipt_dto, effective_pending_approval_mode};
 use crate::error::{ApiError, ApiResult};
 use crate::passkey_proof::{
     build_request_options, service_proof_audience, verify_passkey_approval_assertion,
@@ -96,6 +97,7 @@ pub async fn list(
     let next_before = (summaries.len() == limit as usize)
         .then(|| summaries.last().map(|s| s.request.id.clone()))
         .flatten();
+    let mut grant_cache = HashMap::new();
     let mut approvals = Vec::with_capacity(summaries.len());
     for summary in summaries {
         let sealed = summary.sealed_bytes;
@@ -126,7 +128,15 @@ pub async fn list(
                 }
             }
         }
-        approvals.push(approval_dto(&state, &request, &summary.display, call)?);
+        let effective_mode =
+            resolve_pending_approval_mode(&state, &mut grant_cache, &request, &call, now).await?;
+        approvals.push(approval_dto(
+            &state,
+            &request,
+            &summary.display,
+            call,
+            effective_mode,
+        )?);
     }
     let pending = state
         .store
@@ -268,6 +278,44 @@ pub async fn stream(
     )
 }
 
+async fn resolve_pending_approval_mode(
+    state: &AppState,
+    cache: &mut HashMap<GrantId, (Option<Grant>, Vec<PolicyRule>)>,
+    request: &ApprovalRequest,
+    call: &CallView,
+    now_ms: i64,
+) -> ApiResult<Option<ApprovalMode>> {
+    if request.status != ApprovalStatus::Pending || request.expires_at <= now_ms {
+        return Ok(None);
+    }
+    let (grant, rules) = match cache.entry(request.grant_id.clone()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let grant = state.store.get_grant_by_id(&request.grant_id).await?;
+            let rules = if grant.is_some() {
+                state.store.list_policy_rules(&request.grant_id).await?
+            } else {
+                Vec::new()
+            };
+            entry.insert((grant, rules))
+        }
+    };
+    let exact = match call {
+        CallView::Exact(exact_call) => {
+            Some((exact_call.capability.as_str(), exact_call.args.value()))
+        }
+        CallView::Omitted { .. } | CallView::IntegrityError => None,
+    };
+    Ok(Some(effective_pending_approval_mode(
+        request.approval_mode,
+        grant.as_ref(),
+        rules,
+        exact,
+        &request.capability,
+        now_ms,
+    )))
+}
+
 pub async fn get(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -275,7 +323,10 @@ pub async fn get(
 ) -> ApiResult<Private> {
     let (approval, display) = owned_approval(&state, &auth, &id).await?;
     let call = CallView::open(&state, &approval);
-    let dto = approval_dto(&state, &approval, &display, call)?;
+    let mut grant_cache = HashMap::new();
+    let effective_mode =
+        resolve_pending_approval_mode(&state, &mut grant_cache, &approval, &call, now_ms()).await?;
+    let dto = approval_dto(&state, &approval, &display, call, effective_mode)?;
     Ok(private(json!({ "approval": dto })))
 }
 
@@ -340,7 +391,7 @@ pub async fn decide(
         other => other.into(),
     })?;
     let call = CallView::open(&state, &output.approval);
-    let dto = approval_dto(&state, &output.approval, &display, call)?;
+    let dto = approval_dto(&state, &output.approval, &display, call, None)?;
     Ok(decision_response(dto, &output))
 }
 
@@ -387,7 +438,7 @@ pub async fn passkey_approve_start(
             "No passkeys are registered for this account",
         ));
     }
-    let proof_expires_at = now.saturating_add(ONCE_LEASE_WINDOW_MS);
+    let proof_expires_at = now.saturating_add(PASSKEY_PROOF_WINDOW_MS);
     let challenge = ApprovalProofChallenge::new(
         aud,
         &approval.id,
@@ -505,12 +556,14 @@ pub async fn passkey_approve_finish(
         MastError::Unauthorized(_) => ApiError::unauthorized("Passkey verification failed"),
         other => other.into(),
     })?;
-    let _ = state
-        .store
-        .update_session_step_up(&auth.session.id, now, "passkey")
-        .await;
     let call = CallView::open(&state, &output.approval);
-    let dto = approval_dto(&state, &output.approval, &display, call)?;
+    let dto = approval_dto(
+        &state,
+        &output.approval,
+        &display,
+        call,
+        Some(output.approval.approval_mode.max(ApprovalMode::OncePasskey)),
+    )?;
     Ok(decision_response(dto, &output))
 }
 

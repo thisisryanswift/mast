@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::Harness;
 use futures::future::join_all;
 use mast_core::*;
-use mast_jit::{DecideInput, DecisionAction, DecisionVia, open_call};
+use mast_jit::{DecideInput, DecideOutput, DecisionAction, DecisionVia, open_call};
 use mast_store::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -261,11 +261,11 @@ impl World {
         }
     }
 
-    async fn decide(
+    async fn try_decide(
         &self,
         approval: &ApprovalRequestId,
         decision: DecisionAction,
-    ) -> Option<LeaseId> {
+    ) -> MastResult<DecideOutput> {
         let input = DecideInput {
             approval_id: approval.clone(),
             approver_user_id: self.owner.clone(),
@@ -274,8 +274,15 @@ impl World {
             vault_master_password: None,
             passkey_approval: None,
         };
-        let decided = self.h.state.jit.decide_approval(input, now_ms()).await;
-        decided.unwrap().lease_id
+        self.h.state.jit.decide_approval(input, now_ms()).await
+    }
+
+    async fn decide(
+        &self,
+        approval: &ApprovalRequestId,
+        decision: DecisionAction,
+    ) -> Option<LeaseId> {
+        self.try_decide(approval, decision).await.unwrap().lease_id
     }
 
     /// A Lease as an approval leaves it behind, without anyone waiting for it.
@@ -574,6 +581,73 @@ async fn refuses_after(caller: Caller, change: Change, checkout: StatusCode) {
             store.update_service(&service).await.unwrap();
         }
     }
+    if matches!(
+        change,
+        ServiceDisabled | GranterRemoved | AgentOwnerDisabled
+    ) {
+        // Grant authority withdrawals (`grant_authorizes`) fail closed at approval decision time
+        // so no Lease is ever minted for a disabled Service, removed granter, or disabled Agent owner.
+        let pre_lease = {
+            // Also verify a pre-existing Lease minted before withdrawal cannot execute afterwards:
+            // here `change` already ran, so first verify approving `request` is refused with zero Leases.
+            let refused = world
+                .try_decide(&request.id, DecisionAction::ApproveOnce)
+                .await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(MastError::ServiceDisabled(_) | MastError::Forbidden(_))
+                ),
+                "{caller:?} {change:?}: {refused:?}"
+            );
+            assert!(
+                world.active_leases().await.is_empty(),
+                "{caller:?} {change:?}: no Lease may be created"
+            );
+            assert_eq!(
+                world.approval(&request.id).await.status,
+                ApprovalStatus::Pending,
+                "{caller:?} {change:?}"
+            );
+            world.decide(&request.id, DecisionAction::Deny).await;
+            let held_answer = held.await.unwrap();
+            assert!(
+                matches!(held_answer, Answer::Refused(..)),
+                "{caller:?} {change:?}: {held_answer:?}"
+            );
+            assert_eq!(world.executions(), 0, "{caller:?} {change:?}");
+            world.lease(Some("pre-existing")).await
+        };
+
+        let retry = world.call("pre-existing").await.unwrap();
+        let context = format!("{caller:?} {change:?}: {retry:?}");
+        assert_eq!(world.executions(), 0, "{context}");
+        match (caller, &retry) {
+            (Caller::Mcp, Answer::Refused(status, got)) => {
+                let expected = match change {
+                    AgentOwnerDisabled => (StatusCode::UNAUTHORIZED, "unauthorized"),
+                    ServiceDisabled => (StatusCode::FORBIDDEN, "service_disabled"),
+                    GranterRemoved => (StatusCode::FORBIDDEN, "forbidden"),
+                    _ => unreachable!(),
+                };
+                assert_eq!((*status, got.as_str()), expected, "{context}");
+            }
+            (Caller::Checkout, Answer::Refused(got, _)) => {
+                let expected_status = match change {
+                    GranterRemoved => StatusCode::NOT_FOUND,
+                    _ => checkout,
+                };
+                assert_eq!(*got, expected_status, "{context}");
+            }
+            _ => panic!("{context}"),
+        }
+        let left = world.active_leases().await;
+        assert_eq!(left.len(), 1, "{context}");
+        assert_eq!(left[0].id, pre_lease.id, "{context}");
+        assert_eq!(left[0].remaining_uses, Some(1), "{context}");
+        return;
+    }
+
     let lease = world.decide(&request.id, DecisionAction::ApproveOnce).await;
     let answer = held.await.unwrap();
     let context = format!("{caller:?} {change:?}: {answer:?}");

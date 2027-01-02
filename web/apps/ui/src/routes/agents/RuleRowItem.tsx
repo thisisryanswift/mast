@@ -202,7 +202,7 @@ export const RuleRowItem = memo(function RuleRowItem({
             <div className="w-[8.75rem] shrink-0">
               <Select
                 aria-label={`Approval mode for ${name}`}
-                className="h-11 py-1 text-xs sm:h-7"
+                className="h-11 py-1 text-xs md:h-7"
                 value={r.approvalMode ?? "any"}
                 onChange={(e) => onApprovalMode(r.key, e.target.value as ApprovalMode)}
               >

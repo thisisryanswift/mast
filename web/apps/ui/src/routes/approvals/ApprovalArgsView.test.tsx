@@ -573,15 +573,20 @@ describe("ApprovalArgsView", () => {
     });
 
     it("disables approval across closed nested objects and paginated arrays until Expand all reveals every item", async () => {
-      const wideNested = Object.fromEntries(
-        Array.from({ length: 100 }, (_, i) => [`k${i}`, { items: Array.from({ length: 120 }, (_, j) => `v-${i}-${j}`) }]),
-      );
+      const wideNested = {
+        items: Array.from({ length: 120 }, (_, j) => `page-item-${j}`),
+        ...Object.fromEntries(
+          Array.from({ length: 24 }, (_, i) => [`k${i}`, { vals: Array.from({ length: 95 }, (_, j) => `v-${i}-${j}`) }]),
+        ),
+      };
       const api = stubApi({
         decideApproval: async () => ({ approval: approval({ status: "approved", decision_scope: "once" }) }),
       });
       show(exact(wideNested), api);
 
       expect(screen.getByText(/unfold all arguments to enable approval/i)).toBeInTheDocument();
+      expect(argValueOf("items").getByText("Showing 100 of 120 items — more hidden")).toBeInTheDocument();
+      expect(argValueOf("k23").getByText("1 field not shown")).toBeInTheDocument();
       for (const btn of screen.getAllByRole("button", { name: APPROVE })) {
         expect(btn).toBeDisabled();
       }
@@ -589,7 +594,8 @@ describe("ApprovalArgsView", () => {
 
       await userEvent.click(screen.getByRole("button", { name: "Expand all" }));
       expect(screen.queryByText(/unfold all arguments to enable approval/i)).not.toBeInTheDocument();
-      expect(argValueOf("k99").getByText("v-99-119")).toBeInTheDocument();
+      expect(argValueOf("items").getByText("page-item-119")).toBeInTheDocument();
+      expect(argValueOf("k23").getByText("v-23-94")).toBeInTheDocument();
       for (const btn of screen.getAllByRole("button", { name: APPROVE })) {
         expect(btn).toBeEnabled();
       }

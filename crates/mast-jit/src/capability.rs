@@ -389,13 +389,33 @@ impl<S: Store + ?Sized> Decision<'_, S> {
         let Some(claimed) = claimed else {
             return Ok(false);
         };
-        if let Some(sealed) = &claimed.approval_proof_enc {
-            self.approval_proof = jit.open_approval_proof(
-                &claimed.lease.approval_request_id,
-                &self.call_hash,
-                sealed,
-                now,
-            )?;
+        let policy_requires_proof = matches!(
+            checked.policy,
+            PolicyDecision::Ask { approval_mode, .. } if approval_mode.requires_passkey_proof()
+        );
+        let proof_required = claimed.proof_required || policy_requires_proof;
+        let check_now = self.now().max(claimed.claimed_at);
+        match &claimed.approval_proof_enc {
+            Some(sealed) => {
+                let opened = jit.open_approval_proof(
+                    &claimed.lease.approval_request_id,
+                    &self.call_hash,
+                    sealed,
+                    check_now,
+                )?;
+                if proof_required && opened.is_none() {
+                    return Err(MastError::Forbidden(
+                        "Passkey approval proof is required for this capability".into(),
+                    ));
+                }
+                self.approval_proof = opened;
+            }
+            None if proof_required => {
+                return Err(MastError::Forbidden(
+                    "Passkey approval proof is missing or expired".into(),
+                ));
+            }
+            None => {}
         }
         self.record = on_lease(&claimed.lease);
         Ok(true)

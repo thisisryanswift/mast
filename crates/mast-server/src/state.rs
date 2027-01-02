@@ -108,6 +108,8 @@ pub struct ServerConfig {
     pub public_base_url: String,
     /// Inline JIT hold window before returning a `pending_approval` ticket.
     pub jit_hold: Duration,
+    /// Pending `ApprovalRequest` lifetime before expiring (`DEFAULT_REQUEST_TTL`).
+    pub jit_request_ttl: Duration,
     pub step_up_window_ms: i64,
     pub jit_step_up_window_ms: i64,
     pub session_ttl_ms: i64,
@@ -132,6 +134,7 @@ impl std::fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("public_base_url", &self.public_base_url)
             .field("jit_hold", &self.jit_hold)
+            .field("jit_request_ttl", &self.jit_request_ttl)
             .field("step_up_window_ms", &self.step_up_window_ms)
             .field("jit_step_up_window_ms", &self.jit_step_up_window_ms)
             .field("session_ttl_ms", &self.session_ttl_ms)
@@ -149,6 +152,7 @@ impl ServerConfig {
         Self {
             public_base_url: public_base_url.into().trim_end_matches('/').to_owned(),
             jit_hold: mast_jit::DEFAULT_HOLD_WINDOW,
+            jit_request_ttl: mast_jit::DEFAULT_REQUEST_TTL,
             step_up_window_ms: DEFAULT_STEP_UP_WINDOW_MS,
             jit_step_up_window_ms: DEFAULT_JIT_STEP_UP_WINDOW_MS,
             session_ttl_ms: DEFAULT_SESSION_TTL_HOURS * 3_600_000,
@@ -527,6 +531,7 @@ impl AppState {
             Arc::new(HttpNotificationDispatcher::new()?);
         let mut jit_config = JitConfig::new(config.public_base_url.clone(), host_key.clone());
         jit_config.hold_window = config.jit_hold;
+        jit_config.default_request_ttl = config.jit_request_ttl;
         let kdf_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_KDFS));
         let vault_key_lock = Arc::new(tokio::sync::Mutex::new(()));
         let vault_unlocker = Arc::new(VaultUnlocker::new(

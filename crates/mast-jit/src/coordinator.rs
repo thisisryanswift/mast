@@ -31,6 +31,9 @@ pub const DEFAULT_HOLD_WINDOW: Duration = Duration::from_secs(60);
 pub const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(600);
 /// Window an `approve_once` Lease stays claimable for an idempotent retry.
 pub const ONCE_LEASE_WINDOW_MS: i64 = 300_000;
+/// Lifetime (`60s`) of a single-use WebAuthn Passkey approval proof (`X-MAST-Approval-Proof`)
+/// and its paired single-use Lease (`docs/api-contract.md` §16).
+pub const PASSKEY_PROOF_WINDOW_MS: i64 = 60_000;
 /// Maximum `approve_lease` TTL (24h).
 pub const MAX_LEASE_TTL_SECONDS: i64 = 86_400;
 
@@ -699,6 +702,9 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 "lease ttl_seconds must be between 1 and {MAX_LEASE_TTL_SECONDS}"
             )));
         }
+        if approving && !service.enabled {
+            return Err(MastError::ServiceDisabled("service is disabled".into()));
+        }
         if approving
             && (grant.revoked_at.is_some() || grant.expires_at.is_some_and(|e| e <= now_ms))
         {
@@ -717,7 +723,21 @@ impl<S: Store + 'static> JitCoordinator<S> {
             );
             // Enforce the stricter of the snapshotted mode and the Grant's current matching rule.
             let effective_mode = approval.approval_mode.max(current_mode);
-            if !effective_mode.allows_broader_scope()
+            // Refuse capability-wide Leases and permanent Allow promotion if ANY Ask rule covering
+            // this capability (even one constrained to different arguments) forbids broader scope,
+            // so a Lease or promoted Allow rule can never shadow a constrained `once`/`once_passkey` rule.
+            let capability_restricted_mode = current_rules
+                .iter()
+                .filter(|rule| {
+                    rule.grant_id == grant.id
+                        && rule.effect == PolicyEffect::Ask
+                        && mast_policy::capability_matches(&rule.capability, &reviewed.capability)
+                })
+                .map(|rule| rule.approval_mode)
+                .max()
+                .unwrap_or(ApprovalMode::Any);
+            let scope_mode = effective_mode.max(capability_restricted_mode);
+            if !scope_mode.allows_broader_scope()
                 && matches!(
                     input.decision,
                     DecisionAction::ApproveLease { .. } | DecisionAction::PromoteAllow
@@ -725,7 +745,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
             {
                 return Err(MastError::Forbidden(format!(
                     "Policy Rule approval_mode '{}' permits single-call approval only; leases and allow promotion are disabled",
-                    effective_mode.as_str()
+                    scope_mode.as_str()
                 )));
             }
             if effective_mode.requires_passkey_proof() {

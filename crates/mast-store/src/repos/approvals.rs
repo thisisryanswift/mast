@@ -40,28 +40,6 @@ fn require_current_endpoint(inserted: u64) -> MastResult<()> {
     Ok(())
 }
 
-/// A Lease or Policy Rule added to a revoked or expired Grant would take effect if the
-/// Grant is ever reactivated.
-async fn require_active_grant(
-    conn: &mut SqliteConnection,
-    grant_id: &GrantId,
-    now_ms: i64,
-) -> MastResult<()> {
-    let active: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM grants WHERE id = ? AND revoked_at IS NULL \
-         AND (expires_at IS NULL OR expires_at > ?)",
-    )
-    .bind(grant_id.as_str())
-    .bind(now_ms)
-    .fetch_optional(conn)
-    .await
-    .map_err(map_sqlx)?;
-    if active.is_none() {
-        return Err(MastError::Forbidden("grant is no longer active".into()));
-    }
-    Ok(())
-}
-
 async fn insert_lease(
     conn: &mut SqliteConnection,
     l: &EphemeralLease,
@@ -154,10 +132,10 @@ async fn insert_request(
         sqlx::query(
             "INSERT INTO approval_requests (id, grant_id, agent_id, service_id, \
                  approver_user_id, capability, call_hash, sanitized_args_json, full_args_enc, \
-                 approval_mode, approval_proof_enc, \
+                 approval_mode, approval_proof_required, approval_proof_enc, \
                  status, decision_scope, decided_by_user_id, decided_at, consumed_at, \
                  expires_at, created_at) \
-                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
                  WHERE EXISTS (SELECT 1 FROM services WHERE id = ? AND upstream_url IS ?)",
         )
         .bind(r.id.as_str())
@@ -170,6 +148,7 @@ async fn insert_request(
         .bind(&r.sanitized_args_json)
         .bind(r.full_args_enc.as_ref().map(SecretBytes::expose_secret))
         .bind(r.approval_mode.as_str())
+        .bind(i64::from(r.approval_mode.requires_passkey_proof()))
         .bind(
             r.approval_proof_enc
                 .as_ref()
@@ -263,6 +242,28 @@ async fn take_lease(
     }
     let mut lease = rows::lease(&row)?;
     lease.capability = capability.to_owned();
+    let proof_meta: Option<(String, i64, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT approval_mode, approval_proof_required, approval_proof_enc \
+         FROM approval_requests WHERE id = ?",
+    )
+    .bind(lease.approval_request_id.as_str())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    let (proof_required, approval_proof_enc) = match proof_meta {
+        Some((mode_raw, req_flag, proof_bytes)) => {
+            let mode = ApprovalMode::parse(&mode_raw).unwrap_or(ApprovalMode::Any);
+            (mode.requires_passkey_proof() || req_flag != 0, proof_bytes)
+        }
+        None => (false, None),
+    };
+    // Fail closed inside the `BEGIN IMMEDIATE` transaction before spending or auditing if a
+    // Passkey-proof-required request lacks its ephemeral proof envelope.
+    if proof_required && approval_proof_enc.is_none() {
+        return Err(MastError::Forbidden(
+            "Passkey approval proof is missing or expired".to_string(),
+        ));
+    }
     if let Some(uses) = lease.remaining_uses {
         // Guarded decrement: even outside IMMEDIATE this cannot go below zero.
         let n = affected(
@@ -279,13 +280,6 @@ async fn take_lease(
         }
         lease.remaining_uses = Some(uses - 1);
     }
-    let approval_proof_enc: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT approval_proof_enc FROM approval_requests WHERE id = ?")
-            .bind(lease.approval_request_id.as_str())
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(map_sqlx)?
-            .flatten();
     if lease.remaining_uses == Some(0) {
         exec_done(
             sqlx::query(
@@ -308,6 +302,8 @@ async fn take_lease(
     Ok(Some(ClaimedLease {
         lease,
         approval_proof_enc: approval_proof_enc.map(SecretBytes::new),
+        proof_required,
+        claimed_at: now_ms,
     }))
 }
 
@@ -512,7 +508,8 @@ impl ApprovalRepo for SqliteStore {
         let decided = map_opt(
             sqlx::query(
                 "UPDATE approval_requests SET status = ?, decision_scope = ?, \
-                 decided_by_user_id = ?, decided_at = ?, approval_proof_enc = ? \
+                 decided_by_user_id = ?, decided_at = ?, approval_proof_enc = ?, \
+                 approval_proof_required = CASE WHEN ? IS NOT NULL THEN 1 ELSE approval_proof_required END \
                  WHERE id = ? AND status = 'pending' AND expires_at > ? \
                    AND (? = 'denied' OR (call_hash = ? AND full_args_enc = ?)) \
                    AND EXISTS ( \
@@ -532,6 +529,7 @@ impl ApprovalRepo for SqliteStore {
             .bind(scope.map(|s| s.as_str()))
             .bind(decided_by.as_str())
             .bind(now_ms)
+            .bind(proof_enc)
             .bind(proof_enc)
             .bind(approval_id.as_str())
             .bind(checked_at)
@@ -575,7 +573,19 @@ impl ApprovalRepo for SqliteStore {
                     "Passkey verification failed".to_string(),
                 ));
             }
-            require_active_grant(&mut tx, &decided.grant_id, checked_at).await?;
+            if !grant_authorizes(
+                &mut tx,
+                &decided.grant_id,
+                &decided.agent_id,
+                &decided.service_id,
+                checked_at,
+            )
+            .await?
+            {
+                return Err(MastError::Forbidden(
+                    "The Agent may not use this Service through its Grant anymore".to_string(),
+                ));
+            }
             if let Some(expected) = expected_rules {
                 let current = rules_of(&mut tx, &decided.grant_id).await?;
                 let same =
@@ -603,23 +613,28 @@ impl ApprovalRepo for SqliteStore {
         let mut tx = self.begin_immediate().await?;
         let purged_args = affected(
             sqlx::query(
-                "UPDATE approval_requests SET full_args_enc = NULL, approval_proof_enc = NULL \
+                "UPDATE approval_requests SET full_args_enc = NULL \
                  WHERE full_args_enc IS NOT NULL AND expires_at <= ?",
             )
             .bind(now_ms)
             .execute(&mut *tx)
             .await,
         )?;
+        // Never clear `approval_proof_enc` on an `approved` request while its single-use Lease is
+        // still active (`l.expires_at > now_ms`); clear only once the Lease expires, is consumed,
+        // or is revoked.
         sqlx::query(
             "UPDATE approval_requests SET approval_proof_enc = NULL \
-             WHERE approval_proof_enc IS NOT NULL AND (expires_at <= ? OR NOT EXISTS ( \
-                 SELECT 1 FROM ephemeral_leases l \
-                 WHERE l.approval_request_id = approval_requests.id \
-                   AND l.revoked_at IS NULL AND l.expires_at > ? \
-                   AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
-             ))",
+             WHERE approval_proof_enc IS NOT NULL AND ( \
+                 status <> 'approved' \
+                 OR NOT EXISTS ( \
+                     SELECT 1 FROM ephemeral_leases l \
+                     WHERE l.approval_request_id = approval_requests.id \
+                       AND l.revoked_at IS NULL AND l.expires_at > ? \
+                       AND (l.remaining_uses IS NULL OR l.remaining_uses > 0) \
+                 ) \
+             )",
         )
-        .bind(now_ms)
         .bind(now_ms)
         .execute(&mut *tx)
         .await

@@ -623,3 +623,120 @@ fn equal_priority_ask_rules_prefer_stricter_approval_mode_and_effective_ask_mode
         ApprovalMode::Any
     );
 }
+
+#[test]
+fn capability_wide_lease_never_satisfies_once_or_once_passkey_rules() {
+    use mast_core::ApprovalMode;
+    let g = grant();
+    let rules = [
+        PolicyRule {
+            capability: "delete_record".into(),
+            approval_mode: ApprovalMode::Any,
+            priority: 100,
+            ..rule("ask-default", PolicyEffect::Ask)
+        },
+        PolicyRule {
+            capability: "delete_record".into(),
+            approval_mode: ApprovalMode::Once,
+            constraints_json: r#"{"arg_equals":{"zone":"dmz"}}"#.into(),
+            priority: 20,
+            ..rule("ask-dmz", PolicyEffect::Ask)
+        },
+        PolicyRule {
+            capability: "delete_record".into(),
+            approval_mode: ApprovalMode::OncePasskey,
+            constraints_json: r#"{"arg_equals":{"zone":"prod"}}"#.into(),
+            priority: 10,
+            ..rule("ask-prod", PolicyEffect::Ask)
+        },
+    ];
+    let wide_lease = EphemeralLease {
+        id: "lease-wide".into(),
+        approval_request_id: "apr-wide".into(),
+        grant_id: g.id.clone(),
+        capability: "delete_record".into(),
+        call_hash: None,
+        remaining_uses: None,
+        expires_at: NOW + 60_000,
+        revoked_at: None,
+        created_at: 0,
+    };
+
+    // Unconstrained `any` branch still honors a capability-wide Lease.
+    assert!(matches!(
+        evaluate_policy(PolicyInput {
+            grant: Some(&g),
+            rules: &rules,
+            active_lease: Some(&wide_lease),
+            capability: "delete_record",
+            args: &json!({"zone": "staging"}),
+            now_ms: NOW,
+        }),
+        PolicyDecision::Allow {
+            matched_rule_id: None,
+            lease_id: Some(id),
+            ..
+        } if id.as_str() == "lease-wide"
+    ));
+
+    // Constrained `once` and `once_passkey` branches IGNORE capability-wide Leases (`call_hash == None`).
+    assert!(matches!(
+        evaluate_policy(PolicyInput {
+            grant: Some(&g),
+            rules: &rules,
+            active_lease: Some(&wide_lease),
+            capability: "delete_record",
+            args: &json!({"zone": "dmz"}),
+            now_ms: NOW,
+        }),
+        PolicyDecision::Ask {
+            matched_rule_id: Some(id),
+            approval_mode: ApprovalMode::Once,
+            ..
+        } if id.as_str() == "ask-dmz"
+    ));
+    let prod_args = json!({"zone": "prod"});
+    assert!(matches!(
+        evaluate_policy(PolicyInput {
+            grant: Some(&g),
+            rules: &rules,
+            active_lease: Some(&wide_lease),
+            capability: "delete_record",
+            args: &prod_args,
+            now_ms: NOW,
+        }),
+        PolicyDecision::Ask {
+            matched_rule_id: Some(id),
+            approval_mode: ApprovalMode::OncePasskey,
+            ..
+        } if id.as_str() == "ask-prod"
+    ));
+
+    // Only an exact call-hash-bound Lease (`call_hash: Some(...)`) can satisfy the `once_passkey` call.
+    let exact_prod_lease = EphemeralLease {
+        id: "lease-exact-prod".into(),
+        call_hash: Some(compute_call_hash(
+            g.agent_id.as_str(),
+            g.service_id.as_str(),
+            "delete_record",
+            &prod_args,
+        )),
+        remaining_uses: Some(1),
+        ..wide_lease
+    };
+    assert!(matches!(
+        evaluate_policy(PolicyInput {
+            grant: Some(&g),
+            rules: &rules,
+            active_lease: Some(&exact_prod_lease),
+            capability: "delete_record",
+            args: &prod_args,
+            now_ms: NOW,
+        }),
+        PolicyDecision::Allow {
+            matched_rule_id: None,
+            lease_id: Some(id),
+            ..
+        } if id.as_str() == "lease-exact-prod"
+    ));
+}

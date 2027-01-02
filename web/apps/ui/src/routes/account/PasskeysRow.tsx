@@ -249,7 +249,7 @@ export function PasskeysRow({
                         <Button
                           size="sm"
                           variant="ghost"
-                          className="min-h-11 shrink-0 gap-1 px-2 text-xs text-muted hover:text-fg sm:min-h-8"
+                          className="min-h-11 min-w-11 shrink-0 gap-1 px-2 text-xs text-muted hover:text-fg md:min-h-8 md:min-w-0"
                           aria-expanded={isExpanded}
                           aria-label={`Verification key for ${p.label}`}
                           onClick={() => setExpandedKeyId(isExpanded ? null : p.id)}
@@ -294,7 +294,7 @@ export function PasskeysRow({
                             value={p.rp_id}
                             label="Copy RP ID"
                             variant="ghost"
-                            className="min-h-11 shrink-0 sm:min-h-8"
+                            className="min-h-11 shrink-0 md:min-h-8"
                           />
                         </div>
                       )}
@@ -308,7 +308,7 @@ export function PasskeysRow({
                             value={p.credential_id}
                             label="Copy Credential ID"
                             variant="ghost"
-                            className="min-h-11 shrink-0 sm:min-h-8"
+                            className="min-h-11 shrink-0 md:min-h-8"
                           />
                         </div>
                       )}
@@ -320,7 +320,7 @@ export function PasskeysRow({
                               value={p.public_key_pem}
                               label="Copy PEM"
                               variant="ghost"
-                              className="min-h-11 shrink-0 sm:min-h-8"
+                              className="min-h-11 shrink-0 md:min-h-8"
                             />
                           </div>
                           <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-sm border border-border/70 bg-bg p-2.5 font-mono text-[11.5px] leading-relaxed text-fg">

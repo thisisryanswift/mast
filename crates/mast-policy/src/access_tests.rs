@@ -814,4 +814,96 @@ fn relaxing_approval_mode_loosens_policy_while_tightening_does_not() {
             "removed stricter rule must report loosens = true"
         );
     }
+
+    // Adding a higher-priority weaker Ask rule while keeping the priority-100 `once_passkey` rule
+    // shadows the stricter rule and MUST flag `loosens = true` (Astra S2).
+    let kept_strict = PolicyRule {
+        id: "strict-100".into(),
+        approval_mode: OncePasskey,
+        priority: 100,
+        ..rule("get_a", PolicyEffect::Ask)
+    };
+    for weaker in [
+        PolicyRule {
+            id: "shadow-exact-any".into(),
+            approval_mode: Any,
+            priority: 10,
+            ..rule("get_a", PolicyEffect::Ask)
+        },
+        PolicyRule {
+            id: "shadow-exact-once".into(),
+            approval_mode: Once,
+            priority: 10,
+            ..rule("get_a", PolicyEffect::Ask)
+        },
+        when(
+            r#"{"arg_equals":{"zone":"staging"}}"#,
+            PolicyRule {
+                id: "shadow-cond-any".into(),
+                approval_mode: Any,
+                priority: 10,
+                ..rule("get_a", PolicyEffect::Ask)
+            },
+        ),
+        PolicyRule {
+            id: "shadow-glob-any".into(),
+            approval_mode: Any,
+            priority: 10,
+            ..rule("get_*", PolicyEffect::Ask)
+        },
+    ] {
+        let after = [kept_strict.clone(), weaker.clone()];
+        let d = diff(
+            ServiceKind::McpRemote,
+            std::slice::from_ref(&kept_strict),
+            &after,
+        );
+        assert!(
+            d.loosens,
+            "higher-priority weaker rule {weaker:?} shadowing {kept_strict:?} must loosen"
+        );
+        assert_eq!(d.tools[0].change, Change::Looser);
+    }
+
+    // Removing or shadowing a stricter conditional Ask guard above an unconditional `any` rule
+    // also loosens.
+    let mixed_before = [
+        PolicyRule {
+            id: "default-any".into(),
+            approval_mode: Any,
+            priority: 100,
+            ..rule("get_a", PolicyEffect::Ask)
+        },
+        when(
+            r#"{"arg_equals":{"zone":"prod"}}"#,
+            PolicyRule {
+                id: "prod-passkey".into(),
+                approval_mode: OncePasskey,
+                priority: 10,
+                ..rule("get_a", PolicyEffect::Ask)
+            },
+        ),
+    ];
+    let dropped_guard = diff(ServiceKind::McpRemote, &mixed_before, &mixed_before[..1]);
+    assert!(dropped_guard.loosens);
+
+    // Adding a LOWER-priority weaker rule beneath `kept_strict` (never reached) or a HIGHER-priority
+    // STRICTER rule above an `any` rule does NOT loosen.
+    let unreachable_weaker = [
+        kept_strict.clone(),
+        PolicyRule {
+            id: "below-200".into(),
+            approval_mode: Any,
+            priority: 200,
+            ..rule("get_a", PolicyEffect::Ask)
+        },
+    ];
+    assert!(
+        !diff(
+            ServiceKind::McpRemote,
+            std::slice::from_ref(&kept_strict),
+            &unreachable_weaker,
+        )
+        .loosens
+    );
 }

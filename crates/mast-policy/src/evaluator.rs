@@ -74,12 +74,17 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
         };
     }
 
+    let matched_requires_exact_lease = matched.is_some_and(|rule| {
+        rule.effect == PolicyEffect::Ask && !rule.approval_mode.allows_broader_scope()
+    });
+
     if let Some(lease) = input.active_lease.filter(|lease| {
         lease.grant_id == grant.id
             && lease.capability == input.capability
             && lease.revoked_at.is_none()
             && lease.expires_at > input.now_ms
             && lease.remaining_uses.is_none_or(|uses| uses > 0)
+            && (!matched_requires_exact_lease || lease.call_hash.is_some())
             && lease.call_hash.as_ref().is_none_or(|hash| {
                 *hash
                     == compute_call_hash(
